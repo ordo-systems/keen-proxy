@@ -164,6 +164,13 @@ const (
 	maxDomainsPerRefresh = 100
 	// domainRetryFloor spaces retries after a failed or empty answer.
 	domainRetryFloor = 30 * time.Second
+	// domainFlushInterval bounds rule-set rebuilds. Completions wake the
+	// scheduler so free slots are reused at once, but a full cache and
+	// configuration rebuild runs at most this often.
+	domainFlushInterval = time.Second
+	// domainProbeInterval spaces background admission of a name missing from a
+	// full cache, so capacity pressure cannot run an eviction/refresh loop.
+	domainProbeInterval = 30 * time.Second
 )
 
 // domainQueryContext cancels one query when its configuration generation is replaced.
@@ -179,38 +186,42 @@ func (d *Daemon) domainQueryContext(ctx context.Context, g *domainGeneration) (c
 	}
 }
 
-// queryDomain performs one lookup without touching the cache. DNS failures are
-// returned for the caller to record; cancellation is not a DNS failure.
-func queryDomain(ctx context.Context, resolver *dnsfront.Server, name string) (*dns.Msg, string) {
+// queryDomain performs one lookup without touching the cache. The receipt time
+// is captured before any caller lock, so a reply held behind d.mu keeps the
+// lifetime measured from the wire. DNS failures are returned for the caller to
+// record; cancellation is not a DNS failure.
+func queryDomain(ctx context.Context, resolver *dnsfront.Server, name string) (*dns.Msg, string, time.Time) {
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(name), dns.TypeA)
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	resp := resolver.ResolveRaw(qctx, q)
+	receivedAt := time.Now()
 	if qctx.Err() != nil {
 		if ctx.Err() != nil {
-			return nil, ""
+			return nil, "", receivedAt
 		}
-		return nil, "DNS: timeout"
+		return nil, "DNS: timeout", receivedAt
 	}
 	if resp.Rcode != dns.RcodeSuccess || resp.Truncated {
-		return nil, "DNS: " + dns.RcodeToString[resp.Rcode]
+		return nil, "DNS: " + dns.RcodeToString[resp.Rcode], receivedAt
 	}
-	return resp, ""
+	return resp, "", receivedAt
 }
 
 // commitDomain records an answer only while its configuration generation is
 // still current, so an in-flight lookup cannot overwrite a newer generation.
-func (d *Daemon) commitDomain(g *domainGeneration, cache *domaincache.Cache, name string, msg *dns.Msg, errText string) {
+// TTLs are committed against the receipt time, not the time the lock was won.
+func (d *Daemon) commitDomain(g *domainGeneration, cache *domaincache.Cache, name string, msg *dns.Msg, errText string, receivedAt time.Time) {
 	if msg == nil && errText == "" {
 		return
 	}
 	if g == nil {
 		if msg != nil {
-			cache.Observe(name, msg, "resolved")
+			cache.ObserveAt(name, msg, "resolved", receivedAt)
 			return
 		}
-		cache.SetError(name, errText)
+		cache.SetErrorAt(name, errText, receivedAt)
 		return
 	}
 	d.mu.Lock()
@@ -219,10 +230,10 @@ func (d *Daemon) commitDomain(g *domainGeneration, cache *domaincache.Cache, nam
 		return
 	}
 	if msg != nil {
-		cache.Observe(name, msg, "resolved")
+		cache.ObserveAt(name, msg, "resolved", receivedAt)
 		return
 	}
-	cache.SetError(name, errText)
+	cache.SetErrorAt(name, errText, receivedAt)
 }
 
 // domainState reads the applied configuration and its generation under the
@@ -291,8 +302,8 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 				<-d.domainSlots
 				d.wakeDomains()
 			}()
-			msg, errText := queryDomain(ctx, resolver, name)
-			d.commitDomain(commitGen, cache, name, msg, errText)
+			msg, errText, receivedAt := queryDomain(ctx, resolver, name)
+			d.commitDomain(commitGen, cache, name, msg, errText, receivedAt)
 		}(name)
 	}
 	wg.Wait()
@@ -307,9 +318,10 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 	return d.Domains(), nil
 }
 
-// runDomains flushes expirations and dispatches each due name into a free resolver
-// slot. It wakes at the next renewal deadline instead of waiting for a slow batch,
-// so one stuck query cannot hold back another name that becomes due.
+// runDomains renews due names in free resolver slots and rebuilds the DNS rule
+// sets at a fixed cadence. Completions wake the loop so a freed slot is reused
+// at once, but only the cadence triggers the expensive cache and configuration
+// rebuild, and no scan runs while every slot is busy.
 func (d *Daemon) runDomains(ctx context.Context) {
 	var wg sync.WaitGroup
 	var resolver *dnsfront.Server
@@ -323,6 +335,8 @@ func (d *Daemon) runDomains(ctx context.Context) {
 	inflight := map[string]bool{}
 	retriesInFlight := 0
 	done := make(chan string, cap(d.domainSlots))
+	var nextFlush time.Time
+	var lastProbe time.Time
 	wait := time.Duration(0)
 	for {
 		select {
@@ -349,9 +363,13 @@ func (d *Daemon) runDomains(ctx context.Context) {
 			}
 		}
 
-		d.flushDomains()
+		now := time.Now()
+		if !now.Before(nextFlush) {
+			d.flushDomains()
+			nextFlush = time.Now().Add(domainFlushInterval)
+		}
+		wait = time.Until(nextFlush)
 		cfg, gen := d.domainState()
-		wait = time.Second
 		if cfg == nil {
 			continue
 		}
@@ -364,19 +382,36 @@ func (d *Daemon) runDomains(ctx context.Context) {
 			resolver = dnsfront.New(dnsCfg)
 			generation = gen
 		}
+		free := cap(d.domainSlots) - len(d.domainSlots)
+		if free == 0 {
+			// The completion channel wakes this loop when a slot frees, so a
+			// full wave never scans the cache and configuration in vain.
+			continue
+		}
 		records := d.domainRecords()
 		existing := make(map[string]domaincache.Record, len(records))
 		for _, r := range records {
 			existing[r.Name] = r
 		}
-		now := time.Now()
+		now = time.Now()
 		names := refreshDomainNames(cfg, records, now)
 		queue := domainRefreshQueue(names, existing, inflight, now)
-		for _, name := range pickDomainRefreshes(queue, existing, cap(d.domainSlots)-len(d.domainSlots), retriesInFlight > 0) {
+		var picked []string
+		probed := false
+		// Only names the scheduler can renew compete for the cache limit.
+		if len(names) > domaincache.MaxRecords && d.domains.Size() >= domaincache.MaxRecords {
+			picked, probed = pickSaturatedRefreshes(queue, existing, free, retriesInFlight > 0, now.Sub(lastProbe) >= domainProbeInterval)
+		} else {
+			picked = pickDomainRefreshes(queue, existing, free, retriesInFlight > 0)
+		}
+		for _, name := range picked {
 			select {
 			case d.domainSlots <- struct{}{}:
 			default:
 				continue
+			}
+			if probed && name == picked[len(picked)-1] {
+				lastProbe = now
 			}
 			qctx, cancel := d.domainQueryContext(ctx, gen)
 			inflight[name] = domainRefreshRetry(existing[name])
@@ -394,8 +429,8 @@ func (d *Daemon) runDomains(ctx context.Context) {
 					case <-ctx.Done():
 					}
 				}()
-				msg, errText := queryDomain(qctx, resolver, name)
-				d.commitDomain(gen, d.domains, name, msg, errText)
+				msg, errText, receivedAt := queryDomain(qctx, resolver, name)
+				d.commitDomain(gen, d.domains, name, msg, errText, receivedAt)
 			}(name, resolver, gen, qctx, cancel)
 		}
 		for _, name := range names {
@@ -407,6 +442,31 @@ func (d *Daemon) runDomains(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// pickSaturatedRefreshes fills free slots with retained renewals first, then
+// admits at most one missing name when the probe interval has elapsed. A full
+// cache therefore keeps renewing what it admitted and cannot cycle evicted
+// names on every completion; a configuration change still warms one new name
+// per probe interval. Missing names otherwise enter through device
+// observations or an explicit RefreshDomains call.
+func pickSaturatedRefreshes(due []string, existing map[string]domaincache.Record, free int, retryRunning, probeDue bool) ([]string, bool) {
+	retained := make([]string, 0, len(due))
+	for _, name := range due {
+		if _, ok := existing[name]; ok {
+			retained = append(retained, name)
+		}
+	}
+	picked := pickDomainRefreshes(retained, existing, free, retryRunning)
+	if !probeDue || len(picked) >= free {
+		return picked, false
+	}
+	for _, name := range due {
+		if _, ok := existing[name]; !ok {
+			return append(picked, name), true
+		}
+	}
+	return picked, false
 }
 
 // domainRefreshQueue orders due renewals by expiry, ahead of ordinary retries.

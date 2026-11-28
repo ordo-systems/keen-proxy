@@ -64,7 +64,7 @@ const indexedRecords = computed(() => {
   }
   return visibleRows.value.map(row => row.name ? records.get(row.name) ?? [] : [])
 })
-const recordDetails = useDomainRecordDetails(() => indexedRecords.value)
+const recordDetails = useDomainRecordDetails(() => indexedRecords.value, () => props.preview ? 'preview' : 'live')
 const rows = computed(() => visibleRows.value.map((row, index) => ({
   ...row,
   details: recordDetails.details.value[index] ?? [],

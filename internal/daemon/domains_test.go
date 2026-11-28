@@ -380,3 +380,183 @@ func TestDomainResolutionInFlightCancellation(t *testing.T) {
 		t.Fatal("resolution slots leaked")
 	}
 }
+
+func TestCommitDomainStartsTTLAtReceipt(t *testing.T) {
+	var clock atomic.Int64
+	now := func() time.Time { return time.Unix(0, clock.Load()) }
+	base := time.Unix(1000, 0)
+	cache := domaincache.New(now)
+	d := New(Options{RuleSetDir: t.TempDir()})
+	d.resetDomainGeneration()
+	g := d.domainGeneration.Load()
+	defer g.cancel()
+	answer := func(ttl uint32) *dns.Msg {
+		rr, _ := dns.NewRR(fmt.Sprintf("slow.test. %d IN A 203.0.113.9", ttl))
+		m := new(dns.Msg)
+		m.Answer = []dns.RR{rr}
+		return m
+	}
+	for _, tc := range []struct {
+		name    string
+		ttl     uint32
+		elapsed time.Duration
+		live    bool
+	}{
+		{"reply expired behind the lock", 1, 2 * time.Second, false},
+		{"reply still live behind the lock", 30, 2 * time.Second, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clock.Store(base.UnixNano())
+			received := now()
+			d.mu.Lock()
+			done := make(chan struct{})
+			go func() {
+				d.commitDomain(g, cache, "slow.test", answer(tc.ttl), "", received)
+				close(done)
+			}()
+			clock.Store(base.Add(tc.elapsed).UnixNano())
+			d.mu.Unlock()
+			<-done
+			records := cache.Snapshot([]string{"slow.test"})
+			if len(records) != 1 {
+				t.Fatalf("records = %d, want one attempt", len(records))
+			}
+			r := records[0]
+			if got := r.AnswerExpiresAt.Sub(received); got != time.Duration(tc.ttl)*time.Second {
+				t.Fatalf("answer expiry starts %v after receipt, want %v from the wire", got, time.Duration(tc.ttl)*time.Second)
+			}
+			if !tc.live {
+				if len(r.Addresses) != 0 {
+					t.Fatalf("published %d addresses after the reply expired behind the lock", len(r.Addresses))
+				}
+				return
+			}
+			if len(r.Addresses) != 1 || r.Addresses[0].ExpiresAt.Sub(received) != time.Duration(tc.ttl)*time.Second {
+				t.Fatalf("addresses = %+v, want one with the receipt-based expiry", r.Addresses)
+			}
+		})
+	}
+}
+
+func TestPickSaturatedRefreshes(t *testing.T) {
+	existing := map[string]domaincache.Record{"kept.test": {HadAddresses: true, RenewAt: time.Unix(999, 0)}}
+	due := []string{"kept.test", "new.test", "other.test"}
+	for _, tc := range []struct {
+		name      string
+		free      int
+		probeDue  bool
+		want      []string
+		wantProbe bool
+	}{
+		{"retained renewal keeps the last slot", 1, false, []string{"kept.test"}, false},
+		{"retained renewal beats a due probe", 1, true, []string{"kept.test"}, false},
+		{"freed slot admits one unknown", 2, true, []string{"kept.test", "new.test"}, true},
+		{"unknowns stay out while the probe is gated", 2, false, []string{"kept.test"}, false},
+		{"only one unknown per probe", 4, true, []string{"kept.test", "new.test"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			picked, probed := pickSaturatedRefreshes(due, existing, tc.free, false, tc.probeDue)
+			if !slices.Equal(picked, tc.want) || probed != tc.wantProbe {
+				t.Fatalf("picked = %v, probed = %v, want %v, %v", picked, probed, tc.want, tc.wantProbe)
+			}
+		})
+	}
+}
+
+func TestDomainSchedulerPacesAdmissionWhenCacheFull(t *testing.T) {
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	var probeQueries, renewalQueries atomic.Int32
+	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		name := domaincache.Normalize(req.Question[0].Name)
+		if name == "zzz-probe.test" {
+			probeQueries.Add(1)
+		} else {
+			renewalQueries.Add(1)
+		}
+		resp := new(dns.Msg).SetReply(req)
+		rr, _ := dns.NewRR(name + ". 300 IN A 203.0.113.9")
+		resp.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = server.ActivateAndServe() }()
+	defer server.Shutdown()
+
+	// More configured names than the cache retains, all answered with a
+	// healthy TTL by a fast local resolver.
+	names := make([]string, 0, domaincache.MaxRecords+1)
+	for i := 0; i < domaincache.MaxRecords; i++ {
+		names = append(names, fmt.Sprintf("n%04d.example.test", i))
+	}
+	names = append(names, "zzz-probe.test")
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: names}}}
+	cfg.DNS.Upstreams = []string{"udp://" + socket.LocalAddr().String()}
+	cfg.DNS.Fallback = ""
+	d.live.Store(cfg)
+	// This test covers scheduler admission, so rule-set writes stay disabled;
+	// rebuilding 4097 entries against 4096 records would only dominate it.
+	answer := func(name string, ttl uint32) *dns.Msg {
+		rr, _ := dns.NewRR(fmt.Sprintf("%s. %d IN A 203.0.113.9", name, ttl))
+		m := new(dns.Msg)
+		m.Answer = []dns.RR{rr}
+		return m
+	}
+	for _, name := range names[:domaincache.MaxRecords] {
+		d.domains.Observe(name, answer(name, 300), "resolved")
+	}
+	// A retained short-TTL name must keep renewing even while admission of
+	// unknown names is paced.
+	d.domains.Observe(names[0], answer(names[0], 1), "resolved")
+	if d.domains.Size() != domaincache.MaxRecords {
+		t.Fatalf("seeded cache size = %d", d.domains.Size())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	go d.runDomains(ctx)
+	deadline := start.Add(3 * time.Second)
+	for time.Now().Before(deadline) && (probeQueries.Load() == 0 || renewalQueries.Load() == 0) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if got := probeQueries.Load(); got != 1 {
+		t.Fatalf("saturated cache probed %d unknown names, want exactly one", got)
+	}
+	if renewalQueries.Load() == 0 {
+		t.Fatal("retained short-TTL name was not renewed while the cache was full")
+	}
+	// Completing the probe must not start an evict/resolve loop for the
+	// configured names that do not fit in the cache.
+	time.Sleep(300 * time.Millisecond)
+	if got := probeQueries.Load(); got != 1 {
+		t.Fatalf("saturated cache probed %d unknown names, want one", got)
+	}
+	if got := renewalQueries.Load(); got > 1 {
+		t.Fatalf("retained name renewed %d times, want one", got)
+	}
+	if got := d.domains.Size(); got != domaincache.MaxRecords {
+		t.Fatalf("cache size = %d after paced admission, want %d", got, domaincache.MaxRecords)
+	}
+
+	// The cached children still match the new suffix but were never observed:
+	// only the two explicitly configured names should compete for renewals.
+	newNames := []string{"example.test", "other.test"}
+	newCfg := &model.Config{Groups: []model.Group{{Name: "new", Target: "direct", Entries: newNames}}}
+	newCfg.DNS = cfg.DNS
+	d.mu.Lock()
+	d.live.Store(newCfg)
+	d.resetDomainGeneration()
+	d.mu.Unlock()
+	d.wakeDomains()
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); {
+		if records := d.domains.Snapshot(newNames); len(records) == 2 &&
+			len(records[0].Addresses) == 1 && len(records[1].Addresses) == 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("new configuration did not warm both names: %+v", d.domains.Snapshot(newNames))
+}

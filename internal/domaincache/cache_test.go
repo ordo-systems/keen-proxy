@@ -56,10 +56,10 @@ func TestLimitsAndEviction(t *testing.T) {
 	if len(c.Snapshot(nil)[0].Addresses) != 32 || !c.Snapshot(nil)[0].Limited {
 		t.Fatal("address limit")
 	}
-	for i := 0; i < 4100; i++ {
+	for i := range MaxRecords + 4 {
 		c.SetError(fmt.Sprintf("%d.example.com", i), "timeout")
 	}
-	if len(c.Snapshot(nil)) != 4096 || !c.Limited() {
+	if len(c.Snapshot(nil)) != MaxRecords || c.Size() != MaxRecords || !c.Limited() {
 		t.Fatal("name limit")
 	}
 }
@@ -248,6 +248,153 @@ func TestUnionBoundKeepsClientAddresses(t *testing.T) {
 		if _, ok := addressExpiry(r, ip); !ok {
 			t.Fatalf("client address %s lost to the bound: %+v", ip, r)
 		}
+	}
+}
+
+func TestObserveAtCommitUsesReceiptExpiry(t *testing.T) {
+	received := time.Unix(10000, 0)
+	now := received
+	c := New(func() time.Time { return now })
+	now = received.Add(2 * time.Second)
+	c.ObserveAt("example.com", answer("example.com. 4 IN A 203.0.113.1"), "resolved", received)
+	r := c.Snapshot(nil)[0]
+	if exp, ok := addressExpiry(r, "203.0.113.1"); !ok || !exp.Equal(received.Add(4*time.Second)) {
+		t.Fatalf("expiry did not start at receipt: %+v", r)
+	}
+	if !r.RenewAt.Equal(received.Add(2 * time.Second)) {
+		t.Fatalf("renewal did not start at receipt: %v", r.RenewAt)
+	}
+}
+
+func TestObserveAtDropsReplyExpiredBeforeCommit(t *testing.T) {
+	received := time.Unix(11000, 0)
+	now := received
+	c := New(func() time.Time { return now })
+	now = received.Add(2 * time.Second)
+	c.ObserveAt("example.com", answer("example.com. 1 IN A 203.0.113.1"), "observed", received)
+	r := c.Snapshot(nil)[0]
+	if len(r.Addresses) != 0 {
+		t.Fatalf("expired reply was published: %+v", r)
+	}
+	if !r.HadAddresses || !r.RenewAt.Equal(received.Add(500*time.Millisecond)) || !r.AnswerExpiresAt.Equal(received.Add(time.Second)) {
+		t.Fatalf("expired reply metadata lost: %+v", r)
+	}
+}
+
+func TestLateResultDoesNotReplaceNewerAnswer(t *testing.T) {
+	older := time.Unix(12000, 0)
+	newer := older.Add(2 * time.Second)
+	c := New(func() time.Time { return newer })
+	c.ObserveAt("example.com", answer("example.com. 30 IN A 203.0.113.2"), "resolved", newer)
+	c.ObserveAt("example.com", answer("example.com. 1 IN A 203.0.113.1"), "resolved", older)
+	c.SetErrorAt("example.com", "timeout", older.Add(time.Second))
+	r := c.Snapshot(nil)[0]
+	if r.Error != "" || !r.AttemptedAt.Equal(newer) || len(r.Addresses) != 1 || r.Addresses[0].IP != "203.0.113.2" {
+		t.Fatalf("late result replaced the newer answer: %+v", r)
+	}
+}
+
+func TestLateClientObservationRetainsAddressWithoutReplacingNewerAnswer(t *testing.T) {
+	older := time.Unix(12500, 0)
+	newer := older.Add(2 * time.Second)
+	c := New(func() time.Time { return newer })
+	c.ObserveAt("example.com", answer("example.com. 30 IN A 203.0.113.2"), "resolved", newer)
+	c.ObserveAt("example.com", answer("example.com. 10 IN A 203.0.113.1"), "observed", older)
+	r := c.Snapshot(nil)[0]
+	expiry, ok := addressExpiry(r, "203.0.113.1")
+	if len(r.Addresses) != 2 || !ok || !expiry.Equal(older.Add(10*time.Second)) ||
+		!r.ObservedAt.Equal(older) || !r.CheckedAt.Equal(newer) || !r.RenewAt.Equal(newer.Add(25*time.Second)) {
+		t.Fatalf("late client observation lost an address or replaced newer metadata: %+v", r)
+	}
+}
+
+func TestLateSuccessRetainsAddressAlongsideNewerError(t *testing.T) {
+	received := time.Unix(13000, 0)
+	failedAt := received.Add(time.Second)
+	c := New(func() time.Time { return failedAt })
+	c.SetErrorAt("example.com", "timeout", failedAt)
+	c.ObserveAt("example.com", answer("example.com. 30 IN A 203.0.113.2"), "resolved", received)
+	r := c.Snapshot(nil)[0]
+	expiry, ok := addressExpiry(r, "203.0.113.2")
+	if r.Error != "timeout" || !r.AttemptedAt.Equal(failedAt) || !r.CheckedAt.Equal(received) ||
+		!ok || !expiry.Equal(received.Add(30*time.Second)) {
+		t.Fatalf("out-of-order result lost the live address or latest attempt: %+v", r)
+	}
+}
+
+func TestDiscardedAddressDoesNotDriveRenewal(t *testing.T) {
+	now := time.Unix(14000, 0)
+	c := New(func() time.Time { return now })
+	lines := make([]string, 0, maxAddresses+1)
+	for i := 1; i <= maxAddresses; i++ {
+		lines = append(lines, fmt.Sprintf("example.com. 300 IN A 198.51.100.%d", i))
+	}
+	lines = append(lines, "example.com. 1 IN A 203.0.113.1")
+	c.Observe("example.com", answer(lines...), "resolved")
+	r := c.Snapshot(nil)[0]
+	if !r.Limited || len(r.Addresses) != maxAddresses || !r.RenewAt.Equal(now.Add(295*time.Second)) {
+		t.Fatalf("address outside the cap affected the renewal: %+v", r)
+	}
+}
+
+func TestNewAnswerKeepsClientAddressFromFreedOverflowSlot(t *testing.T) {
+	now := time.Unix(15000, 0)
+	c := New(func() time.Time { return now })
+	lines := make([]string, 0, maxAddresses)
+	for i := 1; i <= maxAddresses; i++ {
+		lines = append(lines, fmt.Sprintf("example.com. 4 IN A 198.51.100.%d", i))
+	}
+	c.Observe("example.com", answer(lines...), "observed")
+	now = now.Add(2 * time.Second)
+	c.Observe("example.com", answer("example.com. 30 IN A 203.0.113.1"), "observed")
+	wantExpiry := now.Add(30 * time.Second)
+	now = now.Add(2 * time.Second)
+	c.Observe("example.com", answer("example.com. 60 IN A 203.0.113.2"), "resolved")
+	r := c.Snapshot(nil)[0]
+	if expiry, ok := addressExpiry(r, "203.0.113.1"); !ok || !expiry.Equal(wantExpiry) {
+		t.Fatalf("new answer lost the client address from the freed slot: %+v", r)
+	}
+}
+
+func TestLatestAnswerFillsSlotsAfterPreservedExpiry(t *testing.T) {
+	start := time.Unix(20000, 0)
+	now := start
+	c := New(func() time.Time { return now })
+	full := answer()
+	for i := 1; i <= maxAddresses; i++ {
+		rr, err := dns.NewRR(fmt.Sprintf("example.com. 4 IN A 198.51.100.%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		full.Answer = append(full.Answer, rr)
+	}
+	c.ObserveAt("example.com", full, "observed", start)
+	now = start.Add(2 * time.Second)
+	c.ObserveAt("example.com", answer("example.com. 300 IN A 203.0.113.1"), "resolved", now)
+	r := c.Snapshot(nil)[0]
+	if len(r.Addresses) != maxAddresses || !r.Limited {
+		t.Fatalf("preserved set did not fill the bound: %+v", r)
+	}
+	if _, ok := addressExpiry(r, "203.0.113.1"); ok {
+		t.Fatalf("new answer exceeded the routing bound: %+v", r)
+	}
+	if exp, _ := addressExpiry(r, "198.51.100.1"); !exp.Equal(start.Add(4 * time.Second)) {
+		t.Fatalf("client expiry moved: %v", exp)
+	}
+	now = start.Add(4 * time.Second)
+	r = c.Snapshot(nil)[0]
+	if len(r.Addresses) != 1 {
+		t.Fatalf("freed slots not filled from the latest answer: %+v", r)
+	}
+	if !r.HadAddresses || !r.RenewAt.Equal(start.Add(297*time.Second)) {
+		t.Fatalf("current-answer metadata lost: %+v", r)
+	}
+	if exp, ok := addressExpiry(r, "203.0.113.1"); !ok || !exp.Equal(start.Add(302*time.Second)) {
+		t.Fatalf("backed address expiry wrong: %+v", r)
+	}
+	now = start.Add(302 * time.Second)
+	if len(c.Snapshot(nil)[0].Addresses) != 0 {
+		t.Fatal("backed address outlived its answer")
 	}
 }
 

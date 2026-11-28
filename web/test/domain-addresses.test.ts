@@ -82,3 +82,37 @@ test('a legacy pruned record distinguishes remembered expiry from an explicit em
   await nextTick()
   assert.equal(state(), 'noUsableIPv4')
 })
+
+test('a failed preview never inherits expiry from live or earlier preview answers', async (t) => {
+  const start = Date.parse('2026-11-29T12:00:00Z')
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start })
+  const at = (offset: number) => new Date(start + offset).toISOString()
+  const name = 'switch.example.com'
+  const snapshot = shallowRef<DomainRecord[][]>([[{
+    name, checked_at: at(0), attempted_at: at(0), source: 'observed',
+    addresses: [{ ip: '192.0.2.9', expires_at: at(1000) }],
+  }]])
+  const source = shallowRef<'live' | 'preview'>('live')
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const details = scope.run(() => useDomainRecordDetails(() => snapshot.value, () => source.value))!
+  const state = () => details.details.value[0]![0]!.state
+  assert.equal(state(), 'active')
+  // The same name's first preview lookup fails, so the isolated answer never succeeded.
+  snapshot.value = [[{ name, checked_at: '0001-01-01T00:00:00Z', attempted_at: at(500), source: 'preview', error: 'NXDOMAIN', addresses: [] }]]
+  source.value = 'preview'
+  await nextTick()
+  assert.equal(state(), 'empty')
+  // A preview success is remembered, but a later failed answer still has no successful answer.
+  snapshot.value = [[{ name, checked_at: at(600), attempted_at: at(600), source: 'preview', addresses: [{ ip: '192.0.2.10', expires_at: at(2000) }] }]]
+  await nextTick()
+  assert.equal(state(), 'active')
+  snapshot.value = [[{ name, checked_at: '0001-01-01T00:00:00Z', attempted_at: at(900), source: 'preview', error: 'SERVFAIL', addresses: [] }]]
+  await nextTick()
+  assert.equal(state(), 'empty')
+  // Live history stayed scoped and still expires a legacy pruned applied answer.
+  snapshot.value = [[{ name, checked_at: at(0), attempted_at: at(0), source: 'observed', addresses: [] }]]
+  source.value = 'live'
+  await nextTick()
+  assert.equal(state(), 'expired')
+})

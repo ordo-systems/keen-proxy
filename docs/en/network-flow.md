@@ -50,6 +50,8 @@ Try the synthetic hook, timer and failure examples in the [browser demo](browser
 
 Each name has its own background renewal deadline, taken from its most recent successful answer. Names are queried in deadline order, and a free resolver slot takes a newly due name even while a slower query is still running. A failed or empty answer is retried no sooner than 30 seconds later, and a retry keeps one slot when continuously expiring names fill the rest. Addresses retained from earlier client answers still route traffic, but they do not drive the refresh schedule.
 
+TTLs run from when KeenProxy receives the DNS reply. If retained client addresses fill the per-name limit, still-valid addresses from the latest answer can fill slots as they free up, without another DNS query. Under cache pressure from active names, background refresh prioritizes cached names and looks up at most one uncached name every 30 seconds. Entries left over from a previous configuration do not delay new names that fit. Client observations and manual refreshes can still add names.
+
 The next application connection carries its own destination IP and port. It may expose a hostname in an unencrypted HTTP Host header or TLS SNI. KeenProxy uses that name for matching while preserving the original destination. The DNS-derived IP rules are eligible only when the connection has **no readable hostname**. If a name is visible but matches no domain rule, KeenProxy does not retry domain matching by IP from DNS. Shared CDN addresses, stale answers, and resolvers invisible to the frontend make address inference imperfect.
 
 ## How the routing engine chooses the exit

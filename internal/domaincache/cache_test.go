@@ -1,6 +1,7 @@
 package domaincache
 
 import (
+	"encoding/json"
 	"fmt"
 	"github.com/miekg/dns"
 	"sync"
@@ -99,5 +100,189 @@ func TestServiceRefreshDoesNotCountAsObservation(t *testing.T) {
 	r := c.Snapshot(nil)[0]
 	if !r.ObservedAt.Equal(observed) || !r.CheckedAt.Equal(now) {
 		t.Fatal(r)
+	}
+}
+
+func addressExpiry(r Record, ip string) (time.Time, bool) {
+	for _, a := range r.Addresses {
+		if a.IP == ip {
+			return a.ExpiresAt, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func TestRefreshPreservesClientAddressUntilExpiry(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	c.Observe("example.com", answer("example.com. 4 IN A 203.0.113.9"), "observed")
+	now = now.Add(2 * time.Second)
+	c.Observe("example.com", answer("example.com. 4 IN A 203.0.113.10"), "resolved")
+	r := c.Snapshot(nil)[0]
+	if len(r.Addresses) != 2 {
+		t.Fatalf("refresh dropped a live client address: %+v", r)
+	}
+	if exp, ok := addressExpiry(r, "203.0.113.9"); !ok || !exp.Equal(time.Unix(1004, 0)) {
+		t.Fatalf("client address expiry changed: %+v", r)
+	}
+	if exp, ok := addressExpiry(r, "203.0.113.10"); !ok || !exp.Equal(time.Unix(1006, 0)) {
+		t.Fatalf("fresh address expiry wrong: %+v", r)
+	}
+	if !r.RenewAt.Equal(time.Unix(1004, 0)) {
+		t.Fatalf("renewal should follow the latest answer: %+v", r)
+	}
+	now = time.Unix(1004, 0)
+	r = c.Snapshot(nil)[0]
+	if _, ok := addressExpiry(r, "203.0.113.9"); ok {
+		t.Fatalf("client address outlived its original TTL: %+v", r)
+	}
+	if _, ok := addressExpiry(r, "203.0.113.10"); !ok {
+		t.Fatalf("fresh address dropped early: %+v", r)
+	}
+}
+
+func TestRepeatedServiceAnswerDoesNotExtendClientPreservation(t *testing.T) {
+	now := time.Unix(8000, 0)
+	c := New(func() time.Time { return now })
+	c.Observe("example.com", answer("example.com. 4 IN A 203.0.113.9"), "observed")
+	now = now.Add(2 * time.Second)
+	c.Observe("example.com", answer("example.com. 58 IN A 203.0.113.9"), "resolved")
+	if exp, _ := addressExpiry(c.Snapshot(nil)[0], "203.0.113.9"); !exp.Equal(time.Unix(8060, 0)) {
+		t.Fatalf("current answer should render its own expiry, got %v", exp)
+	}
+	now = now.Add(time.Second)
+	c.Observe("example.com", answer("example.com. 60 IN A 203.0.113.10"), "resolved")
+	r := c.Snapshot(nil)[0]
+	if exp, ok := addressExpiry(r, "203.0.113.9"); !ok || !exp.Equal(time.Unix(8004, 0)) {
+		t.Fatalf("preserved client address kept an extended expiry: %+v", r)
+	}
+	now = time.Unix(8004, 0)
+	if _, ok := addressExpiry(c.Snapshot(nil)[0], "203.0.113.9"); ok {
+		t.Fatal("client address outlived its original observation")
+	}
+}
+
+func TestClientAnswerPreservesLiveClientAddress(t *testing.T) {
+	now := time.Unix(9000, 0)
+	c := New(func() time.Time { return now })
+	c.Observe("example.com", answer("example.com. 4 IN A 203.0.113.9"), "observed")
+	now = now.Add(2 * time.Second)
+	c.Observe("example.com", answer("example.com. 4 IN A 203.0.113.10"), "observed")
+	r := c.Snapshot(nil)[0]
+	if len(r.Addresses) != 2 {
+		t.Fatalf("client observation dropped a live client address: %+v", r)
+	}
+	if exp, _ := addressExpiry(r, "203.0.113.9"); !exp.Equal(time.Unix(9004, 0)) {
+		t.Fatalf("client address expiry changed: %v", exp)
+	}
+	now = time.Unix(9004, 0)
+	if _, ok := addressExpiry(c.Snapshot(nil)[0], "203.0.113.9"); ok {
+		t.Fatal("client address outlived its original observation")
+	}
+}
+
+func TestEmptyRefreshRetainsClientAddress(t *testing.T) {
+	now := time.Unix(2000, 0)
+	c := New(func() time.Time { return now })
+	c.Observe("example.com", answer("example.com. 8 IN A 203.0.113.9"), "observed")
+	now = now.Add(3 * time.Second)
+	c.Observe("example.com", answer(), "resolved")
+	r := c.Snapshot(nil)[0]
+	if len(r.Addresses) != 1 || r.HadAddresses || !r.RenewAt.IsZero() {
+		t.Fatalf("empty answer state: %+v", r)
+	}
+	if exp, ok := addressExpiry(r, "203.0.113.9"); !ok || !exp.Equal(time.Unix(2008, 0)) {
+		t.Fatalf("client address not retained: %+v", r)
+	}
+	c.SetError("example.com", "timeout")
+	r = c.Snapshot(nil)[0]
+	if len(r.Addresses) != 1 || r.Error != "timeout" || r.HadAddresses {
+		t.Fatalf("error dropped the retained address: %+v", r)
+	}
+	now = time.Unix(2008, 0)
+	if len(c.Snapshot(nil)[0].Addresses) != 0 {
+		t.Fatal("retained address outlived its original TTL")
+	}
+}
+
+func TestRenewAtIgnoresPreservedAddress(t *testing.T) {
+	now := time.Unix(4000, 0)
+	c := New(func() time.Time { return now })
+	c.Observe("example.com", answer("example.com. 4 IN A 203.0.113.9"), "observed")
+	now = now.Add(2 * time.Second)
+	c.Observe("example.com", answer("example.com. 300 IN A 203.0.113.10"), "resolved")
+	r := c.Snapshot(nil)[0]
+	if len(r.Addresses) != 2 {
+		t.Fatalf("union missing: %+v", r)
+	}
+	if want := now.Add(295 * time.Second); !r.RenewAt.Equal(want) {
+		t.Fatalf("preserved address drove renewal: want %v got %v", want, r.RenewAt)
+	}
+}
+
+func TestRenewAtUsesShortestMixedTTL(t *testing.T) {
+	now := time.Unix(5000, 0)
+	c := New(func() time.Time { return now })
+	c.Observe("example.com", answer("example.com. 4 IN A 203.0.113.1", "example.com. 300 IN A 203.0.113.2"), "observed")
+	if got, want := c.Snapshot(nil)[0].RenewAt, now.Add(2*time.Second); !got.Equal(want) {
+		t.Fatalf("want %v got %v", want, got)
+	}
+}
+
+func TestUnionBoundKeepsClientAddresses(t *testing.T) {
+	now := time.Unix(6000, 0)
+	c := New(func() time.Time { return now })
+	c.Observe("example.com", answer("example.com. 60 IN A 203.0.113.1", "example.com. 60 IN A 203.0.113.2"), "observed")
+	m := answer()
+	for i := 10; i < 41; i++ {
+		r, _ := dns.NewRR(fmt.Sprintf("example.com. 60 IN A 203.0.113.%d", i))
+		m.Answer = append(m.Answer, r)
+	}
+	now = now.Add(time.Second)
+	c.Observe("example.com", m, "resolved")
+	r := c.Snapshot(nil)[0]
+	if len(r.Addresses) != maxAddresses || !r.Limited {
+		t.Fatalf("union bound not enforced: %d %v", len(r.Addresses), r.Limited)
+	}
+	for _, ip := range []string{"203.0.113.1", "203.0.113.2"} {
+		if _, ok := addressExpiry(r, ip); !ok {
+			t.Fatalf("client address %s lost to the bound: %+v", ip, r)
+		}
+	}
+}
+
+func TestJSONDistinguishesEmptyFromNeverResolved(t *testing.T) {
+	now := time.Unix(7000, 0)
+	c := New(func() time.Time { return now })
+	c.SetError("never.test", "timeout")
+	c.Observe("empty.test", answer(), "observed")
+	c.Observe("full.test", answer("full.test. 60 IN A 203.0.113.1"), "observed")
+	for _, r := range c.Snapshot(nil) {
+		raw, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := fields["renew_at"]; ok {
+			t.Fatalf("RenewAt leaked into JSON: %s", raw)
+		}
+		had, ok := fields["had_addresses"]
+		switch r.Name {
+		case "never.test":
+			if ok {
+				t.Fatalf("never-resolved name claimed an answer: %s", raw)
+			}
+		case "empty.test":
+			if !ok || string(had) != "false" {
+				t.Fatalf("empty answer not explicit: %s", raw)
+			}
+		case "full.test":
+			if !ok || string(had) != "true" {
+				t.Fatalf("nonempty answer missing: %s", raw)
+			}
+		}
 	}
 }

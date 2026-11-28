@@ -37,6 +37,35 @@ func (d *Daemon) observeDomain(name string, m *dns.Msg) {
 	name = domaincache.Normalize(name)
 	if cfg != nil && compile.MatchesDomain(cfg, name) {
 		d.domains.Observe(name, m, "observed")
+		if shortTTL(m) {
+			d.wakeDomains()
+		}
+	}
+}
+
+// shortTTL reports answers whose renewal lead is shorter than one scheduler scan,
+// so the next wake must use the answer's own deadline instead of a periodic check.
+func shortTTL(m *dns.Msg) bool {
+	for _, rr := range m.Answer {
+		switch rr := rr.(type) {
+		case *dns.A:
+			if rr.Hdr.Ttl <= 2 {
+				return true
+			}
+		case *dns.CNAME:
+			if rr.Hdr.Ttl <= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// wakeDomains asks the scheduler to re-evaluate without waiting for its next scan.
+func (d *Daemon) wakeDomains() {
+	select {
+	case d.domainWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -129,24 +158,94 @@ func (d *Daemon) resetDomainGeneration() {
 	}
 }
 
-// RefreshDomains resolves up to 100 names with bounded concurrency. Preview uses
-// an isolated cache; applied refreshes require names in the live configuration.
-func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview bool) (DomainStatus, error) {
-	if g := d.domainGeneration.Load(); g != nil {
-		cctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		stop := context.AfterFunc(g.ctx, cancel)
-		defer stop()
-		ctx = cctx
-	}
+const (
+	// maxDomainsPerRefresh bounds one API refresh request; the background
+	// scheduler dispatches at most one name per free resolver slot.
+	maxDomainsPerRefresh = 100
+	// domainRetryFloor spaces retries after a failed or empty answer.
+	domainRetryFloor = 30 * time.Second
+)
 
-	if len(names) == 0 || len(names) > 100 {
-		return DomainStatus{}, fmt.Errorf("between 1 and 100 domains required")
+// domainQueryContext cancels one query when its configuration generation is replaced.
+func (d *Daemon) domainQueryContext(ctx context.Context, g *domainGeneration) (context.Context, context.CancelFunc) {
+	if g == nil {
+		return ctx, func() {}
 	}
-	cfg := d.live.Load()
+	cctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(g.ctx, cancel)
+	return cctx, func() {
+		stop()
+		cancel()
+	}
+}
+
+// queryDomain performs one lookup without touching the cache. DNS failures are
+// returned for the caller to record; cancellation is not a DNS failure.
+func queryDomain(ctx context.Context, resolver *dnsfront.Server, name string) (*dns.Msg, string) {
+	q := new(dns.Msg)
+	q.SetQuestion(dns.Fqdn(name), dns.TypeA)
+	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp := resolver.ResolveRaw(qctx, q)
+	if qctx.Err() != nil {
+		if ctx.Err() != nil {
+			return nil, ""
+		}
+		return nil, "DNS: timeout"
+	}
+	if resp.Rcode != dns.RcodeSuccess || resp.Truncated {
+		return nil, "DNS: " + dns.RcodeToString[resp.Rcode]
+	}
+	return resp, ""
+}
+
+// commitDomain records an answer only while its configuration generation is
+// still current, so an in-flight lookup cannot overwrite a newer generation.
+func (d *Daemon) commitDomain(g *domainGeneration, cache *domaincache.Cache, name string, msg *dns.Msg, errText string) {
+	if msg == nil && errText == "" {
+		return
+	}
+	if g == nil {
+		if msg != nil {
+			cache.Observe(name, msg, "resolved")
+			return
+		}
+		cache.SetError(name, errText)
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.domainGeneration.Load() != g {
+		return
+	}
+	if msg != nil {
+		cache.Observe(name, msg, "resolved")
+		return
+	}
+	cache.SetError(name, errText)
+}
+
+// domainState reads the applied configuration and its generation under the
+// Apply lock, so a resolver is never paired with a different refresh lifetime.
+func (d *Daemon) domainState() (*model.Config, *domainGeneration) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.live.Load(), d.domainGeneration.Load()
+}
+
+// RefreshDomains resolves up to maxDomainsPerRefresh names with bounded
+// concurrency. Preview uses an isolated cache; applied refreshes require names
+// in the live configuration.
+func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview bool) (DomainStatus, error) {
+	if len(names) == 0 || len(names) > maxDomainsPerRefresh {
+		return DomainStatus{}, fmt.Errorf("between 1 and %d domains required", maxDomainsPerRefresh)
+	}
+	cfg, g := d.domainState()
 	if cfg == nil {
 		return DomainStatus{}, fmt.Errorf("daemon is not running")
 	}
+	ctx, cancel := d.domainQueryContext(ctx, g)
+	defer cancel()
 	matcher := compile.NewDomainMatcher(cfg)
 	clean := make([]string, 0, len(names))
 	seen := map[string]bool{}
@@ -164,8 +263,10 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 		}
 	}
 	cache := d.domains
+	commitGen := g
 	if preview {
 		cache = domaincache.New(time.Now)
+		commitGen = nil
 	}
 	dnsCfg := d.dnsConfig(cfg.DNS)
 	dnsCfg.Timeout = 3 * time.Second
@@ -186,17 +287,12 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 		wg.Add(1)
 		go func(name string) {
 			defer wg.Done()
-			defer func() { <-d.domainSlots }()
-			q := new(dns.Msg)
-			q.SetQuestion(dns.Fqdn(name), dns.TypeA)
-			qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			defer cancel()
-			resp := resolver.ResolveRaw(qctx, q)
-			if resp.Rcode != dns.RcodeSuccess || resp.Truncated {
-				cache.SetError(name, "DNS: "+dns.RcodeToString[resp.Rcode])
-				return
-			}
-			cache.Observe(name, resp, "resolved")
+			defer func() {
+				<-d.domainSlots
+				d.wakeDomains()
+			}()
+			msg, errText := queryDomain(ctx, resolver, name)
+			d.commitDomain(commitGen, cache, name, msg, errText)
 		}(name)
 	}
 	wg.Wait()
@@ -207,105 +303,203 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 		return DomainStatus{Records: cache.Snapshot(nil), Conflicts: map[string][]string{}, Application: "preview"}, nil
 	}
 	d.flushDomains()
+	d.wakeDomains()
 	return d.Domains(), nil
 }
 
-// runDomains flushes cache expiry each second and schedules nonoverlapping refresh batches.
+// runDomains flushes expirations and dispatches each due name into a free resolver
+// slot. It wakes at the next renewal deadline instead of waiting for a slow batch,
+// so one stuck query cannot hold back another name that becomes due.
 func (d *Daemon) runDomains(ctx context.Context) {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	busy := make(chan struct{}, 1)
+	var wg sync.WaitGroup
+	var resolver *dnsfront.Server
+	var generation *domainGeneration
+	defer func() {
+		wg.Wait()
+		if resolver != nil {
+			resolver.CloseIdle()
+		}
+	}()
+	inflight := map[string]bool{}
+	retriesInFlight := 0
+	done := make(chan string, cap(d.domainSlots))
+	wait := time.Duration(0)
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-d.domainWake:
+		case name := <-done:
+			if inflight[name] {
+				retriesInFlight--
+			}
+			delete(inflight, name)
+		case <-time.After(wait):
 		}
+		// Absorb completions that arrived while the previous scan was running.
+		for drained := false; !drained; {
+			select {
+			case name := <-done:
+				if inflight[name] {
+					retriesInFlight--
+				}
+				delete(inflight, name)
+			default:
+				drained = true
+			}
+		}
+
 		d.flushDomains()
-		select {
-		case busy <- struct{}{}:
-		default:
+		cfg, gen := d.domainState()
+		wait = time.Second
+		if cfg == nil {
 			continue
 		}
-		go func() {
-			defer func() { <-busy }()
-			cfg := d.live.Load()
-			if cfg == nil {
-				return
+		if resolver == nil || gen != generation {
+			if resolver != nil {
+				resolver.CloseIdle()
 			}
-			records := d.domainRecords()
-			now := time.Now()
-			names := refreshDomainNames(cfg, records, now)
-			existing := make(map[string]domaincache.Record, len(records))
-			for _, r := range records {
-				existing[r.Name] = r
+			dnsCfg := d.dnsConfig(cfg.DNS)
+			dnsCfg.Timeout = 3 * time.Second
+			resolver = dnsfront.New(dnsCfg)
+			generation = gen
+		}
+		records := d.domainRecords()
+		existing := make(map[string]domaincache.Record, len(records))
+		for _, r := range records {
+			existing[r.Name] = r
+		}
+		now := time.Now()
+		names := refreshDomainNames(cfg, records, now)
+		queue := domainRefreshQueue(names, existing, inflight, now)
+		for _, name := range pickDomainRefreshes(queue, existing, cap(d.domainSlots)-len(d.domainSlots), retriesInFlight > 0) {
+			select {
+			case d.domainSlots <- struct{}{}:
+			default:
+				continue
 			}
-			due := dueDomainRefreshes(names, existing, now)
-			if len(due) > 0 {
-				_, _ = d.RefreshDomains(ctx, due, false)
+			qctx, cancel := d.domainQueryContext(ctx, gen)
+			inflight[name] = domainRefreshRetry(existing[name])
+			if inflight[name] {
+				retriesInFlight++
 			}
-		}()
+			wg.Add(1)
+			go func(name string, resolver *dnsfront.Server, gen *domainGeneration, qctx context.Context, cancel context.CancelFunc) {
+				defer wg.Done()
+				defer cancel()
+				defer func() {
+					<-d.domainSlots
+					select {
+					case done <- name:
+					case <-ctx.Done():
+					}
+				}()
+				msg, errText := queryDomain(qctx, resolver, name)
+				d.commitDomain(gen, d.domains, name, msg, errText)
+			}(name, resolver, gen, qctx, cancel)
+		}
+		for _, name := range names {
+			if _, busy := inflight[name]; busy {
+				continue
+			}
+			if at := domainRefreshAt(existing[name]); at.After(now) {
+				wait = min(wait, at.Sub(now))
+			}
+		}
 	}
 }
 
-// Order live records by the expiry of their last usable address. Keep one
-// retry slot in a full batch so continuously due records cannot starve retries.
-func dueDomainRefreshes(names []string, existing map[string]domaincache.Record, now time.Time) []string {
-	const batchSize = 100
-	var due []string
+// domainRefreshQueue orders due renewals by expiry, ahead of ordinary retries.
+func domainRefreshQueue(names []string, existing map[string]domaincache.Record, inflight map[string]bool, now time.Time) []string {
+	type dueName struct {
+		name  string
+		at    time.Time
+		retry bool
+	}
+	due := make([]dueName, 0, len(names))
 	for _, name := range names {
-		if domainRefreshDue(existing[name], now) {
-			due = append(due, name)
+		if _, busy := inflight[name]; busy {
+			continue
 		}
+		r := existing[name]
+		if !domainRefreshDue(r, now) {
+			continue
+		}
+		retry := domainRefreshRetry(r)
+		at := r.AnswerExpiresAt
+		if retry {
+			at = domainRefreshAt(r)
+		}
+		if at.IsZero() {
+			at = now // no attempt history: due, but without historical priority
+		}
+		due = append(due, dueName{name: name, at: at, retry: retry})
 	}
-	if len(due) < 2 {
-		return due
-	}
-	deadlines := make(map[string]time.Time, len(due))
-	for _, name := range due {
-		for _, address := range existing[name].Addresses {
-			if address.ExpiresAt.After(now) && address.ExpiresAt.After(deadlines[name]) {
-				deadlines[name] = address.ExpiresAt
-			}
+	sort.Slice(due, func(i, j int) bool {
+		if due[i].retry != due[j].retry {
+			return !due[i].retry
 		}
-	}
-	sort.SliceStable(due, func(i, j int) bool {
-		left, right := deadlines[due[i]], deadlines[due[j]]
-		if left.IsZero() != right.IsZero() {
-			return !left.IsZero()
+		if !due[i].at.Equal(due[j].at) {
+			return due[i].at.Before(due[j].at)
 		}
-		if !left.Equal(right) {
-			return left.Before(right)
-		}
-		return existing[due[i]].AttemptedAt.Before(existing[due[j]].AttemptedAt)
+		return due[i].name < due[j].name
 	})
-	if len(due) <= batchSize {
-		return due
+	out := make([]string, len(due))
+	for i, d := range due {
+		out[i] = d.name
 	}
-	if !deadlines[due[batchSize-1]].IsZero() {
-		for _, name := range due[batchSize:] {
-			if deadlines[name].IsZero() {
-				due[batchSize-1] = name
-				break
-			}
-		}
-	}
-	return due[:batchSize]
+	return out
 }
 
-// Refresh ahead of the last expiry without asking immediately for short TTLs.
-// A failed or non-cacheable answer must wait before the next background retry.
-func domainRefreshDue(r domaincache.Record, now time.Time) bool {
+// domainRefreshAt is when a name should be resolved again. A failed or empty
+// answer waits at least 30 seconds even while cached addresses remain routable.
+// A known positive answer uses the latest answer's renewal deadline; a missing
+// or zero deadline means the name is due now.
+func domainRefreshAt(r domaincache.Record) time.Time {
 	if r.Error != "" || !r.HadAddresses {
-		return now.Sub(r.AttemptedAt) >= 30*time.Second
+		if r.AttemptedAt.IsZero() {
+			return time.Time{}
+		}
+		return r.AttemptedAt.Add(domainRetryFloor)
 	}
-	for _, a := range r.Addresses {
-		lead := min(5*time.Second, a.ExpiresAt.Sub(r.CheckedAt)/2)
-		if now.Before(a.ExpiresAt.Add(-lead)) {
-			return false
+	return r.RenewAt
+}
+
+// domainRefreshDue reports whether a name has reached its renewal deadline.
+func domainRefreshDue(r domaincache.Record, now time.Time) bool {
+	return !now.Before(domainRefreshAt(r))
+}
+
+// pickDomainRefreshes limits a dispatch wave to free slots and keeps one slot for
+// a due retry when live records fill it, so short TTLs cannot starve error retries.
+func pickDomainRefreshes(due []string, existing map[string]domaincache.Record, free int, retryRunning bool) []string {
+	if free <= 0 || len(due) == 0 {
+		return nil
+	}
+	if free > len(due) {
+		free = len(due)
+	}
+	if retryRunning {
+		return due[:free]
+	}
+	picked := append([]string(nil), due[:free]...)
+	for _, name := range picked {
+		if domainRefreshRetry(existing[name]) {
+			return picked
 		}
 	}
-	return true
+	for _, name := range due[free:] {
+		if domainRefreshRetry(existing[name]) {
+			picked[free-1] = name
+			break
+		}
+	}
+	return picked
+}
+
+// domainRefreshRetry reports a record whose last attempt did not produce addresses.
+func domainRefreshRetry(r domaincache.Record) bool {
+	return r.Error != "" || !r.HadAddresses
 }
 
 func containsName(names []string, name string) bool {

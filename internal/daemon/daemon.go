@@ -68,6 +68,7 @@ type Daemon struct {
 	dnsInfo           DNSInfo
 	domains           *domaincache.Cache
 	domainSlots       chan struct{}
+	domainWake        chan struct{}
 	domainMu          sync.Mutex
 	domainError       string
 	domainWritten     time.Time
@@ -153,7 +154,7 @@ func New(opt Options) *Daemon {
 		opt.Journals = journal.NewSet("")
 	}
 	d := &Daemon{
-		domains: domaincache.New(time.Now), domainSlots: make(chan struct{}, 4), opt: opt, log: opt.Log, stats: stats.NewTracker(), journals: opt.Journals,
+		domains: domaincache.New(time.Now), domainSlots: make(chan struct{}, 4), domainWake: make(chan struct{}, 1), opt: opt, log: opt.Log, stats: stats.NewTracker(), journals: opt.Journals,
 		active: map[string]string{}, health: map[string]*health{}, allDown: map[string]bool{},
 	}
 	d.tproxyProbe = opt.Firewall.TProxyReadiness

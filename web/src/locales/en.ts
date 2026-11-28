@@ -173,6 +173,7 @@ const en: Messages = {
     "refreshGroup": "Refresh group IPs",
     "details": "Show IPs",
     "noUsableIPv4": "The DNS answer contained no cacheable IPv4 addresses",
+    "empty": "No current IPs",
     "waiting": "Not checked yet",
     "expired": "Cached IPs expired",
     "checked": "Checked",

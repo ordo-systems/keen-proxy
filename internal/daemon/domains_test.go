@@ -6,7 +6,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,18 +67,20 @@ func TestDomainPreviewDoesNotPopulateActiveCache(t *testing.T) {
 
 func TestDomainRefreshDue(t *testing.T) {
 	now := time.Unix(1000, 0)
-	addresses := []domaincache.Address{{IP: "203.0.113.9", ExpiresAt: now.Add(time.Minute)}}
+	live := []domaincache.Address{{IP: "203.0.113.9", ExpiresAt: now.Add(time.Minute)}}
 	for _, tc := range []struct {
 		name string
 		r    domaincache.Record
 		want bool
 	}{
-		{"recent error with address", domaincache.Record{Error: "DNS failure", HadAddresses: true, Addresses: addresses, AttemptedAt: now.Add(-29 * time.Second)}, false},
-		{"error at retry boundary", domaincache.Record{Error: "DNS failure", HadAddresses: true, Addresses: addresses, AttemptedAt: now.Add(-30 * time.Second)}, true},
+		{"recent error with live addresses", domaincache.Record{Error: "DNS failure", HadAddresses: true, Addresses: live, RenewAt: now.Add(time.Minute), AttemptedAt: now.Add(-29 * time.Second)}, false},
+		{"error retry at floor with live addresses", domaincache.Record{Error: "DNS failure", HadAddresses: true, Addresses: live, RenewAt: now.Add(time.Minute), AttemptedAt: now.Add(-30 * time.Second)}, true},
 		{"recent empty answer", domaincache.Record{AttemptedAt: now.Add(-29 * time.Second)}, false},
-		{"empty answer at retry boundary", domaincache.Record{AttemptedAt: now.Add(-30 * time.Second)}, true},
-		{"pruned expired answer", domaincache.Record{HadAddresses: true, AttemptedAt: now.Add(-time.Second)}, true},
-		{"fresh answer", domaincache.Record{HadAddresses: true, Addresses: addresses, CheckedAt: now}, false},
+		{"empty answer at floor", domaincache.Record{AttemptedAt: now.Add(-30 * time.Second)}, true},
+		{"known positive before renewal", domaincache.Record{HadAddresses: true, Addresses: live, RenewAt: now.Add(5 * time.Second)}, false},
+		{"known positive at renewal", domaincache.Record{HadAddresses: true, Addresses: live, RenewAt: now}, true},
+		{"positive without renewal metadata", domaincache.Record{HadAddresses: true, Addresses: live}, true},
+		{"never attempted", domaincache.Record{}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := domainRefreshDue(tc.r, now); got != tc.want {
@@ -86,26 +90,37 @@ func TestDomainRefreshDue(t *testing.T) {
 	}
 }
 
-func TestDueDomainRefreshesPrioritizesExpiryWithoutStarvingRetries(t *testing.T) {
+func TestDomainRefreshQueueOrdersByDeadlineAndReservesRetry(t *testing.T) {
 	now := time.Unix(1000, 0)
-	names := []string{"never.test"}
-	records := make(map[string]domaincache.Record)
-	for i := range 100 {
-		name := fmt.Sprintf("long-%d.test", i)
-		names = append(names, name)
-		records[name] = domaincache.Record{
-			HadAddresses: true, CheckedAt: now.Add(-596 * time.Second), AttemptedAt: now.Add(-596 * time.Second),
-			Addresses: []domaincache.Address{{ExpiresAt: now.Add(4 * time.Second)}},
-		}
+	live := []domaincache.Address{{IP: "203.0.113.9", ExpiresAt: now.Add(time.Minute)}}
+	existing := map[string]domaincache.Record{
+		"short.test":       {HadAddresses: true, RenewAt: now, AnswerExpiresAt: now.Add(500 * time.Millisecond)},
+		"earlier.test":     {HadAddresses: true, RenewAt: now.Add(-time.Second), AnswerExpiresAt: now.Add(4 * time.Second)},
+		"long.test":        {HadAddresses: true, RenewAt: now.Add(time.Minute)},
+		"error.test":       {Error: "DNS: SERVFAIL", HadAddresses: true, Addresses: live, RenewAt: now.Add(time.Minute), AttemptedAt: now.Add(-31 * time.Second)},
+		"empty.test":       {HadAddresses: false, AttemptedAt: now.Add(-31 * time.Second)},
+		"fresh-empty.test": {HadAddresses: false, AttemptedAt: now.Add(-10 * time.Second)},
+		"never.test":       {},
 	}
-	names = append(names, "short.test")
-	records["short.test"] = domaincache.Record{
-		HadAddresses: true, CheckedAt: now.Add(-2 * time.Second), AttemptedAt: now.Add(-2 * time.Second),
-		Addresses: []domaincache.Address{{ExpiresAt: now.Add(2 * time.Second)}},
+	names := []string{"short.test", "earlier.test", "long.test", "error.test", "empty.test", "fresh-empty.test", "never.test"}
+	queue := domainRefreshQueue(names, existing, nil, now)
+	want := []string{"short.test", "earlier.test", "empty.test", "error.test", "never.test"}
+	if !slices.Equal(queue, want) {
+		t.Fatalf("queue = %v, want %v", queue, want)
 	}
-	due := dueDomainRefreshes(names, records, now)
-	if len(due) != 100 || due[0] != "short.test" || due[99] != "never.test" {
-		t.Fatalf("want a 100-name batch with the short TTL first and a retry slot, got %v", due)
+	// Two free slots filled by live records still leave one for a due retry.
+	picked := pickDomainRefreshes(queue, existing, 2, false)
+	if wantPicked := []string{"short.test", "empty.test"}; !slices.Equal(picked, wantPicked) {
+		t.Fatalf("picked = %v, want %v", picked, wantPicked)
+	}
+	// A retry already inside the wave is not displaced.
+	picked = pickDomainRefreshes(queue, existing, 3, false)
+	if wantPicked := []string{"short.test", "earlier.test", "empty.test"}; !slices.Equal(picked, wantPicked) {
+		t.Fatalf("picked = %v, want %v", picked, wantPicked)
+	}
+	// When one slot frees up, a retry already in flight satisfies the reservation.
+	if picked := pickDomainRefreshes(queue, existing, 1, true); !slices.Equal(picked, []string{"short.test"}) {
+		t.Fatalf("picked = %v, want the shortest remaining TTL", picked)
 	}
 }
 
@@ -163,6 +178,136 @@ func TestShortDomainTTLRefreshesBeforeExpiry(t *testing.T) {
 				return
 			}
 		}
+	}
+}
+
+func TestDomainSchedulerRefreshesDueNameDuringSlowQuery(t *testing.T) {
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	var slowQueries, fastQueries atomic.Int32
+	release := make(chan struct{})
+	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		name := req.Question[0].Name
+		ttl := uint32(60)
+		if name == "slow.test." {
+			slowQueries.Add(1)
+			select {
+			case <-time.After(3 * time.Second):
+			case <-release:
+			}
+		} else {
+			fastQueries.Add(1)
+			ttl = 4
+		}
+		resp := new(dns.Msg).SetReply(req)
+		rr, _ := dns.NewRR(fmt.Sprintf("%s %d IN A 203.0.113.9", name, ttl))
+		resp.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = server.ActivateAndServe() }()
+	defer server.Shutdown()
+	defer close(release)
+
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"slow.test", "fast.test"}}}}
+	cfg.DNS.Upstreams = []string{"udp://" + socket.LocalAddr().String()}
+	cfg.DNS.Fallback = ""
+	d.live.Store(cfg)
+	d.cfg = cfg
+	seed := func(name string, ttl uint32) {
+		m := new(dns.Msg)
+		rr, _ := dns.NewRR(fmt.Sprintf("%s %d IN A 203.0.113.9", name, ttl))
+		m.Answer = []dns.RR{rr}
+		d.domains.Observe(name, m, "observed")
+	}
+	start := time.Now()
+	seed("slow.test", 2) // due after one second, answer takes longer
+	seed("fast.test", 4) // due two seconds later, answer is immediate
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+
+	deadline := start.Add(4 * time.Second)
+	for {
+		refreshed := false
+		for _, r := range d.Domains().Records {
+			if r.Name == "fast.test" && r.AttemptedAt.After(start.Add(500*time.Millisecond)) {
+				refreshed = true
+			}
+		}
+		if refreshed {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal("due name was not refreshed while the slow query was still running")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if slowQueries.Load() != 1 || fastQueries.Load() != 1 {
+		t.Fatalf("queries: slow=%d fast=%d, want one each", slowQueries.Load(), fastQueries.Load())
+	}
+}
+
+func TestDomainSchedulerRefreshesOneSecondTTLBetweenScans(t *testing.T) {
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		resp := new(dns.Msg).SetReply(req)
+		rr, _ := dns.NewRR("short.test. 1 IN A 203.0.113.9")
+		resp.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = server.ActivateAndServe() }()
+	defer server.Shutdown()
+
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"short.test"}}}}
+	cfg.DNS.Upstreams = []string{"udp://" + socket.LocalAddr().String()}
+	cfg.DNS.Fallback = ""
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	// Install the configuration and deliver the answer between periodic scans.
+	time.Sleep(700 * time.Millisecond)
+	d.mu.Lock()
+	d.cfg = cfg
+	d.live.Store(cfg)
+	d.mu.Unlock()
+	m := new(dns.Msg)
+	rr, _ := dns.NewRR("short.test. 1 IN A 203.0.113.9")
+	m.Answer = []dns.RR{rr}
+	observed := time.Now()
+	d.observeDomain("short.test.", m)
+	baseline := observed
+	for _, r := range d.Domains().Records {
+		if r.Name == "short.test" {
+			baseline = r.AttemptedAt
+		}
+	}
+	deadline := observed.Add(time.Second)
+	for {
+		refreshed := false
+		for _, r := range d.Domains().Records {
+			if r.Name == "short.test" && r.AttemptedAt.After(baseline) {
+				refreshed = true
+			}
+		}
+		if refreshed {
+			if !time.Now().Before(deadline) {
+				t.Fatal("one-second answer was only renewed after it expired")
+			}
+			return
+		}
+		if !time.Now().Before(deadline) {
+			t.Fatal("one-second answer was not renewed before it expired")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 

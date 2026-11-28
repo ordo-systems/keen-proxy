@@ -7,7 +7,7 @@ import type { Group, DomainStatus, DomainRecord } from '../types'
 import { store } from '../store'
 import { api } from '../api'
 import { domainName } from '../domain'
-import { useCurrentDomainAddresses } from '../domainAddresses'
+import { useDomainRecordDetails } from '../domainAddresses'
 import { canonicalEntry, dropRemoved, entryIdentity, entryOff, groupDisabledEntryKeys, migrateFlag, setEntryEnabled } from '../activation'
 
 // Edit group entries in the shared draft and display live or isolated preview DNS records.
@@ -64,16 +64,12 @@ const indexedRecords = computed(() => {
   }
   return visibleRows.value.map(row => row.name ? records.get(row.name) ?? [] : [])
 })
-const currentAddresses = useCurrentDomainAddresses(() => indexedRecords.value)
-const rows = computed(() => visibleRows.value.map((row, index) => {
-  const addresses = currentAddresses.value[index] ?? []
-  return {
-    ...row,
-    records: indexedRecords.value[index] ?? [],
-    addresses,
-    activeNames: expanded.value.has(row.entry) ? new Set(addresses.map(a => a.name)) : undefined,
-  }
-}))
+const recordDetails = useDomainRecordDetails(() => indexedRecords.value)
+const rows = computed(() => visibleRows.value.map((row, index) => ({
+  ...row,
+  details: recordDetails.details.value[index] ?? [],
+  addresses: recordDetails.addresses.value[index] ?? [],
+})))
 function date(v: string) { return !v || v.startsWith('0001') ? '—' : new Date(v).toLocaleString(locale.value) }
 function toggle(s: string) { if (expanded.value.has(s)) expanded.value.delete(s); else expanded.value.add(s) }
 function open(index: number | null) {
@@ -190,16 +186,13 @@ function remove(index: number) {
       </div>
       <div v-if="expanded.has(row.entry)" class="entry-detail">
         <template v-if="row.name">
-          <div v-if="!row.records.length" class="hint">{{ t('domains.waiting') }}</div>
-          <div v-for="r in row.records" :key="r.name">
-            <div class="record-meta">{{ r.name }} · {{ t('domains.checked') }}: {{ date(r.checked_at) }} · {{ t('domains.source') }}: {{ t(r.source === 'observed' ? 'domains.observed' : 'domains.resolved') }}</div>
-            <div v-if="r.error" class="dns-error">{{ t('domains.error') }}: {{ r.error }}</div>
-            <template v-if="!row.activeNames?.has(r.name)">
-              <div v-if="r.had_addresses || r.addresses.length" class="hint">{{ t('domains.expired') }}</div>
-              <div v-else-if="!r.error" class="hint">{{ t('domains.noUsableIPv4') }}</div>
-            </template>
+          <div v-if="!row.details.length" class="hint">{{ t('domains.waiting') }}</div>
+          <div v-for="d in row.details" :key="d.record.name">
+            <div class="record-meta">{{ d.record.name }} · {{ t('domains.checked') }}: {{ date(d.record.checked_at) }} · {{ t('domains.source') }}: {{ t(d.record.source === 'observed' ? 'domains.observed' : 'domains.resolved') }}</div>
+            <div v-if="d.record.error" class="dns-error">{{ t('domains.error') }}: {{ d.record.error }}</div>
+            <div v-if="d.state !== 'active'" class="hint">{{ t(`domains.${d.state}`) }}</div>
           </div>
-          <div v-if="row.records.some(r => r.limited)" class="hint">{{ t('domains.limited') }}</div>
+          <div v-if="row.details.some(d => d.record.limited)" class="hint">{{ t('domains.limited') }}</div>
           <div class="addresses">
             <span v-for="a in row.addresses" :key="`${a.name}:${a.ip}`" class="address" :title="`${a.name} · ${t('domains.expires')}: ${date(a.expires_at)}`">{{ a.ip }} <small>{{ t('domains.expires') }} {{ date(a.expires_at) }}</small><span v-if="status?.conflicts?.[a.ip]" class="dns-error">{{ t('domains.conflict') }}</span></span>
           </div>

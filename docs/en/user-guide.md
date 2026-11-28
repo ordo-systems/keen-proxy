@@ -224,6 +224,8 @@ Open **Logs** and switch between **Routing**, **Audit**, and **System**. In **Ro
 
 In **Logs → System**, **Hide remote QUIC stream cancellations with code 0** is checked by default. It hides only those specific sing-box records from history and live updates. Clear it to see the original `ERROR` entries. Other errors remain visible, and exports and diagnostic archives still include the hidden records. A code of zero does not prove that a transfer succeeded.
 
+If the first page fails to load or a burst interrupts pagination, use **Reload latest entries** to restart from the newest records.
+
 ![Routing journal with synthetic records](../assets/screenshots/en-journal.png)
 
 ## 8. Find settings and manage backups

@@ -608,6 +608,7 @@ const en: Messages = {
     routesNote: 'every new connection and the rule that routed it',
     systemNote: 'repeats of the same message in a row are collapsed into one line',
     more: 'Show more',
+    reloadLatest: 'Reload latest entries',
     storage: 'Logs are stored on the router’s drive: routing up to 8 MB, system up to 4 MB, audit up to 2 MB; old entries are removed automatically. In exports, keys, passwords, connection links and the panel token are replaced with “•••”.',
   },
   geoip: {

@@ -179,6 +179,22 @@ func TestReadSingBox(t *testing.T) {
 	}
 }
 
+func TestReadSingBoxQUICCancelFilter(t *testing.T) {
+	j := New(Options{})
+	const line = "+0300 2026-11-05 23:24:50 ERROR [1234 5ms] connection: connection upload closed: stream 276 canceled by remote with error code 0\n"
+	var mirror bytes.Buffer
+	ReadSingBox(strings.NewReader(line), j, &mirror)
+	if got := j.Find(Query{}, nil).Entries; len(got) != 1 || got[0].Level != "ERROR" {
+		t.Fatalf("unfiltered parsed log: %+v", got)
+	}
+	if got := j.Find(Query{HideQUICCancel: true}, nil).Entries; len(got) != 0 {
+		t.Fatalf("filtered parsed log: %+v", got)
+	}
+	if got := mirror.String(); got != line {
+		t.Fatalf("stderr mirror = %q", got)
+	}
+}
+
 func TestHandler(t *testing.T) {
 	j := New(Options{})
 	var out bytes.Buffer

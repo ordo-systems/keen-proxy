@@ -23,8 +23,9 @@ function download(data: unknown, type: string) {
 function journalStream(kind: JournalKind) {
   let cursor = demo.journal(kind, { limit: 1 }).entries[0]?.id ?? 0
   const stream = {
+    onopen: null as ((event: Event) => void) | null,
     onmessage: null as ((event: MessageEvent) => void) | null,
-    close() { clearInterval(timer); stream.onmessage = null },
+    close() { clearInterval(timer); stream.onopen = null; stream.onmessage = null },
   }
   const timer = setInterval(() => {
     const { entries } = demo.journal(kind, { limit: DEMO_JOURNAL_LIMIT })
@@ -34,6 +35,7 @@ function journalStream(kind: JournalKind) {
       stream.onmessage?.(new MessageEvent('message', { data: JSON.stringify(entry) }))
     }
   }, DEMO_TICK_MS)
+  queueMicrotask(() => stream.onopen?.(new Event('open')))
   return stream
 }
 

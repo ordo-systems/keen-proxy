@@ -18,10 +18,14 @@ export function clientIP(value = ''): string {
     : value
 }
 
-// Keep live versions of overlapping rows and place the oldest ID at the cursor.
-export function appendJournalPage(current: JournalEntry[], older: JournalEntry[]): JournalEntry[] {
-  const visible = new Set(current.map(entry => entry.id))
-  return [...current, ...older.filter(entry => !visible.has(entry.id))].sort((a, b) => b.id - a.id)
+// A deduplicated journal row keeps its ID while the repeat count grows.
+export function appendJournalPage(current: JournalEntry[], page: JournalEntry[]): JournalEntry[] {
+  const rows = new Map(current.map(entry => [entry.id, entry]))
+  for (const entry of page) {
+    const existing = rows.get(entry.id)
+    if (!existing || (entry.count ?? 1) > (existing.count ?? 1)) rows.set(entry.id, entry)
+  }
+  return [...rows.values()].sort((a, b) => b.id - a.id)
 }
 
 // A displayed route bucket retains raw members and the observed time range.

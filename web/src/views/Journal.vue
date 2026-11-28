@@ -58,7 +58,7 @@ watch(kind, (k) => router.replace({ query: { tab: k } }))
 const search = ref('')
 const limit = ref(50)
 const filters = reactive<Record<string, string>>({})
-const { entries, facets, hasMore, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate } = useJournalHistory(
+const { entries, facets, hasMore, needsRefresh, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume } = useJournalHistory(
   limit,
   () => kind.value,
   (before, hide_quic_cancel) => api.journal(kind.value, {
@@ -161,8 +161,16 @@ let source: ReturnType<typeof api.journalStream> | null = null
 // Replace the stream for the selected journal; unmount closes the active connection.
 function connect() {
   source?.close()
-  source = api.journalStream(kind.value)
-  source.onmessage = (ev) => {
+  const stream = api.journalStream(kind.value)
+  source = stream
+  let opened = false
+  stream.onopen = () => {
+    if (source !== stream) return
+    if (opened) void reconnect(live.value)
+    opened = true
+  }
+  stream.onmessage = (ev) => {
+    if (source !== stream) return
     const e = JSON.parse(ev.data) as JournalEntry
     if (!matches(e) || !receive(e, live.value)) return
     fresh.value.add(e.id)
@@ -171,6 +179,7 @@ function connect() {
 }
 onUnmounted(() => {
   source?.close()
+  source = null
   clearTimeout(timer)
   invalidate()
 })
@@ -193,7 +202,7 @@ watch(search, () => {
 watch(limit, () => load())
 function toggleLive() {
   live.value = !live.value
-  if (live.value && missed.value) load()
+  if (live.value) void resume()
 }
 
 function onFilters(state: DataTableFilterState) {
@@ -647,9 +656,9 @@ const emptyText = computed(() =>
         ><span class="muted">{{ emptyText }}</span></template
       >
     </NDataTable>
-    <div v-if="hasMore" class="more">
-      <NButton :loading="loading" @click="load(true)">{{
-        t('journal.more')
+    <div v-if="needsRefresh || hasMore" class="more">
+      <NButton :loading="loading" @click="load(!needsRefresh)">{{
+        t(needsRefresh ? 'journal.reloadLatest' : 'journal.more')
       }}</NButton>
     </div>
     <p class="muted note">{{ t('journal.storage') }}</p>

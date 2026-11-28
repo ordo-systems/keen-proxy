@@ -12,35 +12,44 @@ export function useJournalHistory(
   const entries = ref<JournalEntry[]>([])
   const facets = ref<Record<string, string[]>>({})
   const hasMore = ref(false)
+  const needsRefresh = ref(false)
   const loading = ref(false)
   const missed = ref(0)
   const hideQUICCancel = ref(true)
   const hidesCancel = computed(() => kind() === 'system' && hideQUICCancel.value)
   let loadSequence = 0
+  let liveCapacity = limit.value
   let olderCapacity: number | undefined
   let historyCursor: number | undefined
   let refresh: { live: Map<number, JournalEntry>; overflow: boolean } | undefined
 
-  function rewindHistoryCursor() {
-    const cursor = historyCursor
-    if (cursor === undefined) return
-    let oldest = Infinity
-    for (const { id } of entries.value) {
-      if (id === cursor) return
-      if (id > cursor && id < oldest) oldest = id
+  function requireFirstPage() {
+    historyCursor = undefined
+    hasMore.value = false
+    needsRefresh.value = true
+  }
+
+  function checkHistoryBoundary() {
+    if (historyCursor !== undefined && !entries.value.some(row => row.id === historyCursor)) {
+      requireFirstPage()
     }
-    if (oldest !== Infinity) historyCursor = oldest
   }
 
   function invalidate() {
     loadSequence++
     refresh = undefined
+    olderCapacity = undefined
+    loading.value = false
   }
 
   async function load(more = false) {
-    if (more && loading.value) return
+    if (more && (loading.value || !hasMore.value || historyCursor === undefined)) return
     const before = more ? historyCursor : undefined
-    if (more && before === undefined) return
+    const missedAtStart = missed.value
+    if (!more) {
+      requireFirstPage()
+      needsRefresh.value = false
+    }
     const seq = ++loadSequence
     const capacity = Math.max(limit.value, entries.value.length)
     olderCapacity = more ? capacity + limit.value : undefined
@@ -56,23 +65,24 @@ export function useJournalHistory(
           ? appendJournalPage([...pending.live.values()], page.entries)
           : page.entries
       if (pending?.overflow) {
-        // Re-fetch below the retained window rather than jumping over evicted rows.
+        // SSE may omit IDs. Never use a retained live row as a history cursor.
         entries.value = merged.slice(0, limit.value)
-        historyCursor = entries.value.at(-1)?.id
-        hasMore.value = true
+        requireFirstPage()
       } else {
         entries.value = merged
         historyCursor = page.entries.at(-1)?.id ?? before
         hasMore.value = page.has_more
       }
+      liveCapacity = Math.max(limit.value, entries.value.length + limit.value)
       facets.value = page.facets
-      missed.value = 0
+      if (!more) missed.value -= missedAtStart
     } catch (e) {
       if (seq === loadSequence) {
         if (more && entries.value.length > capacity) {
           entries.value = entries.value.slice(0, capacity)
-          rewindHistoryCursor()
+          checkHistoryBoundary()
         }
+        if (!more) requireFirstPage()
         reportError(e as Error)
       }
     } finally {
@@ -92,6 +102,20 @@ export function useJournalHistory(
     await load()
   }
 
+  // A reconnect may follow a daemon restart with a new journal ID sequence.
+  function reconnect(live: boolean) {
+    invalidate()
+    requireFirstPage()
+    if (live) {
+      entries.value = []
+      return load()
+    }
+  }
+
+  function resume() {
+    if (missed.value || needsRefresh.value) return load()
+  }
+
   // Return true for genuinely new visible rows so callers can highlight them.
   function receive(entry: JournalEntry, live: boolean) {
     if (hidesCancel.value && isRemoteQUICCancel(entry)) return false
@@ -106,7 +130,8 @@ export function useJournalHistory(
     if (live && refresh) {
       // Keep only entries accepted by the current view after the request began.
       // A burst keeps only the newest IDs, even if SSE delivery is out of order.
-      refresh.live.set(entry.id, entry)
+      const buffered = refresh.live.get(entry.id)
+      if (!buffered || (entry.count ?? 1) >= (buffered.count ?? 1)) refresh.live.set(entry.id, entry)
       if (refresh.live.size > limit.value) {
         let oldest = entry.id
         for (const id of refresh.live.keys()) oldest = Math.min(oldest, id)
@@ -115,28 +140,28 @@ export function useJournalHistory(
       }
     }
     if (rows[i]?.id === entry.id) {
-      rows[i] = entry
+      if ((entry.count ?? 1) >= (rows[i]!.count ?? 1)) rows[i] = entry
       return false
     }
     if (!live) {
       missed.value++
       return false
     }
-    let capacity = olderCapacity ?? Math.max(limit.value, entries.value.length)
+    let capacity = olderCapacity ?? Math.max(limit.value, liveCapacity)
     if (olderCapacity !== undefined && entries.value.length >= olderCapacity) {
       capacity = olderCapacity - limit.value
-      olderCapacity = undefined
+      requireFirstPage()
       invalidate()
-      loading.value = false
     }
     const visible = i < capacity
+    if (!refresh && olderCapacity === undefined && historyCursor === undefined && rows.length >= capacity) requireFirstPage()
     if (!visible && rows.length <= capacity) return false
     const next = rows.slice(0, visible ? capacity - 1 : capacity)
     if (visible) next.splice(i, 0, entry)
     entries.value = next
-    if (next.length === capacity && olderCapacity === undefined) rewindHistoryCursor()
+    if (rows.length >= capacity && olderCapacity === undefined) checkHistoryBoundary()
     return visible
   }
 
-  return { entries, facets, hasMore, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate }
+  return { entries, facets, hasMore, needsRefresh, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume }
 }

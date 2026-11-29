@@ -581,7 +581,7 @@ const en: Messages = {
     addressConflictNoNetwork: 'No matching network policy is active for this device.',
     bindingUnresolvedInactive: 'Saved override inactive: the MAC was discovered at more than one IPv4 address.',
     bindingUnresolvedNetwork: 'Each discovered address can still follow its own network policy.',
-    bindingUnresolvedHint: 'This MAC has several discovered IPv4 addresses; no single address represents the device, and each address can still follow its own network policy.',
+    bindingUnresolvedHint: 'This MAC was discovered at more than one IPv4 address; there is no single address to display.',
     resetRouting: 'Reset to network settings',
     resetRoutingFor: 'Reset {name} to network settings',
     inheritedModeOwnConnection: 'Network mode, own connection',

@@ -1179,6 +1179,13 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	if d.cfg == nil {
 		return st
 	}
+	if len(d.cfg.LAN.AdditionalInterfaces) != 0 {
+		for mac := range d.neighbors.Multiple {
+			if _, known := d.neighbors.Unique[mac]; !known {
+				st.OnlineDevices++
+			}
+		}
+	}
 	st.Mode = string(d.cfg.Intercept.Mode)
 	st.Sources = d.plan.SourceCount()
 	st.Connections = len(d.cfg.Connections)

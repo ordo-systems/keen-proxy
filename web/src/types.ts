@@ -171,7 +171,7 @@ export interface Status {
 // Discovered LAN device and its resolved client/routing identity.
 export interface Device {
   mac: string
-  // Empty for a binding_unresolved MAC without a configured static client IP.
+  // Discovered address; empty for a binding_unresolved MAC.
   ip: string
   client?: string
   mode?: Mode

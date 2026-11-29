@@ -31,6 +31,9 @@ func TestDevicesMarksMultiLANBindingAmbiguity(t *testing.T) {
 	for _, device := range d.Devices() {
 		got[device.MAC] = device
 	}
+	if count := d.Status(t.Context()).OnlineDevices; count != 4 {
+		t.Fatalf("online device count = %d, want 4 distinct MACs", count)
+	}
 	if !got["02:00:00:00:00:01"].AddressConflict || !got["02:00:00:00:00:02"].AddressConflict {
 		t.Fatalf("colliding MACs are not marked: %+v", got)
 	}
@@ -60,6 +63,9 @@ func TestDevicesMarksMultiLANBindingAmbiguity(t *testing.T) {
 	single := cfg.Clone()
 	single.LAN.AdditionalInterfaces = nil
 	d.cfg = single
+	if count := d.Status(t.Context()).OnlineDevices; count != 3 {
+		t.Fatalf("single-LAN online device count = %d, want 3 resolved MACs", count)
+	}
 	singleDevices := map[string]Device{}
 	for _, device := range d.Devices() {
 		if device.AddressConflict || device.BindingUnresolved {

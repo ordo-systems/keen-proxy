@@ -19,20 +19,24 @@ function download(data: unknown, type: string) {
   return URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type }))
 }
 
-function redactInterfaces(lan: Config['lan']) {
+function redactInterfaces(lan: Config['lan'], networks: Config['networks']) {
   const aliases = new Map<string, string>()
-  function alias(name: string) {
+  function alias(kind: string, name: string) {
     if (!name) return name
-    let value = aliases.get(name)
+    const key = `${kind}\0${name}`
+    let value = aliases.get(key)
     if (!value) {
-      value = `interface:${aliases.size + 1}`
-      aliases.set(name, value)
+      value = `${kind}:${aliases.size + 1}`
+      aliases.set(key, value)
     }
     return value
   }
-  lan.interface = alias(lan.interface)
-  lan.wan = alias(lan.wan)
-  if (lan.additional_interfaces) lan.additional_interfaces = lan.additional_interfaces.map(alias)
+  lan.interface = alias('interface', lan.interface)
+  lan.wan = alias('interface', lan.wan)
+  if (lan.additional_interfaces) lan.additional_interfaces = lan.additional_interfaces.map(name => alias('interface', name))
+  // A detected kernel name can be stored as a network label. Alias every
+  // network name in the support-only export; ordinary backups keep originals.
+  for (const network of networks ?? []) network.name = alias('network', network.name)
 }
 
 // Poll the local journal and deliver only records added after subscription.
@@ -133,7 +137,7 @@ export const api = {
     // Match the support-only field policy in internal/api/yaml.go. Copy only
     // connection metadata so new protocol payloads cannot leak by default.
     delete config.local_presets
-    redactInterfaces(config.lan)
+    redactInterfaces(config.lan, config.networks)
     config.dns.upstreams = ['REDACTED']
     delete config.dns.bypass_sources
     // Browser saves do not migrate the legacy single-database URL.

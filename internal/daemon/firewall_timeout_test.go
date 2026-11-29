@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"testing"
 	"time"
@@ -67,8 +68,32 @@ func TestRemoveFirewallUsesShutdownBudget(t *testing.T) {
 func TestDetachFirewallKeepsWatchdogBudget(t *testing.T) {
 	d, runner := budgetDaemon(t)
 	started := time.Now()
-	if err := d.detachFirewallLocked(context.Background()); err != nil {
+	if err := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); err != nil {
 		t.Fatalf("detachFirewallLocked: %v", err)
 	}
 	assertDeadlineWithin(t, runner.deadlines, started, 500*time.Millisecond, 2*time.Second)
+}
+
+// TestStartupDetachPrecedesManagementOnly proves the startup path itself uses
+// the long budget before publishing management-only state.
+func TestStartupDetachPrecedesManagementOnly(t *testing.T) {
+	holdMemoryLimit(t)
+	d, runner := func() (*Daemon, *deadlineRunner) {
+		runner := &deadlineRunner{}
+		cfg := quietConfig(t)
+		d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+		d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+			return netfilter.Topology{}, errors.New("route snapshot unavailable")
+		}
+		return d, runner
+	}()
+	t.Cleanup(d.shutdown)
+	started := time.Now()
+	d.mu.Lock()
+	blocked, err := d.startLocked(t.Context(), d.applyLocked)
+	d.mu.Unlock()
+	if err != nil || blocked == nil {
+		t.Fatalf("startup: blocked=%t err=%v", blocked != nil, err)
+	}
+	assertDeadlineWithin(t, runner.deadlines, started, 9*time.Second, 11*time.Second)
 }

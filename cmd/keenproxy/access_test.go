@@ -385,6 +385,47 @@ func TestKeenproxyMain(t *testing.T) {
 	os.Exit(0)
 }
 
+func TestLegacyLoopbackIngressDisclosure(t *testing.T) {
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "token")
+	const raw = "loopback-token\n"
+	if err := os.WriteFile(tokenPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(cfg, []byte(fmt.Sprintf(
+		"api: {listen: \"0.0.0.0:9090\", token_file: %q}\nlan: {interface: lo}\n", tokenPath,
+	)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ruleSets := filepath.Join(dir, "rule-sets")
+	stdout, stderr, code := runKeenproxy(t, "-key", "-config", cfg, "-rule-sets", ruleSets)
+	if code != 0 || stderr != "" || stdout != raw {
+		t.Fatalf("key: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	assertUntouched(t, tokenPath, raw)
+	assertAbsent(t, ruleSets)
+
+	var out bytes.Buffer
+	if err := printPanelURL(&out, "0.0.0.0:9090", "lo", func(name string) ([]netip.Addr, error) {
+		if name != "lo" {
+			t.Errorf("lookup interface = %q", name)
+		}
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}); err != nil || out.String() != "http://127.0.0.1:9090\n" {
+		t.Fatalf("loopback panel URL = %q, %v", out.String(), err)
+	}
+	if _, err := net.InterfaceByName("lo"); err != nil {
+		t.Skip("host has no lo interface name")
+	}
+	stdout, stderr, code = runKeenproxy(t, "-url", "-config", cfg, "-rule-sets", ruleSets)
+	if code != 0 || stderr != "" || stdout != "http://127.0.0.1:9090\n" {
+		t.Fatalf("url: code %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	assertUntouched(t, tokenPath, raw)
+	assertAbsent(t, ruleSets)
+}
+
 func writeAccessConfig(t *testing.T, path, listen, tokenFile, iface string) {
 	t.Helper()
 	body := fmt.Sprintf("api:\n  listen: %q\n  token_file: %q\nlan:\n  interface: %q\n", listen, tokenFile, iface)

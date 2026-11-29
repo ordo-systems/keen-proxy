@@ -121,6 +121,27 @@ test('overlapping discovered prefixes on different interfaces cannot be enabled 
   assert.deepEqual(draft, before)
 })
 
+test('a host-only bridge is not offered but still marks an overlapping candidate', () => {
+  const hostInventory: RouterInterface[] = [
+    { name: 'br0', role: 'lan', up: true, ipv4_subnets: ['10.10.0.0/32'] },
+    { name: 'br-guest', role: 'lan', up: true, ipv4_subnets: ['10.10.0.0/24'] },
+    { name: 'br31', role: 'lan', up: true, ipv4_subnets: ['10.20.0.0/31'] },
+  ]
+  const list = discoveredLANs(hostInventory)
+  assert.deepEqual(list.map(row => row.cidr), ['10.10.0.0/24', '10.20.0.0/31'])
+  assert.equal(list[0].overlapping, true)
+  assert.equal(list[1].overlapping, false)
+
+  const draft = { lan: { interface: 'br0', wan: 'eth3' }, networks: [] as Network[] }
+  assert.equal(readState(draft, list[0], { inventory: hostInventory }).blocked, 'discoveredOverlap')
+  setDiscoveredLANMode(draft, list[0], 'Guest', undefined, { inventory: hostInventory })
+  assert.deepEqual(draft, { lan: { interface: 'br0', wan: 'eth3' }, networks: [] })
+
+  // A manual /32 policy is still valid and overlaps the proposal.
+  draft.networks.push({ name: 'Host', cidr: '10.10.0.0/32', mode: 'split' })
+  assert.equal(readState(draft, list[0], { inventory: hostInventory }).blocked, 'overlap')
+})
+
 test('automatic ingress protects explicit client policies outside the selected subnet', () => {
   const mac = '02:00:00:00:00:10'
   const client: Client = { name: 'Phone', mac, mode: 'full', target: 'fi' }

@@ -2,12 +2,12 @@
 
 ## Unreleased
 
-- Intercept traffic and discover ARP clients on additional LAN interfaces, including routing by IPv4 subnet on router-hosted WireGuard interfaces.
+- Keep TCP DNS in the DNS frontend after firewall repair, use the bound DNS port when it is allocated dynamically, and exclude IPv6 peers from IPv4 firewall rules.
+- Preserve existing TPROXY policy routes when activating TPROXY, and restore the previous firewall plan even if the Apply request is canceled.
+- Intercept traffic and discover ARP clients on additional IPv4-numbered LAN interfaces, including routing by IPv4 subnet on router-hosted WireGuard interfaces.
 - Suggest discovered IPv4 LAN networks without changing routing until Apply, and filter the router VPN wizard to recognized tunnel interfaces.
 - Show network inheritance and let users edit or reset device overrides inline without enabling clients during discovery.
 - Offer separate VPN ingress subnet hints and stage VPN network policies with participation off.
-- Keep TCP DNS in the DNS frontend after firewall repair, use the bound DNS port when it is allocated dynamically, and exclude IPv6 peers from IPv4 firewall rules.
-- Preserve existing TPROXY policy routes when activating TPROXY, and restore the previous firewall plan even if the Apply request is canceled.
 - Reject null, trailing JSON documents, and oversized configuration requests without replacing the current configuration.
 - Preserve edits made while Apply is in progress or a session is renewed, discard them on explicit logout, distinguish stale status from a failed Apply, and let users retry an initial configuration load.
 - Keep credentials out of redacted demo exports and require applied connection profiles for DNS-through-connection checks.

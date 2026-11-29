@@ -385,3 +385,26 @@ func yamlImportRequest(body io.Reader, token string) *http.Request {
 	r.Header.Set("Content-Type", "application/yaml; charset=utf-8")
 	return r
 }
+
+func TestRedactedYAMLAliasesNetworkNames(t *testing.T) {
+	s, d := newServer()
+	d.cfg.Networks = []model.Network{
+		{Name: "br-wan", CIDR: "192.0.2.0/24", Mode: model.ModeSplit},
+	}
+	d.cfg.LAN.AdditionalInterfaces = []string{"br-wan"}
+	w := do(t, s.Handler(), "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	body := w.Body.String()
+	if strings.Contains(body, "br-wan") {
+		t.Fatalf("redacted YAML leaked network name: %s", body)
+	}
+	if !strings.Contains(body, "network:") {
+		t.Fatalf("redacted YAML did not alias network name: %s", body)
+	}
+	backup := do(t, s.Handler(), "GET", "/api/config/yaml", "", "secret", lan)
+	if !strings.Contains(backup.Body.String(), "br-wan") {
+		t.Fatalf("backup lost network name: %s", backup.Body.String())
+	}
+}

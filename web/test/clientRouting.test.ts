@@ -1,14 +1,16 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  clientRouting, networkParticipationMode, networkRoutingMode, networkRoutingPolicy, participationPolicy,
-  policyNetwork, routingPolicy, selectedRouting, setManualNetworkMode,
+  canResetClientOverride, clientRouting, clientRoutingView, clientTargetOverride, networkParticipationMode,
+  networkRoutingMode, networkRoutingPolicy, participationPolicy, policyNetwork, resetClientOverride,
+  routingPolicy, selectedRouting, setManualNetworkMode,
 } from '../src/clientRouting.ts'
-import type { Client, Network } from '../src/types.ts'
+import type { Client, Device, Network } from '../src/types.ts'
 
 const lan: Network = { name: 'LAN', cidr: '192.168.7.0/24', mode: 'full', target: 'primary' }
 const client: Client = { name: 'Device', mac: 'aa:bb:cc:dd:ee:01' }
-const knownTarget = (target?: string) => target === 'primary' || target === 'direct' ? target : undefined
+const knownTarget = (target?: string) =>
+  target === 'primary' || target === 'secondary' || target === 'direct' ? target : undefined
 
 test('the first matching configured subnet supplies settings, even when off', () => {
   const broad: Network = { name: 'Manual', cidr: '192.168.0.12/16', mode: 'off' }
@@ -127,4 +129,106 @@ test('manual participation stages only the exact subnet policy, never ingress, D
     dns: { intercept: true },
     clients: [client],
   })
+})
+
+test('choosing a connection changes only the target and keeps inherited mode', () => {
+  const inherited: Client = { ...client }
+  Object.assign(inherited, clientTargetOverride('secondary', knownTarget)!)
+  assert.deepEqual(inherited, { ...client, target: 'secondary' })
+  assert.equal(clientRouting(inherited, lan).source, 'mixed')
+  assert.equal(clientRouting(inherited, { ...lan, mode: 'off' }).mode, 'off')
+  assert.equal(clientRouting(inherited, { ...lan, mode: 'split' }).mode, 'split')
+
+  const explicit: Client = { ...client, mode: 'full', target: 'primary' }
+  Object.assign(explicit, clientTargetOverride('direct', knownTarget)!)
+  assert.deepEqual(explicit, { ...client, mode: 'full', target: 'direct' })
+  assert.equal(clientRouting(explicit, { ...lan, mode: 'off' }).mode, 'full')
+
+  assert.equal(clientTargetOverride('block', knownTarget), undefined)
+  assert.equal(clientTargetOverride(undefined, knownTarget), undefined)
+})
+
+test('a conflicting learned override is inactive and falls back to its network policy', () => {
+  const device: Device = { mac: client.mac, ip: '192.168.7.42', address_conflict: true }
+  const env = { ...lan, name: 'Guest', cidr: '192.168.7.0/24', mode: 'split' as const, target: 'secondary' }
+  const overrides: Client[] = [
+    { ...client, mode: 'full', target: 'primary' },
+    { ...client, target: 'primary' },
+    { ...client, mode: 'split' },
+  ]
+  for (const override of overrides) {
+    const view = clientRoutingView(override, env, device.address_conflict)
+    assert.equal(view.suppressed, true)
+    assert.deepEqual(view.effective, clientRouting(undefined, env))
+    assert.equal(view.effective.mode, 'split')
+    assert.equal(view.effective.target, 'secondary')
+    assert.equal(view.saved.mode, override.mode || 'split')
+    assert.equal(view.saved.target, override.target || 'secondary')
+  }
+
+  const withoutNetwork = clientRoutingView({ ...client, mode: 'full', target: 'primary' }, undefined, true)
+  assert.equal(withoutNetwork.suppressed, true)
+  assert.equal(withoutNetwork.effective.mode, 'off')
+
+  const inheritedOnly = clientRoutingView(undefined, env, true)
+  assert.equal(inheritedOnly.suppressed, false)
+  assert.deepEqual(inheritedOnly.effective, clientRouting(undefined, env))
+
+  const staticIP = clientRoutingView({ ...client, ip: '192.168.7.44', mode: 'full', target: 'primary' }, env, true)
+  assert.equal(staticIP.suppressed, false)
+  assert.equal(staticIP.effective.mode, 'full')
+  assert.equal(staticIP.effective.target, 'primary')
+
+  const off = clientRoutingView({ ...client, mode: 'off', target: 'primary' }, env, true)
+  assert.equal(off.suppressed, false)
+  assert.equal(off.effective.mode, 'off')
+})
+
+test('a suppressed override without a network can still be reset', () => {
+  const saved: Client = { name: 'TV', mac: client.mac, mode: 'full', target: 'primary' }
+  const savedView = clientRoutingView(saved, undefined, true)
+  assert.equal(savedView.suppressed, true)
+  assert.equal(canResetClientOverride(saved, undefined, savedView.saved, savedView.suppressed), true)
+  const savedRows = [saved]
+  resetClientOverride(savedRows, saved, undefined, false)
+  assert.deepEqual(savedRows, [saved])
+  assert.deepEqual(saved, { name: 'TV', mac: client.mac })
+  assert.equal(clientRoutingView(saved, undefined, true).suppressed, false)
+
+  const editorOnly: Client = { name: '', mac: client.mac, mode: 'split' }
+  const editorView = clientRoutingView(editorOnly, undefined, true)
+  assert.equal(editorView.suppressed, true)
+  assert.equal(canResetClientOverride(editorOnly, undefined, editorView.saved, editorView.suppressed), true)
+  const editorRows = [editorOnly]
+  resetClientOverride(editorRows, editorOnly, undefined, true)
+  assert.deepEqual(editorRows, [])
+  assert.deepEqual(editorOnly, { name: '', mac: client.mac, mode: 'split' })
+
+  const unsuppressed: Client = { name: 'Phone', mac: client.mac, mode: 'full' }
+  const unsuppressedView = clientRoutingView(unsuppressed, undefined, false)
+  assert.equal(canResetClientOverride(unsuppressed, undefined, unsuppressedView.saved, unsuppressedView.suppressed), false)
+  assert.equal(canResetClientOverride(undefined, undefined, savedView.saved, true), false)
+})
+
+test('reset removes only a discovered row created by the routing editor', () => {
+  const discovered: Client = { name: '', mac: client.mac, mode: 'full' }
+  const clients = [discovered]
+  resetClientOverride(clients, discovered, lan, true)
+  assert.deepEqual(clients, [])
+  assert.deepEqual(discovered, { name: '', mac: client.mac, mode: 'full' })
+
+  const saved: Client = { name: 'TV', mac: client.mac, mode: 'full', target: 'primary' }
+  resetClientOverride([saved], saved, lan, false)
+  assert.deepEqual(saved, { name: 'TV', mac: client.mac })
+
+  const targetOnly: Client = { name: '', mac: client.mac, target: 'direct' }
+  const untouched = [targetOnly]
+  resetClientOverride(untouched, targetOnly, lan, true)
+  assert.deepEqual(untouched, [])
+  assert.deepEqual(targetOnly, { name: '', mac: client.mac, target: 'direct' })
+
+  const inherited: Client = { name: '', mac: client.mac, mode: '' }
+  resetClientOverride([inherited], inherited, lan, true)
+  assert.deepEqual(inherited, { name: '', mac: client.mac, mode: '' })
+  resetClientOverride([], undefined, lan, true)
 })

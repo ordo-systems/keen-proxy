@@ -165,7 +165,7 @@ func TestRouterInterfaceStaleTopologyAndWANBridge(t *testing.T) {
 		routesKnown: true,
 	}
 	got := interfaceInventory(links, topology, nil, model.LAN{WAN: "wan"}, func(*net.Interface) ([]net.Addr, error) { return nil, nil })
-	want := []routerInterface{{Name: "br-wan", Kind: "bridge"}, {Name: "nwg0"}, {Name: "wan", Kind: "ether", Role: "wan"}}
+	want := []routerInterface{{Name: "br-wan", Kind: "bridge", Role: "wan"}, {Name: "nwg0"}, {Name: "wan", Kind: "ether", Role: "wan"}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("inventory = %+v, want %+v", got, want)
 	}
@@ -191,7 +191,7 @@ func TestRouterInterfaceDefaultRouteMember(t *testing.T) {
 	// so the inventory must not offer it as a discovered LAN.
 	want := []routerInterface{
 		{Name: "br-home", Kind: "bridge", Role: "lan"},
-		{Name: "br-isp", Kind: "bridge"},
+		{Name: "br-isp", Kind: "bridge", Role: "wan"},
 		{Name: "eth-home", Kind: "ether"},
 		{Name: "eth-isp", Kind: "ether", Role: "wan"},
 	}

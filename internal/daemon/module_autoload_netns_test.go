@@ -29,7 +29,7 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	}
 	cfg.Intercept.UDPPort = uint16(udp.LocalAddr().(*net.UDPAddr).Port)
 	udp.Close()
-	path := writeSavedConfig(t, cfg)
+	path := privateSavedConfig(t, cfg)
 	writeAutoloadFixture(t, path+".autoload-tproxy", "")
 	route := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
 	ip := func(args ...string) string {

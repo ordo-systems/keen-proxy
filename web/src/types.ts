@@ -176,6 +176,9 @@ export interface Device {
   mode?: Mode
   hostname?: string
   hostname_source?: 'dhcp' | 'dns'
+  // Different MACs were observed at this address in multi-LAN mode, so the
+  // compiler ignores a positive learned-MAC policy here.
+  address_conflict?: boolean
 }
 
 // Kernel device with an optional firmware description. Up is administrative state, not reachability.

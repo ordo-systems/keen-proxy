@@ -42,15 +42,20 @@ export function discoveredLANs(inventory: readonly RouterInterface[]) {
       else if (!subnet.devices.some(entry => entry.name === device.name)) subnet.devices.push(device)
     }
   }
-  const list = [...subnets.values()]
-  for (const [i, subnet] of list.entries()) {
-    for (const other of list.slice(i + 1)) {
+  const candidates = [...subnets.values()]
+  for (const [i, subnet] of candidates.entries()) {
+    for (const other of candidates.slice(i + 1)) {
       if (subnet.devices.every(device => other.devices.every(entry => entry.name === device.name))) continue
       if (!overlaps(range(subnet.cidr)!, range(other.cidr)!)) continue
       subnet.overlapping = other.overlapping = true
     }
   }
-  return list
+  // A host address identifies no client subnet, but it still proves an
+  // overlap with another candidate. Suggest only prefixes that can enroll.
+  return candidates.filter(subnet => {
+    const bounds = range(subnet.cidr)!
+    return bounds[0] !== bounds[1]
+  })
 }
 
 type Draft = Pick<Config, 'lan' | 'networks'> & Partial<Pick<Config, 'clients'>>

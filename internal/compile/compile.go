@@ -33,6 +33,9 @@ type Input struct {
 	Config *model.Config
 	// ProtectedPrefixes is the runtime snapshot of on-link and local IPv4 destinations.
 	ProtectedPrefixes []netip.Prefix
+	// IngressInterfaces narrows interface-scoped rules to runtime-eligible
+	// interfaces. Nil keeps every configured ingress for compile-only callers.
+	IngressInterfaces []string
 	// Neighbors is the ARP snapshot for clients without static IPs.
 	Neighbors devices.Neighbors
 	// RuleSetDir holds local rule-set files referenced by the generated configuration.
@@ -102,11 +105,15 @@ func Compile(in Input) (Output, error) {
 			dnsBypass = append(dnsBypass, addr)
 		}
 	}
+	interfaces := c.LAN.IngressInterfaces()
+	if in.IngressInterfaces != nil {
+		interfaces = in.IngressInterfaces
+	}
 	plan := netfilter.Plan{
 		BlockEncryptedDNS: c.DNS.BlockEncrypted,
 		DNSBypassSources:  dnsBypass,
 		Mode:              c.Intercept.Mode,
-		Interfaces:        c.LAN.IngressInterfaces(),
+		Interfaces:        interfaces,
 		DNSPort:           mustPort(c.DNS.Listen),
 		TCPPort:           c.Intercept.TCPPort,
 		UDPPort:           c.Intercept.UDPPort,
@@ -166,9 +173,13 @@ func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 		networks = append(networks, policy{p.Masked(), n.Mode, n.Target})
 	}
 	multiLAN := len(c.LAN.AdditionalInterfaces) != 0
+	allowedIngress := make(map[string]bool, len(plan.Interfaces))
+	for _, name := range plan.Interfaces {
+		allowedIngress[name] = true
+	}
 	var owners map[netip.Addr]string
 	if multiLAN && len(c.Clients) != 0 {
-		owners = neighborIPv4Owners(in.Neighbors)
+		owners = devices.IPv4Owners(in.Neighbors)
 	}
 	for _, cl := range c.Clients {
 		var ip netip.Addr
@@ -195,7 +206,9 @@ func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 					// Another ingress can host a different client at the same IPv4.
 					// Do not add these addresses to the global Off class.
 					for _, b := range bindings {
-						plan.ExcludedIngress = append(plan.ExcludedIngress, netfilter.IngressSource(b))
+						if allowedIngress[b.Interface] {
+							plan.ExcludedIngress = append(plan.ExcludedIngress, netfilter.IngressSource(b))
+						}
 					}
 					continue
 				}
@@ -243,7 +256,9 @@ func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 			// An independently matching subnet rule still uses the shared
 			// engine, which cannot disambiguate reused IPv4 addresses.
 			for _, b := range bindings {
-				plan.SourcesIngress = append(plan.SourcesIngress, netfilter.IngressSource(b))
+				if allowedIngress[b.Interface] {
+					plan.SourcesIngress = append(plan.SourcesIngress, netfilter.IngressSource(b))
+				}
 			}
 		}
 	}
@@ -256,29 +271,10 @@ func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 	// positives are suppressed on duplicate addresses, so only global
 	// sources can overlap a learned Off client.
 	plan.ExcludedIngress = slices.DeleteFunc(plan.ExcludedIngress, func(source netfilter.IngressSource) bool {
-		return !slices.ContainsFunc(plan.Sources, func(p netip.Prefix) bool { return p.Contains(source.IP) })
+		return !allowedIngress[source.Interface] ||
+			!slices.ContainsFunc(plan.Sources, func(p netip.Prefix) bool { return p.Contains(source.IP) })
 	})
 	return clients, networks
-}
-
-func neighborIPv4Owners(neighbors devices.Neighbors) map[netip.Addr]string {
-	owners := make(map[netip.Addr]string, len(neighbors.Unique))
-	add := func(ip netip.Addr, mac string) {
-		if previous, present := owners[ip]; present && previous != mac {
-			owners[ip] = ""
-		} else {
-			owners[ip] = mac
-		}
-	}
-	for mac, binding := range neighbors.Unique {
-		add(binding.IP, mac)
-	}
-	for mac, bindings := range neighbors.Multiple {
-		for _, binding := range bindings {
-			add(binding.IP, mac)
-		}
-	}
-	return owners
 }
 
 // obj is a JSON-shaped engine configuration node.

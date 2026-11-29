@@ -26,7 +26,7 @@ const (
 type Plan struct {
 	BlockEncryptedDNS bool
 	Mode              model.InterceptMode
-	Interfaces        []string // client ingress interfaces, primary first
+	Interfaces        []string // eligible client ingress interfaces, primary first
 	DNSPort           uint16
 	TCPPort           uint16
 	UDPPort           uint16

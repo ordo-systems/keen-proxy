@@ -13,6 +13,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
 
 func TestTopologyReadFailureQueuesSameIngressRollback(t *testing.T) {
@@ -25,15 +26,15 @@ func TestTopologyReadFailureQueuesSameIngressRollback(t *testing.T) {
 	t.Cleanup(d.shutdown)
 
 	reads := 0
-	d.readProtectedPrefixes = func(model.LAN) ([]netip.Prefix, error) {
+	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
 		reads++
 		switch reads {
 		case 2:
-			return []netip.Prefix{netip.MustParsePrefix("198.18.0.0/24")}, nil
+			return netfilter.Topology{ProtectedPrefixes: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/24")}}, nil
 		case 3:
-			return nil, errors.New("rollback route dump interrupted")
+			return netfilter.Topology{}, errors.New("rollback route dump interrupted")
 		default:
-			return []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}, nil
+			return netfilter.Topology{ProtectedPrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}, nil
 		}
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
@@ -64,7 +65,7 @@ func TestTopologyPreflightRetainsPendingPlan(t *testing.T) {
 	d, runner := eventDaemon(t, time.Hour)
 	d.planPending = true
 	readErr := errors.New("route feed unavailable")
-	d.readProtectedPrefixes = func(model.LAN) ([]netip.Prefix, error) { return nil, readErr }
+	d.readTopology = func(model.LAN) (netfilter.Topology, error) { return netfilter.Topology{}, readErr }
 	if err := d.Apply(t.Context(), d.Config()); !errors.Is(err, readErr) {
 		t.Fatalf("Apply returned %v, want route error", err)
 	}
@@ -96,11 +97,11 @@ func TestTopologyFailureRetriesUnconfirmedDetach(t *testing.T) {
 	runner := &topologyDetachRunner{watchdogRunner: base, denyDetach: true}
 	d.opt.Firewall.Run = runner
 	unavailable := true
-	d.readProtectedPrefixes = func(model.LAN) ([]netip.Prefix, error) {
+	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
 		if unavailable {
-			return nil, errors.New("route feed unavailable")
+			return netfilter.Topology{}, errors.New("route feed unavailable")
 		}
-		return nil, nil
+		return netfilter.Topology{}, nil
 	}
 
 	d.watch(ctx)
@@ -129,7 +130,9 @@ func TestUnavailableTopologyDetachesResidualStartupJumps(t *testing.T) {
 	runner := &watchdogRunner{}
 	d := newMemoryDaemon(t, writeSavedConfig(t, quietConfig(t)), runner)
 	t.Cleanup(d.shutdown)
-	d.readProtectedPrefixes = func(model.LAN) ([]netip.Prefix, error) { return nil, errors.New("route feed unavailable") }
+	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+		return netfilter.Topology{}, errors.New("route feed unavailable")
+	}
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
@@ -166,12 +169,12 @@ func TestIngressBudgetKeepsManagementAvailableOnStartup(t *testing.T) {
 	runner := &watchdogRunner{}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	d.opt.ARPPath = oversizedIngressARP(t)
-	d.readProtectedPrefixes = func(model.LAN) ([]netip.Prefix, error) { return nil, nil }
+	d.readTopology = func(model.LAN) (netfilter.Topology, error) { return netfilter.Topology{}, nil }
 	t.Cleanup(d.shutdown)
 
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), func(ctx context.Context, cfg *model.Config) error {
-		err := d.applyProtectedLocked(ctx, cfg, nil)
+		err := d.applyProtectedLocked(ctx, cfg, netfilter.Topology{})
 		if !errors.Is(err, compile.ErrIngressRuleBudget) {
 			t.Errorf("startup activation returned %v, want budget rejection", err)
 		}
@@ -194,7 +197,8 @@ func TestIngressBudgetWatchdogRepairsLastAcceptedPlan(t *testing.T) {
 	d.cfg.Clients = []model.Client{{MAC: budgetClientMAC, Mode: model.ModeOff}}
 	d.cfg.Networks = []model.Network{{Name: "LAN", CIDR: "198.18.0.0/15", Mode: model.ModeSplit}}
 	d.opt.ARPPath = oversizedIngressARP(t)
-	d.readProtectedPrefixes = func(model.LAN) ([]netip.Prefix, error) { return nil, nil }
+	d.readTopology = func(model.LAN) (netfilter.Topology, error) { return netfilter.Topology{}, nil }
+	d.plan.Interfaces = d.cfg.LAN.IngressInterfaces()
 	accepted := d.plan.Render()
 
 	d.watch(t.Context())
@@ -214,7 +218,7 @@ func TestIngressBudgetWatchdogRepairsLastAcceptedPlan(t *testing.T) {
 
 func TestIngressBudgetRejectsApplyWithoutReplacingAcceptedPlan(t *testing.T) {
 	d, runner := eventDaemon(t, time.Hour)
-	d.readProtectedPrefixes = func(model.LAN) ([]netip.Prefix, error) { return nil, nil }
+	d.readTopology = func(model.LAN) (netfilter.Topology, error) { return netfilter.Topology{}, nil }
 	d.opt.ARPPath = oversizedIngressARP(t)
 	draft := quietConfig(t)
 	draft.LAN.Interface = "br0"

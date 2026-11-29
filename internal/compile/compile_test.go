@@ -204,6 +204,57 @@ func TestCompileMultipleIngressInterfaces(t *testing.T) {
 	}
 }
 
+func TestCompileEligibleIngressScopesLearnedPolicies(t *testing.T) {
+	const arp = `IP address HW type Flags HW address Mask Device
+192.0.2.10 0x1 0x2 02:00:00:00:00:01 * br0
+192.0.2.20 0x1 0x2 02:00:00:00:00:02 * br1
+`
+	cfg := &model.Config{
+		LAN:     model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1"}},
+		Clients: []model.Client{{MAC: "02:00:00:00:00:02", Mode: model.ModeSplit}},
+	}
+	cfg.Defaults()
+	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), true)
+	out, err := Compile(Input{Config: cfg, Neighbors: neighbors, IngressInterfaces: []string{"br0"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"br0"}; !slices.Equal(out.Plan.Interfaces, want) {
+		t.Fatalf("Interfaces = %v, want %v", out.Plan.Interfaces, want)
+	}
+	if len(out.Plan.SourcesIngress) != 0 {
+		t.Fatalf("learned policy on an ineligible ingress must not install: %+v", out.Plan.SourcesIngress)
+	}
+	rules := out.Plan.Render()
+	if strings.Contains(rules, "-i br1 ") {
+		t.Fatalf("ineligible ingress received rules:\n%s", rules)
+	}
+	if !strings.Contains(rules, "-A "+netfilter.ChainDNS+" -i br0 -p udp") {
+		t.Fatalf("eligible ingress lost DNS interception:\n%s", rules)
+	}
+}
+
+func TestCompileNoEligibleIngressInstallsNothing(t *testing.T) {
+	cfg := &model.Config{
+		LAN:      model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1"}},
+		Networks: []model.Network{{Name: "LAN", CIDR: "192.0.2.0/24", Mode: model.ModeSplit}},
+	}
+	cfg.Defaults()
+	out, err := Compile(Input{Config: cfg, IngressInterfaces: []string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Plan.Interfaces) != 0 || out.Plan.SourceCount() == 0 {
+		t.Fatalf("plan must keep source policy but no ingress: %+v", out.Plan)
+	}
+	rules := out.Plan.Render()
+	for _, forbidden := range []string{"-i ", "KEENPROXY_DNS -i", "REDIRECT --to-ports 7901", "TPROXY"} {
+		if strings.Contains(rules, forbidden) {
+			t.Fatalf("empty eligible ingress rendered %q:\n%s", forbidden, rules)
+		}
+	}
+}
+
 func TestCompileRejectsResolvedIngressRuleOverflow(t *testing.T) {
 	const mac = "02:00:00:00:00:99"
 	neighbors := func(n int) devices.Neighbors {
@@ -337,7 +388,7 @@ func TestCompileAmbiguousOffKeepsOtherIngress(t *testing.T) {
 		},
 	}
 	cfg.Defaults()
-	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces())
+	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), true)
 	out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
 	if err != nil {
 		t.Fatal(err)
@@ -377,7 +428,7 @@ func TestCompileConflictingLearnedIPv4DoesNotCreatePositiveOverride(t *testing.T
 		Clients: []model.Client{{MAC: "02:00:00:00:00:01", Mode: model.ModeSplit}},
 	}
 	cfg.Defaults()
-	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces())
+	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), true)
 	out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
 	if err != nil {
 		t.Fatal(err)
@@ -400,7 +451,7 @@ func TestCompileLearnedPositiveUsesObservedIngress(t *testing.T) {
 		Clients:   []model.Client{{MAC: "02:00:00:00:00:01", Mode: model.ModeSplit}},
 	}
 	cfg.Defaults()
-	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces())
+	neighbors := devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), true)
 	out, err := Compile(Input{Config: cfg, Neighbors: neighbors})
 	if err != nil {
 		t.Fatal(err)

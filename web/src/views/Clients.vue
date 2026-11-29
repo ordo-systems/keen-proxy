@@ -12,15 +12,18 @@ import { computed, onMounted, ref, toRaw } from 'vue'
 import { NButton, NInput, NSwitch, NTooltip, useDialog } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { Users, Plus, Trash2, RefreshCw, ChevronDown, ChevronRight, Network as NetIcon, Search, UserPlus } from '@lucide/vue'
-import { store, selectableConnections, targetLabel } from '../store'
+import {
+  store, selectableConnections, targetLabel, isEditorOnlyClient, markConfiguredClient, markEditorOnlyClient,
+} from '../store'
 import type { Client, Device, Mode, RouterInterface } from '../types'
 import { deviceDisplayName, deviceMatches } from '../deviceNames'
 import { api } from '../api'
 import { discoveredLANs, discoveredLANState, inNet, setDiscoveredLANMode } from '../lanDiscovery'
 import { routerInterfaceName } from '../routerInterface'
 import {
-  clientRouting, networkParticipationMode, networkRoutingMode, networkRoutingPolicy, participationPolicy,
-  policyNetwork, routingPolicy, selectedRouting, setManualNetworkMode,
+  canResetClientOverride, clientRouting, clientRoutingView, clientTargetOverride, networkParticipationMode, networkRoutingMode,
+  networkRoutingPolicy, participationPolicy, policyNetwork, resetClientOverride, routingPolicy,
+  selectedRouting, setManualNetworkMode, type ClientRoutingPolicy,
 } from '../clientRouting'
 import VPNNetworkHints from '../components/VPNNetworkHints.vue'
 
@@ -123,7 +126,12 @@ interface Row {
   mac: string
 }
 
-type PolicyRow = Row & { network?: Network; policy: ReturnType<typeof clientRouting> }
+type PolicyRow = Row & {
+  network?: Network
+  policy: ClientRoutingPolicy
+  effective: ClientRoutingPolicy
+  suppressed: boolean
+}
 
 interface Section {
   net?: Network
@@ -173,10 +181,12 @@ const sections = computed(() => {
   for (const r of rows.value) {
     const network = policyNetwork(nets, r.ip)
     const group = (network ? byNetwork.get(network) : detectedRows.find(sec => r.ip && inNet(r.ip, sec.detected!.subnet.cidr))) ?? other
-    const policy = clientRouting(r.client, network)
+    const view = clientRoutingView(r.client, network, r.device?.address_conflict)
     group.total++
-    if (policy.source === 'network') group.inherited++
-    if (!needle || deviceMatches(needle, r.client, r.device, r.ip, r.mac)) group.rows.push({ ...r, network, policy })
+    if (view.effective.source === 'network') group.inherited++
+    if (!needle || deviceMatches(needle, r.client, r.device, r.ip, r.mac)) {
+      group.rows.push({ ...r, network, policy: view.saved, effective: view.effective, suppressed: view.suppressed })
+    }
   }
   const list = [...detectedRows, ...manual]
   return other.rows.length ? [...list, other] : list
@@ -253,6 +263,8 @@ function nextClientParticipation(r: PolicyRow, on: boolean) {
 }
 
 function clientParticipationDisabled(r: PolicyRow) {
+  // Enabling a suppressed positive override cannot take effect.
+  if (r.suppressed) return r.effective.mode === 'off'
   return r.policy.mode === 'off' && !nextClientParticipation(r, true)
 }
 
@@ -260,22 +272,34 @@ function rowName(r: Row) {
   return deviceDisplayName(r.client, r.device, r.ip, r.mac)
 }
 
+// Row controls show the effective policy; a suppressed override is called out separately.
 function clientRoute(r: PolicyRow) {
-  return selectedRouting({ mode: r.policy.mode, target: r.policy.editableTarget })
+  return selectedRouting({ mode: r.effective.mode, target: r.effective.editableTarget })
 }
 
 function resetClientRouting(r: PolicyRow) {
-  if (!r.network || !r.client || r.policy.source === 'network') return
-  delete r.client.mode
-  delete r.client.target
+  resetClientOverride(cfg.value.clients!, r.client, r.network, r.client ? isEditorOnlyClient(r.client) : false)
 }
 
 // Create a draft override only when a discovered device is edited.
 function ensureClient(r: Row): Client {
   if (r.client) return r.client
-  const c: Client = { name: '', mac: r.mac, mode: '' }
+  const c: Client = { name: '', mac: r.mac }
+  markEditorOnlyClient(c)
   cfg.value.clients!.push(c)
   return c
+}
+
+function setClientName(r: Row, name: string) {
+  if (!r.client) return
+  r.client.name = name
+  markConfiguredClient(r.client)
+}
+
+function setClientMac(r: Row, mac: string) {
+  if (!r.client) return
+  r.client.mac = mac
+  markConfiguredClient(r.client)
 }
 
 function setParticipation(r: PolicyRow, on: boolean) {
@@ -286,6 +310,13 @@ function setParticipation(r: PolicyRow, on: boolean) {
 function setClientRouting(r: PolicyRow, mode: RoutingMode, target = r.policy.editableTarget || firstConnection.value) {
   if (mode === clientRoute(r) && (mode === 'split' || target === r.policy.editableTarget)) return
   const next = routingPolicy(mode, r.policy.mode !== 'off', knownTarget(target))
+  if (next) Object.assign(ensureClient(r), next)
+}
+
+// A connection choice changes only the target; the mode stays inherited or explicit.
+function setClientTarget(r: PolicyRow, target: string) {
+  if (target === r.effective.editableTarget) return
+  const next = clientTargetOverride(target, knownTarget)
   if (next) Object.assign(ensureClient(r), next)
 }
 
@@ -447,19 +478,25 @@ function modeText(m: string) {
             <span class="name">
               <i :class="['dot', r.device ? 'on' : 'off']" :title="r.device ? t('clients.online') : t('clients.offline')" />
               <span class="device-identity">
-                <NInput v-if="r.client" v-model:value="r.client.name" size="tiny" :placeholder="deviceDisplayName(undefined, r.device, r.ip, r.mac)" :input-props="{ 'aria-label': t('clients.thName') }" />
+                <NInput v-if="r.client" :value="r.client.name" size="tiny" :placeholder="deviceDisplayName(undefined, r.device, r.ip, r.mac)" :input-props="{ 'aria-label': t('clients.thName') }" @update:value="(name: string) => setClientName(r, name)" />
                 <span v-else>{{ rowName(r) }}</span>
                 <small v-if="r.device?.hostname && r.client?.name" class="muted">{{ t('clients.discoveredName', { name: r.device.hostname, source: r.device.hostname_source === 'dhcp' ? 'DHCP' : 'DNS' }) }}</small>
-                <span v-if="r.policy.source === 'mixed'" class="muted">
-                  {{ t(r.policy.mode === 'full' ? 'clients.inheritedModeOwnConnection' : 'clients.inheritedModeUnusedConnection') }}
+                <span v-if="r.effective.source === 'mixed'" class="muted">
+                  {{ t(r.effective.mode === 'full' ? 'clients.inheritedModeOwnConnection' : 'clients.inheritedModeUnusedConnection') }}
                 </span>
-                <span v-else-if="r.policy.source === 'none'" class="muted">
+                <span v-else-if="r.effective.source === 'none'" class="muted">
                   {{ t(sec.detected ? 'clients.unconfiguredNetwork' : 'clients.noMatchingNetwork') }}
                 </span>
-                <small v-if="r.policy.source === 'network'" class="muted">{{ t('clients.inheritsNetwork') }}</small>
-                <small v-else-if="r.policy.source === 'own'" class="muted">{{ t('clients.clientOverride') }}</small>
+                <small v-if="r.effective.source === 'network'" class="muted">{{ t('clients.inheritsNetwork') }}</small>
+                <small v-else-if="r.effective.source === 'own'" class="muted">{{ t('clients.clientOverride') }}</small>
+                <small v-if="r.suppressed" class="conflict-note">
+                  {{ t('clients.addressConflictInactive', { ip: r.ip || '—' }) }}
+                  {{ r.network
+                    ? t('clients.addressConflictNetwork', { mode: modeText(r.effective.mode) })
+                    : t('clients.addressConflictNoNetwork') }}
+                </small>
                 <NButton
-                  v-if="r.network && r.client && r.policy.source !== 'network'"
+                  v-if="canResetClientOverride(r.client, r.network, r.policy, r.suppressed)"
                   class="reset-routing"
                   text
                   size="small"
@@ -475,7 +512,7 @@ function modeText(m: string) {
             </span>
             <span class="row-field">
               <small class="m-label muted">{{ t('clients.thMAC') }}</small>
-              <NInput v-if="r.client" v-model:value="r.client.mac" size="tiny" class="mono" placeholder="aa:bb:cc:dd:ee:ff" :input-props="{ 'aria-label': t('clients.thMAC') }" />
+              <NInput v-if="r.client" :value="r.client.mac" size="tiny" class="mono" placeholder="aa:bb:cc:dd:ee:ff" :input-props="{ 'aria-label': t('clients.thMAC') }" @update:value="(mac: string) => setClientMac(r, mac)" />
               <span v-else class="chip mono">{{ r.mac }}</span>
             </span>
             <span class="row-field">
@@ -484,14 +521,15 @@ function modeText(m: string) {
                 v-if="clientRoute(r) === 'full'"
                 class="route-select"
                 :aria-label="t('clients.connectionFor', { name: rowName(r) })"
-                :value="r.policy.editableTarget || ''"
-                @change="setClientRouting(r, 'full', ($event.target as HTMLSelectElement).value)"
+                :value="r.effective.editableTarget || ''"
+                :disabled="r.suppressed"
+                @change="setClientTarget(r, ($event.target as HTMLSelectElement).value)"
               >
                 <option value="" disabled>{{ t('clients.directNoTunnel') }}</option>
-                <option v-for="choice in connectionChoices(r.policy.editableTarget)" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
+                <option v-for="choice in connectionChoices(r.effective.editableTarget)" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
               </select>
               <span v-else class="conn-text">
-                {{ r.policy.mode === 'full' && r.policy.target ? targetLabel(r.policy.target) : r.policy.mode === 'split' ? t('clients.byRuleGroups') : t('clients.directNoTunnel') }}
+                {{ r.effective.mode === 'full' && r.effective.target ? targetLabel(r.effective.target) : r.effective.mode === 'split' ? t('clients.byRuleGroups') : t('clients.directNoTunnel') }}
               </span>
             </span>
             <span class="row-field">
@@ -500,6 +538,7 @@ function modeText(m: string) {
                 class="route-select"
                 :aria-label="t('clients.routingModeFor', { name: rowName(r) })"
                 :value="clientRoute(r)"
+                :disabled="r.suppressed"
                 @change="setClientRouting(r, ($event.target as HTMLSelectElement).value as RoutingMode)"
               >
                 <option value="split">{{ t('mode.split') }}</option>
@@ -510,12 +549,12 @@ function modeText(m: string) {
               <NSwitch
                 size="medium"
                 :aria-label="t('clients.clientParticipation', { name: rowName(r) })"
-                :value="r.policy.mode !== 'off'"
+                :value="r.effective.mode !== 'off'"
                 :disabled="clientParticipationDisabled(r)"
                 :aria-disabled="clientParticipationDisabled(r)"
                 @update:value="(v: boolean) => setParticipation(r, v)"
               />
-              <small :class="r.policy.mode !== 'off' ? 'ok' : 'muted'">{{ r.policy.mode !== 'off' ? t('clients.participates') : t('mode.off') }}</small>
+              <small :class="r.effective.mode !== 'off' ? 'ok' : 'muted'">{{ r.effective.mode !== 'off' ? t('clients.participates') : t('mode.off') }}</small>
             </div>
             <span class="r">
               <NButton v-if="r.client" size="tiny" quaternary type="error" :aria-label="t('clients.removeAria')" @click="removeClient(r)">
@@ -536,6 +575,7 @@ function modeText(m: string) {
 <style scoped>
 .device-identity { display:flex; flex-direction:column; min-width:0; gap:3px; }
 .device-identity small { overflow-wrap:anywhere; }
+.conflict-note { color: var(--warn); }
 .title-icon {
   color: #60a5fa;
 }

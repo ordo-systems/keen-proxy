@@ -35,13 +35,65 @@ export function policyNetwork(networks: readonly Network[], ip: string): Network
   })
 }
 
-export function clientRouting(client?: Client, network?: Network) {
-  const mode = client?.mode || network?.mode || 'off'
+export interface ClientRoutingPolicy {
+  mode: RoutingMode | 'off'
+  target?: string
+  source: 'none' | 'network' | 'mixed' | 'own'
+  editableTarget?: string
+}
+
+export interface ClientRoutingStatus {
+  // Stored policy, including an override that may be inactive.
+  saved: ClientRoutingPolicy
+  // Policy the compiler actually applies.
+  effective: ClientRoutingPolicy
+  suppressed: boolean
+}
+
+export function clientRouting(client?: Client, network?: Network): ClientRoutingPolicy {
+  const configuredMode = client?.mode || network?.mode
+  const mode: ClientRoutingPolicy['mode'] = configuredMode ? configuredMode : 'off'
   const target = client?.target || network?.target || (mode === 'full' ? 'direct' : undefined)
   const source = client?.mode ? 'own' : !network ? 'none' : client?.target ? 'mixed' : 'network'
   // An off network's target may just be a fallback for other clients.
   const editableTarget = mode === 'off' ? client?.target : target
-  return { mode, target, source, editableTarget } as const
+  return { mode, target, source, editableTarget }
+}
+
+// The compiler ignores a learned positive client policy when different MACs
+// claim one IPv4 in multi-LAN mode. Static IP policies and Off stay active.
+export function clientRoutingView(client: Client | undefined, network: Network | undefined, addressConflict = false): ClientRoutingStatus {
+  const saved = clientRouting(client, network)
+  const suppressed = !!addressConflict && !!client && !client.ip && saved.source !== 'network' &&
+    (saved.mode === 'full' || saved.mode === 'split')
+  return { saved, effective: suppressed ? clientRouting(undefined, network) : saved, suppressed }
+}
+
+// Choosing a connection overrides only the target. The client keeps its own
+// mode or continues inheriting the network mode.
+export function clientTargetOverride(target: string | undefined, knownTarget: (target?: string) => string | undefined): Pick<Client, 'target'> | undefined {
+  const known = knownTarget(target)
+  return known ? { target: known } : undefined
+}
+
+// A suppressed override without a matching network would otherwise leave
+// disabled controls and no reset action. A network-inheriting row has no
+// override to clear.
+export function canResetClientOverride(client: Client | undefined, network: Network | undefined, policy: ClientRoutingPolicy, suppressed: boolean): boolean {
+  return !!client && (!!network || suppressed) && policy.source !== 'network'
+}
+
+// Reset either clears saved policy fields or removes a row created only by
+// the routing editor for a discovered MAC.
+export function resetClientOverride(clients: Client[], client: Client | undefined, network: Network | undefined, editorOnly: boolean) {
+  if (!client || clientRouting(client, network).source === 'network') return
+  if (editorOnly) {
+    const index = clients.indexOf(client)
+    if (index >= 0) clients.splice(index, 1)
+    return
+  }
+  delete client.mode
+  delete client.target
 }
 
 export function selectedRouting({ mode, target }: Policy): RoutingMode {

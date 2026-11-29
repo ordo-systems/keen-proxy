@@ -200,6 +200,8 @@ Open **Connections → Clients**. Network defaults apply to matching subnets; pe
 
 Expand a subnet to see its devices and how many inherit its settings. Change participation, routing mode, or connection directly in a device row to override the subnet policy for that device. **Reset to network settings** removes the override and uses the subnet's current settings. Changing the mode or connection of a device that is not participating does not turn participation on. Turning off participation is not an internet block and does not turn off DNS interception, which is configured separately. An overlapping active subnet can still intercept traffic from an Off subnet. Scanning does not create or enable device policies, and a device you explicitly turn off stays off. When you enable a subnet yourself, its policy applies to matching addresses, including devices not yet discovered.
 
+Changing only a device's connection leaves its routing mode inherited. If the same discovered IPv4 address belongs to different MACs, the panel marks the affected MAC-based override inactive. An applicable network policy can still route that address; a manually configured static IP is not treated as a learned address.
+
 ![Networks and individual client policies](../assets/screenshots/en-clients.png)
 
 ### Discover local networks
@@ -208,7 +210,7 @@ Expand a subnet to see its devices and how many inherit its settings. Change par
 
 If a discovered subnet overlaps another network or adding its interface would also activate a different policy, configure it manually instead. This avoids expanding interception beyond the selected subnet.
 
-VPN tunnels and WAN interfaces are not offered as LAN networks.
+VPN tunnels, WAN interfaces, and host-only IPv4 prefixes (`/32`) are not offered as LAN networks.
 
 ### Add a VPN client network
 
@@ -234,7 +236,7 @@ Use the router's interface names, not a comma-separated string. A configured int
 
 `0.0.0.0:5354` is the default when no listener address is set. The interface list restricts interception, not direct access to the DNS listener. Keep the listener port restricted to trusted clients in the router firewall.
 
-Automatic LAN suggestions exclude bridges with a port carrying a default route.
+The additional ingress picker excludes known uplinks, including bridges with a port used by the default route. In multiple-interface mode, an interface that is missing or has no IPv4 address can remain configured, but KeenProxy does not intercept on it until it is eligible. This applies to DNS interception as well as application traffic.
 If the discovered client addresses expand the interface-scoped rules beyond the firewall budget, KeenProxy rejects the new plan rather than dropping individual exclusions.
 
 The list selects where IPv4 traffic can be intercepted; it does not assign a routing policy. Add each participating IPv4 subnet under **Connections → Clients** and apply once. For clients of a WireGuard server on the router, select its ingress interface and add the tunnel subnet. Those clients can route by subnet without appearing in the MAC-based device list. Use distinct subnets if you need different policies.

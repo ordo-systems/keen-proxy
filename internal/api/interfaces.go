@@ -458,20 +458,26 @@ func interfaceInventory(links []net.Interface, topology interfaceTopology, ndm m
 		}
 		match := matches[raw.Name]
 		row.Label = match.label
-		blockLAN := match.blockLAN || tunnelBridges[raw.Index] || uplinkMasters[raw.Index] || raw.Index > 0 && raw.Index == wanMaster
-		classifyInterface(row, link, match.info, lan, topology.routesKnown, topology.defaults[raw.Index], blockLAN)
+		uplink := uplinkMasters[raw.Index] || raw.Index > 0 && raw.Index == wanMaster
+		blockLAN := match.blockLAN || tunnelBridges[raw.Index] || uplink
+		classifyInterface(row, link, match.info, lan, topology.routesKnown, topology.defaults[raw.Index], blockLAN, uplink)
 	}
 	slices.SortFunc(result, func(a, b routerInterface) int { return strings.Compare(a.Name, b.Name) })
 	return result
 }
 
-func classifyInterface(row *routerInterface, link kernelInterface, ndm ndmInterface, lan model.LAN, routesKnown, defaultRoute, blockLAN bool) {
+func classifyInterface(row *routerInterface, link kernelInterface, ndm ndmInterface, lan model.LAN, routesKnown, defaultRoute, blockLAN, uplink bool) {
 	row.Kind = link.kind
 	if row.Kind == "" && ndm.wireguard {
 		row.Kind = "wireguard"
 	}
 	switch {
 	case row.Name == lan.WAN:
+		row.Role = "wan"
+	case uplink:
+		// A configured WAN port or a default-route port marks its bridge master
+		// as an uplink. Expose that evidence so the picker cannot offer it as a
+		// new LAN, while saved ingress stays removable.
 		row.Role = "wan"
 	case ndm.vpnServer:
 		if row.Kind == "wireguard" && link.master == 0 {

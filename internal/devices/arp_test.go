@@ -14,15 +14,55 @@ func TestParseARP(t *testing.T) {
 192.168.7.254    0x1         0x0         00:00:00:00:00:00     *        br0
 10.1.30.5        0x1         0x2         aa:bb:cc:dd:ee:01     *        br1
 `
-	got := ParseARP(strings.NewReader(arp), []string{"br0"})
+	got := ParseARP(strings.NewReader(arp), []string{"br0"}, false)
 	if len(got.Unique) != 1 || got.Unique["02:00:00:00:00:10"].IP.String() != "192.168.7.104" {
 		t.Errorf("ParseARP(br0) = %v", got)
 	}
-	if got := ParseARP(strings.NewReader(arp), nil); len(got.Unique)+len(got.Multiple) != 0 {
+	if got := ParseARP(strings.NewReader(arp), nil, false); len(got.Unique)+len(got.Multiple) != 0 {
 		t.Errorf("without selected interfaces want no entries, got %v", got)
 	}
-	if got := ParseARP(strings.NewReader(arp), []string{"*"}); len(got.Unique)+len(got.Multiple) != 0 {
+	if got := ParseARP(strings.NewReader(arp), []string{"*"}, false); len(got.Unique)+len(got.Multiple) != 0 {
 		t.Errorf("interface matching must be exact, got %v", got)
+	}
+}
+
+func TestIPv4OwnersMarksConflictsAcrossUniqueAndMultiple(t *testing.T) {
+	const arp = `IP address HW type Flags HW address Mask Device
+192.0.2.10 0x1 0x2 02:00:00:00:00:01 * br0
+192.0.2.10 0x1 0x2 02:00:00:00:00:02 * br1
+192.0.2.20 0x1 0x2 02:00:00:00:00:03 * br0
+192.0.2.20 0x1 0x2 02:00:00:00:00:03 * br1
+192.0.2.30 0x1 0x2 02:00:00:00:00:04 * br0
+`
+	neighbors := ParseARP(strings.NewReader(arp), []string{"br0", "br1"}, true)
+	owners := IPv4Owners(neighbors)
+	if owner, ok := owners[netip.MustParseAddr("192.0.2.10")]; !ok || owner != "" {
+		t.Fatalf("shared IPv4 owner = %q, %t", owner, ok)
+	}
+	if owner := owners[netip.MustParseAddr("192.0.2.20")]; owner != "02:00:00:00:00:03" {
+		t.Fatalf("multi-ingress owner of one MAC = %q", owner)
+	}
+	if owner := owners[netip.MustParseAddr("192.0.2.30")]; owner != "02:00:00:00:00:04" {
+		t.Fatalf("unique owner = %q", owner)
+	}
+}
+
+func TestParseARPMultiLANKeepsAmbiguityWithOneEligibleInterface(t *testing.T) {
+	const arp = `IP address HW type Flags HW address Mask Device
+192.0.2.10 0x1 0x2 02:00:00:00:00:01 * br0
+192.0.2.11 0x1 0x2 02:00:00:00:00:01 * br0
+`
+	neighbors := ParseARP(strings.NewReader(arp), []string{"br0"}, true)
+	if _, ok := neighbors.Unique["02:00:00:00:00:01"]; ok {
+		t.Fatalf("one eligible interface hid a configured multi-LAN ambiguity: %+v", neighbors)
+	}
+	if got := neighbors.Multiple["02:00:00:00:00:01"]; len(got) != 2 ||
+		got[0].IP.String() != "192.0.2.10" || got[1].IP.String() != "192.0.2.11" {
+		t.Fatalf("filtered multi-LAN bindings = %+v", got)
+	}
+	single := ParseARP(strings.NewReader(arp), []string{"br0"}, false)
+	if got := single.Unique["02:00:00:00:00:01"].IP.String(); got != "192.0.2.11" {
+		t.Fatalf("single-LAN last row = %s", got)
 	}
 }
 
@@ -49,9 +89,9 @@ func TestParseARPMultipleIngress(t *testing.T) {
 		"192.0.2.60   0x1 0x2 aa:bb:cc:dd:ee:08 * br1",
 	}
 	parse := func(interfaces []string) Neighbors {
-		return ParseARP(strings.NewReader(header+strings.Join(rows, "\n")), interfaces)
+		return ParseARP(strings.NewReader(header+strings.Join(rows, "\n")), interfaces, true)
 	}
-	if got := parse([]string{"br0"}); got.Unique["aa:bb:cc:dd:ee:07"].IP.String() != "192.0.2.51" || len(got.Multiple) != 0 {
+	if got := ParseARP(strings.NewReader(header+strings.Join(rows, "\n")), []string{"br0"}, false); got.Unique["aa:bb:cc:dd:ee:07"].IP.String() != "192.0.2.51" || len(got.Multiple) != 0 {
 		t.Errorf("single LAN should keep the last entry, got %+v", got)
 	}
 	want := Neighbors{

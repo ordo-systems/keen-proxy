@@ -67,6 +67,8 @@ func TestLANRejectsInvalidIngressBeforeCompilation(t *testing.T) {
 		{`lan: {additional_interfaces: [br0]}`, "duplicate interface"},
 		{`lan: {additional_interfaces: [br1, br1]}`, "duplicate interface"},
 		{`lan: {additional_interfaces: [lo]}`, "loopback"},
+		{`lan: {interface: lo, additional_interfaces: [br1]}`, "loopback"},
+		{`lan: {interface: lo, wan: lo}`, "loopback"},
 		{`lan: {wan: eth3, additional_interfaces: [eth3]}`, "configured WAN"},
 		{"lan: {additional_interfaces: [br1]}\ndns: {listen: '127.0.0.1:5354'}", "dns.listen"},
 	} {
@@ -75,6 +77,10 @@ func TestLANRejectsInvalidIngressBeforeCompilation(t *testing.T) {
 				t.Fatalf("configuration should be rejected at %s: %v", tc.field, err)
 			}
 		})
+	}
+	// The historical single-ingress loopback setup remains loadable.
+	if _, err := Parse([]byte(`lan: {interface: lo}`)); err != nil {
+		t.Fatalf("legacy loopback ingress must load: %v", err)
 	}
 	if _, err := Parse([]byte(`lan: {interface: "guest~lab", additional_interfaces: [br-lan.30, nwg0, "123", "lan+guest"]}`)); err != nil {
 		t.Fatalf("literal names must not require installed links: %v", err)

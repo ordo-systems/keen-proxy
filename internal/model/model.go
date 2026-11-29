@@ -159,14 +159,22 @@ func (l LAN) IngressInterfaces() []string {
 }
 
 func (l LAN) validate(add func(string, ...any)) {
-	check := func(field, name string) {
+	// Literal names are validated before runtime topology: a missing link is
+	// allowed but never receives interception rules.
+	checkName := func(field, name string) {
 		if !validIngressName(name) {
 			add("%s: expected one interface name (use lan.additional_interfaces for more)", field)
-		} else if name == "lo" || name == l.WAN {
-			add("%s: cannot use loopback or the configured WAN interface", field)
 		}
 	}
-	check("lan.interface", l.Interface)
+	checkName("lan.interface", l.Interface)
+	switch {
+	case l.Interface == l.WAN:
+		add("lan.interface: cannot use loopback or the configured WAN interface")
+	case l.Interface == "lo" && len(l.AdditionalInterfaces) != 0:
+		// Keep the historical single-ingress loopback setup loadable, but
+		// multi-LAN interception requires real client-facing links.
+		add("lan.interface: cannot use loopback or the configured WAN interface")
+	}
 	if len(l.AdditionalInterfaces) == 0 {
 		return
 	}
@@ -174,7 +182,10 @@ func (l LAN) validate(add func(string, ...any)) {
 	seen[l.Interface] = true
 	for i, name := range l.AdditionalInterfaces {
 		field := fmt.Sprintf("lan.additional_interfaces[%d]", i)
-		check(field, name)
+		checkName(field, name)
+		if name == "lo" || name == l.WAN {
+			add("%s: cannot use loopback or the configured WAN interface", field)
+		}
 		if seen[name] {
 			add("%s: duplicate interface %q", field, name)
 		}

@@ -94,6 +94,11 @@ func newMemoryDaemon(t *testing.T, path string, run netfilter.Runner) *Daemon {
 		},
 		SingBoxLog: os.DevNull,
 	})
+	// Unit fixtures use synthetic interface names; keep them eligible unless a
+	// test installs its own topology snapshot.
+	d.readTopology = func(lan model.LAN) (netfilter.Topology, error) {
+		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: lan.IngressInterfaces()}}, nil
+	}
 	return d
 }
 

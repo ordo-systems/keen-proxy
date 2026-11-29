@@ -27,20 +27,45 @@ type Neighbors struct {
 	Multiple map[string][]ARPBinding
 }
 
-// ReadARP reads completed MAC-to-IPv4 mappings for the selected ingress interfaces.
-func ReadARP(path string, interfaces []string) (Neighbors, error) {
+// ReadARP reads completed MAC-to-IPv4 mappings for the selected ingress
+// interfaces. multiLAN keeps conflicting addresses separate even when only one
+// configured interface is currently eligible.
+func ReadARP(path string, interfaces []string, multiLAN bool) (Neighbors, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return Neighbors{}, err
 	}
 	defer f.Close()
-	return ParseARP(f, interfaces), nil
+	return ParseARP(f, interfaces, multiLAN), nil
+}
+
+// IPv4Owners maps every observed IPv4 to its MAC. An empty owner marks an
+// address claimed by more than one MAC, including multi-ingress bindings.
+func IPv4Owners(neighbors Neighbors) map[netip.Addr]string {
+	owners := make(map[netip.Addr]string, len(neighbors.Unique))
+	add := func(ip netip.Addr, mac string) {
+		if previous, present := owners[ip]; present && previous != mac {
+			owners[ip] = ""
+		} else {
+			owners[ip] = mac
+		}
+	}
+	for mac, binding := range neighbors.Unique {
+		add(binding.IP, mac)
+	}
+	for mac, bindings := range neighbors.Multiple {
+		for _, binding := range bindings {
+			add(binding.IP, mac)
+		}
+	}
+	return owners
 }
 
 // ParseARP extracts completed IPv4 neighbors on the selected interfaces.
-// With one interface, the last completed row still wins. With multiple
-// interfaces, conflicting addresses are kept separate from unique bindings.
-func ParseARP(r io.Reader, interfaces []string) Neighbors {
+// Ambiguity handling follows the configuration, never the number of currently
+// eligible interfaces: multiLAN keeps conflicting bindings separate, while a
+// single-LAN configuration keeps the last completed row per MAC.
+func ParseARP(r io.Reader, interfaces []string, multiLAN bool) Neighbors {
 	out := Neighbors{Unique: make(map[string]ARPBinding)}
 	sc := bufio.NewScanner(r)
 	sc.Scan() // Header.
@@ -64,7 +89,7 @@ func ParseARP(r io.Reader, interfaces []string) Neighbors {
 		}
 		key := mac.String()
 		binding := ARPBinding{IP: ip, Interface: interfaces[idx]}
-		if len(interfaces) > 1 {
+		if multiLAN {
 			if bindings := out.Multiple[key]; bindings != nil {
 				out.Multiple[key] = append(bindings, binding)
 				continue

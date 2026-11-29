@@ -398,6 +398,22 @@ test('demo support YAML removes protocol payloads and other sensitive fields wit
   assert.deepEqual(await api.config(), applied)
 })
 
+test('demo redacted YAML aliases network names while ordinary backup keeps them', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  draft.networks = [{ name: 'br-wan', cidr: '192.0.2.0/24', mode: 'split' }]
+  await api.saveConfig(draft)
+
+  const redacted = await readConfigExport(true)
+  assert.equal(redacted.networks.length, 1)
+  assert.match(redacted.networks[0].name, /^network:/)
+  assert.equal(redacted.networks[0].name.includes('br-wan'), false)
+
+  const backup = await readConfigExport()
+  assert.equal(backup.networks[0].name, 'br-wan')
+})
+
 test('demo updates, rolls back, and saves a schedule without fetching', async (t) => {
   t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-07T02:00:00Z') })
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected network request') })

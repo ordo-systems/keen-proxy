@@ -40,7 +40,7 @@ import (
 )
 
 var errPolicyRouteAcquisition = errors.New("acquire TPROXY policy route")
-var errProtectionPreflight = errors.New("prepare protected IPv4 destinations")
+var errProtectionPreflight = errors.New("prepare runtime topology snapshot")
 
 // Options supplies local paths, runtime dependencies, and watchdog settings.
 type Options struct {
@@ -79,7 +79,9 @@ type Daemon struct {
 	moduleDiagnostics func(context.Context) netfilter.KernelModules
 	moduleAutoload    func(context.Context, string) (bool, error)
 
-	readProtectedPrefixes func(model.LAN) ([]netip.Prefix, error)
+	readTopology func(model.LAN) (netfilter.Topology, error)
+	// startupTopology is the single snapshot consumed by the first activation.
+	startupTopology *netfilter.Topology
 
 	// startupBlocked is protected by mu and closed on first successful activation.
 	startupBlocked chan struct{}
@@ -96,6 +98,13 @@ type Daemon struct {
 	plan        netfilter.Plan
 	planOn      bool // entry jumps may be installed (also after a partial install)
 	planPending bool // installation failed after the plan and its dependencies were prepared
+	// dependenciesPending marks rule-set files or engine state that may be
+	// partially updated. Jumps stay detached until a full republish succeeds.
+	dependenciesPending bool
+	// topology is the accepted runtime snapshot used by later recompiles.
+	topology netfilter.Topology
+	// ingressNotice deduplicates operator logs about skipped ingress.
+	ingressNotice string
 
 	planDetachPending bool // stale jumps not yet confirmed detached; never repair them
 
@@ -168,7 +177,7 @@ func New(opt Options) *Daemon {
 	d.tproxyProbe = opt.Firewall.TProxyReadiness
 	d.moduleDiagnostics = opt.Firewall.KernelModuleDiagnostics
 	d.moduleAutoload = opt.Firewall.AutoloadKernelModule
-	d.readProtectedPrefixes = netfilter.ReadProtectedPrefixes
+	d.readTopology = netfilter.ReadTopology
 	d.memoryBaseline = baseline
 	d.memoryDefault = memoryDefault
 	d.memoryActive = baseline
@@ -249,7 +258,25 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	}
 	d.adoptLegacyGeo(cfg)
 	d.reloadGeoLocked(cfg)
-	d.neighbors = d.readNeighbors(cfg)
+	multiLAN := len(cfg.LAN.AdditionalInterfaces) != 0
+	topology, topologyErr := d.readTopology(cfg.LAN)
+	if topologyErr != nil {
+		// Never substitute all configured interfaces when the snapshot that
+		// decides eligibility is unavailable.
+		d.neighbors = devices.Neighbors{Unique: map[string]devices.ARPBinding{}}
+		if blocked == nil {
+			blocked = fmt.Errorf("%w: %w", errProtectionPreflight, topologyErr)
+		}
+	} else {
+		d.normalizeTopology(&topology, cfg.LAN)
+		d.logIngress(topology.Ingress)
+		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, multiLAN)
+		if blocked == nil {
+			// Activation consumes this exact snapshot instead of reading a
+			// second topology that could disagree with the ARP set.
+			d.startupTopology = &topology
+		}
+	}
 	if blocked == nil {
 		if err := activate(ctx, cfg); err != nil {
 			// Unsafe topology or an oversized plan must not leave old jumps
@@ -257,14 +284,16 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 			if !errors.Is(err, errProtectionPreflight) &&
 				!errors.Is(err, compile.ErrIngressRuleBudget) &&
 				(!tproxyEnrolled || (!d.planPending && !errors.Is(err, errPolicyRouteAcquisition))) {
+				d.startupTopology = nil
 				return nil, err
 			}
 			blocked = err
 		}
 	}
+	d.startupTopology = nil
 	if blocked != nil {
 		d.stopInterceptionLocked()
-		if err := d.detachFirewallLocked(context.Background()); err != nil {
+		if err := d.detachFirewallLocked(context.Background(), firewallStartupDetachTimeout); err != nil {
 			return nil, fmt.Errorf("detach residual interception rules: %w", err)
 		}
 		d.planPending = false
@@ -339,7 +368,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	if err := d.applyAdmissionLocked(ctx); err != nil {
 		return err
 	}
-	protected, err := d.prepareProtectionLocked(ctx, cfg.LAN)
+	topology, err := d.prepareTopologyLocked(ctx, cfg.LAN)
 	if err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
@@ -349,11 +378,13 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	activation := d.startupBlocked
 	neighbors := d.neighbors
 	ingressChanged := prev != nil && lanIngressChanged(prev.LAN, cfg.LAN)
-	// First activation and a rejected neighbor update need a fresh snapshot.
-	if activation != nil || prev == nil || ingressChanged || d.neighborUpdatePending {
-		d.neighbors = d.readNeighbors(cfg)
+	runtimeIngressChanged := prev == nil || !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
+	// First activation, a rejected neighbor update, or any ingress change
+	// needs a fresh snapshot.
+	if activation != nil || prev == nil || ingressChanged || runtimeIngressChanged || d.neighborUpdatePending {
+		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
 	}
-	if err := d.applyProtectedLocked(ctx, cfg, protected); err != nil {
+	if err := d.applyProtectedLocked(ctx, cfg, topology); err != nil {
 		// Rollback must compile from the previous snapshot, not from draft ingress
 		// or a second ARP scan.
 		d.neighbors = neighbors
@@ -386,7 +417,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 					// The previous plan is not prepared even if ingress did not
 					// change. Never allow a firewall-only retry of the draft.
 					if d.planOn && !d.planDetachPending {
-						if detachErr := d.detachFirewallLocked(context.Background()); detachErr != nil {
+						if detachErr := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); detachErr != nil {
 							d.log.Warn("detach unready interception", "err", detachErr)
 							details += "; detach failed: " + detachErr.Error()
 						}
@@ -556,37 +587,73 @@ func stageRecoveryFile(path string, data []byte) (string, error) {
 	return f.Name(), nil
 }
 
-// prepareProtectionLocked runs before replacing the active or pending plan.
-func (d *Daemon) prepareProtectionLocked(ctx context.Context, lan model.LAN) ([]netip.Prefix, error) {
+// prepareTopologyLocked reads one runtime snapshot before replacing the active
+// or pending plan. A failed snapshot must not be papered over with a stale view.
+func (d *Daemon) prepareTopologyLocked(ctx context.Context, lan model.LAN) (netfilter.Topology, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("%w: %w", errProtectionPreflight, err)
+		return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 	}
 	if d.planDetachPending {
-		if err := d.detachFirewallLocked(ctx); err != nil {
-			return nil, fmt.Errorf("%w: %w", errProtectionPreflight, err)
+		if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
+			return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 		}
 	}
-	protected, err := d.readProtectedPrefixes(lan)
+	if d.startupTopology != nil {
+		topology := *d.startupTopology
+		d.startupTopology = nil
+		return topology, nil
+	}
+	topology, err := d.readTopology(lan)
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errProtectionPreflight, err)
+		return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 	}
-	return protected, nil
+	d.normalizeTopology(&topology, lan)
+	d.logIngress(topology.Ingress)
+	return topology, nil
+}
+
+// normalizeTopology keeps compile-only stubs on the configured interface list
+// while preserving an explicitly empty eligible set from the real snapshot.
+func (d *Daemon) normalizeTopology(topology *netfilter.Topology, lan model.LAN) {
+	if topology.Ingress.Interfaces == nil {
+		topology.Ingress.Interfaces = lan.IngressInterfaces()
+	}
+}
+
+// logIngress reports why configured interfaces are not intercepted and warns
+// when no eligible interface remains. Repeated snapshots stay quiet.
+func (d *Daemon) logIngress(selection netfilter.IngressSelection) {
+	var skipped []string
+	for _, item := range selection.Skipped {
+		skipped = append(skipped, item.Interface+": "+item.Reason)
+	}
+	notice := strings.Join(skipped, "; ")
+	if notice == d.ingressNotice {
+		return
+	}
+	d.ingressNotice = notice
+	if notice != "" {
+		d.log.Warn("configured LAN ingress not intercepted", "skipped", notice)
+	}
+	if len(selection.Interfaces) == 0 {
+		d.log.Warn("no eligible LAN ingress; interception rules will not match traffic")
+	}
 }
 
 // applyLocked reconciles runtime state with cfg while d.mu is held.
 func (d *Daemon) applyLocked(ctx context.Context, cfg *model.Config) error {
-	protected, err := d.prepareProtectionLocked(ctx, cfg.LAN)
+	topology, err := d.prepareTopologyLocked(ctx, cfg.LAN)
 	if err != nil {
 		return err
 	}
-	return d.applyProtectedLocked(ctx, cfg, protected)
+	return d.applyProtectedLocked(ctx, cfg, topology)
 }
 
-func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, protected []netip.Prefix) error {
-	out, err := d.compileConfigLocked(cfg, protected)
+func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, topology netfilter.Topology) error {
+	out, err := d.compileConfigLocked(cfg, topology)
 	if err != nil {
 		return err
 	}
@@ -612,14 +679,17 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, pr
 	}
 	d.coreRestarted = false
 	if err := d.publishCompiledLocked(out); err != nil {
+		d.dependenciesPending = true
 		return err
 	}
 	if restarted, err := d.eng.Apply(out.SingBox); err != nil {
+		d.dependenciesPending = true
 		return err
 	} else if restarted && prev != nil && d.startupBlocked == nil {
 		d.coreRestarted = true
 		d.log.Info("sing-box core restarted with new configuration")
 	}
+	d.dependenciesPending = false
 	d.reselectLocked()
 	d.filters.Configure(cfg.Filters)
 
@@ -656,6 +726,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, pr
 	}
 
 	d.plan = out.Plan
+	d.topology = topology
 	d.rollbackPending = nil // The plan and dependencies are ready; firewall-only retries are safe.
 	if err := d.installFirewall(ctx); err != nil {
 		if d.startupBlocked == nil {
@@ -818,10 +889,11 @@ func (d *Daemon) watch(ctx context.Context) {
 		}
 		return
 	}
-	if !d.refreshProtectedPrefixesLocked(ctx) {
+	topology, ok := d.refreshTopologyLocked(ctx)
+	if !ok {
 		return
 	}
-	n := d.readNeighbors(d.cfg)
+	n := d.readNeighbors(topology.Ingress.Interfaces, len(d.cfg.LAN.AdditionalInterfaces) != 0)
 	uniqueChanged := !maps.Equal(n.Unique, d.neighbors.Unique)
 	if d.neighborUpdatePending || uniqueChanged || !maps.EqualFunc(n.Multiple, d.neighbors.Multiple, slices.Equal) {
 		previous := d.neighbors
@@ -862,57 +934,116 @@ func (d *Daemon) watch(ctx context.Context) {
 	d.checkFirewall(ctx, "watchdog")
 }
 
-// Refresh before recompiling client rules or restoring firewall jumps. A stale
-// destination set could divert newly attached networks around the router policy.
-func (d *Daemon) refreshProtectedPrefixesLocked(ctx context.Context) bool {
+// refreshTopologyLocked reads one runtime snapshot and reconciles protected
+// destinations, eligible ingress interfaces, and pending detaches. An ingress
+// change recompiles rules even when no source policy or protected prefix moved,
+// because DNS interception is enabled independently of source count.
+func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology, bool) {
 	if ctx.Err() != nil {
-		return false
+		return netfilter.Topology{}, false
 	}
 	if d.planDetachPending {
-		if err := d.detachFirewallLocked(ctx); err != nil {
+		if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
 			d.log.Warn("retry stale interception detach", "err", err)
-			return false
+			return netfilter.Topology{}, false
 		}
 	}
-	if d.rollbackPending != nil || (!d.planOn && !d.planPending) {
-		return false
+	if d.rollbackPending != nil || d.cfg == nil || (!d.planOn && !d.planPending && !d.dependenciesPending) {
+		return netfilter.Topology{}, false
 	}
-	protected, err := d.readProtectedPrefixes(d.cfg.LAN)
-	if ctx.Err() != nil {
-		return false
-	}
-	if err == nil && !slices.Equal(protected, d.plan.ProtectedPrefixes) {
-		d.plan.ProtectedPrefixes = protected
-		if d.plan.SourceCount() > 0 {
-			err = d.installFirewall(ctx)
-		}
+	topology, err := d.readTopology(d.cfg.LAN)
+	if err == nil {
+		err = ctx.Err()
 	}
 	if err != nil {
-		d.log.Warn("refresh protected IPv4 destinations", "err", err)
+		d.log.Warn("refresh LAN topology", "err", err)
 		d.planPending = true
 		if d.planOn {
-			if detachErr := d.detachFirewallLocked(ctx); detachErr != nil {
+			if detachErr := d.detachFirewallLocked(ctx, firewallDetachTimeout); detachErr != nil {
 				d.log.Warn("detach stale interception", "err", detachErr)
 			}
 		}
-		return false
+		return netfilter.Topology{}, false
 	}
-	return true
+	d.normalizeTopology(&topology, d.cfg.LAN)
+	d.logIngress(topology.Ingress)
+	protectedChanged := !slices.Equal(topology.ProtectedPrefixes, d.plan.ProtectedPrefixes)
+	// Single-ingress keeps its historical behavior and does not depend on the
+	// runtime interface snapshot.
+	multiLAN := len(d.cfg.LAN.AdditionalInterfaces) != 0
+	ingressChanged := multiLAN && !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
+	if !d.dependenciesPending && !protectedChanged && !ingressChanged {
+		d.topology = topology
+		return topology, true
+	}
+	previousNeighbors := d.neighbors
+	d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, multiLAN)
+	out, err := d.compileConfigLocked(d.cfg, topology)
+	if err != nil {
+		d.neighbors = previousNeighbors
+		d.log.Error("recompile topology change", "err", err)
+		d.discardUnsafePlanLocked(ctx)
+		return netfilter.Topology{}, false
+	}
+	if err := d.publishCompiledLocked(out); err != nil {
+		d.neighbors = previousNeighbors
+		d.dependenciesPending = true
+		d.log.Error("publish topology change", "err", err)
+		d.discardUnsafePlanLocked(ctx)
+		return netfilter.Topology{}, false
+	}
+	if restarted, err := d.eng.Apply(out.SingBox); err != nil {
+		d.neighbors = previousNeighbors
+		d.dependenciesPending = true
+		d.log.Error("restart sing-box after topology change", "err", err)
+		d.discardUnsafePlanLocked(ctx)
+		return netfilter.Topology{}, false
+	} else if restarted {
+		d.log.Warn("sing-box configuration changed after topology update, core restarted")
+		d.reselectLocked()
+	}
+	d.dependenciesPending = false
+	d.plan = out.Plan
+	d.topology = topology
+	if err := d.installFirewall(ctx); err != nil {
+		if ctx.Err() == nil {
+			d.log.Error("rule update", "err", err)
+		}
+		d.discardUnsafePlanLocked(ctx)
+		return netfilter.Topology{}, false
+	}
+	return topology, true
+}
+
+// discardUnsafePlanLocked confirms removal of entry jumps after a failed
+// topology-driven update. Rules built from the previous snapshot may still
+// intercept traffic that is no longer eligible.
+func (d *Daemon) discardUnsafePlanLocked(ctx context.Context) {
+	d.planPending = true
+	if !d.planOn && !d.planDetachPending {
+		return
+	}
+	if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
+		d.log.Warn("detach stale interception", "err", err)
+	}
 }
 
 // compileLocked compiles configuration and writes local rule-sets while d.mu
 // is held. sing-box loads the files at startup and watches subsequent changes.
 func (d *Daemon) compileLocked(protected []netip.Prefix) (compile.Output, error) {
-	out, err := d.compileConfigLocked(d.cfg, protected)
+	topology := d.topology
+	topology.ProtectedPrefixes = protected
+	out, err := d.compileConfigLocked(d.cfg, topology)
 	if err != nil {
 		return out, err
 	}
 	return out, d.publishCompiledLocked(out)
 }
 
-func (d *Daemon) compileConfigLocked(cfg *model.Config, protected []netip.Prefix) (compile.Output, error) {
+func (d *Daemon) compileConfigLocked(cfg *model.Config, topology netfilter.Topology) (compile.Output, error) {
 	return compile.Compile(compile.Input{
-		Config: cfg, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir, ProtectedPrefixes: protected,
+		Config: cfg, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir,
+		ProtectedPrefixes: topology.ProtectedPrefixes, IngressInterfaces: topology.Ingress.Interfaces,
 	})
 }
 
@@ -956,9 +1087,9 @@ func writeFile(path string, data []byte, perm os.FileMode) error {
 	return os.Rename(tmp, path)
 }
 
-// readNeighbors builds the ARP snapshot for the configured LAN interfaces.
-func (d *Daemon) readNeighbors(cfg *model.Config) devices.Neighbors {
-	n, err := devices.ReadARP(d.opt.ARPPath, cfg.LAN.IngressInterfaces())
+// readNeighbors builds the ARP snapshot for the eligible LAN interfaces.
+func (d *Daemon) readNeighbors(ingress []string, multiLAN bool) devices.Neighbors {
+	n, err := devices.ReadARP(d.opt.ARPPath, ingress, multiLAN)
 	if err != nil {
 		d.log.Warn("ARP unavailable, clients without static IP are excluded", "err", err)
 		return devices.Neighbors{Unique: map[string]devices.ARPBinding{}}
@@ -1049,7 +1180,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	if d.dns != nil {
 		st.DNS = d.dns.Addr()
 	}
-	st.Firewall = d.planOn && !d.planPending && !d.planDetachPending && d.opt.Firewall.Healthy(ctx, d.plan)
+	st.Firewall = d.planOn && !d.planPending && !d.planDetachPending && !d.dependenciesPending && d.opt.Firewall.Healthy(ctx, d.plan)
 	st.GeoIP = d.geoInfoLocked()
 	st.ConnCountries = d.geo.conns
 	st.Failover, st.Health = d.failoverInfoLocked()
@@ -1072,6 +1203,9 @@ type Device struct {
 	Mode           model.Mode `json:"mode,omitempty"`
 	Hostname       string     `json:"hostname,omitempty"`
 	HostnameSource string     `json:"hostname_source,omitempty"`
+	// AddressConflict marks an IPv4 observed on more than one MAC in multi-LAN
+	// mode. The compiler suppresses positive learned-MAC policies there.
+	AddressConflict bool `json:"address_conflict,omitempty"`
 }
 
 // Devices merges current LAN neighbors with configured client names and identities.
@@ -1086,10 +1220,17 @@ func (d *Daemon) Devices() []Device {
 			}
 		}
 	}
+	var owners map[netip.Addr]string
+	if d.cfg != nil && len(d.cfg.LAN.AdditionalInterfaces) != 0 {
+		owners = devices.IPv4Owners(d.neighbors)
+	}
 	var out []Device
 	for mac, binding := range d.neighbors.Unique {
 		ip := binding.IP
 		dev := Device{MAC: mac, IP: ip.String()}
+		if owner, observed := owners[ip]; observed && owner == "" {
+			dev.AddressConflict = true
+		}
 		if cached, ok := d.deviceNames[mac]; ok && cached.ip == ip && time.Now().Before(cached.expires) {
 			dev.Hostname, dev.HostnameSource = cached.name.Hostname, cached.name.Source
 		}

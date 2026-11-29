@@ -17,6 +17,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/api"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
 
 func TestStartupStateRequiresAnActiveDaemonOrAPIBindWhenParked(t *testing.T) {
@@ -89,8 +90,8 @@ func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 		t.Fatal(err)
 	}
 	protected := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.7/32")}
-	out, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), func(model.LAN) ([]netip.Prefix, error) {
-		return protected, nil
+	out, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), func(model.LAN) (netfilter.Topology, error) {
+		return netfilter.Topology{ProtectedPrefixes: protected}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -113,8 +114,8 @@ func TestDryRunReportsProtectedPrefixReadFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	readErr := errors.New("route feed unavailable")
-	_, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), func(model.LAN) ([]netip.Prefix, error) {
-		return nil, readErr
+	_, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), func(model.LAN) (netfilter.Topology, error) {
+		return netfilter.Topology{}, readErr
 	})
 	if !errors.Is(err, readErr) {
 		t.Fatalf("dry-run must propagate protected prefix read failures: %v", err)

@@ -3,10 +3,12 @@
 package netfilter
 
 import (
-	"net/netip"
-
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
-// ReadProtectedPrefixes has no kernel snapshot on non-Linux development builds.
-func ReadProtectedPrefixes(model.LAN) ([]netip.Prefix, error) { return nil, nil }
+// ReadTopology has no kernel snapshot on non-Linux development builds.
+// Configured ingress interfaces stay eligible so dry-run and tests match the
+// legacy single-platform behavior.
+func ReadTopology(lan model.LAN) (Topology, error) {
+	return Topology{Ingress: IngressSelection{Interfaces: lan.IngressInterfaces()}}, nil
+}

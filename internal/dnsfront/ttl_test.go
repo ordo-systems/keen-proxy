@@ -373,23 +373,26 @@ func TestLANReplyExpiredZeroMixedChainFails(t *testing.T) {
 	}
 }
 
-// A chain longer than the cache bound is still walked to its terminal owner,
-// so an expired link cannot be hidden behind the traversal limit.
+// A link beyond the old cache bound can still determine wire expiry.
 func TestFinalizeAnswerTTLsRejectsExpiredLongChain(t *testing.T) {
 	received := time.Unix(1000, 0)
-	m := finalizeTestMessage(t, "www.example.com.", longChainLines()...)
-	if finalizeAnswerTTLs(m, received, received.Add(2*time.Second)) {
-		t.Fatal("16-link chain with an expired first link was accepted")
+	now := received.Add(2 * time.Second)
+	if !finalizeAnswerTTLs(finalizeTestMessage(t, "www.example.com.", longChainLines(0)...), received, now) {
+		t.Fatal("all-live long chain was rejected")
+	}
+	if finalizeAnswerTTLs(finalizeTestMessage(t, "www.example.com.", longChainLines(17)...), received, now) {
+		t.Fatal("long chain with an expired 17th link was accepted")
 	}
 }
 
-func longChainLines() []string {
-	lines := make([]string, 0, 17)
+func longChainLines(shortHop int) []string {
+	const hops = 17
+	lines := make([]string, 0, hops+1)
 	prev := "www.example.com."
-	for i := 1; i <= 16; i++ {
+	for i := 1; i <= hops; i++ {
 		next := fmt.Sprintf("c%d.example.net.", i)
 		ttl := 30
-		if i == 1 {
+		if i == shortHop {
 			ttl = 1
 		}
 		lines = append(lines, fmt.Sprintf("%s %d IN CNAME %s", prev, ttl, next))
@@ -398,17 +401,8 @@ func longChainLines() []string {
 	return append(lines, prev+" 30 IN A 203.0.113.1")
 }
 
-// liveLongChainLines is longChainLines with every link still inside its TTL.
-func liveLongChainLines() []string {
-	lines := longChainLines()
-	lines[0] = "www.example.com. 30 IN CNAME c1.example.net."
-	return lines
-}
-
-// A full 16-link chain with live links has a proven terminal owner; the cache
-// traversal bound must not turn it into SERVFAIL on either transport.
 func TestLANReplyLiveLongCNAMEPasses(t *testing.T) {
-	lines := liveLongChainLines()
+	lines := longChainLines(0)
 	answers := make([]dns.RR, 0, len(lines))
 	for _, line := range lines {
 		rr, err := dns.NewRR(line)
@@ -427,7 +421,7 @@ func TestLANReplyLiveLongCNAMEPasses(t *testing.T) {
 				return out
 			})
 			s := startServer(t, Config{Upstreams: []model.Upstream{upstream}})
-			// The 16-link answer exceeds the classic 512-byte UDP size; ask
+			// The long answer exceeds the classic 512-byte UDP size; ask
 			// for a 4096-byte reply so both the resolver hop and the LAN
 			// client see the whole chain instead of a truncation.
 			client := &dns.Client{Net: network, Timeout: 3 * time.Second}
@@ -449,8 +443,8 @@ func TestLANReplyLiveLongCNAMEPasses(t *testing.T) {
 // and forwarded even when its CNAME chain is long.
 func TestFinalizeAnswerTTLsAcceptsNonAddressChain(t *testing.T) {
 	received := time.Unix(1000, 0)
-	lines := longChainLines()
-	lines[len(lines)-1] = "c16.example.net. 30 IN TXT \"ok\""
+	lines := longChainLines(17)
+	lines[len(lines)-1] = "c17.example.net. 30 IN TXT \"ok\""
 	for _, qtype := range []uint16{dns.TypeTXT, dns.TypeA} {
 		m := finalizeTypedMessage(t, "www.example.com.", qtype, lines...)
 		if !finalizeAnswerTTLs(m, received, received.Add(2*time.Second)) {

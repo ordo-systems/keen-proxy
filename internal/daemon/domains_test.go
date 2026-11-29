@@ -48,6 +48,32 @@ func TestDomainsObserveAndReconcile(t *testing.T) {
 	}
 }
 
+func TestLongObservedCNAMEPublishesAliasRuleSet(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "alias", Target: "direct", Entries: []string{"alias.test"}}}}
+	d.cfg = cfg
+	d.live.Store(cfg)
+	const hops = 16
+	owner := "alias.test."
+	msg := new(dns.Msg)
+	for i := range hops {
+		target := fmt.Sprintf("hop%d.other.test.", i)
+		msg.Answer = append(msg.Answer, &dns.CNAME{
+			Hdr:    dns.RR_Header{Name: owner, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 30},
+			Target: target,
+		})
+		owner = target
+	}
+	msg.Answer = append(msg.Answer, dnsAnswer(owner, 60, "203.0.113.42").Answer...)
+	d.observeDomain("alias.test.", msg, time.Now())
+	d.flushDomains()
+
+	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json"))
+	if err != nil || !strings.Contains(string(raw), "203.0.113.42/32") {
+		t.Fatalf("alias rule set did not receive the terminal IPv4: %s, %v", raw, err)
+	}
+}
+
 func TestDomainPreviewDoesNotPopulateActiveCache(t *testing.T) {
 	d := New(Options{RuleSetDir: t.TempDir()})
 	cfg := &model.Config{}

@@ -513,7 +513,7 @@ func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.T
 	}
 	terminal := cnames == nil
 	if cnames != nil {
-		for range 16 {
+		for range len(cnames) + 1 { // one visit per owner, plus the terminal lookup
 			cn := cnames[current]
 			if cn == nil {
 				terminal = true
@@ -531,7 +531,7 @@ func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.T
 		}
 	}
 	if !terminal {
-		r.Error = "CNAME chain is cyclic or too long"
+		r.Error = "CNAME chain is cyclic"
 		return r
 	}
 	unique := map[string]bool{}

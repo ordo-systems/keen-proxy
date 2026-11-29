@@ -36,6 +36,34 @@ func TestObserveCNAMEExpiry(t *testing.T) {
 	}
 }
 
+func TestObserveLongCNAMEChainUsesLateLinkTTL(t *testing.T) {
+	const hops = 17
+	now := time.Unix(1000, 0)
+	lines := make([]string, 0, hops+1)
+	for i := range hops {
+		ttl := 30
+		if i == hops-1 {
+			ttl = 4
+		}
+		lines = append(lines, fmt.Sprintf("c%d.example.com. %d IN CNAME c%d.example.com.", i, ttl, i+1))
+	}
+	lines = append(lines, "c17.example.com. 60 IN A 203.0.113.1")
+	for _, source := range []string{"observed", "resolved"} {
+		t.Run(source, func(t *testing.T) {
+			c := New(func() time.Time { return now })
+			c.Observe("c0.example.com", answer(lines...), source)
+			records := c.Snapshot(nil)
+			if len(records) != 1 || records[0].Error != "" || len(records[0].Addresses) != 1 {
+				t.Fatalf("live alias did not produce a fallback address: %+v", records)
+			}
+			a := records[0].Addresses[0]
+			if a.IP != "203.0.113.1" || !a.ExpiresAt.Equal(now.Add(4*time.Second)) {
+				t.Fatalf("fallback address did not honor the last CNAME TTL: %+v", a)
+			}
+		})
+	}
+}
+
 func TestZeroTTLAndRefresh(t *testing.T) {
 	c := New(time.Now)
 	c.Observe("example.com", answer("example.com. 60 IN A 203.0.113.1"), "manual")

@@ -26,7 +26,7 @@ func TestDomainsObserveAndReconcile(t *testing.T) {
 	m := new(dns.Msg)
 	rr, _ := dns.NewRR("www.example.com. 60 IN A 203.0.113.9")
 	m.Answer = []dns.RR{rr}
-	d.observeDomain("www.example.com.", m)
+	d.observeDomain("www.example.com.", m, time.Now())
 	d.flushDomains()
 	if len(d.Domains().Records) != 1 {
 		t.Fatal("observation lost")
@@ -283,7 +283,7 @@ func TestDomainSchedulerRefreshesOneSecondTTLBetweenScans(t *testing.T) {
 	rr, _ := dns.NewRR("short.test. 1 IN A 203.0.113.9")
 	m.Answer = []dns.RR{rr}
 	observed := time.Now()
-	d.observeDomain("short.test.", m)
+	d.observeDomain("short.test.", m, time.Now())
 	baseline := observed
 	for _, r := range d.Domains().Records {
 		if r.Name == "short.test" {
@@ -559,4 +559,261 @@ func TestDomainSchedulerPacesAdmissionWhenCacheFull(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("new configuration did not warm both names: %+v", d.domains.Snapshot(newNames))
+}
+
+// dnsAnswer builds a successful A answer for name with one address.
+func dnsAnswer(name string, ttl uint32, ip string) *dns.Msg {
+	rr, _ := dns.NewRR(fmt.Sprintf("%s %d IN A %s", name, ttl, ip))
+	m := new(dns.Msg)
+	m.Answer = []dns.RR{rr}
+	return m
+}
+
+// waitRuleSetIP waits until the written rule set contains ip.
+func waitRuleSetIP(t *testing.T, path, ip string, within time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(within)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(raw), ip) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	raw, err := os.ReadFile(path)
+	t.Fatalf("rule set %s did not contain %s within %v (read %q: %v)", path, ip, within, raw, err)
+}
+
+// A changed one-second device answer must reach the written rule set well
+// before the one-second periodic cadence; refreshing the cache is not enough.
+func TestShortTTLDeviceAnswerPublishesRuleSetBeforePeriodicFlush(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"short.test"}}}}
+	cfg.DNS.Fallback = ""
+	d.live.Store(cfg)
+	d.cfg = cfg
+	d.observeDomain("short.test.", dnsAnswer("short.test.", 300, "203.0.113.1"), time.Now())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
+	waitRuleSetIP(t, path, "203.0.113.1", 2*time.Second)
+	// This answer lands just after a rebuild, so the old periodic gate would
+	// wait nearly a full second before publishing it.
+	d.observeDomain("short.test.", dnsAnswer("short.test.", 1, "203.0.113.10"), time.Now())
+	waitRuleSetIP(t, path, "203.0.113.10", 800*time.Millisecond)
+
+	// A long service reply is already cached but has not reached the file.
+	// Observing the same IP with a short TTL must advance that pending write.
+	d.commitDomain(d.domainGeneration.Load(), d.domains, "short.test", dnsAnswer("short.test.", 300, "203.0.113.30"), "", time.Now())
+	d.observeDomain("short.test.", dnsAnswer("short.test.", 1, "203.0.113.30"), time.Now())
+	waitRuleSetIP(t, path, "203.0.113.30", 800*time.Millisecond)
+}
+
+func TestShortTTLAnswerPublishesAddressPromotedByAnotherSnapshot(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"short.test"}}}}
+	d.live.Store(cfg)
+	d.cfg = cfg
+	start := time.Now()
+	var clock atomic.Int64
+	clock.Store(start.UnixNano())
+	d.domains = domaincache.New(func() time.Time { return time.Unix(0, clock.Load()) })
+	full := new(dns.Msg)
+	for i := 1; i <= 32; i++ {
+		full.Answer = append(full.Answer, dnsAnswer("short.test.", 4, fmt.Sprintf("198.51.100.%d", i)).Answer[0])
+	}
+	d.domains.ObserveAt("short.test", full, "observed", start)
+	d.domains.ObserveAt("short.test", dnsAnswer("short.test.", 30, "203.0.113.50"), "observed", start.Add(time.Second))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
+	waitRuleSetIP(t, path, "198.51.100.1", 2*time.Second)
+
+	now := start.Add(4 * time.Second)
+	clock.Store(now.UnixNano())
+	// A status read may promote the reserve before the short reply reaches
+	// ObserveAt. This must not look like an already-published IP.
+	records := d.domains.Snapshot(nil)
+	if len(records) != 1 || len(records[0].Addresses) != 1 || records[0].Addresses[0].IP != "203.0.113.50" {
+		t.Fatalf("status snapshot did not promote the reserved IP: %+v", records)
+	}
+	d.observeDomain("short.test.", dnsAnswer("short.test.", 1, "203.0.113.50"), now)
+	waitRuleSetIP(t, path, "203.0.113.50", 800*time.Millisecond)
+}
+
+// A background refresh that changes a short-TTL routing union must publish
+// without waiting for the periodic flush.
+func TestResolvedShortTTLAnswerPublishesRuleSetBeforePeriodicFlush(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"short.test"}}}}
+	cfg.DNS.Fallback = ""
+	d.live.Store(cfg)
+	d.cfg = cfg
+	d.domains.ObserveAt("short.test", dnsAnswer("short.test.", 300, "203.0.113.1"), "resolved", time.Now())
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
+	waitRuleSetIP(t, path, "203.0.113.1", 2*time.Second)
+	gen := d.domainGeneration.Load()
+	if gen == nil {
+		t.Fatal("missing domain generation")
+	}
+	d.commitDomain(gen, d.domains, "short.test", dnsAnswer("short.test.", 1, "203.0.113.20"), "", time.Now())
+	waitRuleSetIP(t, path, "203.0.113.20", 800*time.Millisecond)
+}
+
+func TestAppliedRefreshPublishesShortTTLBeforeBatchCompletes(t *testing.T) {
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	release := make(chan struct{})
+	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		name := req.Question[0].Name
+		if name == "slow.test." {
+			<-release
+		}
+		resp := new(dns.Msg).SetReply(req)
+		resp.Answer = dnsAnswer(name, 1, "203.0.113.40").Answer
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = server.ActivateAndServe() }()
+	defer server.Shutdown()
+	defer close(release)
+
+	d := New(Options{RuleSetDir: t.TempDir()})
+	names := []string{"short.test", "slow.test"}
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: names}}}
+	cfg.DNS.Upstreams = []string{"udp://" + socket.LocalAddr().String()}
+	d.live.Store(cfg)
+	d.cfg = cfg
+	for _, name := range names {
+		d.domains.Observe(name, dnsAnswer(name+".", 300, "203.0.113.1"), "resolved")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
+	waitRuleSetIP(t, path, "203.0.113.1", 2*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		_, err := d.RefreshDomains(ctx, names, false)
+		done <- err
+	}()
+	waitRuleSetIP(t, path, "203.0.113.40", 800*time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("refresh batch ended before the slow reply was released: %v", err)
+	default:
+	}
+}
+
+// A cache full of records from an old configuration must not throttle the
+// replacement list: inactive records are reclaimed before admission is paced.
+func TestDomainSchedulerReclaimsInactiveCacheAtCapacity(t *testing.T) {
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer socket.Close()
+	var queries atomic.Int32
+	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		queries.Add(1)
+		resp := new(dns.Msg).SetReply(req)
+		rr, _ := dns.NewRR(req.Question[0].Name + " 300 IN A 203.0.113.9")
+		resp.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = server.ActivateAndServe() }()
+	defer server.Shutdown()
+
+	names := make([]string, 0, domaincache.MaxRecords+1)
+	for i := range domaincache.MaxRecords {
+		names = append(names, fmt.Sprintf("n%04d.new.test", i))
+	}
+	names = append(names, "zzz-new.test")
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: names}}}
+	cfg.DNS.Upstreams = []string{"udp://" + socket.LocalAddr().String()}
+	cfg.DNS.Fallback = ""
+	d.live.Store(cfg)
+	d.cfg = cfg
+	for i := range domaincache.MaxRecords {
+		name := fmt.Sprintf("old%04d.stale.test", i)
+		d.domains.Observe(name, dnsAnswer(name+".", 300, "203.0.113.1"), "resolved")
+	}
+	if d.domains.Size() != domaincache.MaxRecords {
+		t.Fatalf("seeded cache size = %d, want %d", d.domains.Size(), domaincache.MaxRecords)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && queries.Load() < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The old saturated path admitted exactly one probe per 30 seconds while
+	// stale records held every slot.
+	if got := queries.Load(); got < 2 {
+		t.Fatalf("scheduler admitted %d replacement names immediately, want at least two", got)
+	}
+}
+
+// Retention must decide eligibility from live records: a matching child
+// observed after the scheduler snapshot stays, while old or unrelated names go.
+func TestRetainScheduledKeepsRecentlyObservedChildren(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"parent.test"}}}}
+	d.live.Store(cfg)
+	d.cfg = cfg
+	now := time.Now()
+	d.domains.ObserveAt("child.parent.test", dnsAnswer("child.parent.test.", 60, "203.0.113.3"), "observed", now)
+	d.domains.ObserveAt("old.parent.test", dnsAnswer("old.parent.test.", 60, "203.0.113.4"), "observed", now.Add(-11*time.Minute))
+	d.domains.ObserveAt("live.parent.test", dnsAnswer("live.parent.test.", 3600, "203.0.113.6"), "observed", now.Add(-11*time.Minute))
+	d.domains.ObserveAt("stale.test", dnsAnswer("stale.test.", 60, "203.0.113.5"), "resolved", now)
+	gen := d.domainGeneration.Load()
+	if gen == nil {
+		t.Fatal("missing domain generation")
+	}
+	if !d.retainScheduled(gen, cfg) {
+		t.Fatal("retention skipped for the current generation")
+	}
+	var names []string
+	for _, r := range d.domains.Snapshot(nil) {
+		names = append(names, r.Name)
+	}
+	if want := []string{"child.parent.test", "live.parent.test"}; !slices.Equal(names, want) {
+		t.Fatalf("retained names = %v, want %v", names, want)
+	}
+}
+
+// A device reply received before a newer resolved answer must keep that
+// answer's routable address even when the device reply commits later.
+func TestOlderObservedEmptyAnswerKeepsNewerResolvedAddress(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"race.test"}}}}
+	d.live.Store(cfg)
+	d.cfg = cfg
+	newer := time.Now().Add(-time.Second)
+	older := newer.Add(-time.Second)
+	gen := d.domainGeneration.Load()
+	if gen == nil {
+		t.Fatal("missing domain generation")
+	}
+	d.commitDomain(gen, d.domains, "race.test", dnsAnswer("race.test.", 30, "203.0.113.9"), "", newer)
+	d.observeDomain("race.test.", new(dns.Msg), older)
+	records := d.domains.Snapshot([]string{"race.test"})
+	if len(records) != 1 || len(records[0].Addresses) != 1 || records[0].Addresses[0].IP != "203.0.113.9" {
+		t.Fatalf("older empty device reply replaced the newer resolved answer: %+v", records)
+	}
+	if !records[0].HadAddresses {
+		t.Fatal("older empty reply cleared the successful-answer state")
+	}
+	if !records[0].CheckedAt.Equal(newer) {
+		t.Fatalf("commit time = %v, want the newer receipt %v", records[0].CheckedAt, newer)
+	}
 }

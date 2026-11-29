@@ -50,10 +50,12 @@ type Record struct {
 	RenewAt time.Time `json:"-"`
 	// AnswerExpiresAt is the earliest expiry in the latest answer, not in the routing union.
 	AnswerExpiresAt time.Time `json:"-"`
-	// overflow keeps current-answer addresses the routing union dropped at the
-	// address bound. pruneLocked fills freed slots from them while they remain
-	// live, so a healthy answer stays routable without another resolver query.
-	// It is never serialized.
+	// overflow keeps addresses the routing union dropped at the address bound.
+	// Live client-observed entries come first and survive fresh answers until
+	// a slot opens; current-answer entries after them are replaced by the next
+	// answer. pruneLocked fills freed slots from here while they remain live,
+	// so a healthy answer stays routable without another resolver query. It is
+	// never serialized and never exceeds maxAddresses.
 	overflow []Address
 }
 
@@ -74,10 +76,11 @@ func (r Record) MarshalJSON() ([]byte, error) {
 
 // Cache synchronizes a bounded set of DNS observations using an injected clock.
 type Cache struct {
-	mu      sync.Mutex
-	now     func() time.Time
-	records map[string]Record
-	limited bool
+	mu       sync.Mutex
+	now      func() time.Time
+	records  map[string]Record
+	limited  bool
+	revision uint64 // advances under mu whenever the routable IP projection changes
 }
 
 // New creates an empty cache whose expiration decisions use now.
@@ -99,6 +102,9 @@ func (c *Cache) put(r Record) {
 				when = v.AttemptedAt
 			}
 		}
+		if len(c.records[oldest].Addresses) != 0 {
+			c.revision++
+		}
 		delete(c.records, oldest)
 		c.limited = true
 	}
@@ -115,14 +121,15 @@ func (c *Cache) Observe(name string, m *dns.Msg, source string) {
 // lock cannot be granted a fresh lifetime, and addresses already expired at
 // commit are not published. Client-observed addresses stay routable until
 // their own expiry when a later answer no longer repeats them. Only device
-// observations advance ObservedAt.
-func (c *Cache) ObserveAt(name string, m *dns.Msg, source string, receivedAt time.Time) {
+// observations advance ObservedAt. The returned revision identifies the
+// resulting routable IP projection; lifetime-only refreshes do not advance it.
+func (c *Cache) ObserveAt(name string, m *dns.Msg, source string, receivedAt time.Time) uint64 {
 	if m == nil || m.Rcode != dns.RcodeSuccess {
-		return
+		return 0
 	}
 	name = Normalize(name)
 	if name == "" {
-		return
+		return 0
 	}
 	now := c.now()
 	r := Record{Name: name, Source: source, CheckedAt: receivedAt, AttemptedAt: receivedAt, Addresses: []Address{}}
@@ -149,7 +156,7 @@ func (c *Cache) ObserveAt(name string, m *dns.Msg, source string, receivedAt tim
 	}
 	if !terminal {
 		c.SetErrorAt(name, "CNAME chain is cyclic or too long", receivedAt)
-		return
+		return 0
 	}
 	unique := map[string]bool{}
 	fresh := make([]Address, 0, maxAddresses)
@@ -197,16 +204,26 @@ func (c *Cache) ObserveAt(name string, m *dns.Msg, source string, receivedAt tim
 	existing := c.records[name]
 	late := receivedAt.Before(existing.CheckedAt)
 	if late && source != "observed" {
-		return
+		return c.revision
 	}
 	now = c.now()
-	pruneRecord(&existing, now)
+	if pruneRecord(&existing, now) {
+		c.revision++
+	}
 	preserved := []Address{}
 	for _, a := range existing.Addresses {
 		if a.observedUntil.After(now) {
 			preserved = append(preserved, Address{IP: a.IP, ExpiresAt: a.observedUntil, observedUntil: a.observedUntil})
 		}
 	}
+	// Client addresses stranded in the reserve keep their original horizon so
+	// successive fresh answers cannot crowd them out before a slot opens.
+	for _, a := range existing.overflow {
+		if a.observedUntil.After(now) {
+			preserved = append(preserved, Address{IP: a.IP, ExpiresAt: a.observedUntil, observedUntil: a.observedUntil})
+		}
+	}
+	before := existing.Addresses
 	if late {
 		// The client received these addresses even though another lookup
 		// committed a newer answer first. Keep that answer's metadata.
@@ -225,8 +242,7 @@ func (c *Cache) ObserveAt(name string, m *dns.Msg, source string, receivedAt tim
 		if receivedAt.After(existing.ObservedAt) {
 			existing.ObservedAt = receivedAt
 		}
-		c.put(existing)
-		return
+		return c.putAnswer(existing, before)
 	}
 	// A later failure wins attempt status, but does not invalidate a
 	// successful answer that arrived before it.
@@ -243,27 +259,39 @@ func (c *Cache) ObserveAt(name string, m *dns.Msg, source string, receivedAt tim
 		r.ObservedAt = existing.ObservedAt
 	}
 	pruneRecord(&r, now)
+	return c.putAnswer(r, before)
+}
+
+// putAnswer records the address change before releasing the cache lock.
+func (c *Cache) putAnswer(r Record, before []Address) uint64 {
+	if membershipChanged(before, r.Addresses) {
+		c.revision++
+	}
 	c.put(r)
+	return c.revision
+}
+
+// membershipChanged reports whether the published routable IPv4 set differs,
+// ignoring lifetime-only changes for the same IPs.
+func membershipChanged(before, after []Address) bool {
+	return !slices.EqualFunc(before, after, func(a, b Address) bool { return a.IP == b.IP })
 }
 
 // mergeAnswers unions live client addresses with the latest answer, keeping the
-// longer rendered expiry and client horizon per IP and prioritizing preserved
-// entries when the address bound truncates the result. Fresh entries beyond the
-// bound are returned so pruneLocked can fill freed slots without another query.
+// longer rendered expiry and client horizon per IP. Preserved entries fill the
+// routing union before the answer, and entries beyond the bound share a
+// 32-entry reserve with preserved entries first, so a stranded client address
+// outranks replaceable current-answer spill. Duplicate IPs collapse before the
+// split, including two reserve-only copies. Overflow is capped and only the
+// live observed reserve plus the current answer is passed in, so resolved spill
+// is replaced by the next answer instead of accumulating.
 func mergeAnswers(preserved, fresh []Address) (out, overflow []Address, limited bool) {
 	byIP := make(map[string]Address, len(preserved)+len(fresh))
 	order := make([]string, 0, len(preserved)+len(fresh))
-	for group, entries := range [][]Address{preserved, fresh} {
+	for _, entries := range [][]Address{preserved, fresh} {
 		for _, a := range entries {
 			old, ok := byIP[a.IP]
 			if !ok {
-				if len(order) >= maxAddresses {
-					limited = true
-					if group == 1 && len(overflow) < maxAddresses {
-						overflow = append(overflow, a)
-					}
-					continue
-				}
 				order = append(order, a.IP)
 				byIP[a.IP] = a
 				continue
@@ -277,13 +305,23 @@ func mergeAnswers(preserved, fresh []Address) (out, overflow []Address, limited 
 			byIP[a.IP] = old
 		}
 	}
-	out = make([]Address, 0, len(order))
+	out = make([]Address, 0, min(len(order), maxAddresses))
 	for _, ip := range order {
-		out = append(out, byIP[ip])
+		a := byIP[ip]
+		if len(out) < maxAddresses {
+			out = append(out, a)
+			continue
+		}
+		if len(overflow) < maxAddresses {
+			overflow = append(overflow, a)
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].IP < out[j].IP })
+	limited = len(order) > len(out)
+	slices.SortFunc(out, compareAddressIP)
 	return out, overflow, limited
 }
+
+func compareAddressIP(a, b Address) int { return strings.Compare(a.IP, b.IP) }
 
 // SetError records a failed attempt while retaining still-valid answers.
 func (c *Cache) SetError(name, message string) {
@@ -310,13 +348,14 @@ func (c *Cache) SetErrorAt(name, message string, receivedAt time.Time) {
 
 // pruneRecord drops expired addresses and fills slots from the latest answer.
 // The published and overflow slices are disjoint.
-func pruneRecord(r *Record, now time.Time) {
+func pruneRecord(r *Record, now time.Time) bool {
 	live := r.Addresses[:0]
 	for _, a := range r.Addresses {
 		if a.ExpiresAt.After(now) {
 			live = append(live, a)
 		}
 	}
+	pruned := len(live)
 	kept := r.overflow[:0]
 	for _, a := range r.overflow {
 		if !a.ExpiresAt.After(now) {
@@ -331,14 +370,21 @@ func pruneRecord(r *Record, now time.Time) {
 	if len(kept) == 0 {
 		kept = nil
 	}
+	if len(live) != pruned {
+		slices.SortFunc(live, compareAddressIP)
+	}
+	changed := pruned != len(r.Addresses) || len(live) != pruned
 	r.Addresses = live
 	r.overflow = kept
+	return changed
 }
 
 func (c *Cache) pruneLocked() {
 	now := c.now()
 	for name, r := range c.records {
-		pruneRecord(&r, now)
+		if pruneRecord(&r, now) {
+			c.revision++
+		}
 		c.records[name] = r
 	}
 }
@@ -353,8 +399,40 @@ func (c *Cache) Limited() bool { c.mu.Lock(); defer c.mu.Unlock(); return c.limi
 // filter would omit from Snapshot results.
 func (c *Cache) Size() int { c.mu.Lock(); defer c.mu.Unlock(); return len(c.records) }
 
+// Retain drops records for which keep returns false. The predicate can protect
+// names with unexpired client addresses, including ones still in reserve.
+// It runs under the cache lock and must not call back into the cache.
+func (c *Cache) Retain(keep func(name string, observedAt time.Time, liveClient bool) bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	for name, r := range c.records {
+		if !keep(name, r.ObservedAt, liveClientAddress(r.Addresses, now) || liveClientAddress(r.overflow, now)) {
+			if len(r.Addresses) != 0 {
+				c.revision++
+			}
+			delete(c.records, name)
+		}
+	}
+}
+
+func liveClientAddress(addresses []Address, now time.Time) bool {
+	for _, a := range addresses {
+		if a.observedUntil.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
 // Snapshot returns detached, sorted records with expired addresses removed; no names means all.
 func (c *Cache) Snapshot(names []string) []Record {
+	records, _ := c.SnapshotWithRevision(names)
+	return records
+}
+
+// SnapshotWithRevision pairs the pruned records with their routable IP revision.
+func (c *Cache) SnapshotWithRevision(names []string) ([]Record, uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.pruneLocked()
@@ -371,5 +449,5 @@ func (c *Cache) Snapshot(names []string) []Record {
 		out = append(out, r)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
-	return out
+	return out, c.revision
 }

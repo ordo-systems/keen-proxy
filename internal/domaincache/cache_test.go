@@ -433,3 +433,224 @@ func TestJSONDistinguishesEmptyFromNeverResolved(t *testing.T) {
 		}
 	}
 }
+
+func recordIPCount(r Record, ip string) int {
+	n := 0
+	for _, a := range r.Addresses {
+		if a.IP == ip {
+			n++
+		}
+	}
+	for _, a := range r.overflow {
+		if a.IP == ip {
+			n++
+		}
+	}
+	return n
+}
+
+func overflowAddress(r Record, ip string) (Address, bool) {
+	for _, a := range r.overflow {
+		if a.IP == ip {
+			return a, true
+		}
+	}
+	return Address{}, false
+}
+
+// A successful refresh landing before any stale slot expires must not discard
+// a client address held in the reserve. The client horizon also must not be
+// extended by a resolved answer that happens to repeat the same IP.
+func TestRefreshBeforeSlotOpensKeepsClientOverflow(t *testing.T) {
+	start := time.Unix(30000, 0)
+	now := start
+	c := New(func() time.Time { return now })
+	lines := make([]string, 0, maxAddresses)
+	for i := 1; i <= maxAddresses; i++ {
+		lines = append(lines, fmt.Sprintf("example.com. 4 IN A 198.51.100.%d", i))
+	}
+	revision := c.ObserveAt("example.com", answer(lines...), "observed", start)
+	now = start.Add(time.Second)
+	if c.ObserveAt("example.com", answer("example.com. 30 IN A 203.0.113.1"), "observed", now) != revision {
+		t.Fatal("a reserve-only address counted as a routable membership change")
+	}
+	r := c.Snapshot(nil)[0]
+	if a, ok := overflowAddress(r, "203.0.113.1"); !ok || !a.ExpiresAt.Equal(start.Add(31*time.Second)) {
+		t.Fatalf("client observation missing from the reserve: %+v", r)
+	}
+
+	now = start.Add(2 * time.Second)
+	c.Observe("example.com", answer("example.com. 60 IN A 203.0.113.1", "example.com. 60 IN A 203.0.113.2"), "resolved")
+	r = c.Snapshot(nil)[0]
+	if len(r.Addresses) != maxAddresses || len(r.overflow) > maxAddresses {
+		t.Fatalf("reserve bound broken: %d published, %d reserved", len(r.Addresses), len(r.overflow))
+	}
+	a, ok := overflowAddress(r, "203.0.113.1")
+	if !ok || !a.ExpiresAt.Equal(start.Add(62*time.Second)) || !a.observedUntil.Equal(start.Add(31*time.Second)) {
+		t.Fatalf("repeated current answer did not keep the client horizon distinct: %+v", r)
+	}
+	if recordIPCount(r, "203.0.113.1") != 1 {
+		t.Fatalf("client IP duplicated across published and reserve: %+v", r)
+	}
+
+	now = start.Add(3 * time.Second)
+	c.Observe("example.com", answer("example.com. 60 IN A 203.0.113.3"), "resolved")
+	r = c.Snapshot(nil)[0]
+	if a, ok = overflowAddress(r, "203.0.113.1"); !ok || !a.ExpiresAt.Equal(start.Add(31*time.Second)) {
+		t.Fatalf("client address lost its original horizon after the answer stopped repeating it: %+v", r)
+	}
+	if recordIPCount(r, "203.0.113.2") != 0 {
+		t.Fatalf("superseded resolved spill survived a fresh answer: %+v", r)
+	}
+
+	now = start.Add(4 * time.Second)
+	c.Retain(func(_ string, _ time.Time, liveClient bool) bool { return liveClient })
+	records := c.Snapshot(nil)
+	if len(records) != 1 {
+		t.Fatalf("retention dropped a live client address still in reserve: %+v", records)
+	}
+	r = records[0]
+	expiry, ok := addressExpiry(r, "203.0.113.1")
+	if !ok || !expiry.Equal(start.Add(31*time.Second)) {
+		t.Fatalf("client address was not promoted when slots opened: %+v", r)
+	}
+	if _, ok := addressExpiry(r, "203.0.113.3"); !ok {
+		t.Fatalf("current answer lost its promoted slot: %+v", r)
+	}
+}
+
+// The observed reserve outranks replaceable current-answer spill in the shared
+// 32-entry reserve, and duplicates collapse before the split.
+func TestReservePrioritizesObservedOverflow(t *testing.T) {
+	start := time.Unix(40000, 0)
+	now := start
+	c := New(func() time.Time { return now })
+	lines := make([]string, 0, maxAddresses)
+	for i := 1; i <= maxAddresses; i++ {
+		lines = append(lines, fmt.Sprintf("example.com. 100 IN A 198.51.100.%d", i))
+	}
+	c.Observe("example.com", answer(lines...), "observed")
+	client := []string{}
+	for i := 1; i <= 5; i++ {
+		ip := fmt.Sprintf("203.0.113.%d", i)
+		client = append(client, ip)
+		now = start.Add(time.Duration(i) * time.Second)
+		c.Observe("example.com", answer(fmt.Sprintf("example.com. 200 IN A %s", ip)), "observed")
+	}
+	now = start.Add(6 * time.Second)
+	m := answer()
+	for i := 1; i <= maxAddresses; i++ {
+		rr, err := dns.NewRR(fmt.Sprintf("example.com. 100 IN A 192.0.2.%d", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Answer = append(m.Answer, rr)
+	}
+	c.Observe("example.com", m, "resolved")
+	r := c.Snapshot(nil)[0]
+	if len(r.Addresses) != maxAddresses || len(r.overflow) != maxAddresses || !r.Limited {
+		t.Fatalf("reserve bound not enforced: %d published, %d reserved, limited=%v", len(r.Addresses), len(r.overflow), r.Limited)
+	}
+	for i, ip := range client {
+		if recordIPCount(r, ip) != 1 {
+			t.Fatalf("observed overflow %s lost or duplicated: %+v", ip, r)
+		}
+		if r.overflow[i].IP != ip {
+			t.Fatalf("observed reserve order changed: %+v", r.overflow)
+		}
+	}
+	if recordIPCount(r, "192.0.2.27") != 1 {
+		t.Fatalf("resolved spill did not fill the remaining reserve: %+v", r)
+	}
+	if recordIPCount(r, "192.0.2.28") != 0 {
+		t.Fatalf("resolved spill exceeded the shared reserve: %+v", r)
+	}
+}
+
+// A late client observation must merge with the reserve, keep the longer client
+// horizon, and never duplicate an IP that already sits there.
+func TestLateObservationKeepsOverflowHorizonWithoutDuplicate(t *testing.T) {
+	start := time.Unix(45000, 0)
+	now := start
+	c := New(func() time.Time { return now })
+	lines := make([]string, 0, maxAddresses)
+	for i := 1; i <= maxAddresses; i++ {
+		lines = append(lines, fmt.Sprintf("example.com. 4 IN A 198.51.100.%d", i))
+	}
+	c.Observe("example.com", answer(lines...), "observed")
+	now = start.Add(time.Second)
+	c.Observe("example.com", answer("example.com. 30 IN A 203.0.113.1"), "observed")
+	now = start.Add(2 * time.Second)
+	revision := c.ObserveAt("example.com", answer("example.com. 60 IN A 203.0.113.2"), "resolved", now)
+	if c.ObserveAt("example.com", answer("example.com. 10 IN A 203.0.113.1"), "observed", start.Add(500*time.Millisecond)) != revision {
+		t.Fatal("late observation of an already reserved IP advanced the routing revision")
+	}
+	r := c.Snapshot(nil)[0]
+	if recordIPCount(r, "203.0.113.1") != 1 {
+		t.Fatalf("late observation duplicated the reserved IP: %+v", r)
+	}
+	a, ok := overflowAddress(r, "203.0.113.1")
+	if !ok || !a.observedUntil.Equal(start.Add(31*time.Second)) || !a.ExpiresAt.Equal(start.Add(31*time.Second)) {
+		t.Fatalf("late answer shortened or replaced the client horizon: %+v", r)
+	}
+	if !r.ObservedAt.Equal(start.Add(time.Second)) {
+		t.Fatalf("late observation moved ObservedAt backwards: %+v", r)
+	}
+	now = start.Add(4 * time.Second)
+	r = c.Snapshot(nil)[0]
+	if expiry, ok := addressExpiry(r, "203.0.113.1"); !ok || !expiry.Equal(start.Add(31*time.Second)) {
+		t.Fatalf("late client address was not promoted with its horizon: %+v", r)
+	}
+	if expiry, ok := addressExpiry(r, "203.0.113.2"); !ok || !expiry.Equal(start.Add(62*time.Second)) {
+		t.Fatalf("current answer was not promoted: %+v", r)
+	}
+}
+
+func TestAddressRevisionTracksMembershipAcrossObservationAndPrune(t *testing.T) {
+	now := time.Unix(50000, 0)
+	c := New(func() time.Time { return now })
+	reply := answer("example.com. 4 IN A 203.0.113.1")
+	first := c.ObserveAt("example.com", reply, "resolved", now)
+	records, published := c.SnapshotWithRevision(nil)
+	if first == 0 || first != published || len(records) != 1 || len(records[0].Addresses) != 1 {
+		t.Fatalf("initial snapshot disagrees with observation revision: %v, %d, %d", records, first, published)
+	}
+	now = now.Add(time.Second)
+	if same := c.ObserveAt("example.com", reply, "resolved", now); same != first {
+		t.Fatal("same-IP lifetime refresh advanced the routing revision")
+	}
+	now = now.Add(4 * time.Second)
+	records, expired := c.SnapshotWithRevision(nil)
+	if expired <= first || len(records) != 1 || len(records[0].Addresses) != 0 {
+		t.Fatalf("expired addresses did not advance the routing revision: %v, %d", records, expired)
+	}
+	if added := c.ObserveAt("example.com", reply, "resolved", now); added <= expired {
+		t.Fatal("replacement after expiry did not advance the routing revision")
+	}
+}
+
+func TestRetainDropsOnlyRejectedRecords(t *testing.T) {
+	c := New(time.Now)
+	c.Observe("Keep.Example.", answer("keep.example. 60 IN A 203.0.113.1"), "observed")
+	c.Observe("child.example", answer("child.example. 60 IN A 203.0.113.2"), "observed")
+	c.SetError("stale.example", "timeout")
+	cutoff := time.Now().Add(-time.Minute)
+	c.Retain(func(name string, observedAt time.Time, _ bool) bool {
+		return name == "keep.example" || observedAt.After(cutoff)
+	})
+	if c.Size() != 2 {
+		t.Fatalf("retained %d records", c.Size())
+	}
+	records := c.Snapshot(nil)
+	if len(records) != 2 || records[0].Name != "child.example" || records[1].Name != "keep.example" {
+		t.Fatalf("wrong records survived: %+v", records)
+	}
+	if len(records[0].Addresses) != 1 || records[0].Addresses[0].IP != "203.0.113.2" ||
+		len(records[1].Addresses) != 1 || records[1].Addresses[0].IP != "203.0.113.1" {
+		t.Fatalf("addresses lost by retention: %+v", records)
+	}
+	c.Retain(func(string, time.Time, bool) bool { return false })
+	if c.Size() != 0 {
+		t.Fatalf("rejected set retained %d records", c.Size())
+	}
+}

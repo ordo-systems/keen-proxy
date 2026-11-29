@@ -35,7 +35,7 @@ type Config struct {
 	OnRoute          func(string)
 	BlockReason      func(string) string
 	OnBlock          func(name, client, source string)
-	Observe          func(name string, response *dns.Msg)
+	Observe          func(name string, response *dns.Msg, receivedAt time.Time)
 	Listen           string
 	Upstreams        []model.Upstream
 	Fallback         string // System resolver host:port over UDP.
@@ -172,6 +172,9 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg) {
 }
 
 // Resolve applies local blocking and ordered upstream failover under the configured policy.
+// Device A answers reach Config.Observe synchronously from the resolving goroutine and
+// may be observed concurrently with other replies; the message is borrowed read-only,
+// and receivedAt is taken right after the winning exchange, before route journaling.
 func (s *Server) Resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
 	if len(req.Question) != 1 {
 		return reply(req, dns.RcodeFormatError)
@@ -198,22 +201,32 @@ func (s *Server) Resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
 		return reply(req, dns.RcodeSuccess)
 	}
 
-	resp := s.ResolveRaw(ctx, req)
+	resp, receivedAt := s.resolveRaw(ctx, req)
 	if s.cfg.Observe != nil && q.Qtype == dns.TypeA && resp.Rcode == dns.RcodeSuccess && !resp.Truncated {
-		s.cfg.Observe(q.Name, resp)
+		s.cfg.Observe(q.Name, resp, receivedAt)
 	}
 	return resp
 }
 
 // ResolveRaw uses configured upstreams without local synthetic block responses.
+// Background service lookups use it and have no observation callback, so the
+// receipt time reported by resolveRaw is dropped here.
 func (s *Server) ResolveRaw(ctx context.Context, req *dns.Msg) *dns.Msg {
+	resp, _ := s.resolveRaw(ctx, req)
+	return resp
+}
+
+// resolveRaw resolves through the configured upstreams and, on success, reports
+// the moment the winning exchange returned. The stamp precedes OnRoute so that
+// synchronous route journaling cannot skew it.
+func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(s.lifetime, cancel)
 	defer stop()
 	ctx = cctx
 	if len(req.Question) != 1 {
-		return reply(req, dns.RcodeFormatError)
+		return reply(req, dns.RcodeFormatError), time.Time{}
 	}
 	now := time.Now()
 	for _, u := range s.ups {
@@ -222,6 +235,7 @@ func (s *Server) ResolveRaw(ctx context.Context, req *dns.Msg) *dns.Msg {
 		}
 		resp, err := s.exchange(ctx, u.Upstream, req)
 		if err == nil {
+			receivedAt := time.Now()
 			if s.cfg.OnRoute != nil {
 				route := s.cfg.Route
 				if route == "" {
@@ -229,10 +243,10 @@ func (s *Server) ResolveRaw(ctx context.Context, req *dns.Msg) *dns.Msg {
 				}
 				s.cfg.OnRoute(route)
 			}
-			return resp
+			return resp, receivedAt
 		}
 		if ctx.Err() != nil {
-			return reply(req, dns.RcodeServerFailure)
+			return reply(req, dns.RcodeServerFailure), time.Time{}
 		}
 		u.markDown(now)
 		s.cfg.Log.Warn("upstream DNS did not respond, temporarily disabled", "upstream", u.Addr(), "kind", u.Kind, "err", err)
@@ -241,20 +255,22 @@ func (s *Server) ResolveRaw(ctx context.Context, req *dns.Msg) *dns.Msg {
 		for _, u := range s.ups {
 			resp, err := s.exchangeTransport(ctx, u.Upstream, req, true)
 			if err == nil {
+				receivedAt := time.Now()
 				if s.cfg.OnRoute != nil {
 					s.cfg.OnRoute("direct-fallback")
 				}
-				return resp
+				return resp, receivedAt
 			}
 		}
 	}
 	if s.cfg.Fallback != "" {
 		resp, err := s.exchange(ctx, model.Upstream{Kind: model.UpstreamUDP, Host: hostOf(s.cfg.Fallback), Port: portOf(s.cfg.Fallback)}, req)
 		if err == nil {
+			receivedAt := time.Now()
 			if s.cfg.OnRoute != nil {
 				s.cfg.OnRoute("system-fallback")
 			}
-			return resp
+			return resp, receivedAt
 		}
 		s.cfg.Log.Warn("system resolver did not respond", "addr", s.cfg.Fallback, "err", err)
 	}
@@ -264,7 +280,7 @@ func (s *Server) ResolveRaw(ctx context.Context, req *dns.Msg) *dns.Msg {
 		u.downUntil = time.Time{}
 		u.mu.Unlock()
 	}
-	return reply(req, dns.RcodeServerFailure)
+	return reply(req, dns.RcodeServerFailure), time.Time{}
 }
 
 func (s *Server) exchange(ctx context.Context, u model.Upstream, req *dns.Msg) (*dns.Msg, error) {

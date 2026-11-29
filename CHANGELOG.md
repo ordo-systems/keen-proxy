@@ -77,6 +77,21 @@
 - Keep public local `build`, `build-router`, and `build-router-lite` gated by both memory checks, including under parallel make. Tagged release assets run stress and comparison as separate steps, then `make -o memory-stress -o memory-regression` with the public router targets only after those steps succeed in the same job. The accepted `e6a1a1d` reference, thresholds, sample counts, 320 MiB soft budget, 384 MiB ceiling, and pre-AWG recovery boundary are unchanged.
 - Document the separate repository-rules change required to preserve **Tests and builds** and **Network integration** and to add the three new check names. The former combined check **Memory regression and builds** was not a required status, and this change does not update branch protection.
 
+## [0.12.0](https://github.com/ordo-systems/keen-proxy/compare/v0.11.0...v0.12.0) (2026-11-29)
+
+
+### Features
+
+* add VPN subscription support with best-ping selection and idle-safe refresh ([#80](https://github.com/ordo-systems/keen-proxy/issues/80)) ([1539218](https://github.com/ordo-systems/keen-proxy/commit/1539218a396ff01609382dda31d42354cf11cc45))
+* filter remote QUIC cancellations in the system journal ([#77](https://github.com/ordo-systems/keen-proxy/issues/77)) ([2e39c2b](https://github.com/ordo-systems/keen-proxy/commit/2e39c2b91cbfa33520f3ab4ed15fc4819179811e))
+* **rules:** show and reorder routing group priorities ([#88](https://github.com/ordo-systems/keen-proxy/issues/88)) ([68f17b8](https://github.com/ordo-systems/keen-proxy/commit/68f17b843507a4a69c1045486e3427a95bb56835))
+* support multiple LAN ingress interfaces ([#74](https://github.com/ordo-systems/keen-proxy/issues/74)) ([2da9ccd](https://github.com/ordo-systems/keen-proxy/commit/2da9ccd2b0a69ce2f93df054dad5d60d26a68d46))
+
+
+### Bug Fixes
+
+* accept common WireGuard .conf exports ([#72](https://github.com/ordo-systems/keen-proxy/issues/72)) ([21f2085](https://github.com/ordo-systems/keen-proxy/commit/21f20851625142143f60a7ad5e2e6297c4331f01))
+
 ## [0.11.0](https://github.com/ordo-systems/keen-proxy/compare/v0.10.2...v0.11.0) (2026-11-27)
 
 

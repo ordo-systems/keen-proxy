@@ -20,7 +20,7 @@ func TestResolveObservationAndRaw(t *testing.T) {
 	if r := s.Resolve(context.Background(), req); r.Rcode != dns.RcodeSuccess || seen != 0 {
 		t.Fatal("local blocking response must not be observed")
 	}
-	if r := s.ResolveRaw(context.Background(), req); r.Rcode != dns.RcodeServerFailure {
+	if r, _ := s.ResolveRaw(context.Background(), req); r.Rcode != dns.RcodeServerFailure {
 		t.Fatal("raw query incorrectly used block response")
 	}
 }

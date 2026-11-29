@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -159,7 +160,13 @@ func (s *Server) Close() error {
 
 func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg) {
 	ctx := context.WithValue(context.Background(), clientKey{}, w.RemoteAddr().String())
-	resp := s.Resolve(ctx, req)
+	resp, receivedAt := s.resolve(ctx, req)
+	if !receivedAt.IsZero() {
+		live := finalizeAnswerTTLs(resp, receivedAt, time.Now())
+		if resp.Rcode == dns.RcodeSuccess && !live {
+			resp = reply(req, dns.RcodeServerFailure)
+		}
+	}
 	resp.Id = req.Id
 	if _, isUDP := w.RemoteAddr().(*net.UDPAddr); isUDP {
 		size := uint16(dns.MinMsgSize)
@@ -176,13 +183,21 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg) {
 // may be observed concurrently with other replies; the message is borrowed read-only,
 // and receivedAt is taken right after the winning exchange, before route journaling.
 func (s *Server) Resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
+	resp, _ := s.resolve(ctx, req)
+	return resp
+}
+
+// resolve reports the upstream receipt time so the serving path can age TTLs
+// after route journaling and observation. Local synthetic responses carry a
+// zero receipt and are never treated as upstream time.
+func (s *Server) resolve(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
 	if len(req.Question) != 1 {
-		return reply(req, dns.RcodeFormatError)
+		return reply(req, dns.RcodeFormatError), time.Time{}
 	}
 	q := req.Question[0]
 	reason := ""
 	if s.cfg.BlockReason != nil && s.cfg.BlockReason(q.Name) == "firefox-canary" {
-		return reply(req, dns.RcodeNameError)
+		return reply(req, dns.RcodeNameError), time.Time{}
 	}
 	if s.cfg.Blocked(q.Name) {
 		reason = "manual"
@@ -195,25 +210,23 @@ func (s *Server) Resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
 			client, _ := ctx.Value(clientKey{}).(string)
 			s.cfg.OnBlock(q.Name, client, reason)
 		}
-		return blocked(req, q)
+		return blocked(req, q), time.Time{}
 	}
 	if s.cfg.DropAAAA && q.Qtype == dns.TypeAAAA {
-		return reply(req, dns.RcodeSuccess)
+		return reply(req, dns.RcodeSuccess), time.Time{}
 	}
 
 	resp, receivedAt := s.resolveRaw(ctx, req)
 	if s.cfg.Observe != nil && q.Qtype == dns.TypeA && resp.Rcode == dns.RcodeSuccess && !resp.Truncated {
 		s.cfg.Observe(q.Name, resp, receivedAt)
 	}
-	return resp
+	return resp, receivedAt
 }
 
 // ResolveRaw uses configured upstreams without local synthetic block responses.
-// Background service lookups use it and have no observation callback, so the
-// receipt time reported by resolveRaw is dropped here.
-func (s *Server) ResolveRaw(ctx context.Context, req *dns.Msg) *dns.Msg {
-	resp, _ := s.resolveRaw(ctx, req)
-	return resp
+// It reports the winning upstream receipt time; a synthetic failure has none.
+func (s *Server) ResolveRaw(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
+	return s.resolveRaw(ctx, req)
 }
 
 // resolveRaw resolves through the configured upstreams and, on success, reports
@@ -309,6 +322,101 @@ func (s *Server) CloseIdle() {
 	for _, c := range s.clients {
 		c.CloseIdleConnections()
 	}
+}
+
+// finalizeAnswerTTLs rewrites reply TTLs for the LAN client from the absolute
+// upstream receipt, after route journaling and observation have had their time.
+// It ages every ordinary record exactly once, including negative responses, and
+// leaves zero-TTL records and OPT pseudo-records alone. It returns false when
+// the positive A/CNAME path is unproven or already expired: such an address
+// must not be sent even with TTL 0, because the client could connect
+// immediately to an IP that was never routed.
+func finalizeAnswerTTLs(m *dns.Msg, receivedAt, now time.Time) bool {
+	live := true
+	if len(m.Question) == 1 && m.Question[0].Qtype == dns.TypeA {
+		current := normalizeName(m.Question[0].Name)
+		var chain uint32
+		chainPositive := false
+		seen := map[string]bool{}
+		terminal := false
+		for steps := 0; steps < 16 && !seen[current]; steps++ {
+			seen[current] = true
+			next := ""
+			for _, rr := range m.Answer {
+				if cn, ok := rr.(*dns.CNAME); ok && normalizeName(cn.Hdr.Name) == current {
+					next = normalizeName(cn.Target)
+					if cn.Hdr.Ttl > 0 && (!chainPositive || cn.Hdr.Ttl < chain) {
+						chain, chainPositive = cn.Hdr.Ttl, true
+					}
+					break
+				}
+			}
+			if next == "" {
+				terminal = true
+				break
+			}
+			current = next
+		}
+		if !terminal {
+			// A cycle or a chain longer than the limit has no proven terminal
+			// owner. Reject only when the answer actually issues an IPv4
+			// address; a non-address answer must still reach the client aged.
+			if hasAAnswer(m) {
+				live = false
+			}
+		} else {
+			for _, rr := range m.Answer {
+				a, ok := rr.(*dns.A)
+				if !ok || normalizeName(a.Hdr.Name) != current {
+					continue
+				}
+				// A zero-TTL record keeps its transaction-only meaning, but it
+				// must not suppress the expiry of a positive link elsewhere in
+				// the path.
+				life := a.Hdr.Ttl
+				if chainPositive && (life == 0 || chain < life) {
+					life = chain
+				}
+				if life != 0 && !receivedAt.Add(time.Duration(life)*time.Second).After(now) {
+					live = false
+				}
+			}
+		}
+	}
+	// Aging is independent of the positive-path decision: a negative answer
+	// still carries the remaining SOA lifetime in the authority section.
+	for _, section := range [][]dns.RR{m.Answer, m.Ns, m.Extra} {
+		for _, rr := range section {
+			if _, ok := rr.(*dns.OPT); ok {
+				continue
+			}
+			ttl := rr.Header().Ttl
+			if ttl == 0 {
+				continue
+			}
+			remain := receivedAt.Add(time.Duration(ttl) * time.Second).Sub(now)
+			if remain <= 0 {
+				rr.Header().Ttl = 0
+				continue
+			}
+			rr.Header().Ttl = uint32(remain / time.Second)
+		}
+	}
+	return live
+}
+
+func normalizeName(name string) string {
+	return strings.ToLower(strings.TrimSuffix(name, "."))
+}
+
+// hasAAnswer reports whether the answer section issues any IPv4 address.
+func hasAAnswer(m *dns.Msg) bool {
+	for _, rr := range m.Answer {
+		if _, ok := rr.(*dns.A); ok {
+			return true
+		}
+	}
+	return false
 }
 
 func reply(req *dns.Msg, rcode int) *dns.Msg {

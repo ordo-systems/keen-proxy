@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -815,5 +816,448 @@ func TestOlderObservedEmptyAnswerKeepsNewerResolvedAddress(t *testing.T) {
 	}
 	if !records[0].CheckedAt.Equal(newer) {
 		t.Fatalf("commit time = %v, want the newer receipt %v", records[0].CheckedAt, newer)
+	}
+}
+
+// A reserve address must reach the real rule file when an expiring visible
+// address frees its slot, without another DNS answer or a status read. All
+// resolver slots stay busy, so the write cannot ride on a query completion.
+func TestReservedAddressPublishedWhenSlotOpens(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"short.test"}}}}
+	cfg.DNS.Fallback = ""
+	d.live.Store(cfg)
+	d.cfg = cfg
+	for range cap(d.domainSlots) {
+		d.domainSlots <- struct{}{}
+	}
+	defer func() {
+		for range cap(d.domainSlots) {
+			<-d.domainSlots
+		}
+	}()
+	start := time.Now()
+	full := new(dns.Msg)
+	for i := 1; i <= 32; i++ {
+		full.Answer = append(full.Answer, dnsAnswer("short.test.", 5, fmt.Sprintf("198.51.100.%d", i)).Answer[0])
+	}
+	d.domains.ObserveAt("short.test", full, "observed", start.Add(-4500*time.Millisecond))
+	reserveAt := start.Add(-2500 * time.Millisecond)
+	d.domains.ObserveAt("short.test", dnsAnswer("short.test.", 4, "203.0.113.77"), "observed", reserveAt)
+	reserveExpiry := reserveAt.Add(4 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
+	waitRuleSetIP(t, path, "198.51.100.1", 2*time.Second)
+	waitRuleSetIP(t, path, "203.0.113.77", time.Until(reserveExpiry))
+	if !time.Now().Before(reserveExpiry) {
+		t.Fatal("reserve address was published only after it expired")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil && !strings.Contains(string(raw), "203.0.113.77") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("expired reserve address stayed in the rule set")
+}
+
+// A long original TTL that route journaling left with under a second of life
+// must still wake the scheduler; its reserve address has to be written at the
+// slot opening before it expires, long before the next periodic scan.
+func TestDelayedLongTTLReserveWakesPublication(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"short.test"}}}}
+	cfg.DNS.Fallback = ""
+	d.live.Store(cfg)
+	d.cfg = cfg
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	time.Sleep(20 * time.Millisecond)
+	now := time.Now()
+	full := new(dns.Msg)
+	for i := 1; i <= 32; i++ {
+		full.Answer = append(full.Answer, dnsAnswer("short.test.", 5, fmt.Sprintf("198.51.100.%d", i)).Answer[0])
+	}
+	d.domains.ObserveAt("short.test", full, "observed", now.Add(-4500*time.Millisecond))
+	// The upstream TTL is long, but the delayed delivery leaves 0.9 seconds.
+	reserveAt := now.Add(-299100 * time.Millisecond)
+	expiry := reserveAt.Add(300 * time.Second)
+	d.observeDomain("short.test.", dnsAnswer("short.test.", 300, "203.0.113.79"), reserveAt)
+	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
+	waitRuleSetIP(t, path, "203.0.113.79", time.Until(expiry))
+	if !time.Now().Before(expiry) {
+		t.Fatal("delayed reserve address was published after it expired")
+	}
+}
+
+// With one reclaimed name slot and several missing roots, only one background
+// query may leave. The matching child with a live client address, last observed
+// eleven minutes ago, must survive retention, admission and the commit.
+func TestBackgroundAdmissionFillsOneFreedSlot(t *testing.T) {
+	socket, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var queries atomic.Int32
+	started := make(chan struct{}, 16)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() { releaseOnce.Do(func() { close(release) }) }
+	server := &dns.Server{PacketConn: socket, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		queries.Add(1)
+		started <- struct{}{}
+		<-release
+		resp := new(dns.Msg).SetReply(req)
+		rr, _ := dns.NewRR(req.Question[0].Name + " 300 IN A 203.0.113.9")
+		resp.Answer = []dns.RR{rr}
+		_ = w.WriteMsg(resp)
+	})}
+	go func() { _ = server.ActivateAndServe() }()
+	defer func() {
+		releaseAll()
+		_ = server.Shutdown()
+	}()
+
+	names := make([]string, 0, 4097)
+	for i := range 4094 {
+		names = append(names, fmt.Sprintf("r%04d.test", i))
+	}
+	names = append(names, "parent.test", "missing0.test", "missing1.test")
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: names}}}
+	cfg.DNS.Upstreams = []string{"udp://" + socket.LocalAddr().String()}
+	cfg.DNS.Fallback = ""
+	d.live.Store(cfg)
+	d.cfg = cfg
+	now := time.Now()
+	for i := range 4094 {
+		name := fmt.Sprintf("r%04d.test", i)
+		d.domains.ObserveAt(name, dnsAnswer(name+".", 300, "203.0.113.1"), "resolved", now)
+	}
+	d.domains.ObserveAt("stale.test", dnsAnswer("stale.test.", 300, "203.0.113.2"), "resolved", now)
+	d.domains.ObserveAt("child.parent.test", dnsAnswer("child.parent.test.", 3600, "203.0.113.77"), "observed", now.Add(-11*time.Minute))
+	if got := d.domains.Size(); got != domaincache.MaxRecords {
+		t.Fatalf("seeded cache size = %d, want %d", got, domaincache.MaxRecords)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduler did not dispatch the reclaimed slot")
+	}
+	if got := queries.Load(); got != 1 {
+		t.Fatalf("scheduler dispatched %d names for one freed slot", got)
+	}
+	for range 3 {
+		d.wakeDomains()
+		time.Sleep(30 * time.Millisecond)
+	}
+	if got := queries.Load(); got != 1 {
+		t.Fatalf("waking the scheduler dispatched additional probes: %d", got)
+	}
+	releaseAll()
+	admitted := ""
+	for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline); {
+		for _, name := range []string{"missing0.test", "missing1.test", "parent.test"} {
+			if records := d.domains.Snapshot([]string{name}); len(records) == 1 && len(records[0].Addresses) == 1 {
+				admitted = name
+			}
+		}
+		if admitted != "" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if admitted == "" {
+		t.Fatal("the admitted query never committed")
+	}
+	if got := d.domains.Size(); got != domaincache.MaxRecords {
+		t.Fatalf("cache size after commit = %d, want %d", got, domaincache.MaxRecords)
+	}
+	child := d.domains.Snapshot([]string{"child.parent.test"})
+	if len(child) != 1 || len(child[0].Addresses) != 1 || child[0].Addresses[0].IP != "203.0.113.77" {
+		t.Fatalf("protected child route did not survive admission: %+v", child)
+	}
+	if len(d.domains.Snapshot([]string{"stale.test"})) != 0 {
+		t.Fatal("stale record survived retention")
+	}
+	d.flushDomains()
+	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json"))
+	if err != nil || !strings.Contains(string(raw), "203.0.113.77") {
+		t.Fatalf("protected child route missing from the rule set: %q, %v", raw, err)
+	}
+}
+
+// A failed opening write must not confirm the projection. The directory is
+// repaired only after the opening moment; the 100 ms retry floor must still
+// publish the promoted reserve before it expires.
+func TestReservePublicationRetriesAfterWriteError(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "rules")
+	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := New(Options{RuleSetDir: dir})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"short.test"}}}}
+	cfg.DNS.Fallback = ""
+	d.live.Store(cfg)
+	d.cfg = cfg
+	for range cap(d.domainSlots) {
+		d.domainSlots <- struct{}{}
+	}
+	defer func() {
+		for range cap(d.domainSlots) {
+			<-d.domainSlots
+		}
+	}()
+	start := time.Now()
+	full := new(dns.Msg)
+	for i := 1; i <= 32; i++ {
+		full.Answer = append(full.Answer, dnsAnswer("short.test.", 5, fmt.Sprintf("198.51.100.%d", i)).Answer[0])
+	}
+	d.domains.ObserveAt("short.test", full, "observed", start.Add(-4500*time.Millisecond))
+	reserveAt := start.Add(-2500 * time.Millisecond)
+	d.domains.ObserveAt("short.test", dnsAnswer("short.test.", 4, "203.0.113.78"), "observed", reserveAt)
+	reserveExpiry := reserveAt.Add(4 * time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	deadline := time.Now().Add(time.Second)
+	for {
+		d.domainMu.Lock()
+		failed := d.domainError
+		d.domainMu.Unlock()
+		if failed != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("failed write was not reported")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Let the opening deadline fire and fail first. The repair must be picked
+	// up by the 100 ms retry floor, not the one-second cadence.
+	if wait := time.Until(start.Add(600 * time.Millisecond)); wait > 0 {
+		time.Sleep(wait)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, compile.DomainTag(cfg.Groups[0])+".json")
+	waitRuleSetIP(t, path, "203.0.113.78", time.Until(reserveExpiry))
+	if !time.Now().Before(reserveExpiry) {
+		t.Fatal("retry published the reserve only after it expired")
+	}
+}
+
+// A routine long-TTL completion must not rebuild the rule files ahead of the
+// periodic cadence; only the cadence, an urgent short-TTL request, or an armed
+// slot-opening deadline publishes.
+func TestLongSuccessCompletionWaitsForPeriodicPublication(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"long.test"}}}}
+	cfg.DNS.Fallback = ""
+	d.live.Store(cfg)
+	d.cfg = cfg
+	d.domains.Observe("long.test", dnsAnswer("long.test.", 300, "203.0.113.1"), "resolved")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go d.runDomains(ctx)
+	path := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
+	waitRuleSetIP(t, path, "203.0.113.1", 2*time.Second)
+	res, ok := d.domains.Reserve("long.test", false)
+	if !ok {
+		t.Fatal("existing name reservation refused")
+	}
+	gen := d.domainGeneration.Load()
+	if gen == nil {
+		t.Fatal("missing domain generation")
+	}
+	d.commitScheduledDomain(gen, res, dnsAnswer("long.test.", 300, "203.0.113.2"), "", time.Now())
+	d.wakeDomains()
+	time.Sleep(200 * time.Millisecond)
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "203.0.113.2") {
+		t.Fatal("routine completion published before the periodic cadence")
+	}
+	waitRuleSetIP(t, path, "203.0.113.2", 2*time.Second)
+}
+
+// A result from a replaced configuration generation must release its promise
+// and leave the cache usable for the next generation.
+func TestStaleGenerationCommitReleasesReservation(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"generation.test"}}}}
+	d.live.Store(cfg)
+	d.cfg = cfg
+	old := d.domainGeneration.Load()
+	if old == nil {
+		t.Fatal("missing domain generation")
+	}
+	res, ok := d.domains.Reserve("generation.test", false)
+	if !ok {
+		t.Fatal("reservation missing")
+	}
+	d.resetDomainGeneration()
+	d.commitScheduledDomain(old, res, dnsAnswer("generation.test.", 60, "203.0.113.9"), "", time.Now())
+	if got := d.domains.Size(); got != 0 {
+		t.Fatalf("stale generation stored %d records", got)
+	}
+	if _, ok := d.domains.Reserve("generation.test", false); !ok {
+		t.Fatal("stale commit leaked the reservation")
+	}
+}
+
+// A publication deadline inside the coalescing pause bypasses it; a later
+// deadline waits for the 100 ms floor.
+func TestUrgentWriteAtBypassesCoalescingForShortWindow(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	now := t0.Add(10 * time.Millisecond)
+	for _, tc := range []struct {
+		name      string
+		lastFlush time.Time
+		deadline  time.Time
+		want      time.Time
+	}{
+		{"deadline inside floor", t0, t0.Add(60 * time.Millisecond), now},
+		{"deadline after floor", t0, t0.Add(500 * time.Millisecond), t0.Add(domainUrgentFlushInterval)},
+		{"expired notification covers live requests", t0, t0.Add(-time.Second), now},
+		{"no deadline", t0, time.Time{}, t0.Add(domainUrgentFlushInterval)},
+		{"no previous flush", time.Time{}, t0.Add(5 * time.Second), now},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := urgentWriteAt(tc.lastFlush, tc.deadline, now); !got.Equal(tc.want) {
+				t.Fatalf("urgentWriteAt = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A failed write paces every later attempt, including an expired notification.
+func TestCapWriteAtRetryFloor(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	now := t0.Add(10 * time.Millisecond)
+	retry := t0.Add(domainUrgentFlushInterval)
+	for _, tc := range []struct {
+		name    string
+		at      time.Time
+		retryAt time.Time
+		want    time.Time
+	}{
+		{"attempt before retry floor", now, retry, retry},
+		{"attempt after retry floor", retry.Add(time.Millisecond), retry, retry.Add(time.Millisecond)},
+		{"no failed write", now, time.Time{}, now},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := capWriteAt(tc.at, tc.retryAt); !got.Equal(tc.want) {
+				t.Fatalf("capWriteAt = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A fresher record with the same opening time but a shorter reserve window must
+// replace the armed opening because its computed write is earlier.
+func TestSelectOpeningRecomputesShorterWindow(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	now := t0.Add(10 * time.Millisecond)
+	opening := t0.Add(40 * time.Millisecond)
+	for _, tc := range []struct {
+		name               string
+		armedAt, armedTill time.Time
+		freshAt, freshTill time.Time
+		wantAt, wantTill   time.Time
+	}{
+		{"same opening shorter window", opening, t0.Add(5 * time.Second), opening, t0.Add(70 * time.Millisecond), opening, t0.Add(70 * time.Millisecond)},
+		{"later fresh window", opening, t0.Add(5 * time.Second), opening.Add(160 * time.Millisecond), t0.Add(5 * time.Second), opening, t0.Add(5 * time.Second)},
+		{"armed empty adopts fresh", time.Time{}, time.Time{}, opening, t0.Add(5 * time.Second), opening, t0.Add(5 * time.Second)},
+		{"fresh empty keeps armed", opening, t0.Add(5 * time.Second), time.Time{}, time.Time{}, opening, t0.Add(5 * time.Second)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			at, until := selectOpening(tc.armedAt, tc.armedTill, tc.freshAt, tc.freshTill, t0, now)
+			if !at.Equal(tc.wantAt) || !until.Equal(tc.wantTill) {
+				t.Fatalf("selectOpening = %v until %v, want %v until %v", at, until, tc.wantAt, tc.wantTill)
+			}
+		})
+	}
+}
+
+// Opening writes coalesce to the floor while the reserve survives it, but not
+// past a shorter publication window.
+func TestOpeningFlushCoalescesWhileReserveLives(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	now := t0.Add(10 * time.Millisecond)
+	for _, tc := range []struct {
+		name         string
+		lastFlush    time.Time
+		openingAt    time.Time
+		openingUntil time.Time
+		want         time.Time
+	}{
+		{"reserve outlives floor", t0, t0.Add(20 * time.Millisecond), t0.Add(5 * time.Second), t0.Add(domainUrgentFlushInterval)},
+		{"window shorter than floor", t0, t0.Add(20 * time.Millisecond), t0.Add(50 * time.Millisecond), t0.Add(20 * time.Millisecond)},
+		{"floor already passed", t0.Add(-time.Second), t0.Add(20 * time.Millisecond), t0.Add(5 * time.Second), t0.Add(20 * time.Millisecond)},
+		{"no opening", t0, time.Time{}, time.Time{}, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := openingFlushAt(tc.openingAt, tc.openingUntil, tc.lastFlush, now); !got.Equal(tc.want) {
+				t.Fatalf("openingFlushAt = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// Promotions are forced only when the periodic cadence would miss them.
+func TestPromotionUrgencyOnlyWhenCadenceMissesDeadline(t *testing.T) {
+	t0 := time.Unix(1000, 0)
+	now := t0.Add(10 * time.Millisecond)
+	nextFlush := t0.Add(time.Second)
+	for _, tc := range []struct {
+		name     string
+		deadline time.Time
+		want     time.Time
+	}{
+		{"cadence early enough", t0.Add(time.Minute), time.Time{}},
+		{"cadence misses deadline", t0.Add(500 * time.Millisecond), t0.Add(domainUrgentFlushInterval)},
+		{"deadline inside floor", t0.Add(60 * time.Millisecond), now},
+		{"expired earliest does not mask later live", t0.Add(-time.Second), now},
+		{"no deadline", time.Time{}, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := promotionUrgentAt(nextFlush, t0, tc.deadline, now); !got.Equal(tc.want) {
+				t.Fatalf("promotionUrgentAt = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// An observation of a newly visible address with a short window carries that
+// deadline to the publisher, not just an unqualified urgent signal.
+func TestObserveDomainCarriesPublicationDeadline(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"short.test"}}}}
+	d.live.Store(cfg)
+	d.cfg = cfg
+	start := time.Now()
+	received := start.Add(-299900 * time.Millisecond)
+	d.observeDomain("short.test.", dnsAnswer("short.test.", 300, "203.0.113.1"), received)
+	d.domainUrgentMu.Lock()
+	deadline := d.domainUrgentAt
+	d.domainUrgentMu.Unlock()
+	want := received.Add(300 * time.Second)
+	if deadline.IsZero() || !deadline.Equal(want) {
+		t.Fatalf("publication deadline = %v, want %v", deadline, want)
 	}
 }

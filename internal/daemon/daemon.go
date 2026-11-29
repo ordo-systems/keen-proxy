@@ -70,6 +70,8 @@ type Daemon struct {
 	domainSlots       chan struct{}
 	domainWake        chan struct{}
 	domainUrgent      chan struct{}
+	domainUrgentMu    sync.Mutex
+	domainUrgentAt    time.Time     // earliest requested write deadline; zero means no deadline
 	domainPublished   atomic.Uint64 // cache revision last written to the rule files
 	domainMu          sync.Mutex
 	domainError       string

@@ -654,3 +654,437 @@ func TestRetainDropsOnlyRejectedRecords(t *testing.T) {
 		t.Fatalf("rejected set retained %d records", c.Size())
 	}
 }
+
+func fillResolved(c *Cache, n int) {
+	for i := range n {
+		name := fmt.Sprintf("n%05d.test", i)
+		c.Observe(name, answer(fmt.Sprintf("%s. 300 IN A 203.0.113.1", name)), "resolved")
+	}
+}
+
+func recordNamed(records []Record, name string) (Record, bool) {
+	for _, r := range records {
+		if r.Name == name {
+			return r, true
+		}
+	}
+	return Record{}, false
+}
+
+// Reservations bound records plus promised free slots and never hand one
+// normalized name two promises.
+func TestReserveBoundsFreeSlots(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	fillResolved(c, MaxRecords-1)
+	first, ok := c.Reserve("new-one.test", false)
+	if !ok || !first.TakesSlot() {
+		t.Fatal("missing free-slot reservation")
+	}
+	if _, ok := c.Reserve("new-one.test", false); ok {
+		t.Fatal("one name received two reservations")
+	}
+	if _, ok := c.Reserve("new-two.test", false); ok {
+		t.Fatal("reserved capacity exceeded MaxRecords")
+	}
+	if c.HasCapacity() {
+		t.Fatal("a reserved free slot must count against capacity")
+	}
+	c.Release(first)
+	if !c.HasCapacity() {
+		t.Fatal("released slot did not restore capacity")
+	}
+	if _, ok := c.Reserve("new-two.test", false); !ok {
+		t.Fatal("released slot was not reusable")
+	}
+	if c.Size() != MaxRecords-1 {
+		t.Fatalf("reservations changed the record count: %d", c.Size())
+	}
+}
+
+// A probe promises one deterministically chosen record and never a route that
+// a live client answer still protects.
+func TestReservePromisesOneVictimAndSkipsProtected(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	fillResolved(c, MaxRecords-1)
+	lines := make([]string, 0, maxAddresses)
+	for i := 1; i <= maxAddresses; i++ {
+		lines = append(lines, fmt.Sprintf("full.test. 100 IN A 198.51.100.%d", i))
+	}
+	c.ObserveAt("full.test", answer(lines...), "observed", now)
+	if c.Size() != MaxRecords {
+		t.Fatalf("cache size = %d", c.Size())
+	}
+	first, ok := c.Reserve("probe-one.test", true)
+	if !ok || first.victim != "n00000.test" {
+		t.Fatalf("probe victim = %q, ok=%v; protected route or order changed", first.victim, ok)
+	}
+	second, ok := c.Reserve("probe-two.test", true)
+	if !ok || second.victim != "n00001.test" {
+		t.Fatalf("second probe victim = %q, ok=%v; a victim was promised twice", second.victim, ok)
+	}
+	if first.victim == second.victim {
+		t.Fatal("two probes promised the same victim")
+	}
+}
+
+// Client protection is checked in both halves of a record, including an entry
+// held in the reserve.
+func TestVictimSkipsReserveOnlyProtection(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	c.records["reserve.test"] = Record{
+		Name:        "reserve.test",
+		Addresses:   []Address{{IP: "203.0.113.1", ExpiresAt: now.Add(time.Second)}},
+		overflow:    []Address{{IP: "203.0.113.2", ExpiresAt: now.Add(time.Minute), observedUntil: now.Add(time.Minute)}},
+		AttemptedAt: now,
+	}
+	if c.evictableLocked("reserve.test", now, 0) {
+		t.Fatal("background probe accepted a route protected only in reserve")
+	}
+}
+
+// A victim that a live observation protects after dispatch is replaced at
+// commit by the next eligible record; the protected route survives.
+func TestCommitRepicksVictimProtectedInFlight(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	fillResolved(c, MaxRecords)
+	res, ok := c.Reserve("probe.test", true)
+	if !ok || res.victim != "n00000.test" {
+		t.Fatalf("reservation = %+v, %v", res, ok)
+	}
+	now = now.Add(time.Second)
+	c.ObserveAt("n00000.test", answer("n00000.test. 60 IN A 203.0.113.9"), "observed", now)
+	now = now.Add(time.Second)
+	if _, stored := c.CommitAttempt(res, answer("probe.test. 300 IN A 203.0.113.50"), "", now); !stored {
+		t.Fatal("commit refused despite another eligible victim")
+	}
+	if c.Size() != MaxRecords {
+		t.Fatalf("cache size = %d", c.Size())
+	}
+	records := c.Snapshot(nil)
+	if r, ok := recordNamed(records, "n00000.test"); !ok {
+		t.Fatal("protected victim was evicted")
+	} else if _, ok := addressExpiry(r, "203.0.113.9"); !ok {
+		t.Fatalf("protected victim lost its address: %+v", r)
+	}
+	if _, ok := recordNamed(records, "probe.test"); !ok {
+		t.Fatal("admitted probe missing")
+	}
+	if _, ok := recordNamed(records, "n00001.test"); ok {
+		t.Fatal("commit did not replace the newly protected victim")
+	}
+}
+
+// With every record protected by a live client address, a background insert is
+// refused instead of evicting a routable client route.
+func TestCommitRefusesWhenEveryVictimProtected(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	fillResolved(c, MaxRecords)
+	res, ok := c.Reserve("probe.test", true)
+	if !ok {
+		t.Fatal("probe reservation missing")
+	}
+	for i := range MaxRecords {
+		name := fmt.Sprintf("n%05d.test", i)
+		c.ObserveAt(name, answer(fmt.Sprintf("%s. 60 IN A 203.0.113.9", name)), "observed", now)
+	}
+	if _, stored := c.CommitAttempt(res, answer("probe.test. 60 IN A 203.0.113.50"), "", now); stored {
+		t.Fatal("background insert evicted a protected route")
+	}
+	if c.Size() != MaxRecords {
+		t.Fatalf("cache size = %d", c.Size())
+	}
+	if _, ok := recordNamed(c.Snapshot(nil), "probe.test"); ok {
+		t.Fatal("refused probe was stored")
+	}
+}
+
+// A live observation takes a promised free slot explicitly; the late
+// background result then merges instead of evicting a second record.
+func TestObservationConsumesReservedSlotWithoutSecondEviction(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	fillResolved(c, MaxRecords-1)
+	res, ok := c.Reserve("race.test", false)
+	if !ok {
+		t.Fatal("free-slot reservation missing")
+	}
+	c.ObserveAt("race.test", answer("race.test. 60 IN A 203.0.113.9"), "observed", now)
+	if c.Size() != MaxRecords {
+		t.Fatalf("cache size after observation = %d", c.Size())
+	}
+	if len(c.reservations) != 0 || c.freeSlots != 0 {
+		t.Fatalf("observation left a promise behind: %d reservations, %d slots", len(c.reservations), c.freeSlots)
+	}
+	now = now.Add(time.Second)
+	if _, stored := c.CommitAttempt(res, answer("race.test. 300 IN A 203.0.113.10"), "", now); !stored {
+		t.Fatal("late result for an observed name was dropped")
+	}
+	if c.Size() != MaxRecords {
+		t.Fatalf("late commit changed the record count: %d", c.Size())
+	}
+	records := c.Snapshot(nil)
+	if _, ok := recordNamed(records, "n00000.test"); !ok {
+		t.Fatal("late commit evicted a second record")
+	}
+	r, _ := recordNamed(records, "race.test")
+	if _, ok := addressExpiry(r, "203.0.113.10"); !ok {
+		t.Fatalf("late answer not merged: %+v", r)
+	}
+}
+
+// A stale release cannot drop a reservation created after a generation change.
+func TestStaleReservationCannotReleaseNewGeneration(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	first, ok := c.Reserve("generation.test", false)
+	if !ok {
+		t.Fatal("first reservation missing")
+	}
+	c.Release(first)
+	second, ok := c.Reserve("generation.test", false)
+	if !ok {
+		t.Fatal("second reservation missing")
+	}
+	c.Release(first)
+	if p := c.reservations["generation.test"]; p == nil || p.id != second.id {
+		t.Fatal("stale release dropped the newer reservation")
+	}
+	if _, stored := c.CommitAttempt(second, answer("generation.test. 60 IN A 203.0.113.1"), "", now); !stored {
+		t.Fatal("current reservation could not commit")
+	}
+}
+
+// The opening deadline is the nearest visible expiry that frees a slot while a
+// reserve address is still live; a reserve that dies first creates no deadline.
+func TestSlotOpeningReportsReservePublication(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	lines := make([]string, 0, maxAddresses)
+	for i := 1; i <= maxAddresses; i++ {
+		lines = append(lines, fmt.Sprintf("open.test. 4 IN A 198.51.100.%d", i))
+	}
+	c.ObserveAt("open.test", answer(lines...), "observed", now)
+	if r := c.Snapshot(nil)[0]; !r.OpeningAt.IsZero() || !r.OpeningUntil.IsZero() {
+		t.Fatalf("empty reserve reported an opening at %v until %v", r.OpeningAt, r.OpeningUntil)
+	}
+	// The reserve expires one second before the first visible slot opens.
+	c.ObserveAt("open.test", answer("open.test. 2 IN A 203.0.113.1"), "resolved", now.Add(time.Second))
+	if r := c.Snapshot(nil)[0]; !r.OpeningAt.IsZero() || !r.OpeningUntil.IsZero() {
+		t.Fatalf("reserve expiring before the slot reported an opening at %v until %v", r.OpeningAt, r.OpeningUntil)
+	}
+	// The reserve expires exactly with the slot: still not publishable.
+	c.ObserveAt("open.test", answer("open.test. 3 IN A 203.0.113.2"), "resolved", now.Add(time.Second))
+	if r := c.Snapshot(nil)[0]; !r.OpeningAt.IsZero() || !r.OpeningUntil.IsZero() {
+		t.Fatalf("reserve expiring with the slot reported an opening at %v until %v", r.OpeningAt, r.OpeningUntil)
+	}
+	// The reserve outlives the slot opening.
+	c.ObserveAt("open.test", answer("open.test. 4 IN A 203.0.113.3"), "resolved", now.Add(time.Second))
+	r := c.Snapshot(nil)[0]
+	if !r.OpeningAt.Equal(now.Add(4*time.Second)) || !r.OpeningUntil.Equal(now.Add(5*time.Second)) {
+		t.Fatalf("opening = %v until %v, want %v until %v", r.OpeningAt, r.OpeningUntil, now.Add(4*time.Second), now.Add(5*time.Second))
+	}
+
+	// If the clock crosses the expiry during a snapshot, the view must either
+	// contain the promoted address or keep the deadline that will promote it.
+	opens := now.Add(4 * time.Second)
+	now = opens.Add(-time.Nanosecond)
+	c.now = func() time.Time {
+		at := now
+		now = opens
+		return at
+	}
+	view := c.Projection(nil)
+	r = view.Records[0]
+	if _, shown := addressExpiry(r, "203.0.113.3"); !shown && !r.OpeningAt.Equal(opens) {
+		t.Fatalf("reserve promotion was neither visible nor scheduled: %+v", r)
+	}
+}
+
+// A live observation of the promised name revokes the victim promise
+// explicitly; the late background result merges without a second eviction.
+func TestObservationRevokesVictimPromise(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	fillResolved(c, MaxRecords)
+	res, ok := c.Reserve("probe.test", true)
+	if !ok || res.victim == "" {
+		t.Fatalf("probe reservation = %+v, %v", res, ok)
+	}
+	c.ObserveAt("probe.test", answer("probe.test. 60 IN A 203.0.113.9"), "observed", now)
+	if c.Size() != MaxRecords {
+		t.Fatalf("cache size after observation = %d", c.Size())
+	}
+	if len(c.reservations) != 0 || len(c.victims) != 0 {
+		t.Fatalf("observation left the promise behind: %d reservations, %d victims", len(c.reservations), len(c.victims))
+	}
+	before := c.Snapshot(nil)
+	now = now.Add(time.Second)
+	if _, stored := c.CommitAttempt(res, answer("probe.test. 300 IN A 203.0.113.10"), "", now); !stored {
+		t.Fatal("late result for an observed name was dropped")
+	}
+	after := c.Snapshot(nil)
+	if len(before) != len(after) || c.Size() != MaxRecords {
+		t.Fatalf("late commit changed the record set: %d -> %d, size %d", len(before), len(after), c.Size())
+	}
+	if r, _ := recordNamed(after, "probe.test"); len(r.Addresses) != 2 {
+		t.Fatalf("late answer was not merged with the observation: %+v", r)
+	}
+}
+
+// A failed background attempt shares the same admission path as a success: it
+// consumes the promised victim and is stored as an error record.
+func TestCommitErrorUsesAdmission(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	fillResolved(c, MaxRecords)
+	res, ok := c.Reserve("probe.test", true)
+	if !ok || res.victim != "n00000.test" {
+		t.Fatalf("reservation = %+v, %v", res, ok)
+	}
+	if _, stored := c.CommitAttempt(res, nil, "DNS: timeout", now); !stored {
+		t.Fatal("error attempt was not admitted")
+	}
+	if c.Size() != MaxRecords {
+		t.Fatalf("cache size = %d", c.Size())
+	}
+	records := c.Snapshot(nil)
+	r, ok := recordNamed(records, "probe.test")
+	if !ok || r.Error != "DNS: timeout" || len(r.Addresses) != 0 {
+		t.Fatalf("error record = %+v", r)
+	}
+	if _, ok := recordNamed(records, "n00000.test"); ok {
+		t.Fatal("promised victim survived the error commit")
+	}
+	if !c.Limited() {
+		t.Fatal("background eviction was not reported in the cache status")
+	}
+}
+
+// A zero-TTL CNAME is transaction-only on the wire, so it must not mask a
+// positive terminal A in the cache; a zero-TTL terminal A stays uncacheable.
+func TestZeroCNAMEPositiveAddress(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	pub := c.ObserveAtState("www.example.com", answer(
+		"www.example.com. 0 IN CNAME cdn.example.net.",
+		"cdn.example.net. 30 IN A 203.0.113.1",
+	), "observed", now)
+	r, ok := recordNamed(c.Snapshot(nil), "www.example.com")
+	if !ok || len(r.Addresses) != 1 || !r.HadAddresses {
+		t.Fatalf("positive A behind a zero CNAME was not cached: %+v", r)
+	}
+	if exp, ok := addressExpiry(r, "203.0.113.1"); !ok || !exp.Equal(now.Add(30*time.Second)) {
+		t.Fatalf("address expiry = %v, want the A TTL", exp)
+	}
+	if !pub.Deadline.Equal(now.Add(30 * time.Second)) {
+		t.Fatalf("publication deadline = %v, want the visible A expiry", pub.Deadline)
+	}
+	c.Observe("zero.example.net", answer(
+		"zero.example.net. 30 IN CNAME cdn2.example.net.",
+		"cdn2.example.net. 0 IN A 203.0.113.2",
+	), "observed")
+	r, ok = recordNamed(c.Snapshot(nil), "zero.example.net")
+	if !ok || len(r.Addresses) != 0 || r.HadAddresses {
+		t.Fatalf("zero-TTL terminal A was cached: %+v", r)
+	}
+}
+
+// Promotion deadlines stay pending until the daemon acknowledges a write.
+func TestPromotionDeadlineUntilAcknowledged(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	lines := make([]string, 0, maxAddresses)
+	for i := 1; i <= maxAddresses; i++ {
+		lines = append(lines, fmt.Sprintf("open.test. 4 IN A 198.51.100.%d", i))
+	}
+	c.ObserveAt("open.test", answer(lines...), "observed", now)
+	c.ObserveAt("open.test", answer("open.test. 4 IN A 203.0.113.9"), "observed", now.Add(time.Second))
+	now = now.Add(4 * time.Second)
+	p := c.Projection(nil)
+	if p.Promotions != 1 || !p.PromotionDeadline.Equal(time.Unix(1005, 0)) {
+		t.Fatalf("projection = %+v, want one promotion due at %v", p, time.Unix(1005, 0))
+	}
+	c.AcknowledgePromotions(p.Promotions)
+	p = c.Projection(nil)
+	if !p.PromotionDeadline.IsZero() || p.Promotions != 1 {
+		t.Fatalf("acknowledged projection still carries a deadline: %+v", p)
+	}
+}
+
+// One promised unprotected record is taken before any protected client route.
+func TestPriorityObservationKeepsProtectedRoutes(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	fillResolved(c, MaxRecords)
+	for i := 1; i < MaxRecords; i++ {
+		name := fmt.Sprintf("n%05d.test", i)
+		c.ObserveAt(name, answer(fmt.Sprintf("%s. 60 IN A 203.0.113.9", name)), "observed", now)
+	}
+	res, ok := c.Reserve("probe.test", true)
+	if !ok || res.victim != "n00000.test" {
+		t.Fatalf("reservation = %+v, %v", res, ok)
+	}
+	c.ObserveAt("newclient.test", answer("newclient.test. 60 IN A 203.0.113.10"), "observed", now)
+	records := c.Snapshot(nil)
+	if _, ok := recordNamed(records, "n00000.test"); ok {
+		t.Fatal("priority insert evicted the unprotected promised record only after using protected routes")
+	}
+	for _, name := range []string{"n00001.test", "n04095.test"} {
+		if _, ok := recordNamed(records, name); !ok {
+			t.Fatalf("priority insert evicted protected route %s", name)
+		}
+	}
+	if _, ok := recordNamed(records, "newclient.test"); !ok {
+		t.Fatal("priority insert missing")
+	}
+	if _, stored := c.CommitAttempt(res, answer("probe.test. 60 IN A 203.0.113.50"), "", now); stored {
+		t.Fatal("revoked probe committed")
+	}
+	if c.Size() != MaxRecords {
+		t.Fatalf("cache size = %d", c.Size())
+	}
+}
+
+// A slot opened after dispatch is used instead of the promised victim.
+func TestProbeCommitUsesFreedCapacity(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	fillResolved(c, MaxRecords)
+	res, ok := c.Reserve("probe.test", true)
+	if !ok || res.victim != "n00000.test" {
+		t.Fatalf("reservation = %+v, %v", res, ok)
+	}
+	c.Retain(func(name string, _ time.Time, _ bool) bool { return name != "n01000.test" })
+	if c.Size() != MaxRecords-1 {
+		t.Fatalf("cache size after retention = %d", c.Size())
+	}
+	c.ObserveAt("n00000.test", answer("n00000.test. 60 IN A 203.0.113.9"), "observed", now)
+	pub, stored := c.CommitAttempt(res, answer("probe.test. 300 IN A 203.0.113.50"), "", now)
+	if !stored {
+		t.Fatal("commit refused while a free slot was available")
+	}
+	if !pub.Deadline.Equal(now.Add(300 * time.Second)) {
+		t.Fatalf("publication deadline = %v, want the new address expiry", pub.Deadline)
+	}
+	records := c.Snapshot(nil)
+	if r, ok := recordNamed(records, "n00000.test"); !ok || len(r.Addresses) != 1 {
+		t.Fatalf("protected promised victim did not survive: %+v", r)
+	}
+	if _, ok := recordNamed(records, "probe.test"); !ok {
+		t.Fatal("admitted probe missing")
+	}
+	if _, ok := recordNamed(records, "n01000.test"); ok {
+		t.Fatal("retained-away record returned")
+	}
+	if c.Size() != MaxRecords {
+		t.Fatalf("cache size = %d", c.Size())
+	}
+	if c.Limited() {
+		t.Fatal("using freed capacity reported a capacity eviction")
+	}
+}

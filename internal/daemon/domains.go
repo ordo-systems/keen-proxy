@@ -34,34 +34,62 @@ type DomainStatus struct {
 // observeDomain retains device DNS answers only for currently configured
 // domains. The frontend supplies the wire receipt time, so a reply delayed
 // behind the cache lock cannot look newer than a service answer that already
-// committed. Short-TTL answers can advance a pending rule-file publication.
+// committed. Short-lived visible addresses advance the rule-file publication
+// and carry their own deadline so a window shorter than the coalescing pause is
+// not missed.
 func (d *Daemon) observeDomain(name string, m *dns.Msg, receivedAt time.Time) {
 	cfg := d.live.Load()
 	name = domaincache.Normalize(name)
 	if cfg != nil && compile.MatchesDomain(cfg, name) {
-		revision := d.domains.ObserveAt(name, m, "observed", receivedAt)
-		if shortTTL(m) {
-			if revision > d.domainPublished.Load() {
-				d.requestDomainPublication()
-			}
+		pub := d.domains.ObserveAtState(name, m, "observed", receivedAt)
+		now := time.Now()
+		if pub.Revision > d.domainPublished.Load() && publicationUrgent(m, receivedAt, pub, now) {
+			d.requestDomainPublication(pub.Deadline)
+		}
+		if shortTTL(m, receivedAt, now) {
 			d.wakeDomains()
 		}
 	}
 }
 
-// shortTTL reports answers whose renewal lead is shorter than one scheduler scan,
-// so the next wake must use the answer's own deadline instead of a periodic check.
-func shortTTL(m *dns.Msg) bool {
+// publicationUrgent reports whether a visible change needs a write before the
+// next ordinary scan: either an address it just made visible expires within the
+// short-lifetime window, or the answer itself has little life left.
+func publicationUrgent(m *dns.Msg, receivedAt time.Time, pub domaincache.Publication, now time.Time) bool {
+	if !pub.Deadline.IsZero() && !pub.Deadline.After(now.Add(domainShortLifetime)) {
+		return true
+	}
+	return shortTTL(m, receivedAt, now)
+}
+
+// shortTTL reports an answer whose original TTL is already short, or whose
+// remaining lifetime from the wire receipt is shorter than one scheduler scan.
+// The second check uses the receipt, so a long original TTL delayed behind
+// route journaling or the observer still counts as short and wakes the
+// publisher before the address expires. The original clause also covers clock
+// skew between a test's cache clock and the wall clock.
+func shortTTL(m *dns.Msg, receivedAt, now time.Time) bool {
+	if m == nil {
+		return false
+	}
 	for _, rr := range m.Answer {
+		var ttl uint32
 		switch rr := rr.(type) {
 		case *dns.A:
-			if rr.Hdr.Ttl <= 2 {
-				return true
-			}
+			ttl = rr.Hdr.Ttl
 		case *dns.CNAME:
-			if rr.Hdr.Ttl <= 2 {
-				return true
-			}
+			ttl = rr.Hdr.Ttl
+		default:
+			continue
+		}
+		if ttl == 0 {
+			continue
+		}
+		if ttl <= 2 {
+			return true
+		}
+		if !receivedAt.Add(time.Duration(ttl) * time.Second).After(now.Add(domainShortLifetime)) {
+			return true
 		}
 	}
 	return false
@@ -75,10 +103,17 @@ func (d *Daemon) wakeDomains() {
 	}
 }
 
-// requestDomainPublication asks the scheduler to rewrite changed rule sets
-// before the periodic flush. The one-slot channel and the scheduler's short
-// floor coalesce bursts of short-TTL answers into one publication.
-func (d *Daemon) requestDomainPublication() {
+// requestDomainPublication asks the scheduler to rewrite changed rule sets and
+// carries the earliest expiry that makes the write urgent. The one-slot channel
+// wakes the loop; the deadline is merged under domainUrgentMu so a burst cannot
+// drop an earlier window. The scheduler bypasses its coalescing floor only when
+// that deadline falls inside the pause.
+func (d *Daemon) requestDomainPublication(deadline time.Time) {
+	d.domainUrgentMu.Lock()
+	if !deadline.IsZero() && (d.domainUrgentAt.IsZero() || deadline.Before(d.domainUrgentAt)) {
+		d.domainUrgentAt = deadline
+	}
+	d.domainUrgentMu.Unlock()
 	select {
 	case d.domainUrgent <- struct{}{}:
 	default:
@@ -92,19 +127,48 @@ func (d *Daemon) domainRecords() []domaincache.Record {
 }
 
 func (d *Daemon) domainSnapshot() ([]domaincache.Record, uint64) {
+	view := d.domainView()
+	return view.records, view.revision
+}
+
+// domainView is one pruned cache projection filtered to the live configuration,
+// with the publication counters and deadlines observed under the same locks.
+type domainView struct {
+	records           []domaincache.Record
+	revision          uint64
+	promotions        uint64
+	promotionDeadline time.Time
+	openingAt         time.Time
+	openingUntil      time.Time
+}
+
+func (d *Daemon) domainView() domainView {
 	cfg := d.live.Load()
 	if cfg == nil {
-		return []domaincache.Record{}, 0
+		return domainView{}
 	}
-	records, revision := d.domains.SnapshotWithRevision(nil)
+	projection := d.domains.Projection(nil)
+	records := projection.Records
 	out := records[:0]
 	matcher := compile.NewDomainMatcher(cfg)
+	view := domainView{revision: projection.Revision, promotions: projection.Promotions, promotionDeadline: projection.PromotionDeadline}
 	for _, r := range records {
-		if matcher.Match(r.Name) {
-			out = append(out, r)
+		if !matcher.Match(r.Name) {
+			continue
+		}
+		out = append(out, r)
+		if r.OpeningAt.IsZero() {
+			continue
+		}
+		if view.openingAt.IsZero() || r.OpeningAt.Before(view.openingAt) {
+			view.openingAt = r.OpeningAt
+		}
+		if view.openingUntil.IsZero() || r.OpeningUntil.Before(view.openingUntil) {
+			view.openingUntil = r.OpeningUntil
 		}
 	}
-	return out, revision
+	view.records = out
+	return view
 }
 
 // Domains returns cache records, shared-IP conflicts, and the latest write status.
@@ -132,40 +196,49 @@ func recordsMap(records []domaincache.Record) map[string][]string {
 }
 
 // flushDomains serializes with Apply, preventing stale writes after group edits.
-func (d *Daemon) flushDomains() {
+// It reports whether the rule files reflect the projection; a false result
+// leaves revision and promotion watermarks unconfirmed for a retry.
+func (d *Daemon) flushDomains() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cfg == nil {
-		return
+		return false
 	}
-	d.writeDNSLocked()
-	if d.domainError == "" {
+	ok := d.writeDNSLocked()
+	if ok && d.domainError == "" {
 		d.cleanDNSFilesLocked()
 	}
+	return ok
 }
 
 // writeDNSLocked writes changed DNS fallback sets while d.mu is held, and records
-// write progress under domainMu.
-func (d *Daemon) writeDNSLocked() {
-	records, revision := d.domainSnapshot()
-	sets := compile.DNSRuleSets(d.cfg, recordsMap(records))
+// write progress under domainMu. Promotion deadlines are acknowledged only
+// after the files reflect them; a failed write leaves them pending.
+func (d *Daemon) writeDNSLocked() bool {
+	view := d.domainView()
+	sets := compile.DNSRuleSets(d.cfg, recordsMap(view.records))
 	fingerprint, _ := json.Marshal(sets)
 	d.domainMu.Lock()
-	defer d.domainMu.Unlock()
 	if bytes.Equal(fingerprint, d.domainFingerprint) && d.domainError == "" {
-		d.domainPublished.Store(revision)
-		return
+		d.domainPublished.Store(view.revision)
+		d.domainMu.Unlock()
+		d.domains.AcknowledgePromotions(view.promotions)
+		return true
 	}
 	for name, raw := range sets {
 		if err := writeFile(filepath.Join(d.opt.RuleSetDir, name), raw, 0o644); err != nil {
 			d.domainError = err.Error()
-			return
+			d.domainMu.Unlock()
+			return false
 		}
 	}
 	d.domainFingerprint = fingerprint
 	d.domainWritten = time.Now()
 	d.domainError = ""
-	d.domainPublished.Store(revision)
+	d.domainPublished.Store(view.revision)
+	d.domainMu.Unlock()
+	d.domains.AcknowledgePromotions(view.promotions)
+	return true
 }
 
 // domainGeneration cancels in-flight refreshes when the applied configuration changes.
@@ -194,8 +267,13 @@ const (
 	// domainUrgentFlushInterval spaces urgent rebuilds so short-TTL answers
 	// can advance publication without rebuilding on each completion.
 	domainUrgentFlushInterval = 100 * time.Millisecond
-	// domainProbeInterval spaces background admission of a name missing from a
-	// full cache, so capacity pressure cannot run an eviction/refresh loop.
+	// domainShortLifetime is the remaining lifetime below which an answer must
+	// wake the publisher before the ordinary scan.
+	domainShortLifetime = 2 * time.Second
+	// domainProbeInterval spaces background admission of an unknown name once
+	// the cache has no free slot. It is measured from the last capacity-taking
+	// admission, so a just-filled free slot or replacement cannot immediately
+	// start an eviction/refresh loop.
 	domainProbeInterval = 30 * time.Second
 	// domainObservedWindow keeps a device-observed subdomain warm after its
 	// last observation even when the configuration only matches its parent.
@@ -216,16 +294,19 @@ func (d *Daemon) domainQueryContext(ctx context.Context, g *domainGeneration) (c
 }
 
 // queryDomain performs one lookup without touching the cache. The receipt time
-// is captured before any caller lock, so a reply held behind d.mu keeps the
-// lifetime measured from the wire. DNS failures are returned for the caller to
-// record; cancellation is not a DNS failure.
+// is the winning upstream exchange time, captured before any caller lock, so a
+// reply held behind d.mu keeps the lifetime measured from the wire; synthetic
+// failures use the local failure time. DNS failures are returned for the
+// caller to record; cancellation is not a DNS failure.
 func queryDomain(ctx context.Context, resolver *dnsfront.Server, name string) (*dns.Msg, string, time.Time) {
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(name), dns.TypeA)
 	qctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	resp := resolver.ResolveRaw(qctx, q)
-	receivedAt := time.Now()
+	resp, receivedAt := resolver.ResolveRaw(qctx, q)
+	if receivedAt.IsZero() {
+		receivedAt = time.Now()
+	}
 	if qctx.Err() != nil {
 		if ctx.Err() != nil {
 			return nil, "", receivedAt
@@ -242,6 +323,7 @@ func queryDomain(ctx context.Context, resolver *dnsfront.Server, name string) (*
 // still current, so an in-flight lookup cannot overwrite a newer generation.
 // TTLs are committed against the receipt time, not the time the lock was won.
 // Applied short-TTL answers can request publication before a batch completes.
+// This is the explicit-refresh path: a new name takes priority admission.
 func (d *Daemon) commitDomain(g *domainGeneration, cache *domaincache.Cache, name string, msg *dns.Msg, errText string, receivedAt time.Time) {
 	if msg == nil && errText == "" {
 		return
@@ -260,13 +342,35 @@ func (d *Daemon) commitDomain(g *domainGeneration, cache *domaincache.Cache, nam
 		return
 	}
 	if msg != nil {
-		revision := cache.ObserveAt(name, msg, "resolved", receivedAt)
-		if shortTTL(msg) && revision > d.domainPublished.Load() {
-			d.requestDomainPublication()
+		pub := cache.ObserveAtState(name, msg, "resolved", receivedAt)
+		now := time.Now()
+		if pub.Revision > d.domainPublished.Load() && publicationUrgent(msg, receivedAt, pub, now) {
+			d.requestDomainPublication(pub.Deadline)
 		}
 		return
 	}
 	cache.SetErrorAt(name, errText, receivedAt)
+}
+
+// commitScheduledDomain stores one admitted background attempt. The
+// reservation replaces an evicted victim only after re-checking that it is
+// still eligible; an observation that took the place first wins and the stale
+// result is dropped rather than evicting again.
+func (d *Daemon) commitScheduledDomain(g *domainGeneration, res domaincache.Reservation, msg *dns.Msg, errText string, receivedAt time.Time) {
+	if msg == nil && errText == "" {
+		d.domains.Release(res)
+		return
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.domainGeneration.Load() != g {
+		d.domains.Release(res)
+		return
+	}
+	pub, stored := d.domains.CommitAttempt(res, msg, errText, receivedAt)
+	if stored && msg != nil && pub.Revision > d.domainPublished.Load() && publicationUrgent(msg, receivedAt, pub, time.Now()) {
+		d.requestDomainPublication(pub.Deadline)
+	}
 }
 
 // domainState reads the applied configuration and its generation under the
@@ -352,10 +456,14 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 }
 
 // runDomains renews due names in free resolver slots and rebuilds the DNS rule
-// sets at a fixed cadence. Completions wake the loop so a freed slot is reused
+// sets on a fixed cadence. Completions wake the loop so a freed slot is reused
 // at once, but a changed short-TTL answer requests an urgent rebuild that is
-// coalesced to at most one per domainUrgentFlushInterval; everything else
-// waits for the periodic cadence, and no scan runs while every slot is busy.
+// coalesced to at most one per domainUrgentFlushInterval. The loop also wakes
+// when a visible address is about to expire while a reserve address is still
+// live, so the promoted route can be written before either lifetime ends; that
+// publication check precedes the free-slot branch because a file write does not
+// occupy a resolver slot. Background admits reserve cache capacity before a
+// query leaves, so concurrency cannot promise one slot to several names.
 func (d *Daemon) runDomains(ctx context.Context) {
 	var wg sync.WaitGroup
 	var resolver *dnsfront.Server
@@ -370,14 +478,21 @@ func (d *Daemon) runDomains(ctx context.Context) {
 	retriesInFlight := 0
 	done := make(chan string, cap(d.domainSlots))
 	var nextFlush, lastFlush, urgentAt time.Time
-	var lastProbe, nextReclaim time.Time
+	var openingAt, openingUntil time.Time
+	var retryAt time.Time
+	var lastAdmit, nextReclaim time.Time
 	wait := time.Duration(0)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-d.domainUrgent:
-			if at := urgentPublicationAt(lastFlush); urgentAt.IsZero() || at.Before(urgentAt) {
+			d.domainUrgentMu.Lock()
+			deadline := d.domainUrgentAt
+			d.domainUrgentAt = time.Time{}
+			d.domainUrgentMu.Unlock()
+			at := capWriteAt(urgentWriteAt(lastFlush, deadline, time.Now()), retryAt)
+			if urgentAt.IsZero() || at.Before(urgentAt) {
 				urgentAt = at
 			}
 		case <-d.domainWake:
@@ -402,40 +517,91 @@ func (d *Daemon) runDomains(ctx context.Context) {
 		}
 
 		now := time.Now()
-		if (!urgentAt.IsZero() && !now.Before(urgentAt)) || !now.Before(nextFlush) {
-			d.flushDomains()
-			lastFlush = time.Now()
+		cfg, gen := d.domainState()
+		var view domainView
+		if cfg == nil {
+			openingAt, openingUntil = time.Time{}, time.Time{}
+			urgentAt = time.Time{}
+			retryAt = time.Time{}
+			nextFlush = now.Add(domainFlushInterval)
+		} else {
+			if resolver == nil || gen != generation {
+				if resolver != nil {
+					resolver.CloseIdle()
+				}
+				dnsCfg := d.dnsConfig(cfg.DNS)
+				dnsCfg.Timeout = 3 * time.Second
+				resolver = dnsfront.New(dnsCfg)
+				generation = gen
+				nextReclaim = time.Time{}
+				openingAt, openingUntil = time.Time{}, time.Time{}
+			}
+			view = d.domainView()
+			if !nextFlush.IsZero() {
+				if at := promotionUrgentAt(nextFlush, lastFlush, view.promotionDeadline, now); !at.IsZero() {
+					at = capWriteAt(at, retryAt)
+					if urgentAt.IsZero() || at.Before(urgentAt) {
+						urgentAt = at
+					}
+				}
+			}
+		}
+		// Keep the opening whose computed write is earliest. A fresh record
+		// may share the opening time but have a shorter publication window.
+		openingAt, openingUntil = selectOpening(openingAt, openingUntil, view.openingAt, view.openingUntil, lastFlush, now)
+		// Only the ordinary cadence, a coalesced urgent request, an armed
+		// slot-opening deadline, or a promotion whose deadline the cadence would
+		// miss rebuilds the files. Routine completions and ordinary membership
+		// changes must not: with thousands of names that would turn each lookup
+		// into a full rule-set rebuild.
+		urgentDue := !urgentAt.IsZero() && !now.Before(urgentAt)
+		openingFlush := openingFlushAt(openingAt, openingUntil, lastFlush, now)
+		if !openingFlush.IsZero() {
+			openingFlush = capWriteAt(openingFlush, retryAt)
+		}
+		openingDue := !openingFlush.IsZero() && !now.Before(openingFlush)
+		periodicDue := !now.Before(nextFlush)
+		if cfg != nil && (periodicDue || urgentDue || openingDue) {
+			now = time.Now()
+			ok := d.flushDomains()
+			lastFlush = now
 			urgentAt = time.Time{}
 			nextFlush = lastFlush.Add(domainFlushInterval)
+			if ok {
+				retryAt = time.Time{}
+				openingAt, openingUntil = view.openingAt, view.openingUntil
+			} else {
+				// Pace every later attempt from a failed write. Do not keep a
+				// due opening armed: the fresh view re-arms the next deadline.
+				retryAt = lastFlush.Add(domainUrgentFlushInterval)
+				openingAt, openingUntil = time.Time{}, time.Time{}
+				urgentAt = retryAt
+			}
+		}
+		openingFlush = openingFlushAt(openingAt, openingUntil, lastFlush, time.Now())
+		if !openingFlush.IsZero() {
+			openingFlush = capWriteAt(openingFlush, retryAt)
 		}
 		wait = time.Until(nextFlush)
 		if !urgentAt.IsZero() {
 			wait = min(wait, time.Until(urgentAt))
 		}
+		if !openingFlush.IsZero() {
+			wait = min(wait, time.Until(openingFlush))
+		}
 		if wait < 0 {
 			wait = 0
 		}
-		cfg, gen := d.domainState()
 		if cfg == nil {
 			continue
 		}
-		if resolver == nil || gen != generation {
-			if resolver != nil {
-				resolver.CloseIdle()
-			}
-			dnsCfg := d.dnsConfig(cfg.DNS)
-			dnsCfg.Timeout = 3 * time.Second
-			resolver = dnsfront.New(dnsCfg)
-			generation = gen
-			nextReclaim = time.Time{}
-		}
+		records := view.records
 		free := cap(d.domainSlots) - len(d.domainSlots)
 		if free == 0 {
 			// The completion channel wakes this loop when a slot frees, so a
 			// full wave never scans the cache and configuration in vain.
 			continue
 		}
-		records := d.domainRecords()
 		now = time.Now()
 		names := refreshDomainNames(cfg, records, now)
 		existing := make(map[string]domaincache.Record, len(records))
@@ -446,8 +612,7 @@ func (d *Daemon) runDomains(ctx context.Context) {
 		// configuration or by matching children the scheduler no longer
 		// renews. Reclaim those under the current generation before admission
 		// throttling, so a replacement list does not queue behind stale slots.
-		saturated := len(names) > domaincache.MaxRecords && d.domains.Size() >= domaincache.MaxRecords
-		if saturated && !now.Before(nextReclaim) {
+		if !d.domains.HasCapacity() && !now.Before(nextReclaim) {
 			active := 0
 			for _, name := range names {
 				if _, ok := existing[name]; ok {
@@ -459,31 +624,49 @@ func (d *Daemon) runDomains(ctx context.Context) {
 					continue
 				}
 				nextReclaim = time.Now().Add(domainFlushInterval)
-				records = d.domainRecords()
+				view = d.domainView()
+				records = view.records
+				openingAt, openingUntil = view.openingAt, view.openingUntil
 				existing = make(map[string]domaincache.Record, len(records))
 				for _, r := range records {
 					existing[r.Name] = r
 				}
-				saturated = len(names) > domaincache.MaxRecords && d.domains.Size() >= domaincache.MaxRecords
+				now = time.Now()
+				openingFlush = openingFlushAt(openingAt, openingUntil, lastFlush, now)
+				if !openingFlush.IsZero() {
+					openingFlush = capWriteAt(openingFlush, retryAt)
+					wait = min(wait, time.Until(openingFlush))
+				}
+				if wait < 0 {
+					wait = 0
+				}
 			}
 		}
 		queue := domainRefreshQueue(names, existing, inflight, now)
 		var picked []string
 		probed := false
 		// Only names the scheduler can renew compete for the cache limit.
-		if saturated {
-			picked, probed = pickSaturatedRefreshes(queue, existing, free, retriesInFlight > 0, now.Sub(lastProbe) >= domainProbeInterval)
-		} else {
+		// A free slot admits unknown names without pacing; a full cache admits
+		// retained renewals and at most one paced replacement probe.
+		if d.domains.HasCapacity() {
 			picked = pickDomainRefreshes(queue, existing, free, retriesInFlight > 0)
+		} else {
+			picked, probed = pickSaturatedRefreshes(queue, existing, free, retriesInFlight > 0, now.Sub(lastAdmit) >= domainProbeInterval)
 		}
 		for _, name := range picked {
+			allowEviction := probed && name == picked[len(picked)-1]
+			res, ok := d.domains.Reserve(name, allowEviction)
+			if !ok {
+				continue
+			}
 			select {
 			case d.domainSlots <- struct{}{}:
 			default:
+				d.domains.Release(res)
 				continue
 			}
-			if probed && name == picked[len(picked)-1] {
-				lastProbe = now
+			if res.TakesSlot() {
+				lastAdmit = now
 			}
 			qctx, cancel := d.domainQueryContext(ctx, gen)
 			inflight[name] = domainRefreshRetry(existing[name])
@@ -491,7 +674,7 @@ func (d *Daemon) runDomains(ctx context.Context) {
 				retriesInFlight++
 			}
 			wg.Add(1)
-			go func(name string, resolver *dnsfront.Server, gen *domainGeneration, qctx context.Context, cancel context.CancelFunc) {
+			go func(name string, res domaincache.Reservation, resolver *dnsfront.Server, gen *domainGeneration, qctx context.Context, cancel context.CancelFunc) {
 				defer wg.Done()
 				defer cancel()
 				defer func() {
@@ -502,8 +685,8 @@ func (d *Daemon) runDomains(ctx context.Context) {
 					}
 				}()
 				msg, errText, receivedAt := queryDomain(qctx, resolver, name)
-				d.commitDomain(gen, d.domains, name, msg, errText, receivedAt)
-			}(name, resolver, gen, qctx, cancel)
+				d.commitScheduledDomain(gen, res, msg, errText, receivedAt)
+			}(name, res, resolver, gen, qctx, cancel)
 		}
 		for _, name := range names {
 			if _, busy := inflight[name]; busy {
@@ -515,9 +698,13 @@ func (d *Daemon) runDomains(ctx context.Context) {
 		}
 		// The scan above can outlast a deadline, so refresh the wait before
 		// blocking; otherwise an urgent publication could slip past its floor.
+		openingFlush = capWriteAt(openingFlushAt(openingAt, openingUntil, lastFlush, time.Now()), retryAt)
 		wait = min(wait, time.Until(nextFlush))
 		if !urgentAt.IsZero() {
 			wait = min(wait, time.Until(urgentAt))
+		}
+		if !openingFlush.IsZero() {
+			wait = min(wait, time.Until(openingFlush))
 		}
 		if wait < 0 {
 			wait = 0
@@ -525,13 +712,71 @@ func (d *Daemon) runDomains(ctx context.Context) {
 	}
 }
 
-// urgentPublicationAt is the earliest rebuild allowed after a changed short-TTL
-// answer. It keeps bursts coalesced without sliding the deadline forward.
-func urgentPublicationAt(lastFlush time.Time) time.Time {
+// urgentFloor is the earliest coalesced write time after the last flush.
+func urgentFloor(lastFlush, now time.Time) time.Time {
 	if lastFlush.IsZero() {
-		return time.Now()
+		return now
 	}
 	return lastFlush.Add(domainUrgentFlushInterval)
+}
+
+// urgentWriteAt returns when an urgent request may write. A publication
+// deadline inside the coalescing pause, including one that expired after it
+// was enqueued, bypasses the pause for one attempt that covers every live
+// request merged into the notification. A failed write is paced separately by
+// the scheduler's retry floor.
+func urgentWriteAt(lastFlush, deadline, now time.Time) time.Time {
+	floor := urgentFloor(lastFlush, now)
+	if !deadline.IsZero() && !deadline.After(floor) {
+		return now
+	}
+	return floor
+}
+
+// capWriteAt delays an urgent attempt until the last failed-write retry floor.
+func capWriteAt(at, retryAt time.Time) time.Time {
+	if !retryAt.IsZero() && at.Before(retryAt) {
+		return retryAt
+	}
+	return at
+}
+
+// openingFlushAt coalesces an opening to the floor while the reserve it would
+// publish is still live at that floor.
+func openingFlushAt(openingAt, openingUntil, lastFlush, now time.Time) time.Time {
+	if openingAt.IsZero() {
+		return time.Time{}
+	}
+	floor := urgentFloor(lastFlush, now)
+	if openingAt.Before(floor) && floor.Before(openingUntil) {
+		return floor
+	}
+	return openingAt
+}
+
+// selectOpening keeps the opening whose computed write is earliest. Comparing
+// only timestamps would drop a fresher record that shares the opening time but
+// has a shorter publication window.
+func selectOpening(armedAt, armedUntil, freshAt, freshUntil, lastFlush, now time.Time) (time.Time, time.Time) {
+	switch {
+	case armedAt.IsZero():
+		return freshAt, freshUntil
+	case freshAt.IsZero():
+		return armedAt, armedUntil
+	case openingFlushAt(freshAt, freshUntil, lastFlush, now).Before(openingFlushAt(armedAt, armedUntil, lastFlush, now)):
+		return freshAt, freshUntil
+	default:
+		return armedAt, armedUntil
+	}
+}
+
+// promotionUrgentAt returns a coalesced write time when the periodic cadence
+// would miss the promotion deadline; zero means the cadence is early enough.
+func promotionUrgentAt(nextFlush, lastFlush, deadline, now time.Time) time.Time {
+	if deadline.IsZero() || nextFlush.Before(deadline) {
+		return time.Time{}
+	}
+	return urgentWriteAt(lastFlush, deadline, now)
 }
 
 // retainScheduled reclaims inactive cache slots without dropping live client
@@ -564,7 +809,8 @@ func (d *Daemon) retainScheduled(gen *domainGeneration, cfg *model.Config) bool 
 // cache therefore keeps renewing what it admitted and cannot cycle evicted
 // names on every completion; a configuration change still warms one new name
 // per probe interval. Missing names otherwise enter through device
-// observations or an explicit RefreshDomains call.
+// observations or an explicit RefreshDomains call. The cache re-checks the
+// promised victim at commit and refuses the insert if it became protected.
 func pickSaturatedRefreshes(due []string, existing map[string]domaincache.Record, free int, retryRunning, probeDue bool) ([]string, bool) {
 	retained := make([]string, 0, len(due))
 	for _, name := range due {

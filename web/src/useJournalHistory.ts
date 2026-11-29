@@ -2,12 +2,16 @@ import { computed, ref, type Ref } from 'vue'
 import { appendJournalPage, isRemoteQUICCancel } from './journal.ts'
 import type { JournalEntry, JournalKind, JournalPage } from './types.ts'
 
+// An open panel keeps its JavaScript across navigation, but not a document reload.
+const documentReloadRequired = ref(false)
+
 // Keep the server's history boundary independent of the live display order.
 export function useJournalHistory(
   limit: Readonly<Ref<number>>,
   kind: () => JournalKind,
   fetchPage: (before: number | undefined, hideQUICCancel: '1' | undefined) => Promise<JournalPage>,
   reportError: (error: Error) => void,
+  reloadRequired = documentReloadRequired,
 ) {
   const entries = ref<JournalEntry[]>([])
   const facets = ref<Record<string, string[]>>({})
@@ -52,7 +56,19 @@ export function useJournalHistory(
     loading.value = false
   }
 
+  function requirePanelReload() {
+    reloadRequired.value = true
+    invalidate()
+    requireFirstPage()
+    needsRefresh.value = false
+    entries.value = []
+    facets.value = {}
+    unread.value.clear()
+    unreadOverflow.value = false
+  }
+
   async function load(more = false): Promise<void> {
+    if (reloadRequired.value) return
     if (more && (loading.value || !hasMore.value || historyCursor === undefined)) return
     const before = more ? historyCursor : undefined
     if (!more) {
@@ -67,7 +83,11 @@ export function useJournalHistory(
     loading.value = true
     try {
       const page = await fetchPage(before, hidesCancel.value ? '1' : undefined)
-      if (seq !== loadSequence) return
+      if (seq !== loadSequence || reloadRequired.value) return
+      if (typeof page.generation !== 'string' || !page.generation) {
+        requirePanelReload()
+        return
+      }
       const sameGeneration = !!generation && generation === page.generation
       if (more && !sameGeneration) {
         // A cursor belongs to the instance that issued it.
@@ -179,6 +199,7 @@ export function useJournalHistory(
   // The subscription does not replay. Reconcile every open against page one;
   // IDs from a previous connection may belong to a different daemon instance.
   function reconnect(loadNow: boolean) {
+    if (reloadRequired.value) return
     invalidate()
     streamPage = 'detached'
     unread.value.clear()
@@ -193,8 +214,13 @@ export function useJournalHistory(
   }
 
   // Return true for genuinely new visible rows so callers can highlight them.
-  function receive(entry: JournalEntry, live: boolean, eventGeneration: string) {
-    if (!eventGeneration) return false
+  function receive(entry: JournalEntry, live: boolean, eventGeneration: string, matches?: (entry: JournalEntry) => boolean) {
+    if (reloadRequired.value) return false
+    if (!eventGeneration) {
+      requirePanelReload()
+      return false
+    }
+    if (matches && !matches(entry)) return false
     if (streamPage !== 'detached') {
       if (generation && generation !== eventGeneration) return false
       generation = eventGeneration
@@ -263,5 +289,5 @@ export function useJournalHistory(
     return visible
   }
 
-  return { entries, facets, hasMore, needsRefresh, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal }
+  return { entries, facets, hasMore, needsRefresh, reloadRequired, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal }
 }

@@ -8,22 +8,23 @@ const entry = (id: number): JournalEntry => ({ id, time: '2026-11-06T10:24:01Z' 
 const page = (ids: number[], has_more = true, generation = 'generation-a'): JournalPage =>
   ({ generation, entries: ids.map(entry), has_more, facets: {} })
 
-function setup(kind: JournalKind = 'system', limit = 2) {
+function setup(kind: JournalKind = 'system', limit = 2, reloadRequired = ref(false)) {
   const requests: {
     before: number | undefined
     hideQUICCancel: '1' | undefined
-    respond: (page: JournalPage) => void
+    respond: (page: Omit<JournalPage, 'generation'> & { generation?: string }) => void
     reject: (error: Error) => void
   }[] = []
   const errors: Error[] = []
   const history = useJournalHistory(ref(limit), () => kind, (before, hideQUICCancel) => {
     const { promise, resolve, reject } = Promise.withResolvers<JournalPage>()
-    requests.push({ before, hideQUICCancel, respond: resolve, reject })
+    requests.push({ before, hideQUICCancel, respond: value => resolve(value as JournalPage), reject })
     return promise
-  }, error => errors.push(error))
+  }, error => errors.push(error), reloadRequired)
   return {
     ...history, requests, errors, ids: () => history.entries.value.map(row => row.id),
-    receive: (row: JournalEntry, live: boolean, generation = 'generation-a') => history.receive(row, live, generation),
+    receive: (row: JournalEntry, live: boolean, generation = 'generation-a', matches?: (entry: JournalEntry) => boolean) =>
+      history.receive(row, live, generation, matches),
   }
 }
 
@@ -630,4 +631,61 @@ test('same-generation reopen keeps a repeat evicted during paused reconciliation
   journal.requests[1]!.respond({ ...page([]), entries: [stale] })
   await reload
   assert.deepEqual(journal.entries.value, [latest])
+})
+
+test('an untagged HTTP page requires a panel reload instead of retrying journal history', async () => {
+  for (const older of [false, true]) {
+    const journal = setup()
+    const initial = journal.load()
+    journal.requests[0]!.respond(page([10, 9]))
+    await initial
+    const request = journal.load(older)
+    assert.equal(journal.requests[1]?.before, older ? 9 : undefined)
+    journal.requests[1]!.respond({ entries: [entry(8)], has_more: true, facets: {} })
+    await request
+    assert.equal(journal.reloadRequired.value, true)
+    assert.deepEqual(journal.ids(), [])
+    assert.equal(journal.hasMore.value, false)
+    assert.equal(journal.needsRefresh.value, false)
+    assert.equal(journal.receive(entry(11), true, ''), false)
+    await journal.load(true)
+    await journal.reconnect(true)
+    await journal.resume()
+    await journal.setHideQUICCancel(false)
+    await journal.switchJournal()
+    assert.equal(journal.requests.length, 2)
+    assert.deepEqual(journal.errors, [])
+  }
+})
+
+test('untagged SSE requires a document reload even when paused and filtered out', async () => {
+  const documentState = ref(false)
+  const journal = setup('system', 2, documentState)
+  const initial = journal.load()
+  journal.requests[0]!.respond(page([10, 9]))
+  await initial
+  const opened = journal.reconnect(true)
+  assert.equal(journal.receive(entry(11), false, '', () => false), false)
+  journal.requests[1]!.respond(page([11, 10]))
+  await opened
+  assert.equal(journal.reloadRequired.value, true)
+  assert.equal(journal.loading.value, false)
+  assert.deepEqual(journal.ids(), [])
+  const remounted = setup('routes', 2, documentState)
+  await remounted.switchJournal()
+  assert.equal(remounted.reloadRequired.value, true)
+  assert.equal(remounted.requests.length, 0)
+})
+
+test('a superseded untagged response cannot block a healthy journal', async () => {
+  const journal = setup()
+  const stale = journal.load()
+  const current = journal.reconnect(true)
+  journal.requests[1]!.respond(page([10, 9]))
+  await current
+  journal.requests[0]!.respond(page([2, 1], true, ''))
+  await stale
+  assert.equal(journal.reloadRequired.value, false)
+  assert.deepEqual(journal.ids(), [10, 9])
+  assert.equal(journal.receive(entry(11), true), true)
 })

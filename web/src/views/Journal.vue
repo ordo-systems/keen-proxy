@@ -4,6 +4,7 @@ import { computed, h, onUnmounted, reactive, ref, watch, type ComputedRef } from
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
+  NAlert,
   NCheckbox,
   NButton,
   NDataTable,
@@ -58,7 +59,7 @@ watch(kind, (k) => router.replace({ query: { tab: k } }))
 const search = ref('')
 const limit = ref(50)
 const filters = reactive<Record<string, string>>({})
-const { entries, facets, hasMore, needsRefresh, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal } = useJournalHistory(
+const { entries, facets, hasMore, needsRefresh, reloadRequired, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal } = useJournalHistory(
   limit,
   () => kind.value,
   (before, hide_quic_cancel) => api.journal(kind.value, {
@@ -159,6 +160,7 @@ let source: ReturnType<typeof api.journalStream> | null = null
 // Replace the stream for the selected journal; unmount closes the active connection.
 function connect() {
   source?.close()
+  if (reloadRequired.value) return
   const stream = api.journalStream(kind.value)
   source = stream
   let firstOpen = true
@@ -171,11 +173,21 @@ function connect() {
   stream.onmessage = (ev) => {
     if (source !== stream) return
     const e = JSON.parse(ev.data) as JournalEntry
-    if (!matches(e) || !receive(e, live.value, ev.lastEventId)) return
+    if (!receive(e, live.value, ev.lastEventId, matches)) return
     fresh.value.add(e.id)
     setTimeout(() => fresh.value.delete(e.id), 1500)
   }
 }
+watch(reloadRequired, (required) => {
+  if (!required) return
+  source?.close()
+  source = null
+})
+
+function reloadPanel() {
+  window.location.reload()
+}
+
 onUnmounted(() => {
   source?.close()
   source = null
@@ -553,114 +565,120 @@ const emptyText = computed(() =>
       </div>
     </div>
 
-    <NTabs v-model:value="kind" type="line" style="margin-bottom: 12px">
-      <NTab v-for="tb in tabs" :key="tb.value" :name="tb.value">
-        <span class="tab"
-          ><component :is="tb.icon" :size="15" /> {{ t(tb.label) }}</span
-        >
-      </NTab>
-    </NTabs>
-
-    <div class="toolbar">
-      <NInput
-        v-model:value="search"
-        :placeholder="t('journal.search')"
-        clearable
-        class="search"
-      >
-        <template #prefix><Search :size="16" /></template>
-      </NInput>
-      <NSelect
-        v-model:value="limit"
-        :options="
-          [50, 100, 200].map((n) => ({
-            label: t('journal.rows', { n }),
-            value: n,
-          }))
-        "
-        style="width: 120px"
-      />
-      <NTooltip>
-        <template #trigger>
-          <NButton
-            :type="live ? 'default' : 'warning'"
-            :aria-label="live ? t('journal.pause') : t('journal.resume')"
-            @click="toggleLive"
+    <NAlert v-if="reloadRequired" type="warning" :title="t('journal.panelReloadRequired')">
+      <p>{{ t('journal.panelVersionMismatch') }}</p>
+      <NButton @click="reloadPanel">{{ t('journal.reloadPanel') }}</NButton>
+    </NAlert>
+    <template v-else>
+      <NTabs v-model:value="kind" type="line" style="margin-bottom: 12px">
+        <NTab v-for="tb in tabs" :key="tb.value" :name="tb.value">
+          <span class="tab"
+            ><component :is="tb.icon" :size="15" /> {{ t(tb.label) }}</span
           >
-            <template #icon
-              ><Pause v-if="live" :size="16" /><Play v-else :size="16"
-            /></template>
-            {{
-              live
-                ? t('journal.pause')
-                : missed
-                  ? t('journal.newN', { n: unreadOverflow ? `≥${missed}` : missed })
-                  : t('journal.resume')
-            }}
-          </NButton>
-        </template>
-        {{ live ? t('journal.pauseHint') : t('journal.resumeHint') }}
-      </NTooltip>
-      <NDropdown :options="exportOptions" trigger="click" @select="download">
-        <NButton
-          :title="t('journal.downloadHint')"
-          :aria-label="t('journal.download')"
-        >
-          <template #icon><Download :size="16" /></template>
-        </NButton>
-      </NDropdown>
-      <NButton
-        :title="full ? t('clients.collapse') : t('journal.fullscreen')"
-        :aria-label="full ? t('clients.collapse') : t('journal.fullscreen')"
-        @click="full = !full"
-      >
-        <template #icon
-          ><Minimize2 v-if="full" :size="16" /><Maximize2 v-else :size="16"
-        /></template>
-      </NButton>
-    </div>
-    <div v-if="kind === 'routes'" class="grouping">
-      <NCheckbox v-model:checked="grouped">{{ t('ui.grouped') }}</NCheckbox
-      ><span class="muted">{{ t('ui.groupHint') }}</span>
-    </div>
-    <div v-else-if="kind === 'system'" class="grouping">
-      <NCheckbox :checked="hideQUICCancel" @update:checked="setHideQUICCancel">{{ t('ui.hideQUICCancel') }}</NCheckbox>
-    </div>
-    <p class="live muted">
-      <i class="dot" :class="{ on: live }" />
-      {{ live ? t('common.realtime') : t('journal.paused') }}
-      <template v-if="kind === 'routes'">
-        · {{ t('journal.routesNote') }}</template
-      >
-      <template v-else-if="kind === 'system'">
-        · {{ t('journal.systemNote') }}</template
-      >
-    </p>
+        </NTab>
+      </NTabs>
 
-    <NDataTable
-      v-model:expanded-row-keys="expanded"
-      :columns="columns"
-      :data="displayed"
-      :row-key="(e: JournalEntry) => e.id"
-      :row-class-name="(e: JournalEntry) => (fresh.has(e.id) ? 'fresh' : '')"
-      :loading="loading"
-      :bordered="false"
-      remote
-      :scroll-x="kind === 'routes' ? (grouped ? 1480 : 1360) : 820"
-      size="small"
-      class="table"
-      @update:filters="onFilters"
-    >
-      <template #empty
-        ><span class="muted">{{ emptyText }}</span></template
+      <div class="toolbar">
+        <NInput
+          v-model:value="search"
+          :placeholder="t('journal.search')"
+          clearable
+          class="search"
+        >
+          <template #prefix><Search :size="16" /></template>
+        </NInput>
+        <NSelect
+          v-model:value="limit"
+          :options="
+            [50, 100, 200].map((n) => ({
+              label: t('journal.rows', { n }),
+              value: n,
+            }))
+          "
+          style="width: 120px"
+        />
+        <NTooltip>
+          <template #trigger>
+            <NButton
+              :type="live ? 'default' : 'warning'"
+              :aria-label="live ? t('journal.pause') : t('journal.resume')"
+              @click="toggleLive"
+            >
+              <template #icon
+                ><Pause v-if="live" :size="16" /><Play v-else :size="16"
+              /></template>
+              {{
+                live
+                  ? t('journal.pause')
+                  : missed
+                    ? t('journal.newN', { n: unreadOverflow ? `≥${missed}` : missed })
+                    : t('journal.resume')
+              }}
+            </NButton>
+          </template>
+          {{ live ? t('journal.pauseHint') : t('journal.resumeHint') }}
+        </NTooltip>
+        <NDropdown :options="exportOptions" trigger="click" @select="download">
+          <NButton
+            :title="t('journal.downloadHint')"
+            :aria-label="t('journal.download')"
+          >
+            <template #icon><Download :size="16" /></template>
+          </NButton>
+        </NDropdown>
+        <NButton
+          :title="full ? t('clients.collapse') : t('journal.fullscreen')"
+          :aria-label="full ? t('clients.collapse') : t('journal.fullscreen')"
+          @click="full = !full"
+        >
+          <template #icon
+            ><Minimize2 v-if="full" :size="16" /><Maximize2 v-else :size="16"
+          /></template>
+        </NButton>
+      </div>
+      <div v-if="kind === 'routes'" class="grouping">
+        <NCheckbox v-model:checked="grouped">{{ t('ui.grouped') }}</NCheckbox
+        ><span class="muted">{{ t('ui.groupHint') }}</span>
+      </div>
+      <div v-else-if="kind === 'system'" class="grouping">
+        <NCheckbox :checked="hideQUICCancel" @update:checked="setHideQUICCancel">{{ t('ui.hideQUICCancel') }}</NCheckbox>
+      </div>
+      <p class="live muted">
+        <i class="dot" :class="{ on: live }" />
+        {{ live ? t('common.realtime') : t('journal.paused') }}
+        <template v-if="kind === 'routes'">
+          · {{ t('journal.routesNote') }}</template
+        >
+        <template v-else-if="kind === 'system'">
+          · {{ t('journal.systemNote') }}</template
+        >
+      </p>
+
+      <NDataTable
+        v-model:expanded-row-keys="expanded"
+        :columns="columns"
+        :data="displayed"
+        :row-key="(e: JournalEntry) => e.id"
+        :row-class-name="(e: JournalEntry) => (fresh.has(e.id) ? 'fresh' : '')"
+        :loading="loading"
+        :bordered="false"
+        remote
+        :scroll-x="kind === 'routes' ? (grouped ? 1480 : 1360) : 820"
+        size="small"
+        class="table"
+        @update:filters="onFilters"
       >
-    </NDataTable>
-    <div v-if="needsRefresh || hasMore" class="more">
-      <NButton :loading="loading" @click="load(!needsRefresh)">{{
-        t(needsRefresh ? 'journal.reloadLatest' : 'journal.more')
-      }}</NButton>
-    </div>
-    <p class="muted note">{{ t('journal.storage') }}</p>
+        <template #empty
+          ><span class="muted">{{ emptyText }}</span></template
+        >
+      </NDataTable>
+      <div v-if="needsRefresh || hasMore" class="more">
+        <NButton :loading="loading" @click="load(!needsRefresh)">{{
+          t(needsRefresh ? 'journal.reloadLatest' : 'journal.more')
+        }}</NButton>
+      </div>
+      <p class="muted note">{{ t('journal.storage') }}</p>
+    </template>
   </div>
 </template>
 

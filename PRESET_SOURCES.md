@@ -24,4 +24,5 @@ License texts for the sources listed below are under `LICENSES/` inside the noti
 | `docker` | `local` (docker-additions.txt) |
 | `github` | `local` (github-additions.txt) |
 | `openai` | `local` (openai-additions.txt) |
+| `meta` | `v2fly` (meta) |
 

@@ -1,7 +1,7 @@
 import { firewallAudit } from './firewall.ts'
 import type { Config, GeoLookup, JournalEntry, JournalKind, JournalPage, StatPoint, StatsSnapshot } from '../types'
 import { activeExit, simulatedRoute } from '../activation.ts'
-import { isRemoteQUICCancel, matchesJournalText } from '../journal.ts'
+import { isRemoteQUICCancel, lowerJournalText, matchesJournalText } from '../journal.ts'
 
 export const DEMO_TICK_MS = 3000
 export const DEMO_JOURNAL_LIMIT = 120
@@ -102,7 +102,7 @@ function journalPage(records: JournalEntry[], kind: JournalKind, query: Query): 
   const keys = fields[kind]
   const before = Number(query.before) || Infinity
   const limit = Math.min(DEMO_JOURNAL_LIMIT, Math.max(1, Math.floor(Number(query.limit) || 50)))
-  const search = String(query.q ?? '').trim().toLowerCase()
+  const search = lowerJournalText(String(query.q ?? '').trim())
   const hide = kind === 'system' && query.hide_quic_cancel === '1'
   const found = records.filter(entry => entry.id < before && (!hide || !isRemoteQUICCancel(entry)) && matches(entry, keys, query, search)).reverse()
   const facets = Object.fromEntries(keys.map(key => [key, [...new Set(records.map(entry => String(entry[key] ?? '')).filter(Boolean))].sort()]))

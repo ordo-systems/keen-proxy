@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendJournalPage, clientIP, groupRoutes, matchesJournalText } from '../src/journal.ts'
+import { appendJournalPage, clientIP, groupRoutes, lowerJournalText, matchesJournalText } from '../src/journal.ts'
 import type { JournalEntry } from '../src/types.ts'
 const entry = (
   id: number,
@@ -22,6 +22,17 @@ test('journal text search includes log content but excludes time and network met
   assert.equal(matchesJournalText(row, 'proxy ready'), true)
   assert.equal(matchesJournalText(row, '2026-11-06'), false)
   assert.equal(matchesJournalText(row, 'tcp'), false)
+})
+
+test('journal search uses Go simple lowercase in both messages and queries', () => {
+  for (const [message, query, found] of [
+    ['\u0130stanbul', 'istanbul', true],
+    ['istanbul', '\u0130STANBUL', true],
+    ['\u039F\u03A3', '\u03BF\u03C3', true],
+    ['i\u0307stanbul', 'istanbul', false],
+  ] as const) {
+    assert.equal(matchesJournalText(entry(1, { message }), lowerJournalText(query)), found)
+  }
 })
 
 test('older journal pages preserve live rows and do not overwrite their repeat counts', () => {

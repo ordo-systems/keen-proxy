@@ -195,6 +195,25 @@ func TestReadSingBoxQUICCancelFilter(t *testing.T) {
 	}
 }
 
+func TestJournalSearchSimpleLowercase(t *testing.T) {
+	for _, tc := range []struct {
+		message string
+		query   string
+		found   bool
+	}{
+		{"\u0130stanbul", "istanbul", true},
+		{"istanbul", "\u0130STANBUL", true},
+		{"\u039F\u03A3", "\u03BF\u03C3", true},
+		{"i\u0307stanbul", "istanbul", false},
+	} {
+		j := New(Options{})
+		j.Add(Entry{Message: tc.message})
+		if got := len(j.Find(Query{Text: tc.query}, nil).Entries) != 0; got != tc.found {
+			t.Errorf("message %q, query %q: found = %t, want %t", tc.message, tc.query, got, tc.found)
+		}
+	}
+}
+
 func TestHandler(t *testing.T) {
 	j := New(Options{})
 	var out bytes.Buffer

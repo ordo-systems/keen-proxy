@@ -14,7 +14,9 @@ export function useJournalHistory(
   const hasMore = ref(false)
   const needsRefresh = ref(false)
   const loading = ref(false)
-  const missed = ref(0)
+  const unread = ref(new Set<number>())
+  const missed = computed(() => unread.value.size)
+  const unreadOverflow = ref(false)
   const hideQUICCancel = ref(true)
   const hidesCancel = computed(() => kind() === 'system' && hideQUICCancel.value)
   let loadSequence = 0
@@ -22,7 +24,12 @@ export function useJournalHistory(
   let olderCapacity: number | undefined
   let historyCursor: number | undefined
   let awaitingStreamPage = false
-  let refresh: { updates: Map<number, { entry: JournalEntry; insert: boolean }>; overflow: boolean } | undefined
+  let pausedGap = false
+  let refresh: {
+    updates: Map<number, { entry: JournalEntry; insert: boolean; unread: boolean }>
+    overflow: boolean
+    lostUnread: boolean
+  } | undefined
 
   function requireFirstPage() {
     historyCursor = undefined
@@ -46,7 +53,6 @@ export function useJournalHistory(
   async function load(more = false) {
     if (more && (loading.value || !hasMore.value || historyCursor === undefined)) return
     const before = more ? historyCursor : undefined
-    const missedAtStart = missed.value
     if (!more) {
       requireFirstPage()
       needsRefresh.value = false
@@ -54,7 +60,7 @@ export function useJournalHistory(
     const seq = ++loadSequence
     const capacity = Math.max(limit.value, entries.value.length)
     olderCapacity = more ? capacity + limit.value : undefined
-    const pending: typeof refresh = more ? undefined : { updates: new Map(), overflow: false }
+    const pending: typeof refresh = more ? undefined : { updates: new Map(), overflow: false, lostUnread: false }
     refresh = pending
     loading.value = true
     try {
@@ -81,9 +87,19 @@ export function useJournalHistory(
       }
       liveCapacity = Math.max(limit.value, entries.value.length + limit.value)
       facets.value = page.facets
-      if (!more) {
+      if (!more && pending) {
+        const reconcile = awaitingStreamPage
         awaitingStreamPage = false
-        missed.value -= missedAtStart
+        unread.value.clear()
+        pausedGap = pending.overflow
+        const shown = new Set(entries.value.map(row => row.id))
+        for (const { entry, insert, unread: unseen } of pending.updates.values()) {
+          if (insert || !unseen || shown.has(entry.id)) continue
+          if (reconcile) pausedGap = true
+          else unread.value.add(entry.id)
+        }
+        // Evicted IDs may already be in history, so the retained count is only a lower bound.
+        unreadOverflow.value = !reconcile && pending.lostUnread
       }
     } catch (e) {
       if (seq === loadSequence) {
@@ -91,7 +107,17 @@ export function useJournalHistory(
           entries.value = entries.value.slice(0, capacity)
           checkHistoryBoundary()
         }
-        if (!more) requireFirstPage()
+        if (!more) {
+          if (awaitingStreamPage && pending) {
+            // Keep live delivery going, but do not paginate from an SSE-only window.
+            const liveRows = [...pending.updates.values()].filter(update => update.insert).map(update => update.entry)
+            entries.value = liveRows.sort((a, b) => b.id - a.id)
+            facets.value = {}
+            liveCapacity = limit.value
+            awaitingStreamPage = false
+          }
+          requireFirstPage()
+        }
         reportError(e as Error)
       }
     } finally {
@@ -115,7 +141,9 @@ export function useJournalHistory(
   function switchJournal() {
     entries.value = []
     facets.value = {}
-    missed.value = 0
+    unread.value.clear()
+    unreadOverflow.value = false
+    pausedGap = false
     liveCapacity = limit.value
     awaitingStreamPage = false
     return load()
@@ -126,12 +154,15 @@ export function useJournalHistory(
   function reconnect(loadNow: boolean) {
     invalidate()
     awaitingStreamPage = true
+    unread.value.clear()
+    unreadOverflow.value = false
+    pausedGap = !loadNow
     requireFirstPage()
     if (loadNow) return load()
   }
 
   function resume() {
-    if (missed.value || needsRefresh.value) return load()
+    if (awaitingStreamPage || missed.value || pausedGap || needsRefresh.value) return load()
   }
 
   // Return true for genuinely new visible rows so callers can highlight them.
@@ -146,17 +177,20 @@ export function useJournalHistory(
       else end = mid
     }
     const existing = !awaitingStreamPage && rows[i]?.id === entry.id ? rows[i] : undefined
-    if (refresh && (live || existing || (entry.count ?? 1) > 1)) {
+    if (refresh) {
       // Paused repeats may update returned rows but must not insert new rows.
       const buffered = refresh.updates.get(entry.id)
       const latest = existing && (existing.count ?? 1) > (entry.count ?? 1) ? existing : entry
       refresh.updates.set(entry.id, {
         entry: buffered && (buffered.entry.count ?? 1) > (latest.count ?? 1) ? buffered.entry : latest,
         insert: live || buffered?.insert === true,
+        unread: (!live && !existing) || buffered?.unread === true,
       })
       if (refresh.updates.size > limit.value) {
         let oldest = entry.id
         for (const id of refresh.updates.keys()) oldest = Math.min(oldest, id)
+        const evicted = refresh.updates.get(oldest)!
+        refresh.lostUnread ||= evicted.unread && !evicted.insert
         refresh.updates.delete(oldest)
         refresh.overflow = true
       }
@@ -166,7 +200,10 @@ export function useJournalHistory(
       return false
     }
     if (!live) {
-      missed.value++
+      if (!awaitingStreamPage && !unread.value.has(entry.id)) {
+        if (unread.value.size >= limit.value) unreadOverflow.value = true
+        else unread.value.add(entry.id)
+      }
       return false
     }
     // Keep the last snapshot readable, but never merge new stream IDs into it.
@@ -187,5 +224,5 @@ export function useJournalHistory(
     return visible
   }
 
-  return { entries, facets, hasMore, needsRefresh, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal }
+  return { entries, facets, hasMore, needsRefresh, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal }
 }

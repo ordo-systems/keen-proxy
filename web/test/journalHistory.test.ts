@@ -293,7 +293,7 @@ test('paused reconnect does not mistake a reused ID for an old repeat', async ()
   journal.requests[1]!.respond(page([1], false))
   await reload
   assert.deepEqual(journal.ids(), [1])
-  assert.equal(journal.missed.value, 1)
+  assert.equal(journal.missed.value, 0)
   const resumed = journal.resume()
   journal.requests[2]!.respond(page([2, 1], false))
   await resumed
@@ -317,7 +317,106 @@ test('a paused refresh retains updated repeats only for rows in the server page'
   journal.requests[1]!.respond({ ...page([]), entries: [{ ...newlyVisible, count: 2 }, repeated] })
   await refresh
   assert.deepEqual(journal.entries.value, [newlyVisible, latest])
+  assert.equal(journal.missed.value, 1)
+})
+
+test('a failed post-open snapshot keeps SSE running without an SSE pagination cursor', async () => {
+  for (const oldIDs of [[], [200, 199]]) {
+    const journal = setup()
+    const initial = journal.load()
+    journal.requests[0]!.respond({ ...page(oldIDs), facets: { level: ['WARN'] } })
+    await initial
+    const opened = journal.reconnect(true)
+    journal.receive(entry(1), true)
+    journal.requests[1]!.reject(new Error('503'))
+    await opened
+    assert.deepEqual(journal.ids(), [1])
+    assert.deepEqual(journal.facets.value, {})
+    assert.equal(journal.receive(entry(2), true), true)
+    assert.deepEqual(journal.ids(), [2, 1])
+    assert.equal(journal.needsRefresh.value, true)
+    await journal.load(true)
+    assert.equal(journal.requests.length, 2)
+    const reload = journal.load()
+    journal.requests[2]!.respond(page([2, 1]))
+    await reload
+    const older = journal.load(true)
+    assert.equal(journal.requests[3]?.before, 1)
+    journal.requests[3]!.respond(page([], false))
+    await older
+  }
+})
+
+test('paused same-daemon reconnect does not report repeats as new rows', async () => {
+  const journal = setup()
+  const initial = journal.load()
+  journal.requests[0]!.respond(page([42]))
+  await initial
+  journal.reconnect(false)
+  journal.receive({ ...entry(42), count: 2 }, false)
+  journal.receive({ ...entry(42), count: 3 }, false)
+  assert.equal(journal.missed.value, 0)
+  assert.deepEqual(journal.entries.value, [entry(42)])
+  const resumed = journal.resume()
+  journal.requests[1]!.respond({ ...page([]), entries: [{ ...entry(42), count: 3 }] })
+  await resumed
+  assert.deepEqual(journal.entries.value, [{ ...entry(42), count: 3 }])
+})
+
+test('resuming during a pending stream snapshot reloads rows missed while paused', async () => {
+  const journal = setup()
+  const opened = journal.reconnect(true)
+  journal.receive(entry(2), false)
+  const resumed = journal.resume()
+  assert.equal(journal.requests.length, 2)
+  journal.requests[0]!.respond(page([1]))
+  journal.requests[1]!.respond(page([2, 1]))
+  await Promise.all([opened, resumed])
+  assert.deepEqual(journal.ids(), [2, 1])
+})
+
+test('a paused burst retains a bounded lower bound on distinct unread rows', async () => {
+  const journal = setup()
+  for (const id of [1, 2, 2]) journal.receive(entry(id), false)
   assert.equal(journal.missed.value, 2)
+  assert.equal(journal.unreadOverflow.value, false)
+  journal.receive(entry(3), false)
+  assert.equal(journal.missed.value, 2)
+  assert.equal(journal.unreadOverflow.value, true)
+  const resumed = journal.resume()
+  journal.requests[0]!.respond(page([3, 2]))
+  await resumed
+  assert.equal(journal.missed.value, 0)
+  assert.equal(journal.unreadOverflow.value, false)
+})
+
+test('a paused burst during refresh keeps a lower bound after the snapshot', async () => {
+  const journal = setup()
+  const initial = journal.load()
+  journal.requests[0]!.respond(page([2, 1]))
+  await initial
+  const refresh = journal.load()
+  for (const id of [3, 4, 5]) journal.receive(entry(id), false)
+  journal.requests[1]!.respond(page([2, 1]))
+  await refresh
+  assert.deepEqual(journal.ids(), [2, 1])
+  assert.equal(journal.missed.value, 2)
+  assert.equal(journal.unreadOverflow.value, true)
+})
+
+test('new paused rows still count after a burst snapshot displays the retained rows', async () => {
+  const journal = setup()
+  const initial = journal.load()
+  journal.requests[0]!.respond(page([2, 1]))
+  await initial
+  const refresh = journal.load()
+  for (const id of [3, 4, 5]) journal.receive(entry(id), false)
+  journal.requests[1]!.respond(page([5, 4]))
+  await refresh
+  assert.equal(journal.missed.value, 0)
+  journal.receive(entry(6), false)
+  assert.equal(journal.missed.value, 1)
+  assert.equal(journal.unreadOverflow.value, true)
 })
 
 test('trimming live rows after an empty server page exposes first-page recovery', async () => {

@@ -31,7 +31,7 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
-import { clientIP, groupRoutes, matchesJournalText, type RouteGroup } from '../journal'
+import { clientIP, groupRoutes, lowerJournalText, matchesJournalText, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
 import { useJournalHistory } from '../useJournalHistory'
@@ -58,7 +58,7 @@ watch(kind, (k) => router.replace({ query: { tab: k } }))
 const search = ref('')
 const limit = ref(50)
 const filters = reactive<Record<string, string>>({})
-const { entries, facets, hasMore, needsRefresh, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal } = useJournalHistory(
+const { entries, facets, hasMore, needsRefresh, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal } = useJournalHistory(
   limit,
   () => kind.value,
   (before, hide_quic_cancel) => api.journal(kind.value, {
@@ -140,6 +140,8 @@ function dateTime(iso: string) {
   return new Date(iso).toLocaleString(locale.value)
 }
 
+const liveSearch = computed(() => lowerJournalText(search.value.trim()))
+
 // Apply the current server-style filters to incoming stream entries.
 function matches(e: JournalEntry) {
   for (const [k, v] of Object.entries(filters)) {
@@ -150,7 +152,7 @@ function matches(e: JournalEntry) {
         : (e as unknown as Record<string, unknown>)[k]
     if (got !== v) return false
   }
-  return matchesJournalText(e, search.value.trim().toLowerCase())
+  return matchesJournalText(e, liveSearch.value)
 }
 
 let source: ReturnType<typeof api.journalStream> | null = null
@@ -592,7 +594,7 @@ const emptyText = computed(() =>
               live
                 ? t('journal.pause')
                 : missed
-                  ? t('journal.newN', { n: missed })
+                  ? t('journal.newN', { n: unreadOverflow ? `≥${missed}` : missed })
                   : t('journal.resume')
             }}
           </NButton>

@@ -24,3 +24,27 @@ export function changeGroupTargets(
   for (const group of groups)
     if (selected.has(groupKey(group))) group.target = target
 }
+
+// Match the compiler's tiers, including its length-based GeoIP check.
+export function groupPriority(group: Group): number {
+  return (group.target === 'block' ? 0 : 2) + Number(!!(group.countries?.length || group.categories?.length))
+}
+
+// Move within a tier, preserving other tiers' slots and all group identities.
+export function moveGroup(groups: Group[], group: Group, target: Group): boolean {
+  if (group === target || groupPriority(group) !== groupPriority(target)) return false
+  const from = groups.indexOf(group)
+  const to = groups.indexOf(target)
+  if (from < 0 || to < 0) return false
+  const direction = from < to ? 1 : -1
+  const priority = groupPriority(group)
+  let slot = from
+  for (let i = from + direction; i !== to + direction; i += direction) {
+    const candidate = groups[i]!
+    if (groupPriority(candidate) !== priority) continue
+    groups[slot] = candidate
+    slot = i
+  }
+  groups[to] = group
+  return true
+}

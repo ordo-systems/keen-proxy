@@ -6,6 +6,7 @@
 - Preserve the journal page boundary during live pagination and retain matching live records during a journal refresh.
 - Detect older journal streams after rollback, and protect unapplied changes when the panel needs to reload.
 - Refresh short-lived DNS fallback addresses before expiry without extending their TTL, and distinguish expired addresses from answers with no cacheable IPv4 in Groups.
+- Show routing group priority and reorder groups within their existing precedence tiers before applying the draft.
 - Keep TCP DNS in the DNS frontend after firewall repair, use the bound DNS port when it is allocated dynamically, and exclude IPv6 peers from IPv4 firewall rules.
 - Preserve existing TPROXY policy routes when activating TPROXY, and restore the previous firewall plan even if the Apply request is canceled.
 - Intercept traffic and discover ARP clients on additional IPv4-numbered LAN interfaces, including routing by IPv4 subnet on router-hosted WireGuard interfaces.

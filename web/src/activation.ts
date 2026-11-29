@@ -1,5 +1,6 @@
 import type { Config, Connection, Group } from './types'
 import { connectionChain } from './connectionDraft.ts'
+import { groupPriority } from './groups.ts'
 import { computed, isReactive, type ComputedRef } from 'vue'
 
 export type CanonicalEntry = { type: 'domain_suffix' | 'ip_cidr' | 'invalid'; value: string }
@@ -251,14 +252,9 @@ function geoHit(group: Group, country: string, categories: string[]): boolean {
   return countryHit || categoryHit
 }
 
-// Match compilation order: global blocks first, explicit entries before geo.
-function rulePriority(group: Group): number {
-  return (group.target === 'block' ? 0 : 2) + Number(isGeo(group))
-}
-
 function groupMatches(group: Group, host: string, country: string, categories: string[], address: string): boolean {
   if (group.disabled) return false
-  if (!isGeo(group)) {
+  if (groupPriority(group) % 2 === 0) {
     const off = groupDisabledEntryKeys(group)
     const name = canonicalEntry(host)
     const ip = canonicalEntry(address)
@@ -280,7 +276,7 @@ export function simulatedRoute(
   categories: string[] = [],
   address = '',
 ): { outbound: string; rule: string } | null {
-  const groups = [...(config.groups ?? [])].sort((a, b) => rulePriority(a) - rulePriority(b))
+  const groups = [...(config.groups ?? [])].sort((a, b) => groupPriority(a) - groupPriority(b))
   for (const group of groups) {
     if (groupMatches(group, host, country, categories, address))
       return { outbound: activeExit(config, group.target), rule: group.name }

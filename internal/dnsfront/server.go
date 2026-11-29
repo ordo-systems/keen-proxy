@@ -328,39 +328,57 @@ func (s *Server) CloseIdle() {
 // upstream receipt, after route journaling and observation have had their time.
 // It ages every ordinary record exactly once, including negative responses, and
 // leaves zero-TTL records and OPT pseudo-records alone. It returns false when
-// the positive A/CNAME path is unproven or already expired: such an address
-// must not be sent even with TTL 0, because the client could connect
-// immediately to an IP that was never routed.
+// the positive A/CNAME path is proven already expired, or when a cyclic answer
+// still issues an IPv4 address: such an address must not be sent even with
+// TTL 0, because the client could connect immediately to an IP that was never
+// routed. Traversal indexes the reply's own alias owners once and bounds the
+// walk by that index, so the fallback cache's chain bound cannot turn a live
+// answer into a failure.
 func finalizeAnswerTTLs(m *dns.Msg, receivedAt, now time.Time) bool {
 	live := true
 	if len(m.Question) == 1 && m.Question[0].Qtype == dns.TypeA {
 		current := normalizeName(m.Question[0].Name)
 		var chain uint32
 		chainPositive := false
-		seen := map[string]bool{}
-		terminal := false
-		for steps := 0; steps < 16 && !seen[current]; steps++ {
-			seen[current] = true
-			next := ""
-			for _, rr := range m.Answer {
-				if cn, ok := rr.(*dns.CNAME); ok && normalizeName(cn.Hdr.Name) == current {
-					next = normalizeName(cn.Target)
-					if cn.Hdr.Ttl > 0 && (!chainPositive || cn.Hdr.Ttl < chain) {
-						chain, chainPositive = cn.Hdr.Ttl, true
-					}
+		var cnames map[string]*dns.CNAME
+		for _, rr := range m.Answer {
+			cn, ok := rr.(*dns.CNAME)
+			if !ok {
+				continue
+			}
+			if cnames == nil {
+				cnames = make(map[string]*dns.CNAME)
+			}
+			owner := normalizeName(cn.Hdr.Name)
+			if _, ok := cnames[owner]; !ok {
+				cnames[owner] = cn
+			}
+		}
+		terminal := cnames == nil
+		if cnames != nil {
+			// A simple chain consumes at most one index entry per step; one
+			// extra step detects the terminal owner. A longer walk is a cycle.
+			for range len(cnames) + 1 {
+				cn := cnames[current]
+				if cn == nil {
+					terminal = true
 					break
 				}
+				next := normalizeName(cn.Target)
+				if cn.Hdr.Ttl > 0 && (!chainPositive || cn.Hdr.Ttl < chain) {
+					chain, chainPositive = cn.Hdr.Ttl, true
+				}
+				if next == "" {
+					terminal = true
+					break
+				}
+				current = next
 			}
-			if next == "" {
-				terminal = true
-				break
-			}
-			current = next
 		}
 		if !terminal {
-			// A cycle or a chain longer than the limit has no proven terminal
-			// owner. Reject only when the answer actually issues an IPv4
-			// address; a non-address answer must still reach the client aged.
+			// A cycle has no terminal owner. Reject only when the answer
+			// actually issues an IPv4 address; a non-address answer must still
+			// reach the client aged.
 			if hasAAnswer(m) {
 				live = false
 			}

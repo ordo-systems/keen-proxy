@@ -452,7 +452,7 @@ func (c *Cache) Observe(name string, m *dns.Msg, source string) {
 }
 
 // ObserveAt retains only the question's A/CNAME chain, bounded by 32 IPs and
-// the shortest positive TTL. TTLs expire from receivedAt, so a reply delayed
+// the shortest chain TTL. TTLs expire from receivedAt, so a reply delayed
 // behind a lock cannot be granted a fresh lifetime, and addresses already
 // expired at commit are not published. Client-observed addresses stay routable
 // until their own expiry when a later answer no longer repeats them. Only
@@ -488,33 +488,47 @@ func (c *Cache) ObserveAtState(name string, m *dns.Msg, source string, receivedA
 
 // answerRecord parses one successful reply into a detached attempt record. A
 // chain that cannot be followed becomes an attempt error without addresses.
-// Zero-TTL CNAME links are transaction-only, like on the wire: they do not
-// mask a positive terminal A, while a zero-TTL A itself stays uncacheable.
+// A zero-TTL link anywhere in the chain makes the association from the queried
+// alias transaction-only: the terminal A may be cached under its own owner,
+// never under the alias, while a zero-TTL A itself stays uncacheable.
 func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.Time) Record {
 	r := Record{Name: name, Source: source, CheckedAt: receivedAt, AttemptedAt: receivedAt, Addresses: []Address{}}
 	// Follow only the answer chain belonging to the question, regardless of RR order.
 	current := name
 	var chain uint32
-	chainPositive := false
-	seen := map[string]bool{}
-	terminal := false
-	for steps := 0; steps < 16 && !seen[current]; steps++ {
-		seen[current] = true
-		next := ""
-		for _, rr := range m.Answer {
-			if cn, ok := rr.(*dns.CNAME); ok && Normalize(cn.Hdr.Name) == current {
-				next = Normalize(cn.Target)
-				if cn.Hdr.Ttl > 0 && (!chainPositive || cn.Hdr.Ttl < chain) {
-					chain, chainPositive = cn.Hdr.Ttl, true
-				}
+	chainSet := false
+	var cnames map[string]*dns.CNAME
+	for _, rr := range m.Answer {
+		cn, ok := rr.(*dns.CNAME)
+		if !ok {
+			continue
+		}
+		if cnames == nil {
+			cnames = make(map[string]*dns.CNAME)
+		}
+		owner := Normalize(cn.Hdr.Name)
+		if _, ok := cnames[owner]; !ok {
+			cnames[owner] = cn
+		}
+	}
+	terminal := cnames == nil
+	if cnames != nil {
+		for range 16 {
+			cn := cnames[current]
+			if cn == nil {
+				terminal = true
 				break
 			}
+			next := Normalize(cn.Target)
+			if !chainSet || cn.Hdr.Ttl < chain {
+				chain, chainSet = cn.Hdr.Ttl, true
+			}
+			if next == "" {
+				terminal = true
+				break
+			}
+			current = next
 		}
-		if next == "" {
-			terminal = true
-			break
-		}
-		current = next
 	}
 	if !terminal {
 		r.Error = "CNAME chain is cyclic or too long"
@@ -529,11 +543,11 @@ func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.T
 			continue
 		}
 		life := a.Hdr.Ttl
+		if chainSet && chain < life {
+			life = chain
+		}
 		if life == 0 {
 			continue
-		}
-		if chainPositive && chain < life {
-			life = chain
 		}
 		ip := a.A.To4()
 		if ip == nil {
@@ -982,6 +996,51 @@ func (c *Cache) Projection(names []string) Projection {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return Projection{Records: out, Revision: c.revision, Promotions: c.promotions, PromotionDeadline: promotionDeadline}
+}
+
+// Deadlines reports when publication work is next due without carrying the
+// records, so an idle scheduler can decide whether to act without copying and
+// sorting the cache. OpeningAt and OpeningUntil mirror the nearest Projection
+// opening window; PromotionDeadline is the earliest unacknowledged reserve
+// promotion.
+type Deadlines struct {
+	PromotionDeadline time.Time
+	OpeningAt         time.Time
+	OpeningUntil      time.Time
+}
+
+// DeadlineMetadata reads Deadlines for names accepted by match under one lock
+// and prunes expired addresses, so a promotion that just became visible is
+// reported even when no caller builds a full projection. A nil match accepts
+// every name. Records and address slices are never copied, and match must not
+// call back into the cache.
+func (c *Cache) DeadlineMetadata(match func(name string) bool) Deadlines {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	c.pruneLocked(now)
+	var out Deadlines
+	for _, p := range c.promotionLog {
+		if out.PromotionDeadline.IsZero() || p.at.Before(out.PromotionDeadline) {
+			out.PromotionDeadline = p.at
+		}
+	}
+	for name, r := range c.records {
+		if match != nil && !match(name) {
+			continue
+		}
+		at, until := recordOpening(r, now)
+		if at.IsZero() {
+			continue
+		}
+		if out.OpeningAt.IsZero() || at.Before(out.OpeningAt) {
+			out.OpeningAt = at
+		}
+		if out.OpeningUntil.IsZero() || until.Before(out.OpeningUntil) {
+			out.OpeningUntil = until
+		}
+	}
+	return out
 }
 
 // recordOpening reports the earliest expiry of a published address that frees

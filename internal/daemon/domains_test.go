@@ -995,14 +995,12 @@ func TestBackgroundAdmissionFillsOneFreedSlot(t *testing.T) {
 	}
 }
 
-// A failed opening write must not confirm the projection. The directory is
-// repaired only after the opening moment; the 100 ms retry floor must still
-// publish the promoted reserve before it expires.
+// A failed opening write must not confirm the projection. The startup write
+// succeeds first; the directory is broken only for the opening write, and the
+// reserve expires before the next ordinary flush. Only the 100 ms retry floor
+// can publish it in time.
 func TestReservePublicationRetriesAfterWriteError(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "rules")
-	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	dir := t.TempDir()
 	d := New(Options{RuleSetDir: dir})
 	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"short.test"}}}}
 	cfg.DNS.Fallback = ""
@@ -1022,13 +1020,24 @@ func TestReservePublicationRetriesAfterWriteError(t *testing.T) {
 		full.Answer = append(full.Answer, dnsAnswer("short.test.", 5, fmt.Sprintf("198.51.100.%d", i)).Answer[0])
 	}
 	d.domains.ObserveAt("short.test", full, "observed", start.Add(-4500*time.Millisecond))
-	reserveAt := start.Add(-2500 * time.Millisecond)
-	d.domains.ObserveAt("short.test", dnsAnswer("short.test.", 4, "203.0.113.78"), "observed", reserveAt)
-	reserveExpiry := reserveAt.Add(4 * time.Second)
+	// The reserve is live when the published addresses expire at +500 ms and
+	// gone before the next ordinary flush at about +1 s.
+	d.domains.ObserveAt("short.test", dnsAnswer("short.test.", 1, "203.0.113.78"), "observed", start.Add(-100*time.Millisecond))
+	reserveExpiry := start.Add(900 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	go d.runDomains(ctx)
-	deadline := time.Now().Add(time.Second)
+	path := filepath.Join(dir, compile.DomainTag(cfg.Groups[0])+".json")
+	// Let the startup write succeed before breaking the directory, so the
+	// reported error can only belong to the opening write.
+	waitRuleSetIP(t, path, "198.51.100.1", 400*time.Millisecond)
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deadline := start.Add(950 * time.Millisecond)
 	for {
 		d.domainMu.Lock()
 		failed := d.domainError
@@ -1037,22 +1046,18 @@ func TestReservePublicationRetriesAfterWriteError(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("failed write was not reported")
+			t.Fatal("opening write failure was not reported")
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
-	// Let the opening deadline fire and fail first. The repair must be picked
-	// up by the 100 ms retry floor, not the one-second cadence.
-	if wait := time.Until(start.Add(600 * time.Millisecond)); wait > 0 {
-		time.Sleep(wait)
-	}
+	// Repair only after the opening write has failed. The retry is paced by the
+	// 100 ms floor and must land before the reserve expires.
 	if err := os.Remove(dir); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, compile.DomainTag(cfg.Groups[0])+".json")
 	waitRuleSetIP(t, path, "203.0.113.78", time.Until(reserveExpiry))
 	if !time.Now().Before(reserveExpiry) {
 		t.Fatal("retry published the reserve only after it expired")

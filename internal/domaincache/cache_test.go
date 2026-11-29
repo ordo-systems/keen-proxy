@@ -965,8 +965,9 @@ func TestCommitErrorUsesAdmission(t *testing.T) {
 	}
 }
 
-// A zero-TTL CNAME is transaction-only on the wire, so it must not mask a
-// positive terminal A in the cache; a zero-TTL terminal A stays uncacheable.
+// A zero-TTL CNAME is transaction-only: the answer may reach the client, but
+// the association from the queried alias is not admitted. A zero-TTL terminal
+// A stays uncacheable on its own TTL.
 func TestZeroCNAMEPositiveAddress(t *testing.T) {
 	now := time.Unix(1000, 0)
 	c := New(func() time.Time { return now })
@@ -975,14 +976,17 @@ func TestZeroCNAMEPositiveAddress(t *testing.T) {
 		"cdn.example.net. 30 IN A 203.0.113.1",
 	), "observed", now)
 	r, ok := recordNamed(c.Snapshot(nil), "www.example.com")
-	if !ok || len(r.Addresses) != 1 || !r.HadAddresses {
-		t.Fatalf("positive A behind a zero CNAME was not cached: %+v", r)
+	if !ok || len(r.Addresses) != 0 || r.HadAddresses || !pub.Deadline.IsZero() {
+		t.Fatalf("zero-TTL CNAME installed an alias route: %+v (deadline %v)", r, pub.Deadline)
 	}
-	if exp, ok := addressExpiry(r, "203.0.113.1"); !ok || !exp.Equal(now.Add(30*time.Second)) {
-		t.Fatalf("address expiry = %v, want the A TTL", exp)
-	}
-	if !pub.Deadline.Equal(now.Add(30 * time.Second)) {
-		t.Fatalf("publication deadline = %v, want the visible A expiry", pub.Deadline)
+	c.Observe("mixed.example.net", answer(
+		"mixed.example.net. 30 IN CNAME mid.example.net.",
+		"mid.example.net. 0 IN CNAME target.example.net.",
+		"target.example.net. 30 IN A 203.0.113.3",
+	), "observed")
+	r, ok = recordNamed(c.Snapshot(nil), "mixed.example.net")
+	if !ok || len(r.Addresses) != 0 || r.HadAddresses {
+		t.Fatalf("zero-TTL link later in the chain installed an alias route: %+v", r)
 	}
 	c.Observe("zero.example.net", answer(
 		"zero.example.net. 30 IN CNAME cdn2.example.net.",
@@ -991,6 +995,31 @@ func TestZeroCNAMEPositiveAddress(t *testing.T) {
 	r, ok = recordNamed(c.Snapshot(nil), "zero.example.net")
 	if !ok || len(r.Addresses) != 0 || r.HadAddresses {
 		t.Fatalf("zero-TTL terminal A was cached: %+v", r)
+	}
+}
+
+// A zero-TTL CNAME answer must not extend an earlier independent client
+// observation of the alias, and it must not evict it either.
+func TestZeroCNAMEPreservesOlderObservation(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	c.ObserveAt("www.example.com", answer("www.example.com. 10 IN A 203.0.113.1"), "observed", now)
+	now = now.Add(2 * time.Second)
+	c.ObserveAt("www.example.com", answer(
+		"www.example.com. 0 IN CNAME cdn.example.net.",
+		"cdn.example.net. 300 IN A 203.0.113.1",
+	), "observed", now)
+	r, ok := recordNamed(c.Snapshot(nil), "www.example.com")
+	if !ok || len(r.Addresses) != 1 || r.Addresses[0].IP != "203.0.113.1" {
+		t.Fatalf("older independent client route was lost: %+v", r)
+	}
+	if exp, ok := addressExpiry(r, "203.0.113.1"); !ok || !exp.Equal(time.Unix(1010, 0)) {
+		t.Fatalf("zero-TTL CNAME extended or shortened the old horizon: %v", exp)
+	}
+	c.ObserveAt("www.example.com", answer("www.example.com. 20 IN A 203.0.113.1"), "observed", now)
+	r, _ = recordNamed(c.Snapshot(nil), "www.example.com")
+	if exp, _ := addressExpiry(r, "203.0.113.1"); !exp.Equal(time.Unix(1022, 0)) {
+		t.Fatalf("positive answer did not extend the route: %v", exp)
 	}
 }
 
@@ -1013,6 +1042,42 @@ func TestPromotionDeadlineUntilAcknowledged(t *testing.T) {
 	p = c.Projection(nil)
 	if !p.PromotionDeadline.IsZero() || p.Promotions != 1 {
 		t.Fatalf("acknowledged projection still carries a deadline: %+v", p)
+	}
+}
+
+// Deadline metadata reports the same opening window as a filtered projection
+// without carrying records, and it reports a promotion that pruning makes
+// visible without building a projection.
+func TestDeadlineMetadataReportsOpeningAndPromotion(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	fill := func(name string, ttl uint32) *dns.Msg {
+		lines := make([]string, 0, maxAddresses)
+		for i := 1; i <= maxAddresses; i++ {
+			lines = append(lines, fmt.Sprintf("%s. %d IN A 198.51.100.%d", name, ttl, i))
+		}
+		return answer(lines...)
+	}
+	c.ObserveAt("open.test", fill("open.test", 5), "observed", now)
+	now = now.Add(2 * time.Second)
+	c.ObserveAt("open.test", answer("open.test. 4 IN A 203.0.113.9"), "observed", now)
+	c.ObserveAt("other.test", fill("other.test", 1), "observed", now)
+	c.ObserveAt("other.test", answer("other.test. 10 IN A 203.0.113.10"), "observed", now)
+	p := c.Projection([]string{"open.test"})
+	if len(p.Records) != 1 {
+		t.Fatalf("projection = %+v", p)
+	}
+	d := c.DeadlineMetadata(func(name string) bool { return name == "open.test" })
+	if !d.OpeningAt.Equal(p.Records[0].OpeningAt) || !d.OpeningUntil.Equal(p.Records[0].OpeningUntil) {
+		t.Fatalf("deadlines = %v..%v, projection = %v..%v", d.OpeningAt, d.OpeningUntil, p.Records[0].OpeningAt, p.Records[0].OpeningUntil)
+	}
+	if !d.OpeningAt.Equal(time.Unix(1005, 0)) || !d.OpeningUntil.Equal(time.Unix(1006, 0)) {
+		t.Fatalf("filtered opening = %v..%v, want %v..%v", d.OpeningAt, d.OpeningUntil, time.Unix(1005, 0), time.Unix(1006, 0))
+	}
+	now = time.Unix(1005, 0)
+	d = c.DeadlineMetadata(func(name string) bool { return name == "open.test" })
+	if !d.PromotionDeadline.Equal(time.Unix(1006, 0)) {
+		t.Fatalf("promotion deadline = %v, want %v", d.PromotionDeadline, time.Unix(1006, 0))
 	}
 }
 

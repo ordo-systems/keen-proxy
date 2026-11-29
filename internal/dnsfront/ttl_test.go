@@ -318,6 +318,24 @@ func TestLANReplyExpiredPathFails(t *testing.T) {
 	}
 }
 
+// A zero-TTL CNAME still reaches the client for the current transaction; only
+// the cache association is excluded.
+func TestLANReplyZeroCNAMEPasses(t *testing.T) {
+	upstream := upstreamWithAnswer(t, func(name string) []dns.RR {
+		return []dns.RR{
+			&dns.CNAME{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 0}, Target: "cdn.example.net."},
+			&dns.A{Hdr: dns.RR_Header{Name: "cdn.example.net.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 30}, A: net.ParseIP("203.0.113.1")},
+		}
+	})
+	s := startServer(t, Config{Upstreams: []model.Upstream{upstream}})
+	for _, network := range []string{"udp", "tcp"} {
+		resp := query(t, s.Addr(), network, "www.example.com", dns.TypeA)
+		if resp.Rcode != dns.RcodeSuccess || firstA(resp) != "203.0.113.1" {
+			t.Fatalf("%s: zero-TTL CNAME was not forwarded: %v", network, resp)
+		}
+	}
+}
+
 // A zero-TTL CNAME must not hide the expiry of the one-second A it leads to.
 func TestLANReplyExpiredZeroMixedChainFails(t *testing.T) {
 	entered := make(chan struct{}, 1)
@@ -355,9 +373,9 @@ func TestLANReplyExpiredZeroMixedChainFails(t *testing.T) {
 	}
 }
 
-// A chain at the length limit has no proven terminal owner; the server must not
-// skip the expiry check and forward an address the cache rejects.
-func TestFinalizeAnswerTTLsRejectsChainAtLimit(t *testing.T) {
+// A chain longer than the cache bound is still walked to its terminal owner,
+// so an expired link cannot be hidden behind the traversal limit.
+func TestFinalizeAnswerTTLsRejectsExpiredLongChain(t *testing.T) {
 	received := time.Unix(1000, 0)
 	m := finalizeTestMessage(t, "www.example.com.", longChainLines()...)
 	if finalizeAnswerTTLs(m, received, received.Add(2*time.Second)) {
@@ -380,8 +398,55 @@ func longChainLines() []string {
 	return append(lines, prev+" 30 IN A 203.0.113.1")
 }
 
+// liveLongChainLines is longChainLines with every link still inside its TTL.
+func liveLongChainLines() []string {
+	lines := longChainLines()
+	lines[0] = "www.example.com. 30 IN CNAME c1.example.net."
+	return lines
+}
+
+// A full 16-link chain with live links has a proven terminal owner; the cache
+// traversal bound must not turn it into SERVFAIL on either transport.
+func TestLANReplyLiveLongCNAMEPasses(t *testing.T) {
+	lines := liveLongChainLines()
+	answers := make([]dns.RR, 0, len(lines))
+	for _, line := range lines {
+		rr, err := dns.NewRR(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		answers = append(answers, rr)
+	}
+	for _, network := range []string{"udp", "tcp"} {
+		t.Run(network, func(t *testing.T) {
+			upstream := upstreamWithAnswer(t, func(string) []dns.RR {
+				out := make([]dns.RR, len(answers))
+				for i, rr := range answers {
+					out[i] = dns.Copy(rr)
+				}
+				return out
+			})
+			s := startServer(t, Config{Upstreams: []model.Upstream{upstream}})
+			// The 16-link answer exceeds the classic 512-byte UDP size; ask
+			// for a 4096-byte reply so both the resolver hop and the LAN
+			// client see the whole chain instead of a truncation.
+			client := &dns.Client{Net: network, Timeout: 3 * time.Second}
+			req := new(dns.Msg)
+			req.SetQuestion("www.example.com.", dns.TypeA)
+			req.SetEdns0(4096, false)
+			resp, _, err := client.Exchange(req, s.Addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.Rcode != dns.RcodeSuccess || firstA(resp) != "203.0.113.1" {
+				t.Fatalf("live long chain was not forwarded: %v", resp)
+			}
+		})
+	}
+}
+
 // A non-address response, or an A query that issues no address, must be aged
-// and forwarded even when its CNAME chain reaches the inspection limit.
+// and forwarded even when its CNAME chain is long.
 func TestFinalizeAnswerTTLsAcceptsNonAddressChain(t *testing.T) {
 	received := time.Unix(1000, 0)
 	lines := longChainLines()

@@ -147,10 +147,16 @@ func (d *Daemon) domainView() domainView {
 	if cfg == nil {
 		return domainView{}
 	}
+	return d.domainViewWith(compile.NewDomainMatcher(cfg))
+}
+
+// domainViewWith projects the cache through an already-built matcher, so a
+// scheduler pass that first read deadlines does not index the configuration
+// twice.
+func (d *Daemon) domainViewWith(matcher *compile.DomainMatcher) domainView {
 	projection := d.domains.Projection(nil)
 	records := projection.Records
 	out := records[:0]
-	matcher := compile.NewDomainMatcher(cfg)
 	view := domainView{revision: projection.Revision, promotions: projection.Promotions, promotionDeadline: projection.PromotionDeadline}
 	for _, r := range records {
 		if !matcher.Match(r.Name) {
@@ -518,7 +524,11 @@ func (d *Daemon) runDomains(ctx context.Context) {
 
 		now := time.Now()
 		cfg, gen := d.domainState()
+		free := cap(d.domainSlots) - len(d.domainSlots)
+		var deadlines domaincache.Deadlines
 		var view domainView
+		var haveView bool
+		var matcher *compile.DomainMatcher
 		if cfg == nil {
 			openingAt, openingUntil = time.Time{}, time.Time{}
 			urgentAt = time.Time{}
@@ -536,9 +546,20 @@ func (d *Daemon) runDomains(ctx context.Context) {
 				nextReclaim = time.Time{}
 				openingAt, openingUntil = time.Time{}, time.Time{}
 			}
-			view = d.domainView()
+			matcher = compile.NewDomainMatcher(cfg)
+			if free > 0 {
+				view = d.domainViewWith(matcher)
+				haveView = true
+				deadlines = domaincache.Deadlines{
+					PromotionDeadline: view.promotionDeadline,
+					OpeningAt:         view.openingAt,
+					OpeningUntil:      view.openingUntil,
+				}
+			} else {
+				deadlines = d.domains.DeadlineMetadata(matcher.Match)
+			}
 			if !nextFlush.IsZero() {
-				if at := promotionUrgentAt(nextFlush, lastFlush, view.promotionDeadline, now); !at.IsZero() {
+				if at := promotionUrgentAt(nextFlush, lastFlush, deadlines.PromotionDeadline, now); !at.IsZero() {
 					at = capWriteAt(at, retryAt)
 					if urgentAt.IsZero() || at.Before(urgentAt) {
 						urgentAt = at
@@ -548,7 +569,7 @@ func (d *Daemon) runDomains(ctx context.Context) {
 		}
 		// Keep the opening whose computed write is earliest. A fresh record
 		// may share the opening time but have a shorter publication window.
-		openingAt, openingUntil = selectOpening(openingAt, openingUntil, view.openingAt, view.openingUntil, lastFlush, now)
+		openingAt, openingUntil = selectOpening(openingAt, openingUntil, deadlines.OpeningAt, deadlines.OpeningUntil, lastFlush, now)
 		// Only the ordinary cadence, a coalesced urgent request, an armed
 		// slot-opening deadline, or a promotion whose deadline the cadence would
 		// miss rebuilds the files. Routine completions and ordinary membership
@@ -569,10 +590,10 @@ func (d *Daemon) runDomains(ctx context.Context) {
 			nextFlush = lastFlush.Add(domainFlushInterval)
 			if ok {
 				retryAt = time.Time{}
-				openingAt, openingUntil = view.openingAt, view.openingUntil
+				openingAt, openingUntil = deadlines.OpeningAt, deadlines.OpeningUntil
 			} else {
 				// Pace every later attempt from a failed write. Do not keep a
-				// due opening armed: the fresh view re-arms the next deadline.
+				// due opening armed: fresh metadata re-arms the next deadline.
 				retryAt = lastFlush.Add(domainUrgentFlushInterval)
 				openingAt, openingUntil = time.Time{}, time.Time{}
 				urgentAt = retryAt
@@ -595,13 +616,19 @@ func (d *Daemon) runDomains(ctx context.Context) {
 		if cfg == nil {
 			continue
 		}
-		records := view.records
-		free := cap(d.domainSlots) - len(d.domainSlots)
+		// A slot may have freed since the top of the pass, for example while a
+		// write was running. A free pass uses the projection already built for
+		// deadlines; without one, build it now.
+		free = cap(d.domainSlots) - len(d.domainSlots)
 		if free == 0 {
 			// The completion channel wakes this loop when a slot frees, so a
-			// full wave never scans the cache and configuration in vain.
+			// full dispatch wave never scans the cache and configuration in vain.
 			continue
 		}
+		if !haveView {
+			view = d.domainViewWith(matcher)
+		}
+		records := view.records
 		now = time.Now()
 		names := refreshDomainNames(cfg, records, now)
 		existing := make(map[string]domaincache.Record, len(records))
@@ -624,7 +651,7 @@ func (d *Daemon) runDomains(ctx context.Context) {
 					continue
 				}
 				nextReclaim = time.Now().Add(domainFlushInterval)
-				view = d.domainView()
+				view = d.domainViewWith(matcher)
 				records = view.records
 				openingAt, openingUntil = view.openingAt, view.openingUntil
 				existing = make(map[string]domaincache.Record, len(records))

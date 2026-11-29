@@ -681,8 +681,7 @@ ok "removing one ingress via Apply stops intercepting new flows there without ch
 ip netns add client76
 ip link add lan76 type veth peer name eth0 netns client76
 ip link set lan76 up
-# Keep a host route to the client so replies survive an unnumbered link and
-# the later address removal; rp_filter alone cannot route them back.
+# Provide a return route before the unnumbered link has a connected subnet.
 ip route replace 192.168.76.10/32 dev lan76
 ip -n client76 link set eth0 address 02:00:00:00:76:10
 ip -n client76 link set eth0 up
@@ -838,8 +837,9 @@ ok "Off is ingress-scoped and leaves DNS interception active"
 
 # The address disappears: rules retire while the primary and direct path stay.
 ip addr del 192.168.76.1/24 dev lan76
-# The ingress is addressless again, so pin the return direction for the direct
-# probes instead of relying on a neighbor that the kernel can no longer refresh.
+# Removing the last IPv4 address flushes the link's routes. Restore the
+# fixture's return route and neighbor before probing the unnumbered link.
+ip route replace 192.168.76.10/32 dev lan76
 ip neigh replace 192.168.76.10 lladdr 02:00:00:00:76:10 dev lan76 nud permanent
 wait_ingress lan76 absent || { iptables-save; fail "unnumbered ingress kept rules after address removal"; }
 unnumbered_direct_dns +notcp unnumbered-removed.ads.test

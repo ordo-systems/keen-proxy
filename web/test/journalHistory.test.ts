@@ -518,3 +518,57 @@ test('a successful recovery restores pagination despite a live event trimming th
   await older
   assert.deepEqual(journal.ids(), [14, 13, 12, 11, 10])
 })
+
+test('older pages clear displayed unread IDs without clearing overflow uncertainty', async () => {
+  for (const overflow of [false, true]) {
+    const journal = setup()
+    const initial = journal.load()
+    journal.requests[0]!.respond(page([10, 9]))
+    await initial
+    for (const id of overflow ? [8, 7, 6] : [8, 7]) journal.receive(entry(id), false)
+    assert.equal(journal.missed.value, 2)
+
+    const first = journal.load(true)
+    assert.equal(journal.requests[1]?.before, 9)
+    journal.requests[1]!.respond(page([8]))
+    await first
+    assert.equal(journal.missed.value, 1)
+    const second = journal.load(true)
+    assert.equal(journal.requests[2]?.before, 8)
+    journal.requests[2]!.respond(page([7], false))
+    await second
+    assert.equal(journal.missed.value, 0)
+    assert.equal(journal.unreadOverflow.value, overflow)
+
+    const resumed = journal.resume()
+    assert.equal(journal.requests.length, overflow ? 4 : 3)
+    if (overflow) {
+      assert.equal(journal.requests[3]?.before, undefined)
+      journal.requests[3]!.respond(page([10, 9]))
+    }
+    await resumed
+    assert.equal(journal.unreadOverflow.value, false)
+  }
+})
+
+test('a same-stream snapshot preserves a displayed repeat evicted from the refresh buffer', async () => {
+  const journal = setup()
+  const initial = journal.load()
+  const stale = { ...entry(10), count: 2 }
+  journal.requests[0]!.respond({ ...page([]), entries: [stale, entry(9)] })
+  await initial
+  const reload = journal.load()
+  const latest = { ...stale, count: 3, time: '2026-11-06T10:24:03Z' }
+  journal.receive(latest, false)
+  journal.receive(entry(11), false)
+  journal.receive(entry(12), false)
+  journal.requests[1]!.respond({ ...page([]), entries: [stale] })
+  await reload
+  assert.deepEqual(journal.entries.value, [latest])
+
+  const reopened = journal.reconnect(true)
+  const reused = { ...entry(10), message: 'New daemon' }
+  journal.requests[2]!.respond({ ...page([]), entries: [reused] })
+  await reopened
+  assert.deepEqual(journal.entries.value, [reused])
+})

@@ -73,9 +73,19 @@ export function useJournalHistory(
           if (insert || pageIDs.has(entry.id)) updates.push(entry)
         }
       }
+      let snapshot = page.entries
+      if (!more && streamPage !== 'detached' && snapshot.length && entries.value.length) {
+        // A same-stream repeat can outlive its slot in the refresh buffer.
+        const byID = new Map(snapshot.map(row => [row.id, row]))
+        for (const row of entries.value) {
+          const fetched = byID.get(row.id)
+          if (fetched && (row.count ?? 1) > (fetched.count ?? 1)) byID.set(row.id, row)
+        }
+        snapshot = [...byID.values()]
+      }
       const merged = more
         ? appendJournalPage(entries.value, page.entries)
-        : updates.length ? appendJournalPage(updates, page.entries) : page.entries
+        : updates.length ? appendJournalPage(updates, snapshot) : snapshot
       if (pending?.lostLive) {
         // SSE may omit IDs. Never use a retained live row as a history cursor.
         entries.value = merged.slice(0, limit.value)
@@ -87,6 +97,12 @@ export function useJournalHistory(
       }
       liveCapacity = Math.max(limit.value, entries.value.length + limit.value)
       facets.value = page.facets
+      if (more && unread.value.size) {
+        for (const { id } of entries.value) {
+          unread.value.delete(id)
+          if (!unread.value.size) break
+        }
+      }
       if (!more && pending) {
         const reconciledStream = streamPage !== 'ready'
         streamPage = 'ready'
@@ -162,7 +178,7 @@ export function useJournalHistory(
   }
 
   function resume() {
-    if (streamPage !== 'ready' || missed.value || pausedGap || needsRefresh.value) return load()
+    if (streamPage !== 'ready' || missed.value || unreadOverflow.value || pausedGap || needsRefresh.value) return load()
   }
 
   // Return true for genuinely new visible rows so callers can highlight them.

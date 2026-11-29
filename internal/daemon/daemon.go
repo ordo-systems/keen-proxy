@@ -6,6 +6,7 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -19,6 +20,7 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -91,10 +93,20 @@ type Daemon struct {
 	// startupBlocked is protected by mu and closed on first successful activation.
 	startupBlocked chan struct{}
 
-	mu           sync.Mutex // serializes apply and protects runtime state below, except atomic live
-	runCtx       context.Context
-	closed       bool
-	cfg          *model.Config
+	mu     sync.Mutex // serializes apply and protects runtime state below, except atomic live
+	runCtx context.Context
+	closed bool
+	cfg    *model.Config
+	// Revisions for config snapshots and staged feed updates are unique across
+	// the daemon lifetime and must not repeat on restart.
+	revisionEpoch string
+	revisionSeq   uint64
+	// unsaved keeps an applied configuration whose YAML write failed, for
+	// persistence retries without another engine restart.
+	unsaved *model.Config
+	// retiredTags lists removed connection IDs whose tracker history and
+	// rule-set files are dropped once their last flow closes.
+	retiredTags  map[string]bool
 	eng          engine.Engine
 	dns          *dnsfront.Server
 	route        netfilter.TProxyRoute
@@ -149,6 +161,10 @@ type Daemon struct {
 	active  map[string]string
 	health  map[string]*health
 	allDown map[string]bool
+	// Subscription selectors and feed state (see subscriptions.go).
+	subChains []compile.SubscriptionChain
+	subs      map[string]*subState
+	subWake   chan struct{}
 }
 
 // New creates a daemon with default paths and in-memory journals when omitted.
@@ -178,6 +194,8 @@ func New(opt Options) *Daemon {
 	d := &Daemon{
 		domains: domaincache.New(time.Now), domainSlots: make(chan struct{}, 4), domainWake: make(chan struct{}, 1), domainUrgent: make(chan struct{}, 1), opt: opt, log: opt.Log, stats: stats.NewTracker(), journals: opt.Journals,
 		active: map[string]string{}, health: map[string]*health{}, allDown: map[string]bool{},
+		subs: map[string]*subState{}, subWake: make(chan struct{}, 1),
+		revisionEpoch: rand.Text(),
 	}
 	d.tproxyProbe = opt.Firewall.TProxyReadiness
 	d.moduleDiagnostics = opt.Firewall.KernelModuleDiagnostics
@@ -230,6 +248,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if ctx.Err() == nil {
 		go d.runGeoUpdates(ctx)
 		go d.runFailover(ctx)
+		go d.runSubscriptions(ctx)
 		go d.runDomains(ctx)
 		go d.runFilterUpdates(ctx)
 		go d.runDeviceNames(ctx)
@@ -249,6 +268,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		return nil, err
 	}
 	catalog.AutoUpdate(cfg)
+	cfg.Revision = d.nextRevisionLocked()
 	d.started = time.Now()
 	tproxyEnrolled, autoloadErr := d.autoloadKernelModulesLocked(ctx, cfg.Intercept.Mode == model.InterceptTProxy)
 	blocked := d.tproxyPreflight(ctx, cfg, autoloadErr)
@@ -284,10 +304,11 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	}
 	if blocked == nil {
 		if err := activate(ctx, cfg); err != nil {
-			// Unsafe topology or an oversized plan must not leave old jumps
-			// in place, but management remains available for recovery.
+			// A rejected plan must not leave old jumps in place, but
+			// management remains available for recovery.
 			if !errors.Is(err, errProtectionPreflight) &&
 				!errors.Is(err, compile.ErrIngressRuleBudget) &&
+				!errors.Is(err, compile.ErrSubscriptionProfile) &&
 				(!tproxyEnrolled || (!d.planPending && !errors.Is(err, errPolicyRouteAcquisition))) {
 				d.startupTopology = nil
 				return nil, err
@@ -315,6 +336,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		}
 		return d.startupBlocked, nil
 	}
+	d.live.Store(cfg)
 	d.log.Info("keenProxy started", "mode", cfg.Intercept.Mode, "sources", d.plan.SourceCount(), "dns", d.dns.Addr())
 	d.audit("system", "Start keenProxy", "core", "ok",
 		fmt.Sprintf("interception %s, sources %d, DNS %s", cfg.Intercept.Mode, d.plan.SourceCount(), d.dns.Addr()))
@@ -324,13 +346,37 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	return nil, nil
 }
 
-// Apply validates, applies, and persists configuration. Recovery from blocked
-// startup commits only after saving; an already-active daemon can report an
-// applied-but-unsaved change.
+// ErrStaleConfig reports a PUT whose base revision no longer matches the
+// applied configuration, so a draft saved over a background rotation is
+// rejected instead of restoring old server credentials.
+var ErrStaleConfig = errors.New("configuration revision is stale")
+
+// ErrConfigNotSaved means the configuration committed and only its disk write failed.
+var ErrConfigNotSaved = errors.New("configuration applied but not saved")
+
+func (d *Daemon) nextRevisionLocked() string {
+	d.revisionSeq++
+	return d.revisionToken(d.revisionSeq)
+}
+
+func (d *Daemon) revisionToken(seq uint64) string {
+	return d.revisionEpoch + ":" + strconv.FormatUint(seq, 36)
+}
+
+// Apply validates, applies, and persists configuration. A live commit stamps
+// cfg with its new revision, even when an active daemon fails to save it.
+// Recovery from blocked startup commits only after saving.
 func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 	by, from := applyActor(ctx)
 	cfg.Defaults()
 	catalog.AutoUpdate(cfg)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if cfg.Revision != "" && (d.cfg == nil || cfg.Revision != d.cfg.Revision) {
+		d.audit(by, "Configuration rejected", "config", "error", "stale configuration revision"+from)
+		return fmt.Errorf("%w: reload the panel and reapply your edits", ErrStaleConfig)
+	}
+	prepareSubscriptionChanges(d.cfg, cfg)
 	if err := cfg.Validate(); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
@@ -340,8 +386,6 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
 	return d.applyConfigLocked(ctx, cfg, true)
 }
 
@@ -364,6 +408,12 @@ func (d *Daemon) applyAdmissionLocked(ctx context.Context) error {
 func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save bool) error {
 	if err := d.applyAdmissionLocked(ctx); err != nil {
 		return err
+	}
+	if cfg == d.cfg {
+		// Saved recovery can reuse the current config; do not restamp an
+		// already published snapshot in place.
+		candidate := *cfg
+		cfg = &candidate
 	}
 	by, from := applyActor(ctx)
 	if err := d.tproxyPreflight(ctx, cfg, nil); err != nil {
@@ -393,8 +443,12 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		// Rollback must compile from the previous snapshot, not from draft ingress
 		// or a second ARP scan.
 		d.neighbors = neighbors
-		if errors.Is(err, compile.ErrIngressRuleBudget) {
+		if errors.Is(err, compile.ErrIngressRuleBudget) || errors.Is(err, compile.ErrSubscriptionProfile) {
 			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+			return err
+		}
+		if errors.Is(err, engine.ErrRestartDeferred) {
+			// The engine rejected the swap before dependency publication.
 			return err
 		}
 		details := err.Error()
@@ -450,6 +504,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		return err
 	}
 	d.neighborUpdatePending = false
+	var saveErr error
 	if activation != nil {
 		err := d.applyAdmissionLocked(ctx)
 		if err == nil && save {
@@ -462,14 +517,30 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 			return err
 		}
 		d.commitMemoryLimit(cfg)
-		d.live.Store(cfg)
+	} else if save {
+		saveErr = d.persistConfig(cfg, false)
+	}
+	d.unsaved = nil
+	if saveErr != nil {
+		d.unsaved = cfg
+	}
+	cfg.Revision = d.nextRevisionLocked()
+	d.syncSubscriptionSourcesLocked(prev, cfg)
+	d.trackRemovedConnectionsLocked(prev, cfg)
+	d.live.Store(cfg)
+	if activation != nil {
 		d.startupBlocked = nil
 		close(activation)
-	} else if save {
-		if err := d.persistConfig(cfg, false); err != nil {
-			d.audit(by, "Configuration applied but not saved", "config", "warn", err.Error()+from)
-			return fmt.Errorf("configuration applied but not saved: %w", err)
-		}
+	}
+	if prev == nil || !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP) {
+		// New or re-enabled databases download without waiting for the next check.
+		d.wakeGeo()
+	}
+	d.wakeSubs()
+	go d.refreshConnCountries(context.Background())
+	if saveErr != nil {
+		d.audit(by, "Configuration applied but not saved", "config", "warn", saveErr.Error()+from)
+		return fmt.Errorf("%w: %w", ErrConfigNotSaved, saveErr)
 	}
 	action := "Apply configuration"
 	if save {
@@ -483,11 +554,6 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		core = "core restarted"
 	}
 	d.audit(by, action, "config", "ok", changes+"; "+core+from)
-	if prev == nil || !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP) {
-		// New or re-enabled databases download without waiting for the next check.
-		d.wakeGeo()
-	}
-	go d.refreshConnCountries(context.Background())
 	return nil
 }
 
@@ -663,44 +729,48 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		return err
 	}
 	prev := d.cfg
-	// A new attempt may change the old plan's dependencies before it reaches iptables.
-	d.planPending = false
-	if err := d.stageMemoryLimit(cfg); err != nil {
-		return err
-	}
+	prepared := false
 	applied := false
 	defer func() {
-		if !applied {
+		if prepared && !applied {
 			debug.SetMemoryLimit(d.memoryActive)
 		}
 	}()
-	d.resetDomainGeneration()
-	if prev != nil && (d.rollbackPending != nil || !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP)) {
-		d.reloadGeoLocked(cfg)
+	prepare := func() error {
+		if err := d.stageMemoryLimit(cfg); err != nil {
+			return err
+		}
+		prepared = true
+		// Publishing can change the old plan's dependencies before iptables.
+		d.planPending = false
+		d.resetDomainGeneration()
+		if prev != nil && (d.rollbackPending != nil || !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP)) {
+			d.reloadGeoLocked(cfg)
+		}
+		d.cfg = cfg
+		d.coreRestarted = false
+		return d.publishCompiledLocked(out)
 	}
-	d.cfg = cfg
-	if d.startupBlocked == nil {
-		d.live.Store(cfg)
-	}
-	d.coreRestarted = false
-	if err := d.publishCompiledLocked(out); err != nil {
-		d.dependenciesPending = true
-		return err
-	}
-	if restarted, err := d.eng.Apply(out.SingBox); err != nil {
-		d.dependenciesPending = true
+	coreCtx := engine.WithPostStartHook(ctx, d.reselectWith)
+	if restarted, err := d.eng.ApplyPrepared(coreCtx, out.SingBox, prepare); err != nil {
+		if prepared {
+			d.dependenciesPending = true
+		}
 		return err
 	} else if restarted && prev != nil && d.startupBlocked == nil {
 		d.coreRestarted = true
 		d.log.Info("sing-box core restarted with new configuration")
+	} else if !restarted {
+		// A manual pick may change even when the compiled bytes do not.
+		d.reselectLocked()
 	}
 	d.dependenciesPending = false
-	d.reselectLocked()
 	d.filters.Configure(cfg.Filters)
 
 	if d.dns == nil || prev == nil || d.rollbackPending != nil ||
 		(len(prev.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
-		dnsFrontendChanged(prev.DNS, cfg.DNS) || dnsGroupsChanged(prev.Groups, cfg.Groups) {
+		dnsFrontendChanged(prev.DNS, cfg.DNS) || dnsGroupsChanged(prev.Groups, cfg.Groups) ||
+		(cfg.DNS.Route == "connection" && dnsOutboundPrefix(prev, cfg.DNS.Connection) != dnsOutboundPrefix(cfg, cfg.DNS.Connection)) {
 		if d.dns != nil {
 			d.dns.Close()
 			d.dns = nil
@@ -747,6 +817,12 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	}
 	applied = true
 	return nil
+}
+
+// Every core start, including recovery and watchdog updates, must seed runtime
+// selections before admitting traffic. The caller holds d.mu.
+func (d *Daemon) applyCoreLocked(ctx context.Context, raw []byte) (bool, error) {
+	return d.eng.ApplyCtx(engine.WithPostStartHook(ctx, d.reselectWith), raw)
 }
 
 // dnsFrontendChanged ignores the firewall-only source exemptions.
@@ -821,7 +897,7 @@ func (d *Daemon) restoreInactiveLocked(cfg *model.Config) {
 		d.reloadGeoLocked(cfg)
 	}
 	d.cfg = cfg
-	d.chains, d.serverHosts = nil, nil
+	d.chains, d.subChains, d.serverHosts = nil, nil, nil
 	d.reselectLocked()
 	d.filters.Configure(cfg.Filters)
 	d.resetDomainGeneration()
@@ -854,7 +930,7 @@ func (d *Daemon) startDNS() error {
 		}
 	}
 	m := lists.New(blocks)
-	cfg := d.dnsConfig(d.cfg.DNS)
+	cfg := d.dnsConfig(d.cfg.DNS, d.cfg)
 	cfg.IPv4Only = len(d.cfg.LAN.AdditionalInterfaces) != 0
 	cfg.Observe = d.observeDomain
 	cfg.DropAAAA = true
@@ -932,11 +1008,10 @@ func (d *Daemon) watch(ctx context.Context) {
 		}
 		// Client addresses live in watched rule-set files, so sing-box can
 		// pick up changes without restarting.
-		if restarted, err := d.eng.Apply(out.SingBox); err != nil {
+		if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
 			d.log.Error("restart sing-box", "err", err)
 		} else if restarted {
 			d.log.Warn("sing-box configuration changed after address updates, core restarted")
-			d.reselectLocked()
 		}
 		d.plan = out.Plan
 		if !d.planPending {
@@ -1007,7 +1082,7 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 		d.discardUnsafePlanLocked(ctx)
 		return netfilter.Topology{}, false
 	}
-	if restarted, err := d.eng.Apply(out.SingBox); err != nil {
+	if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
 		d.neighbors = previousNeighbors
 		d.dependenciesPending = true
 		d.log.Error("restart sing-box after topology change", "err", err)
@@ -1015,7 +1090,6 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 		return netfilter.Topology{}, false
 	} else if restarted {
 		d.log.Warn("sing-box configuration changed after topology update, core restarted")
-		d.reselectLocked()
 	}
 	d.dependenciesPending = false
 	d.plan = out.Plan
@@ -1086,6 +1160,8 @@ func (d *Daemon) publishCompiledLocked(out compile.Output) error {
 	}
 	d.serverHosts = out.ServerHosts
 	d.chains = out.Failover
+	d.subChains = out.Subscriptions
+	d.pruneClientClassFiles(out.RuleSets)
 	return nil
 }
 
@@ -1144,14 +1220,16 @@ func (d *Daemon) NoTokenFrom() []netip.Prefix {
 	return nil
 }
 
-// Config returns a deep copy of the current configuration.
+// Config returns a deep copy of the current configuration and its revision.
 func (d *Daemon) Config() *model.Config {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.cfg == nil {
 		return nil
 	}
-	return d.cfg.Clone()
+	clone := d.cfg.Clone()
+	clone.Revision = d.cfg.Revision
+	return clone
 }
 
 // Status summarizes daemon, engine, interception, and connection health for the API.
@@ -1174,6 +1252,13 @@ type Status struct {
 	Failover map[string]FailoverInfo `json:"failover"`
 	// Health maps connection IDs to their latest probe results.
 	Health map[string]ConnHealth `json:"health"`
+	// Subscriptions maps subscription IDs to feed state and runtime selection.
+	Subscriptions map[string]SubscriptionInfo `json:"subscriptions,omitempty"`
+	// ConfigRevision identifies the applied snapshot that owns the feed status.
+	ConfigRevision string `json:"config_revision,omitempty"`
+	// SavePending marks a live configuration whose YAML write failed and is
+	// being retried; a restart before it succeeds would restore older state.
+	SavePending bool `json:"save_pending,omitempty"`
 }
 
 // Status snapshots runtime health under d.mu and checks active firewall entry jumps.
@@ -1203,9 +1288,12 @@ func (d *Daemon) Status(ctx context.Context) Status {
 		st.DNS = d.dns.Addr()
 	}
 	st.Firewall = d.planOn && !d.planPending && !d.planDetachPending && !d.dependenciesPending && d.opt.Firewall.Healthy(ctx, d.plan)
+	st.SavePending = d.unsaved != nil
+	st.ConfigRevision = d.cfg.Revision
 	st.GeoIP = d.geoInfoLocked()
 	st.ConnCountries = d.geo.conns
 	st.Failover, st.Health = d.failoverInfoLocked()
+	st.Subscriptions = d.subscriptionInfoLocked()
 	return st
 }
 

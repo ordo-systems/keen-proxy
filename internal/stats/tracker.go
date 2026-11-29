@@ -323,6 +323,31 @@ func (t *Tracker) Snapshot(withSeries bool) Snapshot {
 	return snap
 }
 
+// Idle reports whether the running core has any tracked flows.
+func (t *Tracker) Idle() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return len(t.active) == 0
+}
+
+// Retire drops history and host records for a tag once its last flow closes,
+// so credential rotations do not grow tracker memory without bound. It
+// reports whether retirement is complete, including tags that never had flows.
+func (t *Tracker) Retire(tag string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.outs[tag] == nil {
+		return true
+	}
+	for c := range t.active {
+		if c.out.tag == tag {
+			return false
+		}
+	}
+	delete(t.outs, tag)
+	return true
+}
+
 // Hosts returns the busiest filtered hosts for one outbound and the number of
 // hosts matching the query before the limit, so callers can tell whether more exist.
 func (t *Tracker) Hosts(tag, query string, limit int) (list []Host, total int) {

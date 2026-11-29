@@ -111,7 +111,7 @@ func (d *Daemon) runFailover(ctx context.Context) {
 func probeMembers(cfg *model.Config) []string {
 	ids := make([]string, 0, len(cfg.Connections))
 	for _, c := range cfg.Connections {
-		if !c.Disabled {
+		if !c.Disabled && !cfg.FeedDisabled(c.Subscription) {
 			ids = append(ids, c.ID)
 		}
 	}
@@ -122,7 +122,7 @@ func connectionEnabled(cfg *model.Config, id string) bool {
 	if cfg != nil {
 		for _, cn := range cfg.Connections {
 			if cn.ID == id {
-				return !cn.Disabled
+				return !cn.Disabled && !cfg.FeedDisabled(cn.Subscription)
 			}
 		}
 	}
@@ -267,11 +267,19 @@ func (d *Daemon) switchLocked(now time.Time) {
 				fmt.Sprintf("«%s» available again for %s — traffic via it instead of «%s»", d.connName(next), roundDur(now.Sub(d.health[next].since)), d.connName(cur)))
 		}
 	}
+	d.switchSubscriptionsLocked(now)
 }
 
 // reselectLocked restores selections after engine restarts, which reset to the
 // first enabled member, and discards state for removed chains. Requires d.mu.
 func (d *Daemon) reselectLocked() {
+	d.reselectWith(d.eng.Select)
+}
+
+// reselectWith is reselectLocked with an explicit selector switch, so the
+// engine can seed selections through a post-start hook while its own mutex is
+// held and Select would deadlock. Requires d.mu.
+func (d *Daemon) reselectWith(sel func(group, tag string) bool) {
 	keep := map[string]bool{}
 	for _, fc := range d.chains {
 		keep[fc.ID] = true
@@ -280,10 +288,28 @@ func (d *Daemon) reselectLocked() {
 			cur = fc.Chain[0]
 			delete(d.allDown, fc.ID)
 		}
-		if cur != fc.Chain[0] && !d.eng.Select(fc.Tag, cur) {
+		if cur != fc.Chain[0] && !sel(fc.Tag, cur) {
 			cur = fc.Chain[0]
 		}
 		d.active[fc.ID] = cur
+	}
+	for _, sc := range d.subChains {
+		keep[sc.ID] = true
+		cur := d.active[sc.ID]
+		if sc.Mode == model.SubscriptionManual {
+			// Manual selection applies immediately, without an engine restart.
+			cur = sc.DefaultMember()
+		} else if index(sc.Members, cur) < 0 {
+			cur = sc.Members[0]
+		}
+		// Select even when cur is the compiled default: after a runtime switch
+		// to another member the engine keeps that selection across an Apply
+		// with identical bytes, so skipping Select here would leave the live
+		// selector on the old server while status reports the new one.
+		if !sel(sc.Tag, cur) {
+			cur = sc.Members[0]
+		}
+		d.active[sc.ID] = cur
 	}
 	for id := range d.active {
 		if !keep[id] {
@@ -293,7 +319,7 @@ func (d *Daemon) reselectLocked() {
 	}
 	members := map[string]bool{}
 	for _, cn := range d.cfg.Connections {
-		if !cn.Disabled {
+		if !cn.Disabled && !d.cfg.FeedDisabled(cn.Subscription) {
 			members[cn.ID] = true
 		}
 	}

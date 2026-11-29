@@ -29,6 +29,7 @@ import { api } from '../api'
 import { useStats } from '../useStats'
 import { ago, bits, bytes, duration, mbit } from '../format'
 import { mask, protocolOf, serverOf } from '../conn'
+import { removeConnection } from '../connectionDraft'
 import { boundRouterInterface } from '../routerInterface'
 import { countryName, flag } from '../countries'
 import type { Connection } from '../types'
@@ -44,7 +45,8 @@ const dialog = useDialog()
 const message = useMessage()
 const { t, locale } = useI18n()
 const cfg = computed(() => store.state.config!)
-const list = computed(() => cfg.value.connections!)
+// Subscription members are managed on the Subscriptions screen.
+const list = computed(() => cfg.value.connections!.filter((c) => !c.subscription))
 const { snap, byTag } = useStats(3000, true)
 
 const tab = ref(list.value[0]?.id ?? 'direct')
@@ -374,7 +376,7 @@ function remove() {
     positiveText: t('common.delete'),
     negativeText: t('common.cancel'),
     onPositiveClick: () => {
-      list.value.splice(list.value.indexOf(c), 1)
+      removeConnection(cfg.value.connections!, c.id)
     },
   })
 }

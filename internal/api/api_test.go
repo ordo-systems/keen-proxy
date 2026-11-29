@@ -24,12 +24,15 @@ import (
 )
 
 type fakeDaemon struct {
-	cfg        *model.Config
-	applied    *model.Config
-	applyCalls int
-	failErr    error
-	journals   journal.Set
-	limits     []int
+	cfg             *model.Config
+	applied         *model.Config
+	applyCalls      int
+	failErr         error
+	afterApply      func(*model.Config) error
+	journals        journal.Set
+	limits          []int
+	pendingApply    string
+	pendingRevision string
 }
 
 func (f *fakeDaemon) Journal(k journal.Kind) *journal.Journal { return f.journals[k] }
@@ -46,9 +49,30 @@ func (f *fakeDaemon) Apply(_ context.Context, c *model.Config) error {
 		return err
 	}
 	f.applied, f.cfg = c, c
+	if f.afterApply != nil {
+		return f.afterApply(c)
+	}
 	return nil
 }
 func (f *fakeDaemon) Status(context.Context) daemon.Status { return daemon.Status{Mode: "redirect"} }
+func (f *fakeDaemon) RefreshSubscription(_ context.Context, id string) error {
+	if f.cfg.SubscriptionByID(id) == nil {
+		return errors.New("unknown subscription")
+	}
+	return nil
+}
+func (f *fakeDaemon) ApplyPendingSubscription(_ context.Context, id, configRevision, pendingRevision string) error {
+	if configRevision == "" || configRevision != f.cfg.Revision {
+		return daemon.ErrStaleRevision
+	}
+	if f.cfg.SubscriptionByID(id) == nil {
+		return errors.New("unknown subscription")
+	}
+	if id != f.pendingApply || pendingRevision == "" || pendingRevision != f.pendingRevision {
+		return daemon.ErrStaleRevision
+	}
+	return nil
+}
 func (f *fakeDaemon) Devices() []daemon.Device {
 	return []daemon.Device{{MAC: "aa:bb:cc:dd:ee:ff", IP: "192.168.7.10"}}
 }
@@ -71,6 +95,9 @@ func do(t *testing.T, h http.Handler, method, path, body, token, remote string) 
 	t.Helper()
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	r.RemoteAddr = remote
+	if body != "" {
+		r.Header.Set("Content-Type", "application/json")
+	}
 	if token != "" {
 		r.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -192,6 +219,57 @@ func TestPutConfig(t *testing.T) {
 	}
 }
 
+func TestPutConfigOpaqueRevision(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	body := `{"revision":"boot-4:2","groups":[{"name":"g","target":"direct","entries":["example.com"]}]}`
+	w := do(t, h, http.MethodPut, "/api/config", body, "secret", lan)
+	if w.Code != http.StatusOK || d.applied == nil || d.applied.Revision != "boot-4:2" {
+		t.Fatalf("PUT did not forward the exact revision: %d %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal("PUT response contains secrets and must not be stored")
+	}
+	read := do(t, h, http.MethodGet, "/api/config", "", "secret", lan)
+	if read.Code != http.StatusOK || read.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("config GET must not be stored: %d %q", read.Code, read.Header().Get("Cache-Control"))
+	}
+	var version struct {
+		Revision string `json:"revision"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &version); err != nil || version.Revision != "boot-4:2" {
+		t.Fatalf("PUT response did not carry the opaque revision: %s", w.Body.String())
+	}
+	d.failErr = daemon.ErrStaleConfig
+	w = do(t, h, http.MethodPut, "/api/config", body, "secret", lan)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("stale PUT: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPutConfigReturnsCommittedConfigWhileSavePending(t *testing.T) {
+	s, d := newServer()
+	d.cfg.Revision = "boot-4:2"
+	d.afterApply = func(cfg *model.Config) error {
+		cfg.Revision = "boot-4:3"
+		cfg.Groups[0].Entries[0] = "canonical.example"
+		return errors.Join(daemon.ErrConfigNotSaved, errors.New("read-only file system"))
+	}
+
+	body := `{"revision":"boot-4:2","groups":[{"name":"g","target":"direct","entries":["example.com"]}]}`
+	w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "secret", lan)
+	if w.Code != http.StatusOK {
+		t.Fatalf("live configuration with failed save: %d %s", w.Code, w.Body)
+	}
+	var cfg model.Config
+	if err := json.Unmarshal(w.Body.Bytes(), &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Revision != "boot-4:3" || len(cfg.Groups) != 1 || !slices.Equal(cfg.Groups[0].Entries, []string{"canonical.example"}) {
+		t.Fatalf("PUT did not return the canonical committed configuration: %s", w.Body)
+	}
+}
+
 func TestConfigRequestJSON(t *testing.T) {
 	routes := []struct {
 		method, path string
@@ -209,7 +287,7 @@ func TestConfigRequestJSON(t *testing.T) {
 		{"unknown field", `{"unknown":1}`, false},
 		{"second JSON value", "{}\n{}", false},
 		{"invalid suffix", "{} x", false},
-		{"oversize whitespace", "{}" + strings.Repeat(" ", maxConfigJSONBytes-1), false},
+		{"oversize whitespace", "{}" + strings.Repeat(" ", daemon.MaxConfigJSONBytes-1), false},
 		{"empty object", " \t{}\r\n", true},
 		{"configuration", `{"groups":[{"name":"g","target":"direct","entries":["example.com"]}]}`, true},
 	}

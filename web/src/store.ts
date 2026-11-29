@@ -1,5 +1,6 @@
 import { computed, reactive, ref, toRaw } from 'vue'
 import { api } from './api'
+import { ApiError } from './apiError'
 import { dnsUpstreamsIncomplete } from './dnsSettings'
 import { t } from './i18n'
 import type { Client, Config, Device, Status } from './types'
@@ -17,6 +18,8 @@ const state = reactive({
 let statusRequest = 0
 let statusSettled = 0
 let devicesRequest = 0
+let pendingConfig: Promise<void> | undefined
+let configGeneration = 0
 let pendingApply: Promise<void> | undefined
 let draftSession = 0
 
@@ -61,6 +64,7 @@ export const session = reactive({ trusted: false, network: '', ip: '' })
 // would make an untouched older config differ from the saved baseline.
 export function normalize(c: Config): Config {
   c.connections ??= []
+  c.subscriptions ??= []
   c.groups ??= []
   c.networks ??= []
   c.clients ??= []
@@ -80,6 +84,68 @@ export function normalize(c: Config): Config {
   return c
 }
 
+// Serialize config reads because opaque revisions can establish equality, not
+// order. Polls share outstanding work; an explicit load gets a fresh read.
+function readConfig(load: boolean): Promise<void> {
+  if (!load && pendingConfig) return pendingConfig
+  const sessionAtRead = draftSession
+  const generation = configGeneration
+  const current = () => sessionAtRead === draftSession && generation === configGeneration
+  const read = async () => {
+    if (!current()) return
+    let result: Config
+    try {
+      result = await api.config()
+    } catch (e) {
+      if (current()) throw e
+      return
+    }
+    if (!current()) return
+    if (!load && result.revision !== undefined && result.revision === store.applied.value?.revision) return
+    const cfg = normalize(result)
+    const saved = JSON.stringify(cfg)
+    if (!load && saved === state.saved) return
+    // A dirty draft keeps its own base: only a successful Apply can rebase it.
+    if (!store.dirty.value) state.config = cfg
+    state.saved = saved
+    if (load) {
+      state.error = ''
+      authed.value = true
+      void store.refreshStatus().catch(() => {}) // refreshStatus exposes the warning.
+      void store.refreshDevices().catch(() => {})
+    }
+  }
+  // Do not sample config while a PUT is in flight. Its reply describes that
+  // particular commit, not necessarily the latest config a GET can observe.
+  const after = pendingConfig ?? pendingApply
+  const pending = (after ? after.then(read, read) : read()).finally(() => {
+    if (pendingConfig === pending) pendingConfig = undefined
+  })
+  return pendingConfig = pending
+}
+
+// Keep the canonical fields unless the user edited them after send. If both
+// sides changed a field differently, leave the whole draft on its old token.
+function rebaseDraft(draft: Config, sent: Config, canonical: Config) {
+  const keys = new Set([...Object.keys(sent), ...Object.keys(canonical)] as (keyof Config)[])
+  const adopt: (keyof Config)[] = []
+  for (const key of keys) {
+    if (key === 'revision') continue
+    const base = JSON.stringify(sent[key])
+    const saved = JSON.stringify(canonical[key])
+    if (saved === base) continue
+    const edited = JSON.stringify(draft[key])
+    if (edited === base) adopt.push(key)
+    else if (edited !== saved) return
+  }
+  for (const key of adopt) {
+    if (Object.hasOwn(canonical, key)) Reflect.set(draft, key, canonical[key])
+    else Reflect.deleteProperty(draft, key)
+  }
+  if (canonical.revision === undefined) delete draft.revision
+  else draft.revision = canonical.revision
+}
+
 // Owns the editable draft, last saved snapshot, and daemon status.
 export const store = {
   state,
@@ -88,27 +154,34 @@ export const store = {
   invalidDNSUpstreams,
 
   // Replace only the draft; the saved snapshot remains the dirty-state baseline.
-  setDraft(c:Config){state.config=normalize(c);state.error=''},
-
-  // Explicit logout discards the draft and invalidates pending configuration replies.
-  resetDraft() {
-    draftSession++
-    state.config = null
-    state.saved = ''
+  setDraft(c: Config) {
+    if (state.applying) return
+    // Backup previews may omit the runtime token; staging one is still an edit
+    // to the current draft, not permission to overwrite a newer saved config.
+    const revision = state.config?.revision
+    if (revision !== undefined) c.revision = revision
+    state.config = normalize(c)
     state.error = ''
   },
 
-  async load() {
-    const sessionAtLoad = draftSession
-    const cfg = normalize(await api.config())
-    if (sessionAtLoad !== draftSession) return
-    // A session renewal can follow a successful Apply with newer edits in memory.
-    if (!this.dirty.value) state.config = cfg
-    state.saved = JSON.stringify(cfg)
+  // Explicit logout clears private snapshots and invalidates their pending replies.
+  resetDraft() {
+    draftSession++
+    pendingConfig = undefined
+    pendingApply = undefined
+    devicesRequest++
+    statusSettled = ++statusRequest
+    state.applying = false
+    state.config = null
+    state.saved = ''
     state.error = ''
-    authed.value = true
-    void this.refreshStatus().catch(() => {}) // refreshStatus exposes the warning.
-    void this.refreshDevices().catch(() => {})
+    state.status = null
+    state.statusError = ''
+    state.devices = []
+  },
+
+  load() {
+    return readConfig(true)
   },
 
   async loadSession(open = false) {
@@ -146,25 +219,38 @@ export const store = {
     state.devices = devices
   },
 
+  // Pull background commits (for example feed materialization) into the panel.
+  syncConfig() {
+    return readConfig(false)
+  },
+
   // Advance the saved baseline on success, without overwriting edits made after send.
   apply(): Promise<void> {
     if (pendingApply) return pendingApply
     if (!state.config || state.applying) return Promise.resolve()
     if (invalidDNSUpstreams.value) return Promise.reject(new Error(t('settings.dnsUpstreamsRequired')))
     const sent = JSON.stringify(state.config)
+    const snapshot = JSON.parse(sent) as Config
     const sentClients = state.config.clients ? [...state.config.clients] : []
     // Compare ingress with the pre-Apply baseline, not with newer draft edits.
     const previousLAN = state.saved ? (JSON.parse(state.saved) as Config).lan : undefined
     const sessionAtApply = draftSession
+    // A read started before this write cannot establish a post-Apply baseline.
+    configGeneration++
+    pendingConfig = undefined
     state.applying = true
     state.error = ''
     // Send the same snapshot we use to check for edits when the response arrives.
-    pendingApply = api.saveConfig(JSON.parse(sent) as Config).then((result) => {
+    pendingApply = api.saveConfig(snapshot).then((result) => {
       if (sessionAtApply !== draftSession) return
       const cfg = normalize(result)
       const unchanged = JSON.stringify(state.config) === sent
       state.saved = JSON.stringify(cfg)
-      if (unchanged) state.config = cfg
+      if (unchanged) {
+        state.config = cfg
+      } else if (state.config) {
+        rebaseDraft(state.config, snapshot, cfg)
+      }
       // Rows included in this successful save are configured devices now.
       for (const client of sentClients) markConfiguredClient(client)
       if (!previousLAN || !sameIngress(previousLAN, cfg.lan)) {
@@ -172,9 +258,12 @@ export const store = {
       }
       void this.refreshStatus().catch(() => {}) // A failed refresh is not a failed save.
     }).catch((e) => {
-      if (sessionAtApply === draftSession) state.error = (e as Error).message
+      if (sessionAtApply === draftSession) {
+        state.error = e instanceof ApiError && e.status === 409 ? t('settings.staleConfig') : (e as Error).message
+      }
       throw e
     }).finally(() => {
+      if (sessionAtApply !== draftSession) return
       pendingApply = undefined
       state.applying = false
     })
@@ -183,15 +272,17 @@ export const store = {
 
   // Restore a fresh copy of the last saved configuration.
   discard() {
+    if (state.applying) return
     if (state.saved) state.config = JSON.parse(state.saved)
     state.error = ''
   },
 }
 
-// Route choices include configured connections and built-in actions.
+// Route choices include configured connections, subscriptions, and built-in actions.
 export const targets = computed(() => {
-  const conns = (state.config?.connections ?? []).map((c) => ({ label: c.name || c.id, value: c.id }))
-  return [...conns, { label: t('target.direct'), value: 'direct' }, { label: t('target.block'), value: 'block' }]
+  const conns = (state.config?.connections ?? []).filter((c) => !c.subscription).map((c) => ({ label: c.name || c.id, value: c.id }))
+  const subs = (state.config?.subscriptions ?? []).map((s) => ({ label: s.name || s.id, value: s.id }))
+  return [...conns, ...subs, { label: t('target.direct'), value: 'direct' }, { label: t('target.block'), value: 'block' }]
 })
 
 // Resolve built-in and configured targets, preserving unknown IDs for display.
@@ -200,23 +291,35 @@ export function targetLabel(id: string | undefined): string {
   if (id === 'direct') return t('target.direct')
   if (id === 'block') return t('target.block')
   const c = state.config?.connections?.find((x) => x.id === id)
-  return c ? c.name || c.id : id
+  if (c) return c.name || c.id
+  const s = state.config?.subscriptions?.find((x) => x.id === id)
+  return s ? s.name || s.id : id
 }
 
 function connectionChoice(id: string, name: string, disabled: boolean) {
   return { value: id, label: disabled ? t('groups.disabledChoice', { name }) : name }
 }
 
-// New choices exclude disabled profiles. The current reference stays visible and labeled.
+// New choices exclude disabled profiles and subscription members, which are
+// managed on the Subscriptions screen. The current reference stays visible.
 export function selectableConnections(current?: string | null) {
   return (state.config?.connections ?? [])
+    .filter((connection) => !connection.subscription || connection.id === current)
     .filter((connection) => !connection.disabled || connection.id === current)
     .map((connection) => connectionChoice(connection.id, connection.name || connection.id, !!connection.disabled))
+}
+
+// Subscription choices for routing targets; disabled feeds stay visible when referenced.
+export function selectableSubscriptions(current?: string | null) {
+  return (state.config?.subscriptions ?? [])
+    .filter((sub) => !sub.disabled || sub.id === current)
+    .map((sub) => connectionChoice(sub.id, sub.name || sub.id, !!sub.disabled))
 }
 
 export function selectableTargets(current?: string | null) {
   return [
     ...selectableConnections(current),
+    ...selectableSubscriptions(current),
     { label: t('target.direct'), value: 'direct' },
     { label: t('target.block'), value: 'block' },
   ]

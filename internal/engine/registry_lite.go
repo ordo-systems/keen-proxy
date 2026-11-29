@@ -18,7 +18,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/block"
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/group"
-	"github.com/sagernet/sing-box/protocol/redirect"
 	"github.com/sagernet/sing-box/protocol/shadowsocks"
 	"github.com/sagernet/sing-box/protocol/socks"
 	"github.com/sagernet/sing-box/protocol/trojan"
@@ -39,12 +38,12 @@ const BuildVariant = "lite"
 // back to HTTP/2. Other protocol types are rejected as unknown.
 func Context(ctx context.Context) context.Context {
 	in := inbound.NewRegistry()
-	redirect.RegisterRedirect(in)
-	redirect.RegisterTProxy(in)
+	registerGatedInbounds(in)
 	direct.RegisterInbound(in)
 
 	out := outbound.NewRegistry()
 	direct.RegisterOutbound(out)
+	registerSubscriptionEgress(out)
 	block.RegisterOutbound(out)
 	group.RegisterSelector(out)
 	group.RegisterURLTest(out)

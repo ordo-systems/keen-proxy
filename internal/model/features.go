@@ -77,7 +77,7 @@ func (c *Config) validateFeatures(add func(string, ...any)) {
 	}
 	if d.Route == "connection" {
 		// Routing containers may hide a direct exit under a non-reserved tag.
-		for _, id := range c.Chain(d.Connection) {
+		for _, id := range c.dnsChainIDs(d.Connection) {
 			for _, cn := range c.Connections {
 				if cn.ID != id || cn.Type != ConnSingBox {
 					continue
@@ -94,17 +94,20 @@ func (c *Config) validateFeatures(add func(string, ...any)) {
 			}
 		}
 
-		found := false
+		found := c.subscriptionTarget(d.Connection)
 		for _, cn := range c.Connections {
 			if cn.ID == d.Connection {
 				found = true
+				if cn.Subscription != "" {
+					add("dns.connection: subscription member %q is managed by its feed; target the subscription instead", d.Connection)
+				}
 			}
 		}
 		if !found {
 			add("dns.connection: unknown connection %q", d.Connection)
 		}
 		if d.Failure != "direct" {
-			for _, id := range c.Chain(d.Connection) {
+			for _, id := range c.dnsChainIDs(d.Connection) {
 				if id == TargetDirect {
 					add("dns: strict forbids direct in the connection chain")
 				}

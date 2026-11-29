@@ -99,3 +99,27 @@ func TestHostsTotalCountsFilteredMatchesBeforeLimit(t *testing.T) {
 		t.Fatalf("all: total %d, %d rows", total, len(all))
 	}
 }
+
+func TestRetireDropsIdleHistoryOnly(t *testing.T) {
+	tr := NewTracker()
+	meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.9"), 443)}
+	a, b := net.Pipe()
+	defer b.Close()
+	c := tr.RoutedConnection(context.Background(), a, meta, nil, fakeOut{tag: "rotated"})
+	tr.sample(time.Now())
+	if tr.Retire("rotated") {
+		t.Error("a tag with live flows must not retire")
+	}
+	c.Close()
+	if !tr.Retire("rotated") {
+		t.Error("idle retired tag must be dropped")
+	}
+	if !tr.Retire("rotated") || !tr.Retire("never-used") {
+		t.Error("already absent tags must report completed retirement")
+	}
+	for _, o := range tr.Snapshot(false).Outbounds {
+		if o.Tag == "rotated" {
+			t.Error("retired tag still present in the snapshot")
+		}
+	}
+}

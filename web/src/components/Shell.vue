@@ -64,6 +64,7 @@ const secondary = computed(() =>
     : route.path.startsWith('/network')
       ? [
           { to: '/network/connections', label: t('nav.connections') },
+          { to: '/network/subscriptions', label: t('nav.subscriptions') },
           { to: '/network/clients', label: t('nav.clients') },
         ]
       : [],
@@ -112,7 +113,12 @@ watch(
 let timer: ReturnType<typeof setInterval> | undefined
 onMounted(() => {
   timer = setInterval(() => {
-    if (authed.value && !bare.value) void store.refreshStatus().catch(() => {})
+    if (authed.value && !bare.value) {
+      void store.refreshStatus().catch(() => {})
+      // Adopt background configuration changes (feed materialization) so the
+      // Subscriptions table does not stay empty after a successful refresh.
+      if (!store.state.applying) void store.syncConfig().catch(() => {})
+    }
   }, 5000)
 })
 onUnmounted(() => clearInterval(timer))
@@ -218,6 +224,9 @@ async function logout() {
       <template v-else>
         <NAlert v-if="ready && store.state.statusError" class="status-warning" type="warning" role="status">
           {{ t('shell.statusRefreshFailed') }} {{ store.state.statusError }}
+        </NAlert>
+        <NAlert v-if="ready && store.state.status?.save_pending" class="status-warning" type="warning" role="status">
+          {{ t('settings.savePending') }}
         </NAlert>
         <NSpin :show="!ready">
           <router-view v-if="ready" />

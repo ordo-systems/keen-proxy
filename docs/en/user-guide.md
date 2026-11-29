@@ -144,11 +144,48 @@ For a link listing several IP addresses on the same port, import selects the fir
 
 When certificate verification is enabled, `custom_sni` must match the exported `hostname` (case and a trailing dot are ignored). The native TLS schema cannot transmit one SNI while verifying a different hostname; such profiles are rejected rather than authenticating the wrong identity. This does not automatically disable verification.
 
+### Subscriptions { #subscriptions }
+
+Open **Network → Subscriptions** to add a provider feed instead of pasting individual links. A subscription URL may return a base64-encoded link list, a plain link list, or sing-box JSON outbounds; Clash YAML is not supported. JSON feeds are decoded as proxy profiles only: an explicit type and field allowlist accepts common proxy protocols and drops everything else, so a feed cannot configure engine internals or launch local processes. **Preview** downloads the feed, validates it against the running build, and lists its servers without changing the configuration. Saving the subscription updates the shared draft; **Apply** activates it and the daemon downloads the servers.
+
+Each parsed server becomes a regular connection marked with its subscription. Routing groups, networks, devices, and the DNS tunnel target the subscription ID as a whole; the member list is managed on the subscription screen, where individual servers can be disabled. Members cannot carry their own fallback and cannot be referenced directly by rules, device/network full-mode targets, or the DNS tunnel — target the subscription instead. Device and network full-mode pickers offer subscriptions alongside standalone connections.
+
+Server selection has two modes:
+
+- **Automatic** routes new connections through the member with the best probe latency. A switch requires a clear improvement (roughly twice as fast, at least 50 ms), so close servers do not flap. When the active member fails beyond the failover `down_after`, traffic moves to the best responsive member.
+- **Manual** routes through the selected server only. Changing the selection switches the exit at runtime without restarting the core. If the selected server is disabled or disappears without an unambiguous match, traffic stays blocked until you choose a server. The subscription does not switch to automatic mode.
+
+With auto-update enabled, feeds are fetched periodically (`refresh_interval`, default 600 s) and when every member of an in-use subscription stays down. For an enabled feed, the first download after adding or changing the URL and the panel **Refresh** button work even with `auto_update: false`. Changing the URL removes the old servers and invalidates their pending downloads and lists. The subscription blocks until a usable list from the new source is applied.
+
+Changes that require a restart wait for an idle window. The old core pauses new admissions and accounts for connections already accepted before the final check. If it cannot finish that check safely, it resumes admission without changing the active configuration or firewall. Failed health probes never exempt live connections from the check. **Refresh** does not force a restart. **Apply now** can interrupt traffic and requires both the pending list and the active configuration to still match the confirmation. Rejected updates leave the last working list in place, including when the new list would push the configuration beyond the 8 MiB JSON limit. Apply retries do not prevent later downloads. Identical feeds and provider-side renames do not restart the core.
+
+Feed downloads follow at most five redirects, never forward the feed URL as a Referer, refuse redirects from HTTPS to HTTP, and report failures without echoing URLs or tokens. If an applied configuration cannot be written to disk, it stays live, the panel shows a save warning, and the daemon retries the write without another restart; a restart before the write succeeds restores the previous configuration.
+
+Feed hostnames must resolve to public addresses. To use a LAN feed, configure its literal IP address. A redirect to a private address is allowed only on the feed's original scheme, IP address, and port. JSON feed entries that use Shadowsocks plugins are not imported. Imports retain up to 256 supported servers per feed and scan up to 4096 JSON outbound entries. XHTTP profiles with padding above 4096 bytes, session IDs above 256 characters, or a POST buffer above 1 MiB are skipped.
+
+Hysteria and Hysteria2 profiles may specify up to 256 hopping ports each, counting overlaps. TUIC profiles from feeds use the engine's default heartbeat interval.
+
+Proxy servers imported from subscriptions must also use public addresses, including when the feed itself is served on the LAN. This restriction does not apply to standalone connections configured by the operator.
+
+If a previously saved subscription profile no longer passes these checks at startup, the panel remains available but interception is off. Disable the affected subscription and apply the configuration to restore interception without that feed.
+
+```yaml
+subscriptions:
+  - id: provider
+    name: My VPN provider
+    url: "https://provider.example/sub/REPLACE_WITH_TOKEN"
+    mode: auto
+    auto_update: true
+    refresh_interval: 600
+```
+
+See `examples/subscriptions.yaml` for a manual-mode feed with materialized members. Subscription URLs contain provider tokens: support exports and journal masking redact them.
+
 
 
 ## 3. Add a routing group
 
-Open **Rules → Whitelist**. Create a group, name it, select its target connection (or **Direct**/**Block**), and add domains or addresses. For example, direct `work.example.com` to the Netherlands profile. Review imported entries before confirming; country selectors express broader policies.
+Open **Rules → Whitelist**. Create a group, name it, select its target connection or subscription (or **Direct**/**Block**), and add domains or addresses. For example, direct `work.example.com` to the Netherlands profile. Review imported entries before confirming; country selectors express broader policies.
 
 Use `ru`, `.ru`, or `*.ru` to match the entire `.ru` domain suffix. All three match `ru` itself and names such as `example.ru`, but not `guru` or `example.ru.com`. This matches domain names, not the country of an IP address.
 The entry editor shows which entire zones will match before you save the draft. A single label consisting only of digits (such as `10`) is not a valid suffix; enter a full IP address or CIDR prefix to match by address.

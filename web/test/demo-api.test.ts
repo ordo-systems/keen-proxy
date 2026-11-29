@@ -411,7 +411,9 @@ test('demo journal streams new records and stops after close', async (t) => {
   const seen: number[] = []
   stream.onmessage = (event) => {
     assert.equal(event.lastEventId, generation)
-    seen.push(JSON.parse(event.data).id)
+    const entry = JSON.parse(event.data)
+    assert.equal(entry.generation, generation)
+    seen.push(entry.id)
   }
   t.mock.timers.tick(3000)
   assert.equal(seen.length, 1)

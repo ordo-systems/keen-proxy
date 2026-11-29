@@ -79,7 +79,16 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	fmt.Fprint(w, ": ok\n\n")
 	flusher.Flush()
-	eventPrefix := "id: " + j.Generation() + "\ndata: "
+	generation := j.Generation()
+	eventPrefix := "id: " + generation + "\ndata: "
+	// EventSource can retain an earlier ID across reconnects. Tag each payload too.
+	writeEntry := func(entry journal.Entry) {
+		raw, _ := json.Marshal(struct {
+			journal.Entry
+			Generation string `json:"generation"`
+		}{entry, generation})
+		fmt.Fprintf(w, "%s%s\n\n", eventPrefix, raw)
+	}
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
@@ -90,12 +99,10 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case e := <-ch:
-			raw, _ := json.Marshal(e)
-			fmt.Fprintf(w, "%s%s\n\n", eventPrefix, raw)
+			writeEntry(e)
 			// Batch writes to avoid flushing once per entry under load.
 			for n := len(ch); n > 0; n-- {
-				raw, _ = json.Marshal(<-ch)
-				fmt.Fprintf(w, "%s%s\n\n", eventPrefix, raw)
+				writeEntry(<-ch)
 			}
 			flusher.Flush()
 		}

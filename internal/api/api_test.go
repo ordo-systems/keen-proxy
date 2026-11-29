@@ -393,17 +393,30 @@ func TestJournalGenerationMatchesStream(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("stream status: %d", resp.StatusCode)
 	}
-	d.journals[journal.System].Add(journal.Entry{Message: "stream record"})
+	messages := []string{"first stream record", "second stream record", "third stream record"}
+	for _, message := range messages {
+		d.journals[journal.System].Add(journal.Entry{Message: message})
+	}
 	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		if line := scanner.Text(); strings.HasPrefix(line, "id: ") {
-			if line != "id: "+page.Generation || !scanner.Scan() || !strings.Contains(scanner.Text(), "stream record") {
-				t.Fatalf("stream event does not match page generation: %q / %q", line, scanner.Text())
-			}
-			return
+	if !scanner.Scan() || scanner.Text() != ": ok" || !scanner.Scan() || scanner.Text() != "" {
+		t.Fatalf("expected initial SSE comment and separator: %q (%v)", scanner.Text(), scanner.Err())
+	}
+	for _, message := range messages {
+		if !scanner.Scan() || scanner.Text() != "id: "+page.Generation || !scanner.Scan() {
+			t.Fatalf("expected event ID and data for %q: %q (%v)", message, scanner.Text(), scanner.Err())
+		}
+		data, ok := strings.CutPrefix(scanner.Text(), "data: ")
+		var event struct {
+			journal.Entry
+			Generation string `json:"generation"`
+		}
+		if err := json.Unmarshal([]byte(data), &event); !ok || err != nil || event.Generation != page.Generation || event.Message != message || event.ID == 0 {
+			t.Fatalf("invalid event for %q: %q (%v)", message, data, err)
+		}
+		if !scanner.Scan() || scanner.Text() != "" {
+			t.Fatalf("missing event separator after %q", message)
 		}
 	}
-	t.Fatalf("stream generation not received: %v", scanner.Err())
 }
 
 func TestJournalQUICCancelFilter(t *testing.T) {

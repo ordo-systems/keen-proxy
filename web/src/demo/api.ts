@@ -32,7 +32,7 @@ function journalStream(kind: JournalKind) {
     for (const entry of entries.reverse()) {
       if (entry.id <= cursor) continue
       cursor = entry.id
-      stream.onmessage?.(new MessageEvent('message', { data: JSON.stringify(entry), lastEventId: generation }))
+      stream.onmessage?.(new MessageEvent('message', { data: JSON.stringify({ ...entry, generation }), lastEventId: generation }))
     }
   }, DEMO_TICK_MS)
   queueMicrotask(() => stream.onopen?.(new Event('open')))

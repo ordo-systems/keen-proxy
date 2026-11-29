@@ -72,6 +72,7 @@ const { entries, facets, hasMore, needsRefresh, reloadRequired, loading, missed,
   error => message.error(error.message),
 )
 const live = ref(true)
+const reloadBlocked = computed(() => store.dirty.value || store.state.applying)
 const fresh = ref(new Set<number>())
 const expanded = ref<number[]>([])
 const full = ref(false)
@@ -172,8 +173,10 @@ function connect() {
   }
   stream.onmessage = (ev) => {
     if (source !== stream) return
-    const e = JSON.parse(ev.data) as JournalEntry
-    if (!receive(e, live.value, ev.lastEventId, matches)) return
+    const e = JSON.parse(ev.data) as JournalEntry & { generation?: unknown }
+    // EventSource can inherit lastEventId from a previous connection.
+    const generation = typeof e.generation === 'string' ? e.generation : ''
+    if (!receive(e, live.value, generation, matches)) return
     fresh.value.add(e.id)
     setTimeout(() => fresh.value.delete(e.id), 1500)
   }
@@ -185,6 +188,7 @@ watch(reloadRequired, (required) => {
 })
 
 function reloadPanel() {
+  if (reloadBlocked.value) return
   window.location.reload()
 }
 
@@ -557,7 +561,7 @@ const emptyText = computed(() =>
 </script>
 
 <template>
-  <div :class="{ fullscreen: full }">
+  <div :class="{ fullscreen: full && !reloadRequired }">
     <div class="page-head">
       <div>
         <h1><FileText :size="22" /> {{ t('nav.journal') }}</h1>
@@ -567,7 +571,8 @@ const emptyText = computed(() =>
 
     <NAlert v-if="reloadRequired" type="warning" :title="t('journal.panelReloadRequired')">
       <p>{{ t('journal.panelVersionMismatch') }}</p>
-      <NButton @click="reloadPanel">{{ t('journal.reloadPanel') }}</NButton>
+      <p v-if="reloadBlocked">{{ t('journal.reloadBlocked') }}</p>
+      <NButton :disabled="reloadBlocked" @click="reloadPanel">{{ t('journal.reloadPanel') }}</NButton>
     </NAlert>
     <template v-else>
       <NTabs v-model:value="kind" type="line" style="margin-bottom: 12px">

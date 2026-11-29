@@ -7,7 +7,7 @@ import { useJournalHistory } from '../src/useJournalHistory.ts'
 const entry = (id: number): JournalEntry => ({ id, time: '2026-11-06T10:24:01Z' })
 const page = (ids: number[], has_more = true): JournalPage => ({ entries: ids.map(entry), has_more, facets: {} })
 
-function setup(kind: JournalKind = 'system') {
+function setup(kind: JournalKind = 'system', limit = 2) {
   const requests: {
     before: number | undefined
     hideQUICCancel: '1' | undefined
@@ -15,7 +15,7 @@ function setup(kind: JournalKind = 'system') {
     reject: (error: Error) => void
   }[] = []
   const errors: Error[] = []
-  const history = useJournalHistory(ref(2), () => kind, (before, hideQUICCancel) => {
+  const history = useJournalHistory(ref(limit), () => kind, (before, hideQUICCancel) => {
     const { promise, resolve, reject } = Promise.withResolvers<JournalPage>()
     requests.push({ before, hideQUICCancel, respond: resolve, reject })
     return promise
@@ -249,6 +249,75 @@ test('reconnect replaces old IDs and keeps live arrivals from the new journal', 
   assert.deepEqual(journal.ids(), [2, 1])
   assert.equal(journal.receive(entry(3), true), true)
   assert.deepEqual(journal.ids(), [3, 2, 1])
+})
+
+test('the first SSE open reconciles a record written after the initial snapshot', async () => {
+  const journal = setup()
+  const initial = journal.load()
+  journal.requests[0]!.respond(page([100, 99]))
+  await initial
+  const opened = journal.reconnect(true)
+  assert.deepEqual(journal.ids(), [100, 99])
+  assert.equal(journal.requests[1]?.before, undefined)
+  journal.requests[1]!.respond(page([101, 100]))
+  await opened
+  assert.deepEqual(journal.ids(), [101, 100])
+})
+
+test('a tab switch cannot show old rows or facets when its post-open request fails', async () => {
+  const journal = setup()
+  const initial = journal.load()
+  journal.requests[0]!.respond({ ...page([100]), facets: { outbound: ['old'] } })
+  await initial
+  journal.receive(entry(101), false)
+  const switched = journal.switchJournal()
+  const opened = journal.reconnect(true)
+  journal.requests[1]!.respond(page([1]))
+  journal.requests[2]!.reject(new Error('History unavailable'))
+  await Promise.all([switched, opened])
+  assert.deepEqual(journal.ids(), [])
+  assert.deepEqual(journal.facets.value, {})
+  assert.equal(journal.missed.value, 0)
+  assert.equal(journal.needsRefresh.value, true)
+})
+
+test('paused reconnect does not mistake a reused ID for an old repeat', async () => {
+  const journal = setup()
+  const initial = journal.load()
+  journal.requests[0]!.respond(page([2]))
+  await initial
+  journal.reconnect(false)
+  const reload = journal.load()
+  journal.receive({ ...entry(2), message: 'New daemon' }, false)
+  assert.deepEqual(journal.entries.value, [entry(2)])
+  journal.requests[1]!.respond(page([1], false))
+  await reload
+  assert.deepEqual(journal.ids(), [1])
+  assert.equal(journal.missed.value, 1)
+  const resumed = journal.resume()
+  journal.requests[2]!.respond(page([2, 1], false))
+  await resumed
+  assert.deepEqual(journal.ids(), [2, 1])
+})
+
+test('a paused refresh retains updated repeats only for rows in the server page', async () => {
+  const journal = setup('system', 4)
+  const initial = journal.load()
+  const repeated = { ...entry(10), count: 2 }
+  journal.requests[0]!.respond({ ...page([]), entries: [repeated, entry(9)] })
+  await initial
+  const refresh = journal.load()
+  const latest = { ...repeated, count: 3, time: '2026-11-06T10:24:03Z' }
+  journal.receive(latest, false)
+  journal.receive({ ...entry(9), count: 2 }, false)
+  const newlyVisible = { ...entry(11), count: 3 }
+  const stillHidden = { ...entry(12), count: 4 }
+  journal.receive(newlyVisible, false)
+  journal.receive(stillHidden, false)
+  journal.requests[1]!.respond({ ...page([]), entries: [{ ...newlyVisible, count: 2 }, repeated] })
+  await refresh
+  assert.deepEqual(journal.entries.value, [newlyVisible, latest])
+  assert.equal(journal.missed.value, 2)
 })
 
 test('trimming live rows after an empty server page exposes first-page recovery', async () => {

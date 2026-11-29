@@ -21,7 +21,8 @@ export function useJournalHistory(
   let liveCapacity = limit.value
   let olderCapacity: number | undefined
   let historyCursor: number | undefined
-  let refresh: { live: Map<number, JournalEntry>; overflow: boolean } | undefined
+  let awaitingStreamPage = false
+  let refresh: { updates: Map<number, { entry: JournalEntry; insert: boolean }>; overflow: boolean } | undefined
 
   function requireFirstPage() {
     historyCursor = undefined
@@ -53,17 +54,22 @@ export function useJournalHistory(
     const seq = ++loadSequence
     const capacity = Math.max(limit.value, entries.value.length)
     olderCapacity = more ? capacity + limit.value : undefined
-    const pending = more ? undefined : { live: new Map<number, JournalEntry>(), overflow: false }
+    const pending: typeof refresh = more ? undefined : { updates: new Map(), overflow: false }
     refresh = pending
     loading.value = true
     try {
       const page = await fetchPage(before, hidesCancel.value ? '1' : undefined)
       if (seq !== loadSequence) return
+      const updates: JournalEntry[] = []
+      if (pending?.updates.size) {
+        const pageIDs = new Set(page.entries.map(row => row.id))
+        for (const { entry, insert } of pending.updates.values()) {
+          if (insert || pageIDs.has(entry.id)) updates.push(entry)
+        }
+      }
       const merged = more
         ? appendJournalPage(entries.value, page.entries)
-        : pending?.live.size
-          ? appendJournalPage([...pending.live.values()], page.entries)
-          : page.entries
+        : updates.length ? appendJournalPage(updates, page.entries) : page.entries
       if (pending?.overflow) {
         // SSE may omit IDs. Never use a retained live row as a history cursor.
         entries.value = merged.slice(0, limit.value)
@@ -75,7 +81,10 @@ export function useJournalHistory(
       }
       liveCapacity = Math.max(limit.value, entries.value.length + limit.value)
       facets.value = page.facets
-      if (!more) missed.value -= missedAtStart
+      if (!more) {
+        awaitingStreamPage = false
+        missed.value -= missedAtStart
+      }
     } catch (e) {
       if (seq === loadSequence) {
         if (more && entries.value.length > capacity) {
@@ -102,14 +111,23 @@ export function useJournalHistory(
     await load()
   }
 
-  // A reconnect may follow a daemon restart with a new journal ID sequence.
-  function reconnect(live: boolean) {
+  // A different journal must not inherit rows, facets, or unread events.
+  function switchJournal() {
+    entries.value = []
+    facets.value = {}
+    missed.value = 0
+    liveCapacity = limit.value
+    awaitingStreamPage = false
+    return load()
+  }
+
+  // The subscription does not replay. Reconcile every open against page one;
+  // IDs from a previous connection may belong to a different daemon instance.
+  function reconnect(loadNow: boolean) {
     invalidate()
+    awaitingStreamPage = true
     requireFirstPage()
-    if (live) {
-      entries.value = []
-      return load()
-    }
+    if (loadNow) return load()
   }
 
   function resume() {
@@ -127,26 +145,32 @@ export function useJournalHistory(
       if (rows[mid]!.id > entry.id) i = mid + 1
       else end = mid
     }
-    if (live && refresh) {
-      // Keep only entries accepted by the current view after the request began.
-      // A burst keeps only the newest IDs, even if SSE delivery is out of order.
-      const buffered = refresh.live.get(entry.id)
-      if (!buffered || (entry.count ?? 1) >= (buffered.count ?? 1)) refresh.live.set(entry.id, entry)
-      if (refresh.live.size > limit.value) {
+    const existing = !awaitingStreamPage && rows[i]?.id === entry.id ? rows[i] : undefined
+    if (refresh && (live || existing || (entry.count ?? 1) > 1)) {
+      // Paused repeats may update returned rows but must not insert new rows.
+      const buffered = refresh.updates.get(entry.id)
+      const latest = existing && (existing.count ?? 1) > (entry.count ?? 1) ? existing : entry
+      refresh.updates.set(entry.id, {
+        entry: buffered && (buffered.entry.count ?? 1) > (latest.count ?? 1) ? buffered.entry : latest,
+        insert: live || buffered?.insert === true,
+      })
+      if (refresh.updates.size > limit.value) {
         let oldest = entry.id
-        for (const id of refresh.live.keys()) oldest = Math.min(oldest, id)
-        refresh.live.delete(oldest)
+        for (const id of refresh.updates.keys()) oldest = Math.min(oldest, id)
+        refresh.updates.delete(oldest)
         refresh.overflow = true
       }
     }
-    if (rows[i]?.id === entry.id) {
-      if ((entry.count ?? 1) >= (rows[i]!.count ?? 1)) rows[i] = entry
+    if (existing) {
+      if ((entry.count ?? 1) >= (existing.count ?? 1)) rows[i] = entry
       return false
     }
     if (!live) {
       missed.value++
       return false
     }
+    // Keep the last snapshot readable, but never merge new stream IDs into it.
+    if (awaitingStreamPage) return false
     let capacity = olderCapacity ?? Math.max(limit.value, liveCapacity)
     if (olderCapacity !== undefined && entries.value.length >= olderCapacity) {
       capacity = olderCapacity - limit.value
@@ -163,5 +187,5 @@ export function useJournalHistory(
     return visible
   }
 
-  return { entries, facets, hasMore, needsRefresh, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume }
+  return { entries, facets, hasMore, needsRefresh, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal }
 }

@@ -31,7 +31,7 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
-import { clientIP, groupRoutes, type RouteGroup } from '../journal'
+import { clientIP, groupRoutes, matchesJournalText, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
 import { useJournalHistory } from '../useJournalHistory'
@@ -58,7 +58,7 @@ watch(kind, (k) => router.replace({ query: { tab: k } }))
 const search = ref('')
 const limit = ref(50)
 const filters = reactive<Record<string, string>>({})
-const { entries, facets, hasMore, needsRefresh, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume } = useJournalHistory(
+const { entries, facets, hasMore, needsRefresh, loading, missed, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal } = useJournalHistory(
   limit,
   () => kind.value,
   (before, hide_quic_cancel) => api.journal(kind.value, {
@@ -150,11 +150,7 @@ function matches(e: JournalEntry) {
         : (e as unknown as Record<string, unknown>)[k]
     if (got !== v) return false
   }
-  const q = search.value.trim().toLowerCase()
-  if (!q) return true
-  return Object.values(e).some(
-    (v) => typeof v === 'string' && v.toLowerCase().includes(q),
-  )
+  return matchesJournalText(e, search.value.trim().toLowerCase())
 }
 
 let source: ReturnType<typeof api.journalStream> | null = null
@@ -163,11 +159,12 @@ function connect() {
   source?.close()
   const stream = api.journalStream(kind.value)
   source = stream
-  let opened = false
+  let firstOpen = true
   stream.onopen = () => {
     if (source !== stream) return
-    if (opened) void reconnect(live.value)
-    opened = true
+    // A new tab needs its own snapshot even if live updates are paused.
+    void reconnect(firstOpen || live.value)
+    firstOpen = false
   }
   stream.onmessage = (ev) => {
     if (source !== stream) return
@@ -189,7 +186,7 @@ watch(
   () => {
     for (const k of Object.keys(filters)) delete filters[k]
     expanded.value = []
-    load()
+    void switchJournal()
     connect()
   },
   { immediate: true },

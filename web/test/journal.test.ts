@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendJournalPage, clientIP, groupRoutes } from '../src/journal.ts'
+import { appendJournalPage, clientIP, groupRoutes, matchesJournalText } from '../src/journal.ts'
 import type { JournalEntry } from '../src/types.ts'
 const entry = (
   id: number,
@@ -15,6 +15,13 @@ const entry = (
   outbound: 'one',
   rule: 'Steam',
   ...extra,
+})
+
+test('journal text search includes log content but excludes time and network metadata', () => {
+  const row = entry(1, { message: 'Proxy ready', source: 'sing-box' })
+  assert.equal(matchesJournalText(row, 'proxy ready'), true)
+  assert.equal(matchesJournalText(row, '2026-11-06'), false)
+  assert.equal(matchesJournalText(row, 'tcp'), false)
 })
 
 test('older journal pages preserve live rows and do not overwrite their repeat counts', () => {

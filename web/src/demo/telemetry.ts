@@ -1,7 +1,7 @@
 import { firewallAudit } from './firewall.ts'
 import type { Config, GeoLookup, JournalEntry, JournalKind, JournalPage, StatPoint, StatsSnapshot } from '../types'
 import { activeExit, simulatedRoute } from '../activation.ts'
-import { isRemoteQUICCancel } from '../journal.ts'
+import { isRemoteQUICCancel, matchesJournalText } from '../journal.ts'
 
 export const DEMO_TICK_MS = 3000
 export const DEMO_JOURNAL_LIMIT = 120
@@ -95,7 +95,7 @@ function routeEntry(frame: number, epoch: number, config: Config, lookupGeo: (ip
 
 function matches(entry: JournalEntry, keys: readonly (keyof JournalEntry)[], query: Query, search: string) {
   return keys.every(key => !query[key] || String(entry[key]) === String(query[key])) &&
-    Object.values(entry).some(value => typeof value === 'string' && value.toLowerCase().includes(search))
+    matchesJournalText(entry, search)
 }
 
 function journalPage(records: JournalEntry[], kind: JournalKind, query: Query): JournalPage {

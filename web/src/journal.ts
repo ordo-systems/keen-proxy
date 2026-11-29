@@ -6,6 +6,15 @@ export function isRemoteQUICCancel(entry: JournalEntry): boolean {
     /^connection: connection (upload|download) closed: stream [0-9]+ canceled by remote with error code 0(?![\s\S])/.test(entry.message ?? '')
 }
 
+// Match the searchable fields in internal/journal.Entry.text, not display metadata.
+export function matchesJournalText(entry: JournalEntry, search: string): boolean {
+  return !search || [
+    entry.host, entry.ip, entry.client, entry.outbound, entry.rule, entry.rule_raw,
+    entry.actor, entry.action, entry.target, entry.result, entry.details,
+    entry.level, entry.source, entry.message,
+  ].some(value => value?.toLowerCase().includes(search))
+}
+
 // Remove a client port or IPv6 brackets while preserving bare IPv6 addresses.
 export function clientIP(value = ''): string {
   if (value.startsWith('['))

@@ -171,6 +171,7 @@ export interface Status {
 // Discovered LAN device and its resolved client/routing identity.
 export interface Device {
   mac: string
+  // Empty for a binding_unresolved MAC without a configured static client IP.
   ip: string
   client?: string
   mode?: Mode
@@ -179,6 +180,10 @@ export interface Device {
   // Different MACs were observed at this address in multi-LAN mode, so the
   // compiler ignores a positive learned-MAC policy here.
   address_conflict?: boolean
+  // This MAC was observed at more than one IPv4 address in multi-LAN mode.
+  // The row has no single address; the compiler ignores a positive learned-MAC
+  // policy, while a static IP or Off policy stays active.
+  binding_unresolved?: boolean
 }
 
 // Kernel device with an optional firmware description. Up is administrative state, not reachability.

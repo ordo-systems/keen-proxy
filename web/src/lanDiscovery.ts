@@ -62,11 +62,15 @@ type Draft = Pick<Config, 'lan' | 'networks'> & Partial<Pick<Config, 'clients'>>
 interface DiscoveryContext {
   inventory?: readonly RouterInterface[]
   onlineIPs?: ReadonlyMap<string, string>
+  // MACs whose learned positive policy is suppressed by an ambiguous ARP binding.
+  bindingUnresolved?: ReadonlySet<string>
 }
 
 function hasOtherClientPolicy(config: Draft, subnet: DiscoveredLAN, context: DiscoveryContext, ingressSubnets: string[]) {
   return config.clients?.some(client => {
     if (client.mode !== 'split' && client.mode !== 'full') return false
+    // A static IP keeps the policy active, so only learned policies are skipped.
+    if (!client.ip && context.bindingUnresolved?.has(client.mac.toLowerCase())) return false
     const ip = client.ip || context.onlineIPs?.get(client.mac.toLowerCase())
     if (!ip) return true
     if (inNet(ip, subnet.cidr)) return false

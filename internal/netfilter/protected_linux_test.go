@@ -119,7 +119,7 @@ func TestIngressSelectionSkipsUnnumberedAndProviderLinks(t *testing.T) {
 		testLink("bridge", 2, "br0", 0),
 		testLink("veth", 3, "lan78", 0),
 		testLink("veth", 4, "lan76", 0),
-		testLink("veth", 5, "veth-w", 0),
+		testLink("veth", 5, "veth-w", 6),
 		testLink("bridge", 6, "br-wan", 0),
 		testLink("device", 7, "eth3", 8),
 		testLink("bridge", 8, "br-isp", 0),

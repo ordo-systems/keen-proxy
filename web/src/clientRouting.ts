@@ -61,10 +61,16 @@ export function clientRouting(client?: Client, network?: Network): ClientRouting
 }
 
 // The compiler ignores a learned positive client policy when different MACs
-// claim one IPv4 in multi-LAN mode. Static IP policies and Off stay active.
-export function clientRoutingView(client: Client | undefined, network: Network | undefined, addressConflict = false): ClientRoutingStatus {
+// claim one IPv4 or one MAC has several IPv4 addresses in multi-LAN mode.
+// Static IP policies and Off stay active.
+export function clientRoutingView(
+  client: Client | undefined,
+  network: Network | undefined,
+  addressConflict = false,
+  bindingUnresolved = false,
+): ClientRoutingStatus {
   const saved = clientRouting(client, network)
-  const suppressed = !!addressConflict && !!client && !client.ip && saved.source !== 'network' &&
+  const suppressed = (addressConflict || bindingUnresolved) && !!client && !client.ip && saved.source !== 'network' &&
     (saved.mode === 'full' || saved.mode === 'split')
   return { saved, effective: suppressed ? clientRouting(undefined, network) : saved, suppressed }
 }

@@ -184,6 +184,25 @@ test('a conflicting learned override is inactive and falls back to its network p
   assert.equal(off.effective.mode, 'off')
 })
 
+test('a MAC discovered at several IPv4 addresses keeps only static IP and Off overrides active', () => {
+  const device: Device = { mac: client.mac, ip: '', binding_unresolved: true }
+  const saved: Client = { ...client, mode: 'full', target: 'primary' }
+  const view = clientRoutingView(saved, undefined, false, device.binding_unresolved)
+  assert.equal(view.suppressed, true)
+  assert.deepEqual(view.effective, clientRouting(undefined, undefined))
+  assert.equal(view.saved.mode, 'full')
+  assert.equal(view.saved.target, 'primary')
+
+  const pinned = clientRoutingView({ ...saved, ip: '192.168.7.44' }, lan, false, true)
+  assert.equal(pinned.suppressed, false)
+  assert.equal(pinned.effective.mode, 'full')
+  assert.equal(pinned.effective.target, 'primary')
+
+  const off = clientRoutingView({ ...client, mode: 'off', target: 'primary' }, lan, false, true)
+  assert.equal(off.suppressed, false)
+  assert.equal(off.effective.mode, 'off')
+})
+
 test('a suppressed override without a network can still be reset', () => {
   const saved: Client = { name: 'TV', mac: client.mac, mode: 'full', target: 'primary' }
   const savedView = clientRoutingView(saved, undefined, true)

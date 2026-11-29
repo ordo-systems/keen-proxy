@@ -389,6 +389,80 @@ func TestTopologyRevertWaitsForDependentRepublish(t *testing.T) {
 	}
 }
 
+func TestNeighborPublishFailureStaysDetachedUntilRepublish(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	const (
+		clientMAC = "02:00:00:00:00:01"
+		clientIP  = "192.168.77.10"
+		arp       = `IP address HW type Flags HW address Mask Device
+192.168.77.10 0x1 0x2 02:00:00:00:00:01 * br0
+`
+	)
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "br0"
+	cfg.DNS.Listen = "0.0.0.0:0"
+	cfg.Clients = []model.Client{{MAC: clientMAC, Mode: model.ModeSplit}}
+	runner := &watchdogRunner{}
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+	t.Cleanup(d.shutdown)
+	if err := os.WriteFile(d.opt.ARPPath, []byte("IP address HW type Flags HW address Mask Device\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !d.planOn {
+		t.Fatal("initial plan is not active")
+	}
+	applies := runner.applyCalls
+
+	blocked := filepath.Join(d.opt.RuleSetDir, "clients-split.json.tmp")
+	if err := os.Mkdir(blocked, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d.watch(ctx)
+	if _, ok := d.neighbors.Unique[clientMAC]; ok {
+		t.Fatal("failed publication kept the unapplied neighbor snapshot")
+	}
+	if !d.dependenciesPending || d.planOn || !d.planPending || !runner.missing {
+		t.Fatalf("partial publication did not stay detached: dirty=%t planOn=%t pending=%t detached=%t",
+			d.dependenciesPending, d.planOn, d.planPending, runner.missing)
+	}
+	if d.Status(ctx).Firewall {
+		t.Fatal("firewall reported healthy while rule-sets are partially published")
+	}
+	if runner.applyCalls != applies {
+		t.Fatalf("partial publication installed firewall rules: applies=%d", runner.applyCalls-applies)
+	}
+	d.checkFirewall(ctx, "watchdog")
+	if runner.applyCalls != applies {
+		t.Fatalf("firewall repair bypassed dirty dependencies: applies=%d", runner.applyCalls-applies)
+	}
+
+	if err := os.Remove(blocked); err != nil {
+		t.Fatal(err)
+	}
+	d.watch(ctx)
+	if d.dependenciesPending || !d.planOn || d.planPending {
+		t.Fatalf("republish did not restore interception: dirty=%t planOn=%t pending=%t",
+			d.dependenciesPending, d.planOn, d.planPending)
+	}
+	if runner.applyCalls != applies+1 {
+		t.Fatalf("republish installed %d plans, want 1", runner.applyCalls-applies)
+	}
+	if _, ok := d.neighbors.Unique[clientMAC]; !ok {
+		t.Fatal("republish did not adopt the new neighbor snapshot")
+	}
+	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "clients-split.json"))
+	if err != nil || !bytes.Contains(raw, []byte(clientIP+"/32")) {
+		t.Fatalf("partially published rule-set was not rewritten: %q, %v", raw, err)
+	}
+}
+
 func TestApplyRejectsAmbiguousTopologyWithoutReplacingPlan(t *testing.T) {
 	holdMemoryLimit(t)
 	ctx := t.Context()

@@ -7,6 +7,7 @@
 - Intercept traffic and discover ARP clients on additional IPv4-numbered LAN interfaces, including routing by IPv4 subnet on router-hosted WireGuard interfaces.
 - Suggest discovered IPv4 LAN networks without changing routing until Apply, and filter the router VPN wizard to recognized tunnel interfaces.
 - Show network inheritance and let users edit or reset device overrides inline without enabling clients during discovery.
+- Show a MAC discovered at several IPv4 addresses as unresolved and mark its learned device override inactive, while static IP and Off policies stay active.
 - Offer separate VPN ingress subnet hints and stage VPN network policies with participation off.
 - Reject null, trailing JSON documents, and oversized configuration requests without replacing the current configuration.
 - Preserve edits made while Apply is in progress or a session is renewed, discard them on explicit logout, distinguish stale status from a failed Apply, and let users retry an initial configuration load.

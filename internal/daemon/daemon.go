@@ -115,7 +115,7 @@ type Daemon struct {
 	stats       *stats.Tracker
 	geo         geoState
 
-	neighborUpdatePending bool // a failed compile may have written only some rule-sets
+	neighborUpdatePending bool // a rejected neighbor compile requires a fresh ARP read
 
 	// rollbackPending keeps the previous configuration until its plan dependencies are ready.
 	rollbackPending *model.Config
@@ -898,7 +898,10 @@ func (d *Daemon) watch(ctx context.Context) {
 	if d.neighborUpdatePending || uniqueChanged || !maps.EqualFunc(n.Multiple, d.neighbors.Multiple, slices.Equal) {
 		previous := d.neighbors
 		d.neighbors = n
-		out, err := d.compileLocked(d.plan.ProtectedPrefixes)
+		// Compile and publish separately: a rejected compile leaves the
+		// accepted artifacts untouched, while a partial publication must stay
+		// detached until every rule-set is rewritten.
+		out, err := d.compileConfigLocked(d.cfg, topology)
 		if err != nil {
 			d.neighbors = previous
 			d.neighborUpdatePending = true
@@ -910,6 +913,13 @@ func (d *Daemon) watch(ctx context.Context) {
 			return
 		}
 		d.neighborUpdatePending = false
+		if err := d.publishCompiledLocked(out); err != nil {
+			d.neighbors = previous
+			d.dependenciesPending = true
+			d.log.Error("publish address update", "err", err)
+			d.discardUnsafePlanLocked(ctx)
+			return
+		}
 		if uniqueChanged {
 			if details := neighborsChange(previous.Unique, n.Unique); details != "" {
 				d.audit("watchdog", "Device addresses updated", "clients", "info", details)
@@ -1206,6 +1216,9 @@ type Device struct {
 	// AddressConflict marks an IPv4 observed on more than one MAC in multi-LAN
 	// mode. The compiler suppresses positive learned-MAC policies there.
 	AddressConflict bool `json:"address_conflict,omitempty"`
+	// BindingUnresolved marks a multi-LAN MAC with no single learned IPv4.
+	// It suppresses positive learned-MAC policies, not Off or pinned IPs.
+	BindingUnresolved bool `json:"binding_unresolved,omitempty"`
 }
 
 // Devices merges current LAN neighbors with configured client names and identities.
@@ -1220,8 +1233,9 @@ func (d *Daemon) Devices() []Device {
 			}
 		}
 	}
+	multiLAN := d.cfg != nil && len(d.cfg.LAN.AdditionalInterfaces) != 0
 	var owners map[netip.Addr]string
-	if d.cfg != nil && len(d.cfg.LAN.AdditionalInterfaces) != 0 {
+	if multiLAN {
 		owners = devices.IPv4Owners(d.neighbors)
 	}
 	var out []Device
@@ -1239,10 +1253,30 @@ func (d *Daemon) Devices() []Device {
 		}
 		out = append(out, dev)
 	}
+	if multiLAN {
+		for mac := range d.neighbors.Multiple {
+			if _, ok := d.neighbors.Unique[mac]; ok {
+				continue // The same IPv4 on several interfaces is still one binding.
+			}
+			// Leave IP empty: an arbitrary address would imply the wrong
+			// network policy or suggest that the address can be pinned.
+			dev := Device{MAC: mac, BindingUnresolved: true}
+			if c, ok := known[mac]; ok {
+				dev.Client, dev.Mode = c.Name, c.Mode
+			}
+			out = append(out, dev)
+		}
+	}
 	sort.Slice(out, func(i, j int) bool {
 		a, _ := netip.ParseAddr(out[i].IP)
 		b, _ := netip.ParseAddr(out[j].IP)
-		return a.Less(b)
+		if a.IsValid() != b.IsValid() {
+			return a.IsValid()
+		}
+		if a != b {
+			return a.Less(b)
+		}
+		return out[i].MAC < out[j].MAC
 	})
 	return out
 }

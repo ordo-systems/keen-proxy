@@ -164,6 +164,19 @@ test('automatic ingress protects explicit client policies outside the selected s
   assert.deepEqual(draft.clients[0], client)
 })
 
+test('an unresolved learning binding does not block a subnet for its inactive client policy', () => {
+  const mac = '02:00:00:00:00:10'
+  const draft = { ...config(), clients: [{ name: 'Phone', mac, mode: 'full' as const, target: 'fi' }] }
+  const unresolved = { inventory, bindingUnresolved: new Set([mac]) }
+  assert.equal(discoveredLANState(draft, guest, unresolved).blocked, undefined)
+  setDiscoveredLANMode(draft, guest, 'Guest', undefined, unresolved)
+  assert.equal(discoveredLANState(draft, guest, unresolved).ingress, true)
+  assert.equal(draft.clients[0]!.mode, 'full')
+
+  const pinned = { ...config(), clients: [{ name: 'Phone', mac, ip: '192.168.51.7', mode: 'full' as const, target: 'fi' }] }
+  assert.equal(discoveredLANState(pinned, guest, unresolved).blocked, 'otherClient')
+})
+
 test('VPN creation shows only candidates, while edit retains a legacy or missing saved binding', () => {
   const candidate = { value: 'wg0', label: 'wg0' }
   assert.deepEqual(routerVPNOptions(inventory), [candidate])

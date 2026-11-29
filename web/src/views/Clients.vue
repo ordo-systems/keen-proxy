@@ -81,6 +81,7 @@ const online = computed(() => new Map(store.state.devices.map((d) => [d.mac.toLo
 const discoveryContext = computed(() => ({
   inventory: inventory.value,
   onlineIPs: new Map([...online.value].map(([mac, device]) => [mac, device.ip])),
+  bindingUnresolved: new Set([...online.value].filter(([, device]) => device.binding_unresolved).map(([mac]) => mac)),
 }))
 
 const detected = computed(() => !cfg.value ? [] : discoveredSubnets.value.map((subnet) => ({
@@ -131,6 +132,7 @@ type PolicyRow = Row & {
   policy: ClientRoutingPolicy
   effective: ClientRoutingPolicy
   suppressed: boolean
+  bindingUnresolved: boolean
 }
 
 interface Section {
@@ -179,13 +181,16 @@ const sections = computed(() => {
   const other = section('_other')
   const needle = q.value.trim().toLowerCase()
   for (const r of rows.value) {
-    const network = policyNetwork(nets, r.ip)
+    // A pinned static IP still identifies the network even when ARP sees
+    // several bindings for the MAC.
+    const bindingUnresolved = !!r.device?.binding_unresolved && !r.client?.ip
+    const network = bindingUnresolved ? undefined : policyNetwork(nets, r.ip)
     const group = (network ? byNetwork.get(network) : detectedRows.find(sec => r.ip && inNet(r.ip, sec.detected!.subnet.cidr))) ?? other
-    const view = clientRoutingView(r.client, network, r.device?.address_conflict)
+    const view = clientRoutingView(r.client, network, r.device?.address_conflict, r.device?.binding_unresolved)
     group.total++
     if (view.effective.source === 'network') group.inherited++
     if (!needle || deviceMatches(needle, r.client, r.device, r.ip, r.mac)) {
-      group.rows.push({ ...r, network, policy: view.saved, effective: view.effective, suppressed: view.suppressed })
+      group.rows.push({ ...r, network, policy: view.saved, effective: view.effective, suppressed: view.suppressed, bindingUnresolved })
     }
   }
   const list = [...detectedRows, ...manual]
@@ -270,6 +275,19 @@ function clientParticipationDisabled(r: PolicyRow) {
 
 function rowName(r: Row) {
   return deviceDisplayName(r.client, r.device, r.ip, r.mac)
+}
+
+function suppressionNote(r: PolicyRow) {
+  return r.bindingUnresolved
+    ? t('clients.bindingUnresolvedInactive')
+    : t('clients.addressConflictInactive', { ip: r.ip || '—' })
+}
+
+function suppressionFallback(r: PolicyRow) {
+  if (r.bindingUnresolved) return t('clients.bindingUnresolvedNetwork')
+  return r.network
+    ? t('clients.addressConflictNetwork', { mode: modeText(r.effective.mode) })
+    : t('clients.addressConflictNoNetwork')
 }
 
 // Row controls show the effective policy; a suppressed override is called out separately.
@@ -484,16 +502,15 @@ function modeText(m: string) {
                 <span v-if="r.effective.source === 'mixed'" class="muted">
                   {{ t(r.effective.mode === 'full' ? 'clients.inheritedModeOwnConnection' : 'clients.inheritedModeUnusedConnection') }}
                 </span>
-                <span v-else-if="r.effective.source === 'none'" class="muted">
+                <span v-else-if="r.effective.source === 'none' && !r.bindingUnresolved" class="muted">
                   {{ t(sec.detected ? 'clients.unconfiguredNetwork' : 'clients.noMatchingNetwork') }}
                 </span>
+                <span v-else-if="r.bindingUnresolved && !r.suppressed" class="muted">{{ t('clients.bindingUnresolvedHint') }}</span>
                 <small v-if="r.effective.source === 'network'" class="muted">{{ t('clients.inheritsNetwork') }}</small>
                 <small v-else-if="r.effective.source === 'own'" class="muted">{{ t('clients.clientOverride') }}</small>
                 <small v-if="r.suppressed" class="conflict-note">
-                  {{ t('clients.addressConflictInactive', { ip: r.ip || '—' }) }}
-                  {{ r.network
-                    ? t('clients.addressConflictNetwork', { mode: modeText(r.effective.mode) })
-                    : t('clients.addressConflictNoNetwork') }}
+                  {{ suppressionNote(r) }}
+                  {{ suppressionFallback(r) }}
                 </small>
                 <NButton
                   v-if="canResetClientOverride(r.client, r.network, r.policy, r.suppressed)"

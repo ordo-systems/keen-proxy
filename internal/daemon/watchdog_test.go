@@ -608,8 +608,16 @@ func TestApplyAndWatchdogPreserveAmbiguousOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	check("apply", "", source(homeIP, "lan0"), source(guestIP, "lan1"))
-	if got := d.Devices(); len(got) != 1 || got[0].MAC != peerMAC {
-		t.Fatalf("ambiguous MAC exposed as a single device address: %+v", got)
+	devicesByMAC := map[string]Device{}
+	for _, device := range d.Devices() {
+		devicesByMAC[device.MAC] = device
+	}
+	ambiguous, ok := devicesByMAC[mac]
+	if !ok || !ambiguous.BindingUnresolved || ambiguous.IP != "" {
+		t.Fatalf("ambiguous MAC not reported without a chosen address: %+v", devicesByMAC)
+	}
+	if _, ok := devicesByMAC[peerMAC]; !ok {
+		t.Fatalf("resolved peer missing: %+v", devicesByMAC)
 	}
 	applies := runner.applyCalls
 	writeARP(wan, guest, home)

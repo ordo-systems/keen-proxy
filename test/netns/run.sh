@@ -695,6 +695,11 @@ echo 0 >/proc/sys/net/ipv4/conf/veth-w/rp_filter
 ROUTER76_MAC=$(cat /sys/class/net/lan76/address)
 ip -n client76 route add 198.51.100.3/32 dev eth0
 ip -n client76 neigh replace 198.51.100.3 lladdr "$ROUTER76_MAC" dev eth0 nud permanent
+# Pin the return direction too. lan76 has no IPv4 address, so a router ARP
+# request carries a zero sender and the client answers it through the RFC 2131
+# duplicate-address-detection branch; a static neighbor keeps this test about
+# interception instead of depending on that resolution path.
+ip neigh replace 192.168.76.10 lladdr 02:00:00:00:76:10 dev lan76 nud permanent
 
 python3 -c '
 import json, sys
@@ -712,18 +717,40 @@ if iptables-save | grep -q ' -i lan76 '; then
 	fail "unnumbered ingress received interception rules"
 fi
 
+# A failure here must name the direction that broke: counters show whether the
+# query left the unnumbered ingress, dnsmasq shows whether it arrived, and the
+# conntrack rows and neighbor states show whether the reply came back.
+unnumbered_diag() { # failing probe
+	echo "--- unnumbered ingress diagnostic: $1"
+	ip -s link show lan76
+	ip -s link show veth-w
+	ip neigh show dev lan76
+	ip route show table all | grep -E '192\.168\.76|198\.51\.100' || true
+	iptables-save -c
+	cat /proc/net/nf_conntrack 2>/dev/null | grep -E '192\.168\.76\.10|198\.51\.100\.3' | tail -20 || true
+	ip netns exec client76 ip -s link show eth0
+	ip netns exec client76 ip neigh show
+	ip netns exec client76 ip route show
+	tail -20 /tmp/dnsmasq.log
+}
 unnumbered_direct_dns() { # transport, unique name
-	answer=$(ip netns exec client76 dig "$1" +short +time=2 +tries=1 @198.51.100.3 "$2" A) ||
+	answer=$(ip netns exec client76 dig "$1" +short +time=2 +tries=1 @198.51.100.3 "$2" A) || {
+		unnumbered_diag "direct DNS $1 $2"
 		fail "direct DNS $1 from unnumbered ingress"
+	}
 	[ "$answer" = "198.51.100.2" ] || fail "direct DNS $1 from unnumbered ingress: '$answer'"
-	grep -Fq "query[A] $2 from 192.168.76.10" /tmp/dnsmasq.log ||
+	grep -Fq "query[A] $2 from 192.168.76.10" /tmp/dnsmasq.log || {
+		unnumbered_diag "dnsmasq did not log $2"
 		fail "direct DNS $1 did not bypass the router resolver"
+	}
 }
 unnumbered_direct_dns +notcp unnumbered-udp.ads.test
 unnumbered_direct_dns +tcp unnumbered-tcp.ads.test
 ip netns exec client76 curl -fsS -m 3 --noproxy '*' --interface 192.168.76.10 \
-	'http://198.51.100.3/?unnumbered=direct' >/dev/null ||
+	'http://198.51.100.3/?unnumbered=direct' >/dev/null || {
+	unnumbered_diag "HTTP direct"
 	fail "HTTP from unnumbered ingress"
+}
 awk '$1 == "192.168.76.10" && $7 == "/?unnumbered=direct" {found=1} END {exit !found}' /tmp/http.log ||
 	fail "unnumbered ingress HTTP was intercepted instead of forwarded"
 ok "unnumbered ingress passes UDP/TCP DNS and HTTP directly with no rules"
@@ -750,6 +777,9 @@ ok "default-route port stays ineligible and direct when configured"
 
 # The address appears: only the eligible interfaces gain rules, and the
 # neighboring numbered LAN keeps intercepting.
+# Drop the pinned neighbor first: the numbered ingress must resolve the client
+# dynamically so the ARP reader sees a completed (0x2) entry.
+ip neigh del 192.168.76.10 dev lan76
 ip addr add 192.168.76.1/24 dev lan76
 # A dynamic completed neighbor (0x2) is what the ARP reader accepts; a
 # permanent entry (0x6) would never make the Off exclusion testable.
@@ -808,6 +838,9 @@ ok "Off is ingress-scoped and leaves DNS interception active"
 
 # The address disappears: rules retire while the primary and direct path stay.
 ip addr del 192.168.76.1/24 dev lan76
+# The ingress is addressless again, so pin the return direction for the direct
+# probes instead of relying on a neighbor that the kernel can no longer refresh.
+ip neigh replace 192.168.76.10 lladdr 02:00:00:00:76:10 dev lan76 nud permanent
 wait_ingress lan76 absent || { iptables-save; fail "unnumbered ingress kept rules after address removal"; }
 unnumbered_direct_dns +notcp unnumbered-removed.ads.test
 ip netns exec client76 curl -fsS -m 3 --noproxy '*' --interface 192.168.76.10 \

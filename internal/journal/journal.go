@@ -4,6 +4,7 @@
 package journal
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"io"
 	"net"
@@ -118,7 +119,8 @@ const dedupWindow = 10 * time.Minute
 
 // Journal serializes record IDs, bounded history, disk writes, and nonblocking subscribers.
 type Journal struct {
-	opt Options
+	opt        Options
+	generation string
 
 	mu     sync.Mutex
 	ring   []Entry // Ascending ID order.
@@ -137,12 +139,15 @@ func New(opt Options) *Journal {
 	if opt.MaxBytes <= 0 {
 		opt.MaxBytes = 1 << 20
 	}
-	j := &Journal{opt: opt, next: 1, subs: map[chan Entry]struct{}{}}
+	j := &Journal{opt: opt, generation: rand.Text(), next: 1, subs: map[chan Entry]struct{}{}}
 	if opt.File != "" {
 		j.load()
 	}
 	return j
 }
+
+// Generation identifies this in-memory instance even when entry IDs are reused.
+func (j *Journal) Generation() string { return j.generation }
 
 // load restores recent entries and sequence numbering from disk after restart.
 func (j *Journal) load() {
@@ -273,8 +278,9 @@ func (q Query) match(e *Entry) bool {
 
 // Page contains newest-first matches, pagination state, and all-history filter facets.
 type Page struct {
-	Entries []Entry `json:"entries"`
-	HasMore bool    `json:"has_more"`
+	Generation string  `json:"generation"`
+	Entries    []Entry `json:"entries"`
+	HasMore    bool    `json:"has_more"`
 	// Facets contains column-filter values across the whole in-memory journal.
 	Facets map[string][]string `json:"facets"`
 }
@@ -286,7 +292,7 @@ func (j *Journal) Find(q Query, fields []string) Page {
 	}
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	p := Page{Entries: []Entry{}, Facets: map[string][]string{}}
+	p := Page{Generation: j.generation, Entries: []Entry{}, Facets: map[string][]string{}}
 	seen := map[string]map[string]bool{}
 	for _, f := range fields {
 		seen[f] = map[string]bool{}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
@@ -361,6 +363,47 @@ func TestJournalEndpoints(t *testing.T) {
 		!strings.Contains(w.Body.String(), "appeared in message") {
 		t.Errorf("export: %q\n%s", w.Header().Get("Content-Disposition"), w.Body)
 	}
+}
+
+func TestJournalGenerationMatchesStream(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	w := do(t, h, "GET", "/api/journal/system", "", "secret", lan)
+	var page journal.Page
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || page.Generation == "" || len(page.Entries) != 0 {
+		t.Fatalf("empty page generation: %d %s (%v)", w.Code, w.Body, err)
+	}
+	if other := journal.New(journal.Options{}).Find(journal.Query{}, nil).Generation; other == page.Generation {
+		t.Fatal("different journals share a generation")
+	}
+	server := httptest.NewServer(h)
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+"/api/journal/system/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	resp, err := server.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream status: %d", resp.StatusCode)
+	}
+	d.journals[journal.System].Add(journal.Entry{Message: "stream record"})
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		if line := scanner.Text(); strings.HasPrefix(line, "id: ") {
+			if line != "id: "+page.Generation || !scanner.Scan() || !strings.Contains(scanner.Text(), "stream record") {
+				t.Fatalf("stream event does not match page generation: %q / %q", line, scanner.Text())
+			}
+			return
+		}
+	}
+	t.Fatalf("stream generation not received: %v", scanner.Err())
 }
 
 func TestJournalQUICCancelFilter(t *testing.T) {

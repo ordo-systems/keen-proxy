@@ -23,9 +23,11 @@ export function useJournalHistory(
   let liveCapacity = limit.value
   let olderCapacity: number | undefined
   let historyCursor: number | undefined
+  let generation = ''
   let streamPage: 'ready' | 'detached' | 'live-only' = 'ready'
   let pausedGap = false
   let refresh: {
+    generation: string
     updates: Map<number, { entry: JournalEntry; insert: boolean; unread: boolean }>
     lostLive: boolean
     lostUnread: boolean
@@ -50,7 +52,7 @@ export function useJournalHistory(
     loading.value = false
   }
 
-  async function load(more = false) {
+  async function load(more = false): Promise<void> {
     if (more && (loading.value || !hasMore.value || historyCursor === undefined)) return
     const before = more ? historyCursor : undefined
     if (!more) {
@@ -60,21 +62,27 @@ export function useJournalHistory(
     const seq = ++loadSequence
     const capacity = Math.max(limit.value, entries.value.length)
     olderCapacity = more ? capacity + limit.value : undefined
-    const pending: typeof refresh = more ? undefined : { updates: new Map(), lostLive: false, lostUnread: false }
+    const pending: typeof refresh = more ? undefined : { generation: '', updates: new Map(), lostLive: false, lostUnread: false }
     refresh = pending
     loading.value = true
     try {
       const page = await fetchPage(before, hidesCancel.value ? '1' : undefined)
       if (seq !== loadSequence) return
+      const sameGeneration = !!generation && generation === page.generation
+      if (more && !sameGeneration) {
+        // A cursor belongs to the instance that issued it.
+        return await switchJournal(page.generation)
+      }
+      const accepted = pending?.generation === page.generation ? pending : undefined
       const updates: JournalEntry[] = []
-      if (pending?.updates.size) {
+      if (accepted?.updates.size) {
         const pageIDs = new Set(page.entries.map(row => row.id))
-        for (const { entry, insert } of pending.updates.values()) {
+        for (const { entry, insert } of accepted.updates.values()) {
           if (insert || pageIDs.has(entry.id)) updates.push(entry)
         }
       }
       let snapshot = page.entries
-      if (!more && streamPage !== 'detached' && snapshot.length && entries.value.length) {
+      if (!more && sameGeneration && snapshot.length && entries.value.length) {
         // A same-stream repeat can outlive its slot in the refresh buffer.
         const byID = new Map(snapshot.map(row => [row.id, row]))
         for (const row of entries.value) {
@@ -86,7 +94,7 @@ export function useJournalHistory(
       const merged = more
         ? appendJournalPage(entries.value, page.entries)
         : updates.length ? appendJournalPage(updates, snapshot) : snapshot
-      if (pending?.lostLive) {
+      if (accepted?.lostLive) {
         // SSE may omit IDs. Never use a retained live row as a history cursor.
         entries.value = merged.slice(0, limit.value)
         requireFirstPage()
@@ -103,19 +111,20 @@ export function useJournalHistory(
           if (!unread.value.size) break
         }
       }
-      if (!more && pending) {
-        const reconciledStream = streamPage !== 'ready'
+      if (!more) {
+        const reconciledStream = streamPage !== 'ready' || !sameGeneration
+        generation = page.generation
         streamPage = 'ready'
         unread.value.clear()
-        pausedGap = pending.lostUnread
+        pausedGap = accepted?.lostUnread ?? false
         const shown = new Set(entries.value.map(row => row.id))
-        for (const { entry, insert, unread: unseen } of pending.updates.values()) {
+        for (const { entry, insert, unread: unseen } of accepted?.updates.values() ?? []) {
           if (insert || shown.has(entry.id)) continue
           if (unseen) unread.value.add(entry.id)
           else if (reconciledStream) pausedGap = true
         }
         // Evicted IDs may already be in history, so the retained count is only a lower bound.
-        unreadOverflow.value = pending.lostUnread
+        unreadOverflow.value = accepted?.lostUnread ?? false
       }
     } catch (e) {
       if (seq === loadSequence) {
@@ -127,6 +136,7 @@ export function useJournalHistory(
           if (streamPage === 'detached' && pending) {
             // Keep live delivery going, but do not paginate from an SSE-only window.
             const liveRows = [...pending.updates.values()].filter(update => update.insert).map(update => update.entry)
+            generation = pending.generation
             entries.value = liveRows.sort((a, b) => b.id - a.id)
             facets.value = {}
             liveCapacity = limit.value
@@ -154,7 +164,8 @@ export function useJournalHistory(
   }
 
   // A different journal must not inherit rows, facets, or unread events.
-  function switchJournal() {
+  function switchJournal(nextGeneration = '') {
+    generation = nextGeneration
     entries.value = []
     facets.value = {}
     unread.value.clear()
@@ -182,7 +193,12 @@ export function useJournalHistory(
   }
 
   // Return true for genuinely new visible rows so callers can highlight them.
-  function receive(entry: JournalEntry, live: boolean) {
+  function receive(entry: JournalEntry, live: boolean, eventGeneration: string) {
+    if (!eventGeneration) return false
+    if (streamPage !== 'detached') {
+      if (generation && generation !== eventGeneration) return false
+      generation = eventGeneration
+    }
     if (hidesCancel.value && isRemoteQUICCancel(entry)) return false
     const rows = entries.value
     let i = 0
@@ -192,10 +208,15 @@ export function useJournalHistory(
       if (rows[mid]!.id > entry.id) i = mid + 1
       else end = mid
     }
-    const existing = streamPage !== 'detached' && rows[i]?.id === entry.id ? rows[i] : undefined
+    // During reconciliation a tagged repeat may safely update an existing row.
+    const canUpdate = streamPage !== 'detached' || (refresh && generation === eventGeneration)
+    const existing = canUpdate && rows[i]?.id === entry.id ? rows[i] : undefined
     // After reconnect only a first occurrence can be classified without a snapshot.
     const newPaused = !live && !existing && (streamPage === 'ready' || (entry.count ?? 1) === 1)
     if (refresh) {
+      // A refresh buffer is scoped to one subscription, not the displayed snapshot.
+      if (refresh.generation && refresh.generation !== eventGeneration) return false
+      refresh.generation = eventGeneration
       // Paused repeats may update returned rows but must not insert new rows.
       const buffered = refresh.updates.get(entry.id)
       const latest = existing && (existing.count ?? 1) > (entry.count ?? 1) ? existing : entry

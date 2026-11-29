@@ -28,11 +28,11 @@ function journalStream(kind: JournalKind) {
     close() { clearInterval(timer); stream.onopen = null; stream.onmessage = null },
   }
   const timer = setInterval(() => {
-    const { entries } = demo.journal(kind, { limit: DEMO_JOURNAL_LIMIT })
+    const { entries, generation } = demo.journal(kind, { limit: DEMO_JOURNAL_LIMIT })
     for (const entry of entries.reverse()) {
       if (entry.id <= cursor) continue
       cursor = entry.id
-      stream.onmessage?.(new MessageEvent('message', { data: JSON.stringify(entry) }))
+      stream.onmessage?.(new MessageEvent('message', { data: JSON.stringify(entry), lastEventId: generation }))
     }
   }, DEMO_TICK_MS)
   queueMicrotask(() => stream.onopen?.(new Event('open')))

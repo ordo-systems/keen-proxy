@@ -128,6 +128,8 @@ Maintain matching Markdown filenames under `docs/en/` and `docs/ru/`. Navigation
 
 Demo mode replaces imports of the API module with `web/src/demo/api.ts` through a Vite alias. Its `satisfies` contract catches differences from the normal API. Add behavior tests when extending the adapter; do not add backend networking to simulate a feature.
 
+Journal pages expose an opaque `generation` that matches the SSE event ID for that journal instance. An instance can reuse entry IDs after a restart; only combine records or reuse a pagination cursor within the same generation. The SSE ID is not a replay cursor.
+
 ## GitHub Pages
 
 The **Documentation** workflow builds and checks both outputs on relevant PRs and pushes. It uploads only `site/`, containing generated documentation and the demo. Internal reports, local memories, application source maps, credentials, and Go runtime state are not part of that directory.

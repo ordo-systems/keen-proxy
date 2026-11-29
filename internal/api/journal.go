@@ -79,6 +79,7 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	fmt.Fprint(w, ": ok\n\n")
 	flusher.Flush()
+	eventPrefix := "id: " + j.Generation() + "\ndata: "
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
 	for {
@@ -90,11 +91,11 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		case e := <-ch:
 			raw, _ := json.Marshal(e)
-			fmt.Fprintf(w, "data: %s\n\n", raw)
+			fmt.Fprintf(w, "%s%s\n\n", eventPrefix, raw)
 			// Batch writes to avoid flushing once per entry under load.
 			for n := len(ch); n > 0; n-- {
 				raw, _ = json.Marshal(<-ch)
-				fmt.Fprintf(w, "data: %s\n\n", raw)
+				fmt.Fprintf(w, "%s%s\n\n", eventPrefix, raw)
 			}
 			flusher.Flush()
 		}

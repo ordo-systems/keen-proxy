@@ -5,7 +5,8 @@ import type { JournalEntry, JournalKind, JournalPage } from '../src/types.ts'
 import { useJournalHistory } from '../src/useJournalHistory.ts'
 
 const entry = (id: number): JournalEntry => ({ id, time: '2026-11-06T10:24:01Z' })
-const page = (ids: number[], has_more = true): JournalPage => ({ entries: ids.map(entry), has_more, facets: {} })
+const page = (ids: number[], has_more = true, generation = 'generation-a'): JournalPage =>
+  ({ generation, entries: ids.map(entry), has_more, facets: {} })
 
 function setup(kind: JournalKind = 'system', limit = 2) {
   const requests: {
@@ -20,7 +21,10 @@ function setup(kind: JournalKind = 'system', limit = 2) {
     requests.push({ before, hideQUICCancel, respond: resolve, reject })
     return promise
   }, error => errors.push(error))
-  return { ...history, requests, errors, ids: () => history.entries.value.map(row => row.id) }
+  return {
+    ...history, requests, errors, ids: () => history.entries.value.map(row => row.id),
+    receive: (row: JournalEntry, live: boolean, generation = 'generation-a') => history.receive(row, live, generation),
+  }
 }
 
 test('a delayed live row below an accepted page cannot skip server history', async () => {
@@ -242,12 +246,12 @@ test('reconnect replaces old IDs and keeps live arrivals from the new journal', 
   const stale = journal.load(true)
   const reconnected = journal.reconnect(true)
   assert.equal(journal.requests[2]?.before, undefined)
-  journal.receive(entry(2), true)
+  journal.receive(entry(2), true, 'generation-b')
   journal.requests[1]!.respond(page([198, 197]))
-  journal.requests[2]!.respond(page([1], false))
+  journal.requests[2]!.respond(page([1], false, 'generation-b'))
   await Promise.all([stale, reconnected])
   assert.deepEqual(journal.ids(), [2, 1])
-  assert.equal(journal.receive(entry(3), true), true)
+  assert.equal(journal.receive(entry(3), true, 'generation-b'), true)
   assert.deepEqual(journal.ids(), [3, 2, 1])
 })
 
@@ -288,16 +292,16 @@ test('paused reconnect does not mistake a reused ID for an old repeat', async ()
   await initial
   journal.reconnect(false)
   const reload = journal.load()
-  journal.receive({ ...entry(2), message: 'New daemon' }, false)
-  journal.receive({ ...entry(2), message: 'New daemon', count: 2 }, false)
+  journal.receive({ ...entry(2), message: 'New daemon' }, false, 'generation-b')
+  journal.receive({ ...entry(2), message: 'New daemon', count: 2 }, false, 'generation-b')
   assert.equal(journal.missed.value, 1)
   assert.deepEqual(journal.entries.value, [entry(2)])
-  journal.requests[1]!.respond(page([1], false))
+  journal.requests[1]!.respond(page([1], false, 'generation-b'))
   await reload
   assert.deepEqual(journal.ids(), [1])
   assert.equal(journal.missed.value, 1)
   const resumed = journal.resume()
-  journal.requests[2]!.respond(page([2, 1], false))
+  journal.requests[2]!.respond(page([2, 1], false, 'generation-b'))
   await resumed
   assert.deepEqual(journal.ids(), [2, 1])
   assert.equal(journal.missed.value, 0)
@@ -568,7 +572,62 @@ test('a same-stream snapshot preserves a displayed repeat evicted from the refre
 
   const reopened = journal.reconnect(true)
   const reused = { ...entry(10), message: 'New daemon' }
-  journal.requests[2]!.respond({ ...page([]), entries: [reused] })
+  journal.requests[2]!.respond({ ...page([], false, 'generation-b'), entries: [reused] })
   await reopened
   assert.deepEqual(journal.entries.value, [reused])
+})
+
+test('HTTP can replace reused IDs before the paused stream reopens', async () => {
+  for (const sameText of [false, true]) {
+    const journal = setup()
+    const stale = { ...entry(10), message: 'Old timeout', count: 8 }
+    const initial = journal.load()
+    journal.requests[0]!.respond({ ...page([]), entries: [stale] })
+    await initial
+    const reload = journal.load()
+    journal.receive({ ...stale, count: 9 }, false)
+    const current = { ...entry(10), message: sameText ? stale.message : 'New daemon' }
+    journal.requests[1]!.respond({ ...page([], false, 'generation-b'), entries: [current] })
+    await reload
+    journal.receive({ ...stale, count: 10 }, false)
+    journal.reconnect(false)
+    assert.deepEqual(journal.entries.value, [current])
+    assert.equal(journal.missed.value, 0)
+  }
+})
+
+test('an older page from another generation discards its cursor and reloads page one', async () => {
+  const journal = setup()
+  const initial = journal.load()
+  journal.requests[0]!.respond(page([10, 9]))
+  await initial
+  const older = journal.load(true)
+  assert.equal(journal.requests[1]?.before, 9)
+  journal.requests[1]!.respond(page([8, 7], true, 'generation-b'))
+  await Promise.resolve()
+  assert.equal(journal.requests.length, 3)
+  assert.equal(journal.requests[2]?.before, undefined)
+  journal.receive(entry(11), true)
+  assert.deepEqual(journal.ids(), [])
+  journal.requests[2]!.respond(page([2, 1], false, 'generation-b'))
+  await older
+  assert.deepEqual(journal.ids(), [2, 1])
+})
+
+test('same-generation reopen keeps a repeat evicted during paused reconciliation', async () => {
+  const journal = setup()
+  const stale = { ...entry(10), count: 2 }
+  const initial = journal.load()
+  journal.requests[0]!.respond({ ...page([]), entries: [stale] })
+  await initial
+
+  journal.reconnect(false)
+  const reload = journal.load()
+  const latest = { ...stale, count: 3 }
+  journal.receive(latest, false)
+  journal.receive(entry(11), false)
+  journal.receive(entry(12), false)
+  journal.requests[1]!.respond({ ...page([]), entries: [stale] })
+  await reload
+  assert.deepEqual(journal.entries.value, [latest])
 })

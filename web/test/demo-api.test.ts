@@ -404,14 +404,18 @@ test('demo updates, rolls back, and saves a schedule without fetching', async (t
 
 test('demo journal streams new records and stops after close', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
-  const previous = (await api.journal('routes', {})).entries[0]!
+  const { entries: [previous], generation } = await api.journal('routes', {})
+  assert.ok(generation)
   const stream = api.journalStream('routes')
   t.after(() => stream.close())
   const seen: number[] = []
-  stream.onmessage = (event) => seen.push(JSON.parse(event.data).id)
+  stream.onmessage = (event) => {
+    assert.equal(event.lastEventId, generation)
+    seen.push(JSON.parse(event.data).id)
+  }
   t.mock.timers.tick(3000)
   assert.equal(seen.length, 1)
-  assert.ok(seen[0]! > previous.id)
+  assert.ok(seen[0]! > previous!.id)
   stream.close()
   t.mock.timers.tick(6000)
   assert.equal(seen.length, 1)

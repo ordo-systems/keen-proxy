@@ -171,7 +171,7 @@ function connect() {
   stream.onmessage = (ev) => {
     if (source !== stream) return
     const e = JSON.parse(ev.data) as JournalEntry
-    if (!matches(e) || !receive(e, live.value)) return
+    if (!matches(e) || !receive(e, live.value, ev.lastEventId)) return
     fresh.value.add(e.id)
     setTimeout(() => fresh.value.delete(e.id), 1500)
   }

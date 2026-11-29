@@ -98,7 +98,7 @@ function matches(entry: JournalEntry, keys: readonly (keyof JournalEntry)[], que
     matchesJournalText(entry, search)
 }
 
-function journalPage(records: JournalEntry[], kind: JournalKind, query: Query): JournalPage {
+function journalPage(records: JournalEntry[], kind: JournalKind, query: Query, generation: string): JournalPage {
   const keys = fields[kind]
   const before = Number(query.before) || Infinity
   const limit = Math.min(DEMO_JOURNAL_LIMIT, Math.max(1, Math.floor(Number(query.limit) || 50)))
@@ -106,12 +106,15 @@ function journalPage(records: JournalEntry[], kind: JournalKind, query: Query): 
   const hide = kind === 'system' && query.hide_quic_cancel === '1'
   const found = records.filter(entry => entry.id < before && (!hide || !isRemoteQUICCancel(entry)) && matches(entry, keys, query, search)).reverse()
   const facets = Object.fromEntries(keys.map(key => [key, [...new Set(records.map(entry => String(entry[key] ?? '')).filter(Boolean))].sort()]))
-  return { entries: found.slice(0, limit).map(entry => ({ ...entry })), has_more: found.length > limit, facets }
+  return { generation, entries: found.slice(0, limit).map(entry => ({ ...entry })), has_more: found.length > limit, facets }
 }
+
+let nextDemoGeneration = 0
 
 // Share one session clock and a bounded journal between snapshots and subscriptions.
 export function createTelemetry(now: () => number, lookupGeo: (ip: string) => GeoLookup) {
   const started = now()
+  const generation = `demo-${++nextDemoGeneration}`
   const epoch = started - (HISTORY - 1) * DEMO_TICK_MS
   let frame = HISTORY - 1 - SEED_ROUTES
   const time = new Date(started).toISOString()
@@ -144,6 +147,6 @@ export function createTelemetry(now: () => number, lookupGeo: (ip: string) => Ge
   return {
     started: time, sync, applied,
     stats: (config: Config, series: boolean) => snapshot(config, frame, epoch, series),
-    journal: (kind: JournalKind, query: Query) => journalPage(records[kind], kind, query),
+    journal: (kind: JournalKind, query: Query) => journalPage(records[kind], kind, query, `${generation}-${kind}`),
   }
 }

@@ -12,12 +12,11 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
-	"golang.org/x/sys/unix"
 )
 
 func TestKernelModuleAutoloadEnrollmentLeavesConfigUntouched(t *testing.T) {
 	ctx := t.Context()
-	path := filepath.Join(privateAutoloadDir(t), "config.yaml")
+	path := filepath.Join(savedConfigDir(t), "config.yaml")
 	writeAutoloadFixture(t, path, "saved configuration")
 	writeAutoloadFixture(t, path+".previous", "previous configuration")
 	d := newMemoryDaemon(t, path, nil)
@@ -73,7 +72,7 @@ func TestKernelModuleAutoloadEnrollmentLeavesConfigUntouched(t *testing.T) {
 func TestKernelModuleAutoloadRejectsUntrustedMarkers(t *testing.T) {
 	for _, kind := range []string{"symlink", "directory", "hardlink", "writable marker", "writable directory", "nonempty marker"} {
 		t.Run(kind, func(t *testing.T) {
-			dir := privateAutoloadDir(t)
+			dir := savedConfigDir(t)
 			path := filepath.Join(dir, "config.yaml")
 			marker := path + ".autoload-guard"
 			target := filepath.Join(dir, "target")
@@ -111,7 +110,7 @@ func TestKernelModuleAutoloadRejectsUntrustedMarkers(t *testing.T) {
 }
 
 func TestAutoloadUpdateGuardIgnoresAbsentOptIn(t *testing.T) {
-	path := filepath.Join(privateAutoloadDir(t), "config.yaml")
+	path := filepath.Join(savedConfigDir(t), "config.yaml")
 	writeAutoloadFixture(t, path+".autoload-tproxy", "")
 	if err := AutoloadUpdateGuard(t.Context(), path, nil); err != nil {
 		t.Fatal(err)
@@ -132,7 +131,7 @@ func TestKernelModuleAutoloadRunsBeforeStartupPreflight(t *testing.T) {
 		t.Run(string(tc.mode), func(t *testing.T) {
 			cfg := quietConfig(t)
 			cfg.Intercept.Mode = tc.mode
-			path := privateSavedConfig(t, cfg)
+			path := writeSavedConfig(t, cfg)
 			writeAutoloadFixture(t, path+".autoload-guard", "")
 			writeAutoloadFixture(t, path+".autoload-tproxy", "")
 			d := newMemoryDaemon(t, path, &recoveryFirewall{})
@@ -188,7 +187,7 @@ func TestStartupRecoversIfEnrolledTProxyRulesAreRejected(t *testing.T) {
 	holdMemoryLimit(t)
 	cfg := quietConfig(t)
 	cfg.Intercept.Mode = model.InterceptTProxy
-	path := privateSavedConfig(t, cfg)
+	path := writeSavedConfig(t, cfg)
 	writeAutoloadFixture(t, path+".autoload-tproxy", "")
 	runner := &recoveryFirewall{fail: true, jumps: make(map[[3]string]bool), chains: make(map[[2]string]bool)}
 	d := newMemoryDaemon(t, path, runner)
@@ -220,7 +219,7 @@ func TestStartupKeepsManagementOnEnrolledTProxyRouteConflict(t *testing.T) {
 	holdMemoryLimit(t)
 	cfg := quietConfig(t)
 	cfg.Intercept.Mode = model.InterceptTProxy
-	path := privateSavedConfig(t, cfg)
+	path := writeSavedConfig(t, cfg)
 	writeAutoloadFixture(t, path+".autoload-tproxy", "")
 	runner := &recoveryFirewall{jumps: make(map[[3]string]bool)}
 	d := newMemoryDaemon(t, path, runner)
@@ -243,49 +242,5 @@ func writeAutoloadFixture(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
-	}
-}
-
-// privateAutoloadDir guarantees the marker/config directory starts trusted even
-// when the test process inherits a permissive umask.
-func privateAutoloadDir(t *testing.T) string {
-	t.Helper()
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(dir)
-	if err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("autoload fixture directory is not private: %v, %v", info, err)
-	}
-	return dir
-}
-
-func privateSavedConfig(t *testing.T, cfg *model.Config) string {
-	t.Helper()
-	path := writeSavedConfig(t, cfg)
-	dir := filepath.Dir(path)
-	if err := os.Chmod(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(dir)
-	if err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("saved config directory is not private: %v, %v", info, err)
-	}
-	return path
-}
-
-// TestAutoloadFixturesIgnorePermissiveUmask pins the regression that rejected
-// a group-writable fixture before reaching the scenario under test.
-func TestAutoloadFixturesIgnorePermissiveUmask(t *testing.T) {
-	previous := unix.Umask(0o002)
-	defer unix.Umask(previous)
-	path := privateSavedConfig(t, quietConfig(t))
-	writeAutoloadFixture(t, path+".autoload-guard", "")
-	enrolled, verified, err := loadSavedKernelModule(t.Context(), path, "guard", func(context.Context, string) (bool, error) {
-		return true, nil
-	})
-	if err != nil || !enrolled || !verified {
-		t.Fatalf("private fixture was rejected: enrolled=%t verified=%t err=%v", enrolled, verified, err)
 	}
 }

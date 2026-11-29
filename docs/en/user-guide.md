@@ -190,6 +190,10 @@ Open **Rules → Whitelist**. Create a group, name it, select its target connect
 Use `ru`, `.ru`, or `*.ru` to match the entire `.ru` domain suffix. All three match `ru` itself and names such as `example.ru`, but not `guru` or `example.ru.com`. This matches domain names, not the country of an IP address.
 The entry editor shows which entire zones will match before you save the draft. A single label consisting only of digits (such as `10`) is not a valid suffix; enter a full IP address or CIDR prefix to match by address.
 
+Open **Group priority** to see all groups, regardless of the selected connection or search. Drag a group by its handle or use the up/down buttons within its section. For example, put a work-domain exception above a broader `.ru` rule in **Split routing · domains and IPs**. The first matching group determines the route. Changes stay in the draft until **Apply**; discarding the draft restores the saved order.
+
+Groups cannot move across sections. Global blocks apply before routing groups. In split mode, explicit domains and IPs precede cached DNS addresses for traffic with no domain name, then country/category rules. With no matching split group, the route is direct. Reordering groups does not affect a full-tunnel target.
+
 To move several domain or country groups together, select their checkboxes, choose a target in **Change route**, and review the preview. Groups hidden by a filter can still be selected. Choose **Save to draft**, then **Apply** when ready.
 
 Expand an entry to see its current DNS observations and expiration. When there are no current addresses, the details distinguish expired addresses from a DNS answer with no cacheable IPv4 addresses. KeenProxy schedules a background lookup before the cached addresses expire, without extending their DNS TTL. A resolved address alone does not prove that application traffic followed the intended tunnel.

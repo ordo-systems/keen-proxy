@@ -22,6 +22,7 @@ import { categoryOptions, hasCategoryDatabase } from '../geoip'
 import DomainEntries from '../components/DomainEntries.vue'
 import ResourceExchangePanel from '../components/ResourceExchangePanel.vue'
 import SelectorEntries from '../components/SelectorEntries.vue'
+import GroupPriority from '../components/GroupPriority.vue'
 import { api } from '../api'
 import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled } from '../activation'
 import { groupKey, changeGroupTargets } from '../groups'
@@ -490,6 +491,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
         <p>{{ t('groups.intro', { n: entryTotals.total, active: entryTotals.active }) }}</p>
       </div>
       <div class="head-actions">
+        <GroupPriority :groups="groups" />
         <NButton type="primary" @click="addGroup">
           <template #icon><Plus :size="16" /></template>
           {{ t('groups.group') }}

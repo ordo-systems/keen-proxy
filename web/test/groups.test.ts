@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { groupKey, changeGroupTargets } from '../src/groups.ts'
+import { groupKey, changeGroupTargets, groupPriority, moveGroup } from '../src/groups.ts'
 import type { Group } from '../src/types.ts'
 test('selection follows identity after deletion, including hidden and disabled groups', () => {
   const first: Group = { name: 'first', target: 'old', entries: [] }
@@ -42,4 +42,28 @@ test('identical groups have distinct stable selection identities', () => {
   changeGroupTargets([a, b], new Set([groupKey(a)]), 'new', ['old', 'new'])
   assert.equal(a.target, 'new')
   assert.equal(b.target, 'old')
+})
+
+test('moving a group changes only the order within its routing tier', () => {
+  const broad: Group = { name: 'Russia', target: 'direct', entries: ['ru'] }
+  const geo: Group = { name: 'Countries', target: 'direct', entries: [], countries: ['RU'] }
+  const block: Group = { name: 'Blocked', target: 'block', entries: ['ads.example'] }
+  const first: Group = { name: 'VPN1', target: 'vpn1', entries: ['example.ru'], disabled: true }
+  const work: Group = { name: 'Work', target: 'vpn2', entries: ['work.example.ru'] }
+  const groups = [broad, geo, first, block, work]
+  const key = groupKey(work)
+
+  assert.equal(moveGroup(groups, work, geo), false)
+  assert.equal(moveGroup(groups, work, block), false)
+  assert.equal(moveGroup(groups, work, broad), true)
+  assert.deepEqual(groups, [work, geo, broad, block, first])
+  assert.equal(groupKey(groups[0]!), key)
+  assert.equal(moveGroup(groups, work, first), true)
+  assert.deepEqual(groups, [broad, geo, first, block, work])
+  assert.equal(moveGroup(groups, work, { ...work }), false)
+})
+
+test('an empty GeoIP selector does not put a draft group into the GeoIP tier', () => {
+  assert.equal(groupPriority({ name: 'Empty', target: 'direct', entries: [], countries: [] }), 2)
+  assert.equal(groupPriority({ name: 'Geo block', target: 'block', entries: [], categories: ['LIST'] }), 1)
 })

@@ -146,6 +146,62 @@ clients:
 	}
 }
 
+func TestReorderOverlappingSplitGroups(t *testing.T) {
+	cfg, err := model.Parse([]byte(`
+connections:
+  - {id: work, type: link, link: "socks5://203.0.113.9:1080"}
+groups:
+  - {name: Russian domains, target: direct, entries: ["*.ru"]}
+  - {name: Country, target: direct, countries: [RU]}
+  - {name: Block ads, target: block, entries: [ads.example]}
+  - {name: Work exception, target: work, entries: [work.example.ru]}
+networks:
+  - {name: Home, cidr: 192.168.7.0/24, mode: split}
+clients:
+  - {name: Laptop, mac: "02:00:00:00:00:01", ip: 192.168.7.42, mode: split}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertOrder := func(first, second string) {
+		t.Helper()
+		out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var parsed struct {
+			Route struct {
+				Rules []json.RawMessage `json:"rules"`
+			} `json:"route"`
+		}
+		if err := json.Unmarshal(out.SingBox, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		for _, source := range []string{`"clients-split"`, `"192.168.7.0/24"`} {
+			var routes []string
+			for _, raw := range parsed.Route.Rules {
+				r := string(raw)
+				if !strings.Contains(r, source) || (!strings.Contains(r, `"group-0"`) && !strings.Contains(r, `"group-3"`)) {
+					continue
+				}
+				var rule struct {
+					Outbound string `json:"outbound"`
+				}
+				if err := json.Unmarshal(raw, &rule); err != nil {
+					t.Fatal(err)
+				}
+				routes = append(routes, rule.Outbound)
+			}
+			if got := strings.Join(routes, ","); got != first+","+second {
+				t.Errorf("%s: overlapping rule precedence = %s, want %s,%s", source, got, first, second)
+			}
+		}
+	}
+	assertOrder("direct", "work")
+	cfg.Groups[0], cfg.Groups[3] = cfg.Groups[3], cfg.Groups[0]
+	assertOrder("work", "direct")
+}
+
 // Category groups reference geocat-<label> sets and may combine labels with countries.
 func TestCategoryGroups(t *testing.T) {
 	cfg, err := model.Parse([]byte(`

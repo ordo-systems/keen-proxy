@@ -396,6 +396,9 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
+      # Sigstore-signed build provenance for new release payloads.
+      id-token: write
+      attestations: write
     env:
       RELEASE_ID: ${{ needs.version.outputs.id }}
       RELEASE_TAG: ${{ needs.version.outputs.tag }}
@@ -423,6 +426,12 @@ jobs:
         with:
           name: release-payload-${{ github.run_id }}
           path: dist
+      # Repairs never attest a rebuild of already published bytes.
+      - name: Attest build provenance of checksummed release files
+        if: env.RELEASE_RECOVERY == 'false'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
         run: bash tools/publish-release-assets.sh dist

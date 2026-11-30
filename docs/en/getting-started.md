@@ -141,6 +141,8 @@ Replace `vX.Y.Z` and the file name as needed. The chain stops if the tag lookup 
 
 Resuming a draft from a later `main` commit creates no new attestations. Files that the original run signed before its upload failed still verify with those attestations; any other file in such a release has none. A matching `SHA256SUMS` entry then only shows that the file matches the release's checksum list, not that it was built by the release workflow.
 
+Releases that include `keenproxy.spdx.json` also ship an SPDX software bill of materials for all binaries and the embedded panel. Verify it with the same command, then feed it to an SBOM-aware scanner, for example `grype sbom:keenproxy.spdx.json`. See [Software bill of materials](development.md#software-bill-of-materials).
+
 ## Update from the panel
 
 On a managed Entware or native OpenWrt installation, **Settings → Updates** shows the installed version, the latest available stable release, and the previous installed version when recorded. Upgrade once with the command-line bootstrap if the current build predates panel updates. To make that older release a rollback target, first rerun the current bootstrap with the exact tag and build variant already installed, then upgrade. Native OpenWrt additionally requires that target release's procd asset. Update actions and schedule changes require the panel token, including on trusted networks.

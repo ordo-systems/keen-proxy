@@ -17,7 +17,7 @@ NPM := PATH="$(NODE_BIN):$$PATH" npm
 # Preview identity is separate from the last published installer version.
 DEMO_VERSION = $(shell PATH="$(NODE_BIN):$$PATH" node -p "require('./web/src/demo/release.json').version")
 
-.PHONY: test test-race coverage vet web build ui-demo build-router build-router-lite build-router-ci build-router-lite-ci clean integration test-install check-language check-secrets test-secrets docs docs-preview memory-regression memory-regression-unit memory-stress memory-build-settings check-presets
+.PHONY: test test-race coverage vet web build ui-demo build-router build-router-lite build-router-ci build-router-lite-ci clean integration test-install check-language check-secrets test-secrets docs docs-preview memory-regression memory-regression-unit memory-stress memory-build-settings check-presets vulncheck sbom
 
 check-language:
 	python3 -B -m unittest discover -s test/language -v
@@ -45,6 +45,15 @@ test: check-language test-install memory-regression-unit test-secrets check-pres
 test-race:
 	CGO_ENABLED=1 $(GO) test -race -tags $(TAGS) ./internal/... ./cmd/...
 	CGO_ENABLED=1 $(GO) test -race -tags keenproxy_lite,$(PROTO_TAGS) ./internal/engine/ ./internal/links/
+
+# Known vulnerabilities in reachable Go code, the pinned toolchain's standard
+# library, and production frontend packages. Needs network access.
+vulncheck:
+	tools/vulncheck.sh .
+
+# SPDX SBOM of the router binaries already built in dist/ and the embedded panel.
+sbom:
+	tools/generate-sbom.sh dist dist/keenproxy.spdx.json "$(or $(RELEASE_VERSION),dev)"
 
 coverage:
 	$(GO) test -tags $(TAGS) -coverprofile=coverage.out ./internal/... ./cmd/...

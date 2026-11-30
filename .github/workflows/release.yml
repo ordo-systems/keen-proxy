@@ -122,6 +122,7 @@ jobs:
       native: ${{ steps.contract.outputs.native }}
       entware_controller: ${{ steps.contract.outputs.entware_controller }}
       bootstrap: ${{ steps.contract.outputs.bootstrap }}
+      sbom: ${{ steps.contract.outputs.sbom }}
       architectures: ${{ steps.contract.outputs.architectures }}
     env:
       RELEASE_TAG: ${{ needs.version.outputs.tag }}
@@ -160,6 +161,12 @@ jobs:
             echo 'bootstrap=true' >> "$GITHUB_OUTPUT"
           else
             echo 'bootstrap=false' >> "$GITHUB_OUTPUT"
+          fi
+          # Tags whose source has the generator publish an SBOM; older layouts stay unchanged.
+          if [[ -f tools/generate-sbom.sh ]]; then
+            echo 'sbom=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'sbom=false' >> "$GITHUB_OUTPUT"
           fi
           # These commits introduced the four- and six-architecture layouts.
           four=afcb24932126ee4a60e862dcce6e53978f740f92
@@ -304,6 +311,7 @@ jobs:
         env:
           RELEASE_ARCHITECTURES: ${{ steps.contract.outputs.architectures }}
           RELEASE_BOOTSTRAP: ${{ steps.contract.outputs.bootstrap }}
+          RELEASE_SBOM: ${{ steps.contract.outputs.sbom }}
         run: |
           source_dir=$(mktemp -d)
           trap 'rm -rf "$source_dir"' EXIT
@@ -330,6 +338,13 @@ jobs:
           if [ -f tools/keenproxy.openwrt ]; then
             cp tools/keenproxy.openwrt dist/keenproxy.openwrt
             service_assets+=(keenproxy.openwrt)
+          fi
+          sbom_assets=()
+          if [[ "$RELEASE_SBOM" == true ]]; then
+            tools/generate-sbom.sh dist dist/keenproxy.spdx.json "$RELEASE_TAG"
+            sbom_assets+=(keenproxy.spdx.json)
+          else
+            rm -f dist/keenproxy.spdx.json
           fi
           notices=(LICENSE THIRD_PARTY_NOTICES.md)
           if [ -f PRESET_SOURCES.md ]; then
@@ -368,7 +383,7 @@ jobs:
           done
           test "$(printf '%s\n' "${actual[@]}" | LC_ALL=C sort)" = "$(printf '%s\n' "${binaries[@]}" | LC_ALL=C sort)"
           sha256sum "${binaries[@]}" keenproxy-source.tar.gz \
-            keenproxy-notices.tar.gz "${service_assets[@]}" BUILD_INFO.txt > SHA256SUMS
+            keenproxy-notices.tar.gz "${service_assets[@]}" "${sbom_assets[@]}" BUILD_INFO.txt > SHA256SUMS
       - name: Retain the exact release payload
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -388,6 +403,7 @@ jobs:
             dist/S99keenproxy
             dist/keenproxy.openwrt
             dist/BUILD_INFO.txt
+            dist/keenproxy.spdx.json
             dist/SHA256SUMS
 
   publish:
@@ -406,6 +422,7 @@ jobs:
       RELEASE_NATIVE: ${{ needs.assets.outputs.native }}
       RELEASE_ENTWARE_CONTROLLER: ${{ needs.assets.outputs.entware_controller }}
       RELEASE_BOOTSTRAP: ${{ needs.assets.outputs.bootstrap }}
+      RELEASE_SBOM: ${{ needs.assets.outputs.sbom }}
       RELEASE_ARCHITECTURES: ${{ needs.assets.outputs.architectures }}
       RELEASE_RECOVERY: ${{ needs.version.outputs.recovery }}
       GH_REPO: ${{ github.repository }}

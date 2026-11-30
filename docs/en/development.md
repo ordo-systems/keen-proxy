@@ -56,9 +56,23 @@ The WireGuard/AWG replacement pins the exact [Leadaxe fork](https://github.com/L
 
 KeenProxy limits WireGuard/AWG socket reads on Linux to 32 datagrams per batch instead of 128. Each receive loop reserves 2 MiB instead of 8 MiB for those slots. The smaller batch disables receive GRO but keeps batched reads and transmit GSO.
 
-Makefile and CI select Go **1.27.3** from the root `go.mod` `go` directive, preserving main's language floor. For direct commands, use `GOTOOLCHAIN=go1.27.3 go …` when your PATH selects a different compiler. Do not copy the entire upstream `LX_TAGS`: KeenProxy owns a smaller full/lite feature set and does not enable the tags requiring `-checklinkname=0`.
+Makefile and CI select Go **1.27.4** from the root `go.mod` `go` directive, preserving main's language floor. For direct commands, use `GOTOOLCHAIN=go1.27.4 go …` when your PATH selects a different compiler. Do not copy the entire upstream `LX_TAGS`: KeenProxy owns a smaller full/lite feature set and does not enable the tags requiring `-checklinkname=0`.
 
 Release source archives contain the module manifests and build scripts. Rebuilding fetches the exact versions verified by `go.sum`; it does not require Git submodule initialization. Do not replace pins with `@latest`.
+
+## Security scanning
+
+`make vulncheck` runs `tools/vulncheck.sh`. It builds a pinned govulncheck and scans `./cmd/keenproxy` for linux/amd64 with cgo disabled, the `go.mod` toolchain, and both the full and lite Makefile tags, so standard-library advisories match the compiler and build configuration of the router binaries. Other architectures share the module set, but architecture-specific code is analyzed only for amd64; test tooling is outside the scan. It then runs `npm audit --omit=dev` for the frontend packages embedded in the panel. Govulncheck fails only on vulnerabilities reachable from KeenProxy code; module-only findings are informational. The scan needs network access to the Go vulnerability database and the npm registry.
+
+The **Security scans** workflow runs the same check on pull requests, on `main`, and daily. Scheduled and manual runs also rescan the source of the latest published release with that release's toolchain, lockfiles, and tags, so advisories disclosed after a release surface without a new commit. A new advisory can fail an unrelated pull request: update the dependency or the `go` directive instead of skipping the scan. A failed release rescan calls for a patch release.
+
+The **CodeQL** workflow analyzes Go (compiled with the full protocol tags), TypeScript/Vue, and the workflow files on pull requests, on `main`, and weekly. Findings appear in the repository's code scanning alerts. Repository rules decide whether either check is required for merging.
+
+### Software bill of materials
+
+New releases publish `keenproxy.spdx.json`, an SPDX 2.3 JSON SBOM listed in `SHA256SUMS`. When the release run attests its payload, the SBOM is covered by the [release provenance](getting-started.md#verify-release-provenance) attestation like every other listed file; a draft resumed from a later `main` commit publishes without new attestations. `tools/generate-sbom.sh` runs a pinned Syft over every router binary and the production part of `web/package-lock.json`. Go modules, replacements, and the standard library version come from each binary's embedded build information, so the SBOM reflects the actual build tags and toolchain.
+
+The document uses the commit time as its creation time and a namespace derived from the version, the commit, and a digest of the normalized document, so different inventories never share a namespace. Rebuilding the same payload yields identical bytes, so a release repair can verify an already published SBOM. Releases built before the generator existed have no SBOM, and their repairs keep the original layout. To produce one locally after `make build-router build-router-lite`, run `make sbom`; it writes `dist/keenproxy.spdx.json` and uses `RELEASE_VERSION` when set.
 
 ## Memory regression gate
 

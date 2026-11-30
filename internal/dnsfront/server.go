@@ -11,8 +11,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -108,14 +110,8 @@ func (s *Server) Start() error {
 	if s.cfg.IPv4Only {
 		udpNetwork, tcpNetwork = "udp4", "tcp4"
 	}
-	udpConn, err := net.ListenPacket(udpNetwork, s.cfg.Listen)
+	udpConn, tcpLn, err := listenDNS(udpNetwork, tcpNetwork, s.cfg.Listen, net.ListenPacket, net.Listen)
 	if err != nil {
-		return err
-	}
-	// Bind TCP to the actual UDP address, including an automatically assigned port.
-	tcpLn, err := net.Listen(tcpNetwork, udpConn.LocalAddr().String())
-	if err != nil {
-		udpConn.Close()
 		return err
 	}
 	udp := &dns.Server{PacketConn: udpConn, Handler: h}
@@ -131,6 +127,34 @@ func (s *Server) Start() error {
 	}
 	s.udp, s.tcp = udp, tcp
 	return nil
+}
+
+// listenDNS opens both transports on one port. The kernel allocates ephemeral
+// ports independently for UDP and TCP, so a UDP allocation can collide on TCP.
+func listenDNS(udpNetwork, tcpNetwork, address string,
+	listenPacket func(string, string) (net.PacketConn, error),
+	listen func(string, string) (net.Listener, error),
+) (net.PacketConn, net.Listener, error) {
+	_, port, _ := net.SplitHostPort(address)
+	number, err := strconv.ParseUint(port, 10, 16)
+	attempts := 1
+	if err == nil && number == 0 {
+		attempts = 8
+	}
+	for attempt := 1; ; attempt++ {
+		udpConn, err := listenPacket(udpNetwork, address)
+		if err != nil {
+			return nil, nil, err
+		}
+		tcpLn, err := listen(tcpNetwork, udpConn.LocalAddr().String())
+		if err == nil {
+			return udpConn, tcpLn, nil
+		}
+		udpConn.Close()
+		if attempt == attempts || !errors.Is(err, syscall.EADDRINUSE) {
+			return nil, nil, err
+		}
+	}
 }
 
 // A bound socket is not enough: Shutdown refuses to close a server until

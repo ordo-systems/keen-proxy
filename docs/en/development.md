@@ -28,7 +28,7 @@ Open `http://localhost:8097/` for English, `/ru/` for Russian and `/demo/` for t
 
 ## Go race detector
 
-Run `make test-race` to repeat the full-build and lite Go tests of `make test` with `-race`. The race detector requires cgo, so the target sets `CGO_ENABLED=1` and needs a C compiler on Linux. Race-instrumented tests run several times slower. The **Go race detector** CI job runs the same target on every pull request. It finds only races that the tests actually execute and does not cover router builds, which use `CGO_ENABLED=0`.
+Run `make test-race` to repeat the full-build and lite Go tests of `make test` with `-race`. The race detector requires cgo, so the target sets `CGO_ENABLED=1` and needs a C compiler on Linux. Race-instrumented tests run several times slower. The **Go race detector** CI job runs the same target on every pull request. In a release run it skips only a draft revision that is an ancestor of, or equal to, the last `main` commit before the target existed; a missing target on any later revision fails the job. It finds only races that the tests actually execute and does not cover router builds, which use `CGO_ENABLED=0`.
 
 ## Go test coverage
 

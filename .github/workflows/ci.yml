@@ -76,17 +76,37 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ inputs.source_ref || github.sha }}
+          # Full history is required for the fixed pre-target boundary.
+          fetch-depth: 0
           persist-credentials: false
+      # A fresh release dispatch can verify a draft pinned before make test-race
+      # existed. Skip only revisions that are ancestors of, or equal to, the last
+      # main commit without the target. A missing target elsewhere stays fatal.
+      - name: Skip revisions before the race target
+        id: scope
+        env:
+          BOUNDARY: f6ade0aaa8875d7f75f8188c5a5fa0fca2af7b42
+        run: |
+          git cat-file -e "$BOUNDARY^{commit}"
+          if git merge-base --is-ancestor HEAD "$BOUNDARY"; then
+            echo "::notice::$(git rev-parse HEAD) predates make test-race; skipping the race detector."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
       - name: Read pinned Go version
+        if: steps.scope.outputs.skip == 'false'
         id: go-version
         run: |
           version=$(awk '$1 == "go" {print $2}' go.mod)
           echo "version=$version" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        if: steps.scope.outputs.skip == 'false'
         with:
           go-version: ${{ steps.go-version.outputs.version }}
           cache-dependency-path: go.sum
       - name: Go tests with the race detector
+        if: steps.scope.outputs.skip == 'false'
         run: make test-race
 
   presets:

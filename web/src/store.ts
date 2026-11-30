@@ -65,6 +65,11 @@ type DraftRequest = { sent: string; clients: Client[] }
 // commits exactly what the user applied. Set together with state.tokenRequired.
 let refused: DraftRequest | undefined
 
+// Counts returns of the draft to its saved state. An Apply whose refusal
+// arrives after such a return no longer describes what the user wants to
+// confirm, even if newer edits made the draft dirty again.
+let cleanGeneration = 0
+
 function setRefused(request: DraftRequest | undefined) {
   refused = request
   state.tokenRequired = request !== undefined
@@ -85,6 +90,7 @@ function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> 
   // Compare ingress with the pre-Apply baseline, not with newer draft edits.
   const previousLAN = state.saved ? (JSON.parse(state.saved) as Config).lan : undefined
   const sessionAtApply = draftSession
+  const cleanAtSend = cleanGeneration
   // A read started before this write cannot establish a post-Apply baseline.
   configGeneration++
   pendingConfig = undefined
@@ -113,8 +119,9 @@ function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> 
     if (sessionAtApply === draftSession) {
       state.error = e instanceof ApiError && e.status === 409 ? t('settings.staleConfig') : (e as Error).message
       // A token retry keeps the prompt and the refused snapshot whatever the outcome.
-      // A draft already restored to its saved state has nothing left to confirm.
-      if (oneShotToken === undefined) setRefused(panelTokenRefusal(e) && store.dirty.value ? request : undefined)
+      // A draft restored to its saved state during this Apply has nothing left to confirm.
+      const confirmable = panelTokenRefusal(e) && cleanGeneration === cleanAtSend && store.dirty.value
+      if (oneShotToken === undefined) setRefused(confirmable ? request : undefined)
     }
     throw e
   }).finally(() => {
@@ -333,7 +340,11 @@ export const store = {
 
 // A confirmation belongs to unsaved edits: once the draft matches the saved
 // configuration again, drop it so a later edit cannot revive it.
-watch(store.dirty, (dirty) => { if (!dirty) setRefused(undefined) }, { flush: 'sync' })
+watch(store.dirty, (dirty) => {
+  if (dirty) return
+  cleanGeneration++
+  setRefused(undefined)
+}, { flush: 'sync' })
 
 // Route choices include configured connections, subscriptions, and built-in actions.
 export const targets = computed(() => {

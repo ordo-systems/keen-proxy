@@ -846,3 +846,25 @@ test('restoring the saved draft while a confirmation is pending drops it', async
   await assert.rejects(store.applyWithToken('secret'))
   assert.equal(sent.length, 1)
 })
+
+test('a refusal is not queued when the draft was restored during that Apply', async (t) => {
+  const sent: Sent[] = []
+  const firstReply = Promise.withResolvers<Response>()
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    record(sent, url, init)
+    return firstReply.promise
+  })
+  const draft = store.state.config!
+  draft.api.listen = ':9090'
+  const apply = store.apply()
+  // Restore the saved listener, then make an unrelated edit, before the refusal.
+  draft.api.listen = ':8080'
+  draft.lan.wan = 'eth9'
+  firstReply.resolve(tokenRefusal())
+  await assert.rejects(apply)
+  assert.equal(store.state.tokenRequired, false)
+  await assert.rejects(store.applyWithToken('secret'))
+  assert.equal(sent.length, 1)
+  assert.equal(store.state.config!.lan.wan, 'eth9')
+  assert.equal(store.dirty.value, true)
+})

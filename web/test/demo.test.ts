@@ -250,6 +250,21 @@ test('demo preset updates keep removed managed prefixes out and retain manual en
   }
 })
 
+test('demo preset treats equivalent IP entries alike and does not resolve prefixes', () => {
+  const demo = createDemo()
+  const draft = demo.preview(demo.config(), 'sample-work', 'direct').config
+  const index = draft.groups!.length - 1
+  const group = draft.groups![index]!
+  group.entries = group.entries.map(entry => entry === '192.0.2.20/32' ? '192.0.2.20' : entry)
+  const preview = demo.preview(draft, 'sample-work', 'direct', index)
+  assert.deepEqual(preview.diff, { added: [], removed: [] })
+  demo.save(preview.config)
+  const names = demo.domains().records.map(record => record.name)
+  assert.ok(names.includes('meet.example.com'))
+  assert.ok(names.includes('work.example.com'))
+  assert.ok(!names.includes('192.0.2.20/32'))
+})
+
 test('demo routing skips a disabled connection and entry and keeps preset switches', () => {
   let now = Date.UTC(2026, 0, 1)
   const demo = createDemo(() => now)

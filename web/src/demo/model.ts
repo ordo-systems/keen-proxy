@@ -323,7 +323,10 @@ function preview(config: Config, id: string, target: string, index?: number) {
   if (index === undefined) draft.groups.push(group)
   else draft.groups[index] = group
   validate(draft)
-  return { config: draft, diff: { added: group.entries.filter(e => !old.includes(e)), removed: old.filter(e => !group.entries.includes(e)) } }
+  return { config: draft, diff: {
+    added: group.entries.filter(entry => !current.has(entryIdentity(entry))),
+    removed: old.filter(entry => !entries.has(entryIdentity(entry))),
+  } }
 }
 
 // A disabled profile is unavailable. Do not invent a network measurement for it.
@@ -338,7 +341,10 @@ function routingNames(saved: Config): string[] {
   return (saved.groups ?? []).flatMap(group => {
     if (group.disabled || isGeo(group)) return []
     const off = groupDisabledEntryKeys(group)
-    return off.size ? group.entries.filter(entry => !off.has(entryIdentity(entry))) : group.entries
+    return group.entries.flatMap(entry => {
+      const parsed = canonicalEntry(entry)
+      return parsed.type === 'domain_suffix' && !off.has(entryIdentity(parsed)) ? [parsed.value] : []
+    })
   })
 }
 

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -300,13 +301,36 @@ func TestMemoryLimitStartFailureRestoresBaseline(t *testing.T) {
 	baseline := int64(300) * memoryMiB
 	debug.SetMemoryLimit(baseline)
 	cfg := quietConfig(t)
+	cfg.GeoIP.Databases[0].Enabled = true // The fixture has no downloaded database.
 	cfg.System.MemoryLimitMiB = new(model.MemoryLimitMiB(400))
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{fail: true})
+	var logs bytes.Buffer
+	d.log = slog.New(slog.NewTextHandler(&logs, nil))
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	err := d.Run(ctx)
 	if err == nil || !strings.Contains(err.Error(), "interception rules") {
 		t.Fatalf("start failure: %v", err)
+	}
+	remaining := logs.String()
+	for _, phase := range []struct{ name, ok string }{
+		{`"geo databases"`, "false"},
+		{`"compile configuration"`, "true"},
+		{`"publish rule sets"`, "true"},
+		{`"sing-box apply"`, "true"},
+		{`"DNS listener"`, "true"},
+		{"firewall", "false"},
+	} {
+		_, after, found := strings.Cut(remaining, `"startup phase finished" phase=`+phase.name+` elapsed_ms=`)
+		result, rest, _ := strings.Cut(after, "\n")
+		if !found || !strings.HasSuffix(result, " ok="+phase.ok) {
+			t.Fatalf("wrong startup result for phase %s in:\n%s", phase.name, &logs)
+		}
+		remaining = rest
+	}
+	if !strings.Contains(logs.String(), `"startup phase started" phase=firewall`) ||
+		strings.Contains(logs.String(), `msg="keenProxy started"`) {
+		t.Fatalf("failed firewall phase must record its start but not report readiness:\n%s", &logs)
 	}
 	requireLimit(t, baseline)
 }

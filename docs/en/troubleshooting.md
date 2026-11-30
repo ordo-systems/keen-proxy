@@ -30,6 +30,12 @@ Run HTTPS and transfer checks separately. Inspect certificate/time errors, profi
 
 Check whether the group is enabled and applied. Review its DNS route, resolver availability, expiration and error details. Manual preview observations are separate from applying the configuration. Demo `.invalid` names intentionally return synthetic errors.
 
+## KeenProxy starts slowly or fails to start on Entware { #entware-startup }
+
+The Entware service waits about 90 seconds for startup readiness. A web port that already responds does not mean interception is ready. If a new process misses the readiness window, the service sends SIGTERM and waits about 30 more seconds for it to exit. The two timeouts are reported separately.
+
+Look for `startup phase started` and `startup phase finished` in the System journal. A completed phase records `elapsed_ms`; a start with no matching finish identifies where startup was interrupted. The `keenProxy started` message records `startup_elapsed_ms` for the daemon startup. If the panel is unavailable, inspect `/opt/var/lib/keenproxy/journal/system.jsonl` locally. Share only the relevant log excerpt and remove secrets before posting it.
+
 ## Why does the watchdog restore interception rules?
 
 Older Keenetic Entware builds (such as `iptables 1.4.21-6`) can accept `-w` in `iptables` but reject it in `iptables-restore`. KeenProxy retries once without `-w` only for the known glibc (`invalid option -- 'w'`) or musl (`unrecognized option: w`) diagnostic. It keeps `--noflush` to preserve unrelated firewall rules. Other restore errors are reported as-is. This does not bypass missing Netfilter or TPROXY support.

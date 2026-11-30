@@ -47,7 +47,7 @@ class ServiceTest(BootstrapFixture):
         self.lock = self.state / 'action.lock'
         shutil.copy2(self.daemon, self.binary)
         # Keep real sleeps for process scheduling but shorten readiness timeouts.
-        self.command('sleep', 'exec /bin/sleep 0.1')
+        self.command('sleep', 'exec /bin/sleep 0.05')
         self.executable(self.prefix / 'sbin/iptables', '''
 case "$*" in
     "-t nat -S") exit 0 ;;
@@ -182,6 +182,30 @@ esac''')
         self.assertIsNone(self.process_executable(pid))
         self.assertFalse(self.startup_state.exists())
 
+    def test_slow_start_waits_for_daemon_readiness_beyond_old_window(self):
+        gate = self.root / 'ready-gate'
+        self.env['FIXTURE_STARTUP_GATE'] = str(gate)
+        self.command('sleep', f'''
+ticks=0
+if [ -f "{gate}.ticks" ]; then read -r ticks < "{gate}.ticks"; fi
+ticks=$((ticks + 1))
+printf '%s\\n' "$ticks" > "{gate}.ticks"
+if [ "$ticks" -eq 50 ]; then touch "{gate}"; fi
+exec /bin/sleep 0.02
+''')
+        self.assert_success(self.action('start'))
+        pid = self.running_pid()
+        self.assertEqual(self.startup_state.read_text(), f'active {pid}\n')
+        self.assert_success(self.action('stop'))
+
+    def test_daemon_exit_is_not_reported_as_readiness_timeout(self):
+        shutil.copy2(self.broken_daemon, self.binary)
+        result = self.action('start')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('daemon exited before reporting readiness', result.stderr)
+        self.assertNotIn('within 90s', result.stderr)
+        self.assertFalse(self.pidfile.exists())
+
     def test_residual_firewall_jump_cannot_make_an_unready_daemon_ready(self):
         self.env['FIXTURE_READY'] = 'yes'
         self.env.pop('FIXTURE_STARTUP_STATE')
@@ -193,7 +217,8 @@ esac''')
                     self.env['FIXTURE_STARTUP_STATE'] = mode
                 result = self.action('start')
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn('startup failed', result.stderr)
+                self.assertIn('readiness not reported within 90s', result.stderr)
+                self.assertNotIn('process did not stop', result.stderr)
                 pids = self.pids.read_text().splitlines()
                 self.assertEqual(len(pids), index)
                 self.assertIsNone(self.process_executable(pids[-1]))

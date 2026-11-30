@@ -12,6 +12,8 @@ state="$prefix/var/run/keenproxy"
 if [ "$prefix" = /opt ]; then state=/var/run/keenproxy; fi
 pidfile="$state/pid"
 startup_state="$state/startup-state"
+startup_wait=90
+stop_wait=30
 
 owns_pid() {
     [ -f "$pidfile" ] || return 1
@@ -88,10 +90,13 @@ start() {
 }
 
 await_startup() {
-    remaining=20
+    remaining=$startup_wait
     while [ "$remaining" -gt 0 ]; do
         sleep 1
-        if ! owns_pid || [ "$pid" != "$1" ]; then break; fi
+        if ! owns_pid || [ "$pid" != "$1" ]; then
+            echo 'KeenProxy: startup failed; daemon exited before reporting readiness; inspect the system journal' >&2
+            return 1
+        fi
         if startup_reported "$1"; then return 0; fi
         if [ "$2" = legacy ] &&
             "$prefix/sbin/iptables" -t nat -C PREROUTING -j KEENPROXY_DNS >/dev/null 2>&1; then
@@ -99,20 +104,20 @@ await_startup() {
         fi
         remaining=$((remaining - 1))
     done
-    echo 'KeenProxy: startup failed; inspect the system journal' >&2
+    echo "KeenProxy: startup failed; readiness not reported within ${startup_wait}s; inspect the system journal" >&2
     return 1
 }
 
 stop() {
     if owns_pid; then
         kill -TERM "$pid" 2>/dev/null || :
-        remaining=30
+        remaining=$stop_wait
         while owns_pid && [ "$remaining" -gt 0 ]; do
             sleep 1
             remaining=$((remaining - 1))
         done
         if owns_pid; then
-            echo 'KeenProxy: process did not stop after SIGTERM' >&2
+            echo "KeenProxy: process did not stop within ${stop_wait}s after SIGTERM" >&2
             return 1
         fi
     fi

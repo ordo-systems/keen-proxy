@@ -2,6 +2,7 @@
 # Publish exactly the retained payload to the release ID resolved before the build.
 set -euo pipefail
 
+workflow_root=$PWD
 cd "$1"
 [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
 [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
@@ -99,9 +100,18 @@ for name in "${assets[@]}"; do
     [[ -n "$entry" ]] || fail "$name is missing after upload"
     verify_asset "$name" "$entry"
 done
-check_identity
 if [[ "$RELEASE_RECOVERY" == false ]]; then
     [[ "$(jq length <<< "$remote")" == "${#assets[@]}" ]] || fail 'draft contains unexpected assets'
+    # Read the pinned files from the tag, but never run tools from it.
+    (
+        cd "$workflow_root/release-source"
+        [[ "$(git rev-parse HEAD)" == "$RELEASE_REVISION" ]] ||
+            fail 'promotion preflight checkout does not match the built commit'
+        python3 -I "$workflow_root/tools/update-presets.py" --check
+    )
+fi
+check_identity
+if [[ "$RELEASE_RECOVERY" == false ]]; then
     # Resuming an older draft must not displace a newer public stable release.
     newest=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
         jq -r '.[][] | select((.draft or .prerelease) | not) |

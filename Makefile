@@ -17,7 +17,7 @@ NPM := PATH="$(NODE_BIN):$$PATH" npm
 # Preview identity is separate from the last published installer version.
 DEMO_VERSION = $(shell PATH="$(NODE_BIN):$$PATH" node -p "require('./web/src/demo/release.json').version")
 
-.PHONY: test vet web build ui-demo build-router build-router-lite build-router-ci build-router-lite-ci clean integration test-install check-language check-secrets test-secrets docs docs-preview memory-regression memory-regression-unit memory-stress memory-build-settings check-presets
+.PHONY: test coverage vet web build ui-demo build-router build-router-lite build-router-ci build-router-lite-ci clean integration test-install check-language check-secrets test-secrets docs docs-preview memory-regression memory-regression-unit memory-stress memory-build-settings check-presets
 
 check-language:
 	python3 -B -m unittest discover -s test/language -v
@@ -40,6 +40,9 @@ check-presets:
 test: check-language test-install memory-regression-unit test-secrets check-presets
 	$(GO) test -tags $(TAGS) ./internal/... ./cmd/...
 	$(GO) test -tags keenproxy_lite,$(PROTO_TAGS) ./internal/engine/ ./internal/links/
+
+coverage:
+	$(GO) test -tags $(TAGS) -coverprofile=coverage.out ./internal/... ./cmd/...
 
 vet:
 	$(GO) vet -tags $(TAGS) ./...

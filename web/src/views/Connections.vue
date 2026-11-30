@@ -29,7 +29,7 @@ import { api } from '../api'
 import { useStats } from '../useStats'
 import { ago, bits, bytes, duration, mbit } from '../format'
 import { mask, protocolOf, serverOf } from '../conn'
-import { removeConnection } from '../connectionDraft'
+import { hasDetourDependents, removeConnection } from '../connectionDraft'
 import { boundRouterInterface } from '../routerInterface'
 import { countryName, flag } from '../countries'
 import type { Connection } from '../types'
@@ -353,6 +353,11 @@ function edit() {
 function remove() {
   const c = conn.value
   if (!c) return
+  const config = cfg.value
+  if (hasDetourDependents(config.connections ?? [], c.id)) {
+    message.warning(t('conn.inUseDetour'))
+    return
+  }
   const used =
     usage.value.groups.length +
     usage.value.clients +
@@ -376,7 +381,12 @@ function remove() {
     positiveText: t('common.delete'),
     negativeText: t('common.cancel'),
     onPositiveClick: () => {
-      removeConnection(cfg.value.connections!, c.id)
+      const live = config.connections
+      if (cfg.value !== config || !live?.includes(c)) {
+        message.warning(t('ui.configChanged'))
+        return
+      }
+      if (!removeConnection(live, c.id)) message.warning(t('conn.inUseDetour'))
     },
   })
 }

@@ -129,10 +129,7 @@ func Compile(in Input) (Output, error) {
 	}
 
 	chains, tags := failover(c)
-	subChains, subTags := subscriptions(c)
-	for id, tag := range subTags {
-		tags[id] = tag
-	}
+	subChains := subscriptions(c, tags)
 	sb, err := json.MarshalIndent(singBox(c, in.RuleSetDir, networks, conns, chains, subChains, tags), "", "  ")
 	if err != nil {
 		return Output{}, err
@@ -345,9 +342,8 @@ const SubscriptionTagPrefix = "subscription-"
 
 // subscriptions maps subscription targets to selectors over their enabled
 // members. A disabled or empty subscription blocks instead of leaking direct.
-func subscriptions(c *model.Config) ([]SubscriptionChain, map[string]string) {
+func subscriptions(c *model.Config, tags map[string]string) []SubscriptionChain {
 	var chains []SubscriptionChain
-	tags := map[string]string{}
 	for _, s := range c.Subscriptions {
 		sc := SubscriptionChain{ID: s.ID, Tag: SubscriptionTagPrefix + s.ID, Mode: s.Mode, Selected: s.Selected}
 		if !s.Disabled && !s.SelectionRequired {
@@ -363,7 +359,7 @@ func subscriptions(c *model.Config) ([]SubscriptionChain, map[string]string) {
 		chains = append(chains, sc)
 		tags[s.ID] = sc.Tag
 	}
-	return chains, tags
+	return chains
 }
 
 // singBox orders global blocks, client policies, and network policies after sniffing.
@@ -394,19 +390,10 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOu
 	if len(ruleSets) > 0 {
 		route["rule_set"] = ruleSets
 	}
-	// Raw dependencies keep their configured tag without starting its disabled transport.
-	for i := range c.Connections {
-		cn := &c.Connections[i]
-		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
-			conns.outbounds = append(conns.outbounds, obj{
-				"type": "selector", "tag": cn.ID, "outbounds": []string{tags[cn.ID]},
-			})
-		}
-	}
 	cfg := obj{
 		"log":       obj{"level": "warn", "timestamp": true},
 		"inbounds":  inbounds,
-		"outbounds": append(append([]obj{{"type": "direct", "tag": tagDirect}}, conns.outbounds...), selectors(chains, subChains)...),
+		"outbounds": connectionOutbounds(c, conns, chains, subChains, tags),
 		"route":     route,
 	}
 	if len(conns.endpoints) > 0 {
@@ -423,15 +410,24 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOu
 	return cfg
 }
 
-// selectors emits one selector per chain. Fallback switching closes existing
-// connections so applications reconnect through the newly selected outbound;
-// subscription switching keeps them so calls and streams survive server changes.
-func selectors(chains []FailoverChain, subChains []SubscriptionChain) []obj {
-	var out []obj
-	blockAdded := false
+// connectionOutbounds supplies the same dependency graph to runtime and validation.
+func connectionOutbounds(c *model.Config, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string) []obj {
+	// Each failover chain can add a disabled-ID relay as well as its selector.
+	out := make([]obj, 1, 2+len(conns.outbounds)+2*len(chains)+len(subChains))
+	out[0] = obj{"type": "direct", "tag": tagDirect}
+	out = append(out, conns.outbounds...)
+	// Raw dependencies keep their configured tag without starting its disabled transport.
+	for i := range c.Connections {
+		cn := &c.Connections[i]
+		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
+			out = append(out, obj{"type": "selector", "tag": cn.ID, "outbounds": []string{tags[cn.ID]}})
+		}
+	}
+	// Fallback switching closes existing connections; subscription switching keeps them.
+	blockAdded := conns.blockedDetour
 	addBlock := func() {
 		if !blockAdded {
-			out = append(out, obj{"type": "block", "tag": model.TargetBlock})
+			out = append(out, blockOutbound())
 			blockAdded = true
 		}
 	}
@@ -454,6 +450,10 @@ func selectors(chains []FailoverChain, subChains []SubscriptionChain) []obj {
 		})
 	}
 	return out
+}
+
+func blockOutbound() obj {
+	return obj{"type": "block", "tag": model.TargetBlock}
 }
 
 // groupSet associates shared match sets with a target and optional country exclusion.

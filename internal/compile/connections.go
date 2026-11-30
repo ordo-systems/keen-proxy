@@ -23,15 +23,30 @@ type connOut struct {
 	endpoints []obj
 	servers   []netip.Addr      // IPv4 server addresses excluded from LAN interception
 	hosts     map[string]string // connection ID to server address or hostname for country lookup
+
+	blockedDetour bool // a typed detour needs the shared block outbound
 }
 
 // connections assigns stable tags and collects server addresses for interception bypass.
 func connections(c *model.Config) (connOut, error) {
 	out := connOut{hosts: map[string]string{}}
-	var current string
-	addServer := func(host string) {
-		if _, seen := out.hosts[current]; !seen && host != "" {
-			out.hosts[current] = host
+	var disabledAWG map[string]bool
+	for i := range c.Connections {
+		cn := &c.Connections[i]
+		if cn.Type == model.ConnAmneziaWG && cn.Disabled {
+			if disabledAWG == nil {
+				disabledAWG = make(map[string]bool)
+			}
+			disabledAWG[cn.ID] = true
+		}
+	}
+	addServer := func(cn *model.Connection, host string) {
+		if _, seen := out.hosts[cn.ID]; !seen && host != "" {
+			out.hosts[cn.ID] = host
+		}
+		// The nested server is reached inside AWG, not on the WAN.
+		if cn.Detour != "" {
+			return
 		}
 		if a, err := netip.ParseAddr(host); err == nil {
 			a = a.Unmap()
@@ -40,8 +55,25 @@ func connections(c *model.Config) (connOut, error) {
 			}
 		}
 	}
+	addOutbound := func(cn *model.Connection, o obj) {
+		o["tag"] = cn.ID
+		if detour := cn.Detour; detour != "" {
+			if disabledAWG[detour] {
+				// A typed carrier has no fallback, even when the same AWG
+				// connection has a fallback for its own routed traffic.
+				detour = model.TargetBlock
+				out.blockedDetour = true
+			}
+			o["detour"] = detour
+		}
+		out.outbounds = append(out.outbounds, o)
+		if host, ok := o["server"].(string); ok {
+			addServer(cn, host)
+		}
+	}
 	var usedTags map[string]bool
-	for _, cn := range c.Connections {
+	for i := range c.Connections {
+		cn := &c.Connections[i]
 		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
 			continue
 		}
@@ -77,12 +109,11 @@ func connections(c *model.Config) (connOut, error) {
 			}
 			continue
 		}
-		current = cn.ID
 		switch cn.Type {
 		case model.ConnWireGuard:
 			out.endpoints = append(out.endpoints, wireGuard(cn))
 			host, _, _ := net.SplitHostPort(cn.WireGuard.Peer.Endpoint)
-			addServer(host)
+			addServer(cn, host)
 		case model.ConnAmneziaWG:
 			e, err := awg.Parse(cn.AmneziaWG)
 			if err != nil {
@@ -91,26 +122,17 @@ func connections(c *model.Config) (connOut, error) {
 			e["tag"] = cn.ID
 			out.endpoints = append(out.endpoints, e)
 			for _, peer := range e["peers"].([]map[string]any) {
-				addServer(peer["address"].(string))
+				addServer(cn, peer["address"].(string))
 			}
 		case model.ConnLink:
 			o, err := links.Parse(cn.Link)
 			if err != nil {
 				return out, fmt.Errorf("connection %q: %w", cn.ID, err)
 			}
-			o["tag"] = cn.ID
-			out.outbounds = append(out.outbounds, o)
-			if host, ok := o["server"].(string); ok {
-				addServer(host)
-			}
+			addOutbound(cn, o)
 		case model.ConnSingBox:
 			if cn.Outbound != nil {
-				o := maps.Clone(cn.Outbound)
-				o["tag"] = cn.ID
-				out.outbounds = append(out.outbounds, o)
-				if host, ok := o["server"].(string); ok {
-					addServer(host)
-				}
+				addOutbound(cn, maps.Clone(cn.Outbound))
 			} else {
 				e := maps.Clone(cn.Endpoint)
 				e["tag"] = cn.ID
@@ -119,19 +141,22 @@ func connections(c *model.Config) (connOut, error) {
 				for _, p := range peers {
 					if pm, ok := p.(map[string]any); ok {
 						if host, ok := pm["address"].(string); ok {
-							addServer(host)
+							addServer(cn, host)
 						}
 					}
 				}
 			}
 		}
 	}
+	if out.blockedDetour {
+		out.outbounds = append(out.outbounds, blockOutbound())
+	}
 	return out, nil
 }
 
 // subscriptionMember revalidates persisted feed profiles before giving them
 // the compiler-owned detour. No endpoint or arbitrary sing-box type can opt in.
-func subscriptionMember(cn model.Connection) (obj, error) {
+func subscriptionMember(cn *model.Connection) (obj, error) {
 	switch cn.Type {
 	case model.ConnLink:
 		o, err := links.Parse(cn.Link)
@@ -153,7 +178,7 @@ func subscriptionMember(cn model.Connection) (obj, error) {
 }
 
 // wireGuard translates a validated tunnel into a sing-box userspace endpoint.
-func wireGuard(cn model.Connection) obj {
+func wireGuard(cn *model.Connection) obj {
 	wg := cn.WireGuard
 	host, port, _ := net.SplitHostPort(wg.Peer.Endpoint)
 	p, _ := strconv.Atoi(port)

@@ -8,10 +8,17 @@ import {
   connectionChain,
   copyConnection,
   editedConnection,
+  connectionDetourError,
+  connectionErrorKey,
+  detourChoices,
+  detourSourceError,
+  hasDetourDependents,
+  parseEditedRawProfile,
   removeConnection,
+  stageConnectionEdit,
 } from '../src/connectionDraft.ts'
 import { boundRouterInterface, editRouterInterface, routerInterfaceID, routerInterfaceName } from '../src/routerInterface.ts'
-import type { Connection } from '../src/types.ts'
+import type { Config, Connection } from '../src/types.ts'
 import { wireGuardToConf } from '../src/wgconf.ts'
 const base = {
   protocol: 'vless',
@@ -624,4 +631,165 @@ test('reimporting a profile keeps its disabled state and fallback', () => {
   assert.equal(saved.fallback, 'nl')
   assert.equal(saved.link, 'vless://new')
   assert.equal(editedConnection(null, rebuilt), rebuilt)
+})
+
+const detouredVLESS: Connection = {
+  id: 'vless', name: 'VLESS', type: 'link',
+  link: `vless://${base.uuid}@192.0.2.3:443`,
+  detour: 'awg',
+}
+
+function carrier(id: string, host = '203.0.113.1'): Connection {
+  return { id, name: id, type: 'amneziawg', amneziawg: awgProfile.replace('vpn.example.test', host) }
+}
+
+function detourConfig(...connections: Connection[]): Config {
+  return {
+    api: { listen: ':8080', token_file: 'panel.token' },
+    lan: { interface: 'br0', wan: 'eth0' },
+    dns: { listen: ':5353', upstreams: ['tls://dns.example'], fallback: '' },
+    intercept: { mode: 'redirect', tcp_port: 12345, udp_port: 12346, fwmark: 1, route_table: 100 },
+    geoip: { databases: [] },
+    connections, groups: [], networks: [], clients: [],
+  }
+}
+
+test('the detour picker requires standalone IP-addressed VLESS without its own raw detour', () => {
+  assert.equal(detourSourceError(detouredVLESS), undefined)
+  assert.equal(detourSourceError({ ...detouredVLESS, link: `VLESS://${base.uuid}@[2001:db8::1]:443` }), undefined)
+  assert.equal(detourSourceError({ ...detouredVLESS, link: `vless://${base.uuid}@server.example:443` }), 'connection_detour_source')
+  assert.equal(detourSourceError({ ...detouredVLESS, link: `trojan://password@192.0.2.3:443` }), 'connection_detour_source')
+  assert.equal(detourSourceError({ ...detouredVLESS, subscription: 'feed' }), 'connection_detour_source')
+
+  const raw = manualConnection({ ...base, server: '2001:db8::1' })
+  assert.equal(detourSourceError(raw), undefined)
+  assert.equal(detourSourceError({ ...raw, outbound: { ...raw.outbound, server: '[2001:db8::1]' } }), 'connection_detour_source')
+  assert.equal(detourSourceError({ ...raw, outbound: { ...raw.outbound, server: 'fe80::1%eth0' } }), 'connection_detour_source')
+  assert.equal(detourSourceError({ ...raw, endpoint: raw.outbound, outbound: undefined }), 'connection_detour_source')
+  for (const [key, value] of [['detour', 'awg'], ['DETOUR', ''], ['DeTour', null]]) {
+    assert.equal(
+      detourSourceError({ ...raw, outbound: { ...raw.outbound, [key as string]: value } }),
+      'connection_detour_raw',
+    )
+  }
+  assert.equal(connectionErrorKey(new Error('connection "vless": detour: incompatible TLS options')), 'dialog.errDetourConfig')
+})
+
+test('raw editors and imports reject a detour outside the profile without changing legacy inner detours', () => {
+  const outbound = { type: 'vless', server: '192.0.2.3', DeToUr: 'legacy' }
+  const endpoint = { type: 'wireguard', detour: 'legacy' }
+  for (const { wrapper, raw } of [{ wrapper: { outbound }, raw: outbound }, { wrapper: { endpoint }, raw: endpoint }]) {
+    assert.deepEqual(parseEditedRawProfile(JSON.stringify(wrapper)), wrapper)
+    assert.deepEqual(parseEditedRawProfile(JSON.stringify(raw)), wrapper)
+    assert.deepEqual(importConnections(JSON.stringify(wrapper), 'profile.json')[0], {
+      id: '', name: '', type: 'singbox', ...wrapper,
+    })
+    for (const parse of [parseEditedRawProfile, (input: string) => importConnections(input, 'profile.json')]) {
+      assert.throws(() => parse(JSON.stringify({ ...wrapper, DeToUr: '' })), (error) => {
+        assert.equal(connectionErrorKey(error), 'dialog.errDetourWrapper')
+        return true
+      })
+    }
+  }
+})
+
+test('carrier choices only offer native IP tunnels and retain the selected disabled carrier', () => {
+  const retained = { ...carrier('awg'), disabled: true, fallback: 'direct' }
+  const list = [
+    retained, carrier('ipv6', '[2001:db8::1]'), carrier('self'), carrier('direct'),
+    carrier('hostname', 'vpn.example.test'), carrier('unbracketed', '2001:db8::1'), carrier('scoped', '[fe80::1%eth0]'),
+    { ...carrier('disabled'), disabled: true }, { ...carrier('member'), subscription: 'feed' },
+    { ...carrier('chained'), detour: 'ipv6' }, detouredVLESS,
+  ]
+  assert.deepEqual(detourChoices(list, 'self', retained.id).map((c) => c.id), ['awg', 'ipv6'])
+  assert.deepEqual(detourChoices(list, 'self').map((c) => c.id), ['ipv6'])
+  assert.equal(connectionDetourError(list, detouredVLESS), undefined)
+  assert.equal(connectionDetourError(list, { ...detouredVLESS, detour: 'hostname' }), 'connection_detour_carrier')
+})
+
+test('reimport preserves the hop and fallback or requires an explicit clear', () => {
+  const previous = { ...detouredVLESS, fallback: 'spare', disabled: true }
+  const raw = manualConnection({ ...base, id: previous.id, server: '192.0.2.9' })
+  assert.deepEqual(editedConnection(previous, raw), {
+    ...raw, disabled: true, fallback: 'spare', detour: 'awg',
+  })
+  const incompatible = { ...raw, outbound: { ...raw.outbound, dEtOuR: '' } }
+  assert.throws(() => editedConnection(previous, incompatible), { message: 'connection_detour_raw' })
+  assert.throws(() => editedConnection(previous, { ...raw, outbound: { ...raw.outbound, server: 'example.test' } }), {
+    message: 'connection_detour_source',
+  })
+  const cleared = editedConnection(previous, incompatible, '')
+  assert.equal(Object.hasOwn(cleared, 'detour'), false)
+  assert.equal(cleared.fallback, 'spare')
+  assert.deepEqual(cleared.outbound, incompatible.outbound)
+  assert.equal(previous.detour, 'awg')
+})
+
+test('carrier rename rewrites only typed references in the validated copy and shared draft', async () => {
+  const awg = carrier('awg')
+  const source = { ...detouredVLESS, fallback: 'awg', disabled: true }
+  const raw: Connection = { id: 'raw', name: 'Raw', type: 'singbox', outbound: { type: 'socks', detour: 'awg' } }
+  const config = detourConfig(awg, source, raw)
+  config.dns.connection = 'awg'
+  config.groups!.push({ name: 'Rules', entries: [], target: 'awg' })
+  config.networks!.push({ name: 'LAN', cidr: '192.0.2.0/24', mode: 'split', target: 'awg' })
+  config.clients!.push({ name: 'Client', mac: '02:00:00:00:00:02', target: 'awg' })
+  const check = (draft: Config) => {
+    assert.equal(draft.connections![0]!.id, 'new-awg')
+    assert.equal(draft.connections![1]!.detour, 'new-awg')
+    assert.equal(draft.connections![1]!.fallback, 'new-awg')
+    assert.equal(draft.connections![2]!.outbound?.detour, 'awg')
+    assert.equal(draft.dns.connection, 'new-awg')
+    assert.equal(draft.groups![0]!.target, 'new-awg')
+    assert.equal(draft.networks![0]!.target, 'new-awg')
+    assert.equal(draft.clients![0]!.target, 'new-awg')
+  }
+  await stageConnectionEdit(config, awg, { ...awg, id: 'new-awg' }, async (candidate) => {
+    check(candidate)
+    assert.equal(config.connections![0], awg)
+    assert.equal(source.detour, 'awg')
+  }, () => true)
+  check(config)
+})
+
+test('detour validation cannot stage an edit after its form or in-place draft changes', async () => {
+  for (const firstChange of ['form', 'draft'] as const) {
+    const awg = carrier('awg')
+    const { detour, ...source } = detouredVLESS
+    const config = detourConfig(awg, source)
+    const response = Promise.withResolvers<void>()
+    let current = true
+    const pending = stageConnectionEdit(config, source, { ...source, detour }, () => response.promise, () => current)
+    assert.equal(config.connections![1], source)
+    if (firstChange === 'form') current = false
+    else awg.disabled = true
+    response.resolve()
+    await assert.rejects(pending, { message: 'draft_changed' })
+    assert.equal(config.connections![1], source)
+    assert.equal(config.connections![1]!.detour, undefined)
+  }
+})
+
+test('carrier deletion rechecks typed dependents until the disabled VLESS draft explicitly clears the hop', async () => {
+  const awg = carrier('awg')
+  const raw: Connection = { id: 'raw', name: 'Raw', type: 'singbox', outbound: { type: 'socks', detour: 'awg' } }
+  const config = detourConfig(awg, raw)
+  const list = config.connections!
+  assert.equal(hasDetourDependents(list, awg.id), false)
+  const source = { ...detouredVLESS, disabled: true }
+  list.push(source)
+  assert.equal(removeConnection(list, awg.id), false)
+  assert.equal(list[0], awg)
+  await assert.rejects(
+    stageConnectionEdit(config, awg, carrier('awg', 'vpn.example.test'), async () => assert.fail('Invalid carrier reached validation'), () => true),
+    { message: 'connection_detour_carrier' },
+  )
+  await stageConnectionEdit(config, source, editedConnection(source, source, ''), async (candidate) => {
+    assert.equal(Object.hasOwn(candidate.connections![2]!, 'detour'), false)
+  }, () => true)
+  const cleared = list[2]!
+  assert.equal(cleared.disabled, true)
+  assert.equal(Object.hasOwn(cleared, 'detour'), false)
+  assert.equal(removeConnection(list, awg.id), true)
+  assert.deepEqual(list, [raw, cleared])
 })

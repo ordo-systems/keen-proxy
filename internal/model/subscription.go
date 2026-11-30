@@ -94,7 +94,7 @@ func (c *Config) defaultsSubscriptions() {
 	}
 }
 
-func (c *Config) validateSubscriptions(add func(string, ...any), conns map[string]bool) {
+func (c *Config) validateSubscriptions(add func(string, ...any), conns map[string]*Connection) {
 	subs := map[string]bool{}
 	for i, s := range c.Subscriptions {
 		where := fmt.Sprintf("subscriptions[%d] %q", i, s.ID)
@@ -105,7 +105,7 @@ func (c *Config) validateSubscriptions(add func(string, ...any), conns map[strin
 			add("%s: id %q is reserved", where, s.ID)
 		case subs[s.ID]:
 			add("%s: duplicate id", where)
-		case conns[s.ID]:
+		case conns[s.ID] != nil:
 			add("%s: id collides with a connection; targets share one namespace", where)
 		}
 		subs[s.ID] = true

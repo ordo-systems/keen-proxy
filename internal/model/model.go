@@ -307,7 +307,7 @@ const (
 	ConnTrustTunnel = "trusttunnel" // legacy input type; normalized to link before validation
 )
 
-// Connection defines one outbound protocol and its optional fallback target.
+// Connection defines one outbound protocol and its optional detour and fallback.
 type Connection struct {
 	ID   string `yaml:"id" json:"id"`
 	Name string `yaml:"name" json:"name"`
@@ -323,6 +323,8 @@ type Connection struct {
 	Outbound    map[string]any `yaml:"outbound,omitempty" json:"outbound,omitempty"`
 	Endpoint    map[string]any `yaml:"endpoint,omitempty" json:"endpoint,omitempty"`
 	TrustTunnel *TrustTunnel   `yaml:"trusttunnel,omitempty" json:"trusttunnel,omitempty"`
+	// Detour names the native AmneziaWG connection carrying this VLESS server dial.
+	Detour string `yaml:"detour,omitempty" json:"detour,omitempty"`
 	// Fallback names another connection or direct. After Failover.DownAfter of
 	// failure, traffic follows this chain to the next available member.
 	Fallback string `yaml:"fallback,omitempty" json:"fallback,omitempty"`
@@ -574,29 +576,55 @@ func (c *Config) Validate() error {
 		}
 	}
 
-	conns := map[string]bool{}
-	for i, cn := range c.Connections {
+	conns := make(map[string]*Connection, len(c.Connections))
+	var detourTargets map[string]bool
+	for i := range c.Connections {
+		cn := &c.Connections[i]
 		switch {
 		case cn.ID == "":
 			add("connections[%d]: empty id", i)
 		case cn.ID == TargetDirect || cn.ID == TargetBlock:
 			add("connections[%d]: id %q is reserved", i, cn.ID)
-		case conns[cn.ID]:
+		case conns[cn.ID] != nil:
 			add("connections[%d]: duplicate id %q", i, cn.ID)
 		}
-		conns[cn.ID] = true
-		validateConnection(cn, add)
+		conns[cn.ID] = cn
+		if cn.Detour != "" {
+			if detourTargets == nil {
+				detourTargets = make(map[string]bool)
+			}
+			detourTargets[cn.Detour] = true
+		}
 	}
 	c.validateSubscriptions(add, conns)
-	for i, cn := range c.Connections {
+	for i := range c.Connections {
+		cn := &c.Connections[i]
+		validateConnection(cn, detourTargets[cn.ID], add)
 		where := fmt.Sprintf("connections[%d] %q", i, cn.ID)
+		if cn.Fallback != "" || cn.Disabled || c.FeedDisabled(cn.Subscription) {
+			if tag := "failover-" + cn.ID; conns[tag] != nil {
+				add("%s: failover selector tag %q collides with a connection id", where, tag)
+			}
+		}
+		if cn.Detour != "" {
+			switch carrier := conns[cn.Detour]; {
+			case cn.Detour == cn.ID:
+				add("%s: detour: cannot target the connection itself", where)
+			case cn.Detour == TargetDirect || cn.Detour == TargetBlock:
+				add("%s: detour: cannot target %q; use a standalone AmneziaWG connection", where, cn.Detour)
+			case carrier == nil:
+				add("%s: detour: unknown connection %q", where, cn.Detour)
+			case carrier.Type != ConnAmneziaWG || carrier.Subscription != "":
+				add("%s: detour: %q must be a standalone AmneziaWG connection", where, cn.Detour)
+			}
+		}
 		switch {
 		case cn.Fallback == "" || cn.Fallback == TargetDirect:
 		case cn.Fallback == cn.ID:
 			add("%s: fallback cannot be the connection itself", where)
 		case cn.Fallback == TargetBlock:
 			add("%s: fallback must be a connection or direct, not block", where)
-		case !conns[cn.Fallback]:
+		case conns[cn.Fallback] == nil:
 			add("%s: unknown fallback %q", where, cn.Fallback)
 		default:
 			// Chain stops before repeats; a fallback on its final member indicates a cycle.
@@ -612,21 +640,16 @@ func (c *Config) Validate() error {
 	if c.Failover.Interval < 1 || c.Failover.DownAfter < c.Failover.Interval || c.Failover.UpAfter < c.Failover.Interval {
 		add("failover: interval must be at least 1 s; down_after and up_after must be at least interval")
 	}
-	members := map[string]bool{}
-	for _, cn := range c.Connections {
-		if cn.Subscription != "" {
-			members[cn.ID] = true
-		}
-	}
 	target := func(where, t string, allowEmpty bool) {
 		if t == "" && allowEmpty {
 			return
 		}
-		if members[t] {
+		cn := conns[t]
+		if cn != nil && cn.Subscription != "" {
 			add("%s: subscription member %q is managed by its feed; target the subscription instead", where, t)
 			return
 		}
-		if t != TargetDirect && t != TargetBlock && !conns[t] && !c.subscriptionTarget(t) {
+		if t != TargetDirect && t != TargetBlock && cn == nil && !c.subscriptionTarget(t) {
 			add("%s: unknown target %q", where, t)
 		}
 	}
@@ -726,7 +749,7 @@ func validateMode(where string, m Mode, allowInherit bool, add func(string, ...a
 }
 
 // validateConnection checks that the selected protocol has exactly one valid description.
-func validateConnection(cn Connection, add func(string, ...any)) {
+func validateConnection(cn *Connection, detourTarget bool, add func(string, ...any)) {
 	where := fmt.Sprintf("connection %q", cn.ID)
 	set := 0
 	for _, has := range []bool{cn.WireGuard != nil, cn.AmneziaWG != "", cn.Link != "", cn.Outbound != nil, cn.Endpoint != nil, cn.TrustTunnel != nil} {
@@ -737,6 +760,7 @@ func validateConnection(cn Connection, add func(string, ...any)) {
 	if set > 1 {
 		add("%s: multiple connection definitions; expected one", where)
 	}
+	var outbound map[string]any
 	switch cn.Type {
 	case ConnWireGuard:
 		if cn.WireGuard == nil {
@@ -747,17 +771,22 @@ func validateConnection(cn Connection, add func(string, ...any)) {
 	case ConnAmneziaWG:
 		if cn.AmneziaWG == "" {
 			add("%s: missing amneziawg profile", where)
-		} else if _, err := awg.Parse(cn.AmneziaWG); err != nil {
+		} else if endpoint, err := awg.Parse(cn.AmneziaWG); err != nil {
 			add("%s: amneziawg: %v", where, err)
+		} else if detourTarget && !detourIP(endpoint["peers"].([]map[string]any)[0]["address"]) {
+			add("%s: detour: carrier peer Endpoint must be an IP literal", where)
 		}
 	case ConnLink:
 		if cn.Link == "" {
 			add("%s: missing link", where)
-		} else if _, err := links.Parse(cn.Link); err != nil {
+		} else if parsed, err := links.Parse(cn.Link); err != nil {
 			add("%s: link: %v", where, err)
+		} else {
+			outbound = parsed
 		}
 	case ConnSingBox:
-		obj := cn.Outbound
+		outbound = cn.Outbound
+		obj := outbound
 		if obj == nil {
 			obj = cn.Endpoint
 		}
@@ -776,6 +805,68 @@ func validateConnection(cn Connection, add func(string, ...any)) {
 	default:
 		add("%s: unknown type %q (wireguard, amneziawg, link, singbox)", where, cn.Type)
 	}
+	if cn.Detour != "" {
+		if cn.Subscription != "" || outbound["type"] != "vless" {
+			add("%s: detour: only standalone VLESS links or raw VLESS outbounds are supported", where)
+			return
+		}
+		validateDetourOutbound(where, outbound, add)
+	}
+}
+
+func detourIP(host any) bool {
+	s, _ := host.(string)
+	addr, err := netip.ParseAddr(s)
+	return err == nil && addr.Zone() == ""
+}
+
+func validateDetourOutbound(where string, outbound map[string]any, add func(string, ...any)) {
+	if !detourIP(outbound["server"]) {
+		add("%s: detour: VLESS server must be an IP literal", where)
+	}
+	// Only VLESS protocol fields apply when AWG owns the dial, not socket or DNS
+	// options. Keep raw detour settings untouched unless explicitly opting in.
+	for field := range outbound {
+		switch field {
+		case "type", "server", "server_port", "uuid", "flow", "encryption",
+			"network", "packet_encoding", "multiplex", "tls", "transport":
+		default:
+			if strings.EqualFold(field, "detour") {
+				add("%s: detour: conflicts with outbound.detour", where)
+			} else {
+				add("%s: detour: outbound field %q is not supported", where, field)
+			}
+		}
+	}
+	tls, ok := outbound["tls"].(map[string]any)
+	if !ok && outbound["tls"] != nil {
+		add("%s: detour: outbound.tls must be an object", where)
+	}
+	for field, value := range tls {
+		switch {
+		case strings.EqualFold(field, "ech") && detourECHEnabled(value):
+			// ECH without a static configuration performs a separate DNS lookup.
+			add("%s: detour: enabled outbound.tls.ech is not supported", where)
+		case strings.EqualFold(field, "spoof"), strings.EqualFold(field, "spoof_method"),
+			strings.EqualFold(field, "kernel_tx"), strings.EqualFold(field, "kernel_rx"):
+			add("%s: detour: outbound.tls.%s is not supported", where, field)
+		case strings.EqualFold(field, "engine") && value != nil && value != "" && value != "go":
+			add("%s: detour: outbound.tls.engine must use Go TLS", where)
+		}
+	}
+}
+
+func detourECHEnabled(value any) bool {
+	ech, ok := value.(map[string]any)
+	if !ok {
+		return value != nil
+	}
+	for field, value := range ech {
+		if strings.EqualFold(field, "enabled") && value != nil && value != false {
+			return true
+		}
+	}
+	return false
 }
 
 // validateWireGuard checks tunnel addresses, endpoint syntax, and required key fields.

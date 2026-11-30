@@ -153,8 +153,8 @@ export const api = {
     for (const source of config.filters?.sources ?? []) source.url = 'REDACTED'
     for (const sub of config.subscriptions ?? []) sub.url = 'REDACTED'
     for (const group of config.groups ?? []) delete group.disabled_entries
-    config.connections = config.connections?.map(({ id, name, type, disabled, fallback, subscription }) => ({
-      id, name, type, disabled, fallback, subscription, link: 'REDACTED',
+    config.connections = config.connections?.map(({ id, name, type, disabled, detour, fallback, subscription }) => ({
+      id, name, type, disabled, detour, fallback, subscription, link: 'REDACTED',
     })) ?? null
 
     // A JSON object is a YAML flow mapping.

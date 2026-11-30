@@ -2,7 +2,7 @@ import dnsProfiles from '../../../internal/catalog/dns.json' with { type: 'json'
 import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
 import { activeExit, canonicalEntry, entryIdentity, groupDisabledEntryKeys, isGeo, retainPresetActivation } from '../activation.ts'
-import { connectionChain } from '../connectionDraft.ts'
+import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
 import { dnsTunnelError } from '../dnsSettings.ts'
 import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
@@ -129,8 +129,13 @@ function validateIngress({ lan, dns, networks, clients }: Config) {
 // This small validation subset protects the demo state; the real daemon is authoritative.
 function validate(config: Config) {
   const ingress = validateIngress(config)
-  const ids = (config.connections ?? []).map(c => c.id)
+  const connections = config.connections ?? []
+  const ids = connections.map(c => c.id)
   if (new Set(ids).size !== ids.length || ids.some(id => !id)) throw new Error('Connection IDs must be non-empty and unique')
+  for (const c of connections) {
+    const error = connectionDetourError(connections, c)
+    if (error) throw new Error(error)
+  }
   const subIds = (config.subscriptions ?? []).map(s => s.id)
   if (new Set(subIds).size !== subIds.length || subIds.some(id => !id || ids.includes(id))) throw new Error('Subscription IDs must be unique and distinct from connections')
   const targets = new Set([...ids, ...subIds, 'direct', 'block'])
@@ -177,6 +182,7 @@ function comparableConnection(connection: Connection): Connection {
   return {
     ...connection,
     disabled: connection.disabled ?? false,
+    detour: connection.detour ?? '',
     fallback: connection.fallback ?? '',
     link: connection.link ?? '',
     amneziawg: connection.amneziawg ?? '',
@@ -198,7 +204,14 @@ function comparableConnection(connection: Connection): Connection {
 // Configuration-only simulation; no resolver or transport is contacted.
 function dnsExit(config: Config): string {
   if (config.dns.route !== 'connection') return 'direct'
-  const exit = activeExit(config, config.dns.connection ?? '')
+  const connections = config.connections ?? []
+  const exit = connectionChain(connections, config.dns.connection ?? '').find(id => {
+    if (id === 'direct' || id === 'block') return true
+    const connection = connections.find(c => c.id === id)
+    if (!connection || connection.disabled) return false
+    // A typed hop uses the AWG profile itself, never that profile's fallback.
+    return !connection.detour || connections.some(carrier => carrier.id === connection.detour && !carrier.disabled)
+  }) ?? 'block'
   if (config.dns.failure !== 'direct') return exit === 'direct' ? 'block' : exit
   return exit === 'block' ? 'direct' : exit
 }

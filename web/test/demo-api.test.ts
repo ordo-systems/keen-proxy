@@ -253,6 +253,77 @@ test('demo DNS Check previews draft DNS but only uses applied connection profile
   assert.deepEqual((await api.config()).dns, original.dns)
 })
 
+test('demo detour validation, Apply and DNS checks reflect the typed hop and VLESS fallback', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  const vless = draft.connections!.find(c => c.id === 'nl')!
+  vless.detour = 'demo-awg'
+  await assert.rejects(api.validateConfig(draft), /connection_detour_carrier/)
+  await assert.rejects(api.saveConfig(draft), /connection_detour_carrier/)
+  assert.deepEqual(await api.config(), original)
+
+  const carrier: Connection = {
+    id: 'demo-awg', name: 'Demo AWG', type: 'amneziawg', disabled: true, fallback: 'direct',
+    amneziawg: [
+      '[Interface]',
+      'PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+      'Address = 10.13.77.2/32',
+      'Jc = 0',
+      '[Peer]',
+      'PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+      'Endpoint = 192.0.2.7:51820',
+    ].join('\n'),
+  }
+  draft.connections!.push(carrier)
+  const outbound = { type: 'vless', server: '192.0.2.44', server_port: 443, uuid: '11111111-2222-3333-4444-555555555555' }
+  const raw: Connection = { id: vless.id, name: vless.name, type: 'singbox' }
+  const rawDraft = { ...draft, connections: draft.connections!.map(c => c.id === raw.id ? raw : c) }
+  for (const extra of [
+    { bind_interface: 'eth0' },
+    { domain_resolver: 'wan-dns' },
+    { tls: { enabled: true, ECH: { Enabled: true } } },
+    { tls: { enabled: true, KERNEL_TX: false } },
+    { tls: { enabled: true, engine: 'openssl' } },
+  ]) {
+    raw.detour = vless.detour
+    raw.outbound = { ...outbound, ...extra }
+    await assert.rejects(api.validateConfig(rawDraft), /connection_detour_config/)
+    await assert.rejects(api.saveConfig(rawDraft), /connection_detour_config/)
+    delete raw.detour
+    await api.validateConfig(rawDraft)
+  }
+  raw.detour = vless.detour
+  raw.outbound = { ...outbound, tls: { enabled: true, server_name: 'edge.example', ech: { enabled: false } } }
+  await api.validateConfig(rawDraft)
+  assert.deepEqual(await api.config(), original)
+
+  draft.dns.route = 'connection'
+  draft.dns.connection = vless.id
+  draft.dns.failure = 'strict'
+  delete vless.fallback
+  const applied = await api.saveConfig(draft)
+  assert.equal(applied.connections!.find(c => c.id === 'nl')!.detour, 'demo-awg')
+  assert.equal(applied.connections!.find(c => c.id === 'demo-awg')!.disabled, true)
+  assert.equal((await readConfigExport(true)).connections.find((c: Connection) => c.id === 'nl').detour, 'demo-awg')
+  const blocked = await api.checkDNS(applied)
+  assert.equal(blocked.rcode, 2)
+  assert.equal(blocked.route, 'simulated: block')
+  draft.dns.failure = 'direct'
+  assert.equal((await api.checkDNS(draft)).route, 'simulated: direct')
+
+  draft.dns.failure = 'strict'
+  vless.fallback = 'de'
+  const backup = await api.checkDNS(await api.saveConfig(draft))
+  assert.equal(backup.rcode, 0)
+  assert.equal(backup.route, 'simulated: de')
+
+  delete carrier.disabled
+  const primary = await api.checkDNS(await api.saveConfig(draft))
+  assert.equal(primary.rcode, 0)
+  assert.equal(primary.route, 'simulated: nl')
+})
+
 test('demo rejects Apply when an existing DNS tunnel gains an interface fallback', async (t) => {
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })

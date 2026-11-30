@@ -79,3 +79,129 @@ func TestAmneziaWGValidation(t *testing.T) {
 		})
 	}
 }
+
+const detourTestUUID = "11111111-2222-4444-8888-555555555555"
+
+func detourTestConfig() *Config {
+	c := &Config{Connections: []Connection{
+		{ID: "vless", Type: ConnLink, Link: "vless://" + detourTestUUID + "@203.0.113.10:443?security=tls&sni=edge.example", Detour: "carrier"},
+		{ID: "carrier", Type: ConnAmneziaWG, AmneziaWG: strings.Replace(awgProfile, "vpn.example", "198.51.100.10", 1)},
+	}}
+	c.Defaults()
+	return c
+}
+
+func detourTestRaw(extra map[string]any) Connection {
+	outbound := map[string]any{"type": "vless", "server": "2001:db8::10", "server_port": 443, "uuid": detourTestUUID}
+	for k, v := range extra {
+		outbound[k] = v
+	}
+	return Connection{ID: "vless", Type: ConnSingBox, Outbound: outbound, Detour: "carrier"}
+}
+
+func TestConnectionDetourRoundtrip(t *testing.T) {
+	c := detourTestConfig()
+	if err := c.Validate(); err != nil {
+		t.Fatalf("IPv4 VLESS link: %v", err)
+	}
+	c.Connections[0] = detourTestRaw(map[string]any{"tls": map[string]any{
+		"enabled": true, "server_name": "edge.example", "ech": map[string]any{"enabled": false},
+	}})
+	c.Connections[0].Fallback = TargetDirect
+	c.Connections[1].AmneziaWG = strings.Replace(awgProfile, "vpn.example", "[2001:db8::20]", 1)
+	c.Connections[1].Disabled = true
+	c.Connections[1].Fallback = TargetDirect
+	raw, err := c.Marshal()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(restored.Clone())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fromJSON Config
+	if err := json.Unmarshal(body, &fromJSON); err != nil {
+		t.Fatal(err)
+	}
+	if err := fromJSON.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if fromJSON.Connections[0].Detour != "carrier" || fromJSON.Connections[0].Fallback != TargetDirect ||
+		!fromJSON.Connections[1].Disabled || fromJSON.Connections[1].Fallback != TargetDirect ||
+		strings.Count(string(raw), "detour:") != 1 || strings.Count(string(body), `"detour"`) != 1 {
+		t.Fatal("typed detour or separate fallback/activation state did not roundtrip")
+	}
+}
+
+func TestConnectionDetourValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+		want   string
+	}{
+		{"exact ID", func(c *Config) { c.Connections[0].Detour = "Carrier" }, "unknown connection"},
+		{"self", func(c *Config) { c.Connections[0].Detour = "vless" }, "cannot target the connection itself"},
+		{"direct", func(c *Config) { c.Connections[0].Detour = TargetDirect }, `cannot target "direct"`},
+		{"block", func(c *Config) { c.Connections[0].Detour = TargetBlock }, `cannot target "block"`},
+		{"raw tunnel carrier", func(c *Config) {
+			c.Connections[1] = Connection{ID: "carrier", Type: ConnSingBox, Endpoint: map[string]any{"type": "wireguard"}}
+		}, "must be a standalone AmneziaWG"},
+		{"subscription carrier", func(c *Config) {
+			c.Subscriptions = []Subscription{{ID: "feed", URL: "https://example.com/profiles", Mode: SubscriptionAuto}}
+			c.Connections[1].Subscription = "feed"
+		}, "must be a standalone AmneziaWG"},
+		{"carrier has detour", func(c *Config) { c.Connections[1].Detour = "vless" }, "only standalone VLESS"},
+		{"carrier hostname", func(c *Config) { c.Connections[1].AmneziaWG = awgProfile }, "carrier peer Endpoint must be an IP literal"},
+		{"link hostname", func(c *Config) {
+			c.Connections[0].Link = strings.Replace(c.Connections[0].Link, "203.0.113.10", "edge.example", 1)
+		}, "VLESS server must be an IP literal"},
+		{"raw scoped address", func(c *Config) {
+			c.Connections[0] = detourTestRaw(map[string]any{"server": "fe80::1%br0"})
+		}, "VLESS server must be an IP literal"},
+		{"non VLESS link", func(c *Config) { c.Connections[0].Link = "socks5://203.0.113.2:1080" }, "only standalone VLESS"},
+		{"raw endpoint source", func(c *Config) {
+			c.Connections[0] = Connection{ID: "vless", Type: ConnSingBox, Detour: "carrier", Endpoint: map[string]any{"type": "wireguard"}}
+		}, "only standalone VLESS"},
+		{"subscription VLESS", func(c *Config) {
+			c.Subscriptions = []Subscription{{ID: "feed", URL: "https://example.com/profiles", Mode: SubscriptionAuto}}
+			c.Connections[0].Subscription = "feed"
+		}, "only standalone VLESS"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := detourTestConfig()
+			tc.change(c)
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), ": detour:") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected detour error %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestConnectionDetourRejectsRawDialOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+		want  string
+	}{
+		{"empty detour", map[string]any{"detour": ""}, "outbound.detour"},
+		{"noncanonical detour", map[string]any{"DeToUr": nil}, "outbound.detour"},
+		{"bind interface", map[string]any{"bind_interface": "eth0"}, "bind_interface"},
+		{"network fallback", map[string]any{"fallback_network_type": "wifi"}, "fallback_network_type"},
+		{"domain resolver", map[string]any{"DOMAIN_RESOLVER": "local"}, "DOMAIN_RESOLVER"},
+		{"TLS spoof", map[string]any{"tls": map[string]any{"enabled": true, "spoof": "decoy.example"}}, "tls.spoof"},
+		{"TLS kernel", map[string]any{"tls": map[string]any{"enabled": true, "kernel_tx": true}}, "tls.kernel_tx"},
+		{"dynamic ECH", map[string]any{"tls": map[string]any{"enabled": true, "ECH": map[string]any{"Enabled": true}}}, "tls.ech"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := detourTestConfig()
+			c.Connections[0] = detourTestRaw(tc.extra)
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), ": detour:") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected detour error for %s, got %v", tc.want, err)
+			}
+		})
+	}
+}

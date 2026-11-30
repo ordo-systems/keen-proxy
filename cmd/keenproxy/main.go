@@ -46,7 +46,9 @@ func main() {
 	showURL := flag.Bool("url", false, "print the configured panel URL and exit")
 	startupProtocol := flag.Bool("startup-state-protocol", false, "print the service readiness protocol version and exit")
 	autoloadUpdateGuard := flag.Bool("autoload-update-guard", false, "load the opted-in Keenetic forwarding guard module and exit")
+
 	flag.Parse()
+
 	if *autoloadUpdateGuard && (*startupProtocol || *key || *showURL || *dryRun || *uiDemo) {
 		fmt.Fprintln(os.Stderr, "-autoload-update-guard cannot be combined with other operation modes")
 		os.Exit(1)

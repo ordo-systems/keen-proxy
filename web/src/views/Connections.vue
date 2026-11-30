@@ -34,7 +34,7 @@ import { boundRouterInterface } from '../routerInterface'
 import { countryName, flag } from '../countries'
 import type { Connection } from '../types'
 import { useHostTraffic } from '../useHostTraffic'
-import { activeExit, ruleActive } from '../activation'
+import { activeExit, ruleActive, simulatedExit } from '../activation'
 import ConnectionHealth from '../components/ConnectionHealth.vue'
 import AreaChart from '../components/AreaChart.vue'
 import ConnectionDialog from '../components/ConnectionDialog.vue'
@@ -114,6 +114,7 @@ const appliedExit = computed(() => {
   const current = conn.value
   const saved = store.applied.value
   if (!current || !saved || !appliedOff(current.id)) return ''
+  if (import.meta.env.MODE === 'demo') return simulatedExit(saved, current.id)
   return activeExit(saved, current.id, store.state.status?.failover?.[current.id]?.active)
 })
 

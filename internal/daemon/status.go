@@ -1,0 +1,104 @@
+package daemon
+
+import (
+	"context"
+	"net/netip"
+	"time"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/stats"
+)
+
+// NoTokenFrom returns trusted dashboard networks from the atomic configuration
+// snapshot, avoiding locks and configuration copies on every API request.
+func (d *Daemon) NoTokenFrom() []netip.Prefix {
+	if cfg := d.live.Load(); cfg != nil {
+		return cfg.API.NoTokenPrefixes()
+	}
+	return nil
+}
+
+// Config returns a deep copy of the current configuration and its revision.
+func (d *Daemon) Config() *model.Config {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.cfg == nil {
+		return nil
+	}
+	clone := d.cfg.Clone()
+	clone.Revision = d.cfg.Revision
+	return clone
+}
+
+// Status summarizes daemon, engine, interception, and connection health for the API.
+type Status struct {
+	Started       time.Time `json:"started"`
+	Mode          string    `json:"mode"`
+	Sources       int       `json:"sources"`
+	Connections   int       `json:"connections"`
+	Groups        int       `json:"groups"`
+	Entries       int       `json:"entries"`
+	Clients       int       `json:"clients"`
+	OnlineDevices int       `json:"online_devices"`
+	DNS           string    `json:"dns"`
+	Firewall      bool      `json:"firewall"`
+	Restored      int       `json:"restored"`
+	GeoIP         GeoInfo   `json:"geoip"`
+	// ConnCountries maps connection IDs to server country codes for flags.
+	ConnCountries map[string]string `json:"conn_countries"`
+	// Failover maps fallback-enabled connection IDs to their selected members.
+	Failover map[string]FailoverInfo `json:"failover"`
+	// Health maps connection IDs to their latest probe results.
+	Health map[string]ConnHealth `json:"health"`
+	// Subscriptions maps subscription IDs to feed state and runtime selection.
+	Subscriptions map[string]SubscriptionInfo `json:"subscriptions,omitempty"`
+	// ConfigRevision identifies the applied snapshot that owns the feed status.
+	ConfigRevision string `json:"config_revision,omitempty"`
+	// SavePending marks a live configuration whose YAML write failed and is
+	// being retried; a restart before it succeeds would restore older state.
+	SavePending bool `json:"save_pending,omitempty"`
+}
+
+// Status snapshots runtime health under d.mu and checks active firewall entry jumps.
+func (d *Daemon) Status(ctx context.Context) Status {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	st := Status{Started: d.started, Restored: d.restored, OnlineDevices: len(d.neighbors.Unique)}
+	if d.cfg == nil {
+		return st
+	}
+	if len(d.cfg.LAN.AdditionalInterfaces) != 0 {
+		for mac := range d.neighbors.Multiple {
+			if _, known := d.neighbors.Unique[mac]; !known {
+				st.OnlineDevices++
+			}
+		}
+	}
+	st.Mode = string(d.cfg.Intercept.Mode)
+	st.Sources = d.plan.SourceCount()
+	st.Connections = len(d.cfg.Connections)
+	st.Groups = len(d.cfg.Groups)
+	st.Clients = len(d.cfg.Clients)
+	for _, g := range d.cfg.Groups {
+		st.Entries += len(g.Entries)
+	}
+	if d.dns != nil {
+		st.DNS = d.dns.Addr()
+	}
+	st.Firewall = d.planOn && !d.planPending && !d.planDetachPending && !d.dependenciesPending && d.opt.Firewall.Healthy(ctx, d.plan)
+	st.SavePending = d.unsaved != nil
+	st.ConfigRevision = d.cfg.Revision
+	st.GeoIP = d.geoInfoLocked()
+	st.ConnCountries = d.geo.conns
+	st.Failover, st.Health = d.failoverInfoLocked()
+	st.Subscriptions = d.subscriptionInfoLocked()
+	return st
+}
+
+// Stats returns connection traffic history and summaries.
+func (d *Daemon) Stats(withSeries bool) stats.Snapshot { return d.stats.Snapshot(withSeries) }
+
+// Hosts returns per-host traffic for one connection.
+func (d *Daemon) Hosts(tag, query string, limit int) ([]stats.Host, int) {
+	return d.stats.Hosts(tag, query, limit)
+}

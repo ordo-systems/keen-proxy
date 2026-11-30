@@ -48,6 +48,34 @@ func TestPresetUpdateDoesNotReopenExcludedSuffixes(t *testing.T) {
 	}
 }
 
+func TestPresetUpdateDoesNotReopenExcludedPrefixes(t *testing.T) {
+	g := model.Group{
+		Entries:         []string{"192.0.2.11", "192.0.2.12/32"},
+		DisabledEntries: []string{"192.0.2.11/32"},
+		Preset:          &model.Preset{ID: "test", Base: []string{"192.0.2.11/32", "2001:db8::/64"}},
+	}
+	p := Preset{ID: "test", Prefixes: []string{
+		"192.0.2.11/32", "192.0.2.0/28", "192.0.2.12/32",
+		"2001:db8::5/128", "2001:db8:0:1::/64",
+	}}
+	wantAdded := []string{"2001:db8:0:1::/64"}
+	for i := range 2 {
+		var diff Diff
+		g, diff = Update(g, p)
+		want := []string{"192.0.2.12/32", "2001:db8:0:1::/64"}
+		if got := slices.Collect(g.ActiveEntries()); !slices.Equal(got, want) {
+			t.Fatalf("update %d: active entries = %v, want %v", i, got, want)
+		}
+		if !slices.Contains(g.Entries, "192.0.2.11/32") || !slices.Contains(g.Preset.Base, "2001:db8::/64") {
+			t.Fatalf("update %d lost exclusion history: %+v", i, g)
+		}
+		if !slices.Equal(diff.Added, wantAdded) || len(diff.Removed) != 0 {
+			t.Fatalf("update %d: preview diff = %+v", i, diff)
+		}
+		wantAdded = nil
+	}
+}
+
 func TestBundledPresetsDoNotRouteUnrelatedSuffixes(t *testing.T) {
 	for _, tc := range []struct {
 		id, retained string

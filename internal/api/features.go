@@ -28,7 +28,7 @@ func (s *Server) presetPreview(w http.ResponseWriter, r *http.Request) {
 		ID              string        `json:"id"`
 		Target          string        `json:"target"`
 		Index           *int          `json:"index"`
-		IncludePrefixes bool          `json:"include_prefixes"`
+		IncludePrefixes bool          `json:"include_prefixes"` // Deprecated: accepted but ignored.
 	}
 	if err := decodeJSONRequest(w, r, maxPresetPreviewBytes, &req); err != nil || req.Config == nil {
 		writeError(w, 400, "config and id required")
@@ -38,9 +38,6 @@ func (s *Server) presetPreview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		writeError(w, 400, "unknown preset")
 		return
-	}
-	if req.IncludePrefixes {
-		p.Domains = append(append([]string{}, p.Domains...), p.Prefixes...)
 	}
 	c := req.Config
 	g := model.Group{Name: p.Name, Target: req.Target}

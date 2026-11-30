@@ -222,11 +222,11 @@ Open **Rules → Presets**. Pick a category on the left (in the selector on phon
 
 Choose a route for new rules, click **Preview**, inspect the changes, then load them into the draft. For a preset already in the draft's rules, **Open rule** reveals its route, switches, and update preview. Nothing changes on the router until you click **Apply**. The static demo includes one original example collection, not the full catalog.
 
-The catalog shows domain lists without resolving them. KeenProxy resolves IPs for enabled presets after **Apply**. Enable **Update with new app versions** to adopt changes to the bundled preset after upgrading KeenProxy. Rebuilt presets record their pinned sources and licenses in `PRESET_SOURCES.md`. To block ads or other domains through DNS, see [DNS filters](routing.md#dns-filters).
+The catalog lists domains and IP ranges without making DNS queries. **Preview** includes both. IP ranges match destination addresses without DNS; intercepting UDP still requires TPROXY. KeenProxy resolves enabled preset domains after **Apply**. The catalog's pinned sources and licenses are listed in `PRESET_SOURCES.md`. To block ads or other domains through DNS, see [DNS filters](routing.md#dns-filters).
 
-Updating a preset preserves per-entry off states separately from deletions, including entries that disappear from one preset revision and return later. New suffixes that would overlap a disabled or removed entry are not added to the group. Disabling a rule does not remove it from the preset or discard your saved value.
+Preset updates keep manual entries, deletions of catalog-managed entries, and per-entry off switches, even when a catalog entry disappears and returns. A manual entry stays manual if it later appears in the catalog. To keep it excluded after that, switch it off rather than deleting it. Updates skip new domain suffixes and IP prefixes that overlap a disabled or removed entry of the same kind. The entire new prefix is skipped, even if only one address overlaps. Existing rules are not rewritten.
 
-Upgrading from 0.9.3 does not require editing YAML or fetching a catalog on the router. Existing preset IDs are retained. Groups with automatic preset updates turned off keep their entries; opted-in groups adopt the new bundled contents while preserving manual entries and exclusions.
+Enable **Update with new app versions** to adopt the new bundled contents when upgrading KeenProxy. Otherwise the installed entries stay unchanged until you use **Preview update**, move the changes to the draft, and click **Apply**. Upgrading from 0.9.3 retains existing preset IDs without editing YAML or downloading a catalog on the router.
 
 ### Exchange resource lists { #resource-lists }
 

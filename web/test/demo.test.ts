@@ -74,9 +74,12 @@ test('preset preview changes only a returned draft and rejects unknown presets',
   const demo = createDemo()
   const before = demo.config()
   const preview = demo.preview(before, 'sample-work', 'nl')
-  assert.equal(preview.config.groups!.at(-1)!.target, 'nl')
-  assert.equal(preview.config.groups!.at(-1)!.preset!.auto_update, false)
-  assert.ok(preview.diff.added.includes('work.example.com'))
+  const group = preview.config.groups!.at(-1)!
+  assert.equal(group.target, 'nl')
+  assert.equal(group.preset!.auto_update, false)
+  assert.deepEqual(preview.diff.added, ['192.0.2.20/32', 'meet.example.com', 'work.example.com'])
+  assert.deepEqual(group.entries, preview.diff.added)
+  assert.deepEqual(group.preset!.base, group.entries)
   assert.deepEqual(demo.config(), before)
   assert.deepEqual(before, demo.config())
   assert.throws(() => demo.preview(before, 'unknown', 'nl'), /preset/i)
@@ -228,6 +231,59 @@ test('preset updates report removed entries and retain their position', () => {
   emptyId.connections![0]!.id = ''
   assert.throws(() => demo.validate(emptyId), /non-empty/i)
 })
+
+test('demo preset updates keep removed managed prefixes out and retain manual entries', () => {
+  const demo = createDemo()
+  const draft = demo.preview(demo.config(), 'sample-work', 'direct').config
+  const index = draft.groups!.length - 1
+  const group = draft.groups![index]!
+  const removed = '192.0.2.20/32'
+  const manual = '192.0.2.19/32'
+  group.entries = group.entries.filter(entry => entry !== removed).concat(manual)
+  group.preset!.auto_update = true
+  const first = demo.preview(draft, 'sample-work', 'direct', index)
+  const second = demo.preview(first.config, 'sample-work', 'direct', index)
+  for (const preview of [first, second]) {
+    assert.deepEqual(preview.diff, { added: [], removed: [] })
+    assert.deepEqual(preview.config.groups![index]!.entries, [manual, 'meet.example.com', 'work.example.com'])
+    assert.equal(preview.config.groups![index]!.preset!.auto_update, true)
+  }
+})
+
+test('demo preview skips a newly bundled CIDR covered by a deleted or disabled prefix', () => {
+  for (const disabled of [false, true]) {
+    const demo = createDemo()
+    const draft = demo.preview(demo.config(), 'sample-work', 'direct').config
+    const index = draft.groups!.length - 1
+    const group = draft.groups![index]!
+    const oldPrefix = '192.0.2.0/24'
+    group.preset!.base = group.preset!.base.map(entry => entry === '192.0.2.20/32' ? oldPrefix : entry)
+    group.entries = group.entries.filter(entry => entry !== '192.0.2.20/32')
+    if (disabled) {
+      group.entries.push(oldPrefix)
+      group.disabled_entries = [oldPrefix]
+    }
+    const preview = demo.preview(draft, 'sample-work', 'direct', index)
+    assert.ok(!preview.config.groups![index]!.entries.includes('192.0.2.20/32'))
+    assert.deepEqual(preview.diff.added, [])
+  }
+})
+
+test('demo preset treats equivalent IP entries alike and does not resolve prefixes', () => {
+  const demo = createDemo()
+  const draft = demo.preview(demo.config(), 'sample-work', 'direct').config
+  const index = draft.groups!.length - 1
+  const group = draft.groups![index]!
+  group.entries = group.entries.map(entry => entry === '192.0.2.20/32' ? '192.0.2.20' : entry)
+  const preview = demo.preview(draft, 'sample-work', 'direct', index)
+  assert.deepEqual(preview.diff, { added: [], removed: [] })
+  demo.save(preview.config)
+  const names = demo.domains().records.map(record => record.name)
+  assert.ok(names.includes('meet.example.com'))
+  assert.ok(names.includes('work.example.com'))
+  assert.ok(!names.includes('192.0.2.20/32'))
+})
+
 test('demo routing skips a disabled connection and entry and keeps preset switches', () => {
   let now = Date.UTC(2026, 0, 1)
   const demo = createDemo(() => now)

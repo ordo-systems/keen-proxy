@@ -83,7 +83,7 @@ const ru = {
   "presetActions": "Действия",
   "presetNewRoute": "Маршрут новых правил",
   "presetPreviewAction": "Предпросмотр",
-  "presetPrefixes": "Диапазоны IP (доступны при копировании в свой пресет)",
+  "presetPrefixes": "Диапазоны IP",
   "presetLoading": "Загружаем пресеты…",
   "presetNoMatches": "Подходящих пресетов нет.",
   "enabled": "Включён",

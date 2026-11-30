@@ -1,7 +1,7 @@
 import dnsProfiles from '../../../internal/catalog/dns.json' with { type: 'json' }
 import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
-import { canonicalEntry, connectionAvailable, entryIdentity, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit } from '../activation.ts'
+import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit } from '../activation.ts'
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
 import { dnsTunnelError } from '../dnsSettings.ts'
 import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
@@ -9,7 +9,7 @@ import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type Dia
 // Only synthetic examples are bundled; the demo never imports runtime configuration.
 export const catalog: Catalog = {
   presets: [
-    { id: 'sample-work', name: 'Example work sites', category: 'Other', domains: ['work.example.com', 'meet.example.com'], prefixes: [], description: 'Synthetic domains for exploring the preset preview.' },
+    { id: 'sample-work', name: 'Example work sites', category: 'Other', domains: ['work.example.com', 'meet.example.com'], prefixes: ['192.0.2.20/32'], description: 'Synthetic domains and an IP prefix for exploring the preset preview.' },
   ],
   dns: dnsProfiles,
   filters: [{ id: 'sample-ads', name: 'Example advertising list', category: 'Other', url: 'https://lists.example.com/ads.txt', enabled: true, auto_update: false, source: 'Synthetic demo data', license: 'GPL-3.0-only' }],
@@ -304,16 +304,39 @@ function preview(config: Config, id: string, target: string, index?: number) {
   draft.groups ??= []
   const previous = index === undefined ? undefined : draft.groups[index]
   const old = previous?.entries ?? []
+  const managed = previous?.preset?.id === id ? previous.preset : undefined
+  const base = new Map((managed?.base ?? []).map(entry => [entryIdentity(entry), entry]))
+  const current = new Set(old.map(entryIdentity))
+  const off = previous ? groupDisabledEntryKeys(previous) : new Set<string>()
+  const excluded = new Set([...base.keys()].filter(key => !current.has(key) && !off.has(key)))
+  const excludedPrefixes = [...excluded, ...off].filter(key => key.startsWith('ip_cidr:')).map(key => key.slice('ip_cidr:'.length))
+  const entries = new Map<string, string>()
+  const nextBase = new Map<string, string>()
+  for (const entry of [...preset.domains, ...(preset.prefixes ?? [])]) {
+    const parsed = canonicalEntry(entry)
+    const key = entryIdentity(parsed)
+    if (parsed.type === 'ip_cidr' && !current.has(key) && !base.has(key) && !off.has(key) &&
+      excludedPrefixes.some(prefix => entryMatches(prefix, entry) || entryMatches(entry, prefix))) continue
+    if (!excluded.has(key)) entries.set(key, entry)
+    if (!current.has(key) || base.has(key) || !managed) nextBase.set(key, entry)
+  }
+  if (managed) {
+    for (const entry of old) if (!base.has(entryIdentity(entry))) entries.set(entryIdentity(entry), entry)
+    for (const [key, entry] of base) if (excluded.has(key)) nextBase.set(key, entry)
+  }
   const group = retainPresetActivation(previous, {
     name: preset.name,
     target,
-    entries: [...preset.domains],
-    preset: { id, version: 'demo', base: [...preset.domains], auto_update: false },
+    entries: [...entries.values()].sort(),
+    preset: { id, version: 'demo', base: [...nextBase.values()].sort(), auto_update: managed?.auto_update ?? false },
   })
   if (index === undefined) draft.groups.push(group)
   else draft.groups[index] = group
   validate(draft)
-  return { config: draft, diff: { added: group.entries.filter(e => !old.includes(e)), removed: old.filter(e => !group.entries.includes(e)) } }
+  return { config: draft, diff: {
+    added: group.entries.filter(entry => !current.has(entryIdentity(entry))),
+    removed: old.filter(entry => !entries.has(entryIdentity(entry))),
+  } }
 }
 
 // Do not invent a successful network measurement for an unavailable profile.
@@ -329,7 +352,10 @@ function routingNames(saved: Config): string[] {
   return (saved.groups ?? []).flatMap(group => {
     if (group.disabled || isGeo(group)) return []
     const off = groupDisabledEntryKeys(group)
-    return off.size ? group.entries.filter(entry => !off.has(entryIdentity(entry))) : group.entries
+    return group.entries.flatMap(entry => {
+      const parsed = canonicalEntry(entry)
+      return parsed.type === 'domain_suffix' && !off.has(entryIdentity(parsed)) ? [parsed.value] : []
+    })
   })
 }
 

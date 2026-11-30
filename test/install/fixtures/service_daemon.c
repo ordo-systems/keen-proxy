@@ -43,6 +43,9 @@ int main(int argc, char **argv)
 #ifndef LEGACY_STARTUP
     const char *mode = getenv("FIXTURE_STARTUP_STATE");
     if (mode != NULL) {
+        const char *gate = getenv("FIXTURE_STARTUP_GATE");
+        while (gate != NULL && access(gate, F_OK) != 0)
+            usleep(10000);
         const char *path = getenv("KEENPROXY_STARTUP_STATE_FILE");
         if (path == NULL)
             return 1;

@@ -60,6 +60,9 @@ before launch. Protocol `1` requires a startup marker matching the daemon PID:
 means startup is parked and the management API bound successfully. An active
 daemon does not require the API. Only an older binary that does not recognize
 the probe can use the DNS firewall jump as a readiness check.
+Entware waits up to 90 one-second polls for readiness. If a newly launched
+daemon misses that window, the controller sends SIGTERM and waits separately
+for up to 30 one-second polls for it to stop.
 
 ## Historical recovery scripts
 

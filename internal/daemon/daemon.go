@@ -89,6 +89,8 @@ type Daemon struct {
 	readTopology func(model.LAN) (netfilter.Topology, error)
 	// startupTopology is the single snapshot consumed by the first activation.
 	startupTopology *netfilter.Topology
+	// Set only around startup activation while mu is held, even if Apply ran first.
+	startingInterception bool
 
 	// startupBlocked is protected by mu and closed on first successful activation.
 	startupBlocked chan struct{}
@@ -259,19 +261,44 @@ func (d *Daemon) Run(ctx context.Context) error {
 	return nil
 }
 
+// startupTiming records phase boundaries even when startup never reaches readiness.
+// Its zero value leaves routine Apply calls uninstrumented.
+type startupTiming struct{ log *slog.Logger }
+
+func (s startupTiming) begin(phase string) time.Time {
+	if s.log == nil {
+		return time.Time{}
+	}
+	s.log.Info("startup phase started", "phase", phase)
+	return time.Now()
+}
+
+func (s startupTiming) end(phase string, started time.Time, ok bool) {
+	if s.log != nil {
+		s.log.Info("startup phase finished", "phase", phase, "elapsed_ms", time.Since(started).Milliseconds(), "ok", ok)
+	}
+}
+
 func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context, *model.Config) error) (<-chan struct{}, error) {
 	if ctx.Err() != nil {
 		return nil, nil
 	}
+	started := time.Now()
+	timing := startupTiming{log: d.log}
+	phase := timing.begin("configuration")
 	cfg, err := model.Load(d.opt.ConfigPath)
 	if err != nil {
+		timing.end("configuration", phase, false)
 		return nil, err
 	}
 	catalog.AutoUpdate(cfg)
 	cfg.Revision = d.nextRevisionLocked()
+	timing.end("configuration", phase, true)
 	d.started = time.Now()
+	phase = timing.begin("interception preflight")
 	tproxyEnrolled, autoloadErr := d.autoloadKernelModulesLocked(ctx, cfg.Intercept.Mode == model.InterceptTProxy)
 	blocked := d.tproxyPreflight(ctx, cfg, autoloadErr)
+	timing.end("interception preflight", phase, blocked == nil)
 	if ctx.Err() != nil {
 		return nil, nil
 	}
@@ -281,8 +308,11 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 			return nil, err
 		}
 	}
+	phase = timing.begin("geo databases")
 	d.adoptLegacyGeo(cfg)
 	d.reloadGeoLocked(cfg)
+	timing.end("geo databases", phase, len(d.geo.errs) == 0)
+	phase = timing.begin("LAN topology and neighbors")
 	multiLAN := len(cfg.LAN.AdditionalInterfaces) != 0
 	topology, topologyErr := d.readTopology(cfg.LAN)
 	if topologyErr != nil {
@@ -302,8 +332,12 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 			d.startupTopology = &topology
 		}
 	}
+	timing.end("LAN topology and neighbors", phase, topologyErr == nil)
 	if blocked == nil {
-		if err := activate(ctx, cfg); err != nil {
+		d.startingInterception = true
+		err := activate(ctx, cfg)
+		d.startingInterception = false
+		if err != nil {
 			// A rejected plan must not leave old jumps in place, but
 			// management remains available for recovery.
 			if !errors.Is(err, errProtectionPreflight) &&
@@ -329,7 +363,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		d.startupBlocked = make(chan struct{})
 		d.cfg = cfg
 		d.live.Store(cfg)
-		d.log.Warn("keenProxy started without interception", "err", blocked)
+		d.log.Warn("keenProxy started without interception", "startup_elapsed_ms", time.Since(started).Milliseconds(), "err", blocked)
 		d.audit("system", "Start keenProxy without interception", "core", "warn", blocked.Error())
 		if d.opt.OnStartupBlocked != nil {
 			d.opt.OnStartupBlocked()
@@ -337,7 +371,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		return d.startupBlocked, nil
 	}
 	d.live.Store(cfg)
-	d.log.Info("keenProxy started", "mode", cfg.Intercept.Mode, "sources", d.plan.SourceCount(), "dns", d.dns.Addr())
+	d.log.Info("keenProxy started", "mode", cfg.Intercept.Mode, "sources", d.plan.SourceCount(), "dns", d.dns.Addr(), "startup_elapsed_ms", time.Since(started).Milliseconds())
 	d.audit("system", "Start keenProxy", "core", "ok",
 		fmt.Sprintf("interception %s, sources %d, DNS %s", cfg.Intercept.Mode, d.plan.SourceCount(), d.dns.Addr()))
 	if ctx.Err() == nil && d.opt.OnStartupActive != nil {
@@ -724,11 +758,17 @@ func (d *Daemon) applyLocked(ctx context.Context, cfg *model.Config) error {
 }
 
 func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, topology netfilter.Topology) error {
+	prev := d.cfg
+	var timing startupTiming
+	if d.startingInterception {
+		timing.log = d.log
+	}
+	phase := timing.begin("compile configuration")
 	out, err := d.compileConfigLocked(cfg, topology)
+	timing.end("compile configuration", phase, err == nil)
 	if err != nil {
 		return err
 	}
-	prev := d.cfg
 	prepared := false
 	applied := false
 	defer func() {
@@ -736,6 +776,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 			debug.SetMemoryLimit(d.memoryActive)
 		}
 	}()
+	var coreStarted time.Time
 	prepare := func() error {
 		if err := d.stageMemoryLimit(cfg); err != nil {
 			return err
@@ -749,10 +790,21 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		}
 		d.cfg = cfg
 		d.coreRestarted = false
-		return d.publishCompiledLocked(out)
+		phase := timing.begin("publish rule sets")
+		err := d.publishCompiledLocked(out)
+		timing.end("publish rule sets", phase, err == nil)
+		if err == nil {
+			// The engine reads the freshly published rule sets after prepare returns.
+			coreStarted = timing.begin("sing-box apply")
+		}
+		return err
 	}
 	coreCtx := engine.WithPostStartHook(ctx, d.reselectWith)
-	if restarted, err := d.eng.ApplyPrepared(coreCtx, out.SingBox, prepare); err != nil {
+	restarted, err := d.eng.ApplyPrepared(coreCtx, out.SingBox, prepare)
+	if !coreStarted.IsZero() {
+		timing.end("sing-box apply", coreStarted, err == nil)
+	}
+	if err != nil {
 		if prepared {
 			d.dependenciesPending = true
 		}
@@ -775,7 +827,10 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 			d.dns.Close()
 			d.dns = nil
 		}
-		if err := d.startDNS(); err != nil {
+		phase = timing.begin("DNS listener")
+		err := d.startDNS()
+		timing.end("DNS listener", phase, err == nil)
+		if err != nil {
 			return fmt.Errorf("DNS: %w", err)
 		}
 	}
@@ -793,7 +848,9 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.removeRouteLocked()
 	}
 	if wantRoute && d.routeRelease == nil {
+		phase = timing.begin("TPROXY policy route")
 		release, err := newRoute.Acquire()
+		timing.end("TPROXY policy route", phase, err == nil)
 		if err != nil {
 			return fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
 		}
@@ -803,7 +860,10 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	d.plan = out.Plan
 	d.topology = topology
 	d.rollbackPending = nil // The plan and dependencies are ready; firewall-only retries are safe.
-	if err := d.installFirewall(ctx); err != nil {
+	phase = timing.begin("firewall")
+	err = d.installFirewall(ctx)
+	timing.end("firewall", phase, err == nil)
+	if err != nil {
 		if d.startupBlocked == nil {
 			if cleanupErr := d.removeFirewall(); cleanupErr != nil {
 				err = errors.Join(err, fmt.Errorf("remove failed interception: %w", cleanupErr))

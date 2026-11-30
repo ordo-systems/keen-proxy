@@ -802,3 +802,47 @@ test('token retry failures never expose the token in the shared error', async (t
   store.cancelTokenPrompt()
   assert.doesNotMatch(store.state.error, new RegExp(credential))
 })
+
+test('a refusal for a draft already restored to its saved state asks for nothing', async (t) => {
+  const sent: Sent[] = []
+  const firstReply = Promise.withResolvers<Response>()
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    record(sent, url, init)
+    return firstReply.promise
+  })
+  const draft = store.state.config!
+  draft.api.listen = ':9090'
+  const apply = store.apply()
+  // The user restores the saved listener before the refusal arrives.
+  draft.api.listen = ':8080'
+  assert.equal(store.dirty.value, false)
+  firstReply.resolve(tokenRefusal())
+  await assert.rejects(apply)
+  assert.equal(store.state.tokenRequired, false)
+
+  // A later unrelated edit cannot resurrect the hidden confirmation.
+  draft.lan.wan = 'eth9'
+  assert.equal(store.dirty.value, true)
+  assert.equal(store.state.tokenRequired, false)
+  await assert.rejects(store.applyWithToken('secret'))
+  assert.equal(sent.length, 1)
+})
+
+test('restoring the saved draft while a confirmation is pending drops it', async (t) => {
+  const sent: Sent[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    record(sent, url, init)
+    return tokenRefusal()
+  })
+  const draft = panelAccessDraft()
+  await assert.rejects(store.apply())
+  assert.equal(store.state.tokenRequired, true)
+  delete draft.api.no_token_from
+  assert.equal(store.dirty.value, false)
+  assert.equal(store.state.tokenRequired, false)
+
+  draft.lan.wan = 'eth9'
+  assert.equal(store.state.tokenRequired, false)
+  await assert.rejects(store.applyWithToken('secret'))
+  assert.equal(sent.length, 1)
+})

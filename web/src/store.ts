@@ -1,4 +1,4 @@
-import { computed, reactive, ref, toRaw } from 'vue'
+import { computed, reactive, ref, toRaw, watch } from 'vue'
 import { api } from './api'
 import { ApiError } from './apiError'
 import { dnsUpstreamsIncomplete } from './dnsSettings'
@@ -113,7 +113,8 @@ function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> 
     if (sessionAtApply === draftSession) {
       state.error = e instanceof ApiError && e.status === 409 ? t('settings.staleConfig') : (e as Error).message
       // A token retry keeps the prompt and the refused snapshot whatever the outcome.
-      if (oneShotToken === undefined) setRefused(panelTokenRefusal(e) ? request : undefined)
+      // A draft already restored to its saved state has nothing left to confirm.
+      if (oneShotToken === undefined) setRefused(panelTokenRefusal(e) && store.dirty.value ? request : undefined)
     }
     throw e
   }).finally(() => {
@@ -329,6 +330,10 @@ export const store = {
     setRefused(undefined)
   },
 }
+
+// A confirmation belongs to unsaved edits: once the draft matches the saved
+// configuration again, drop it so a later edit cannot revive it.
+watch(store.dirty, (dirty) => { if (!dirty) setRefused(undefined) }, { flush: 'sync' })
 
 // Route choices include configured connections, subscriptions, and built-in actions.
 export const targets = computed(() => {

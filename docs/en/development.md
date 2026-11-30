@@ -40,6 +40,8 @@ The **Update preset catalog** workflow checks for a newer stable release daily a
 
 Configure the `preset-updates` environment to allow only `main`, without required reviewers if scheduled runs should be unattended. Install a dedicated GitHub App on this repository only, with **Contents: Read and write** and **Pull requests: Read and write**. Set the environment variable `PRESET_BOT_APP_CLIENT_ID` and secret `PRESET_BOT_APP_PRIVATE_KEY`. Do not reuse the release app. App-authored PRs trigger normal CI.
 
+Version-bump PRs and new releases verify that the vendored catalog, source notices, and licenses match the highest published stable catalog version. New releases repeat the check on the tagged source just before publication. Merge the reviewed catalog import first if the pin is stale. Published-release repairs keep the original pin.
+
 ## Embedded engine modules
 
 Run `go mod download` after cloning; no Git submodules are required. Root `go.mod` keeps upstream import paths and pins sing-box-lx `v1.14.4-lx.37` plus the corresponding WireGuard/AWG, sing-tun, gVisor and uTLS forks through five versioned `replace` directives. Go does not inherit replacement directives from dependencies; keep all five pins in the root module and review them together when updating the engine.

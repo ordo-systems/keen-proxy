@@ -298,12 +298,27 @@ function preview(config: Config, id: string, target: string, index?: number) {
   draft.groups ??= []
   const previous = index === undefined ? undefined : draft.groups[index]
   const old = previous?.entries ?? []
-  const entries = [...preset.domains, ...(preset.prefixes ?? [])].sort()
+  const managed = previous?.preset?.id === id ? previous.preset : undefined
+  const base = new Map((managed?.base ?? []).map(entry => [entryIdentity(entry), entry]))
+  const current = new Set(old.map(entryIdentity))
+  const off = previous ? groupDisabledEntryKeys(previous) : new Set<string>()
+  const excluded = new Set([...base.keys()].filter(key => !current.has(key) && !off.has(key)))
+  const entries = new Map<string, string>()
+  const nextBase = new Map<string, string>()
+  for (const entry of [...preset.domains, ...(preset.prefixes ?? [])]) {
+    const key = entryIdentity(entry)
+    if (!excluded.has(key)) entries.set(key, entry)
+    if (!current.has(key) || base.has(key) || !managed) nextBase.set(key, entry)
+  }
+  if (managed) {
+    for (const entry of old) if (!base.has(entryIdentity(entry))) entries.set(entryIdentity(entry), entry)
+    for (const [key, entry] of base) if (excluded.has(key)) nextBase.set(key, entry)
+  }
   const group = retainPresetActivation(previous, {
     name: preset.name,
     target,
-    entries,
-    preset: { id, version: 'demo', base: entries.slice(), auto_update: false },
+    entries: [...entries.values()].sort(),
+    preset: { id, version: 'demo', base: [...nextBase.values()].sort(), auto_update: managed?.auto_update ?? false },
   })
   if (index === undefined) draft.groups.push(group)
   else draft.groups[index] = group

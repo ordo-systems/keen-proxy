@@ -231,6 +231,25 @@ test('preset updates report removed entries and retain their position', () => {
   emptyId.connections![0]!.id = ''
   assert.throws(() => demo.validate(emptyId), /non-empty/i)
 })
+
+test('demo preset updates keep removed managed prefixes out and retain manual entries', () => {
+  const demo = createDemo()
+  const draft = demo.preview(demo.config(), 'sample-work', 'direct').config
+  const index = draft.groups!.length - 1
+  const group = draft.groups![index]!
+  const removed = '192.0.2.20/32'
+  const manual = '192.0.2.19/32'
+  group.entries = group.entries.filter(entry => entry !== removed).concat(manual)
+  group.preset!.auto_update = true
+  const first = demo.preview(draft, 'sample-work', 'direct', index)
+  const second = demo.preview(first.config, 'sample-work', 'direct', index)
+  for (const preview of [first, second]) {
+    assert.deepEqual(preview.diff, { added: [], removed: [] })
+    assert.deepEqual(preview.config.groups![index]!.entries, [manual, 'meet.example.com', 'work.example.com'])
+    assert.equal(preview.config.groups![index]!.preset!.auto_update, true)
+  }
+})
+
 test('demo routing skips a disabled connection and entry and keeps preset switches', () => {
   let now = Date.UTC(2026, 0, 1)
   const demo = createDemo(() => now)

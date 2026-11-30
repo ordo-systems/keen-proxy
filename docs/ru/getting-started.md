@@ -130,13 +130,16 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 Чтобы проверить скачанный файл на рабочей машине с GitHub CLI, получите коммит тега релиза и потребуйте точное совпадение workflow, ветки и коммита:
 
 ```sh
-commit=$(gh api repos/ordo-systems/keen-proxy/commits/vX.Y.Z --jq .sha)
+commit=$(gh api repos/ordo-systems/keen-proxy/commits/refs/tags/vX.Y.Z --jq .sha) &&
+printf '%s\n' "$commit" | grep -Eqx '[0-9a-f]{40}' &&
 gh attestation verify keenproxy-linux-arm64 --repo ordo-systems/keen-proxy \
   --cert-identity https://github.com/ordo-systems/keen-proxy/.github/workflows/release.yml@refs/heads/main \
   --source-ref refs/heads/main --source-digest "$commit"
 ```
 
-Подставьте нужные `vX.Y.Z` и имя файла. `--source-digest` отклоняет аттестацию, созданную из любого коммита, кроме коммита тега. Черновик, возобновлённый после того, как `main` ушёл вперёд, публикуется без аттестации, и для такого релиза проверка не пройдёт; используйте `SHA256SUMS`.
+Подставьте нужные `vX.Y.Z` и имя файла. Цепочка останавливается, если тег не удалось найти или ответ не является полным SHA коммита: пустой `--source-digest` отключил бы проверку коммита. `--source-digest` отклоняет аттестацию, созданную из любого коммита, кроме коммита тега.
+
+Возобновление черновика с более позднего коммита `main` не создаёт новых аттестаций. Файлы, которые исходный запуск подписал до сбоя загрузки, по-прежнему проходят проверку по этим аттестациям; у остальных файлов такого релиза аттестаций нет. Совпадение с `SHA256SUMS` в этом случае показывает только соответствие файла списку контрольных сумм релиза, но не то, что его собрал release-workflow.
 
 ## Обновление из панели { #update-from-the-panel }
 

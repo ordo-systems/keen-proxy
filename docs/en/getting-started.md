@@ -130,13 +130,16 @@ Releases published from a new draft after build provenance was introduced carry 
 To verify a downloaded file on a workstation with the GitHub CLI, resolve the release tag to its commit and require that exact workflow, branch, and commit:
 
 ```sh
-commit=$(gh api repos/ordo-systems/keen-proxy/commits/vX.Y.Z --jq .sha)
+commit=$(gh api repos/ordo-systems/keen-proxy/commits/refs/tags/vX.Y.Z --jq .sha) &&
+printf '%s\n' "$commit" | grep -Eqx '[0-9a-f]{40}' &&
 gh attestation verify keenproxy-linux-arm64 --repo ordo-systems/keen-proxy \
   --cert-identity https://github.com/ordo-systems/keen-proxy/.github/workflows/release.yml@refs/heads/main \
   --source-ref refs/heads/main --source-digest "$commit"
 ```
 
-Replace `vX.Y.Z` and the file name as needed. `--source-digest` rejects an attestation made from any commit other than the tagged one. A draft resumed after `main` moved on is published without an attestation, so this check fails for such a release; rely on `SHA256SUMS` instead.
+Replace `vX.Y.Z` and the file name as needed. The chain stops if the tag lookup fails or returns anything other than a full commit SHA, because an empty `--source-digest` would skip the commit check. `--source-digest` rejects an attestation made from any commit other than the tagged one.
+
+Resuming a draft from a later `main` commit creates no new attestations. Files that the original run signed before its upload failed still verify with those attestations; any other file in such a release has none. A matching `SHA256SUMS` entry then only shows that the file matches the release's checksum list, not that it was built by the release workflow.
 
 ## Update from the panel
 

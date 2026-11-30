@@ -77,6 +77,13 @@
 - Keep public local `build`, `build-router`, and `build-router-lite` gated by both memory checks, including under parallel make. Tagged release assets run stress and comparison as separate steps, then `make -o memory-stress -o memory-regression` with the public router targets only after those steps succeed in the same job. The accepted `e6a1a1d` reference, thresholds, sample counts, 320 MiB soft budget, 384 MiB ceiling, and pre-AWG recovery boundary are unchanged.
 - Document the separate repository-rules change required to preserve **Tests and builds** and **Network integration** and to add the three new check names. The former combined check **Memory regression and builds** was not a required status, and this change does not update branch protection.
 
+## [0.12.1](https://github.com/ordo-systems/keen-proxy/compare/v0.12.0...v0.12.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **presets:** bundle catalog v0.3.0 ([#89](https://github.com/ordo-systems/keen-proxy/issues/89)) ([acdf9f8](https://github.com/ordo-systems/keen-proxy/commit/acdf9f84b55a39c4b7a326005ad205d2e4a0dea0))
+
 ## [0.12.0](https://github.com/ordo-systems/keen-proxy/compare/v0.11.0...v0.12.0) (2026-11-29)
 
 

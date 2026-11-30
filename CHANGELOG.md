@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep both Whitelist sections visible and place each add button beside the rules it creates.
 - Hide exact sing-box remote QUIC stream cancellations with code zero by default in the System journal view. The checkbox restores them; stored records and exports are unchanged.
 - Preserve the journal page boundary during live pagination and retain matching live records during a journal refresh.
 - Detect older journal streams after rollback, and protect unapplied changes when the panel needs to reload.

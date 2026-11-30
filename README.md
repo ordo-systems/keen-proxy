@@ -47,7 +47,7 @@ Readable hostnames remain the primary routing signal. DNS-derived IP rules are u
 
 Requirements:
 
-- Go **1.27.3**, declared by the `go` directive in `go.mod`; Makefile commands select this compiler through `GOTOOLCHAIN`.
+- Go **1.27.4**, declared by the `go` directive in `go.mod`; Makefile commands select this compiler through `GOTOOLCHAIN`.
 - Node.js **22.12+** (or another Vite-compatible version) and npm.
 - Docker with privileged-container support and at least 2 engine CPUs, Python 3.12+, and repository history for the mandatory build-time memory gates and the network-namespace integration suite.
 - For a router: Entware or native OpenWrt/procd, supported Linux kernel facilities, and compatible iptables tools.

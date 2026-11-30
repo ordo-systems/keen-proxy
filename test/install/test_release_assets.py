@@ -49,6 +49,31 @@ gh() {
             self.assertFalse(output.exists())
 
 
+class ProvenanceSelectionTest(unittest.TestCase):
+    def test_only_a_new_draft_built_from_the_run_commit_is_attested(self):
+        tagged = 'a' * 40
+        cases = (
+            ('new draft', 'false', tagged, 'true', ''),
+            ('draft resumed from later main', 'false', 'b' * 40, 'false', '::warning::'),
+            ('published repair', 'true', tagged, 'false', ''),
+        )
+        step = release_step('Select build provenance attestation')
+        for name, recovery, run_sha, expected, warning in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'outputs'
+                result = subprocess.run(['bash', '-ec', step],
+                                        env=dict(os.environ, RELEASE_RECOVERY=recovery, GITHUB_SHA=run_sha,
+                                                 RELEASE_REVISION=tagged, RELEASE_TAG='v1.2.3',
+                                                 GITHUB_OUTPUT=str(output)),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text().splitlines(), ['attest=' + expected])
+                if warning:
+                    self.assertIn(warning, result.stdout)
+                else:
+                    self.assertNotIn('::warning::', result.stdout)
+
+
 class ReleaseBootstrapContractTest(unittest.TestCase):
     def test_first_tag_with_bootstrap_is_v0_10_2(self):
         boundary = r'''
@@ -76,6 +101,36 @@ git() {
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn('bootstrap=' + expected, output.read_text().splitlines())
+
+    def test_sbom_follows_the_tagged_generator(self):
+        boundary = r'''
+git() {
+    case "$1" in
+        rev-parse) printf '%s\n' "$RELEASE_REVISION" ;;
+        cat-file) return 0 ;;
+        merge-base) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+'''
+        contract = release_step('Check version and select verification contract')
+        for generator, expected in ((False, 'false'), (True, 'true')):
+            with self.subTest(generator=generator), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'tools').mkdir()
+                names = ['bootstrap.sh', 'S99keenproxy', 'keenproxy.openwrt']
+                if generator:
+                    names.append('generate-sbom.sh')
+                for name in names:
+                    (root / 'tools' / name).touch()
+                (root / 'version.txt').write_text('1.2.3\n')
+                output = root / 'outputs'
+                result = subprocess.run(['bash', '-ec', boundary + contract], cwd=root,
+                                        env=dict(os.environ, RELEASE_TAG='v1.2.3', RELEASE_REVISION='a' * 40,
+                                                 RECOVERY='true', GITHUB_OUTPUT=str(output)),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('sbom=' + expected, output.read_text().splitlines())
 
 
 @unittest.skipUnless(sys.platform == 'linux', 'release packaging requires GNU tar')
@@ -106,6 +161,11 @@ class ReleaseAssetsTest(unittest.TestCase):
                 (tools / 'bootstrap.sh').write_text('tagged bootstrap\n')
                 if not with_sources:
                     (dist / 'bootstrap.sh').write_text('stale output\n')
+                    (dist / 'keenproxy.spdx.json').write_text('stale output\n')
+                # The generator is external tooling; its own output is checked separately.
+                generator = tools / 'generate-sbom.sh'
+                generator.write_text('#!/bin/sh\nprintf "sbom %s\\n" "$3" > "$2"\n')
+                generator.chmod(0o755)
                 binaries = {f'keenproxy-{variant}linux-{arch}'
                             for variant in ('', 'lite-')
                             for arch in ('amd64', '386', 'armv5', 'arm64', 'mipsle', 'mipsbe')}
@@ -134,7 +194,8 @@ make() { printf 'fixture protocol tags\n'; }
 '''
                 package = release_step('Package source, notices, and build identity')
                 result = subprocess.run(['bash', '-ec', boundary + '\n' + package],
-                                        env=dict(os.environ, RELEASE_BOOTSTRAP=str(with_sources).lower()),
+                                        env=dict(os.environ, RELEASE_BOOTSTRAP=str(with_sources).lower(),
+                                                 RELEASE_SBOM=str(with_sources).lower()),
                                         cwd=root, capture_output=True, text=True, timeout=20)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 with tarfile.open(dist / 'keenproxy-notices.tar.gz') as notices:
@@ -155,9 +216,12 @@ make() { printf 'fixture protocol tags\n'; }
                     expected.add('keenproxy.openwrt')
                 if with_sources:
                     expected.add('bootstrap.sh')
+                    expected.add('keenproxy.spdx.json')
                     self.assertEqual((dist / 'bootstrap.sh').read_bytes(), (tools / 'bootstrap.sh').read_bytes())
+                    self.assertEqual((dist / 'keenproxy.spdx.json').read_text(), 'sbom v1.2.3\n')
                 else:
                     self.assertFalse((dist / 'bootstrap.sh').exists())
+                    self.assertFalse((dist / 'keenproxy.spdx.json').exists())
                 self.assertEqual(set(checksums), expected)
 
 
@@ -177,7 +241,8 @@ class ReleasePublicationTest(unittest.TestCase):
             for variant in ('', 'lite-')
             for arch in ('amd64', '386', 'armv5', 'arm64', 'mipsle', 'mipsbe')
         } | {'keenproxy-source.tar.gz', 'keenproxy-notices.tar.gz', 'install.sh',
-             'S99keenproxy', 'keenproxy.openwrt', 'bootstrap.sh', 'BUILD_INFO.txt'}
+             'S99keenproxy', 'keenproxy.openwrt', 'bootstrap.sh', 'BUILD_INFO.txt',
+             'keenproxy.spdx.json'}
         self.revision = 'a' * 40
         for name in self.names:
             (self.local / name).write_text(name + '\n')
@@ -208,7 +273,7 @@ if pin != os.environ['TEST_CATALOG_LATEST']:
 
     def publish(self, *, recovery=False, failed_upload='', tag_moved=False,
                 tag_moved_on_verify=False, historical=False, native=True, latest='v1.2.2',
-                catalog_latest='v0.5.0', tag_moved_on_catalog=False):
+                catalog_latest='v0.5.0', tag_moved_on_catalog=False, preflight=False):
         boundary = r'''
 set -euo pipefail
 export RELEASE_ID=42 RELEASE_TAG=v1.2.3 GH_REPO=example/fixture GH_TOKEN=test
@@ -218,6 +283,7 @@ git() {
     echo "$RELEASE_REVISION"
 }
 gh() {
+    if [[ -n "$PUBLISH_MODE" ]]; then touch "$TEST_ROOT/gh-called"; return 2; fi
     case "$2" in
         "$endpoint")
             jq -n --arg sha "$RELEASE_REVISION" --argjson recovery "$RELEASE_RECOVERY" \
@@ -263,18 +329,20 @@ curl() {
     [[ -n "$name" && ! -e "$TEST_ROOT/remote/$name" ]] || return 2
     if [[ "$name" != "$FAILED_UPLOAD" ]]; then cp "$name" "$TEST_ROOT/remote/$name"; fi
 }
-source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
+source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist" ${PUBLISH_MODE:+"$PUBLISH_MODE"}
 '''
         env = dict(os.environ, PUBLISH_SCRIPT=str(PUBLISH), TEST_ROOT=str(self.root),
                    RELEASE_REVISION=self.revision, RELEASE_RECOVERY=str(recovery).lower(),
                    RELEASE_NATIVE=str(native and not historical).lower(),
                    RELEASE_BOOTSTRAP=str(not historical).lower(),
+                   RELEASE_SBOM=str(not historical).lower(),
                    RELEASE_ENTWARE_CONTROLLER=str(not historical).lower(),
                    RELEASE_ARCHITECTURES='arm64 mipsle' if historical else 'amd64 386 armv5 arm64 mipsle mipsbe',
                    FAILED_UPLOAD=failed_upload, TAG_MOVED=str(tag_moved).lower(),
                    TAG_MOVED_ON_VERIFY=str(tag_moved_on_verify).lower(),
                    TAG_MOVED_ON_CATALOG=str(tag_moved_on_catalog).lower(),
-                   TEST_LATEST=latest, TEST_CATALOG_LATEST=catalog_latest)
+                   TEST_LATEST=latest, TEST_CATALOG_LATEST=catalog_latest,
+                   PUBLISH_MODE='--preflight' if preflight else '')
         return subprocess.run(['bash', '-c', boundary], env=env, cwd=self.root,
                               capture_output=True, text=True, timeout=20)
 
@@ -350,6 +418,7 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
                       if not name.endswith(('-386', '-amd64', '-armv5', '-mipsbe', '.openwrt'))}
         historical.remove('S99keenproxy')
         historical.remove('bootstrap.sh')
+        historical.remove('keenproxy.spdx.json')
         checksums = self.local / 'SHA256SUMS'
         checksums.write_text(''.join(line + '\n' for line in checksums.read_text().splitlines()
                                      if line.split()[1] in historical))
@@ -358,6 +427,17 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({path.name for path in self.remote.iterdir()}, historical)
         self.assertFalse((self.root / 'published').exists())
+
+    def test_preflight_checks_payload_without_github_calls(self):
+        result = self.publish(preflight=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        (self.local / 'keenproxy-linux-arm64').write_text('different payload\n')
+        result = self.publish(preflight=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('keenproxy-linux-arm64: FAILED', result.stdout)
+        self.assertFalse((self.root / 'gh-called').exists())
+        self.assertEqual(list(self.remote.iterdir()), [])
 
     def test_moved_tag_blocks_upload(self):
         result = self.publish(tag_moved=True)

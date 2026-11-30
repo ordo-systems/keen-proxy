@@ -682,11 +682,16 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 		t.Fatal(err)
 	}
 	member := cfg.SubscriptionMembers("feed")[0]
+	// Apply starts background work that takes d.mu, so hold it for the
+	// *Locked calls exactly as production callers do.
+	d.mu.Lock()
 	for _, id := range cfg.SubscriptionMembers("feed") {
 		d.health[id] = &health{}
 		d.health[id].record(false, 0, "timeout", time.Now().Add(-2*time.Minute))
 	}
-	if !d.subscriptionDownLocked("feed", time.Now()) {
+	down := d.subscriptionDownLocked("feed", time.Now())
+	d.mu.Unlock()
+	if !down {
 		t.Fatal("fixture did not mark all members down")
 	}
 	_, oldCore, ok := d.eng.Outbound(member)
@@ -702,9 +707,16 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 		t.Fatal(err)
 	}
 	generation, attempts := d.domainGeneration.Load(), runner.attempts
-	st := d.subStateLocked("feed")
 	pending := &pendingSubscriptionUpdate{servers: parseServers(t, linkB), since: time.Now(), reason: "periodic", revision: "rev"}
+	d.mu.Lock()
+	st := d.subStateLocked("feed")
 	st.pending = pending
+	d.mu.Unlock()
+	applyPending := func() error {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.applyPendingLocked(ctx, "feed", false)
+	}
 	client, inbound := net.Pipe()
 	defer client.Close()
 	defer inbound.Close()
@@ -717,7 +729,7 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 		}
 		return readTopology(lan)
 	}
-	if err := d.applyPendingLocked(ctx, "feed", false); err != nil {
+	if err := applyPending(); err != nil {
 		t.Fatal(err)
 	}
 	if flow == nil {
@@ -735,7 +747,7 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 		t.Fatalf("deferral pruned an existing rule file: %v", err)
 	}
 	flow.Close()
-	if err := d.applyPendingLocked(ctx, "feed", false); err != nil || st.pending != nil || oldCore.Err() == nil {
+	if err := applyPending(); err != nil || st.pending != nil || oldCore.Err() == nil {
 		t.Fatalf("idle retry did not activate the staged replacement: %v", err)
 	}
 	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {

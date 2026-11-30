@@ -8,6 +8,10 @@ Do not include exploitable details or secrets in a public issue. Use GitHub priv
 
 A useful private report includes the affected commit, build tags, router architecture/firmware, minimal synthetic reproduction, impact, and any suggested fix. Share only the data necessary to reproduce the issue.
 
+## Automated checks
+
+Pull requests, `main`, and daily scheduled runs scan reachable Go code, the pinned Go standard library, and production frontend packages for known vulnerabilities. The daily run also rescans the source of the latest published release. CodeQL analyzes Go, TypeScript/Vue, and workflow files. New releases publish an SPDX SBOM (`keenproxy.spdx.json`) listed in their checksums. It has build provenance only when the release run attested its payload; a draft resumed from a later `main` commit publishes without new attestations (see [release provenance](docs/en/getting-started.md#verify-release-provenance)). These checks find known issues; they do not certify the absence of vulnerabilities. See [security scanning](docs/en/development.md#security-scanning).
+
 ## Protect configuration and access
 
 - Treat configuration GET/export and raw connection profiles as sensitive even after authentication.

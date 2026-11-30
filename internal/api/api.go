@@ -23,7 +23,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -208,7 +207,8 @@ func (s *Server) trustedNet(r *http.Request) (netip.Prefix, bool) {
 var localSuffixes = []string{".localhost", ".local", ".lan", ".home.arpa", ".internal"}
 
 // localHost reports whether a Host header can name the router only from inside
-// the LAN: an IP literal, a single-label name, or a special-use local domain.
+// the LAN: an IP literal, localhost, or a name under a local suffix. Other
+// names without dots are not trusted: a public DNS apex can have an address.
 func localHost(hostport string) bool {
 	host := hostport
 	if h, _, err := net.SplitHostPort(hostport); err == nil {
@@ -218,10 +218,7 @@ func localHost(hostport string) bool {
 	if _, err := netip.ParseAddr(host); err == nil {
 		return true
 	}
-	if host == "" {
-		return false
-	}
-	if !strings.Contains(host, ".") {
+	if host == "localhost" {
 		return true
 	}
 	for _, suffix := range localSuffixes {
@@ -354,16 +351,19 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid configuration: "+err.Error())
 		return
 	}
-	if !s.tokenOK(r) && panelAccessChanged(s.D.Config(), cfg) {
-		writeError(w, http.StatusForbidden, "panel token required to change panel access settings")
-		return
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
 	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
+	if !s.tokenOK(r) {
+		ctx = daemon.RestrictPanelAccess(ctx)
+	}
 	if err := s.D.Apply(ctx, cfg); err != nil {
 		if errors.Is(err, daemon.ErrStaleConfig) {
 			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, daemon.ErrPanelAccess) {
+			writeError(w, http.StatusForbidden, err.Error())
 			return
 		}
 		if !errors.Is(err, daemon.ErrConfigNotSaved) {
@@ -376,13 +376,6 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	// a fresh Config() read: a background rotation committing between Apply and
 	// a second read would hand the panel a newer revision over older data.
 	writeJSON(w, http.StatusOK, cfg)
-}
-
-// panelAccessChanged reports whether next changes any api setting. These
-// settings choose the listener, the token file read at startup, and the
-// token-exempt networks, so a token-exempt peer must not change them.
-func panelAccessChanged(current, next *model.Config) bool {
-	return current == nil || !reflect.DeepEqual(current.API, next.API)
 }
 
 func (s *Server) devices(w http.ResponseWriter, r *http.Request) {

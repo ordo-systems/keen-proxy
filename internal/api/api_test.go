@@ -40,10 +40,13 @@ func (f *fakeDaemon) Mask() func(string) string               { return journal.M
 func (f *fakeDaemon) NoTokenFrom() []netip.Prefix             { return f.cfg.API.NoTokenPrefixes() }
 
 func (f *fakeDaemon) Config() *model.Config { return f.cfg }
-func (f *fakeDaemon) Apply(_ context.Context, c *model.Config) error {
+func (f *fakeDaemon) Apply(ctx context.Context, c *model.Config) error {
 	f.applyCalls++
 	if f.failErr != nil {
 		return f.failErr
+	}
+	if err := daemon.CheckPanelAccess(ctx, f.cfg, c); err != nil {
+		return err
 	}
 	if err := c.Validate(); err != nil {
 		return err
@@ -186,13 +189,15 @@ func TestTrustedNetworkRequiresLocalHost(t *testing.T) {
 		{"[fe80::1%br0]:8086", http.StatusOK},
 		{"localhost:8086", http.StatusOK},
 		{"panel.localhost:8086", http.StatusOK},
-		{"router:8086", http.StatusOK},
 		{"Router.LAN:8086", http.StatusOK},
 		{"keenetic.local", http.StatusOK},
 		{"gw.home.arpa:8086", http.StatusOK},
 		{"box.internal:8086", http.StatusOK},
-		// Any web page can rebind a public name to the router address.
+		// Any web page can rebind a public name to the router address. A name
+		// without dots can be a public DNS apex (RFC 7085), so it is not local.
 		{"rebind.example:8086", http.StatusUnauthorized},
+		{"router:8086", http.StatusUnauthorized},
+		{"ai", http.StatusUnauthorized},
 		{"rebind.example.:8086", http.StatusUnauthorized},
 		{"lan.example.com", http.StatusUnauthorized},
 		{"x.notlocal:8086", http.StatusUnauthorized},
@@ -239,10 +244,25 @@ func TestPanelAccessChangeRequiresToken(t *testing.T) {
 			if tc.want == http.StatusForbidden && !strings.Contains(w.Body.String(), "panel token required") {
 				t.Errorf("refusal does not explain the token requirement: %s", w.Body)
 			}
-			if applied := d.applyCalls == 1; applied != (tc.want == http.StatusOK) {
-				t.Errorf("apply calls: %d", d.applyCalls)
+			if committed := d.applied != nil; committed != (tc.want == http.StatusOK) {
+				t.Errorf("committed: %v", committed)
 			}
 		})
+	}
+}
+
+func TestDemoRefusesTokenlessPanelAccessChange(t *testing.T) {
+	cfg := &model.Config{}
+	cfg.Defaults()
+	cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+	demo := NewDemo(cfg)
+	s := &Server{D: demo, Token: "secret", UI: fstest.MapFS{"index.html": {Data: []byte("<div id=app>")}}}
+	body := `{"api":{"listen":"0.0.0.0:8086","token_file":"/etc/hostname","no_token_from":["192.168.7.0/24"]}}`
+	if w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "", lan); w.Code != http.StatusForbidden {
+		t.Fatalf("tokenless demo PUT changing panel access: %d %s", w.Code, w.Body)
+	}
+	if got := demo.Config().API.TokenFile; got != "/opt/etc/keenproxy/token" {
+		t.Fatalf("demo token file changed to %q", got)
 	}
 }
 

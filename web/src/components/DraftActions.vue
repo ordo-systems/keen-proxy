@@ -1,20 +1,53 @@
 <script setup lang="ts">
-import { NButton, useMessage } from 'naive-ui'
+import { ref } from 'vue'
+import { NAlert, NButton, NInput, NModal, useMessage } from 'naive-ui'
 import { Check, Undo2 } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
+import { ApiError } from '../apiError'
 import { store } from '../store'
 
 defineProps<{ settings?: boolean }>()
 const { t } = useI18n()
 const message = useMessage()
+const token = ref('')
+const tokenError = ref('')
+const signingIn = ref(false)
+
+function failed(error: unknown) {
+  message.error((error as Error).message, { duration: 10000, closable: true })
+}
 
 async function apply() {
   try {
     await store.apply()
     message.success(t('shell.applied'))
   } catch (error) {
-    message.error((error as Error).message, { duration: 10000, closable: true })
+    // A panel access refusal opens the token prompt instead of a toast.
+    if (!store.state.tokenRequired) failed(error)
   }
+}
+
+async function signInAndApply() {
+  const credential = token.value.trim()
+  if (!credential || signingIn.value) return
+  token.value = ''
+  tokenError.value = ''
+  signingIn.value = true
+  try {
+    await store.signInAndApply(credential)
+    message.success(t('shell.applied'))
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) tokenError.value = t('shell.applyTokenRejected')
+    else if (!store.state.tokenRequired) failed(error)
+  } finally {
+    signingIn.value = false
+  }
+}
+
+function cancelToken() {
+  token.value = ''
+  tokenError.value = ''
+  store.cancelTokenPrompt()
 }
 </script>
 
@@ -31,6 +64,23 @@ async function apply() {
         <template v-if="settings">{{ t('common.discard') }}</template>
       </NButton>
     </div>
+    <NModal
+      :show="store.state.tokenRequired"
+      preset="card"
+      :title="t('shell.applyTokenTitle')"
+      :mask-closable="!signingIn"
+      :close-on-esc="!signingIn"
+      :closable="!signingIn"
+      style="width: min(420px, 94vw)"
+      @update:show="value => { if (!value) cancelToken() }"
+    >
+      <form class="token-form" @submit.prevent="signInAndApply">
+        <p class="token-hint">{{ t('shell.applyTokenHint') }}</p>
+        <NInput v-model:value="token" type="password" :placeholder="t('login.token')" :aria-label="t('login.token')" :disabled="signingIn" autofocus />
+        <NAlert v-if="tokenError" type="error">{{ tokenError }}</NAlert>
+        <NButton type="primary" attr-type="submit" :loading="signingIn" :disabled="!token.trim()">{{ t('shell.applyTokenSubmit') }}</NButton>
+      </form>
+    </NModal>
   </div>
 </template>
 
@@ -60,6 +110,14 @@ async function apply() {
   color: var(--muted);
 }
 .settings-draft .draft-buttons { flex-direction: row; }
+.token-form {
+  display: grid;
+  gap: 12px;
+}
+.token-hint {
+  margin: 0;
+  color: var(--muted);
+}
 @media (max-width: 540px) {
   .draft-strip { font-size: 13px; }
   .draft-strip:not(.settings-draft) { padding: 10px 18px; }

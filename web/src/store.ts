@@ -14,6 +14,8 @@ const state = reactive({
   devices: [] as Device[],
   applying: false,
   error: '',
+  // Set when the daemon refused Apply because it changes panel access without the token.
+  tokenRequired: false,
 })
 let statusRequest = 0
 let statusSettled = 0
@@ -175,6 +177,7 @@ export const store = {
     state.config = null
     state.saved = ''
     state.error = ''
+    state.tokenRequired = false
     state.status = null
     state.statusError = ''
     state.devices = []
@@ -260,6 +263,7 @@ export const store = {
     }).catch((e) => {
       if (sessionAtApply === draftSession) {
         state.error = e instanceof ApiError && e.status === 409 ? t('settings.staleConfig') : (e as Error).message
+        state.tokenRequired = e instanceof ApiError && e.status === 403
       }
       throw e
     }).finally(() => {
@@ -270,11 +274,25 @@ export const store = {
     return pendingApply
   },
 
+  // Sign in after a panel access refusal and send the unchanged draft again.
+  // A rejected token leaves the draft and the prompt in place.
+  async signInAndApply(token: string): Promise<void> {
+    await api.login(token.trim())
+    state.tokenRequired = false
+    await this.apply()
+  },
+
+  // Close the token prompt; the draft stays for later Apply or Discard.
+  cancelTokenPrompt() {
+    state.tokenRequired = false
+  },
+
   // Restore a fresh copy of the last saved configuration.
   discard() {
     if (state.applying) return
     if (state.saved) state.config = JSON.parse(state.saved)
     state.error = ''
+    state.tokenRequired = false
   },
 }
 

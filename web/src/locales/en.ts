@@ -278,6 +278,10 @@ const en: Messages = {
     lightTheme: 'Light theme',
     darkTheme: 'Dark theme',
     applyFailed: 'Not applied:',
+    applyTokenTitle: 'Sign in to apply',
+    applyTokenHint: 'Changes to panel access require the panel token, even on a trusted network. Your edits stay in the draft.',
+    applyTokenSubmit: 'Sign in and apply',
+    applyTokenRejected: 'The token was not accepted. Your edits are kept.',
   },
   login: {
     title: 'Sign in to the panel',

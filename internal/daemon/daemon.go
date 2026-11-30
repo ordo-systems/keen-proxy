@@ -410,6 +410,10 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		d.audit(by, "Configuration rejected", "config", "error", "stale configuration revision"+from)
 		return fmt.Errorf("%w: reload the panel and reapply your edits", ErrStaleConfig)
 	}
+	if err := CheckPanelAccess(ctx, d.cfg, cfg); err != nil {
+		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		return err
+	}
 	prepareSubscriptionChanges(d.cfg, cfg)
 	if err := cfg.Validate(); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)

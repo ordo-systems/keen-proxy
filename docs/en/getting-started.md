@@ -145,9 +145,13 @@ Rerunning the bootstrap with the same release and build variant does not restart
 
 Switch builds within the same tag from the command line with or without `--lite`. This does not create a separate panel rollback target.
 
+For a scripted update that must start from a particular installation, use `--version` for the destination tag and `--expect-current` for the installed tag. Optionally add `--expect-variant full` or `--expect-variant lite` to check the installed build, independently of `--lite` for the new build. A missing or mismatched installation record aborts the update.
+
 ## First configuration
 
 Follow the [user guide](user-guide.md): inspect a connection, add a domain group, choose a network/client policy, Apply, then verify using **Diagnostics** and **Logs**. Start with a small set of domains and one test device.
+
+Before starting a manually configured installation, run `keenproxy --dry-run --config /path/to/config.yaml` to inspect the generated engine configuration and firewall plan without applying them. On native OpenWrt, run `keenproxy --dry-run --config /etc/keenproxy/config.yaml --rule-sets /var/lib/keenproxy/rule-sets` to use the service's native paths. The output can include connection secrets. See the [manual installation instructions](https://github.com/ordo-systems/keen-proxy#configuration-and-router-installation) if you need to install from a local binary rather than GitHub assets.
 
 ## Updates and recovery
 

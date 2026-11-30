@@ -2,10 +2,12 @@
 
 # KeenProxy
 
+[Russian](docs/ru/readme-ru.md)
+
 [![CI](https://github.com/ordo-systems/keen-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/ordo-systems/keen-proxy/actions/workflows/ci.yml)
 [![Go coverage on main](https://codecov.io/gh/ordo-systems/keen-proxy/branch/main/graph/badge.svg)](https://app.codecov.io/gh/ordo-systems/keen-proxy)
 
-Selective traffic routing for Keenetic and Netcraze routers running Entware, with an embedded [sing-box-lx](https://github.com/Leadaxe/sing-box-lx) engine and a Vue web interface. This experimental branch pins lx.37 on the sing-box 1.14.4 base.
+Selective traffic routing and connection failover for Keenetic and Netcraze routers running Entware, and for OpenWrt. KeenProxy embeds [sing-box-lx](https://github.com/Leadaxe/sing-box-lx) and provides a Vue web panel.
 
 KeenProxy lets you choose which devices, domains, IP ranges, and countries use a tunnel, connect directly, or are blocked. The web panel shows router load and lets you install, schedule, or roll back releases on managed Entware and native OpenWrt installations. Router compatibility and protocol support depend on the firmware, kernel modules, and build tags. The project is experimental.
 
@@ -20,13 +22,14 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 
 ## What works today
 
-- Device and network policies: split routing, full tunneling, direct access, and per-device overrides identified by MAC address.
-- Domain, IP/CIDR, and country groups, including country exclusions. Within routed policies, explicit domain/address rules precede country rules; global block groups are applied first.
+- Device and network policies across multiple IPv4 ingress interfaces: split routing, full tunneling, direct access, and per-device overrides identified by MAC address.
+- Domain, IP/CIDR, and country groups with configurable priority within each routing phase. Explicit domain/address rules precede country rules; global block groups are applied first.
 - Domain detection from TLS SNI or HTTP Host, with a bounded IPv4 DNS-answer cache as a fallback when the connection has no readable hostname.
 - WireGuard, AmneziaWG 2/3 single-peer `.conf` profiles, supported sing-box connection links, raw sing-box outbounds/endpoints, and embedded TrustTunnel.
+- Connections through a configured router interface, provider-feed subscriptions, and standalone VLESS profiles that connect through AmneziaWG.
 - Connection failover with recovery hysteresis and explicit direct fallback where configured.
 - A UDP/TCP DNS frontend, public resolver presets, DoH/DoT, selectable DNS routing, and DNS-only blocklists.
-- Community domain presets with preview and managed updates that preserve manual additions and exclusions.
+- Community domain and IP presets with preview and managed updates that preserve manual additions and exclusions.
 - YAML configuration, a shared draft/Apply workflow, import/export, and a previous-configuration backup.
 - Dark/light themes, responsive navigation, connection wizards, file import, and bulk group route changes.
 - Routing, audit, and system journals; connection statistics; and separate HTTP, verified HTTPS, and bounded transfer diagnostics. The panel can export a [diagnostic ZIP](docs/en/troubleshooting.md#download-the-diagnostic-zip).
@@ -177,8 +180,8 @@ Run `make integration` separately for real DNS/firewall/tunnel tests in disposab
 - Rule-set file updates are reloaded asynchronously. A written file does not prove immediate packet-level application.
 - WireGuard file import accepts the supported single-peer subset. Unsupported options, commands, and multiple peers are rejected.
 - AWG import accepts standalone Amnezia `vpn://` client exports, not subscription/service activation keys or server provisioning profiles. Profile DNS does not change KeenProxy DNS; application UDP needs TPROXY, and participant UDP/443 remains rejected.
-- Firewall recovery uses a polling watchdog; complete firmware hook integration and hardware fast-path acceleration are not claimed.
-- Full-tunnel behavior, kernel features, memory use, and external client compatibility need validation on each router model.
+- Firewall recovery uses a periodic watchdog and, on supported managed Keenetic/Netcraze installations, an NDM callback. It does not guarantee zero packet loss or hardware fast-path acceleration.
+- Validate full tunneling, kernel features, memory use, and protocol compatibility on the specific router model.
 
 ## Contribute
 
@@ -187,6 +190,8 @@ Contributions to router compatibility, tests, documentation, localization, diagn
 Maintainers should also read [RELEASING.md](RELEASING.md) before publishing a repository or binary.
 
 Internal work reports and local agent memories are intentionally excluded from the public tree. Public documentation describes supported behavior rather than a private router deployment.
+
+If KeenProxy is useful to you, you can [support the project on Boosty](https://boosty.to/ordosystems/donate).
 
 ## License and acknowledgements
 

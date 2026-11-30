@@ -54,7 +54,7 @@ hide:
 
 ### Разные типы соединений
 
-WireGuard, ссылки подключения sing-box, outbound-объекты sing-box и необязательный клиент TrustTunnel.
+WireGuard, AmneziaWG, встроенный TrustTunnel, профили sing-box, подписки поставщиков и подключения через готовый интерфейс роутера. Для TrustTunnel отдельный клиент не нужен.
 </div>
 
 <div class="kp-card" markdown>
@@ -152,6 +152,9 @@ KeenProxy также следит за своими правилами пере�
 </div>
 
 <p class="kp-note">KeenProxy — экспериментальный проект. Совместимость зависит от архитектуры роутера, прошивки, возможностей ядра и состава сборки.</p>
+
+Если KeenProxy вам пригодился, можно [поддержать проект на Boosty](https://boosty.to/ordosystems/donate).
+{ .kp-note }
 
 </section>
 

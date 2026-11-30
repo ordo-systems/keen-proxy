@@ -1,16 +1,16 @@
 # How traffic flows through KeenProxy
 
-This guide follows a DNS lookup and a connection from a LAN device through a Keenetic or Netcraze router. It explains which traffic KeenProxy sees, which rule chooses the exit, and where failures can occur.
+This guide follows a DNS lookup and a connection from a LAN device through a router running KeenProxy. It explains which traffic KeenProxy sees, which rule chooses the exit, and where failures can occur.
 
 ## Where interception happens
 
-KeenProxy runs on the router. Devices keep their usual LAN gateway and can use ordinary DNS and application connections. When an IPv4 packet enters the configured LAN interface, the router firewall decides whether to send it to a local KeenProxy listener or handle it normally.
+Devices keep their usual LAN gateway and can use ordinary DNS and application connections. When an IPv4 packet enters an active [ingress interface](user-guide.md#multiple-lan-interfaces), the router firewall decides whether to send it to a local KeenProxy listener or handle it normally.
 
 [![LAN traffic branches into KeenProxy DNS, the routing engine, or the normal router path](network-diagrams/interception.svg)](network-diagrams/interception.svg)
 
-| Traffic entering the LAN interface | What the router does |
+| Traffic entering an active ingress interface | What the router does |
 | --- | --- |
-| UDP or TCP to port 53 | Redirects it to the KeenProxy DNS frontend, even when the device addresses the router itself or a public DNS server. This rule applies on the configured interface independently of device routing policy, except for configured [DNS source exclusions](routing.md#dns). |
+| UDP or TCP to port 53 | Redirects it to the KeenProxy DNS frontend, even when the device addresses the router itself or a public DNS server. This rule applies on each active ingress interface independently of device routing policy, except for configured [DNS source exclusions](routing.md#dns). |
 | TCP from a participating source to a destination outside the bypass ranges | Uses REDIRECT to hand the connection to sing-box. The engine can recover the original destination and open a separate outbound connection. |
 | Other UDP from a participating source | In TPROXY mode, eligible packets are marked and policy routing delivers them locally without rewriting the destination. In REDIRECT mode, ordinary UDP is outside application interception. |
 | Forwarded UDP to port 443 from a participating source | Rejected in either mode. Browsers commonly retry over TCP, but an application that requires QUIC may fail. |

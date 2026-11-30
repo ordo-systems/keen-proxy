@@ -2,6 +2,7 @@
 # Publish exactly the retained payload to the release ID resolved before the build.
 set -euo pipefail
 
+workflow_root=$PWD
 cd "$1"
 [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
 [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
@@ -109,6 +110,13 @@ if [[ "$RELEASE_RECOVERY" == false ]]; then
         { cat; printf '%s\n' "$RELEASE_TAG"; } | LC_ALL=C sort -V | tail -n 1)
     latest=false
     if [[ "$newest" == "$RELEASE_TAG" ]]; then latest=true; fi
+    # Read the pinned files from the tag, but never run tools from it.
+    (
+        cd "$workflow_root/release-source"
+        [[ "$(git rev-parse HEAD)" == "$RELEASE_REVISION" ]] ||
+            fail 'promotion preflight checkout does not match the built commit'
+        python3 -I "$workflow_root/tools/update-presets.py" --check
+    )
     gh api --method PATCH "$endpoint" -F draft=false -f "make_latest=$latest" \
         --jq '.html_url'
 fi

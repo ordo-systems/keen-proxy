@@ -19,15 +19,31 @@ ARCHIVE = 'keenproxy-preset-notices.tar.gz'
 PAYLOAD = ('presets.json', 'PRESET_SOURCES.md', 'sources.lock.json', ARCHIVE)
 
 
-def gh(*args):
-    return subprocess.check_output(['gh', 'release', *args, '--repo', REPO], text=True)
-
-
 def version(tag):
     match = re.fullmatch(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)', tag)
     if not match:
         raise ValueError(f'not a stable catalog tag: {tag!r}')
     return tuple(map(int, match.groups()))
+
+
+def latest_stable():
+    pages = json.loads(subprocess.check_output([
+        'gh', 'api', f'repos/{REPO}/releases?per_page=100', '--paginate', '--slurp',
+    ], text=True))
+    latest = None
+    for page in pages:
+        for release in page:
+            if release['draft'] or release['prerelease']:
+                continue
+            try:
+                candidate = version(release['tag_name'])
+            except ValueError:
+                continue
+            if latest is None or candidate > latest[0]:
+                latest = candidate, release
+    if latest is None:
+        raise ValueError('no stable catalog release found')
+    return latest
 
 
 def digest(data):
@@ -80,29 +96,39 @@ def main():
     parser.add_argument('--check', action='store_true', help='verify the pin without modifying the checkout')
     args = parser.parse_args()
     pinned = PIN.read_text().strip()
-    release = json.loads(gh('view', '--json', 'tagName,isDraft,isPrerelease,assets'))
-    tag = release['tagName']
-    if release['isDraft'] or release['isPrerelease']:
-        raise ValueError('latest catalog release is not stable')
-    latest, current = version(tag), version(pinned)
-    assets = {asset['name']: asset['digest'] for asset in release['assets']}
+    current = version(pinned)
+    latest, release = latest_stable()
+    tag = release['tag_name']
     if args.check:
-        if pinned != tag:
-            parser.exit(1, f'Pinned preset catalog {pinned} differs from latest stable {tag}. '
+        if current < latest:
+            parser.exit(1, f'Pinned preset catalog {pinned} is older than latest stable {tag}. '
                         'Import and merge the latest catalog before releasing.\n')
-        for path in (CATALOG / 'presets.json', Path('PRESET_SOURCES.md')):
-            if assets.get(path.name) != 'sha256:' + digest(path.read_bytes()):
-                parser.exit(1, f'Pinned {path.name} bytes do not match the published {tag} asset.\n')
-        print(f'Pinned preset catalog matches latest stable {tag}')
-        return
-    if latest <= current:
+        if current > latest:
+            parser.exit(1, f'Pinned preset catalog {pinned} is newer than latest stable {tag} '
+                        'and is not a stable published release.\n')
+    elif latest <= current:
         print(f'Catalog already current: {pinned} (upstream: {tag})')
         return
 
+    assets = {asset['name']: asset.get('digest') for asset in release['assets']}
     with tempfile.TemporaryDirectory() as tmp:
-        gh('download', tag, '--dir', tmp, *(item for name in (*PAYLOAD, 'SHA256SUMS')
-                                           for item in ('--pattern', name)))
+        subprocess.check_call([
+            'gh', 'release', 'download', tag, '--repo', REPO, '--dir', tmp,
+            *(item for name in (*PAYLOAD, 'SHA256SUMS') for item in ('--pattern', name)),
+        ])
         vendored = verify_release(Path(tmp), assets)
+
+    if args.check:
+        expected = {path for path in vendored if path.parent == LICENSES}
+        actual = set(LICENSES.iterdir()) if LICENSES.is_dir() and not LICENSES.is_symlink() else set()
+        if actual != expected:
+            paths = ', '.join(str(path) for path in sorted(actual ^ expected))
+            parser.exit(1, f'Pinned license inventory does not match stable {tag}: {paths}\n')
+        for path, data in vendored.items():
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+                parser.exit(1, f'Pinned {path} bytes do not match the published {tag} release.\n')
+        print(f'Pinned preset catalog matches stable {tag}')
+        return
 
     LICENSES.mkdir(parents=True, exist_ok=True)
     for path in LICENSES.glob('*.txt'):

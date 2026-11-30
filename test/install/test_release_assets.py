@@ -167,7 +167,7 @@ class ReleasePublicationTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.local = self.root / 'dist'
         self.local.mkdir()
         self.remote = self.root / 'remote'
@@ -186,13 +186,35 @@ class ReleasePublicationTest(unittest.TestCase):
             f'{hashlib.sha256((self.local / name).read_bytes()).hexdigest()}  {name}\n'
             for name in sorted(self.names)))
         self.names.add('SHA256SUMS')
+        tools = self.root / 'tools'
+        tools.mkdir()
+        (tools / 'update-presets.py').write_text('''import os
+from pathlib import Path
+import sys
+
+root = Path(os.environ['TEST_ROOT'])
+(root / 'catalog-checked').touch()
+assert (root / 'promotion-ready').is_file()
+assert sys.argv[1:] == ['--check']
+pin = Path('internal/catalog/presets.version').read_text().strip()
+if pin != os.environ['TEST_CATALOG_LATEST']:
+    sys.exit('stale tagged catalog')
+''')
+        catalog = self.root / 'release-source/internal/catalog'
+        catalog.mkdir(parents=True)
+        (catalog / 'presets.version').write_text('v0.5.0\n')
 
     def publish(self, *, recovery=False, failed_upload='', tag_moved=False,
-                tag_moved_on_verify=False, historical=False, native=True, latest='v1.2.2'):
+                tag_moved_on_verify=False, historical=False, native=True, latest='v1.2.2',
+                catalog_latest='v0.5.0'):
         boundary = r'''
 set -euo pipefail
 export RELEASE_ID=42 RELEASE_TAG=v1.2.3 GH_REPO=example/fixture GH_TOKEN=test
 endpoint="repos/$GH_REPO/releases/$RELEASE_ID"
+git() {
+    [[ "$PWD" == "$TEST_ROOT/release-source" && "$*" == 'rev-parse HEAD' ]] || return 2
+    echo "$RELEASE_REVISION"
+}
 gh() {
     case "$2" in
         "$endpoint")
@@ -206,6 +228,7 @@ gh() {
             fi ;;
         --paginate)
             if [[ "$4" == "repos/$GH_REPO/releases?per_page=100" ]]; then
+                touch "$TEST_ROOT/promotion-ready"
                 jq -n --arg tag "$TEST_LATEST" '[[{tag_name:$tag, draft:false, prerelease:false}]]'
                 return
             fi
@@ -249,7 +272,7 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
                    RELEASE_ARCHITECTURES='arm64 mipsle' if historical else 'amd64 386 armv5 arm64 mipsle mipsbe',
                    FAILED_UPLOAD=failed_upload, TAG_MOVED=str(tag_moved).lower(),
                    TAG_MOVED_ON_VERIFY=str(tag_moved_on_verify).lower(),
-                   TEST_LATEST=latest)
+                   TEST_LATEST=latest, TEST_CATALOG_LATEST=catalog_latest)
         return subprocess.run(['bash', '-c', boundary], env=env, cwd=self.root,
                               capture_output=True, text=True, timeout=20)
 
@@ -263,6 +286,16 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(set((self.root / 'published').read_text().splitlines()), self.names)
         self.assertEqual((self.root / 'make-latest').read_text().strip(), 'make_latest=true')
+
+    def test_stale_catalog_blocks_promotion_with_retained_assets(self):
+        for name in self.names:
+            shutil.copyfile(self.local / name, self.remote / name)
+
+        result = self.publish(catalog_latest='v0.6.0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('stale tagged catalog', result.stderr)
+        self.assertTrue((self.root / 'catalog-checked').exists())
+        self.assertFalse((self.root / 'published').exists())
 
     def test_older_draft_does_not_become_latest(self):
         result = self.publish(latest='v1.10.0')
@@ -278,10 +311,11 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
         self.assertFalse((self.root / 'published').exists())
 
         (self.remote / 'install.sh').write_bytes((self.local / 'install.sh').read_bytes())
-        result = self.publish(recovery=True)
+        result = self.publish(recovery=True, catalog_latest='v0.6.0')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(set(path.name for path in self.remote.iterdir()), self.names)
         self.assertFalse((self.root / 'published').exists())
+        self.assertFalse((self.root / 'catalog-checked').exists())
 
     def test_repair_rechecks_tag_after_remote_verification(self):
         result = self.publish(recovery=True, tag_moved_on_verify=True)

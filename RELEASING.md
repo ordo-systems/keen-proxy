@@ -16,7 +16,7 @@ The repository defines [CI](.github/workflows/ci.yml) and [release](.github/work
 
 Use the Git tag as the release identity and derive build versions from it; any tracked version metadata must be updated consistently by the release PR. Keep published versions immutable: do not move a published tag or replace its binaries with a different build. Publish a new version to correct a released defect.
 
-New releases must include the latest stable preset catalog. **Tests and builds** checks the pin on version-bump PRs, and the release workflow checks it again on the exact tagged source before compilation. If the pin is stale, run [Update preset catalog](.github/workflows/update-presets.yml) and merge the reviewed import before merging the release PR. Published-release repairs retain the original pin.
+New releases must include the highest published stable preset catalog version, regardless of GitHub's Latest label. **Tests and builds** verifies the pin and vendored files on version-bump PRs. The release workflow repeats the check against the exact tagged source before compilation and immediately before making the draft public. If the pin is stale, run [Update preset catalog](.github/workflows/update-presets.yml) and merge the reviewed import before merging the release PR. Published-release repairs retain the original pin.
 
 If an upstream release lands between the PR check and build preflight, leave the stale draft unpublished and prepare a new reviewed version after merging the catalog import. Do not move the draft tag or replace catalog files at build time.
 

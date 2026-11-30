@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Scan a KeenProxy source tree for known vulnerabilities in what its release
 # binaries ship: Go modules and the standard library of the pinned toolchain
-# (govulncheck, symbol-level, Linux) and the production frontend packages
+# reachable from cmd/keenproxy (govulncheck, symbol-level, linux/amd64 with
+# cgo disabled like the router builds) and the production frontend packages
 # embedded in the panel (npm audit). Exits non-zero when any reachable finding
 # remains. The scanned tree is only read; older release tags are scanned with
 # this script and their own Makefile build tags.
@@ -14,24 +15,27 @@ src=$(cd "${1:-.}" && pwd)
 toolchain="go$(awk '$1 == "go" { print $2 }' "$src/go.mod")"
 read -r full_tags lite_tags < <(printf 'vulncheck-print-tags:\n\t@echo $(TAGS) $(LITE_TAGS)\n' |
     make -s -C "$src" --no-print-directory -f Makefile -f - vulncheck-print-tags)
+[[ -n "$full_tags" && -n "$lite_tags" ]] || { echo "cannot read build tags from $src/Makefile" >&2; exit 2; }
 # The ui tag embeds web/dist, which a source scan does not need.
 lite_tags=${lite_tags//,ui/}
 
-# Build the scanner for the host; GOOS/GOARCH select only the scanned target.
+# Build the scanner for the host; GOOS/GOARCH/CGO_ENABLED select only the scanned target.
 bin=$(mktemp -d)
 trap 'rm -rf "$bin"' EXIT
 (cd "$src" && env GOTOOLCHAIN="$toolchain" GOBIN="$bin" \
     go install "golang.org/x/vuln/cmd/govulncheck@$GOVULNCHECK_VERSION")
 
 govulncheck() {
-    (cd "$src" && env GOTOOLCHAIN="$toolchain" GOOS=linux GOARCH=amd64 "$bin/govulncheck" "$@")
+    (cd "$src" && env GOTOOLCHAIN="$toolchain" GOOS=linux GOARCH=amd64 CGO_ENABLED=0 \
+        "$bin/govulncheck" "$@")
 }
 
 status=0
 echo "govulncheck $GOVULNCHECK_VERSION with $toolchain, full tags: $full_tags"
-govulncheck -tags "$full_tags" ./... || status=1
+# Root at the shipped daemon; test tooling and library exports are not shipped.
+govulncheck -tags "$full_tags" ./cmd/keenproxy || status=1
 echo "govulncheck $GOVULNCHECK_VERSION with $toolchain, lite tags: $lite_tags"
-govulncheck -tags "$lite_tags" ./cmd/... || status=1
+govulncheck -tags "$lite_tags" ./cmd/keenproxy || status=1
 # Only production dependencies are embedded in the shipped panel.
 echo 'npm audit of production frontend dependencies'
 npm audit --prefix "$src/web" --omit=dev --audit-level=low || status=1

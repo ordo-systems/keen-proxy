@@ -10,6 +10,8 @@
 set -euo pipefail
 
 SYFT_VERSION=v1.57.2
+# Tests may point SYFT at a stand-in executable; releases install the pinned one.
+syft=${SYFT:-}
 dist=$1 output=$2 version=$3
 
 commit=$(git rev-parse HEAD)
@@ -29,13 +31,21 @@ done
 (( binaries > 0 )) || { echo "no router binaries in $dist" >&2; exit 1; }
 cp web/package.json web/package-lock.json "$stage/web/"
 
-GOBIN="$work/tools" go install "github.com/anchore/syft/cmd/syft@$SYFT_VERSION"
-SYFT_CHECK_FOR_APP_UPDATE=false "$work/tools/syft" scan "dir:$stage" -q \
+if [[ -z "$syft" ]]; then
+    GOBIN="$work/tools" go install "github.com/anchore/syft/cmd/syft@$SYFT_VERSION"
+    syft="$work/tools/syft"
+fi
+SYFT_CHECK_FOR_APP_UPDATE=false "$syft" scan "dir:$stage" -q \
     --source-name keenproxy --source-version "$version" \
     -o "spdx-json=$work/raw.spdx.json"
 
-# Replace the per-run timestamp and random namespace with release identity.
-jq --arg created "$created" \
-    --arg namespace "https://spdx.org/spdxdocs/keenproxy-$version-$commit" '
-    .creationInfo.created = $created | .documentNamespace = $namespace
-' "$work/raw.spdx.json" > "$output"
+# Replace the per-run timestamp and random namespace. The namespace combines the
+# release identity with a digest of the normalized document, so different
+# inventories for the same commit get distinct URIs and identical ones match.
+jq -S --arg created "$created" '
+    .creationInfo.created = $created | .documentNamespace = ""
+' "$work/raw.spdx.json" > "$work/normalized.json"
+digest=$(sha256sum "$work/normalized.json" 2>/dev/null || shasum -a 256 "$work/normalized.json")
+jq -S --arg namespace "https://spdx.org/spdxdocs/keenproxy-$version-$commit-${digest%% *}" '
+    .documentNamespace = $namespace
+' "$work/normalized.json" > "$output"

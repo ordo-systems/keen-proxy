@@ -62,7 +62,7 @@ Release source archives contain the module manifests and build scripts. Rebuildi
 
 ## Security scanning
 
-`make vulncheck` runs `tools/vulncheck.sh`. It builds a pinned govulncheck and scans the Linux build with the `go.mod` toolchain and both the full and lite Makefile tags, so standard-library advisories match the compiler that builds releases. It then runs `npm audit --omit=dev` for the frontend packages embedded in the panel. Govulncheck fails only on vulnerabilities reachable from KeenProxy code; module-only findings are informational. The scan needs network access to the Go vulnerability database and the npm registry.
+`make vulncheck` runs `tools/vulncheck.sh`. It builds a pinned govulncheck and scans `./cmd/keenproxy` for linux/amd64 with cgo disabled, the `go.mod` toolchain, and both the full and lite Makefile tags, so standard-library advisories match the compiler and build configuration of the router binaries. Other architectures share the module set, but architecture-specific code is analyzed only for amd64; test tooling is outside the scan. It then runs `npm audit --omit=dev` for the frontend packages embedded in the panel. Govulncheck fails only on vulnerabilities reachable from KeenProxy code; module-only findings are informational. The scan needs network access to the Go vulnerability database and the npm registry.
 
 The **Security scans** workflow runs the same check on pull requests, on `main`, and daily. Scheduled and manual runs also rescan the source of the latest published release with that release's toolchain, lockfiles, and tags, so advisories disclosed after a release surface without a new commit. A new advisory can fail an unrelated pull request: update the dependency or the `go` directive instead of skipping the scan. A failed release rescan calls for a patch release.
 
@@ -70,9 +70,9 @@ The **CodeQL** workflow analyzes Go (compiled with the full protocol tags), Type
 
 ### Software bill of materials
 
-New releases publish `keenproxy.spdx.json`, an SPDX 2.3 JSON SBOM listed in `SHA256SUMS` and therefore covered by the [release provenance](getting-started.md#verify-release-provenance) attestation. `tools/generate-sbom.sh` runs a pinned Syft over every router binary and the production part of `web/package-lock.json`. Go modules, replacements, and the standard library version come from each binary's embedded build information, so the SBOM reflects the actual build tags and toolchain.
+New releases publish `keenproxy.spdx.json`, an SPDX 2.3 JSON SBOM listed in `SHA256SUMS`. When the release run attests its payload, the SBOM is covered by the [release provenance](getting-started.md#verify-release-provenance) attestation like every other listed file; a draft resumed from a later `main` commit publishes without new attestations. `tools/generate-sbom.sh` runs a pinned Syft over every router binary and the production part of `web/package-lock.json`. Go modules, replacements, and the standard library version come from each binary's embedded build information, so the SBOM reflects the actual build tags and toolchain.
 
-The document uses the commit time as its creation time and a namespace derived from the version and commit. Rebuilding the same payload yields identical bytes, so a release repair can verify an already published SBOM. Releases built before the generator existed have no SBOM, and their repairs keep the original layout. To produce one locally after `make build-router build-router-lite`, run `make sbom`; it writes `dist/keenproxy.spdx.json` and uses `RELEASE_VERSION` when set.
+The document uses the commit time as its creation time and a namespace derived from the version, the commit, and a digest of the normalized document, so different inventories never share a namespace. Rebuilding the same payload yields identical bytes, so a release repair can verify an already published SBOM. Releases built before the generator existed have no SBOM, and their repairs keep the original layout. To produce one locally after `make build-router build-router-lite`, run `make sbom`; it writes `dist/keenproxy.spdx.json` and uses `RELEASE_VERSION` when set.
 
 ## Memory regression gate
 

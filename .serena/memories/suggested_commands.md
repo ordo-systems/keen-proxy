@@ -3,7 +3,7 @@
 - make test-race — the Go tests of make test with -race; sets CGO_ENABLED=1 and needs a C compiler on Linux.
 - make check-secrets — checksum-pinned gitleaks scan of commits reachable from HEAD. CI uses the same script: pull requests scan `base..head`; `main` scans HEAD.
 - make vet — go vet with the same tags, ./...
-- make vulncheck — pinned govulncheck (Linux, go.mod toolchain, full and lite tags) and npm audit of production frontend packages; needs network. CI runs it in Security scans, daily, and against the latest release.
+- make vulncheck — pinned govulncheck on ./cmd/keenproxy (linux/amd64, cgo off, go.mod toolchain, full and lite tags) and npm audit of production frontend packages; needs network. CI runs it in Security scans, daily, and against the latest release.
 - make sbom — SPDX SBOM of router binaries already in dist/ plus production frontend packages; releases publish it as keenproxy.spdx.json.
 - make web — npm ci and npm run build (vue-tsc + Vite).
 - make build — web + bin/keenproxy with ui.

@@ -105,8 +105,6 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 By default, the bootstrap installs GitHub's latest published stable release, not a version still being prepared on `main`. It detects the CPU, verifies the release files against `SHA256SUMS`, installs missing Entware `iptables` tools, creates a starter configuration if needed, and registers and starts `S99keenproxy`. TrustTunnel runs inside sing-box-lx; no separate client is installed. After installation and command-line updates, the installer prints the panel URL when the binary can determine it. Run `keenproxy --key` in the router's Entware shell to display the current token; the installer never prints it automatically. See [panel access](user-guide.md#access-the-panel).
 
-Releases built after build provenance was introduced also carry a GitHub [artifact attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) for each file listed in `SHA256SUMS`. It proves that the file was built by this repository's release workflow from the tagged commit. To check a downloaded file on a workstation with the GitHub CLI, run `gh attestation verify keenproxy-linux-arm64 --repo ordo-systems/keen-proxy --signer-workflow ordo-systems/keen-proxy/.github/workflows/release.yml --source-ref refs/heads/main`, replacing the file name as needed. The flags reject files signed by any other workflow or branch. Signing is keyless: GitHub Actions obtains a short-lived Sigstore certificate bound to the workflow identity and records the signature in the public Rekor transparency log. The router installer does not verify attestations; it relies on `SHA256SUMS`.
-
 On a clean install, the bootstrap creates `/opt/etc/keenproxy/config.yaml` with `schema_version: 1` and KeenProxy fills in defaults when it loads the file. The daemon generates the login token on first startup if the token file is missing. `keenproxy --key` reads the existing configured `api.token_file` without generating a replacement. The default path is `/opt/etc/keenproxy/token`. On older releases without the flag, read that file (or your custom token path) directly. `keenproxy --url` displays the configured access URL again; if an older binary or unavailable LAN address prevents discovery, the installer reports that limitation without rolling back a successful installation.
 
 Run the same command to update. Your configuration and token are preserved. The installer stages and validates the candidate before stopping the managed service. If the new service fails its startup check, it attempts to restore the previous files and restart the previous service. A manually started instance must be stopped before the installer can take over.
@@ -124,6 +122,21 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 The tag must have installer assets and checksums attached. If publication is still in progress, wait for the assets and rerun the command. Service commands are `status`, `start`, `stop`, and `restart` on `/opt/etc/init.d/S99keenproxy`. See the root README for manual installation. [Installation reference](https://github.com/ordo-systems/keen-proxy#configuration-and-router-installation)
 
 On Entware, the service tries to raise the daemon's open-file limit to at least 8192 at startup, keeping any higher limits. If the system does not allow the increase, the service warns and still starts. To confirm the effective limit, check `Max open files` in `/proc/<PID>/limits` for the KeenProxy process.
+
+### Verify release provenance
+
+Releases published from a new draft after build provenance was introduced carry a GitHub [artifact attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) for each file listed in `SHA256SUMS`. Signing is keyless: GitHub Actions obtains a short-lived Sigstore certificate bound to the release workflow and the commit it ran on, and the signature is recorded in the public Rekor transparency log. The router installer does not check attestations; it relies on `SHA256SUMS`.
+
+To verify a downloaded file on a workstation with the GitHub CLI, resolve the release tag to its commit and require that exact workflow, branch, and commit:
+
+```sh
+commit=$(gh api repos/ordo-systems/keen-proxy/commits/vX.Y.Z --jq .sha)
+gh attestation verify keenproxy-linux-arm64 --repo ordo-systems/keen-proxy \
+  --cert-identity https://github.com/ordo-systems/keen-proxy/.github/workflows/release.yml@refs/heads/main \
+  --source-ref refs/heads/main --source-digest "$commit"
+```
+
+Replace `vX.Y.Z` and the file name as needed. `--source-digest` rejects an attestation made from any commit other than the tagged one. A draft resumed after `main` moved on is published without an attestation, so this check fails for such a release; rely on `SHA256SUMS` instead.
 
 ## Update from the panel
 

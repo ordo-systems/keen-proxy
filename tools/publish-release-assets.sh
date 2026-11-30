@@ -45,6 +45,8 @@ sha256sum --check --strict SHA256SUMS
 [[ "$(head -n 2 BUILD_INFO.txt)" == "$(printf 'Version: %s\nCommit: %s' "$RELEASE_TAG" "$RELEASE_REVISION")" ]] ||
     fail 'build identity does not match the release'
 assets+=(SHA256SUMS)
+# Local payload checks only; used before attesting, without any GitHub calls.
+if [[ "${2:-}" == --preflight ]]; then exit 0; fi
 
 list_assets() {
     gh api --paginate --slurp "$endpoint/assets?per_page=100" | jq -c 'add'

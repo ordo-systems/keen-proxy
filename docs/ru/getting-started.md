@@ -105,8 +105,6 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 По умолчанию bootstrap устанавливает последний опубликованный стабильный релиз GitHub, а не версию, которая ещё готовится в `main`. Он определяет архитектуру, сверяет файлы с `SHA256SUMS`, устанавливает недостающие утилиты `iptables` из Entware, при необходимости создаёт начальную конфигурацию, регистрирует и запускает `S99keenproxy`. TrustTunnel работает внутри sing-box-lx, отдельный клиент не устанавливается. После установки или обновления из командной строки установщик выводит адрес панели, если сборка может его определить. Чтобы получить текущий токен, выполните `keenproxy --key` в оболочке Entware; установщик не печатает токен автоматически. См. [доступ к панели](user-guide.md#access-the-panel).
 
-Релизы, собранные после внедрения build provenance, также содержат [аттестацию артефактов](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) GitHub для каждого файла из `SHA256SUMS`. Она подтверждает, что файл собран release-workflow этого репозитория из коммита тега. Чтобы проверить скачанный файл на рабочей машине с GitHub CLI, выполните `gh attestation verify keenproxy-linux-arm64 --repo ordo-systems/keen-proxy --signer-workflow ordo-systems/keen-proxy/.github/workflows/release.yml --source-ref refs/heads/main`, подставив нужное имя файла. Эти флаги отклоняют файлы, подписанные другим workflow или из другой ветки. Подпись бесключевая: GitHub Actions получает краткоживущий сертификат Sigstore, привязанный к идентичности workflow, и записывает подпись в публичный журнал прозрачности Rekor. Установщик на роутере аттестации не проверяет и полагается на `SHA256SUMS`.
-
 При чистой установке скрипт создаёт `/opt/etc/keenproxy/config.yaml` с `schema_version: 1`. KeenProxy подставляет значения по умолчанию при чтении файла. Если файла токена нет, служба создаёт его при первом запуске. Команда `keenproxy --key` читает существующий `api.token_file`, не создавая замену. Путь по умолчанию — `/opt/etc/keenproxy/token`. В старых версиях без этого флага прочитайте файл напрямую с учётом своего пути токена. Команда `keenproxy --url` повторно выводит адрес панели; если старая сборка или отсутствие LAN-адреса не позволяют его определить, установщик сообщает об этом без отката успешной установки.
 
 Для обновления повторите ту же команду. Настройки и токен сохраняются. Установщик проверяет новую сборку до остановки службы. При ошибке запуска он пытается вернуть предыдущие файлы и запустить прежнюю службу. Экземпляр KeenProxy, запущенный вручную, нужно остановить перед переходом на установщик.
@@ -124,6 +122,21 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 Дождитесь появления файлов установщика и контрольных сумм в релизе. Если они ещё публикуются, повторите команду позже. Для управления службой используйте `/opt/etc/init.d/S99keenproxy` с командой `status`, `start`, `stop` или `restart`. Инструкции для ручной установки есть в корневом README. [Справка по установке](https://github.com/ordo-systems/keen-proxy#configuration-and-router-installation)
 
 В Entware при запуске служба пытается поднять лимит открытых файлов процесса до 8192, не снижая более высокие лимиты. Если система не разрешает повышение, служба выдаёт предупреждение и всё равно запускается. Фактический лимит указан в строке `Max open files` файла `/proc/<PID>/limits` процесса KeenProxy.
+
+### Проверка происхождения релиза { #verify-release-provenance }
+
+Релизы, опубликованные из нового черновика после внедрения build provenance, содержат [аттестацию артефактов](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations/using-artifact-attestations-to-establish-provenance-for-builds) GitHub для каждого файла из `SHA256SUMS`. Подпись бесключевая: GitHub Actions получает краткоживущий сертификат Sigstore, привязанный к release-workflow и коммиту, на котором он запущен, а подпись записывается в публичный журнал прозрачности Rekor. Установщик на роутере аттестации не проверяет и полагается на `SHA256SUMS`.
+
+Чтобы проверить скачанный файл на рабочей машине с GitHub CLI, получите коммит тега релиза и потребуйте точное совпадение workflow, ветки и коммита:
+
+```sh
+commit=$(gh api repos/ordo-systems/keen-proxy/commits/vX.Y.Z --jq .sha)
+gh attestation verify keenproxy-linux-arm64 --repo ordo-systems/keen-proxy \
+  --cert-identity https://github.com/ordo-systems/keen-proxy/.github/workflows/release.yml@refs/heads/main \
+  --source-ref refs/heads/main --source-digest "$commit"
+```
+
+Подставьте нужные `vX.Y.Z` и имя файла. `--source-digest` отклоняет аттестацию, созданную из любого коммита, кроме коммита тега. Черновик, возобновлённый после того, как `main` ушёл вперёд, публикуется без аттестации, и для такого релиза проверка не пройдёт; используйте `SHA256SUMS`.
 
 ## Обновление из панели { #update-from-the-panel }
 

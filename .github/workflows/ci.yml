@@ -67,6 +67,28 @@ jobs:
         working-directory: web
         run: npm run build
 
+  race:
+    name: Go race detector
+    runs-on: ubuntu-24.04
+    # Independent of Tests and builds; make test-race enables cgo itself.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.source_ref || github.sha }}
+          persist-credentials: false
+      - name: Read pinned Go version
+        id: go-version
+        run: |
+          version=$(awk '$1 == "go" {print $2}' go.mod)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version: ${{ steps.go-version.outputs.version }}
+          cache-dependency-path: go.sum
+      - name: Go tests with the race detector
+        run: make test-race
+
   presets:
     name: Preset catalog
     runs-on: ubuntu-24.04

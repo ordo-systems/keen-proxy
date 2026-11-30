@@ -1,5 +1,6 @@
 # Commands from the repository root
 - make test — language checks, installer tests, secret-scan contract tests, memory-gate unit tests, and tagged Go tests for internal and cmd.
+- make test-race — the Go tests of make test with -race; sets CGO_ENABLED=1 and needs a C compiler on Linux.
 - make check-secrets — checksum-pinned gitleaks scan of commits reachable from HEAD. CI uses the same script: pull requests scan `base..head`; `main` scans HEAD.
 - make vet — go vet with the same tags, ./...
 - make web — npm ci and npm run build (vue-tsc + Vite).

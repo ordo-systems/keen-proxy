@@ -108,8 +108,8 @@ func TestTProxyRetryRejectsCrossOriginFromTrustedNetwork(t *testing.T) {
 	recovery := &tproxyDiagnosticStub{fakeDaemon: fake, result: daemon.TProxyDiagnostic{StartupBlocked: true}}
 	s.D = recovery
 	h := s.Handler()
-	for i, origin := range []string{"https://other.example", "http://keenproxy.example"} {
-		r := httptest.NewRequest("POST", "http://keenproxy.example"+tproxyPath+"/retry", nil)
+	for i, origin := range []string{"https://other.example", routerOrigin} {
+		r := httptest.NewRequest("POST", routerOrigin+tproxyPath+"/retry", nil)
 		r.RemoteAddr = lan
 		r.Header.Set("Origin", origin)
 		w := httptest.NewRecorder()

@@ -48,13 +48,18 @@ func (d *Demo) Config() *model.Config {
 }
 
 // Apply validates and retains the supplied configuration in memory without network effects.
-func (d *Demo) Apply(_ context.Context, cfg *model.Config) error {
+func (d *Demo) Apply(ctx context.Context, cfg *model.Config) error {
 	cfg.Defaults()
 	if err := cfg.Validate(); err != nil {
 		d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Target: "config", Result: "error", Details: err.Error()})
 		return err
 	}
 	d.mu.Lock()
+	if err := daemon.CheckPanelAccess(ctx, d.cfg, cfg); err != nil {
+		d.mu.Unlock()
+		d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Target: "config", Result: "error", Details: err.Error()})
+		return err
+	}
 	d.cfg = cfg
 	demoResolve(d.domainCache, compile.DomainNames(cfg))
 	d.mu.Unlock()

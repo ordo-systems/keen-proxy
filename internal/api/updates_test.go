@@ -28,6 +28,7 @@ func TestUpdatePermissions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			r.Host = routerHost
 			r.RemoteAddr = lan
 			r.Header.Set("Content-Type", "application/json")
 			if tc.token != "" {

@@ -182,7 +182,12 @@ func (s *Server) tokenCookieOK(r *http.Request) bool {
 
 // trustedNet finds the configured token-exempt network containing the peer.
 // It uses only RemoteAddr; client-controlled forwarding headers are untrusted.
+// Requests addressed to a public name never qualify: a web page can rebind such
+// a name to the router and would otherwise share the panel's origin.
 func (s *Server) trustedNet(r *http.Request) (netip.Prefix, bool) {
+	if !localHost(r.Host) {
+		return netip.Prefix{}, false
+	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	a, err := netip.ParseAddr(host)
 	if err != nil {
@@ -195,6 +200,33 @@ func (s *Server) trustedNet(r *http.Request) (netip.Prefix, bool) {
 		}
 	}
 	return netip.Prefix{}, false
+}
+
+// localSuffixes are special-use domains that public DNS cannot delegate to a
+// web page; .lan is the conventional OpenWrt domain.
+var localSuffixes = []string{".localhost", ".local", ".lan", ".home.arpa", ".internal"}
+
+// localHost reports whether a Host header can name the router only from inside
+// the LAN: an IP literal, localhost, or a name under a local suffix. Other
+// names without dots are not trusted: a public DNS apex can have an address.
+func localHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	if host == "localhost" {
+		return true
+	}
+	for _, suffix := range localSuffixes {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // auth accepts trusted-network peers or a valid token before calling the endpoint.
@@ -322,9 +354,18 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
 	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
+	if !s.tokenOK(r) {
+		ctx = daemon.RestrictPanelAccess(ctx)
+	}
 	if err := s.D.Apply(ctx, cfg); err != nil {
 		if errors.Is(err, daemon.ErrStaleConfig) {
 			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		if errors.Is(err, daemon.ErrPanelAccess) {
+			// The code lets the panel ask for the token only when it can help;
+			// other 403 responses, such as the address guard, cannot be fixed by it.
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error(), "code": "panel_token_required"})
 			return
 		}
 		if !errors.Is(err, daemon.ErrConfigNotSaved) {

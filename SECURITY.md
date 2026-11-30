@@ -16,7 +16,7 @@ Pull requests, `main`, and daily scheduled runs scan reachable Go code, the pinn
 
 - Treat configuration GET/export and raw connection profiles as sensitive even after authentication.
 - Prefer the [diagnostic ZIP](docs/en/troubleshooting.md#download-the-diagnostic-zip) for support. Follow the guide's privacy checklist before sharing any export.
-- Keep the management API on a trusted private network. Trusted-network access without a token is an explicit administrator policy, not an authentication mechanism for untrusted clients.
+- Keep the management API on a trusted private network. Trusted-network access without a token is an explicit administrator policy, not an authentication mechanism for untrusted clients. It applies only when the panel is opened by IP address or a local name, and changing panel access settings always requires the token.
 - Preserve SSH access and a recovery path before changing interception or DNS settings.
 - Diagnose individual HTTP, HTTPS, data-transfer, and DNS paths separately. A green health badge is not a general security or connectivity guarantee.
 

@@ -127,6 +127,7 @@ func TestSubscriptionRequestGuards(t *testing.T) {
 		// A cross-origin page on a trusted-network client must never reach
 		// the fetch/refresh path, even though s.auth admits the peer tokenless.
 		r := httptest.NewRequest("POST", path, strings.NewReader(body))
+		r.Host = routerHost
 		r.RemoteAddr = lan
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Origin", "http://evil.example")
@@ -137,6 +138,7 @@ func TestSubscriptionRequestGuards(t *testing.T) {
 		}
 		// Non-JSON media types are rejected before any body decoding.
 		r = httptest.NewRequest("POST", path, strings.NewReader(body))
+		r.Host = routerHost
 		r.RemoteAddr = lan
 		r.Header.Set("Content-Type", "text/plain")
 		w = httptest.NewRecorder()

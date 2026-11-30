@@ -351,7 +351,7 @@ If a LAN DNS forwarder's own queries are being redirected back to it, open **Adv
 
 ### Restrict panel access { #panel-access-settings }
 
-Use **Settings → Panel access** to edit the listener, token path, or **Sign-in without token** networks. Every client from a trusted subnet can use the panel without a token: do not include guest or untrusted subnets. Remove these networks to require a token. Apply your changes; a new listener or token path also needs a service restart. Restrict access in the router firewall and keep an existing LAN or SSH recovery path while changing these settings.
+Use **Settings → Panel access** to edit the listener, token path, or **Sign-in without token** networks. Every client from a trusted subnet can use the panel without a token: do not include guest or untrusted subnets. Remove these networks to require a token. Token-free access applies only when the panel is opened by IP address, `localhost`, or a name ending in `.localhost`, `.lan`, `.local`, `.home.arpa`, or `.internal`. Other names, including names without dots, ask for the token; this stops a web page from reaching the panel through DNS rebinding. Changing these settings requires the token, even from a trusted subnet: **Apply** asks for it, uses it for that change only without signing you in, and keeps your edits if you cancel or the attempt fails. Apply your changes; a new listener or token path also needs a service restart. Restrict access in the router firewall and keep an existing LAN or SSH recovery path while changing these settings.
 
 ### Back up and restore settings { #yaml-backups }
 

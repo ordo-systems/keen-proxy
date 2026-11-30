@@ -107,7 +107,7 @@ export const api = {
   saveUpdatePreferences: async (prefs: UpdatePreferences) => updates.save(prefs),
   installUpdate: async (selection: UpdateSelection) => updates.install(selection),
   config: async () => demo.config(),
-  saveConfig: async (config: Config) => demo.save(config),
+  saveConfig: async (config: Config, _oneShotToken?: string) => demo.save(config),
   validateConfig: async (config: Config) => { demo.validate(config); return { ok: true } },
   devices: async () => [
     { mac: '02:00:00:00:00:10', ip: '192.168.7.10', client: 'Phone', mode: 'full' as const, hostname: 'phone.local', hostname_source: 'dhcp' as const },

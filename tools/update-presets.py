@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Import a newer stable catalog into the checkout for PR review."""
+"""Import or verify the latest stable catalog."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -75,16 +76,29 @@ def verify_release(directory, assets):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--check', action='store_true', help='verify the pin without modifying the checkout')
+    args = parser.parse_args()
     pinned = PIN.read_text().strip()
     release = json.loads(gh('view', '--json', 'tagName,isDraft,isPrerelease,assets'))
     tag = release['tagName']
     if release['isDraft'] or release['isPrerelease']:
         raise ValueError('latest catalog release is not stable')
-    if version(tag) <= version(pinned):
+    latest, current = version(tag), version(pinned)
+    assets = {asset['name']: asset['digest'] for asset in release['assets']}
+    if args.check:
+        if pinned != tag:
+            parser.exit(1, f'Pinned preset catalog {pinned} differs from latest stable {tag}. '
+                        'Import and merge the latest catalog before releasing.\n')
+        for path in (CATALOG / 'presets.json', Path('PRESET_SOURCES.md')):
+            if assets.get(path.name) != 'sha256:' + digest(path.read_bytes()):
+                parser.exit(1, f'Pinned {path.name} bytes do not match the published {tag} asset.\n')
+        print(f'Pinned preset catalog matches latest stable {tag}')
+        return
+    if latest <= current:
         print(f'Catalog already current: {pinned} (upstream: {tag})')
         return
 
-    assets = {asset['name']: asset['digest'] for asset in release['assets']}
     with tempfile.TemporaryDirectory() as tmp:
         gh('download', tag, '--dir', tmp, *(item for name in (*PAYLOAD, 'SHA256SUMS')
                                            for item in ('--pattern', name)))

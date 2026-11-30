@@ -36,6 +36,8 @@ The separate **Go coverage** workflow uploads the report to [Codecov](https://ap
 
 Manage presets in [keenproxy-presets](https://github.com/ordo-systems/keenproxy-presets). KeenProxy embeds the complete catalog at `internal/catalog/presets.json`, pinned by `presets.version` and `presets.sha256` alongside it. Builds and routers do not download it. `make check-presets` verifies the vendored files offline.
 
+Version-bump PRs and new release builds also check that the pin and catalog payload match the latest stable upstream release. Merge the reviewed catalog import first if this check fails. Published-release repairs keep the original pin.
+
 The **Update preset catalog** workflow checks for a newer stable release daily and supports manual runs on `main`. It verifies the release asset digests and checksums, then opens or updates one PR. It never merges the PR. Review additions and removals before merging.
 
 Configure the `preset-updates` environment to allow only `main`, without required reviewers if scheduled runs should be unattended. Install a dedicated GitHub App on this repository only, with **Contents: Read and write** and **Pull requests: Read and write**. Set the environment variable `PRESET_BOT_APP_CLIENT_ID` and secret `PRESET_BOT_APP_PRIVATE_KEY`. Do not reuse the release app. App-authored PRs trigger normal CI.

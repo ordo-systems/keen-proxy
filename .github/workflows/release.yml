@@ -201,6 +201,16 @@ jobs:
             test "$status" -eq 1 || exit "$status"
             echo 'historical=false' >> "$GITHUB_OUTPUT"
           fi
+      - name: Check latest stable preset catalog in tagged source
+        if: env.RECOVERY == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WORKFLOW_REVISION: ${{ github.workflow_sha }}
+        run: |
+          shasum -a 256 --check internal/catalog/presets.sha256
+          # Older drafts may not contain the read-only checker.
+          checker=$(git show "$WORKFLOW_REVISION:tools/update-presets.py")
+          python3 - --check <<< "$checker"
       - name: Read pinned Go version
         id: go-version
         run: |

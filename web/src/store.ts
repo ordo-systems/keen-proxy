@@ -58,6 +58,72 @@ const invalidDNSUpstreams = computed(() => state.config !== null && dnsUpstreams
 
 export const authed = ref<boolean | null>(null)
 
+// One serialized draft and the client rows it contained when it was sent.
+type DraftRequest = { sent: string; clients: Client[] }
+
+// The Apply refused for lack of the panel token, kept so a token confirmation
+// commits exactly what the user applied. Set together with state.tokenRequired.
+let refused: DraftRequest | undefined
+
+function setRefused(request: DraftRequest | undefined) {
+  refused = request
+  state.tokenRequired = request !== undefined
+}
+
+// Remove a one-shot token from an error before the shell or a dialog shows it.
+function withoutToken(e: unknown, token: string | undefined): unknown {
+  if (!token || !(e instanceof Error) || !e.message.includes(token)) return e
+  const message = e.message.replaceAll(token, '[redacted]')
+  return e instanceof ApiError ? new ApiError(e.status, message, e.code) : new Error(message)
+}
+
+// Send one draft snapshot and reconcile the reply with edits made meanwhile.
+// oneShotToken authorizes only this write after a panel access refusal.
+function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> {
+  const { sent, clients: sentClients } = request
+  const snapshot = JSON.parse(sent) as Config
+  // Compare ingress with the pre-Apply baseline, not with newer draft edits.
+  const previousLAN = state.saved ? (JSON.parse(state.saved) as Config).lan : undefined
+  const sessionAtApply = draftSession
+  // A read started before this write cannot establish a post-Apply baseline.
+  configGeneration++
+  pendingConfig = undefined
+  state.applying = true
+  state.error = ''
+  // Send the same snapshot we use to check for edits when the response arrives.
+  pendingApply = api.saveConfig(snapshot, oneShotToken).then((result) => {
+    if (sessionAtApply !== draftSession) return
+    setRefused(undefined)
+    const cfg = normalize(result)
+    const unchanged = JSON.stringify(state.config) === sent
+    state.saved = JSON.stringify(cfg)
+    if (unchanged) {
+      state.config = cfg
+    } else if (state.config) {
+      rebaseDraft(state.config, snapshot, cfg)
+    }
+    // Rows included in this successful save are configured devices now.
+    for (const client of sentClients) markConfiguredClient(client)
+    if (!previousLAN || !sameIngress(previousLAN, cfg.lan)) {
+      void store.refreshDevices().catch(() => {}) // A failed refresh is not a failed save.
+    }
+    void store.refreshStatus().catch(() => {}) // A failed refresh is not a failed save.
+  }).catch((raw) => {
+    const e = withoutToken(raw, oneShotToken)
+    if (sessionAtApply === draftSession) {
+      state.error = e instanceof ApiError && e.status === 409 ? t('settings.staleConfig') : (e as Error).message
+      // A token retry keeps the prompt and the refused snapshot whatever the outcome.
+      if (oneShotToken === undefined) setRefused(panelTokenRefusal(e) ? request : undefined)
+    }
+    throw e
+  }).finally(() => {
+    if (sessionAtApply !== draftSession) return
+    pendingApply = undefined
+    state.applying = false
+  })
+  return pendingApply
+}
+
 // The daemon refused an Apply because it changes panel access without the token.
 // Other 403 responses, such as the address guard, cannot be fixed by a token.
 export function panelTokenRefusal(e: unknown): boolean {
@@ -183,7 +249,7 @@ export const store = {
     state.config = null
     state.saved = ''
     state.error = ''
-    state.tokenRequired = false
+    setRefused(undefined)
     state.status = null
     state.statusError = ''
     state.devices = []
@@ -234,64 +300,25 @@ export const store = {
   },
 
   // Advance the saved baseline on success, without overwriting edits made after send.
-  // oneShotToken authorizes only this write after a panel access refusal.
-  apply(oneShotToken?: string): Promise<void> {
+  apply(): Promise<void> {
     if (pendingApply) return pendingApply
     if (!state.config || state.applying) return Promise.resolve()
     if (invalidDNSUpstreams.value) return Promise.reject(new Error(t('settings.dnsUpstreamsRequired')))
-    const sent = JSON.stringify(state.config)
-    const snapshot = JSON.parse(sent) as Config
-    const sentClients = state.config.clients ? [...state.config.clients] : []
-    // Compare ingress with the pre-Apply baseline, not with newer draft edits.
-    const previousLAN = state.saved ? (JSON.parse(state.saved) as Config).lan : undefined
-    const sessionAtApply = draftSession
-    // A read started before this write cannot establish a post-Apply baseline.
-    configGeneration++
-    pendingConfig = undefined
-    state.applying = true
-    state.error = ''
-    // Send the same snapshot we use to check for edits when the response arrives.
-    pendingApply = api.saveConfig(snapshot, oneShotToken).then((result) => {
-      if (sessionAtApply !== draftSession) return
-      state.tokenRequired = false
-      const cfg = normalize(result)
-      const unchanged = JSON.stringify(state.config) === sent
-      state.saved = JSON.stringify(cfg)
-      if (unchanged) {
-        state.config = cfg
-      } else if (state.config) {
-        rebaseDraft(state.config, snapshot, cfg)
-      }
-      // Rows included in this successful save are configured devices now.
-      for (const client of sentClients) markConfiguredClient(client)
-      if (!previousLAN || !sameIngress(previousLAN, cfg.lan)) {
-        void this.refreshDevices().catch(() => {}) // A failed refresh is not a failed save.
-      }
-      void this.refreshStatus().catch(() => {}) // A failed refresh is not a failed save.
-    }).catch((e) => {
-      if (sessionAtApply === draftSession) {
-        state.error = e instanceof ApiError && e.status === 409 ? t('settings.staleConfig') : (e as Error).message
-        // A token retry that fails for another reason keeps the prompt open.
-        state.tokenRequired = panelTokenRefusal(e) || oneShotToken !== undefined
-      }
-      throw e
-    }).finally(() => {
-      if (sessionAtApply !== draftSession) return
-      pendingApply = undefined
-      state.applying = false
-    })
-    return pendingApply
+    return sendDraft({ sent: JSON.stringify(state.config), clients: state.config.clients ? [...state.config.clients] : [] })
   },
 
-  // Send the unchanged draft again with a one-shot token after a panel access
-  // refusal. No session is created, so the next protected change asks again.
+  // Send the refused snapshot again with a one-shot token. Edits made after
+  // that Apply stay in the draft, and no session is created, so the next
+  // protected change asks again.
   applyWithToken(token: string): Promise<void> {
-    return this.apply(token.trim())
+    if (pendingApply) return pendingApply
+    if (!refused) return Promise.reject(new Error('no refused Apply to confirm'))
+    return sendDraft(refused, token.trim())
   },
 
   // Close the token prompt; the draft stays for later Apply or Discard.
   cancelTokenPrompt() {
-    state.tokenRequired = false
+    setRefused(undefined)
   },
 
   // Restore a fresh copy of the last saved configuration.
@@ -299,7 +326,7 @@ export const store = {
     if (state.applying) return
     if (state.saved) state.config = JSON.parse(state.saved)
     state.error = ''
-    state.tokenRequired = false
+    setRefused(undefined)
   },
 }
 

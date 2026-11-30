@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { register } from 'node:module'
 import { beforeEach, test } from 'node:test'
 import 'naive-ui'
-import { api, setUnauthorizedHandler } from '../src/api.ts'
+import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
 import type { Client, Config, Device, Network, Session, Status } from '../src/types.ts'
 
@@ -758,4 +758,47 @@ test('other Apply failures, including other 403 responses, do not ask for the to
   assert.equal(store.state.error, 'HTTP 403')
   await assert.rejects(store.apply(), { message: 'invalid configuration' })
   assert.equal(store.state.tokenRequired, false)
+})
+
+test('the token retry sends the refused snapshot and keeps later edits dirty', async (t) => {
+  const sent: Sent[] = []
+  const firstReply = Promise.withResolvers<Response>()
+  t.mock.method(api, 'status', async () => status('2026-11-30T21:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    record(sent, url, init)
+    if (sent.length === 1) return firstReply.promise
+    return new Response(init!.body as string, { headers: { 'Content-Type': 'application/json' } })
+  })
+  const draft = panelAccessDraft()
+  const apply = store.apply()
+  // An edit made while the refused PUT is in flight was not part of that Apply.
+  draft.api.no_token_from = ['0.0.0.0/0']
+  firstReply.resolve(tokenRefusal())
+  await assert.rejects(apply)
+  await store.applyWithToken('secret')
+  assert.equal(sent.length, 2)
+  assert.equal(sent[1].body, sent[0].body)
+  assert.deepEqual(store.applied.value?.api.no_token_from, ['192.168.7.0/24'])
+  assert.deepEqual(store.state.config?.api.no_token_from, ['0.0.0.0/0'])
+  assert.equal(store.dirty.value, true)
+})
+
+test('token retry failures never expose the token in the shared error', async (t) => {
+  const credential = 's3cret-synthetic-token'
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (calls++ === 0) return tokenRefusal()
+    return Response.json({ error: `proxy rejected Authorization: Bearer ${credential}` }, { status: 502 })
+  })
+  panelAccessDraft()
+  await assert.rejects(store.apply())
+  const failure = await store.applyWithToken(credential).then(() => undefined, (e: Error) => e)
+  assert.ok(failure)
+  assert.doesNotMatch(failure.message, new RegExp(credential))
+  assert.match(failure.message, /\[redacted\]/)
+  assert.equal((failure as ApiError).status, 502)
+  assert.doesNotMatch(store.state.error, new RegExp(credential))
+  store.cancelTokenPrompt()
+  assert.doesNotMatch(store.state.error, new RegExp(credential))
 })

@@ -39,7 +39,7 @@ async function applyWithToken() {
     if (!store.state.tokenRequired) failed(error)
     else if (panelTokenRefusal(error)) tokenError.value = t('shell.applyTokenRejected')
     // Keep the prompt open with the reason so the same draft can be retried.
-    else tokenError.value = t('shell.applyTokenFailed', { error: (error as Error).message.replaceAll(credential, '[redacted]') })
+    else tokenError.value = t('shell.applyTokenFailed', { error: (error as Error).message })
   } finally {
     signingIn.value = false
   }

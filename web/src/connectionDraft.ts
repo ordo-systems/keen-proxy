@@ -402,7 +402,8 @@ export function detourSourceError(connection: Connection): string | undefined {
   }
   if (connection.type === 'link' && /^vless:\/\//i.test(connection.link?.trim() ?? '')) {
     try {
-      if (literalEndpointHost(new URL(connection.link!.trim()).hostname)) return
+      const endpoint = new URL(connection.link!.trim())
+      if (decodeURIComponent(endpoint.username) && Number(endpoint.port) > 0 && literalEndpointHost(endpoint.hostname)) return
     } catch {
       // A malformed link is not eligible for a typed detour.
     }

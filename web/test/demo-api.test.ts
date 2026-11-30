@@ -276,6 +276,10 @@ test('demo detour validation, Apply and DNS checks reflect the typed hop and VLE
     ].join('\n'),
   }
   draft.connections!.push(carrier)
+  const invalidLink = { ...vless, link: 'vless://192.0.2.44' }
+  await assert.rejects(api.saveConfig({
+    ...draft, connections: draft.connections!.map(connection => connection.id === vless.id ? invalidLink : connection),
+  }), /connection_detour_source/)
   const outbound = { type: 'vless', server: '192.0.2.44', server_port: 443, uuid: '11111111-2222-3333-4444-555555555555' }
   const raw: Connection = { id: vless.id, name: vless.name, type: 'singbox' }
   const rawDraft = { ...draft, connections: draft.connections!.map(c => c.id === raw.id ? raw : c) }
@@ -317,11 +321,17 @@ test('demo detour validation, Apply and DNS checks reflect the typed hop and VLE
   const backup = await api.checkDNS(await api.saveConfig(draft))
   assert.equal(backup.rcode, 0)
   assert.equal(backup.route, 'simulated: de')
+  const status = await api.status()
+  assert.equal(status.failover?.[vless.id]?.active, 'de')
+  assert.equal(status.health?.[vless.id]?.ok, false)
+  await assert.rejects(api.diagnosticCheck(vless.id), /detour carrier is unavailable/)
 
   delete carrier.disabled
   const primary = await api.checkDNS(await api.saveConfig(draft))
   assert.equal(primary.rcode, 0)
   assert.equal(primary.route, 'simulated: nl')
+  assert.equal((await api.status()).failover?.[vless.id]?.active, vless.id)
+  assert.equal((await api.diagnosticCheck(vless.id)).results.every(result => result.ok), true)
 })
 
 test('demo rejects Apply when an existing DNS tunnel gains an interface fallback', async (t) => {

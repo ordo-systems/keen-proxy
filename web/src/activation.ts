@@ -213,9 +213,15 @@ export function geoInactive(group: Group): boolean {
   return isGeo(group) && !group.disabled && ruleActive(group) === 0
 }
 
+// A typed detour uses the carrier itself, not any of its fallback profiles.
+export function connectionAvailable(connections: readonly Connection[], connection: Connection): boolean {
+  return !connection.disabled && (!connection.detour ||
+    connections.some(carrier => carrier.id === connection.detour && !carrier.disabled))
+}
+
 export function activeChain(connections: Connection[], id: string): string[] {
   const active = connectionChain(connections, id).filter(
-    (member) => member === 'direct' || connections.some((connection) => connection.id === member && !connection.disabled),
+    (member) => member === 'direct' || connections.some(connection => connection.id === member && connectionAvailable(connections, connection)),
   )
   return active.length ? active : ['block']
 }

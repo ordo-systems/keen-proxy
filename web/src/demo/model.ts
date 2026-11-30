@@ -1,7 +1,7 @@
 import dnsProfiles from '../../../internal/catalog/dns.json' with { type: 'json' }
 import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
-import { activeExit, canonicalEntry, entryIdentity, groupDisabledEntryKeys, isGeo, retainPresetActivation } from '../activation.ts'
+import { activeExit, canonicalEntry, connectionAvailable, entryIdentity, groupDisabledEntryKeys, isGeo, retainPresetActivation } from '../activation.ts'
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
 import { dnsTunnelError } from '../dnsSettings.ts'
 import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
@@ -204,14 +204,7 @@ function comparableConnection(connection: Connection): Connection {
 // Configuration-only simulation; no resolver or transport is contacted.
 function dnsExit(config: Config): string {
   if (config.dns.route !== 'connection') return 'direct'
-  const connections = config.connections ?? []
-  const exit = connectionChain(connections, config.dns.connection ?? '').find(id => {
-    if (id === 'direct' || id === 'block') return true
-    const connection = connections.find(c => c.id === id)
-    if (!connection || connection.disabled) return false
-    // A typed hop uses the AWG profile itself, never that profile's fallback.
-    return !connection.detour || connections.some(carrier => carrier.id === connection.detour && !carrier.disabled)
-  }) ?? 'block'
+  const exit = activeExit(config, config.dns.connection ?? '')
   if (config.dns.failure !== 'direct') return exit === 'direct' ? 'block' : exit
   return exit === 'block' ? 'direct' : exit
 }
@@ -323,11 +316,12 @@ function preview(config: Config, id: string, target: string, index?: number) {
   return { config: draft, diff: { added: group.entries.filter(e => !old.includes(e)), removed: old.filter(e => !group.entries.includes(e)) } }
 }
 
-// A disabled profile is unavailable. Do not invent a network measurement for it.
+// Do not invent a successful network measurement for an unavailable profile.
 function diagnostics(saved: Config, connection: string): DiagnosticReport {
-  const profile = saved.connections?.find(c => c.id === connection)
+  const connections = saved.connections ?? []
+  const profile = connections.find(c => c.id === connection)
   if (!profile) throw new Error('Unknown connection')
-  if (profile.disabled) throw new Error('disabled')
+  if (!connectionAvailable(connections, profile)) throw new Error(profile.disabled ? 'disabled' : 'detour carrier is unavailable')
   return { connection, demo: true, results: (['http', 'https', 'transfer'] as const).map((kind, i) => ({ kind, ok: true, checked: new Date().toISOString(), latency_ms: 42 + i * 17, bytes: kind === 'transfer' ? 65536 : undefined })) }
 }
 
@@ -368,7 +362,8 @@ function failover(saved: Config): Status['failover'] {
 
 // Derive summary counts and health from the synthetic applied configuration.
 function status(saved: Config, started: string): Status {
-  const active = (saved.connections ?? []).filter(connection => !connection.disabled)
+  const connections = saved.connections ?? []
+  const active = connections.filter(connection => connectionAvailable(connections, connection))
   const subscriptions = Object.fromEntries((saved.subscriptions ?? []).map(s => {
     const members = active.filter(c => c.subscription === s.id).map(c => c.id)
     const exit = s.disabled ? 'block'
@@ -388,7 +383,11 @@ function status(saved: Config, started: string): Status {
     clients: saved.clients?.length ?? 0, online_devices: 4, dns: saved.dns.listen, firewall: true, restored: 0,
     geoip: geoSummary(saved, started), conn_countries: { fi: 'FI', nl: 'NL', de: 'DE' },
     failover: failover(saved),
-    health: Object.fromEntries(active.map(connection => [connection.id, { ok: true, checked: new Date().toISOString(), since: started, latency_ms: 42 }])),
+    health: Object.fromEntries(connections.filter(connection => !connection.disabled).map(connection => {
+      const ok = connectionAvailable(connections, connection)
+      return [connection.id, { ok, checked: new Date().toISOString(), since: started, latency_ms: ok ? 42 : 0,
+        error: ok ? undefined : 'detour carrier is unavailable' }]
+    })),
     subscriptions,
   }
 }

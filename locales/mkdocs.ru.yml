@@ -21,6 +21,7 @@ plugins:
             Routing and DNS: Маршрутизация и DNS
             How traffic flows: Как проходит трафик
             Troubleshooting: Диагностика и вопросы
+            Threat model: Модель угроз
             Browser demo: Демо в браузере
             Release history: История версий
             Versions: Версии

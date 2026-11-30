@@ -2,6 +2,8 @@
 
 KeenProxy changes router DNS, firewall, and traffic routing. It is experimental, and the repository does not yet promise a supported-version window or security response time.
 
+The [threat model](docs/en/threat-model.md) ([Russian](docs/ru/threat-model.md)) describes protected assets, trust boundaries, existing controls, and known residual risks.
+
 ## Reporting a vulnerability
 
 Do not include exploitable details or secrets in a public issue. Use GitHub private vulnerability reporting if enabled for the repository. If no private reporting channel is published, open a minimal issue asking the maintainer for a private channel without disclosing the vulnerability or credentials. No unverified contact address is implied by this document.

@@ -100,16 +100,8 @@ for name in "${assets[@]}"; do
     [[ -n "$entry" ]] || fail "$name is missing after upload"
     verify_asset "$name" "$entry"
 done
-check_identity
 if [[ "$RELEASE_RECOVERY" == false ]]; then
     [[ "$(jq length <<< "$remote")" == "${#assets[@]}" ]] || fail 'draft contains unexpected assets'
-    # Resuming an older draft must not displace a newer public stable release.
-    newest=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-        jq -r '.[][] | select((.draft or .prerelease) | not) |
-            .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' |
-        { cat; printf '%s\n' "$RELEASE_TAG"; } | LC_ALL=C sort -V | tail -n 1)
-    latest=false
-    if [[ "$newest" == "$RELEASE_TAG" ]]; then latest=true; fi
     # Read the pinned files from the tag, but never run tools from it.
     (
         cd "$workflow_root/release-source"
@@ -117,6 +109,16 @@ if [[ "$RELEASE_RECOVERY" == false ]]; then
             fail 'promotion preflight checkout does not match the built commit'
         python3 -I "$workflow_root/tools/update-presets.py" --check
     )
+fi
+check_identity
+if [[ "$RELEASE_RECOVERY" == false ]]; then
+    # Resuming an older draft must not displace a newer public stable release.
+    newest=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
+        jq -r '.[][] | select((.draft or .prerelease) | not) |
+            .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' |
+        { cat; printf '%s\n' "$RELEASE_TAG"; } | LC_ALL=C sort -V | tail -n 1)
+    latest=false
+    if [[ "$newest" == "$RELEASE_TAG" ]]; then latest=true; fi
     gh api --method PATCH "$endpoint" -F draft=false -f "make_latest=$latest" \
         --jq '.html_url'
 fi

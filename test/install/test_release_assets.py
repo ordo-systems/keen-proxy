@@ -194,7 +194,9 @@ import sys
 
 root = Path(os.environ['TEST_ROOT'])
 (root / 'catalog-checked').touch()
-assert (root / 'promotion-ready').is_file()
+assert (root / 'remote/SHA256SUMS').is_file()
+if os.environ['TAG_MOVED_ON_CATALOG'] == 'true':
+    (root / 'tag-moved').touch()
 assert sys.argv[1:] == ['--check']
 pin = Path('internal/catalog/presets.version').read_text().strip()
 if pin != os.environ['TEST_CATALOG_LATEST']:
@@ -206,7 +208,7 @@ if pin != os.environ['TEST_CATALOG_LATEST']:
 
     def publish(self, *, recovery=False, failed_upload='', tag_moved=False,
                 tag_moved_on_verify=False, historical=False, native=True, latest='v1.2.2',
-                catalog_latest='v0.5.0'):
+                catalog_latest='v0.5.0', tag_moved_on_catalog=False):
         boundary = r'''
 set -euo pipefail
 export RELEASE_ID=42 RELEASE_TAG=v1.2.3 GH_REPO=example/fixture GH_TOKEN=test
@@ -228,7 +230,6 @@ gh() {
             fi ;;
         --paginate)
             if [[ "$4" == "repos/$GH_REPO/releases?per_page=100" ]]; then
-                touch "$TEST_ROOT/promotion-ready"
                 jq -n --arg tag "$TEST_LATEST" '[[{tag_name:$tag, draft:false, prerelease:false}]]'
                 return
             fi
@@ -272,6 +273,7 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
                    RELEASE_ARCHITECTURES='arm64 mipsle' if historical else 'amd64 386 armv5 arm64 mipsle mipsbe',
                    FAILED_UPLOAD=failed_upload, TAG_MOVED=str(tag_moved).lower(),
                    TAG_MOVED_ON_VERIFY=str(tag_moved_on_verify).lower(),
+                   TAG_MOVED_ON_CATALOG=str(tag_moved_on_catalog).lower(),
                    TEST_LATEST=latest, TEST_CATALOG_LATEST=catalog_latest)
         return subprocess.run(['bash', '-c', boundary], env=env, cwd=self.root,
                               capture_output=True, text=True, timeout=20)
@@ -294,6 +296,13 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
         result = self.publish(catalog_latest='v0.6.0')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('stale tagged catalog', result.stderr)
+        self.assertTrue((self.root / 'catalog-checked').exists())
+        self.assertFalse((self.root / 'published').exists())
+
+    def test_draft_rechecks_tag_after_catalog_verification(self):
+        result = self.publish(tag_moved_on_catalog=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('tag no longer points', result.stderr)
         self.assertTrue((self.root / 'catalog-checked').exists())
         self.assertFalse((self.root / 'published').exists())
 

@@ -210,7 +210,7 @@ jobs:
           shasum -a 256 --check internal/catalog/presets.sha256
           # Older drafts may not contain the read-only checker.
           checker=$(git show "$WORKFLOW_REVISION:tools/update-presets.py")
-          python3 - --check <<< "$checker"
+          python3 -I - --check <<< "$checker"
       - name: Read pinned Go version
         id: go-version
         run: |

@@ -658,6 +658,8 @@ test('the detour picker requires standalone IP-addressed VLESS without its own r
   assert.equal(detourSourceError(detouredVLESS), undefined)
   assert.equal(detourSourceError({ ...detouredVLESS, link: `VLESS://${base.uuid}@[2001:db8::1]:443` }), undefined)
   assert.equal(detourSourceError({ ...detouredVLESS, link: `vless://${base.uuid}@server.example:443` }), 'connection_detour_source')
+  assert.equal(detourSourceError({ ...detouredVLESS, link: `vless://${base.uuid}@192.0.2.3` }), 'connection_detour_source')
+  assert.equal(detourSourceError({ ...detouredVLESS, link: 'vless://192.0.2.3:443' }), 'connection_detour_source')
   assert.equal(detourSourceError({ ...detouredVLESS, link: `trojan://password@192.0.2.3:443` }), 'connection_detour_source')
   assert.equal(detourSourceError({ ...detouredVLESS, subscription: 'feed' }), 'connection_detour_source')
 

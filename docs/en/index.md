@@ -54,7 +54,7 @@ Route by domain, CIDR, or country — including exclusions such as “everything
 
 ### Many connection types
 
-WireGuard, sing-box connection links, raw sing-box outbounds, and an optional TrustTunnel client.
+WireGuard, AmneziaWG, embedded TrustTunnel, sing-box profiles, provider subscriptions, and connections through an existing router interface. TrustTunnel does not require a separate client.
 </div>
 
 <div class="kp-card" markdown>
@@ -152,6 +152,9 @@ The demo runs the real web panel with synthetic data. No router or credentials a
 </div>
 
 <p class="kp-note">KeenProxy is experimental. Compatibility depends on the router architecture, firmware, kernel capabilities, and build features.</p>
+
+If KeenProxy is useful to you, you can [support the project on Boosty](https://boosty.to/ordosystems/donate).
+{ .kp-note }
 
 </section>
 

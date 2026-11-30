@@ -15,7 +15,7 @@ KeenProxy is an experimental routing application for Keenetic and Netcraze route
 
 ## The core idea
 
-A **connection** is a named WireGuard, link-based, sing-box, or TrustTunnel profile. A **group** connects domains, addresses, or country selectors to a routing target. **Networks and clients** choose which devices use those rules. The **Overview, Logs, and Diagnostics** screens help explain the applied state.
+A **connection** is a named tunnel, proxy, or router-interface profile. A [subscription](user-guide.md#subscriptions) is a routing target that selects one server from a provider feed. A **group** connects domains, addresses, countries, or categories to a routing target. **Networks and clients** determine which devices use those rules. **Overview**, **Logs**, and **Diagnostics** help you inspect the applied state.
 
 Routing settings share one draft. Review changes to connections or rules and choose **Apply**. **Discard** returns to the last saved configuration. Release installation and scheduling use their own controls under **Settings**.
 

@@ -151,7 +151,7 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 Следуйте [руководству пользователя](user-guide.md): проверьте соединение, добавьте группу доменов, выберите политику сети/клиента, примените конфигурацию, затем проверьте результат через Диагностику и Журнал. Начните с нескольких доменов и одного тестового устройства.
 
-Перед запуском вручную настроенной установки команда `keenproxy --dry-run --config /path/to/config.yaml` покажет конфигурацию движка и план межсетевого экрана, не применяя их. На нативном OpenWrt используйте пути службы: `keenproxy --dry-run --config /etc/keenproxy/config.yaml --rule-sets /var/lib/keenproxy/rule-sets`. В выводе могут быть секреты соединений. Если нужно установить локальный бинарник вместо загрузки файлов с GitHub, см. [инструкцию по ручной установке](readme-ru.md).
+Перед запуском вручную настроенной установки команда `keenproxy --dry-run --config /path/to/config.yaml` покажет конфигурацию движка и план межсетевого экрана, не применяя их. На нативном OpenWrt используйте пути службы: `keenproxy --dry-run --config /etc/keenproxy/config.yaml --rule-sets /var/lib/keenproxy/rule-sets`. В выводе могут быть секреты соединений. Если нужно установить локальный бинарник вместо загрузки файлов с GitHub, см. [инструкцию по ручной установке](https://github.com/ordo-systems/keen-proxy/blob/main/docs/ru/readme-ru.md).
 
 ## Обновление и восстановление
 

@@ -5,6 +5,8 @@ site_url: !ENV [DOCS_SITE_URL, 'https://ordo-systems.github.io/keen-proxy/']
 repo_url: https://github.com/ordo-systems/keen-proxy
 repo_name: ordo-systems/keen-proxy
 docs_dir: docs
+exclude_docs: |
+  /ru/readme-ru.md
 site_dir: site
 strict: true
 theme:

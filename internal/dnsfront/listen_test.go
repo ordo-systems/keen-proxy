@@ -16,29 +16,33 @@ func TestListenDNSSkipsOccupiedTCPPort(t *testing.T) {
 	}
 	t.Cleanup(func() { first.Close() })
 	collision := first.LocalAddr().String()
-	blocker, err := net.Listen("tcp4", collision)
-	if err == nil {
-		t.Cleanup(func() { blocker.Close() })
-	} else if !errors.Is(err, syscall.EADDRINUSE) {
-		t.Fatal(err)
-	}
 	chosen := false
+	conflict := false
 	udp, tcp, err := listenDNS("udp4", "tcp4", address, func(network, address string) (net.PacketConn, error) {
 		if !chosen {
 			chosen = true
 			return first, nil
 		}
+		if err := first.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("rejected UDP socket still open before retry: %v", err)
+		}
 		return net.ListenPacket(network, address)
-	}, net.Listen)
+	}, func(network, address string) (net.Listener, error) {
+		if !conflict {
+			conflict = true
+			if network != "tcp4" || address != collision {
+				t.Fatalf("first TCP bind = %s %s, want tcp4 %s", network, address, collision)
+			}
+			return nil, &net.OpError{Op: "listen", Net: network, Err: syscall.EADDRINUSE}
+		}
+		return net.Listen(network, address)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { udp.Close(); tcp.Close() })
-	if got := udp.LocalAddr().String(); got == collision || got != tcp.Addr().String() {
-		t.Fatalf("UDP on %s, TCP on %s, occupied TCP port at %s", got, tcp.Addr(), collision)
-	}
-	if err := first.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("rejected UDP socket is still open: %v", err)
+	if got := udp.LocalAddr().String(); got != tcp.Addr().String() {
+		t.Fatalf("UDP on %s does not match TCP on %s", got, tcp.Addr())
 	}
 }
 

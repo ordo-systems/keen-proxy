@@ -124,13 +124,13 @@ func TestAutoUpdateRotatesPresetPrefixes(t *testing.T) {
 		t.Fatalf("rotated entries: %v", got.Entries)
 	}
 
-	// Both kinds of exclusion survive a round trip. An overlapping prefix
-	// is a separate entry, not a subtraction from the catalog's address space.
+	// Both kinds of exclusion survive a round trip, and a newly bundled
+	// broader prefix cannot reopen either excluded address.
 	Presets[0].Prefixes = []string{overlap, deleted, off, newIP}
 	AutoUpdate(&c)
 	got := c.Groups[0]
-	want := []string{overlap, off, newIP, manual, "local.example", domain}
-	active := []string{overlap, newIP, manual, "local.example", domain}
+	want := []string{off, newIP, manual, "local.example", domain}
+	active := []string{newIP, manual, "local.example", domain}
 	if !slices.Equal(got.Entries, want) || !slices.Equal(slices.Collect(got.ActiveEntries()), active) ||
 		!slices.Equal(got.DisabledEntries, saved.DisabledEntries) || !got.Preset.AutoUpdate {
 		t.Fatalf("updated group: %+v (active %v)", got, slices.Collect(got.ActiveEntries()))

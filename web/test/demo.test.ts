@@ -250,6 +250,25 @@ test('demo preset updates keep removed managed prefixes out and retain manual en
   }
 })
 
+test('demo preview skips a newly bundled CIDR covered by a deleted or disabled prefix', () => {
+  for (const disabled of [false, true]) {
+    const demo = createDemo()
+    const draft = demo.preview(demo.config(), 'sample-work', 'direct').config
+    const index = draft.groups!.length - 1
+    const group = draft.groups![index]!
+    const oldPrefix = '192.0.2.0/24'
+    group.preset!.base = group.preset!.base.map(entry => entry === '192.0.2.20/32' ? oldPrefix : entry)
+    group.entries = group.entries.filter(entry => entry !== '192.0.2.20/32')
+    if (disabled) {
+      group.entries.push(oldPrefix)
+      group.disabled_entries = [oldPrefix]
+    }
+    const preview = demo.preview(draft, 'sample-work', 'direct', index)
+    assert.ok(!preview.config.groups![index]!.entries.includes('192.0.2.20/32'))
+    assert.deepEqual(preview.diff.added, [])
+  }
+})
+
 test('demo preset treats equivalent IP entries alike and does not resolve prefixes', () => {
   const demo = createDemo()
   const draft = demo.preview(demo.config(), 'sample-work', 'direct').config

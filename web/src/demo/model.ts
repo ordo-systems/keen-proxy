@@ -1,7 +1,7 @@
 import dnsProfiles from '../../../internal/catalog/dns.json' with { type: 'json' }
 import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
-import { activeExit, canonicalEntry, entryIdentity, groupDisabledEntryKeys, isGeo, retainPresetActivation } from '../activation.ts'
+import { activeExit, canonicalEntry, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation } from '../activation.ts'
 import { connectionChain } from '../connectionDraft.ts'
 import { dnsTunnelError } from '../dnsSettings.ts'
 import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
@@ -303,10 +303,14 @@ function preview(config: Config, id: string, target: string, index?: number) {
   const current = new Set(old.map(entryIdentity))
   const off = previous ? groupDisabledEntryKeys(previous) : new Set<string>()
   const excluded = new Set([...base.keys()].filter(key => !current.has(key) && !off.has(key)))
+  const excludedPrefixes = [...excluded, ...off].filter(key => key.startsWith('ip_cidr:')).map(key => key.slice('ip_cidr:'.length))
   const entries = new Map<string, string>()
   const nextBase = new Map<string, string>()
   for (const entry of [...preset.domains, ...(preset.prefixes ?? [])]) {
-    const key = entryIdentity(entry)
+    const parsed = canonicalEntry(entry)
+    const key = entryIdentity(parsed)
+    if (parsed.type === 'ip_cidr' && !current.has(key) && !base.has(key) && !off.has(key) &&
+      excludedPrefixes.some(prefix => entryMatches(prefix, entry) || entryMatches(entry, prefix))) continue
     if (!excluded.has(key)) entries.set(key, entry)
     if (!current.has(key) || base.has(key) || !managed) nextBase.set(key, entry)
   }

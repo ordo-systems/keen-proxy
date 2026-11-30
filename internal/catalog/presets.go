@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"sort"
 	"strings"
 
@@ -77,9 +78,6 @@ func normalized(lists ...[]string) map[string]bool {
 
 // suffixParents visits proper DNS-label ancestors of a canonical entry.
 func suffixParents(entry string, visit func(string) bool) bool {
-	if strings.ContainsRune(entry, '/') {
-		return false // CIDR exclusions are exact.
-	}
 	for {
 		_, parent, ok := strings.Cut(entry, ".")
 		if !ok {
@@ -112,24 +110,42 @@ func Update(g model.Group, p Preset) (model.Group, Diff) {
 			delete(next, s)
 		}
 	}
-	// New overlapping suffixes must not re-enable previously excluded traffic.
+	// New overlapping suffixes and prefixes must not re-enable excluded traffic.
 	// Leave them out of Base so they do not become exclusions themselves.
 	if len(excluded) != 0 || len(off) != 0 {
 		parentOfExcluded := make(map[string]bool)
-		addParents := func(s string) {
+		var excludedPrefixes []netip.Prefix
+		addExclusion := func(s string) {
+			if strings.ContainsRune(s, '/') {
+				prefix, _ := netip.ParsePrefix(s) // Normalized prefixes are valid.
+				excludedPrefixes = append(excludedPrefixes, prefix)
+				return
+			}
 			suffixParents(s, func(parent string) bool {
 				parentOfExcluded[parent] = true
 				return false
 			})
 		}
 		for s := range excluded {
-			addParents(s)
+			addExclusion(s)
 		}
 		for s := range off {
-			addParents(s)
+			addExclusion(s)
 		}
 		for s := range next {
 			if current[s] || base[s] || off[s] {
+				continue
+			}
+			if strings.ContainsRune(s, '/') {
+				if len(excludedPrefixes) != 0 {
+					prefix, _ := netip.ParsePrefix(s) // normalized prefixes are valid.
+					for _, excluded := range excludedPrefixes {
+						if prefix.Overlaps(excluded) {
+							delete(next, s)
+							break
+						}
+					}
+				}
 				continue
 			}
 			if parentOfExcluded[s] || suffixParents(s, func(parent string) bool {

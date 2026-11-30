@@ -49,6 +49,31 @@ gh() {
             self.assertFalse(output.exists())
 
 
+class ProvenanceSelectionTest(unittest.TestCase):
+    def test_only_a_new_draft_built_from_the_run_commit_is_attested(self):
+        tagged = 'a' * 40
+        cases = (
+            ('new draft', 'false', tagged, 'true', ''),
+            ('draft resumed from later main', 'false', 'b' * 40, 'false', '::warning::'),
+            ('published repair', 'true', tagged, 'false', ''),
+        )
+        step = release_step('Select build provenance attestation')
+        for name, recovery, run_sha, expected, warning in cases:
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                output = Path(tmp) / 'outputs'
+                result = subprocess.run(['bash', '-ec', step],
+                                        env=dict(os.environ, RELEASE_RECOVERY=recovery, GITHUB_SHA=run_sha,
+                                                 RELEASE_REVISION=tagged, RELEASE_TAG='v1.2.3',
+                                                 GITHUB_OUTPUT=str(output)),
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(output.read_text().splitlines(), ['attest=' + expected])
+                if warning:
+                    self.assertIn(warning, result.stdout)
+                else:
+                    self.assertNotIn('::warning::', result.stdout)
+
+
 class ReleaseBootstrapContractTest(unittest.TestCase):
     def test_first_tag_with_bootstrap_is_v0_10_2(self):
         boundary = r'''
@@ -208,7 +233,7 @@ if pin != os.environ['TEST_CATALOG_LATEST']:
 
     def publish(self, *, recovery=False, failed_upload='', tag_moved=False,
                 tag_moved_on_verify=False, historical=False, native=True, latest='v1.2.2',
-                catalog_latest='v0.5.0', tag_moved_on_catalog=False):
+                catalog_latest='v0.5.0', tag_moved_on_catalog=False, preflight=False):
         boundary = r'''
 set -euo pipefail
 export RELEASE_ID=42 RELEASE_TAG=v1.2.3 GH_REPO=example/fixture GH_TOKEN=test
@@ -218,6 +243,7 @@ git() {
     echo "$RELEASE_REVISION"
 }
 gh() {
+    if [[ -n "$PUBLISH_MODE" ]]; then touch "$TEST_ROOT/gh-called"; return 2; fi
     case "$2" in
         "$endpoint")
             jq -n --arg sha "$RELEASE_REVISION" --argjson recovery "$RELEASE_RECOVERY" \
@@ -263,7 +289,7 @@ curl() {
     [[ -n "$name" && ! -e "$TEST_ROOT/remote/$name" ]] || return 2
     if [[ "$name" != "$FAILED_UPLOAD" ]]; then cp "$name" "$TEST_ROOT/remote/$name"; fi
 }
-source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
+source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist" ${PUBLISH_MODE:+"$PUBLISH_MODE"}
 '''
         env = dict(os.environ, PUBLISH_SCRIPT=str(PUBLISH), TEST_ROOT=str(self.root),
                    RELEASE_REVISION=self.revision, RELEASE_RECOVERY=str(recovery).lower(),
@@ -274,7 +300,8 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
                    FAILED_UPLOAD=failed_upload, TAG_MOVED=str(tag_moved).lower(),
                    TAG_MOVED_ON_VERIFY=str(tag_moved_on_verify).lower(),
                    TAG_MOVED_ON_CATALOG=str(tag_moved_on_catalog).lower(),
-                   TEST_LATEST=latest, TEST_CATALOG_LATEST=catalog_latest)
+                   TEST_LATEST=latest, TEST_CATALOG_LATEST=catalog_latest,
+                   PUBLISH_MODE='--preflight' if preflight else '')
         return subprocess.run(['bash', '-c', boundary], env=env, cwd=self.root,
                               capture_output=True, text=True, timeout=20)
 
@@ -358,6 +385,17 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist"
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual({path.name for path in self.remote.iterdir()}, historical)
         self.assertFalse((self.root / 'published').exists())
+
+    def test_preflight_checks_payload_without_github_calls(self):
+        result = self.publish(preflight=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        (self.local / 'keenproxy-linux-arm64').write_text('different payload\n')
+        result = self.publish(preflight=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('keenproxy-linux-arm64: FAILED', result.stdout)
+        self.assertFalse((self.root / 'gh-called').exists())
+        self.assertEqual(list(self.remote.iterdir()), [])
 
     def test_moved_tag_blocks_upload(self):
         result = self.publish(tag_moved=True)

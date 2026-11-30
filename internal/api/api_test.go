@@ -241,8 +241,10 @@ func TestPanelAccessChangeRequiresToken(t *testing.T) {
 			if w.Code != tc.want {
 				t.Fatalf("PUT: %d %s", w.Code, w.Body)
 			}
-			if tc.want == http.StatusForbidden && !strings.Contains(w.Body.String(), "panel token required") {
-				t.Errorf("refusal does not explain the token requirement: %s", w.Body)
+			var refusal struct{ Error, Code string }
+			if tc.want == http.StatusForbidden && (json.Unmarshal(w.Body.Bytes(), &refusal) != nil ||
+				refusal.Code != "panel_token_required" || !strings.Contains(refusal.Error, "panel token required")) {
+				t.Errorf("refusal does not carry the token requirement code: %s", w.Body)
 			}
 			if committed := d.applied != nil; committed != (tc.want == http.StatusOK) {
 				t.Errorf("committed: %v", committed)

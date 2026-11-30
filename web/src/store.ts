@@ -58,6 +58,12 @@ const invalidDNSUpstreams = computed(() => state.config !== null && dnsUpstreams
 
 export const authed = ref<boolean | null>(null)
 
+// The daemon refused an Apply because it changes panel access without the token.
+// Other 403 responses, such as the address guard, cannot be fixed by a token.
+export function panelTokenRefusal(e: unknown): boolean {
+  return e instanceof ApiError && e.status === 403 && e.code === 'panel_token_required'
+}
+
 // Records whether the current session entered from a trusted network.
 export const session = reactive({ trusted: false, network: '', ip: '' })
 
@@ -228,7 +234,8 @@ export const store = {
   },
 
   // Advance the saved baseline on success, without overwriting edits made after send.
-  apply(): Promise<void> {
+  // oneShotToken authorizes only this write after a panel access refusal.
+  apply(oneShotToken?: string): Promise<void> {
     if (pendingApply) return pendingApply
     if (!state.config || state.applying) return Promise.resolve()
     if (invalidDNSUpstreams.value) return Promise.reject(new Error(t('settings.dnsUpstreamsRequired')))
@@ -244,8 +251,9 @@ export const store = {
     state.applying = true
     state.error = ''
     // Send the same snapshot we use to check for edits when the response arrives.
-    pendingApply = api.saveConfig(snapshot).then((result) => {
+    pendingApply = api.saveConfig(snapshot, oneShotToken).then((result) => {
       if (sessionAtApply !== draftSession) return
+      state.tokenRequired = false
       const cfg = normalize(result)
       const unchanged = JSON.stringify(state.config) === sent
       state.saved = JSON.stringify(cfg)
@@ -263,7 +271,8 @@ export const store = {
     }).catch((e) => {
       if (sessionAtApply === draftSession) {
         state.error = e instanceof ApiError && e.status === 409 ? t('settings.staleConfig') : (e as Error).message
-        state.tokenRequired = e instanceof ApiError && e.status === 403
+        // A token retry that fails for another reason keeps the prompt open.
+        state.tokenRequired = panelTokenRefusal(e) || oneShotToken !== undefined
       }
       throw e
     }).finally(() => {
@@ -274,12 +283,10 @@ export const store = {
     return pendingApply
   },
 
-  // Sign in after a panel access refusal and send the unchanged draft again.
-  // A rejected token leaves the draft and the prompt in place.
-  async signInAndApply(token: string): Promise<void> {
-    await api.login(token.trim())
-    state.tokenRequired = false
-    await this.apply()
+  // Send the unchanged draft again with a one-shot token after a panel access
+  // refusal. No session is created, so the next protected change asks again.
+  applyWithToken(token: string): Promise<void> {
+    return this.apply(token.trim())
   },
 
   // Close the token prompt; the draft stays for later Apply or Discard.

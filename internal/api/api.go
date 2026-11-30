@@ -363,7 +363,9 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if errors.Is(err, daemon.ErrPanelAccess) {
-			writeError(w, http.StatusForbidden, err.Error())
+			// The code lets the panel ask for the token only when it can help;
+			// other 403 responses, such as the address guard, cannot be fixed by it.
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error(), "code": "panel_token_required"})
 			return
 		}
 		if !errors.Is(err, daemon.ErrConfigNotSaved) {

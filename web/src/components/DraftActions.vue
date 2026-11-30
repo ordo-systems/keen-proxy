@@ -3,8 +3,7 @@ import { ref } from 'vue'
 import { NAlert, NButton, NInput, NModal, useMessage } from 'naive-ui'
 import { Check, Undo2 } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
-import { ApiError } from '../apiError'
-import { store } from '../store'
+import { panelTokenRefusal, store } from '../store'
 
 defineProps<{ settings?: boolean }>()
 const { t } = useI18n()
@@ -27,18 +26,20 @@ async function apply() {
   }
 }
 
-async function signInAndApply() {
+async function applyWithToken() {
   const credential = token.value.trim()
   if (!credential || signingIn.value) return
   token.value = ''
   tokenError.value = ''
   signingIn.value = true
   try {
-    await store.signInAndApply(credential)
+    await store.applyWithToken(credential)
     message.success(t('shell.applied'))
   } catch (error) {
-    if (error instanceof ApiError && error.status === 401) tokenError.value = t('shell.applyTokenRejected')
-    else if (!store.state.tokenRequired) failed(error)
+    if (!store.state.tokenRequired) failed(error)
+    else if (panelTokenRefusal(error)) tokenError.value = t('shell.applyTokenRejected')
+    // Keep the prompt open with the reason so the same draft can be retried.
+    else tokenError.value = t('shell.applyTokenFailed', { error: (error as Error).message.replaceAll(credential, '[redacted]') })
   } finally {
     signingIn.value = false
   }
@@ -74,7 +75,7 @@ function cancelToken() {
       style="width: min(420px, 94vw)"
       @update:show="value => { if (!value) cancelToken() }"
     >
-      <form class="token-form" @submit.prevent="signInAndApply">
+      <form class="token-form" @submit.prevent="applyWithToken">
         <p class="token-hint">{{ t('shell.applyTokenHint') }}</p>
         <NInput v-model:value="token" type="password" :placeholder="t('login.token')" :aria-label="t('login.token')" :disabled="signingIn" autofocus />
         <NAlert v-if="tokenError" type="error">{{ tokenError }}</NAlert>

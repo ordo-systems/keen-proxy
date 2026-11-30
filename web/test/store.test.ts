@@ -649,12 +649,20 @@ test('a successful Apply turns only the sent editor-only client into a configure
 })
 
 // Changing api settings without the token is refused when the daemon commits.
-const tokenRefusal = () => Response.json({ error: 'panel token required to change panel access settings' }, { status: 403 })
+const tokenRefusal = () => Response.json(
+  { error: 'panel token required to change panel access settings', code: 'panel_token_required' }, { status: 403 })
 
 function panelAccessDraft(): Config {
   const draft = store.state.config!
   draft.api.no_token_from = ['192.168.7.0/24']
   return draft
+}
+
+type Sent = { url: string; authorization?: string; credentials?: RequestCredentials; body?: string }
+
+function record(sent: Sent[], url: string, init?: RequestInit) {
+  const authorization = new Headers(init?.headers).get('Authorization') ?? undefined
+  sent.push({ url, authorization, credentials: init?.credentials, body: init?.body as string | undefined })
 }
 
 test('a panel access refusal asks for the token and cancelling keeps the draft', async (t) => {
@@ -675,48 +683,79 @@ test('a panel access refusal asks for the token and cancelling keeps the draft',
   assert.equal(requests.mock.callCount(), 1)
 })
 
-test('a rejected token keeps the prompt and the draft without resending it', async (t) => {
-  const requests: string[] = []
-  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
-    requests.push(`${init?.method} ${url}`)
-    return url === '/api/login' ? Response.json({ error: 'invalid token' }, { status: 401 }) : tokenRefusal()
-  })
-  const draft = panelAccessDraft()
-  await assert.rejects(store.apply())
-  await assert.rejects(store.signInAndApply('wrong'), { status: 401 })
-  assert.deepEqual(requests, ['PUT /api/config', 'POST /api/login'])
-  assert.equal(store.state.tokenRequired, true)
-  assert.strictEqual(store.state.config, draft)
-  assert.equal(store.dirty.value, true)
-})
-
-test('a valid token signs in and commits the same draft once', async (t) => {
-  const puts: string[] = []
-  let signedIn = false
+test('the token authorizes one retry of the same draft and is not remembered', async (t) => {
+  const sent: Sent[] = []
   t.mock.method(api, 'status', async () => status('2026-11-30T21:00:00Z'))
   t.mock.method(api, 'devices', async () => [])
   t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
-    if (url === '/api/login') {
-      assert.deepEqual(JSON.parse(init!.body as string), { token: 'secret' })
-      signedIn = true
-      return Response.json({ ok: true })
-    }
-    puts.push(init!.body as string)
-    return signedIn ? new Response(init!.body as string, { headers: { 'Content-Type': 'application/json' } }) : tokenRefusal()
+    record(sent, url, init)
+    if (new Headers(init?.headers).get('Authorization') !== 'Bearer secret') return tokenRefusal()
+    return new Response(init!.body as string, { headers: { 'Content-Type': 'application/json' } })
   })
   panelAccessDraft()
   await assert.rejects(store.apply())
-  await store.signInAndApply('  secret ')
-  assert.equal(puts.length, 2)
-  assert.equal(puts[1], puts[0])
+  await store.applyWithToken('  secret ')
+  assert.deepEqual(sent.map(s => s.url), ['/api/config', '/api/config'])
+  assert.equal(sent[1].body, sent[0].body)
+  assert.equal(sent[1].authorization, 'Bearer secret')
+  assert.equal(sent[1].credentials, 'omit')
   assert.equal(store.state.tokenRequired, false)
   assert.deepEqual(store.applied.value?.api.no_token_from, ['192.168.7.0/24'])
   assert.equal(store.dirty.value, false)
+
+  // No session was created: the next panel access change asks again.
+  store.state.config!.api.no_token_from = ['192.168.8.0/24']
+  await assert.rejects(store.apply(), { status: 403 })
+  assert.equal(sent[2].authorization, undefined)
+  assert.equal(store.state.tokenRequired, true)
 })
 
-test('other Apply failures do not ask for the token', async (t) => {
-  t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'invalid configuration' }, { status: 422 }))
+test('a rejected token keeps the prompt and the draft, and the next Apply asks again', async (t) => {
+  const sent: Sent[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    record(sent, url, init)
+    return tokenRefusal()
+  })
+  const draft = panelAccessDraft()
+  await assert.rejects(store.apply())
+  await assert.rejects(store.applyWithToken('wrong'), { code: 'panel_token_required' })
+  assert.equal(store.state.tokenRequired, true)
+  assert.strictEqual(store.state.config, draft)
+  assert.equal(store.dirty.value, true)
+
+  store.cancelTokenPrompt()
+  await assert.rejects(store.apply())
+  assert.deepEqual(sent.map(s => s.authorization), [undefined, 'Bearer wrong', undefined])
+  assert.equal(store.state.tokenRequired, true)
+})
+
+test('a failed token retry keeps the prompt and the draft without sending again', async (t) => {
+  const sent: Sent[] = []
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    record(sent, url, init)
+    if (sent.length === 1) return tokenRefusal()
+    throw new TypeError('Failed to fetch')
+  })
+  const draft = panelAccessDraft()
+  await assert.rejects(store.apply())
+  await assert.rejects(store.applyWithToken('secret'), { message: 'Failed to fetch' })
+  assert.equal(sent.length, 2)
+  assert.equal(store.state.tokenRequired, true)
+  assert.strictEqual(store.state.config, draft)
+  assert.equal(store.dirty.value, true)
+  assert.equal(store.state.applying, false)
+})
+
+test('other Apply failures, including other 403 responses, do not ask for the token', async (t) => {
+  const replies = [
+    new Response('access restricted to local networks\n', { status: 403 }),
+    Response.json({ error: 'invalid configuration' }, { status: 422 }),
+  ]
+  t.mock.method(globalThis, 'fetch', async () => replies.shift()!)
   panelAccessDraft()
+  await assert.rejects(store.apply(), { status: 403, message: 'HTTP 403' })
+  assert.equal(store.state.tokenRequired, false)
+  assert.equal(store.state.error, 'HTTP 403')
   await assert.rejects(store.apply(), { message: 'invalid configuration' })
   assert.equal(store.state.tokenRequired, false)
 })

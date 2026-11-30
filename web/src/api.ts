@@ -17,9 +17,10 @@ export function setUnauthorizedHandler(fn: () => void) {
 // Preserve status even when an older build or intermediary sends plain text.
 function httpError(status: number, text: string): ApiError {
   let detail: unknown
-  try { ({ error: detail } = JSON.parse(text)) } catch { /* Use the status below. */ }
+  let code: unknown
+  try { ({ error: detail, code } = JSON.parse(text)) } catch { /* Use the status below. */ }
   const message = typeof detail === 'string' && detail ? detail : `HTTP ${status}`
-  return new ApiError(status, message)
+  return new ApiError(status, message, typeof code === 'string' ? code : undefined)
 }
 
 type RequestOptions = { fileType?: string; oneShotToken?: string }
@@ -105,7 +106,8 @@ export const api = {
   saveUpdatePreferences: (prefs: UpdatePreferences) => request<UpdateStatus>('PUT', '/api/updates/preferences', prefs),
   installUpdate: (selection: UpdateSelection) => request<UpdateStatus>('POST', '/api/updates/install', selection),
   config: () => request<Config>('GET', '/api/config'),
-  saveConfig: (cfg: Config) => request<Config>('PUT', '/api/config', cfg),
+  // oneShotToken authorizes this write only; it never creates a session.
+  saveConfig: (cfg: Config, oneShotToken?: string) => request<Config>('PUT', '/api/config', cfg, { oneShotToken }),
   validateConfig: (cfg: Config) => request<{ ok: boolean }>('POST', '/api/config/validate', cfg),
   devices: () => request<Device[]>('GET', '/api/devices'),
   interfaces: () => request<RouterInterface[]>('GET', '/api/interfaces'),

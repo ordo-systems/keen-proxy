@@ -84,7 +84,7 @@ const en: Messages = {
   "presetActions": "Actions",
   "presetNewRoute": "Route for new rules",
   "presetPreviewAction": "Preview",
-  "presetPrefixes": "IP ranges (available when copied to a local preset)",
+  "presetPrefixes": "IP ranges",
   "presetLoading": "Loading presets…",
   "presetNoMatches": "No matching presets.",
   "enabled": "Enabled",

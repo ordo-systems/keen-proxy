@@ -504,12 +504,15 @@ ip -n client79 addr add 198.18.79.10/24 dev eth0
 ip route add 192.0.2.128/25 dev veth-w src 198.51.100.1
 ip -n wan addr add 192.0.2.130/32 dev eth0
 ip netns exec wan python3 -u - <<'PY' >/tmp/multi-lan-udp.log 2>&1 &
-import socket
+import select, socket
 
-with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-    s.bind(("198.51.100.3", 3978))
-    print("ready")
-    while True:
+sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+for s, host in zip(sockets, ("198.51.100.3", "198.51.100.4")):
+    s.bind((host, 3978))
+print("ready")
+while True:
+    readable, _, _ = select.select(sockets, [], [])
+    for s in readable:
         data, peer = s.recvfrom(1024)
         s.sendto(data + b" " + peer[0].encode(), peer)
 PY
@@ -677,6 +680,28 @@ api_get config | python3 -c 'import json,sys; c=json.load(sys.stdin); del c["lan
 	multi_lan_apply 'remove additional ingress'
 probe_lan client78 192.168.78.10 198.51.100.2 192.168.78.10 22340
 probe_lan client   192.168.77.10 0.0.0.0      198.51.100.1 22350
+
+# Exercise the compiled group format with a synthetic media /32. The catalog
+# preview is covered separately by the API test. Neither address uses DNS.
+api_get config | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+c["groups"] = [{"name": "Media", "target": "ss", "entries": ["198.51.100.3/32"]}]
+print(json.dumps(c))
+' | multi_lan_apply 'apply exact media prefix'
+ip netns exec client python3 - <<'PY' || fail "exact UDP media prefix did not select only the tunnel destination"
+import socket
+
+for dst, peer in (("198.51.100.3", "198.51.100.2"), ("198.51.100.4", "198.51.100.1")):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(3)
+        s.connect((dst, 3978))
+        s.sendall(b"media-prefix")
+        reply = s.recv(1024)
+        assert reply == b"media-prefix " + peer.encode(), (dst, reply)
+PY
+ok "TPROXY sends raw UDP for exactly the selected /32 through the tunnel without DNS"
+
 multi_lan_apply 'restore baseline' </tmp/multi-lan-baseline.json
 kill "$UDP_PID"
 wait "$UDP_PID" || true

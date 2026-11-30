@@ -9,7 +9,7 @@ import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type Dia
 // Only synthetic examples are bundled; the demo never imports runtime configuration.
 export const catalog: Catalog = {
   presets: [
-    { id: 'sample-work', name: 'Example work sites', category: 'Other', domains: ['work.example.com', 'meet.example.com'], prefixes: [], description: 'Synthetic domains for exploring the preset preview.' },
+    { id: 'sample-work', name: 'Example work sites', category: 'Other', domains: ['work.example.com', 'meet.example.com'], prefixes: ['192.0.2.20/32'], description: 'Synthetic domains and an IP prefix for exploring the preset preview.' },
   ],
   dns: dnsProfiles,
   filters: [{ id: 'sample-ads', name: 'Example advertising list', category: 'Other', url: 'https://lists.example.com/ads.txt', enabled: true, auto_update: false, source: 'Synthetic demo data', license: 'GPL-3.0-only' }],
@@ -298,11 +298,12 @@ function preview(config: Config, id: string, target: string, index?: number) {
   draft.groups ??= []
   const previous = index === undefined ? undefined : draft.groups[index]
   const old = previous?.entries ?? []
+  const entries = [...preset.domains, ...(preset.prefixes ?? [])].sort()
   const group = retainPresetActivation(previous, {
     name: preset.name,
     target,
-    entries: [...preset.domains],
-    preset: { id, version: 'demo', base: [...preset.domains], auto_update: false },
+    entries,
+    preset: { id, version: 'demo', base: entries.slice(), auto_update: false },
   })
   if (index === undefined) draft.groups.push(group)
   else draft.groups[index] = group

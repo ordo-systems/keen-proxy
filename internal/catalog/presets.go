@@ -62,28 +62,33 @@ type Diff struct {
 	Removed []string `json:"removed"`
 }
 
-func normalized(entries []string) map[string]bool {
+func normalized(lists ...[]string) map[string]bool {
 	m := map[string]bool{}
-	for _, s := range entries {
-		e, err := model.ParseEntry(s)
-		if err == nil {
-			m[e.String()] = true
+	for _, entries := range lists {
+		for _, s := range entries {
+			e, err := model.ParseEntry(s)
+			if err == nil {
+				m[e.String()] = true
+			}
 		}
 	}
 	return m
 }
 
-// suffixParents visits proper DNS-label ancestors, not arbitrary string suffixes.
-func suffixParents(domain string, visit func(string) bool) bool {
+// suffixParents visits proper DNS-label ancestors of a canonical entry.
+func suffixParents(entry string, visit func(string) bool) bool {
+	if strings.ContainsRune(entry, '/') {
+		return false // CIDR exclusions are exact.
+	}
 	for {
-		_, parent, ok := strings.Cut(domain, ".")
+		_, parent, ok := strings.Cut(entry, ".")
 		if !ok {
 			return false
 		}
 		if visit(parent) {
 			return true
 		}
-		domain = parent
+		entry = parent
 	}
 }
 
@@ -97,9 +102,9 @@ func Update(g model.Group, p Preset) (model.Group, Diff) {
 		base = normalized(g.Preset.Base)
 		auto = g.Preset.AutoUpdate
 	}
-	next := normalized(p.Domains)
+	next := normalized(p.Domains, p.Prefixes)
 	// Deleted baseline entries are persistent user exclusions. Keep their history
-	// in Base even if a later catalog revision temporarily removes the domain.
+	// in Base even if a later catalog revision temporarily removes the entry.
 	excluded := map[string]bool{}
 	for s := range base {
 		if !current[s] && !off[s] {
@@ -112,12 +117,10 @@ func Update(g model.Group, p Preset) (model.Group, Diff) {
 	if len(excluded) != 0 || len(off) != 0 {
 		parentOfExcluded := make(map[string]bool)
 		addParents := func(s string) {
-			if e, err := model.ParseEntry(s); err == nil && e.Kind == model.EntryDomain {
-				suffixParents(s, func(parent string) bool {
-					parentOfExcluded[parent] = true
-					return false
-				})
-			}
+			suffixParents(s, func(parent string) bool {
+				parentOfExcluded[parent] = true
+				return false
+			})
 		}
 		for s := range excluded {
 			addParents(s)

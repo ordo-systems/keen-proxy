@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onUnmounted, ref, watch } from 'vue'
-import { NModal, NCard, NTabs, NTabPane, NInput, NButton, NForm, NFormItem, NAlert, NSpace, useMessage } from 'naive-ui'
+import { NModal, NCard, NTabs, NTabPane, NInput, NButton, NForm, NFormItem, NSelect, NAlert, NSpace, useMessage, type SelectOption } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { api } from '../api'
 import { store } from '../store'
-import type { Config, Connection, LinkPreview, RouterInterface } from '../types'
+import type { Connection, LinkPreview, RouterInterface } from '../types'
 import { slugify, wireGuardToConf } from '../wgconf'
-import { connectionErrorKey, DRAFT_CHANGED, editedConnection, importConnections, manualConnection } from '../connectionDraft'
+import { connectionErrorKey, DRAFT_CHANGED, detourChoices, detourSourceError, editedConnection, importConnections, manualConnection, parseEditedRawProfile, stageConnectionEdit } from '../connectionDraft'
 import { boundRouterInterface, canUseRouterVPN, editRouterInterface } from '../routerInterface'
 import RouterInterfaceSelect from './RouterInterfaceSelect.vue'
 
@@ -29,13 +29,37 @@ const preview = ref<LinkPreview | null>(null)
 const previewError = ref('')
 const error = ref('')
 const revealed = ref(false)
-const fallback = ref<string | null>(null)
+const detour = ref('')
 const isEdit = computed(() => !!props.edit)
 const configuredDevice = computed(() => props.edit && boundRouterInterface(props.edit))
 const routerDevice = ref<string | null>(null)
 const routerInventory = ref<RouterInterface[] | null>(null)
 const canUseRouterDevice = computed(() => !configuredDevice.value ||
   canUseRouterVPN(routerInventory.value, routerDevice.value, configuredDevice.value, store.state.config?.lan))
+
+const canEditDetour = computed(() => {
+  if (configuredDevice.value || (tab.value !== 'link' && tab.value !== 'singbox')) return false
+  try {
+    return !detourSourceError(build())
+  } catch {
+    return false
+  }
+})
+const detourOptions = computed(() => {
+  const list = store.state.config?.connections ?? []
+  const options: SelectOption[] = detourChoices(list, id.value.trim(), props.edit?.detour)
+    .filter((c) => canEditDetour.value || c.id === detour.value)
+    .map((c) => ({
+      value: c.id,
+      label: c.disabled ? t('groups.disabledChoice', { name: c.name || c.id }) : (c.name || c.id),
+    }))
+  // Keep the current value visible after an incompatible edit or a change to the draft.
+  if (detour.value && !options.some((option) => option.value === detour.value)) {
+    const name = list.find((c) => c.id === detour.value)?.name || detour.value
+    options.push({ value: detour.value, label: t('dialog.detourUnavailable', { name }), disabled: true })
+  }
+  return [{ value: '', label: t('dialog.detourNone') }, ...options]
+})
 
 let saveGeneration = 0
 let committed = false
@@ -56,7 +80,7 @@ watch(() => props.show, (open) => {
   name.value = c?.name ?? ''
   id.value = c?.id ?? ''
   idTouched.value = !!c
-  fallback.value = c?.fallback ?? null
+  detour.value = c?.detour ?? ''
   link.value = c?.link ?? ''
   wgText.value = c?.wireguard ? wireGuardToConf(c.wireguard) : ''
   awgText.value = c?.amneziawg ?? ''
@@ -90,8 +114,7 @@ async function checkLink() {
 
 function build(): Connection {
   if (props.edit && configuredDevice.value) return editRouterInterface(props.edit, name.value, routerDevice.value)
-  const base: Pick<Connection, 'id' | 'name' | 'fallback'> = { id: id.value.trim(), name: name.value.trim() || id.value.trim() }
-  if (fallback.value) base.fallback = fallback.value
+  const base = { id: id.value.trim(), name: name.value.trim() || id.value.trim() }
   if (tab.value === 'link') {
     const l = link.value.trim()
     return { ...base, type: 'link', link: l }
@@ -100,12 +123,11 @@ function build(): Connection {
     return { ...manualConnection({ protocol: 'amneziawg', id: base.id, name: base.name, amneziawg: awgText.value }), ...base }
   if (tab.value === 'wireguard')
     return { ...importConnections(wgText.value, 'profile.conf')[0]!, ...base }
-  const obj = JSON.parse(sbText.value || '{}')
-  if (obj.outbound) return { ...base, type: 'singbox', outbound: obj.outbound }
-  if (obj.endpoint) return { ...base, type: 'singbox', endpoint: obj.endpoint }
-  // Infer endpoint versus outbound for an unwrapped raw profile.
-  const endpointTypes = ['wireguard', 'tailscale', 'openvpn', 'openconnect']
-  return endpointTypes.includes(obj.type) ? { ...base, type: 'singbox', endpoint: obj } : { ...base, type: 'singbox', outbound: obj }
+  return { ...base, type: 'singbox', ...parseEditedRawProfile(sbText.value) }
+}
+
+function formValues() {
+  return [id.value, name.value, tab.value, link.value, wgText.value, awgText.value, sbText.value, routerDevice.value, detour.value]
 }
 
 // Validate a copied draft before replacing or appending the profile. Apply stays separate.
@@ -116,15 +138,9 @@ async function save() {
   const generation = ++saveGeneration
   const edit = props.edit
   const config = store.state.config
-  // Auto-detected AWG is parsed from wgText; compare that input after validation.
-  const text = awgText.value
-  const wgSnap = wgText.value
-  const idSnap = id.value
-  const nameSnap = name.value
-  const tabSnap = tab.value
-  const deviceSnap = routerDevice.value
+  const form = formValues()
   try {
-    const conn = editedConnection(edit, build())
+    const conn = editedConnection(edit, build(), detour.value)
     if (tab.value === 'amneziawg' && awgText.value.trim().startsWith('vpn://')) {
       error.value = t('ui.awgWizardOnly')
       return
@@ -143,47 +159,20 @@ async function save() {
       error.value = t('dialog.errDup', { id: conn.id })
       return
     }
-    if (conn.type === 'amneziawg' || configuredDevice.value) {
-      const cfg = JSON.parse(JSON.stringify(config)) as Config
-      const index = edit ? list.indexOf(edit) : -1
-      cfg.connections ??= []
-      if (edit && index < 0) throw new Error(DRAFT_CHANGED)
-      if (index >= 0) cfg.connections.splice(index, 1, conn)
-      else cfg.connections.push(conn)
-      if (edit && edit.id !== conn.id) renameTarget(edit.id, conn.id, cfg)
-      await api.validateConfig(cfg)
-      if (
-        generation !== saveGeneration || !props.show || props.edit !== edit ||
-        store.state.config !== config || awgText.value !== text || wgText.value !== wgSnap ||
-        id.value !== idSnap || name.value !== nameSnap || tab.value !== tabSnap ||
-        routerDevice.value !== deviceSnap || !canUseRouterDevice.value
-      ) throw new Error(DRAFT_CHANGED)
-    }
-    if (store.state.config !== config || !props.show || props.edit !== edit) throw new Error(DRAFT_CHANGED)
-    const live = config.connections ?? []
-    if (edit) {
-      const i = live.indexOf(edit)
-      if (i < 0) throw new Error(DRAFT_CHANGED)
-      if (edit.id !== conn.id) renameTarget(edit.id, conn.id)
-      live.splice(i, 1, conn)
-    } else live.push(conn)
+    await stageConnectionEdit(config, edit, conn, api.validateConfig, () =>
+      generation === saveGeneration && props.show && props.edit === edit &&
+      store.state.config === config && canUseRouterDevice.value &&
+      formValues().every((value, i) => value === form[i]),
+    )
+    if (!props.show || generation !== saveGeneration) return
     committed = true
     message.info(t('dialog.added'))
     emit('update:show', false)
   } catch (e) {
-    if (props.show && generation === saveGeneration) error.value = t(connectionErrorKey(e))
+    if (props.show && generation === saveGeneration && props.edit === edit) error.value = t(connectionErrorKey(e))
   } finally {
     busy.value = false
   }
-}
-
-// Rewrite routing, fallback, and DNS references within the shared draft.
-function renameTarget(from: string, to: string, cfg = store.state.config!) {
-  for (const g of cfg.groups ?? []) if (g.target === from) g.target = to
-  for (const n of cfg.networks ?? []) if (n.target === from) n.target = to
-  for (const c of cfg.clients ?? []) if (c.target === from) c.target = to
-  for (const c of cfg.connections ?? []) if (c.fallback === from) c.fallback = to
-  if (cfg.dns.connection === from) cfg.dns.connection = to
 }
 </script>
 
@@ -267,6 +256,13 @@ function renameTarget(from: string, to: string, cfg = store.state.config!) {
           <div class="hint">{{ t('dialog.sbHint') }}</div>
         </NTabPane>
       </NTabs>
+
+      <NForm v-if="canEditDetour || detour" label-placement="top" style="margin-top: 12px">
+        <NFormItem :label="t('dialog.detour')">
+          <NSelect v-model:value="detour" :options="detourOptions" :disabled="busy" :aria-label="t('dialog.detour')" />
+          <template #feedback>{{ t('dialog.detourHint') }}</template>
+        </NFormItem>
+      </NForm>
 
       <NAlert v-if="error" type="error" :show-icon="false" style="margin-top: 12px">{{ error }}</NAlert>
       <template #footer>

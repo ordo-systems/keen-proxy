@@ -52,6 +52,47 @@ func TestDemoDNSDisabledPolicy(t *testing.T) {
 	}
 }
 
+func TestDemoDNSDisabledDetourCarrier(t *testing.T) {
+	cfg := &model.Config{Connections: []model.Connection{
+		{ID: "vless", Type: model.ConnLink, Link: "vless://11111111-2222-3333-4444-555555555555@192.0.2.44:443", Detour: "carrier"},
+		{ID: "carrier", Type: model.ConnAmneziaWG, Disabled: true, Fallback: model.TargetDirect, AmneziaWG: `[Interface]
+PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Address = 10.13.77.2/32
+Jc = 0
+[Peer]
+PublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
+Endpoint = 192.0.2.7:51820
+`},
+		{ID: "reserve", Type: model.ConnLink, Link: "socks5://203.0.113.2:1080"},
+	}}
+	cfg.Defaults()
+	cfg.DNS.Route, cfg.DNS.Connection, cfg.DNS.Failure = "connection", "vless", "strict"
+	cfg.DNS.Upstreams = []string{"https://1.1.1.1/dns-query"}
+	d := &Demo{cfg: cfg, started: time.Now()}
+	ctx := context.Background()
+	check, err := d.CheckDNS(ctx, cfg)
+	if err != nil || check.Route != "unavailable" || check.RCode != dns.RcodeServerFailure {
+		t.Fatalf("strict demo DNS with disabled AWG: %+v %v", check, err)
+	}
+	if report, err := d.DiagnosticChecks(ctx, "vless"); !errors.Is(err, daemon.ErrDiagnosticConnection) || len(report.Results) != 0 {
+		t.Fatalf("detoured diagnostics: %+v %v", report, err)
+	}
+	for _, outbound := range d.Stats(true).Outbounds {
+		if outbound.Tag == "vless" && (outbound.Down != 0 || outbound.Up != 0 || outbound.Active != 0) {
+			t.Fatal("demo generated traffic through an unavailable detour")
+		}
+	}
+	cfg.Connections[0].Fallback = "reserve"
+	check, err = d.CheckDNS(ctx, cfg)
+	if err != nil || check.RCode != dns.RcodeSuccess {
+		t.Fatalf("strict demo DNS through VLESS fallback: %+v %v", check, err)
+	}
+	st := d.Status(ctx)
+	if st.Health["vless"].OK || st.Failover["vless"].Active != "reserve" {
+		t.Fatalf("detoured demo status: %+v", st)
+	}
+}
+
 func TestDNSCheckAcceptsAppliedRawProfile(t *testing.T) {
 	cfg := &model.Config{Connections: []model.Connection{{
 		ID: "dns-tunnel", Type: model.ConnSingBox,

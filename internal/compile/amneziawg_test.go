@@ -3,6 +3,8 @@ package compile
 import (
 	"context"
 	"encoding/json"
+	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -100,5 +102,128 @@ func TestAmneziaWGCompilerCollectsHostnameAndIPv4(t *testing.T) {
 		if host == "203.0.113.9" && (len(out.servers) != 1 || out.servers[0].String() != host) {
 			t.Fatal("IPv4 bypass not collected")
 		}
+	}
+}
+
+func TestConnectionDetourCompilation(t *testing.T) {
+	const uuid = "11111111-2222-4444-8888-555555555555"
+	const carrierHost, linkHost, rawHost, legacyHost = "203.0.113.80", "198.51.100.80", "198.51.100.81", "192.0.2.80"
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+		extra    bool // another selector already requires block
+	}{
+		{name: "active carrier"},
+		{name: "disabled carrier", disabled: true},
+		{name: "shared block", disabled: true, extra: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &model.Config{Connections: []model.Connection{
+				{ID: "edge-link", Type: model.ConnLink, Link: "vless://" + uuid + "@" + linkHost + ":443?security=tls&sni=edge.example", Detour: "carrier", Fallback: model.TargetDirect},
+				{ID: "edge-raw", Type: model.ConnSingBox, Detour: "carrier", Outbound: obj{
+					"type": "vless", "server": rawHost, "server_port": 443, "uuid": uuid,
+					"tls": obj{"enabled": true, "server_name": "edge.example"},
+				}},
+				{ID: "carrier", Type: model.ConnAmneziaWG, Disabled: tc.disabled, Fallback: model.TargetDirect,
+					AmneziaWG: strings.Replace(compileAWGProfile, "[2001:db8::1]", carrierHost, 1)},
+				{ID: "raw-relay", Type: model.ConnSingBox, Outbound: obj{
+					"type": "vless", "server": legacyHost, "server_port": 443, "uuid": uuid, "detour": "carrier",
+				}},
+			}}
+			if tc.extra {
+				cfg.Subscriptions = []model.Subscription{{ID: "offline-feed", Mode: model.SubscriptionAuto, URL: "https://example.com/feed", Disabled: true}}
+				cfg.Connections = append(cfg.Connections, model.Connection{ID: "offline", Type: model.ConnLink, Link: "socks5://192.0.2.1:1080", Subscription: "offline-feed"})
+			}
+			cfg.Defaults()
+			if err := cfg.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			out, err := Compile(Input{Config: cfg})
+			if err != nil {
+				t.Fatal(err)
+			}
+			validation, err := ConnectionValidationConfig(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantTag, wantBlock, wantEndpoints := "carrier", 0, 1
+			if tc.disabled {
+				wantTag, wantBlock, wantEndpoints = model.TargetBlock, 1, 0
+			}
+			check := func(raw []byte) obj {
+				t.Helper()
+				var doc obj
+				if err := json.Unmarshal(raw, &doc); err != nil {
+					t.Fatal(err)
+				}
+				for _, id := range []string{"edge-link", "edge-raw"} {
+					child := outboundByTag(t, doc, id)
+					if child["detour"] != wantTag || child["tls"].(obj)["server_name"] != "edge.example" {
+						t.Fatalf("%s: detour or TLS server_name changed: %v", id, child)
+					}
+				}
+				if relay := outboundByTag(t, doc, "raw-relay"); relay["detour"] != "carrier" {
+					t.Fatalf("legacy raw relay changed: %v", relay)
+				}
+				if tc.extra {
+					if sub := outboundByTag(t, doc, "subscription-offline-feed"); sub["default"] != model.TargetBlock {
+						t.Fatalf("disabled subscription selector changed: %v", sub)
+					}
+					if relay := outboundByTag(t, doc, "offline"); !slices.Equal(relay["outbounds"].([]any), []any{"failover-offline"}) {
+						t.Fatalf("disabled subscription member relay changed: %v", relay)
+					}
+				}
+				count := 0
+				for _, value := range doc["outbounds"].([]any) {
+					if ob := value.(obj); ob["tag"] == model.TargetBlock {
+						if ob["type"] != "block" {
+							t.Fatalf("unexpected block tag: %v", ob)
+						}
+						count++
+					}
+				}
+				if count != wantBlock {
+					t.Fatalf("block outbounds = %d, want %d", count, wantBlock)
+				}
+				endpoints, _ := doc["endpoints"].([]any)
+				if len(endpoints) != wantEndpoints || len(endpoints) != 0 &&
+					(endpoints[0].(obj)["tag"] != "carrier" || endpoints[0].(obj)["type"] != "wireguard") {
+					t.Fatalf("unexpected endpoints: %v", endpoints)
+				}
+				if tc.disabled {
+					if relay := outboundByTag(t, doc, "carrier"); !slices.Equal(relay["outbounds"].([]any), []any{"failover-carrier"}) {
+						t.Fatalf("legacy disabled relay changed: %v", relay)
+					}
+					if carrier := outboundByTag(t, doc, "failover-carrier"); carrier["default"] != model.TargetDirect {
+						t.Fatalf("AWG fallback changed: %v", carrier)
+					}
+				}
+				return doc
+			}
+			doc := check(out.SingBox)
+			check(validation)
+			if tc.disabled {
+				// No native AWG constructor is needed for this dependency check.
+				if err := engine.Validate(t.Context(), validation); err != nil {
+					t.Fatalf("engine rejected connection validation config: %v", err)
+				}
+			}
+			for id, host := range map[string]string{"edge-link": linkHost, "edge-raw": rawHost, "raw-relay": legacyHost, "carrier": carrierHost} {
+				wantBypass := id == "raw-relay" || id == "carrier" && !tc.disabled
+				wantHost := host
+				if id == "carrier" && tc.disabled {
+					wantHost = ""
+				}
+				if slices.Contains(out.Plan.Bypass, netip.PrefixFrom(netip.MustParseAddr(host), 32)) != wantBypass || out.ServerHosts[id] != wantHost {
+					t.Fatalf("%s: unexpected bypass or server inventory: %v, %v", id, out.Plan.Bypass, out.ServerHosts)
+				}
+			}
+			if child := outboundByTag(t, doc, "failover-edge-link"); !slices.Equal(child["outbounds"].([]any), []any{"edge-link", model.TargetDirect}) {
+				t.Fatalf("VLESS fallback changed: %v", child)
+			}
+			if _, mutated := cfg.Connections[1].Outbound["detour"]; mutated {
+				t.Fatal("compiler modified the source raw profile")
+			}
+		})
 	}
 }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Let standalone VLESS profiles connect through an existing AmneziaWG tunnel without silently dialing the VLESS server directly if the tunnel is unavailable.
+- Reduce CPU work when rebuilding DNS fallback routing sets for large domain lists.
 - Keep both Whitelist sections visible and place each add button beside the rules it creates.
 - Give slow Entware routers up to 90 seconds to report startup readiness and log phase timings to diagnose slow or interrupted starts.
 - Hide exact sing-box remote QUIC stream cancellations with code zero by default in the System journal view. The checkbox restores them; stored records and exports are unchanged.

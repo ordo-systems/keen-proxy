@@ -285,6 +285,18 @@ test('disabled connection notices follow a live fallback without trusting stale 
   assert.equal(activeExit(config, 'direct', 'c'), 'direct')
 })
 
+test('a live failover observation remains authoritative while a detoured profile is still selected', () => {
+  const config = {
+    connections: [
+      { id: 'off', type: 'link', disabled: true, fallback: 'vless' },
+      { id: 'vless', type: 'link', detour: 'carrier', fallback: 'direct' },
+      { id: 'carrier', type: 'amneziawg', disabled: true },
+    ],
+  } as Config
+  assert.equal(activeExit(config, 'off', 'vless'), 'vless')
+  assert.equal(activeExit(config, 'off', 'direct'), 'direct')
+})
+
 test('global country blocks override earlier explicit routing groups until switched off', () => {
   const config = {
     groups: [

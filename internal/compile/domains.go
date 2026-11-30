@@ -68,25 +68,45 @@ func (m *DomainMatcher) Match(name string) bool {
 func MatchesDomain(c *model.Config, name string) bool { return NewDomainMatcher(c).Match(name) }
 
 // DNSRuleSets builds deterministic IPv4 fallback sets for enabled entry groups.
-// The caller must supply only fresh cache addresses; empty sets match nothing.
+// Records must contain fresh cache addresses indexed by normalized DNS names.
+// Empty sets match nothing.
 func DNSRuleSets(c *model.Config, records map[string][]string) map[string][]byte {
-	out := map[string][]byte{}
-	for _, g := range c.Groups {
-		if g.Disabled {
-			continue
+	groupIndex := make([]int, 0, len(c.Groups))
+	for gi, g := range c.Groups {
+		if !g.Disabled && !g.IsGeo() {
+			groupIndex = append(groupIndex, gi)
 		}
-		if g.IsGeo() {
-			continue
-		}
-		seen := map[string]bool{}
-		cidrs := []string{}
-		for raw := range g.ActiveEntries() {
-			e, err := model.ParseEntry(raw)
-			if err != nil || e.Kind != model.EntryDomain {
-				continue
+	}
+	cidrs := make([][]string, len(groupIndex))
+	if len(records) > 0 {
+		roots := map[string][]int{}
+		for i, gi := range groupIndex {
+			for raw := range c.Groups[gi].ActiveEntries() {
+				e, err := model.ParseEntry(raw)
+				if err == nil && e.Kind == model.EntryDomain {
+					roots[e.Domain] = append(roots[e.Domain], i)
+				}
 			}
+		}
+		if len(roots) > 0 {
+			seen := make([]map[[4]byte]bool, len(groupIndex))
+			matched := make([]bool, len(groupIndex))
+			hits := make([]int, 0, len(groupIndex))
 			for name, ips := range records {
-				if name != e.Domain && !strings.HasSuffix(name, "."+e.Domain) {
+				for suffix := name; ; {
+					for _, i := range roots[suffix] {
+						if !matched[i] {
+							matched[i] = true
+							hits = append(hits, i)
+						}
+					}
+					_, rest, ok := strings.Cut(suffix, ".")
+					if !ok {
+						break
+					}
+					suffix = rest
+				}
+				if len(hits) == 0 {
 					continue
 				}
 				for _, ip := range ips {
@@ -94,19 +114,39 @@ func DNSRuleSets(c *model.Config, records map[string][]string) map[string][]byte
 					if err != nil || !a.Is4() {
 						continue
 					}
-					p := netip.PrefixFrom(a, 32).String()
-					if !seen[p] {
-						seen[p] = true
-						cidrs = append(cidrs, p)
+					key := a.As4()
+					var prefix string
+					for _, i := range hits {
+						m := seen[i]
+						if m == nil {
+							m = map[[4]byte]bool{}
+							seen[i] = m
+						}
+						if m[key] {
+							continue
+						}
+						m[key] = true
+						if prefix == "" {
+							prefix = netip.PrefixFrom(a, 32).String()
+						}
+						cidrs[i] = append(cidrs[i], prefix)
 					}
 				}
+				for _, i := range hits {
+					matched[i] = false
+				}
+				hits = hits[:0]
 			}
 		}
-		sort.Strings(cidrs)
-		if len(cidrs) == 0 {
-			cidrs = []string{noSource}
+	}
+	out := make(map[string][]byte, len(groupIndex))
+	for i, gi := range groupIndex {
+		p := cidrs[i]
+		sort.Strings(p)
+		if len(p) == 0 {
+			p = []string{noSource}
 		}
-		out[DomainTag(g)+".json"], _ = json.Marshal(obj{"version": 3, "rules": []obj{{"ip_cidr": cidrs}}})
+		out[DomainTag(c.Groups[gi])+".json"], _ = json.Marshal(obj{"version": 3, "rules": []obj{{"ip_cidr": p}}})
 	}
 	return out
 }

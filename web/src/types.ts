@@ -37,6 +37,8 @@ export interface Connection {
   link?: string
   outbound?: Record<string, unknown>
   endpoint?: Record<string, unknown>
+  // Standalone AmneziaWG connection ID used to reach a VLESS server, not a fallback.
+  detour?: string
   // Immediate fallback: another connection ID or direct.
   fallback?: string
   // Owner subscription ID; member connections are managed on the Subscriptions screen.

@@ -80,6 +80,15 @@
 - Keep public local `build`, `build-router`, and `build-router-lite` gated by both memory checks, including under parallel make. Tagged release assets run stress and comparison as separate steps, then `make -o memory-stress -o memory-regression` with the public router targets only after those steps succeed in the same job. The accepted `e6a1a1d` reference, thresholds, sample counts, 320 MiB soft budget, 384 MiB ceiling, and pre-AWG recovery boundary are unchanged.
 - Document the separate repository-rules change required to preserve **Tests and builds** and **Network integration** and to add the three new check names. The former combined check **Memory regression and builds** was not a required status, and this change does not update branch protection.
 
+## [0.12.2](https://github.com/ordo-systems/keen-proxy/compare/v0.12.1...v0.12.2) (2026-11-30)
+
+
+### Bug Fixes
+
+* **dns:** retry collisions on ephemeral listener ports ([#92](https://github.com/ordo-systems/keen-proxy/issues/92)) ([54759a4](https://github.com/ordo-systems/keen-proxy/commit/54759a41065a388d0f81b9b3a47c61745fea882b))
+* **entware:** allow slow startup and log phase timings ([#93](https://github.com/ordo-systems/keen-proxy/issues/93)) ([cf58750](https://github.com/ordo-systems/keen-proxy/commit/cf58750506df686a76754c194a7da56dce8a86dc))
+* **rules:** place add buttons in their sections ([#91](https://github.com/ordo-systems/keen-proxy/issues/91)) ([6d9dec8](https://github.com/ordo-systems/keen-proxy/commit/6d9dec803bfbc48d78af7907de2a84311af2c712)), closes [#78](https://github.com/ordo-systems/keen-proxy/issues/78)
+
 ## [0.12.1](https://github.com/ordo-systems/keen-proxy/compare/v0.12.0...v0.12.1) (2026-11-30)
 
 

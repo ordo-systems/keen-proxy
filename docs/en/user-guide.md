@@ -1,10 +1,10 @@
 # User guide
 
-These screenshots show the same Vue screens shipped by KeenProxy, running in the independent browser demo. Addresses, counters, profiles, and results are synthetic. The guide covers the implemented interface, rather than promising every feature shown in historical mockups.
+This guide covers [KeenProxy v0.13.0](https://github.com/ordo-systems/keen-proxy/releases/tag/v0.13.0). The screenshots are from the [browser demo](browser-demo.md), which runs the same Vue screens with synthetic profiles, addresses, counters, and results. Use the router panel to test real traffic.
 
 ## Access the panel
 
-After a successful installation or command-line update, the installer prints the panel URL. Open it from your LAN. To display the current login token, run this command in the router's Entware shell:
+After a successful installation or command-line update, the installer prints the panel URL if it can determine it. Open it from your LAN. If the panel asks you to sign in, display the current token in the router shell:
 
 ```sh
 keenproxy --key
@@ -12,18 +12,18 @@ keenproxy --key
 
 Paste the token into the sign-in form. Treat it as a password: do not include it in screenshots, support reports or shared terminal output. The installer does not print the token automatically.
 
-You can display the URL again with `keenproxy --url`. Both commands read the existing configuration without starting the daemon or changing its settings. `--key` reads the configured `api.token_file`; it does not create or rotate a missing token. For a non-default configuration:
+You can display the URL again with `keenproxy --url`. Both commands read the existing configuration without starting the daemon or changing its settings. `--key` reads the configured `api.token_file`; it does not create or rotate a missing token. The commands default to the Entware configuration path. On native OpenWrt, pass `--config /etc/keenproxy/config.yaml`. For any other configuration, pass its path:
 
 ```sh
 keenproxy --key --config /path/to/config.yaml
 keenproxy --url --config /path/to/config.yaml
 ```
 
-The URL follows `api.listen`; wildcard listeners use an address from the configured LAN interface. If that interface has no usable address, no address is guessed. A loopback listener remains accessible only from the router or through a suitable SSH tunnel. See [installation and updates](getting-started.md#install-or-update-from-github).
+The URL follows `api.listen`; wildcard listeners use an address from the primary LAN interface. If that interface has no usable address, no address is guessed. A loopback listener remains accessible only from the router or through a suitable SSH tunnel. See [Entware installation and updates](getting-started.md#install-or-update-from-github), [native OpenWrt installation](getting-started.md#native-openwrt-installation), and [panel access settings](#panel-access-settings).
 
 ## 1. Read the overview
 
-Open **Overview** to see connection health, recent traffic, and the router's CPU and memory usage. The first resource row covers the whole router. The **KeenProxy** row shows its share of total router CPU time and its resident memory (RSS). This includes embedded sing-box. An external TrustTunnel client is measured by the router totals. When a new release is available, follow its notice to **Settings**. Traffic graphs describe observed activity and cannot establish whether traffic leaks.
+Open **Overview** to see connection health, recent traffic, and CPU and memory usage. The first resource row covers the whole router. The **KeenProxy** row shows its share of total router CPU time and its resident memory (RSS), including embedded sing-box and native TrustTunnel. Health indicators come from periodic HTTP checks, not ICMP ping. When a new release is available, follow its notice to **Settings**. Traffic graphs show observed activity; they cannot establish whether traffic leaks.
 
 On Keenetic, the Overview warns when a module needed for the saved TPROXY mode or managed updates is present in the firmware but not registered. Choose **Open diagnostics** to see the module status and [recovery steps](troubleshooting.md#keenetic-tproxy-apply).
 
@@ -31,31 +31,25 @@ On Keenetic, the Overview warns when a module needed for the saved TPROXY mode o
 
 ## 2. Configure a connection
 
-Open **Connections**. Select a profile to inspect its settings and status. Choose **Add** to use the wizard: import a supported connection link/file or enter a supported protocol manually. Use a descriptive name and inspect the proposed protocol and endpoint before accepting.
+Open **Connections**. Select a profile to inspect its settings and status. Choose **Add** to open the wizard, select a method, validate the parameters, then review the detected protocol and endpoint before saving. Use **Other protocols · JSON** for a raw sing-box outbound or endpoint. To edit an existing profile, select it and use the pencil button. Before deleting a profile, move any routing, DNS, backup, or **Connect through** references to another target.
 
-Choose **VPN on the router** to use a tunnel already configured on the router. The wizard offers recognized tunnel interfaces, not ordinary LAN bridges or WAN interfaces. A tunnel can still be unsuitable for outbound traffic if its client/server role is not available. KeenProxy uses the kernel interface name for routing and shows a firmware description when it can match the interface unambiguously. A link being up does not prove reachability. KeenProxy does not configure or start the tunnel; apply the profile and test it in **Diagnostics**. Already saved interface bindings remain available when editing a profile.
+Choose **VPN on the router** to use a tunnel already configured on the router. The picker offers recognized VPN candidates, not LAN bridges, uplinks, known VPN servers, or interfaces selected for ingress. Some firmware does not report the tunnel's role, so a listed interface is not proof of a working VPN client. KeenProxy uses its kernel name and shows the firmware description when it can match it unambiguously. It does not configure or start the tunnel; apply the profile and test it in **Diagnostics**. When editing, you can keep an existing binding even if the interface is no longer listed.
 
-**Version:** The router-interface wizard was added after `v0.10.2`.
+**Version:** The router-interface wizard is available since `v0.11.0`.
 
 Profiles created with **VPN on the router** can route client traffic but are not DNS tunnels. DNS eligibility for other profiles depends on their outbound type and fallback chain, not on whether they bind an interface. See [DNS routing](routing.md#dns).
 
 The file picker accepts `.conf`, `.txt`, `.json`, and `.vpn` up to 2 MiB. For a sing-box file with multiple profiles, choose the outbound or endpoint to import. Router DNS and routes stay under KeenProxy control. In **Failover**, choose the immediate backup and review the inherited chain. Connection parameters stay hidden until you reveal them. See [how failover works](routing.md#fallback-chains).
 
-When importing an ordinary WireGuard `.conf` from a file or pasted text, a bare IPv4 address in `Address` gets `/32`, and a bare IPv6 address gets `/128`. Explicit prefixes are preserved. The manual WireGuard form accepts the same bare addresses. KeenProxy checks `ListenPort` and `DNS` but does not apply them: the engine chooses the local port, and KeenProxy keeps its configured DNS. The peer's `Endpoint` port is unchanged.
+When importing a single-peer WireGuard `.conf` from a file or pasted text, a bare IPv4 address in `Address` gets `/32`, and a bare IPv6 address gets `/128`. Explicit prefixes and multiple interface addresses are preserved. The manual WireGuard form accepts the same bare addresses. KeenProxy checks `ListenPort` and `DNS` but does not apply them: the engine chooses the local port, and KeenProxy keeps its configured DNS. The peer's `Endpoint` port is unchanged.
 
 Changes enter the shared draft. Real credentials belong only in your local management session. In the browser demo, use synthetic values.
 
-Use the connection's **Enabled** switch to pause it without deleting its profile, credentials, or routing references. The switch changes the draft only; the running connection changes after **Apply**, and **Discard** restores the saved state. A disabled connection stays visible and editable, but its tunnel/client and availability checks do not run.
+Use the connection's **On**/**Off** switch to pause it without deleting its profile, credentials, or routing references. The switch changes the draft only; the running connection changes after **Apply**, and **Discard** restores the saved state. A disabled connection stays visible and editable, but its tunnel and availability checks do not run.
 
 Groups, devices, networks, and DNS settings keep their references to a disabled connection. Traffic follows its configured enabled fallback chain; with no enabled fallback it is blocked, not silently routed directly or passed to the next rule. An explicitly configured **Direct** fallback remains intentional. DNS keeps its separate strict/direct failure policy: disabling a connection must not create a direct DNS path in strict mode.
 
 Raw sing-box profiles keep their `detour` and selector references to the configured connection ID. When that connection is disabled, its runtime relay uses the same enabled fallback chain, or blocks if none is available; the saved raw profile is not rewritten.
-
-To reach a VLESS server through an existing AmneziaWG tunnel, edit the VLESS connection, choose the tunnel in **Connect through**, then click **Apply**. Use IP addresses for the VLESS server and the AmneziaWG peer endpoint; the VLESS TLS server name can still be a hostname. The selector supports standalone VLESS links and raw VLESS outbounds without their own `detour`. Routing rules still target the VLESS connection.
-
-With **Connect through**, separate socket binding, a dial resolver, and ECH are not supported on the VLESS profile.
-
-If the selected tunnel is disabled or unavailable, VLESS does not dial its server directly or use the tunnel's fallback. An explicit fallback on the VLESS connection still applies. To roll back to a version without **Connect through**, first clear the selection and apply, or restore a configuration saved before using it.
 
 **Traffic by host** ranks the selected connection's destinations by received traffic since KeenProxy started. It shows the 10 busiest hosts first; when more match, choose **Show all** to load the full list. Search filters the ranking and keeps the chosen view; selecting another connection returns to the top 10. The table refreshes every 5 seconds.
 
@@ -63,19 +57,27 @@ If the selected tunnel is disabled or unavailable, VLESS does not dial its serve
 
 ![Connection creation wizard](../assets/screenshots/en-wizard.png)
 
-### AmneziaWG profiles (experimental lx build)
+### Connect VLESS through AmneziaWG { #vless-over-amneziawg }
+
+In `v0.13.0`, you can send the VLESS server connection through a standalone AmneziaWG profile. In **Connections**, select the VLESS profile, click **Edit** (the pencil icon), choose the tunnel under **Connect through**, then choose **Save** and **Apply**. Use literal IP addresses for both the VLESS server and the AmneziaWG peer endpoint. The VLESS TLS server name can still be a hostname. Routing rules still target the VLESS profile, not the AmneziaWG hop.
+
+The picker accepts standalone VLESS links and raw VLESS outbounds without their own `detour`. Separate socket and DNS dial settings and enabled ECH are not supported in this mode. If the hop is disabled or fails, KeenProxy does not dial the VLESS server directly or use the AmneziaWG profile's backup. The VLESS profile's own explicit fallback still applies.
+
+Before rolling back to a version earlier than `v0.13.0`, select **No AmneziaWG hop** and apply, or restore a configuration saved before using the feature.
+
+### AmneziaWG profiles (experimental) { #amneziawg-profiles }
 
 Import a single-peer AmneziaWG `.conf` file or paste its contents in the connection wizard. AWG fields select **AmneziaWG** automatically; you can also select the AmneziaWG protocol explicitly. The original profile stays in the shared draft and can be edited before **Apply**. Keep it private: it contains the tunnel's private key and may contain a preshared key.
 
 `RandomTrailers` and `DisableCookies` accept `on`/`off`, `true`/`false`, or `1`/`0`. You do not need to rewrite boolean values in an exported profile. `Address` entries must keep an explicit prefix, such as `10.1.0.2/32`; unlike ordinary WireGuard import, KeenProxy does not add `/32` or `/128` to an AmneziaWG profile.
 
-This build embeds [sing-box-lx 1.14.4-lx.37](https://github.com/Leadaxe/sing-box-lx/releases/tag/v1.14.4-lx.37). It supports AWG 2/3 client parameters and application TCP/UDP through a userspace WireGuard endpoint; the outer tunnel uses UDP. No kernel AWG module or additional daemon is required. Unsupported fields, executable hooks and multiple peers are rejected instead of being silently discarded.
+Full and lite builds in `v0.13.0` embed [sing-box-lx 1.14.4-lx.37](https://github.com/Leadaxe/sing-box-lx/releases/tag/v1.14.4-lx.37). Both support AWG 2/3 client parameters and application TCP/UDP through a userspace WireGuard endpoint; the outer tunnel uses UDP. No kernel AWG module or additional daemon is required. Unsupported fields, executable hooks, and multiple peers are rejected rather than silently ignored.
 
 For a standalone Amnezia `vpn://` client export, choose **AmneziaWG → Paste .conf / vpn://**, paste the complete link, enter a name and ID, and validate. You can also upload a text or `.vpn` file containing the link. Decoding happens locally in KeenProxy's backend, without contacting Amnezia or registering a device. If the export contains several AWG profiles, select one explicitly and validate again before saving it to the draft. Only the selected AWG client configuration is retained; SSH credentials, source-envelope metadata, DNS policy and other protocols are not imported. The static browser-only demo cannot decode these exports.
 
 Compressed and uncompressed standalone exports with supported format versions (missing, 0 or 1) are accepted. The encoded URI is limited to 2 MiB and decoded JSON to 1 MiB. An export may contain at most 32 AWG candidates, with at most 1 MiB of native profile text in total; an over-limit export is rejected as a whole, without partial import. Damaged exports, unsupported protocol options, service/subscription keys and administrator-only exports without client keys are rejected. A `vpn://` link is not necessarily a ready-to-use tunnel: obtain a **client connection export**, not a subscription activation key.
 
-To bound router memory use, junk bursts are limited to 256 packets and 1 MiB of worst-case payload per handshake. The same budget applies to native AWG profiles and core-decoded raw WireGuard endpoints.
+To bound router memory use, junk bursts are limited to 256 packets and 1 MiB of worst-case payload per handshake. The same budget applies to native AWG profiles and raw WireGuard endpoints checked by the engine.
 
 The profile's `DNS` setting does not replace KeenProxy DNS settings. Existing routing rules and failover still select the connection; `AllowedIPs` does not install system routes. Application UDP requires **TPROXY** interception. The existing participant **UDP/443 rejection remains enabled**, so importing AWG does not enable client QUIC traffic. Amnezia subscription activation, server provisioning and service API integration are not supported.
 
@@ -128,7 +130,11 @@ XHTTP (`type=xhttp` or `splithttp`) with `flow=xtls-rprx-vision` requires an ena
 
 The full build includes QUIC/HTTP/3. Lite keeps TCP/TLS transports, including XHTTP over HTTP/1.1 or HTTP/2 and TrustTunnel over HTTP/2; HTTP/3-only profiles require the full build. This engine-side transport choice does not change participant UDP/443 interception policy.
 
-TrustTunnel uses `type: link` with the complete exported `tt://?…` link. Legacy `type: trusttunnel` sections are normalized when loaded and saved in the link representation on Apply; `binary` and `socks_port` no longer control a process. Previously installed external clients are left untouched but are not used. Keep an old configuration backup before migration if you need to return to an external-client build.
+### Import a TrustTunnel endpoint { #trusttunnel }
+
+TrustTunnel runs inside KeenProxy since `v0.9.0`. Paste the full static endpoint link beginning with `tt://?` using the wizard's **Link** method, available under **VLESS**. The wizard detects TrustTunnel from the link rather than the tile. You can also put the link in a `.txt` file and choose **Other protocols · JSON → File**. Validate the profile, save it to the draft, and choose **Apply**. Use the link representation (`type: link`) if the connection will also carry DNS; a raw `trusttunnel` outbound is not offered as a DNS target.
+
+Legacy `type: trusttunnel` sections are normalized on load and saved as links on Apply. The old `binary` and `socks_port` fields no longer control a process. Previously installed external clients are left untouched but are not used. Keep an old configuration backup before migration if you may return to an external-client build.
 
 Upgrades and `--uninstall` leave legacy `bin/trusttunnel_client` and `share/keenproxy/trusttunnel/` files under the installation prefix (normally `/opt`). After confirming that the native connection works, remove these files manually only if no other service uses them and you no longer need an external-client rollback. Back up the old configuration first; generated client files may contain credentials.
 
@@ -144,26 +150,24 @@ connections:
 
 The placeholder is not a usable credential. TLS certificate verification stays enabled unless the imported profile explicitly disables it. If an exported option cannot be represented by the embedded implementation, import reports an error rather than silently weakening the profile.
 
-Native TrustTunnel import rejects client-random authentication fields, subscription URLs, differing address ports and unsupported transports. Same-port IP lists use one address (IPv4 preferred), not the external client's address racing. HTTP/2 anti-DPI maps to TLS fragmentation; its packet timing is not identical to the external client. HTTP/3 with anti-DPI is rejected. Link DNS settings do not replace KeenProxy's DNS ownership.
-
-For a link listing several IP addresses on the same port, import selects the first IPv4 address in exported order, otherwise the first IP address. The remaining addresses are not retained as automatic fallbacks: if the selected endpoint fails, the embedded client does not try the other exported addresses.
+Native TrustTunnel import rejects client-random authentication fields, subscription URLs, endpoint lists with different ports, and unsupported transports. For a same-port list, it picks the first IPv4 address in exported order, otherwise the first IP address. The client does not race or retry the other addresses; configure a separate KeenProxy backup if you need one. HTTP/2 anti-DPI maps to TLS fragmentation with different timing from the external client. HTTP/3 with anti-DPI is rejected. DNS settings from the link do not replace KeenProxy DNS.
 
 When certificate verification is enabled, `custom_sni` must match the exported `hostname` (case and a trailing dot are ignored). The native TLS schema cannot transmit one SNI while verifying a different hostname; such profiles are rejected rather than authenticating the wrong identity. This does not automatically disable verification.
 
 ### Subscriptions { #subscriptions }
 
-Open **Network → Subscriptions** to add a provider feed instead of pasting individual links. A subscription URL may return a base64-encoded link list, a plain link list, or sing-box JSON outbounds; Clash YAML is not supported. JSON feeds are decoded as proxy profiles only: an explicit type and field allowlist accepts common proxy protocols and drops everything else, so a feed cannot configure engine internals or launch local processes. **Preview** downloads the feed, validates it against the running build, and lists its servers without changing the configuration. Saving the subscription updates the shared draft; **Apply** activates it and the daemon downloads the servers.
+In `v0.12.0` and later, open **Connections → Subscriptions → Add subscription** to add a provider feed. Paste its HTTP(S) URL and optionally choose **Preview** to fetch and validate the feed without changing the configuration. Plain or base64-encoded link lists and sing-box JSON outbounds are supported; Clash YAML is not. JSON feeds import allowlisted proxy profiles, not the provider's engine configuration. Choose **Save**, then **Apply**. The first server list appears after the router downloads and activates it. The browser demo shows a preloaded example and cannot fetch or preview real feeds.
 
-Each parsed server becomes a regular connection marked with its subscription. Routing groups, networks, devices, and the DNS tunnel target the subscription ID as a whole; the member list is managed on the subscription screen, where individual servers can be disabled. Members cannot carry their own fallback and cannot be referenced directly by rules, device/network full-mode targets, or the DNS tunnel — target the subscription instead. Device and network full-mode pickers offer subscriptions alongside standalone connections.
+Use the subscription itself as the target for routing groups, full-tunnel networks or devices, or the DNS route. Manage individual members on the subscription card; their switches and server selection change the draft and need **Apply**. Members cannot have their own backup or be targeted individually. Disabling the subscription preserves its configuration but stops downloads and members. A disabled or empty feed blocks routed application traffic; DNS follows its separate failure policy. To delete a feed, first change any references to it.
 
 Server selection has two modes:
 
-- **Automatic** routes new connections through the member with the best probe latency. A switch requires a clear improvement (roughly twice as fast, at least 50 ms), so close servers do not flap. When the active member fails beyond the failover `down_after`, traffic moves to the best responsive member.
-- **Manual** routes through the selected server only. Changing the selection switches the exit at runtime without restarting the core. If the selected server is disabled or disappears without an unambiguous match, traffic stays blocked until you choose a server. The subscription does not switch to automatic mode.
+- **Automatic · best ping** uses HTTP probe latency, not ICMP. The selector keeps a responding server unless the alternative is more than twice as fast and improves latency by more than 50 ms. When the active server fails beyond the configured `down_after`, new connections use the best responsive member if there is one.
+- **Manual** uses the selected member only. A new feed starts with its first server selected; change it using the radio button in the server list and choose **Apply**. Switching only the selected server does not restart the core or interrupt existing flows. If the selected member is disabled or disappears without an unambiguous replacement, the route stays blocked until you select and apply another member or change the mode.
 
-With auto-update enabled, feeds are fetched periodically (`refresh_interval`, default 600 s) and when every member of an in-use subscription stays down. For an enabled feed, the first download after adding or changing the URL and the panel **Refresh** button work even with `auto_update: false`. Changing the URL removes the old servers and invalidates their pending downloads and lists. The subscription blocks until a usable list from the new source is applied.
+**Auto-update** fetches the feed periodically (10 minutes by default, minimum one minute) and when all enabled members of an in-use feed stay down. The first fetch for an enabled feed works even with auto-update off. To fetch on demand, apply or discard any pending changes, then choose **Refresh**. Changing the URL drops the old server list and invalidates pending downloads and updates from it; the subscription blocks until a usable list from the new source is applied.
 
-Changes that require a restart wait for an idle window. The old core pauses new admissions and accounts for connections already accepted before the final check. If it cannot finish that check safely, it resumes admission without changing the active configuration or firewall. Failed health probes never exempt live connections from the check. **Refresh** does not force a restart. **Apply now** can interrupt traffic and requires both the pending list and the active configuration to still match the confirmation. Rejected updates leave the last working list in place, including when the new list would push the configuration beyond the 8 MiB JSON limit. Apply retries do not prevent later downloads. Identical feeds and provider-side renames do not restart the core.
+If activating a new list would restart the core, the update waits until there are no active connections to interrupt. A failed probe does not make an active flow idle. **Refresh** downloads a list but does not force a restart. With no pending draft, use **Apply now** on a downloaded update only if an interruption is acceptable. It applies the pending list without downloading it again and requires the list and active configuration to still match what you confirmed. An invalid update (including one exceeding the 8 MiB configuration limit) leaves the last working list in place. An unchanged feed or a provider-side rename does not restart the core.
 
 Feed downloads follow at most five redirects, never forward the feed URL as a Referer, refuse redirects from HTTPS to HTTP, and report failures without echoing URLs or tokens. If an applied configuration cannot be written to disk, it stays live, the panel shows a save warning, and the daemon retries the write without another restart; a restart before the write succeeds restores the previous configuration.
 
@@ -185,54 +189,56 @@ subscriptions:
     refresh_interval: 600
 ```
 
-See `examples/subscriptions.yaml` for a manual-mode feed with materialized members. Subscription URLs contain provider tokens: support exports and journal masking redact them.
+See [`examples/subscriptions.yaml`](https://github.com/ordo-systems/keen-proxy/blob/v0.13.0/examples/subscriptions.yaml) for a manual-mode example with saved members. The subscription URL is visible on the card and may contain a provider token. Use synthetic URLs in screenshots and keep full backups private.
 
-
+![Saved demo subscription showing automatic mode, refresh status, and two servers](../assets/screenshots/en-subscriptions.png)
 
 ## 3. Add a routing group
 
-Open **Rules → Whitelist**. In **Domain and IP groups**, choose **Add group**, name it, select its target connection or subscription (or **Direct**/**Block**), and add domains or addresses. For example, direct `work.example.com` to the Netherlands profile. Review imported entries before confirming.
+Open **Rules → Whitelist**. In **Domain and IP groups**, choose **Add group**, select a connection or subscription (or **Direct**/**Block**), and add domains or addresses. For example, route `work.example.com` through the Netherlands profile. To rename the group, click its name on desktop or expand it and choose **Edit** on mobile. Delete removes the group from the draft; turn it off instead if you want to retain its entries.
 
-Add country and IP-category rules in **Countries and categories**. Both sections are visible even when empty.
+For destination IP rules backed by a database, choose **Add country rule** or **Add category rule** in **Countries and categories**. Select the countries or category labels, choose an include or exclude rule, and set its target. Both sections are visible even when empty. Under **Rules → Country databases**, manage and prioritize the databases and check what they report for an address. See the [country routing tutorial and database setup](routing.md#country-rules).
 
 Use `ru`, `.ru`, or `*.ru` to match the entire `.ru` domain suffix. All three match `ru` itself and names such as `example.ru`, but not `guru` or `example.ru.com`. This matches domain names, not the country of an IP address.
 The entry editor shows which entire zones will match before you save the draft. A single label consisting only of digits (such as `10`) is not a valid suffix; enter a full IP address or CIDR prefix to match by address.
 
-Open **Group priority** to see all groups, regardless of the selected connection or search. Drag a group by its handle or use the up/down buttons within its section. For example, put a work-domain exception above a broader `.ru` rule in **Split routing · domains and IPs**. The first matching group determines the route. Changes stay in the draft until **Apply**; discarding the draft restores the saved order.
+### Group priority { #group-priority }
 
-Groups cannot move across sections. Global blocks apply before routing groups. In split mode, explicit domains and IPs precede cached DNS addresses for traffic with no domain name, then country/category rules. With no matching split group, the route is direct. Reordering groups does not affect a full-tunnel target.
+Open **Group priority** to see all groups, regardless of the current target filter or search. Use the up/down arrows or, on desktop, drag the handle. Within each section, the first matching active group wins. For example, put a work-domain exception above a broader `.ru` rule in **Split routing · domains and IPs**. Changes stay in the draft until **Apply**; discarding the draft restores the saved order.
 
-To move several domain or country groups together, select their checkboxes, choose a target in **Change route**, and review the preview. Groups hidden by a filter can still be selected. Choose **Save to draft**, then **Apply** when ready.
+For intercepted application traffic after destination bypasses, KeenProxy checks global **Block** groups first: explicit domains and IPs, then countries and categories, then cached DNS addresses if the flow has no readable hostname. It then uses the device override before the network default. **Full tunnel** uses its selected target. **Split** checks explicit domains and IPs, then cached DNS addresses for unnamed flows, then countries and categories. Unmatched split traffic goes **Direct**. See [how the engine chooses the exit](network-flow.md#how-the-routing-engine-chooses-the-exit).
 
-Expand an entry to see its current DNS observations and expiration. When there are no current addresses, the details distinguish expired addresses from a DNS answer with no cacheable IPv4 addresses. KeenProxy schedules a background lookup before the cached addresses expire, without extending their DNS TTL. A resolved address alone does not prove that application traffic followed the intended tunnel.
+Drag and arrows cannot move groups between sections; changing a target to or from **Block** changes which section applies. **Direct** does not override a matching global block. To move several groups to a different target, select their checkboxes, choose a target in **Change route**, and review the preview, including hidden selections. Choose **Save to draft**, then **Apply**.
+
+Expand a group to see its entries and DNS observations. Use **Refresh group IPs** to query its enabled domains. Refreshes of edited manual groups are previews, not live rule changes; a newly added preset must be enabled and applied first. When no current address is available, the details distinguish an expired address from an answer with no cacheable IPv4 addresses. KeenProxy schedules background lookups before expiry without extending DNS TTLs. A resolved address does not prove that application traffic used the intended tunnel.
 
 Use the on/off switches to pause an entire group or an individual domain/IP rule without removing its value. Country/category groups also have group and per-selector switches. Disabled items remain visible; the active/total counts distinguish saved rules from effective rules. Turning a group off preserves its children's individual states, so turning it on again does not re-enable rules you had paused separately.
 
-An off group or rule is skipped, not blocked: the remaining rules and device policy determine the route. In particular, disabling a block rule stops that rule from blocking. Off domain rules do not contribute active DNS rule sets or initiate background resolution. A country/category group with no active selectors is inactive even in **All except** mode; it never becomes a match-all rule. Review the shared draft and **Apply** to change live behavior.
+An off group or rule is skipped, not blocked: the rest of the routing policy still applies. Disabling a block rule stops that rule from blocking. Off domain rules do not contribute active DNS rule sets or start background lookups. A country/category group with no active selectors is inactive even in **All except these** mode; it never becomes a match-all rule. Review the shared draft and **Apply** to change live behavior.
 
 In YAML, connection and group switches use `disabled: true`. Per-rule states are retained in `disabled_entries`, `disabled_countries`, and `disabled_categories`; the original entries/selectors remain present. Missing fields preserve the previous enabled behavior. Older releases reject unknown activation fields: prepare and validate a compatible configuration before downgrading. Removing the fields re-enables the corresponding items, so review the resulting routes first.
 
 ![Domain groups, targets, and address observations](../assets/screenshots/en-rules.png)
 
-See [Country rules](routing.md#country-rules) for an illustrated setup, country exclusions, and rule precedence.
+To block names without adding application routing groups, use [**Rules → Filters**](routing.md#dns-filters). These lists act on intercepted DNS queries; they are separate from presets and country/category routing.
 
 ## 4. Try a preset
 
 Open **Rules → Presets**. Pick a category on the left (in the selector on phones), or search the current category by service, domain, or IP range. Click a preset name to inspect its entries. Personal lists are under **Local presets**.
 
-Choose a route for new rules, click **Preview**, inspect the changes, then load them into the draft. For a preset already in the draft's rules, **Open rule** reveals its route, switches, and update preview. Nothing changes on the router until you click **Apply**. The static demo includes one original example collection, not the full catalog.
+Choose **Route for new rules**, click **Preview**, inspect the diff, then choose **Load into draft**. For an existing preset group, **Open rule** shows the current target, group enable and update switches, and **Preview update**. Use **Rules → Whitelist** for individual entry switches. Nothing changes on the router until **Apply**. The static demo includes one example, not the full catalog.
 
-The catalog lists domains and IP ranges without making DNS queries. **Preview** includes both. IP ranges match destination addresses without DNS; intercepting UDP still requires TPROXY. KeenProxy resolves enabled preset domains after **Apply**. The catalog's pinned sources and licenses are listed in `PRESET_SOURCES.md`. To block ads or other domains through DNS, see [DNS filters](routing.md#dns-filters).
+The catalog shows domains and IP ranges without making DNS queries. Since `v0.13.0`, both are included in previews and opted-in updates without a separate IP-range option. IP prefixes match destination addresses without DNS and still need TPROXY to match intercepted application UDP. KeenProxy resolves enabled preset domains after **Apply**. The [catalog sources and licenses](https://github.com/ordo-systems/keen-proxy/blob/v0.13.0/PRESET_SOURCES.md) are pinned for each release.
 
 Preset updates keep manual entries, deletions of catalog-managed entries, and per-entry off switches, even when a catalog entry disappears and returns. A manual entry stays manual if it later appears in the catalog. To keep it excluded after that, switch it off rather than deleting it. Updates skip new domain suffixes and IP prefixes that overlap a disabled or removed entry of the same kind. The entire new prefix is skipped, even if only one address overlaps. Existing rules are not rewritten.
 
-Enable **Update with new app versions** to adopt the new bundled contents when upgrading KeenProxy. Otherwise the installed entries stay unchanged until you use **Preview update**, move the changes to the draft, and click **Apply**. Upgrading from 0.9.3 retains existing preset IDs without editing YAML or downloading a catalog on the router.
+In **Open rule**, enable **Update with new app versions** to adopt changed bundled content when KeenProxy starts with a new catalog revision. Otherwise entries stay unchanged until you preview, load into the draft, and apply an update yourself. Upgrading from `v0.9.3` retains existing preset IDs; no YAML edit or catalog download on the router is needed.
 
 ### Exchange resource lists { #resource-lists }
 
-Import a local file into a new or existing explicit-resource group or local preset. Choose append to keep existing entries or replace to remove entries absent from the file. Inspect duplicates, additions, removals, and diagnostics before staging the result. Invalid or unsupported rules block the whole import. **Apply** saves the draft; **Discard** restores the last saved configuration.
+Use **Import resources** or **Export resources** on **Rules → Whitelist** or **Rules → Presets**. A file can be imported into a new or existing domain/IP group or local preset. Choose append to keep existing entries or replace to remove entries absent from the file. Review duplicates, additions, removals, and diagnostics before staging. Invalid or unsupported rules block the whole import. **Apply** saves the draft; **Discard** restores the applied configuration. File conversion requires the Go backend and is unavailable in the static demo.
 
-Local presets are reusable resource lists, separate from the bundled catalog. They do not change routing until you copy their entries into a group and apply the draft.
+**Save a local copy** copies a bundled preset's entries into **Local presets**. Local presets are independent of the bundled catalog and have no live effect until you choose **Copy to group** and apply that group.
 
 | Format | Representation |
 | --- | --- |
@@ -247,7 +253,7 @@ Files are limited to 2 MiB and 20,000 input entries; binary validation also boun
 
 ## 5. Choose devices and networks
 
-Open **Connections → Clients**. Network defaults apply to matching subnets; per-device entries let you select a policy for individual clients. **Split** uses selective rules, **Full** uses the selected connection, and **Off** turns off participation in the routing policy. Review both the device and network settings before Apply. When available, the device row also shows a discovered hostname and its DHCP/DNS source. A manually assigned name takes priority; searching matches either name. Discovery refreshes in the background and does not write names to configuration.
+Open **Connections → Clients**. Set the default policy for a subnet and override it for individual devices. **Split** follows rule groups; **Full tunnel** uses the selected connection or subscription; **Not included** turns off participation in application interception. Use the add buttons to configure a network or a device manually, or refresh discovery to see more candidates. A discovered DHCP/DNS hostname is shown when available. A name assigned by you takes priority, and search matches either name. Discovery does not save names to the configuration.
 
 Expand a subnet to see its devices and how many inherit its settings. Change participation, routing mode, or connection directly in a device row to override the subnet policy for that device. **Reset to network settings** removes the override and uses the subnet's current settings. Changing the mode or connection of a device that is not participating does not turn participation on. Turning off participation is not an internet block and does not turn off DNS interception, which is configured separately. An overlapping active subnet can still intercept traffic from an Off subnet. Scanning does not create or enable device policies, and a device you explicitly turn off stays off. When you enable a subnet yourself, its policy applies to matching addresses, including devices not yet discovered.
 
@@ -257,9 +263,9 @@ Changing only a device's connection leaves its routing mode inherited. If the sa
 
 ### Discover local networks
 
-**Clients** suggests IPv4 subnets on recognized LAN interfaces. The suggestions do not change settings. Turn on a subnet to add its interface and a split-routing policy to the shared draft. You can change the mode before Apply. Turning a subnet off does not remove the interface or disable DNS interception on it. A missing interface does not delete an existing policy, and you can still configure a subnet manually.
+**Clients** suggests IPv4 subnets on recognized LAN interfaces without changing settings. Turn on a safe suggestion to add its interface to ingress if needed and create a split-routing policy in the draft. You can change the routing mode before Apply. Turning the subnet off again does not remove its interface or disable DNS interception there. An interface disappearing does not delete its saved policy.
 
-If a discovered subnet overlaps another network or adding its interface would also activate a different policy, configure it manually instead. This avoids expanding interception beyond the selected subnet.
+If the subnet overlaps another network, or adding ingress could also activate another network or device policy, the panel offers manual setup instead. Manual subnet edits do not add an ingress interface or change DNS; review all three settings before Apply.
 
 VPN tunnels, WAN interfaces, and host-only IPv4 prefixes (`/32`) are not offered as LAN networks.
 
@@ -273,7 +279,7 @@ To route traffic from that subnet, explicitly [select the tunnel as ingress](#mu
 
 ### Use more than one LAN interface { #multiple-lan-interfaces }
 
-In **Settings → Network and interception**, keep the primary LAN interface and add each other client-facing interface separately under **Additional ingress interfaces**. For example:
+Multi-LAN interception is available since `v0.12.0`. In **Settings → Network and interception**, retain the primary LAN interface and choose each other client-facing interface under **Additional ingress interfaces**. To add an interface that is not listed, type its kernel name and press Enter. For example:
 
 ```yaml
 lan:
@@ -283,9 +289,7 @@ dns:
   listen: 0.0.0.0:5354
 ```
 
-Use the router's interface names, not a comma-separated string. A configured interface can appear after KeenProxy starts. Multiple interfaces require an IPv4 wildcard DNS listener, such as `0.0.0.0:5354`; KeenProxy does not change the binding or the router firewall's access policy for you.
-
-`0.0.0.0:5354` is the default when no listener address is set. The interface list restricts interception, not direct access to the DNS listener. Keep the listener port restricted to trusted clients in the router firewall.
+Use separate literal names, not a comma-separated field value. In **Settings → DNS → Advanced settings → DNS front-end address**, use an IPv4 wildcard listener such as `0.0.0.0:5354`, the default when no address is set. KeenProxy does not change the binding automatically. The interface list restricts interception, not direct access to the listener. Restrict that port in the router's firewall to trusted clients.
 
 The additional ingress picker excludes known uplinks, including bridges with a port used by the default route. In multiple-interface mode, an interface that is missing or has no IPv4 address can remain configured, but KeenProxy does not intercept on it until it is eligible. This applies to DNS interception as well as application traffic.
 If the discovered client addresses expand the interface-scoped rules beyond the firewall budget, KeenProxy rejects the new plan rather than dropping individual exclusions.
@@ -300,25 +304,25 @@ Keep a compatible YAML backup before enabling additional interfaces if you may r
 
 ## 6. Review and Apply
 
-The change bar appears whenever the draft differs from the saved configuration. Review changes across screens, then choose **Apply** once. Wait for success. If validation/application fails, read the error and correct the draft. **Discard** restores the last saved snapshot.
+The change bar appears when the draft differs from the applied configuration. Review changes across screens, then choose **Apply**. If Apply is rejected, read the error and correct the draft. If the configuration changed in the background, note your edits before reloading and re-entering them. If KeenProxy reports that a configuration is active but not saved to disk, wait for the write to succeed before restarting. **Discard** restores the applied snapshot; signing out or reloading the page loses unapplied edits.
 
 ![A pending change with shared Apply and Discard controls](../assets/screenshots/en-apply.png)
 
 ## 7. Verify the result
 
-Open **Diagnostics** to see core uptime, applied configuration, interception, DNS settings, GeoIP, and the firewall restoration counter. Select an applied connection and choose **Run checks** to test HTTP, HTTPS with certificate verification, and a 64 KiB transfer separately. A new or edited profile must be applied first. The results leave the active failover selection unchanged. The DNS row describes the configured path. Use [a test from the affected device](network-flow.md#how-to-trace-one-request) to verify the actual path. The browser demo labels its check results as simulated and hides the ZIP download button.
+Open **Diagnostics** to check core uptime, configuration and interception status, DNS, GeoIP, and the firewall restoration counter. Select an applied, enabled profile and choose **Run checks** for separate HTTP, certificate-verified HTTPS, and 64 KiB transfer results. Apply any changes to that profile first. The probes test the chosen profile itself rather than its backup and do not change failover selection. The DNS row describes the configured path; [test from the affected device](network-flow.md#how-to-trace-one-request) to confirm actual traffic. Results in the browser demo are simulated.
 
 ![Separate HTTP, HTTPS, and transfer diagnostics](../assets/screenshots/en-diagnostics.png)
 
 ### Export journals and diagnostics { #export-journals }
 
-On the router, open **Diagnostics → Diagnostics archive → Download ZIP**. See [what each download contains and what to review before sharing](troubleshooting.md#download-the-diagnostic-zip).
+Choose **Download report** for the status summary and any checks for the selected profile. On the router, use **Diagnostics → Diagnostics archive → Download ZIP** for applied settings and retained journals. For a single journal, open its tab in **Logs**, choose **Download log**, and select a time range. Read [what each download contains and what to review before sharing](troubleshooting.md#download-the-diagnostic-zip).
 
-Watchdog recovery events include the failed firewall check and the verification result. The ZIP retains safe structured evidence. See [watchdog diagnostics](troubleshooting.md#why-does-the-watchdog-restore-interception-rules).
+The Audit tab records firewall recovery attempts and their verification results. The ZIP keeps sanitized structured evidence; see [watchdog diagnostics](troubleshooting.md#why-does-the-watchdog-restore-interception-rules). On supported Keenetic firmware, **Diagnostics → Kernel modules** also reports module readiness and offers [temporary loading and optional startup loading](troubleshooting.md#keenetic-tproxy-apply).
 
 ### Inspect one routing decision
 
-Open **Logs** and switch between **Routing**, **Audit**, and **System**. In **Routing**, **Group repeats** combines matching loaded records in 30-second windows. Expand a group to see its members or clear the checkbox for individual entries. Search and filters narrow the view. A routing record explains which outbound was selected. Check the application separately to confirm that the connection and transfer succeeded. New routing records in the browser demo are generated locally by the simulation.
+Open **Logs**: **Routing** shows decisions, **Audit** shows actions such as Apply and watchdog recovery, and **System** shows daemon and engine messages. Use search and column filters to narrow the view. **Pause** stops live updates in the view without stopping logging; **Show more** loads older records. In **Routing**, **Group repeats** combines matching loaded records in 30-second windows. Expand a group or clear the checkbox for individual entries. The outbound and rule explain the selection, not whether the transfer succeeded. For a DNS block from a filter list, **Allow domain** adds a list exception to the draft; it does not override manual block groups.
 
 In **Logs → System**, **Hide remote QUIC stream cancellations with code 0** is checked by default. It hides only those specific sing-box records from history and live updates. Clear it to see the original `ERROR` entries. Other errors remain visible, and exports and diagnostic archives still include the hidden records. A code of zero does not prove that a transfer succeeded.
 
@@ -329,15 +333,29 @@ After a rollback, if an open Journal tab reports an older protocol, wait for any
 
 ## 8. Find settings and manage backups
 
-Open **Settings** with the gear icon. On narrow screens, choose a section from the dropdown. **DNS** opens by default. Use **YAML configuration** to manage backups. Use **Network and interception** for REDIRECT/TPROXY and interfaces, **Panel access** for the listener, token path, and trusted networks, and **Country databases** for GeoIP status. Use **Language and theme** for browser preferences. Routing and access changes use the shared **Apply** action. Changing the panel listener or token file also requires a service restart. A trusted network skips the token only when the panel is opened by IP address, `localhost`, or a name ending in `.localhost`, `.lan`, `.local`, `.home.arpa`, or `.internal`. Other names, including names without dots, ask for the token; this stops a web page from reaching the panel through DNS rebinding. Changing **Panel access** settings requires the token, even on a trusted network: **Apply** asks for it, uses it for that change only without signing you in, and keeps your edits if you cancel or the attempt fails. **Updates** has its own controls.
+Open **Settings** with the gear icon. On narrow screens, choose a section from the dropdown. **DNS** opens by default. **Network and interception** sets [ingress](#multiple-lan-interfaces) and the interception mode: REDIRECT for application TCP, or TPROXY mode for TCP plus eligible UDP. Check [TPROXY readiness and recovery](troubleshooting.md#keenetic-tproxy-apply) before relying on it.
 
-Open **Settings → DNS** to choose the primary DNS server. The secondary is optional; clear its selection to remove it. Choose a provider and protocol from the list or select **Custom DNS server** and enter an IP address or a DoH, DoT, or UDP URL. The provider list includes Cloudflare, Google Public DNS, Quad9, AdGuard, Yandex DNS, Cisco OpenDNS, CleanBrowsing, and Control D. Each choice shows its filtering policy. KeenProxy tries the primary first and uses the secondary, if configured, when the primary is unavailable. The two servers must be different. **Advanced settings** contains any additional resolvers, bootstrap addresses, and the listening address. The DNS route and tunnel failure policy are configured separately. Imported YAML can also list just one server in `dns.upstreams`.
+**Country databases** summarizes GeoIP and links to [database management and address checks](routing.md#country-databases). **Language and theme** uses browser-local preferences, not Apply. **Updates** has its [own controls](#9-install-or-roll-back-a-release) and **System** contains the [soft memory setting](#soft-memory-limit).
+
+### Configure DNS { #configure-dns }
+
+In **Settings → DNS**, choose **Primary DNS** and, optionally, a different **Secondary DNS**. Select a provider and protocol, or choose **Custom DNS server** and enter an IP address or a DoH (`https://`), DoT (`tls://`), or UDP (`udp://`) URL. The list identifies each provider option's filtering policy. KeenProxy tries the configured servers in priority order when a server does not respond. **Advanced settings** contains additional servers, bootstrap mappings, and the listening address. YAML can also use a single `dns.upstreams` entry.
 
 If you clear **Secondary DNS** while additional servers are configured, the first additional server moves into that slot. The other servers keep their priority order. To keep only the primary, remove all additional servers before clearing the secondary, then choose **Apply**.
 
+**DNS route** applies to intercepted DNS independently of device routing. **Via connection** takes an eligible connection or subscription and requires DoH or DoT. It starts in strict mode: DNS fails if the selected path is unavailable unless you explicitly allow encrypted direct fallback. **Direct** uses the configured resolvers without a tunnel. **Legacy (system fallback)** can use the router's resolver after the configured upstreams fail. In either explicit mode, set a **Bootstrap IP** for each upstream expressed as a hostname; the provider picker fills in known addresses. See [DNS routing](routing.md#dns).
+
+**Check DNS** tests the draft DNS path from the router without applying it. In **Via connection**, the test uses the applied profile or subscription; apply edits to it first. This is one resolver probe, not a scan for client DNS leaks. **Advanced settings** can block IPv4 DoT/DoQ on port 853 and ask Firefox to use system DNS. These controls do not catch all application DoH or IPv6 traffic.
+
 If a LAN DNS forwarder's own queries are being redirected back to it, open **Advanced settings → Bypass DNS interception for source IPs**, add the forwarder's own IPv4 address (not its upstream's address), and choose **Apply**. To restore interception, remove the address and Apply again. See [DNS interception exceptions](routing.md#dns) for the YAML key and scope.
 
-Open **Settings → YAML configuration** to import, export, or restore a configuration. Importing or restoring prepares a draft. Review it and Apply. Keep full backups private. The browser demo uses JSON-compatible export and disables YAML import. A full demo backup includes any profile data you entered; the redacted support export omits connection settings and is not a backup.
+### Restrict panel access { #panel-access-settings }
+
+Use **Settings → Panel access** to edit the listener, token path, or **Sign-in without token** networks. Every client from a trusted subnet can use the panel without a token: do not include guest or untrusted subnets. Remove these networks to require a token. Token-free access applies only when the panel is opened by IP address, `localhost`, or a name ending in `.localhost`, `.lan`, `.local`, `.home.arpa`, or `.internal`. Other names, including names without dots, ask for the token; this stops a web page from reaching the panel through DNS rebinding. Changing these settings requires the token, even from a trusted subnet: **Apply** asks for it, uses it for that change only without signing you in, and keeps your edits if you cancel or the attempt fails. Apply your changes; a new listener or token path also needs a service restart. Restrict access in the router firewall and keep an existing LAN or SSH recovery path while changing these settings.
+
+### Back up and restore settings { #yaml-backups }
+
+Open **Settings → YAML configuration**. **Download full YAML** exports the applied configuration, not the draft. Keep it private. The **Redacted support YAML** omits connection secrets and is not a restorable backup. To restore, use **Import file** or paste YAML and choose **Validate import**, or use **Restore previous YAML** to preview the previous saved snapshot. **Load into draft** replaces the entire shared draft; review it before **Apply**. The static demo uses JSON-compatible export and does not import YAML.
 
 The panel accepts YAML backup files up to 3 MiB for preview and processes only one file conversion at a time. Applying the resulting draft still requires it to fit the 8 MiB configuration request limit. A larger full backup can exceed the panel's restore limit.
 
@@ -362,4 +380,4 @@ Only positive whole MiB values are accepted. To remove the override, omit `memor
 
 The panel footer shows the running release and build variant, architecture, and short commit hash. A local build may lack a release tag or commit hash. **Settings → Updates** also shows the available update and the previous version when known. **Diagnostics → Build details** lets you copy the running build identity. The diagnostics ZIP includes the same information in `status.json`.
 
-Open **Settings → Updates**. Apply or discard any routing draft before installing or rolling back. Confirm the version and wait for the service to reconnect. You can save a time for automatic installation or leave it off and install releases when ready. See [the update guide](getting-started.md#update-from-the-panel) for first-time setup and rollback requirements.
+Open **Settings → Updates** and choose **Check for updates** if needed. Apply or discard the routing draft before installing or rolling back. Confirm the version and wait for the service to reconnect; reload the panel if offered. Save a time for automatic installation in the router's time zone, or leave it off to install manually. Updates, rollbacks, and schedule changes require token authorization, even on a trusted network. See [managed updates and rollback](getting-started.md#update-from-the-panel) and [release history](releases/index.md) before changing versions.

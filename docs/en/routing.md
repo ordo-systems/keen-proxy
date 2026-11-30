@@ -39,7 +39,7 @@ Open the country selector to search by country name or ISO code. Selected countr
 
 ### Understand which rule wins
 
-Global block groups are evaluated first. For a routed device/network policy, explicit domain and address groups precede country groups. Device overrides take precedence over network defaults. **Full tunnel** uses its selected default connection and is a different policy from this split-routing recipe.
+Global block groups are evaluated first. For a routed device/network policy, explicit domain and address groups precede country groups. The [group priority editor](user-guide.md#group-priority) changes order within a phase, not which phase runs first. Device overrides take precedence over network defaults. **Full tunnel** uses its selected default connection and is a different policy from this split-routing recipe.
 
 | Example with the demo configuration | Result |
 | --- | --- |
@@ -70,7 +70,7 @@ Use **Check an address** to see which country each database reports. A disabled 
 
 A connection can point to another connection or Direct as its immediate fallback. The interface displays the resulting chain. Edit the selected profile's immediate fallback; downstream inherited edges belong to their own profiles. Avoid cycles. Choosing Direct as a fallback intentionally allows a direct path when the primary connection fails.
 
-Disabling a connection keeps its incoming group, client, network, and DNS references. Disabled chain members are skipped in favor of enabled configured backups, but the referring rule itself is not skipped. If none remain, traffic is blocked. There is no implicit Direct fallback. A disabled tunnel or external client is not started and is not health-probed. Re-enable it and Apply to restore its saved settings. DNS remains subject to its separate strict/direct failure policy.
+Disabling a connection keeps its incoming group, client, network, and DNS references. Disabled chain members are skipped in favor of enabled configured backups, but the referring rule itself is not skipped. If none remain, traffic is blocked. There is no implicit Direct fallback. A disabled profile is not started or health-probed. Re-enable it and Apply to restore its saved settings. DNS remains subject to its separate strict/direct failure policy.
 
 Periodic health checks measure HTTP requests, not ICMP ping. They are separate from the manual HTTPS and transfer checks in Diagnostics.
 
@@ -78,13 +78,15 @@ Periodic health checks measure HTTP requests, not ICMP ping. They are separate f
 
 DNS settings choose upstream resolvers and whether requests travel directly or through a connection. Bootstrap addresses help resolve encrypted resolver hostnames. Failure policy controls whether a failed selected path may use direct DNS. Filter lists and exceptions change DNS answers, not every possible form of application traffic.
 
+Routing DNS through a connection requires DoH or DoT upstreams. For a provider feed, select the [subscription](user-guide.md#subscriptions) rather than an individual server; the selected tunnel can change as the subscription switches servers.
+
 KeenProxy accepts raw sing-box profiles for DNS only when their type is supported as a tunnel. For example, a named `direct` outbound (including a router-interface profile), `selector`, or `shadowtls` is not eligible, and neither is a tunnel with one of these profiles anywhere in its fallback chain. If an edit makes the selected DNS tunnel ineligible, change the DNS route or remove the incompatible fallback before applying. The built-in **Direct** fallback is separate: validation rejects it in strict mode and allows it only when the failure policy permits direct DNS.
 
 Switching to DNS through a connection starts in strict mode and selects a compatible tunnel if one is available. If the selection stays empty, remove a **Direct** fallback from a tunnel or explicitly allow direct DNS before selecting a tunnel that needs it.
 
 If KeenProxy uses a resolver on the LAN and that resolver forwards requests through this router on port 53, the router can send them back to the same resolver. In **Settings → DNS → Advanced settings**, add the resolver's source IPv4 address to the DNS interception exceptions and choose **Apply**. This is `dns.bypass_sources` in YAML, for example `bypass_sources: ["192.168.1.100"]` under `dns`. Use a fixed address or DHCP reservation for the resolver. An empty list preserves the default interception behavior.
 
-The exception bypasses KeenProxy for all UDP/TCP port 53 queries from those addresses on the configured LAN interface, including DNS filtering for those queries. It does not affect other clients, application routing on other ports, or encrypted DNS rules. Only add trusted resolvers that need this exception; the router's own forwarding rules still apply.
+The exception bypasses KeenProxy for all UDP/TCP port 53 queries from those addresses on the configured ingress interfaces, including DNS filtering for those queries. It does not affect other clients, application routing on other ports, or encrypted DNS rules. Only add trusted resolvers that need this exception; the router's own forwarding rules still apply.
 
 Use your router's actual network test procedure to evaluate UDP/TCP interception and encrypted-DNS handling. Applications can use their own resolvers. The UI and demo do not establish universal DNS-leak protection.
 

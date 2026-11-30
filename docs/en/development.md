@@ -26,6 +26,12 @@ python3 -m http.server 8097 --directory site
 
 Open `http://localhost:8097/` for English, `/ru/` for Russian and `/demo/` for the independent demo. The server serves static files only. `npm run build` still builds the normal router UI in `web/dist`; `build:demo` writes to `web/dist-demo`.
 
+## Go test coverage
+
+Run `CGO_ENABLED=0 make coverage` to generate `coverage.out` with the same Go version, full-build tags, and Go packages as `make test`. Run `go tool cover -func=coverage.out` to inspect statement coverage locally. The report does not include the lite build, frontend, installer, or network integration tests.
+
+The separate **Go coverage** workflow uploads the report to [Codecov](https://app.codecov.io/gh/ordo-systems/keen-proxy) using GitHub OIDC on pushes to `main` and manual runs on `main`. Enable the repository in Codecov before the first upload; no upload secret is required. The README badge tracks `main`. Coverage has no merge threshold and is not a release gate.
+
 ## Preset catalog
 
 Manage presets in [keenproxy-presets](https://github.com/ordo-systems/keenproxy-presets). KeenProxy embeds the complete catalog at `internal/catalog/presets.json`, pinned by `presets.version` and `presets.sha256` alongside it. Builds and routers do not download it. `make check-presets` verifies the vendored files offline.

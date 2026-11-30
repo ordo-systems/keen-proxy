@@ -115,7 +115,11 @@ const appliedExit = computed(() => {
   const saved = store.applied.value
   if (!current || !saved || !appliedOff(current.id)) return ''
   if (import.meta.env.MODE === 'demo') return simulatedExit(saved, current.id)
-  return activeExit(saved, current.id, store.state.status?.failover?.[current.id]?.active)
+  const observed = store.state.status?.failover?.[current.id]
+  // A blocked selector is authoritative only when it still matches the applied configuration.
+  if (observed?.active === 'block' && observed.chain.length === 1 && observed.chain[0] === 'block' &&
+      simulatedExit(saved, current.id) === 'block') return 'block'
+  return activeExit(saved, current.id, observed?.active)
 })
 
 const connName = (id: string) =>

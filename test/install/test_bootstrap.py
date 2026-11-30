@@ -155,6 +155,43 @@ esac''')
         self.assertEqual(recorded, [f'queried -config {self.config}'] * count)
 
 
+class BootstrapPrivilegeTest(unittest.TestCase):
+    def test_system_prefix_requires_verified_root(self):
+        # Run the real preflight without touching host /opt or starting installation.
+        preamble = r'''
+function [ {
+    if [[ "$*" == '-x /opt/etc/init.d/rc.unslung ]' ]]; then return 0; fi
+    builtin [ "$@"
+}
+command() {
+    if [[ "$*" == '-v pidof' ]]; then return 1; fi
+    builtin command "$@"
+}
+'''
+        script = preamble + (ROOT / 'tools/bootstrap.sh').read_text()
+        env = dict(os.environ, KEENPROXY_PLATFORM='entware', KEENPROXY_PREFIX='/opt')
+        root_required = 'run this script as root'
+        uid_unknown = 'cannot determine effective UID'
+        for name, id_command, busybox_command, expected in (
+            ('standalone root', 'echo 0', 'echo 1000', 'missing dependency: pidof'),
+            ('BusyBox root', 'return 127', 'echo 0', 'missing dependency: pidof'),
+            ('standalone nonroot', 'echo 1000', 'echo 0', root_required),
+            ('BusyBox nonroot', 'return 127', 'echo 1000', root_required),
+            ('both unavailable', 'return 127', 'return 127', uid_unknown),
+            ('invalid output', 'echo unknown', 'echo 0', f'{uid_unknown}: invalid id output'),
+        ):
+            with self.subTest(name=name):
+                functions = (
+                    f'id() {{ [[ "$*" == "-u" ]] || return 2; {id_command}; }}\n'
+                    f'busybox() {{ [[ "$*" == "id -u" ]] || return 2; {busybox_command}; }}\n'
+                )
+                result = subprocess.run(['bash', '-s', '--'], input=functions + script,
+                                        env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertTrue(result.stderr.strip().startswith(f'KeenProxy: {expected}'),
+                                result.stderr)
+
+
 class BootstrapTest(BootstrapFixture):
     @property
     def release_record(self):

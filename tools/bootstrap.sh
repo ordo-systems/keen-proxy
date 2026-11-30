@@ -108,8 +108,16 @@ if [ "$platform" = openwrt ]; then
 else
     [ -x "$prefix/etc/init.d/rc.unslung" ] || fail 'install Entware before running this script'
 fi
-if { [ "$prefix" = /opt ] || [ "$prefix" = / ]; } && [ "$(id -u)" != 0 ]; then
-    fail 'run this script as root'
+if [ "$prefix" = /opt ] || [ "$prefix" = / ]; then
+    # Some BusyBox installations expose the id applet without an id executable.
+    if ! uid=$(id -u 2>/dev/null) && ! uid=$(busybox id -u 2>/dev/null); then
+        fail 'cannot determine effective UID; install id or BusyBox with the id applet'
+    fi
+    case "$uid" in
+        0) ;;
+        ''|*[!0-9]*) fail 'cannot determine effective UID: invalid id output' ;;
+        *) fail 'run this script as root' ;;
+    esac
 fi
 command -v pidof >/dev/null 2>&1 || fail 'missing dependency: pidof'
 

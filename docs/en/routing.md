@@ -24,7 +24,7 @@ Country groups match the **destination IP address** against the GeoIP database. 
 ### Send everything except Russia through a tunnel
 
 1. Create or import a working connection, then open **Rules → Whitelist**.
-2. Choose **By country**. A new group starts with Russia (`RU`) selected and **All except these** enabled. Select the group name to rename it if needed.
+2. In **Countries and categories**, choose **Add country rule**. A new group starts with Russia (`RU`) selected and **All except these** enabled. Select the group name to rename it if needed.
 3. In **Countries**, keep `RU`, or add more countries to exclude. Use **Only these countries** instead to match just the selected countries.
 4. Set **Connection** to the desired profile, for example **Finland WG**. **Direct** bypasses the tunnel; **Block** rejects matching traffic.
 5. Open **Connections → Clients** and ensure the relevant network or device uses **Split**. Review the shared draft and choose **Apply** once.

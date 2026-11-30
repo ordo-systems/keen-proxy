@@ -185,7 +185,9 @@ See `examples/subscriptions.yaml` for a manual-mode feed with materialized membe
 
 ## 3. Add a routing group
 
-Open **Rules → Whitelist**. Create a group, name it, select its target connection or subscription (or **Direct**/**Block**), and add domains or addresses. For example, direct `work.example.com` to the Netherlands profile. Review imported entries before confirming; country selectors express broader policies.
+Open **Rules → Whitelist**. In **Domain and IP groups**, choose **Add group**, name it, select its target connection or subscription (or **Direct**/**Block**), and add domains or addresses. For example, direct `work.example.com` to the Netherlands profile. Review imported entries before confirming.
+
+Add country and IP-category rules in **Countries and categories**. Both sections are visible even when empty.
 
 Use `ru`, `.ru`, or `*.ru` to match the entire `.ru` domain suffix. All three match `ru` itself and names such as `example.ru`, but not `guru` or `example.ru.com`. This matches domain names, not the country of an IP address.
 The entry editor shows which entire zones will match before you save the draft. A single label consisting only of digits (such as `10`) is not a valid suffix; enter a full IP address or CIDR prefix to match by address.

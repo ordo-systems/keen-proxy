@@ -207,14 +207,21 @@ function allowedTarget(preferred?: string, tunnel = false) {
   return choices[0]?.value ?? 'direct'
 }
 
+// Reveal the new draft group if the current filters would hide it.
+function appendGroup(group: Group) {
+  groups.value.push(group)
+  search.value = ''
+  if (tab.value !== 'all') tab.value = group.target
+}
+
 function addGroup() {
-  groups.value.push({ name: t('groups.newGroup'), target: allowedTarget(tab.value), entries: [] })
+  appendGroup({ name: t('groups.newGroup'), target: allowedTarget(tab.value), entries: [] })
   expanded.value = [groupKey(groups.value.at(-1)!)]
 }
 
 // Default country routing sends everything except Russia to the first connection.
 function addCountryGroup() {
-  groups.value.push({
+  appendGroup({
     name: t('groups.exceptRussia'),
     target: allowedTarget(tab.value, true),
     entries: [],
@@ -225,7 +232,7 @@ function addCountryGroup() {
 
 // Category routing defaults to the lists of resources blocked in Russia.
 function addCategoryGroup() {
-  groups.value.push({
+  appendGroup({
     name: t('groups.blockedInRussia'),
     target: allowedTarget(tab.value, true),
     entries: [],
@@ -492,18 +499,6 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
       </div>
       <div class="head-actions">
         <GroupPriority :groups="groups" />
-        <NButton type="primary" @click="addGroup">
-          <template #icon><Plus :size="16" /></template>
-          {{ t('groups.group') }}
-        </NButton>
-        <NButton @click="addCountryGroup">
-          <template #icon><Globe :size="16" /></template>
-          {{ t('groups.byCountry') }}
-        </NButton>
-        <NButton @click="addCategoryGroup">
-          <template #icon><Tags :size="16" /></template>
-          {{ t('groups.byCategory') }}
-        </NButton>
       </div>
     </div>
 
@@ -579,51 +574,56 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
             t('ui.hidden', { n: hiddenSelected })
           }}</small>
         </div>
-        <div class="desktop-groups">
-          <NDataTable
-            v-model:expanded-row-keys="expanded"
-            :columns="columns"
-            :data="rows"
-            :row-key="(r) => r.key"
-            :bordered="false"
-            :scroll-x="600"
-            size="small"
-          />
-          <p
-            v-if="tab !== 'all' && !rows.length && !countryRows.length"
-            class="muted"
-          >
-            {{ t('groups.noneForTarget', { target: targetLabel(tab) }) }}
-          </p>
-
-          <section v-if="countryRows.length" class="countries">
-            <h2><Globe :size="16" /> {{ t('groups.byGeo') }}</h2>
-            <p class="muted">{{ t('groups.countryIntro') }} {{ t('groups.countrySwitch') }}</p>
-            <NAlert v-if="noCategoryDB" type="warning" class="cat-warn">
+        <section
+          v-for="section in [
+            { id: 'domain', label: t('ui.domainGroups'), items: rows, columns },
+            { id: 'geo', label: t('groups.byGeo'), items: countryRows, columns: countryColumns },
+          ]"
+          :key="section.id"
+          class="rules-section"
+          :aria-labelledby="`rules-${section.id}-heading`"
+        >
+          <div class="section-head">
+            <h2 :id="`rules-${section.id}-heading`">{{ section.label }}</h2>
+            <div class="section-actions">
+              <template v-if="section.id === 'geo'">
+                <NButton @click="addCountryGroup">
+                  <template #icon><Globe :size="16" /></template>
+                  {{ t('groups.byCountry') }}
+                </NButton>
+                <NButton @click="addCategoryGroup">
+                  <template #icon><Tags :size="16" /></template>
+                  {{ t('groups.byCategory') }}
+                </NButton>
+              </template>
+              <NButton v-else type="primary" @click="addGroup">
+                <template #icon><Plus :size="16" /></template>
+                {{ t('groups.group') }}
+              </NButton>
+            </div>
+          </div>
+          <template v-if="section.id === 'geo'">
+            <p class="section-note muted">{{ t('groups.countryIntro') }} {{ t('groups.countrySwitch') }}</p>
+            <NAlert v-if="noCategoryDB && section.items.length" type="warning" class="cat-warn">
               {{ t('groups.noCategoryDB') }}
               <router-link to="/lists/geoip">{{ t('nav.geoip') }}</router-link>
             </NAlert>
+          </template>
+          <p v-if="!section.items.length" class="section-empty muted">
+            {{ t(search.trim() || tab !== 'all' ? 'groups.noMatchingRules' : section.id === 'geo' ? 'groups.noGeoRules' : 'groups.noDomainGroups') }}
+          </p>
+          <div v-if="section.items.length" class="desktop-groups">
             <NDataTable
               v-model:expanded-row-keys="expanded"
-              :columns="countryColumns"
-              :data="countryRows"
+              :columns="section.columns"
+              :data="section.items"
               :row-key="(r) => r.key"
               :bordered="false"
-              :scroll-x="1040"
+              :scroll-x="section.id === 'geo' ? 1040 : 600"
               size="small"
             />
-            <p class="muted">{{ t('groups.skipped') }}</p>
-          </section>
-        </div>
-        <div class="mobile-groups">
-          <section
-            v-for="section in [
-              { label: t('ui.domainGroups'), items: rows },
-              { label: t('ui.countryGroups'), items: countryRows },
-            ]"
-            :key="section.label"
-          >
-            <h2>{{ section.label }}</h2>
+          </div>
+          <div v-if="section.items.length" class="mobile-groups">
             <article
               v-for="{ g, key } in section.items"
               :key="key"
@@ -692,10 +692,9 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
                 }}</NButton>
               </div>
             </article>
-          </section>
-          <p class="muted">{{ t('groups.countryIntro') }} {{ t('groups.countrySwitch') }}</p>
-          <p class="muted">{{ t('groups.skipped') }}</p>
-        </div>
+          </div>
+          <p v-if="section.id === 'geo' && section.items.length" class="section-note muted">{{ t('groups.skipped') }}</p>
+        </section>
       </div>
       <aside v-if="selectedGroups.length" class="bulk-panel">
         <h2>{{ t('ui.changeRoute') }}</h2>
@@ -771,8 +770,10 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
   font-size: 13px;
   line-height: 1;
 }
-.countries {
-  margin-top: 24px;
+.rules-section + .rules-section {
+  margin-top: 28px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
 }
 .cat-warn {
   margin-bottom: 10px;
@@ -780,16 +781,27 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
 .cat-warn a {
   color: var(--accent);
 }
-.countries h2 {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 15px;
-  margin: 0 0 4px;
+.rules-section .section-head {
+  margin-bottom: 10px;
 }
-.countries p {
-  margin: 0 0 10px;
+.rules-section h2 {
+  font-size: 16px;
+  margin: 0;
+}
+.section-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.section-note,
+.section-empty {
+  margin: 10px 0;
   font-size: 13px;
+}
+.section-empty {
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
 }
 :deep(.cchip.except) {
   border-color: var(--accent);
@@ -895,9 +907,8 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
   .mobile-groups {
     display: block;
   }
-  .mobile-groups h2 {
-    font-size: 18px;
-    margin: 20px 0 6px;
+  .section-actions :deep(.n-button) {
+    min-height: 44px;
   }
   .mobile-group {
     border-bottom: 1px solid var(--line);

@@ -1,6 +1,5 @@
 export const redesignRu = {
-  domainGroups: 'Доменные группы',
-  countryGroups: 'Группы стран',
+  domainGroups: 'Группы доменов и IP',
   rules: 'Правила',
   overview: 'Обзор',
   diagnostics: 'Диагностика',
@@ -161,8 +160,7 @@ export const redesignRu = {
   disabledCheck: 'Это применённое соединение отключено. Проверки не выполняются.',
 }
 export const redesignEn: Record<keyof typeof redesignRu, string> = {
-  domainGroups: 'Domain groups',
-  countryGroups: 'Country groups',
+  domainGroups: 'Domain and IP groups',
   rules: 'Rules',
   overview: 'Overview',
   diagnostics: 'Diagnostics',

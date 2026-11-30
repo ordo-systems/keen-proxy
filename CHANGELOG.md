@@ -27,6 +27,7 @@
 - Add router-interface connections to the wizard, using Keenetic interface descriptions when they match and kernel interface names on OpenWrt.
 - Upgrade embedded sing-box-lx to v1.14.4-lx.37 and use its WireGuard/AWG fork with a smaller receive batch to reduce memory growth during repeated Apply.
 - Retry eligible installer preflight failures once with the checksummed bootstrap from the selected release, without retrying failed service starts or checksum errors.
+- Check installer privileges with the BusyBox `id` applet when standalone `id` is unavailable, and report an undetectable UID separately from a non-root user.
 - Add Keenetic legacy firewall module checks and token-confirmed temporary firmware module loading to Diagnostics. A token entered here authorizes only that load; it does not create a panel session.
 - Allow explicitly opted-in Keenetic firmware modules to load at startup; try the saved forwarding guard module before managed updates.
 - Warn on the Overview when a needed Keenetic firmware module is present but its kernel capability is not registered.

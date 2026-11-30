@@ -9,6 +9,8 @@
 
 В KeenProxy можно выбрать, какие устройства, домены, диапазоны IP и страны идут через туннель, напрямую или блокируются. Веб-панель показывает нагрузку роутера. В установках под управлением Entware или нативного OpenWrt из неё можно обновиться, запланировать обновление или вернуться к предыдущей версии. Проект экспериментальный; совместимость с роутером и набор протоколов зависят от прошивки, модулей ядра и варианта сборки.
 
+Если KeenProxy вам пригодился, можете [поддержать проект на Boosty](https://boosty.to/ordosystems/donate).
+
 KeenProxy требует **не менее 256 МиБ общей оперативной памяти роутера**. Оставьте запас для прошивки и других служб: минимум не гарантирует работу при любой нагрузке. Экспериментальные сборки OpenWrt доступны для x86-64, 32-битного x86 с SSE2, ARM32, ARM64 и MIPS с обоими порядками байтов. [Требования к роутеру](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#experimental-openwrt-support)
 
 [![Обзор веб-панели с синтетическим трафиком, нагрузкой роутера и состоянием соединений](../assets/screenshots/ru-landing-overview.png)](https://ordo-systems.github.io/keen-proxy/demo/)
@@ -180,8 +182,6 @@ cd web && npm test && npm run build
 Проекту полезны отчёты о совместимости, тесты, документация, переводы, диагностика и улучшения доступности. Перед отправкой изменений или диагностики прочтите [CONTRIBUTING.md](https://github.com/ordo-systems/keen-proxy/blob/main/CONTRIBUTING.md), [AGENTS.md](https://github.com/ordo-systems/keen-proxy/blob/main/AGENTS.md) и [SECURITY.md](https://github.com/ordo-systems/keen-proxy/blob/main/SECURITY.md). Комментарии к коду и документацию для разработчиков пишите по-английски. Интерфейс доступен на английском и русском.
 
 Для сопровождающих: [порядок выпуска](https://github.com/ordo-systems/keen-proxy/blob/main/RELEASING.md). Локальные рабочие отчёты и записи агентов не входят в публичный репозиторий.
-
-Если KeenProxy вам пригодился, можно [поддержать проект на Boosty](https://boosty.to/ordosystems/donate).
 
 ## Лицензия и благодарности
 

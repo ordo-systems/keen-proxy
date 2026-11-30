@@ -157,3 +157,22 @@ func (d *Daemon) recordFirewallRecovery(event *journal.FirewallEvent) {
 		Details: details, Firewall: event,
 	})
 }
+
+// removeFirewall removes active interception rules using a fresh bounded context.
+func (d *Daemon) removeFirewall() error {
+	// Cleanup must also run after the serving context is canceled. A full
+	// Remove flushes and deletes owned chains, so it needs more than the short
+	// watchdog detach budget to leave clients fail-open.
+	ctx, cancel := context.WithTimeout(context.Background(), firewallRemoveTimeout)
+	defer cancel()
+	plan := d.plan
+	if d.planDetachPending {
+		plan.Mode = model.InterceptTProxy
+	}
+	if err := d.opt.Firewall.Remove(ctx, plan); err != nil {
+		d.planDetachPending = true
+		return err
+	}
+	d.planOn, d.planPending, d.planDetachPending = false, false, false
+	return nil
+}

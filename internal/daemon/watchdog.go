@@ -1,0 +1,95 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/ordo-systems/keen-proxy/internal/compile"
+)
+
+// watch refreshes topology and neighbor addresses and restores missing interception rules.
+func (d *Daemon) watch(ctx context.Context) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if ctx.Err() != nil {
+		return
+	}
+	if prev := d.rollbackPending; prev != nil {
+		// Restore the previous snapshot before allowing neighbor refresh
+		// or firewall-only repair to update the plan.
+		retryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := d.applyLocked(retryCtx, prev); err != nil {
+			d.log.Error("retry previous configuration", "err", err)
+		}
+		return
+	}
+	topology, ok := d.refreshTopologyLocked(ctx)
+	if !ok {
+		return
+	}
+	n := d.readNeighbors(topology.Ingress.Interfaces, len(d.cfg.LAN.AdditionalInterfaces) != 0)
+	uniqueChanged := !maps.Equal(n.Unique, d.neighbors.Unique)
+	if d.neighborUpdatePending || uniqueChanged || !maps.EqualFunc(n.Multiple, d.neighbors.Multiple, slices.Equal) {
+		previous := d.neighbors
+		d.neighbors = n
+		// Compile and publish separately: a rejected compile leaves the
+		// accepted artifacts untouched, while a partial publication must stay
+		// detached until every rule-set is rewritten.
+		out, err := d.compileConfigLocked(d.cfg, topology)
+		if err != nil {
+			d.neighbors = previous
+			d.neighborUpdatePending = true
+			d.log.Error("recompile", "err", err)
+			if errors.Is(err, compile.ErrIngressRuleBudget) {
+				// No files changed; the last accepted plan can still be repaired.
+				d.checkFirewall(ctx, "watchdog")
+			}
+			return
+		}
+		d.neighborUpdatePending = false
+		if err := d.publishCompiledLocked(out); err != nil {
+			d.neighbors = previous
+			d.dependenciesPending = true
+			d.log.Error("publish address update", "err", err)
+			d.discardUnsafePlanLocked(ctx)
+			return
+		}
+		if uniqueChanged {
+			if details := neighborsChange(previous.Unique, n.Unique); details != "" {
+				d.audit("watchdog", "Device addresses updated", "clients", "info", details)
+			}
+		}
+		// Client addresses live in watched rule-set files, so sing-box can
+		// pick up changes without restarting.
+		if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
+			d.log.Error("restart sing-box", "err", err)
+		} else if restarted {
+			d.log.Warn("sing-box configuration changed after address updates, core restarted")
+		}
+		d.plan = out.Plan
+		if !d.planPending {
+			if err := d.installFirewall(ctx); err != nil && ctx.Err() == nil {
+				d.log.Error("rule update", "err", err)
+			}
+			return
+		}
+	}
+	d.checkFirewall(ctx, "watchdog")
+}
+
+// discardUnsafePlanLocked confirms removal of entry jumps after a failed
+// topology-driven update. Rules built from the previous snapshot may still
+// intercept traffic that is no longer eligible.
+func (d *Daemon) discardUnsafePlanLocked(ctx context.Context) {
+	d.planPending = true
+	if !d.planOn && !d.planDetachPending {
+		return
+	}
+	if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
+		d.log.Warn("detach stale interception", "err", err)
+	}
+}

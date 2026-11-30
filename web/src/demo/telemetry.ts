@@ -1,6 +1,6 @@
 import { firewallAudit } from './firewall.ts'
 import type { Config, GeoLookup, JournalEntry, JournalKind, JournalPage, StatPoint, StatsSnapshot } from '../types'
-import { activeExit, simulatedRoute } from '../activation.ts'
+import { connectionAvailable, simulatedExit, simulatedRoute } from '../activation.ts'
 import { isRemoteQUICCancel, lowerJournalText, matchesJournalText } from '../journal.ts'
 
 export const DEMO_TICK_MS = 3000
@@ -54,8 +54,10 @@ function sample(frame: number, scale: number, epoch: number): StatPoint {
 
 // Build a moving time window without replaying missed ticks or changing old points.
 function snapshot(config: Config, frame: number, epoch: number, series: boolean): StatsSnapshot {
+  const connections = config.connections ?? []
   const outbounds = tags(config).map(tag => {
-    if (config.connections?.some(connection => connection.id === tag && connection.disabled)) return idle(tag, frame, epoch, series)
+    const connection = connections.find(item => item.id === tag)
+    if (connection && !connectionAvailable(connections, connection)) return idle(tag, frame, epoch, series)
     const scale = 1 + [...tag].reduce((sum, char) => sum + char.charCodeAt(0), 0) % 4
     const current = sample(frame, scale, epoch)
     const total = volume(frame, scale)
@@ -89,7 +91,7 @@ function routeEntry(frame: number, epoch: number, config: Config, lookupGeo: (ip
   return {
     id: frame + 1, time: new Date(epoch + frame * DEMO_TICK_MS).toISOString(),
     host: destination.host, ip: destination.ip, client: '192.168.7.10',
-    outbound: routed?.outbound ?? activeExit(config, preferred),
+    outbound: routed?.outbound ?? simulatedExit(config, preferred),
     rule: routed?.rule || 'Simulated traffic',
     network: 'tcp', destination_port: 443,
   }

@@ -213,9 +213,15 @@ export function geoInactive(group: Group): boolean {
   return isGeo(group) && !group.disabled && ruleActive(group) === 0
 }
 
+// A typed detour uses the carrier itself, not any of its fallback profiles.
+export function connectionAvailable(connections: readonly Connection[], connection: Connection): boolean {
+  return !connection.disabled && (!connection.detour ||
+    connections.some(carrier => carrier.id === connection.detour && !carrier.disabled))
+}
+
 export function activeChain(connections: Connection[], id: string): string[] {
   const active = connectionChain(connections, id).filter(
-    (member) => member === 'direct' || connections.some((connection) => connection.id === member && !connection.disabled),
+    (member) => member === 'direct' || connections.some(connection => connection.id === member && !connection.disabled),
   )
   return active.length ? active : ['block']
 }
@@ -225,6 +231,14 @@ export function activeExit(config: Config, target: string, observed?: string): s
   if (target === 'direct' || target === 'block') return target
   const chain = activeChain(config.connections ?? [], target)
   return observed && chain.includes(observed) ? observed : chain[0] ?? 'block'
+}
+
+// The demo has no live selector; skip profiles whose typed carrier is off.
+export function simulatedExit(config: Config, target: string): string {
+  if (target === 'direct' || target === 'block') return target
+  const connections = config.connections ?? []
+  return connectionChain(connections, target).find(member => member === 'direct' ||
+    connections.some(connection => connection.id === member && connectionAvailable(connections, connection))) ?? 'block'
 }
 
 export function entryMatches(entry: string, host: string): boolean {
@@ -279,7 +293,7 @@ export function simulatedRoute(
   const groups = [...(config.groups ?? [])].sort((a, b) => groupPriority(a) - groupPriority(b))
   for (const group of groups) {
     if (groupMatches(group, host, country, categories, address))
-      return { outbound: activeExit(config, group.target), rule: group.name }
+      return { outbound: simulatedExit(config, group.target), rule: group.name }
   }
   return null
 }

@@ -29,12 +29,12 @@ import { api } from '../api'
 import { useStats } from '../useStats'
 import { ago, bits, bytes, duration, mbit } from '../format'
 import { mask, protocolOf, serverOf } from '../conn'
-import { removeConnection } from '../connectionDraft'
+import { hasDetourDependents, removeConnection } from '../connectionDraft'
 import { boundRouterInterface } from '../routerInterface'
 import { countryName, flag } from '../countries'
 import type { Connection } from '../types'
 import { useHostTraffic } from '../useHostTraffic'
-import { activeExit, ruleActive } from '../activation'
+import { activeExit, ruleActive, simulatedExit } from '../activation'
 import ConnectionHealth from '../components/ConnectionHealth.vue'
 import AreaChart from '../components/AreaChart.vue'
 import ConnectionDialog from '../components/ConnectionDialog.vue'
@@ -114,7 +114,12 @@ const appliedExit = computed(() => {
   const current = conn.value
   const saved = store.applied.value
   if (!current || !saved || !appliedOff(current.id)) return ''
-  return activeExit(saved, current.id, store.state.status?.failover?.[current.id]?.active)
+  if (import.meta.env.MODE === 'demo') return simulatedExit(saved, current.id)
+  const observed = store.state.status?.failover?.[current.id]
+  // A blocked selector is authoritative only when it still matches the applied configuration.
+  if (observed?.active === 'block' && observed.chain.length === 1 && observed.chain[0] === 'block' &&
+      simulatedExit(saved, current.id) === 'block') return 'block'
+  return activeExit(saved, current.id, observed?.active)
 })
 
 const connName = (id: string) =>
@@ -353,6 +358,11 @@ function edit() {
 function remove() {
   const c = conn.value
   if (!c) return
+  const config = cfg.value
+  if (hasDetourDependents(config.connections ?? [], c.id)) {
+    message.warning(t('conn.inUseDetour'))
+    return
+  }
   const used =
     usage.value.groups.length +
     usage.value.clients +
@@ -376,7 +386,12 @@ function remove() {
     positiveText: t('common.delete'),
     negativeText: t('common.cancel'),
     onPositiveClick: () => {
-      removeConnection(cfg.value.connections!, c.id)
+      const live = config.connections
+      if (cfg.value !== config || !live?.includes(c)) {
+        message.warning(t('ui.configChanged'))
+        return
+      }
+      if (!removeConnection(live, c.id)) message.warning(t('conn.inUseDetour'))
     },
   })
 }

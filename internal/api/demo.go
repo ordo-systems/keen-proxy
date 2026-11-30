@@ -101,27 +101,23 @@ func (d *Demo) Status(context.Context) daemon.Status {
 	st.Health = map[string]daemon.ConnHealth{}
 	demoCountries := []string{"FI", "NL", "DE", "SE", "EE", "LV"}
 	for i, c := range d.cfg.Connections {
-		if c.Disabled {
-			st.Health[c.ID] = daemon.ConnHealth{Error: "connection is disabled"}
+		if issue := demoConnectionIssue(d.cfg, c.ID); issue != "" {
+			st.Health[c.ID] = daemon.ConnHealth{Error: issue}
 			continue
 		}
 		st.ConnCountries[c.ID] = demoCountries[i%len(demoCountries)]
 		st.Health[c.ID] = daemon.ConnHealth{OK: true, Checked: time.Now().Add(-4 * time.Second), Since: d.started, Latency: int64(60 + 23*i)}
 	}
 	// Simulate failure of the first connection and traffic through its fallback.
-	for i, c := range d.cfg.Connections {
-		if c.Fallback == "" && !c.Disabled {
+	for _, c := range d.cfg.Connections {
+		if c.Fallback == "" && demoConnectionIssue(d.cfg, c.ID) == "" {
 			continue
 		}
 		if st.Failover == nil {
 			st.Failover = map[string]daemon.FailoverInfo{}
 		}
-		chain := d.cfg.ActiveChain(c.ID)
-		active := chain[0]
-		if i == 0 && !c.Disabled && len(chain) > 1 {
-			active = chain[1]
-		}
-		st.Failover[c.ID] = daemon.FailoverInfo{Active: active, Chain: chain}
+		chain := demoChain(d.cfg, c.ID)
+		st.Failover[c.ID] = daemon.FailoverInfo{Active: demoChainExit(d.cfg, c.ID, chain), Chain: chain}
 		for j, m := range chain {
 			if m == model.TargetDirect || m == model.TargetBlock {
 				continue
@@ -160,7 +156,7 @@ func (d *Demo) Devices() []daemon.Device {
 // selected connection and a few unrelated hosts.
 func (d *Demo) demoHosts(tag string) []string {
 	for _, cn := range d.cfg.Connections {
-		if cn.ID == tag && cn.Disabled {
+		if cn.ID == tag && demoConnectionIssue(d.cfg, tag) != "" {
 			return nil
 		}
 	}
@@ -199,8 +195,45 @@ func demoActive(cfg *model.Config, target string) string {
 		}
 		return members[0]
 	}
-	chain := cfg.ActiveChain(target)
-	if len(cfg.Connections) > 0 && cfg.Connections[0].ID == target && !cfg.Connections[0].Disabled && len(chain) > 1 {
+	return demoChainExit(cfg, target, demoChain(cfg, target))
+}
+
+// A typed detour uses the AWG profile itself, not the carrier's fallback.
+func demoConnectionIssue(cfg *model.Config, id string) string {
+	for i := range cfg.Connections {
+		cn := &cfg.Connections[i]
+		if cn.ID != id {
+			continue
+		}
+		if cn.Disabled {
+			return "connection is disabled"
+		}
+		if cn.Detour == "" {
+			return ""
+		}
+		for j := range cfg.Connections {
+			carrier := &cfg.Connections[j]
+			if carrier.ID == cn.Detour && !carrier.Disabled {
+				return ""
+			}
+		}
+		return "detour carrier is unavailable"
+	}
+	return "connection is unavailable"
+}
+
+func demoChain(cfg *model.Config, target string) []string {
+	chain := slices.DeleteFunc(cfg.ActiveChain(target), func(member string) bool {
+		return member != model.TargetDirect && member != model.TargetBlock && demoConnectionIssue(cfg, member) != ""
+	})
+	if len(chain) == 0 {
+		return append(chain, model.TargetBlock)
+	}
+	return chain
+}
+
+func demoChainExit(cfg *model.Config, target string, chain []string) string {
+	if len(cfg.Connections) > 0 && cfg.Connections[0].ID == target && chain[0] == target && len(chain) > 1 {
 		return chain[1]
 	}
 	return chain[0]
@@ -220,7 +253,7 @@ func (d *Demo) Stats(withSeries bool) stats.Snapshot {
 	now := time.Now()
 	tags := []string{"direct"}
 	for _, c := range d.cfg.Connections {
-		if c.Disabled {
+		if demoConnectionIssue(d.cfg, c.ID) != "" {
 			continue
 		}
 		tags = append(tags, c.ID)

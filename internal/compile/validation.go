@@ -2,20 +2,23 @@ package compile
 
 import (
 	"encoding/json"
+
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
-// ConnectionValidationConfig contains only profiles and a local resolver: no
-// listeners, rule-set files, firewall, routes from imported configs or services.
+// ConnectionValidationConfig contains the runtime connection graph and a local
+// resolver, without listeners, routing policies, rule-set files or services.
 func ConnectionValidationConfig(cfg *model.Config) ([]byte, error) {
 	profiles, err := connections(cfg)
 	if err != nil {
 		return nil, err
 	}
+	chains, tags := failover(cfg)
+	subChains := subscriptions(cfg, tags)
 	return json.Marshal(obj{
 		"log":       obj{"disabled": true},
 		"dns":       obj{"servers": []obj{{"type": "local", "tag": "validation-dns"}}},
 		"route":     obj{"default_domain_resolver": "validation-dns"},
-		"outbounds": profiles.outbounds, "endpoints": profiles.endpoints,
+		"outbounds": connectionOutbounds(cfg, profiles, chains, subChains, tags), "endpoints": profiles.endpoints,
 	})
 }

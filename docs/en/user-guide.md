@@ -51,6 +51,12 @@ Groups, devices, networks, and DNS settings keep their references to a disabled 
 
 Raw sing-box profiles keep their `detour` and selector references to the configured connection ID. When that connection is disabled, its runtime relay uses the same enabled fallback chain, or blocks if none is available; the saved raw profile is not rewritten.
 
+To reach a VLESS server through an existing AmneziaWG tunnel, edit the VLESS connection, choose the tunnel in **Connect through**, then click **Apply**. Use IP addresses for the VLESS server and the AmneziaWG peer endpoint; the VLESS TLS server name can still be a hostname. The selector supports standalone VLESS links and raw VLESS outbounds without their own `detour`. Routing rules still target the VLESS connection.
+
+With **Connect through**, separate socket binding, a dial resolver, and ECH are not supported on the VLESS profile.
+
+If the selected tunnel is disabled or unavailable, VLESS does not dial its server directly or use the tunnel's fallback. An explicit fallback on the VLESS connection still applies. To roll back to a version without **Connect through**, first clear the selection and apply, or restore a configuration saved before using it.
+
 **Traffic by host** ranks the selected connection's destinations by received traffic since KeenProxy started. It shows the 10 busiest hosts first; when more match, choose **Show all** to load the full list. Search filters the ranking and keeps the chosen view; selecting another connection returns to the top 10. The table refreshes every 5 seconds.
 
 ![Connection profiles and routing targets](../assets/screenshots/en-connections.png)

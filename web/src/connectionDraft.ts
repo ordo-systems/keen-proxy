@@ -1,5 +1,6 @@
+import { serverOf } from './conn.ts'
 import { boundRouterInterface } from './routerInterface.ts'
-import type { Connection, WireGuard } from './types'
+import type { Config, Connection, WireGuard } from './types'
 
 // Bound UTF-8 import payloads and file reads to 2 MiB.
 export const MAX_CONNECTION_FILE = 2 * 1024 * 1024
@@ -267,6 +268,22 @@ function parseWG(text: string): WireGuard {
   return wg
 }
 
+const DETOUR_WRAPPER = 'connection_detour_wrapper'
+
+function rejectWrappedDetour(obj: Profile): void {
+  if (Object.keys(obj).some((key) => key.toLowerCase() === 'detour')) throw new Error(DETOUR_WRAPPER)
+}
+
+// The editor replaces only the payload. Preserve raw fields as entered.
+export function parseEditedRawProfile(raw: string): Pick<Connection, 'outbound' | 'endpoint'> {
+  const obj: unknown = JSON.parse(raw || '{}')
+  if (!object(obj)) throw new Error('Expected JSON object')
+  if (Object.hasOwn(obj, 'outbound') || Object.hasOwn(obj, 'endpoint')) rejectWrappedDetour(obj)
+  if (obj.outbound) return { outbound: obj.outbound as Profile }
+  if (obj.endpoint) return { endpoint: obj.endpoint as Profile }
+  return endpointTypes.has(obj.type as string) ? { endpoint: obj } : { outbound: obj }
+}
+
 // Extract connection profiles only; global routing and DNS settings are not imported.
 function jsonCandidates(obj: Profile): Candidate[] {
   const candidates: Candidate[] = []
@@ -280,6 +297,7 @@ function jsonCandidates(obj: Profile): Candidate[] {
     }
     if (obj[kind] !== undefined) candidates.push({ value: obj[kind], kind })
   }
+  if (candidates.length) rejectWrappedDetour(obj)
   if (!candidates.length && obj.type) candidates.push({ value: obj })
   return candidates
 }
@@ -337,6 +355,88 @@ export function importConnections(
   return raw.startsWith('{') ? jsonProfiles(raw) : [linkProfile(raw)]
 }
 
+const DETOUR_SOURCE = 'connection_detour_source'
+const DETOUR_RAW = 'connection_detour_raw'
+const DETOUR_CARRIER = 'connection_detour_carrier'
+const DETOUR_CONFIG = 'connection_detour_config'
+
+// Keep the typed subset aligned with internal/model.validateDetourOutbound.
+const detourOutboundFields = {
+  type: true, server: true, server_port: true, uuid: true, flow: true, encryption: true,
+  network: true, packet_encoding: true, multiplex: true, tls: true, transport: true,
+}
+const unsupportedDetourTLS = { spoof: true, spoof_method: true, kernel_tx: true, kernel_rx: true }
+
+function validDetourTLS(tls: unknown): boolean {
+  if (tls == null) return true
+  if (!object(tls)) return false
+  for (const [field, value] of Object.entries(tls)) {
+    const key = field.toLowerCase()
+    if (Object.hasOwn(unsupportedDetourTLS, key)) return false
+    if (key === 'engine' && value != null && value !== '' && value !== 'go') return false
+    if (key === 'ech' && value != null && (!object(value) ||
+        Object.entries(value).some(([name, v]) => name.toLowerCase() === 'enabled' && v != null && v !== false))) {
+      return false
+    }
+  }
+  return true
+}
+
+function literalIP(value: unknown): boolean {
+  return typeof value === 'string' && !/\s/.test(value) && (ipv4(value) || ipv6(value))
+}
+
+function literalEndpointHost(host: string): boolean {
+  return literalIP(host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host)
+}
+
+export function detourSourceError(connection: Connection): string | undefined {
+  if (connection.subscription) return DETOUR_SOURCE
+  if (connection.type === 'singbox' && !connection.endpoint && connection.outbound?.type === 'vless') {
+    // The engine's JSON decoder also accepts differently cased field names.
+    if (Object.keys(connection.outbound).some((key) => key.toLowerCase() === 'detour')) return DETOUR_RAW
+    if (!literalIP(connection.outbound.server)) return DETOUR_SOURCE
+    if (Object.keys(connection.outbound).some((key) => !Object.hasOwn(detourOutboundFields, key)) ||
+        !validDetourTLS(connection.outbound.tls)) return DETOUR_CONFIG
+    return
+  }
+  if (connection.type === 'link' && /^vless:\/\//i.test(connection.link?.trim() ?? '')) {
+    try {
+      const endpoint = new URL(connection.link!.trim())
+      if (decodeURIComponent(endpoint.username) && Number(endpoint.port) > 0 && literalEndpointHost(endpoint.hostname)) return
+    } catch {
+      // A malformed link is not eligible for a typed detour.
+    }
+  }
+  return DETOUR_SOURCE
+}
+
+function isDetourCarrier(connection: Connection): boolean {
+  if (connection.type !== 'amneziawg' || connection.subscription || connection.detour ||
+      connection.id === 'direct' || connection.id === 'block') return false
+  const { host, port } = serverOf(connection)
+  return (!host.includes(':') || host.startsWith('[')) && literalEndpointHost(host) &&
+    /^\d+$/.test(port) && Number(port) > 0 && Number(port) <= 65535
+}
+
+// A disabled tunnel can be kept on a connection already using it, but not newly selected.
+export function detourChoices(connections: readonly Connection[], self: string, retained?: string): Connection[] {
+  return connections.filter((c) => c.id !== self && (!c.disabled || c.id === retained) && isDetourCarrier(c))
+}
+
+// Validate relationships even when a saved VLESS or AWG profile is disabled.
+export function connectionDetourError(connections: readonly Connection[], connection: Connection): string | undefined {
+  if (!connection.detour) return
+  const source = detourSourceError(connection)
+  if (source) return source
+  const carrier = connections.find((c) => c.id === connection.detour)
+  if (!carrier || carrier.id === connection.id || !isDetourCarrier(carrier)) return DETOUR_CARRIER
+}
+
+export function hasDetourDependents(connections: readonly Connection[], id: string): boolean {
+  return connections.some((c) => c.detour === id)
+}
+
 // Allow explicit direct fallback; reject cycles and missing connection references.
 export function canFallback(
   list: Connection[],
@@ -374,22 +474,88 @@ export function copyConnection(connection: Connection): Connection {
   return JSON.parse(JSON.stringify(connection)) as Connection
 }
 
-// Reimporting a profile replaces its payload. Administrative state is not part of that payload.
-export function editedConnection(previous: Connection | null | undefined, next: Connection): Connection {
-  if (!previous) return next
+// Reimport changes the payload. With no explicit selection, retain the previous hop.
+export function editedConnection(
+  previous: Connection | null | undefined,
+  next: Connection,
+  detour = previous?.detour ?? next.detour,
+): Connection {
+  if (detour) {
+    const error = detourSourceError(next)
+    if (error) throw new Error(error)
+  }
+  if (!previous && detour === next.detour) return next
   const edited: Connection = { ...next }
-  if (previous.disabled) edited.disabled = true
-  else delete edited.disabled
-  if (previous.fallback) edited.fallback = previous.fallback
-  else delete edited.fallback
+  if (previous) {
+    if (previous.disabled) edited.disabled = true
+    else delete edited.disabled
+    if (previous.fallback) edited.fallback = previous.fallback
+    else delete edited.fallback
+  }
+  if (detour) edited.detour = detour
+  else delete edited.detour
   return edited
+}
+
+function putConnection(cfg: Config, index: number, c: Connection, from?: string): void {
+  const list = cfg.connections ??= []
+  if (index < 0) list.push(c)
+  else list.splice(index, 1, c)
+  if (from === undefined || from === c.id) return
+
+  for (const g of cfg.groups ?? []) if (g.target === from) g.target = c.id
+  for (const n of cfg.networks ?? []) if (n.target === from) n.target = c.id
+  for (const client of cfg.clients ?? []) if (client.target === from) client.target = c.id
+  for (const connection of list) {
+    if (connection.fallback === from) connection.fallback = c.id
+    if (connection.detour === from) connection.detour = c.id
+  }
+  if (cfg.dns.connection === from) cfg.dns.connection = c.id
+}
+
+// Validate a copy and stage the same change only if the form and draft still match.
+export async function stageConnectionEdit(
+  config: Config,
+  previous: Connection | null | undefined,
+  next: Connection,
+  validate: (cfg: Config) => Promise<unknown>,
+  isCurrent: () => boolean,
+): Promise<void> {
+  const list = config.connections ?? []
+  const index = previous ? list.indexOf(previous) : -1
+  if (!isCurrent() || (previous && index < 0)) throw new Error(DRAFT_CHANGED)
+  const from = previous?.id
+  if (next.detour && next.detour !== previous?.detour && list.some((c) => c.id === next.detour && c.disabled)) {
+    throw new Error(DETOUR_CARRIER)
+  }
+  if (next.type === 'amneziawg' || (previous && boundRouterInterface(previous)) ||
+      next.detour || previous?.detour || (from !== undefined && hasDetourDependents(list, from))) {
+    const snapshot = JSON.stringify(config)
+    const candidate = JSON.parse(snapshot) as Config
+    putConnection(candidate, index, copyConnection(next), from)
+    const profiles = candidate.connections!
+    for (const c of profiles) {
+      const error = connectionDetourError(profiles, c)
+      if (error) throw new Error(error)
+    }
+    try {
+      await validate(candidate)
+    } finally {
+      if (!isCurrent() || (previous && config.connections?.[index] !== previous) ||
+          JSON.stringify(config) !== snapshot) throw new Error(DRAFT_CHANGED)
+    }
+  }
+  putConnection(config, index, next, from)
 }
 
 // Delete by ID from the canonical draft array. Display lists may be filtered
 // copies (subscription members are hidden), and splicing those loses the edit.
-export function removeConnection(connections: Connection[], id: string): void {
+export function removeConnection(connections: Connection[], id: string): boolean {
+  if (hasDetourDependents(connections, id)) return false
   const index = connections.findIndex((c) => c.id === id)
-  if (index >= 0) connections.splice(index, 1)
+  if (index < 0) return false
+  connections.splice(index, 1)
+  return true
 }
 
 // Multiple exported tunnels require an explicit choice; never import the first silently.
@@ -449,11 +615,17 @@ const connectionErrors: Record<string, string> = {
   'invalid DNS metadata': 'ui.invalid',
   'Invalid connection link': 'ui.invalid',
   [DRAFT_CHANGED]: 'ui.configChanged',
+  [DETOUR_SOURCE]: 'dialog.errDetourSource',
+  [DETOUR_RAW]: 'dialog.errDetourRaw',
+  [DETOUR_CARRIER]: 'dialog.errDetourCarrier',
+  [DETOUR_CONFIG]: 'dialog.errDetourConfig',
+  [DETOUR_WRAPPER]: 'dialog.errDetourWrapper',
 }
 
 // Map stable import failures to translation keys. Never echo parser text; it can contain secrets.
 export function connectionErrorKey(cause: unknown, fallback = 'ui.invalid'): string {
   const code = cause instanceof Error ? cause.message : ''
   if (code.startsWith('Unsupported WireGuard setting')) return 'ui.unsupportedWG'
+  if (code.includes(': detour:')) return 'dialog.errDetourConfig'
   return connectionErrors[code] ?? fallback
 }

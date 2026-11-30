@@ -2,10 +2,8 @@ package api
 
 import (
 	"context"
-	"io"
 	"net"
 	"net/netip"
-	"os"
 	"os/exec"
 	"reflect"
 	"strings"
@@ -129,7 +127,7 @@ func TestNDMInterfacesCLIStatus(t *testing.T) {
 				}
 				sharedDeadline = deadline
 				commands = append(commands, args[1])
-				return exec.CommandContext(ctx, os.Args[0], "-test.run=^TestNDMCommandFixture$", "--", "ndm-fixture", args[1], mode)
+				return ndmFixtureCommand(ctx, args[1], mode)
 			})
 			if !reflect.DeepEqual(commands, []string{ndmShowInterfaces, ndmShowWireGuardServer}) {
 				t.Fatalf("commands = %v", commands)
@@ -145,26 +143,26 @@ func TestNDMInterfacesCLIStatus(t *testing.T) {
 	}
 }
 
-// Subprocess fixture for the command transport tests; never queries a router.
-func TestNDMCommandFixture(t *testing.T) {
-	if len(os.Args) != 6 || os.Args[2] != "--" || os.Args[3] != "ndm-fixture" {
-		return
-	}
-	switch os.Args[4] {
+// ndmFixtureCommand stands in for /bin/ndmc without querying a router. A
+// small shell process keeps startup well inside the production NDM deadline,
+// including under the race detector, where re-running the test binary is slow.
+func ndmFixtureCommand(ctx context.Context, command, mode string) *exec.Cmd {
+	script := `printf '%s' "$1"`
+	output := ndmWireGuardInterfacesFixture
+	switch command {
 	case ndmShowInterfaces:
-		_, _ = io.WriteString(os.Stdout, ndmWireGuardInterfacesFixture)
 	case ndmShowWireGuardServer:
-		_, _ = io.WriteString(os.Stdout, ndmWireGuardServerFixture)
-		switch os.Args[5] {
+		output = ndmWireGuardServerFixture
+		switch mode {
 		case "exit":
-			os.Exit(1)
+			script += "; exit 1"
 		case "stderr":
-			_, _ = io.WriteString(os.Stderr, "Configurator error[852002]: argument parse error.\n")
+			script += "; echo 'Configurator error[852002]: argument parse error.' >&2"
 		case "deadline":
-			time.Sleep(3 * time.Second)
+			script += "; exec sleep 3"
 		}
 	default:
-		os.Exit(1)
+		script = "exit 1"
 	}
-	os.Exit(0)
+	return exec.CommandContext(ctx, "/bin/sh", "-c", script, "ndm-fixture", output)
 }

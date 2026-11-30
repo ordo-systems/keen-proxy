@@ -49,6 +49,7 @@ Run the relevant tests while developing, then verify the final change:
 ```sh
 CGO_ENABLED=0 make test
 CGO_ENABLED=0 make vet
+make test-race
 make check-secrets
 cd web && npm test && npm run build
 ```

@@ -26,6 +26,10 @@ python3 -m http.server 8097 --directory site
 
 Open `http://localhost:8097/` for English, `/ru/` for Russian and `/demo/` for the independent demo. The server serves static files only. `npm run build` still builds the normal router UI in `web/dist`; `build:demo` writes to `web/dist-demo`.
 
+## Go race detector
+
+Run `make test-race` to repeat the full-build and lite Go tests of `make test` with `-race`. The race detector requires cgo, so the target sets `CGO_ENABLED=1` and needs a C compiler on Linux. Race-instrumented tests run several times slower. The **Go race detector** CI job runs the same target on every pull request. In a release run it skips only a draft revision that is an ancestor of, or equal to, the last `main` commit before the target existed; a missing target on any later revision fails the job. It finds only races that the tests actually execute and does not cover router builds, which use `CGO_ENABLED=0`.
+
 ## Go test coverage
 
 Run `CGO_ENABLED=0 make coverage` to generate `coverage.out` with the same Go version, full-build tags, and Go packages as `make test`. Run `go tool cover -func=coverage.out` to inspect statement coverage locally. The report does not include the lite build, frontend, installer, or network integration tests.

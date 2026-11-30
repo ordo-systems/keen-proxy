@@ -325,6 +325,10 @@ test('demo detour validation, Apply and DNS checks reflect the typed hop and VLE
   assert.equal(status.failover?.[vless.id]?.active, 'de')
   assert.equal(status.health?.[vless.id]?.ok, false)
   await assert.rejects(api.diagnosticCheck(vless.id), /detour carrier is unavailable/)
+  const traffic = (await api.stats()).outbounds!.find(outbound => outbound.tag === vless.id)!
+  assert.equal(traffic.down, 0)
+  assert.equal(traffic.up, 0)
+  assert.equal(traffic.active, 0)
 
   delete carrier.disabled
   const primary = await api.checkDNS(await api.saveConfig(draft))

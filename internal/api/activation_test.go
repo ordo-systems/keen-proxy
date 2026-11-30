@@ -77,6 +77,11 @@ Endpoint = 192.0.2.7:51820
 	if report, err := d.DiagnosticChecks(ctx, "vless"); !errors.Is(err, daemon.ErrDiagnosticConnection) || len(report.Results) != 0 {
 		t.Fatalf("detoured diagnostics: %+v %v", report, err)
 	}
+	for _, outbound := range d.Stats(true).Outbounds {
+		if outbound.Tag == "vless" && (outbound.Down != 0 || outbound.Up != 0 || outbound.Active != 0) {
+			t.Fatal("demo generated traffic through an unavailable detour")
+		}
+	}
 	cfg.Connections[0].Fallback = "reserve"
 	check, err = d.CheckDNS(ctx, cfg)
 	if err != nil || check.RCode != dns.RcodeSuccess {

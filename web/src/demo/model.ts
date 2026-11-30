@@ -1,7 +1,7 @@
 import dnsProfiles from '../../../internal/catalog/dns.json' with { type: 'json' }
 import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
-import { activeExit, canonicalEntry, connectionAvailable, entryIdentity, groupDisabledEntryKeys, isGeo, retainPresetActivation } from '../activation.ts'
+import { canonicalEntry, connectionAvailable, entryIdentity, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit } from '../activation.ts'
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
 import { dnsTunnelError } from '../dnsSettings.ts'
 import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
@@ -204,7 +204,7 @@ function comparableConnection(connection: Connection): Connection {
 // Configuration-only simulation; no resolver or transport is contacted.
 function dnsExit(config: Config): string {
   if (config.dns.route !== 'connection') return 'direct'
-  const exit = activeExit(config, config.dns.connection ?? '')
+  const exit = simulatedExit(config, config.dns.connection ?? '')
   if (config.dns.failure !== 'direct') return exit === 'direct' ? 'block' : exit
   return exit === 'block' ? 'direct' : exit
 }
@@ -354,7 +354,7 @@ function geoSummary(saved: Config, started: string): Status['geoip'] {
 function failover(saved: Config): Status['failover'] {
   const connections = saved.connections ?? []
   const rows = connections.filter(connection => connection.fallback).map(connection => [connection.id, {
-    active: activeExit(saved, connection.id),
+    active: simulatedExit(saved, connection.id),
     chain: connectionChain(connections, connection.id),
   }] as const)
   return rows.length ? Object.fromEntries(rows) : undefined

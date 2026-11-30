@@ -253,7 +253,7 @@ func (d *Demo) Stats(withSeries bool) stats.Snapshot {
 	now := time.Now()
 	tags := []string{"direct"}
 	for _, c := range d.cfg.Connections {
-		if c.Disabled {
+		if demoConnectionIssue(d.cfg, c.ID) != "" {
 			continue
 		}
 		tags = append(tags, c.ID)

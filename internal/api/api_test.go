@@ -91,9 +91,22 @@ func newServer() (*Server, *fakeDaemon) {
 	return &Server{D: d, Token: "secret", UI: ui}, d
 }
 
+// routerHost is the Host a browser sends when the panel is opened by router address.
+const routerHost = "192.168.7.1:8086"
+
+// routerOrigin is the panel's own origin for same-origin request checks.
+const routerOrigin = "http://" + routerHost
+
 func do(t *testing.T, h http.Handler, method, path, body, token, remote string) *httptest.ResponseRecorder {
 	t.Helper()
+	return doAt(t, h, routerHost, method, path, body, token, remote)
+}
+
+// doAt sends a request with the Host header a browser derives from the panel URL.
+func doAt(t *testing.T, h http.Handler, host, method, path, body, token, remote string) *httptest.ResponseRecorder {
+	t.Helper()
 	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	r.Host = host
 	r.RemoteAddr = remote
 	if body != "" {
 		r.Header.Set("Content-Type", "application/json")
@@ -157,6 +170,79 @@ func TestNoTokenFrom(t *testing.T) {
 	}
 	if p := d.journals[journal.Audit].Find(journal.Query{Text: "without token"}, nil); len(p.Entries) != 1 {
 		t.Errorf("tokenless login in audit: %d", len(p.Entries))
+	}
+}
+
+func TestTrustedNetworkRequiresLocalHost(t *testing.T) {
+	s, d := newServer()
+	d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+	h := s.Handler()
+	for _, tc := range []struct {
+		host string
+		want int
+	}{
+		{"192.168.7.1:8086", http.StatusOK},
+		{"192.168.7.1", http.StatusOK},
+		{"[fe80::1%br0]:8086", http.StatusOK},
+		{"localhost:8086", http.StatusOK},
+		{"panel.localhost:8086", http.StatusOK},
+		{"router:8086", http.StatusOK},
+		{"Router.LAN:8086", http.StatusOK},
+		{"keenetic.local", http.StatusOK},
+		{"gw.home.arpa:8086", http.StatusOK},
+		{"box.internal:8086", http.StatusOK},
+		// Any web page can rebind a public name to the router address.
+		{"rebind.example:8086", http.StatusUnauthorized},
+		{"rebind.example.:8086", http.StatusUnauthorized},
+		{"lan.example.com", http.StatusUnauthorized},
+		{"x.notlocal:8086", http.StatusUnauthorized},
+		{"", http.StatusUnauthorized},
+	} {
+		if c := doAt(t, h, tc.host, "GET", "/api/config", "", "", lan).Code; c != tc.want {
+			t.Errorf("Host %q without token: %d, want %d", tc.host, c, tc.want)
+		}
+	}
+	if c := doAt(t, h, "rebind.example:8086", "GET", "/api/config", "", "secret", lan).Code; c != http.StatusOK {
+		t.Errorf("token under a public Host: %d", c)
+	}
+	var sess map[string]any
+	json.Unmarshal(doAt(t, h, "rebind.example:8086", "GET", "/api/session", "", "", lan).Body.Bytes(), &sess)
+	if sess["authed"] != false || sess["trusted"] != false {
+		t.Errorf("session under a public Host: %v", sess)
+	}
+}
+
+func TestPanelAccessChangeRequiresToken(t *testing.T) {
+	api := func(listen, tokenFile, networks string) string {
+		return `"api":{"listen":"` + listen + `","token_file":"` + tokenFile + `"` + networks + `}`
+	}
+	const trusted = `,"no_token_from":["192.168.7.0/24"]`
+	for _, tc := range []struct {
+		name, api, token string
+		want             int
+	}{
+		{"unchanged without token", api("0.0.0.0:8086", "/opt/etc/keenproxy/token", trusted), "", http.StatusOK},
+		{"token file without token", api("0.0.0.0:8086", "/etc/hostname", trusted), "", http.StatusForbidden},
+		{"listener without token", api("0.0.0.0:9000", "/opt/etc/keenproxy/token", trusted), "", http.StatusForbidden},
+		{"wider network without token", api("0.0.0.0:8086", "/opt/etc/keenproxy/token", `,"no_token_from":["0.0.0.0/0"]`), "", http.StatusForbidden},
+		{"removed network without token", api("0.0.0.0:8086", "/opt/etc/keenproxy/token", ""), "", http.StatusForbidden},
+		{"token file with token", api("0.0.0.0:8086", "/etc/hostname", trusted), "secret", http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, d := newServer()
+			d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+			body := "{" + tc.api + `,"groups":[{"name":"g","target":"direct","entries":["example.com"]}]}`
+			w := do(t, s.Handler(), http.MethodPut, "/api/config", body, tc.token, lan)
+			if w.Code != tc.want {
+				t.Fatalf("PUT: %d %s", w.Code, w.Body)
+			}
+			if tc.want == http.StatusForbidden && !strings.Contains(w.Body.String(), "panel token required") {
+				t.Errorf("refusal does not explain the token requirement: %s", w.Body)
+			}
+			if applied := d.applyCalls == 1; applied != (tc.want == http.StatusOK) {
+				t.Errorf("apply calls: %d", d.applyCalls)
+			}
+		})
 	}
 }
 

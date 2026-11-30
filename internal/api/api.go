@@ -23,6 +23,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -182,7 +183,12 @@ func (s *Server) tokenCookieOK(r *http.Request) bool {
 
 // trustedNet finds the configured token-exempt network containing the peer.
 // It uses only RemoteAddr; client-controlled forwarding headers are untrusted.
+// Requests addressed to a public name never qualify: a web page can rebind such
+// a name to the router and would otherwise share the panel's origin.
 func (s *Server) trustedNet(r *http.Request) (netip.Prefix, bool) {
+	if !localHost(r.Host) {
+		return netip.Prefix{}, false
+	}
 	host, _, _ := net.SplitHostPort(r.RemoteAddr)
 	a, err := netip.ParseAddr(host)
 	if err != nil {
@@ -195,6 +201,35 @@ func (s *Server) trustedNet(r *http.Request) (netip.Prefix, bool) {
 		}
 	}
 	return netip.Prefix{}, false
+}
+
+// localSuffixes are special-use domains that public DNS cannot delegate to a
+// web page; .lan is the conventional OpenWrt domain.
+var localSuffixes = []string{".localhost", ".local", ".lan", ".home.arpa", ".internal"}
+
+// localHost reports whether a Host header can name the router only from inside
+// the LAN: an IP literal, a single-label name, or a special-use local domain.
+func localHost(hostport string) bool {
+	host := hostport
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.Trim(host, "[]")), ".")
+	if _, err := netip.ParseAddr(host); err == nil {
+		return true
+	}
+	if host == "" {
+		return false
+	}
+	if !strings.Contains(host, ".") {
+		return true
+	}
+	for _, suffix := range localSuffixes {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 // auth accepts trusted-network peers or a valid token before calling the endpoint.
@@ -319,6 +354,10 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid configuration: "+err.Error())
 		return
 	}
+	if !s.tokenOK(r) && panelAccessChanged(s.D.Config(), cfg) {
+		writeError(w, http.StatusForbidden, "panel token required to change panel access settings")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
 	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
@@ -337,6 +376,13 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	// a fresh Config() read: a background rotation committing between Apply and
 	// a second read would hand the panel a newer revision over older data.
 	writeJSON(w, http.StatusOK, cfg)
+}
+
+// panelAccessChanged reports whether next changes any api setting. These
+// settings choose the listener, the token file read at startup, and the
+// token-exempt networks, so a token-exempt peer must not change them.
+func panelAccessChanged(current, next *model.Config) bool {
+	return current == nil || !reflect.DeepEqual(current.API, next.API)
 }
 
 func (s *Server) devices(w http.ResponseWriter, r *http.Request) {

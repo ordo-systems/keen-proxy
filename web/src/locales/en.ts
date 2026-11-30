@@ -920,7 +920,7 @@ const en: Messages = {
     tokenFile: 'Token file',
     panelHint: 'The address and token file are read when keenProxy starts: restart the service after changing them.',
     noToken: 'Sign-in without token',
-    noTokenHint: 'From addresses in these networks the panel opens without a token. Everyone else still needs the token. The panel is never reachable from the internet.',
+    noTokenHint: 'From addresses in these networks the panel opens without a token when you use the router address or a local name such as router.lan. Other names, other addresses, and changes to panel access still need the token. The panel is never reachable from the internet.',
     addNetwork: 'Add network',
     addMyNet: 'Add my network {net}',
     youTrusted: 'You are signed in without a token: network {net}',

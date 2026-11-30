@@ -48,7 +48,7 @@ func (s *moduleDiagnosticStub) SetKernelModuleAutoload(_ context.Context, featur
 }
 
 func TestFirmwareModuleAutoloadAction(t *testing.T) {
-	const base = "http://keenproxy.example/api/diagnostics/kernel-modules/"
+	const base = routerOrigin + "/api/diagnostics/kernel-modules/"
 	s, fake := newServer()
 	fake.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
 	stub := &moduleDiagnosticStub{fakeDaemon: fake}
@@ -73,7 +73,7 @@ func TestFirmwareModuleAutoloadAction(t *testing.T) {
 		}
 		return got
 	}
-	const origin = "http://keenproxy.example"
+	const origin = routerOrigin
 	request("guard", origin, "", `{"enabled":true}`, http.StatusForbidden)
 	request("guard", "http://other.example", "secret", `{"enabled":true}`, http.StatusForbidden)
 	request("xt_socket", origin, "secret", `{"enabled":true}`, http.StatusNotFound)
@@ -112,11 +112,11 @@ func TestFirmwareModuleActionRequiresTokenAndSameOrigin(t *testing.T) {
 		path, token, origin string
 		want                int
 	}{
-		{"guard", "", "http://keenproxy.example", http.StatusForbidden},
+		{"guard", "", routerOrigin, http.StatusForbidden},
 		{"guard", "secret", "https://other.example", http.StatusForbidden},
-		{"xt_socket", "secret", "http://keenproxy.example", http.StatusNotFound},
+		{"xt_socket", "secret", routerOrigin, http.StatusNotFound},
 	} {
-		r := httptest.NewRequest("POST", "http://keenproxy.example"+base+"/"+tc.path+"/load", nil)
+		r := httptest.NewRequest("POST", routerOrigin+base+"/"+tc.path+"/load", nil)
 		r.RemoteAddr = lan
 		r.Header.Set("Origin", tc.origin)
 		if tc.token != "" {
@@ -147,9 +147,9 @@ func TestFirmwareModuleBearerDoesNotCreatePanelSession(t *testing.T) {
 	s.D = stub
 	h := s.Handler()
 	for _, token := range []string{"wrong", "secret"} {
-		r := httptest.NewRequest("POST", "http://keenproxy.example"+base+"/guard/load", nil)
+		r := httptest.NewRequest("POST", routerOrigin+base+"/guard/load", nil)
 		r.RemoteAddr = lan
-		r.Header.Set("Origin", "http://keenproxy.example")
+		r.Header.Set("Origin", routerOrigin)
 		r.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)

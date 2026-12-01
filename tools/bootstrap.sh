@@ -233,24 +233,33 @@ install_openwrt_packages() (
             case "$path" in */*) path=${path%/*} ;; *) path=. ;; esac
         done
     fi
+    package_command() {
+        if [ "$prefix" != / ]; then
+            case "$kind" in
+                apk) set -- --root "$prefix" "$@" ;;
+                opkg) set -- --offline-root "$prefix" "$@" ;;
+            esac
+        fi
+        "$manager" "$@"
+    }
     missing=
     for package do
         if [ "$kind" = apk ]; then
-            "$manager" info -e "$package" >/dev/null 2>&1 && continue
+            package_command info -e "$package" >/dev/null 2>&1 && continue
         else
-            installed=$("$manager" list-installed "$package") || fail 'could not query OpenWrt opkg packages'
+            installed=$(package_command list-installed "$package") || fail 'could not query OpenWrt opkg packages'
             printf '%s\n' "$installed" | grep -q "^$package - " && continue
         fi
         missing="$missing $package"
     done
     [ -n "$missing" ] || return 0
-    "$manager" update || fail "could not refresh OpenWrt $kind package indexes"
+    package_command update || fail "could not refresh OpenWrt $kind package indexes"
     # Package names come only from the fixed lists below.
     set -- $missing
     if [ "$kind" = apk ]; then
-        "$manager" add "$@" || fail "could not install OpenWrt packages: $*"
+        package_command add "$@" || fail "could not install OpenWrt packages: $*"
     else
-        "$manager" install "$@" || fail "could not install OpenWrt packages: $*"
+        package_command install "$@" || fail "could not install OpenWrt packages: $*"
     fi
 )
 
@@ -261,10 +270,13 @@ native_tproxy_tools_ready() {
 
 ensure_openwrt_firewall_tools() {
     set --
-    if [ ! -x "$guard4" ] || [ ! -x "$prefix/$firewall_path/iptables-restore" ]; then
-        if [ -x "$guard4" ] && ! "$guard4" --version | grep -q '(nf_tables)'; then
-            fail 'native iptables-restore is missing for the installed backend; repair that backend manually'
-        fi
+    restore="$prefix/$firewall_path/iptables-restore"
+    if [ ! -x "$guard4" ] || [ ! -x "$restore" ]; then
+        for tool in "$guard4" "$restore"; do
+            if [ -x "$tool" ] && ! "$tool" --version | grep -q '(nf_tables)'; then
+                fail 'OpenWrt iptables or iptables-restore is missing for the installed backend; repair that backend manually'
+            fi
+        done
         set -- iptables-nft
     fi
     if ! "$guard4" -t nat -S >/dev/null 2>&1; then
@@ -276,6 +288,10 @@ ensure_openwrt_firewall_tools() {
         set -- "$@" iptables-mod-tproxy
     fi
     if [ "$#" -ne 0 ]; then install_openwrt_packages "$@"; fi
+    verify_openwrt_tproxy_tools
+}
+
+verify_openwrt_tproxy_tools() {
     if [ "$planned_udp" = 1 ]; then
         native_tproxy_tools_ready || fail 'OpenWrt TPROXY tools unavailable; check the firmware and its packet-filter modules'
     fi
@@ -766,6 +782,7 @@ refresh_candidate_plan() {
     current_sha=$(checksum "$config") || return 1
     if [ "$current_sha" != "$config_sha" ]; then
         planned_udp=$(candidate_plan "$staged_binary" "$config") || return 1
+        config_sha=$current_sha
     fi
 }
 
@@ -798,6 +815,10 @@ cp -p "$work/$controller" "$work/payload/$service_path"
 
 ensure_firewall_tools
 lock_service
+if [ "$platform" = openwrt ] && [ "$config_source" = "$config" ]; then
+    refresh_candidate_plan || fail 'configuration changed and failed candidate validation'
+    verify_openwrt_tproxy_tools
+fi
 if [ -f "$service" ]; then save_autostart; fi
 if [ -f "$service" ] && service_action check; then was_running=1; fi
 if [ "$was_running" = 0 ] && pidof keenproxy >/dev/null 2>&1; then
@@ -831,6 +852,9 @@ if [ "$changed" = 1 ] && [ "$was_running" = 1 ]; then
     service_action stop || fail 'previous service did not stop cleanly'
 fi
 refresh_candidate_plan || fail 'configuration changed and failed candidate validation'
+# Apply can still race the shutdown. Recheck without running a package manager
+# while the old service is stopped; failure restarts it without replacing files.
+if [ "$platform" = openwrt ]; then verify_openwrt_tproxy_tools; fi
 if [ "$changed" = 1 ]; then
     replacing=1
     install_payload || fail 'could not install staged files'

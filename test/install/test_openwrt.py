@@ -584,7 +584,9 @@ class NativeDependenciesTest(NativeFixture):
             f'                    touch "$KEENPROXY_PREFIX/installed-{package}" ;;\n'
             for package, action in packages.items())
         if kind == 'opkg':
-            script = f'''printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
+            script = f'''test "$1" = --offline-root && test "$2" = "$KEENPROXY_PREFIX" || exit 99
+shift 2
+printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
     update) exit 0 ;;
     list-installed)
@@ -600,7 +602,9 @@ case "$1" in
     *) exit 2 ;;
 esac'''
         else:
-            script = f'''printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
+            script = f'''test "$1" = --root && test "$2" = "$KEENPROXY_PREFIX" || exit 99
+shift 2
+printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
     update) exit 0 ;;
     info)
@@ -685,6 +689,8 @@ exit 1''')
         actions = (self.prefix / 'actions').read_bytes()
         self.remove_tools(*self.firewall_tools)
         self.executable(self.prefix / 'bin/opkg', '''
+test "$1" = --offline-root && test "$2" = "$KEENPROXY_PREFIX" || exit 99
+shift 2
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
     update) exit 0 ;;
@@ -745,6 +751,44 @@ exit 0''')
         self.assertEqual(self.binary.read_bytes(), first.read_bytes())
         self.assertTrue((self.prefix / 'running').exists())
         self.assert_clean()
+
+    def test_legacy_backend_without_iptables_does_not_install_nft(self):
+        self.remove_tools('iptables')
+        self.executable(self.prefix / 'usr/sbin/iptables-restore', '''
+echo 'iptables-restore v1.8.9 (legacy)'
+''')
+        self.package_manager('opkg', {})
+        self.release('v1.2.3')
+
+        result = self.install()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('repair that backend manually', result.stderr)
+        self.assertFalse((self.prefix / 'manager.log').exists())
+        self.assertFalse((self.prefix / 'actions').exists())
+        self.assert_clean()
+
+    def test_new_udp_plan_fails_before_stopping_running_release(self):
+        first = self.release('v1.2.3')
+        self.assertEqual(self.install().returncode, 0)
+        actions = (self.prefix / 'actions').read_bytes()
+        self.require_tproxy_package()
+        self.release('v1.2.4', dry_run='''
+echo '# jumps'
+if grep -q 'concurrent Apply' "$3"; then
+    echo 'iptables -t mangle -I PREROUTING 1 -j KEENPROXY_UDP'
+else
+    printf '\\n# concurrent Apply\\n' >> "$3"
+fi
+''')
+
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('OpenWrt TPROXY tools unavailable', result.stderr)
+        self.assertFalse((self.prefix / 'manager.log').exists())
+        self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+        self.assert_installed(first)
 
     def planned_tproxy_release(self, tag='v1.2.3'):
         return self.release(tag, dry_run='''

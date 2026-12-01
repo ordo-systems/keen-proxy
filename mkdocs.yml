@@ -45,6 +45,7 @@ nav:
   - Routing and DNS: routing.md
   - How traffic flows: network-flow.md
   - Troubleshooting: troubleshooting.md
+  - Threat model: threat-model.md
   - Browser demo: browser-demo.md
   - Release history:
       - Versions: releases/index.md

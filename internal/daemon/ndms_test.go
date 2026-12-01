@@ -224,6 +224,176 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	}
 }
 
+func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	const (
+		firstMAC = "02:00:00:00:00:01"
+		nextMAC  = "02:00:00:00:00:02"
+		emptyMAC = "02:00:00:00:00:03"
+		firstIP  = "192.0.2.1"
+		nextIP   = "192.0.2.2"
+		emptyIP  = "192.0.2.3"
+		firstSet = "clients-profile-0.json"
+		nextSet  = "clients-profile-1.json"
+	)
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "br0"
+	cfg.Networks = []model.Network{{Name: "LAN", CIDR: "192.0.2.0/24", Mode: model.ModeFull, Target: model.TargetDirect}}
+	cfg.NDMSProfiles = []model.NDMSProfile{{ID: "Policy0"}, {ID: "Policy1"}, {ID: "Policy2"}}
+	cfg.Connections = []model.Connection{{ID: "tunnel", Type: model.ConnLink, Link: linkA}}
+	cfg.Groups = []model.Group{
+		{Name: "First", Target: "tunnel", Entries: []string{"first.test"}, NDMSProfiles: []string{"Policy0"}},
+		{Name: "Next", Target: model.TargetDirect, Entries: []string{"next.test"}, NDMSProfiles: []string{"Policy1"}},
+	}
+	firewall := &watchdogRunner{}
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), firewall)
+	t.Cleanup(d.shutdown)
+	arp := "IP address HW type Flags HW address Mask Device\n" +
+		firstIP + " 0x1 0x2 " + firstMAC + " * br0\n" +
+		nextIP + " 0x1 0x2 " + nextMAC + " * br0\n" +
+		emptyIP + " 0x1 0x2 " + emptyMAC + " * br0\n"
+	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	catalog := []NDMSPolicy{{ID: "Policy0"}, {ID: "Policy1"}, {ID: "Policy2"}}
+	snapshot := ndmsSnapshot{policies: catalog, hosts: map[string]string{firstMAC: "Policy0", nextMAC: "Policy1", emptyMAC: ""}}
+	reason := ""
+	polls := 0
+	d.readNDMS = func(context.Context) (ndmsSnapshot, string) {
+		polls++
+		return snapshot, reason
+	}
+	watch := func() {
+		t.Helper()
+		before := polls
+		d.watch(ctx)
+		if polls != before+1 {
+			t.Fatalf("watch made %d NDMS reads, want one", polls-before)
+		}
+	}
+	apply := func(draft *model.Config) {
+		t.Helper()
+		before := polls
+		if err := d.Apply(ctx, draft); err != nil {
+			t.Fatal(err)
+		}
+		if polls != before {
+			t.Fatal("Apply queried NDMS instead of using cached evidence")
+		}
+	}
+	assertClass := func(file, want, other string) {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, file))
+		if err != nil || !bytes.Contains(raw, []byte(`"`+want+`/32"`)) || bytes.Contains(raw, []byte(`"`+other+`/32"`)) {
+			t.Fatalf("%s = %s (%v), want %s and not %s", file, raw, err, want, other)
+		}
+	}
+	assertExcluded := func(want ...string) {
+		t.Helper()
+		var got []string
+		for _, addr := range d.plan.Excluded {
+			got = append(got, addr.String())
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("firewall exclusions = %v, want %v", got, want)
+		}
+	}
+	coreConfig := func() []byte {
+		t.Helper()
+		out, err := d.compileConfigLocked(d.cfg, d.topology, d.ndms.accepted)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.SingBox
+	}
+
+	watch()
+	apply(cfg)
+	assertClass(firstSet, firstIP, nextIP)
+	assertClass(nextSet, nextIP, firstIP)
+	assertExcluded(emptyIP)
+	beforeMove := coreConfig()
+	snapshot.hosts = map[string]string{firstMAC: "Policy1", nextMAC: "Policy0", emptyMAC: ""}
+	watch() // Both devices stay Split, but must pick up the other profile's groups.
+	assertClass(firstSet, nextIP, firstIP)
+	assertClass(nextSet, firstIP, nextIP)
+	if !bytes.Equal(coreConfig(), beforeMove) {
+		t.Fatal("runtime profile changes rewrote the engine configuration")
+	}
+
+	applies := firewall.applyCalls
+	snapshot.hosts = map[string]string{firstMAC: "Policy1", nextMAC: "Policy0", emptyMAC: "Policy2"}
+	watch() // Default and an unassigned profile both mean Off.
+	assertExcluded(emptyIP)
+	snapshot = ndmsSnapshot{policies: catalog[:1], hosts: map[string]string{firstMAC: "Policy0"}}
+	watch()
+	if status := d.NDMSPolicy(); status.State != "stale" || status.Reason != ndmsMissing || !slices.Equal(status.Policies, catalog[:1]) {
+		t.Fatalf("partial catalog status = %+v, want stale/%s with remaining policies", status, ndmsMissing)
+	}
+	assertClass(firstSet, nextIP, firstIP)
+	assertClass(nextSet, firstIP, nextIP)
+	assertExcluded(emptyIP)
+	if firewall.applyCalls != applies {
+		t.Fatal("unchanged or rejected projection reinstalled the firewall")
+	}
+
+	draft := d.Config()
+	draft.Groups[0].NDMSProfiles, draft.Groups[1].NDMSProfiles = draft.Groups[1].NDMSProfiles, draft.Groups[0].NDMSProfiles
+	listener := d.dns
+	apply(draft)
+	if listener == nil || d.dns != listener {
+		t.Fatal("changing only NDMS group assignments restarted the DNS listener")
+	}
+	assertClass(firstSet, nextIP, firstIP)
+	assertClass(nextSet, firstIP, nextIP)
+	if bytes.Equal(coreConfig(), beforeMove) {
+		t.Fatal("stale discovery prevented the new group assignments from compiling")
+	}
+
+	reason = ndmsRead
+	watch()
+	draft = d.Config()
+	slices.Reverse(draft.NDMSProfiles)
+	draft.Groups[1].NDMSProfiles = []string{"Policy2"}
+	firewall.applyErr, firewall.applyErrAt = errors.New("synthetic firewall failure"), firewall.applyCalls+1
+	if err := d.Apply(ctx, draft); err == nil {
+		t.Fatal("expected scoped draft apply to fail")
+	}
+	assertClass(firstSet, nextIP, firstIP)
+	assertClass(nextSet, firstIP, nextIP)
+	assertExcluded(emptyIP)
+	if !slices.Equal(d.Config().NDMSProfiles, cfg.NDMSProfiles) {
+		t.Fatal("rejected draft replaced the original profile order")
+	}
+
+	apply(draft)
+	assertClass(firstSet, emptyIP, nextIP)
+	assertClass(nextSet, firstIP, nextIP)
+	assertExcluded(nextIP)
+	if status := d.NDMSPolicy(); status.State != "stale" || status.Reason != ndmsRead {
+		t.Fatalf("read failure status = %+v, want stale/%s", status, ndmsRead)
+	}
+	devices := d.Devices()
+	if len(devices) != 3 {
+		t.Fatalf("expected three devices, got %+v", devices)
+	}
+	for _, dev := range devices {
+		want := model.ModeSplit
+		if dev.MAC == nextMAC {
+			want = model.ModeOff
+		}
+		if dev.RoutingSource != "ndms" || dev.Mode != want {
+			t.Fatalf("device %s = %s/%s, want ndms/%s", dev.MAC, dev.RoutingSource, dev.Mode, want)
+		}
+	}
+
+	draft = d.Config()
+	draft.Groups[0].NDMSProfiles, draft.Groups[1].NDMSProfiles = nil, nil
+	apply(draft)
+	assertExcluded(firstIP, nextIP, emptyIP)
+}
+
 // TestNDMSValidCatalogWithoutAcceptedOverlay checks that a missing selected
 // policy keeps the catalog usable instead of reporting the whole selection as
 // unavailable when no overlay was ever accepted.
@@ -244,7 +414,7 @@ func TestNDMSValidCatalogWithoutAcceptedOverlay(t *testing.T) {
 	if !slices.Equal(status.Policies, []NDMSPolicy{{ID: "Policy1", Name: "Other"}}) {
 		t.Fatalf("catalog = %+v", status.Policies)
 	}
-	if got := d.ndms.acceptedFor(cfg.NDMSPolicy); got.policy != "" {
+	if got, changed := d.ndms.candidate(cfg); len(got.profiles) != 0 || changed {
 		t.Fatalf("a missing selection must not inherit another overlay: %+v", got)
 	}
 }
@@ -272,10 +442,10 @@ func TestDevicesPinnedIdentityKeepsNDMSPolicyOnAmbiguousBindings(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	d.cfg = cfg
 	d.neighbors = devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), true)
-	d.ndms.accepted = ndmsRouting{policy: "Policy0", members: map[string]bool{
-		"02:00:00:00:00:01": true,
-		"02:00:00:00:00:02": true,
-		"02:00:00:00:00:03": true,
+	d.ndms.accepted = ndmsRouting{profiles: map[string]bool{"Policy0": true}, members: map[string]string{
+		"02:00:00:00:00:01": "Policy0",
+		"02:00:00:00:00:02": "Policy0",
+		"02:00:00:00:00:03": "Policy0",
 	}}
 	got := map[string]Device{}
 	for _, dev := range d.Devices() {
@@ -323,11 +493,11 @@ func TestDevicesProjectPinnedNDMSPolicyWithoutNeighbor(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	d.cfg = cfg
 	d.neighbors = devices.ParseARP(strings.NewReader(arp), cfg.LAN.IngressInterfaces(), false)
-	d.ndms.accepted = ndmsRouting{policy: "Policy0", members: map[string]bool{
-		splitMAC:  true,
-		offMAC:    false,
-		seenMAC:   true,
-		manualMAC: true,
+	d.ndms.accepted = ndmsRouting{profiles: map[string]bool{"Policy0": true}, members: map[string]string{
+		splitMAC:  "Policy0",
+		offMAC:    "",
+		seenMAC:   "Policy0",
+		manualMAC: "Policy0",
 	}}
 
 	got := map[string][]Device{}

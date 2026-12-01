@@ -60,6 +60,9 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 			return value
 		}
 		cp.NDMSPolicy = alias("ndms-policy", cp.NDMSPolicy)
+		for i := range cp.NDMSProfiles {
+			cp.NDMSProfiles[i].ID = alias("ndms-policy", cp.NDMSProfiles[i].ID)
+		}
 		cp.LAN.Interface = alias("interface", cp.LAN.Interface)
 		cp.LAN.WAN = alias("interface", cp.LAN.WAN)
 		for i, name := range cp.LAN.AdditionalInterfaces {
@@ -96,6 +99,9 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		}
 		for i := range cp.Groups {
 			cp.Groups[i].DisabledEntries = nil
+			for j, id := range cp.Groups[i].NDMSProfiles {
+				cp.Groups[i].NDMSProfiles[j] = alias("ndms-policy", id)
+			}
 		}
 		raw, err = cp.Marshal()
 		if err != nil {

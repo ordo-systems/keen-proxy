@@ -1,37 +1,76 @@
-import type { NdmsPolicyStatus } from './types'
+import { TARGET_BLOCK, type Config, type Group, type NdmsPolicyStatus, type NdmsProfile } from './types.ts'
 
-// The selected policy is opaque; a display name exists only while the daemon
-// can still report the catalog.
-export function ndmsPolicyName(status: NdmsPolicyStatus | undefined, id: string | undefined): string | undefined {
-  if (!id) return
-  return status?.policies.find(policy => policy.id === id)?.name
+// Reading legacy settings does not change the draft.
+export function ndmsRoutingProfiles(config: Config): NdmsProfile[] {
+  if (config.ndms_profiles?.length) return config.ndms_profiles
+  return config.ndms_policy ? [{ id: config.ndms_policy, all_groups: true }] : []
 }
 
-// Reasons the panel must surface for the current catalog and selection. An
-// empty list means the selection controls are usable without a warning.
-export function ndmsNotices(status: NdmsPolicyStatus | undefined, selected: string | undefined): string[] {
+export function ndmsGroupSelectable(group: Group): boolean {
+  return group.target !== TARGET_BLOCK
+}
+
+export function ndmsProfileParticipates(config: Config, profile: NdmsProfile): boolean {
+  return !!profile.all_groups || !!config.groups?.some(group =>
+    ndmsGroupSelectable(group) && group.ndms_profiles?.includes(profile.id),
+  )
+}
+
+function writeProfiles(config: Config, profiles: NdmsProfile[]) {
+  delete config.ndms_policy
+  if (profiles.length) config.ndms_profiles = profiles
+  else delete config.ndms_profiles
+}
+
+// Add or edit a mapping; switching scope does not discard its group selections.
+export function setNdmsProfileScope(config: Config, id: string, allGroups: boolean) {
+  const profiles = [...ndmsRoutingProfiles(config)]
+  const index = profiles.findIndex(profile => profile.id === id)
+  const profile: NdmsProfile = allGroups ? { id, all_groups: true } : { id }
+  if (index === -1) profiles.push(profile)
+  else profiles[index] = profile
+  writeProfiles(config, profiles)
+}
+
+function setGroupProfile(group: Group, id: string, selected: boolean) {
+  const ids = group.ndms_profiles ?? []
+  if (ids.includes(id) === selected) return
+  const next = selected ? [...ids, id] : ids.filter(other => other !== id)
+  if (next.length) group.ndms_profiles = next
+  else delete group.ndms_profiles
+}
+
+export function setNdmsProfileGroups(config: Config, id: string, selected: ReadonlySet<Group>) {
+  for (const group of config.groups ?? []) {
+    if (ndmsGroupSelectable(group)) setGroupProfile(group, id, selected.has(group))
+  }
+}
+
+export function removeNdmsProfile(config: Config, id: string) {
+  for (const group of config.groups ?? []) setGroupProfile(group, id, false)
+  writeProfiles(config, ndmsRoutingProfiles(config).filter(profile => profile.id !== id))
+}
+
+// A catalog that was never read cannot prove a policy is missing.
+export function ndmsPolicyMissing(status: NdmsPolicyStatus | undefined, id: string): boolean {
+  return (status?.state === 'ready' || status?.state === 'stale') &&
+    !status.policies.some(policy => policy.id === id)
+}
+
+export function ndmsNotices(status: NdmsPolicyStatus | undefined, hasProfiles: boolean): string[] {
   if (!status) return ['checking']
-  // An unsupported platform explains itself; a retained selection is inert.
-  if (status.state === 'unsupported') return selected ? [status.reason ?? 'platform'] : []
-  const notices: string[] = []
-  if (status.state === 'stale') notices.push('stale')
-  if (status.state === 'unavailable') notices.push(status.reason ?? 'read')
-  if (status.state === 'ready' && status.policies.length === 0) notices.push('empty')
-  // A catalog that was never read cannot prove the policy is missing.
-  if ((status.state === 'ready' || status.state === 'stale') &&
-    selected && !status.policies.some(policy => policy.id === selected)) notices.push('policy_missing')
-  return notices
+  if (status.state === 'unsupported') return hasProfiles ? [status.reason ?? 'platform'] : []
+  if (status.state === 'stale') return ['stale']
+  if (status.state === 'unavailable') return [status.reason ?? 'read']
+  return status.policies.length ? [] : ['empty']
 }
 
-// Only a live or retained catalog can offer a choice. Unsupported, unavailable,
-// and empty catalogs keep an existing selection inert until the user removes it.
+// Only a live or retained catalog can offer choices.
 export function ndmsSelectable(status: NdmsPolicyStatus | undefined): boolean {
   return (status?.state === 'ready' || status?.state === 'stale') && status.policies.length > 0
 }
 
-// Hidden on platforms without NDMS, unless a configured selection must remain
-// visible and removable.
-export function ndmsPanelVisible(status: NdmsPolicyStatus | undefined, selected: string | undefined): boolean {
-  if (!status) return false
-  return status.state !== 'unsupported' || !!selected
+// Retained mappings remain visible and removable even without a catalog.
+export function ndmsPanelVisible(status: NdmsPolicyStatus | undefined, hasProfiles: boolean): boolean {
+  return hasProfiles || (status !== undefined && status.state !== 'unsupported')
 }

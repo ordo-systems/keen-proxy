@@ -963,11 +963,87 @@ kill -TERM "$KPID"
 wait "$KPID"
 [ ! -e "$HOOK" ] || fail "owned NDM hook remains after stop"
 [ ! -e /var/run/keenproxy/netfilter/changed ] || fail "event marker remains after stop"
-kill "$NDMPID"
 ok "NDM lifecycle cleanup is safe"
 
-# Give both families direct return routes so the probes detect an unguarded gap.
+# --- NDMS group scoping: move a pinned client between two router policies
+# without applying new KeenProxy config, then remove its participation.
+RCI=/tmp/ndms-rci
+mkdir -p "$RCI/rci/show/ip" "$RCI/rci/show/rc/ip"
+printf '%s\n' '{"media":{},"region":{},"no-vpn":{}}' >"$RCI/rci/show/ip/policy"
+ndms_host_policy() {
+    file="$RCI/rci/show/rc/ip/hotspot"
+    printf '{"host":[{"mac":"02:00:00:00:77:10","policy":"%s"}]}\n' "$1" >"$file.new"
+    mv "$file.new" "$file"
+}
+ndms_host_policy media
+python3 -u -m http.server 79 --bind 127.0.0.1 --directory "$RCI" >/tmp/ndms-rci.log 2>&1 &
+RCIPID=$!
+for i in $(seq 1 30); do
+    curl -fsS http://127.0.0.1:79/rci/show/ip/policy >/dev/null 2>&1 && break
+    sleep 0.1
+done
+curl -fsS http://127.0.0.1:79/rci/show/ip/policy >/dev/null || fail "synthetic RCI did not start"
+cat >/tmp/ndms-config.yaml <<YAML
+lan: {interface: br0}
+intercept: {mode: redirect}
+geoip: {file: /tmp/geo.mmdb}
+connections:
+  - {id: ss, type: link, link: "$SS"}
+  - {id: vless, type: link, link: "vless://11111111-2222-3333-4444-555555555555@198.51.100.2:8443?type=tcp"}
+ndms_profiles: [{id: media}, {id: region}]
+groups:
+  - {name: Media, target: vless, entries: ["hidden.test"], ndms_profiles: [media]}
+  - {name: Region, target: ss, countries: [RU], except: true, ndms_profiles: [region]}
+networks:
+  - {name: LAN, cidr: 192.168.77.0/24, mode: split}
+clients:
+  - {name: Pinned client, mac: "02:00:00:00:77:10", ip: 192.168.77.10}
+YAML
+$KEENPROXY -config /tmp/ndms-config.yaml -rule-sets /tmp/ndms-rule-sets -watch 1s \
+    -iptables /usr/sbin/iptables -iptables-restore /usr/sbin/iptables-restore >/tmp/keenproxy-ndms.log 2>&1 &
+KPID=$!
+waitfor "/api/status" '"firewall":true' 10 ||
+    { cat /tmp/keenproxy-ndms.log; fail "NDMS mapping instance did not start"; }
+waitfor "/api/ndms-policy" '"state":"ready"' 5 ||
+    { cat /tmp/keenproxy-ndms.log /tmp/ndms-rci.log; fail "NDMS membership was not accepted"; }
+ndms_expect_tunnel() {
+    pattern="inbound/$1.*203.0.113.81"
+    before=$(grep -c "$pattern" /tmp/sbserver.log || true)
+    for i in $(seq 1 15); do
+        if ip netns exec client curl -fsS -m 2 --noproxy '*' -H 'Host: hidden.test' \
+            http://203.0.113.81/ >/dev/null 2>&1 &&
+            [ "$(grep -c "$pattern" /tmp/sbserver.log || true)" -gt "$before" ]; then
+            return
+        fi
+        sleep 0.2
+    done
+    cat /tmp/keenproxy-ndms.log
+    fail "NDMS policy did not send hidden.test through $1"
+}
+ndms_expect_tunnel vless
+ndms_host_policy region
+ndms_expect_tunnel shadowsocks
+ok "moving a client between NDMS policies changes the matching group and tunnel"
+
+# Give the Off client a direct return path and verify its original source
+# reaches the WAN, despite the participating subnet.
 ip -n wan route add 192.168.77.10/32 via 198.51.100.1
+ndms_host_policy no-vpn
+for i in $(seq 1 15); do
+    ip netns exec client curl -fsS -m 2 --noproxy '*' \
+        'http://198.51.100.3/?ndms=off' >/dev/null 2>&1 || true
+    grep -q '^192\.168\.77\.10 .*GET /?ndms=off ' /tmp/http.log && break
+    sleep 0.2
+done
+grep -q '^192\.168\.77\.10 .*GET /?ndms=off ' /tmp/http.log ||
+    { cat /tmp/keenproxy-ndms.log; fail "unmapped NDMS policy did not bypass the split subnet"; }
+ok "an unmapped NDMS policy turns off participation inside an active subnet"
+kill -TERM "$KPID"
+wait "$KPID"
+kill "$RCIPID"
+kill "$NDMPID"
+
+# The Off test already gave IPv4 a return route; add one for the IPv6 guard probe.
 ip addr add 2001:db8:1::1/64 dev br0 nodad
 ip addr add 2001:db8:2::1/64 dev veth-w nodad
 ip -n client addr add 2001:db8:1::2/64 dev eth0 nodad

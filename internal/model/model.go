@@ -5,6 +5,7 @@ package model
 import (
 	"fmt"
 	"io"
+	"iter"
 	"net"
 	"net/netip"
 	"net/url"
@@ -60,8 +61,10 @@ type Config struct {
 	Groups        []Group        `yaml:"groups" json:"groups"`
 	Networks      []Network      `yaml:"networks" json:"networks"`
 	Clients       []Client       `yaml:"clients" json:"clients"`
-	// NDMSPolicy selects a router-owned policy by ID; empty disables the overlay.
+	// NDMSPolicy is the legacy single policy, which uses all rule groups.
 	NDMSPolicy string `yaml:"ndms_policy,omitempty" json:"ndms_policy,omitempty"`
+	// NDMSProfiles opts into routing by router policy, including profiles with no assigned groups.
+	NDMSProfiles []NDMSProfile `yaml:"ndms_profiles,omitempty" json:"ndms_profiles,omitempty"`
 
 	LocalPresets []LocalPreset `yaml:"local_presets,omitempty" json:"local_presets,omitempty"`
 
@@ -382,6 +385,31 @@ type WGPeer struct {
 	Keepalive    uint16   `yaml:"keepalive,omitempty" json:"keepalive,omitempty"` // seconds; zero omits persistent keepalive
 }
 
+// NDMSProfile selects a router policy by opaque ID. Without AllGroups, only
+// groups that reference the profile are used.
+type NDMSProfile struct {
+	ID        string `yaml:"id" json:"id"`
+	AllGroups bool   `yaml:"all_groups,omitempty" json:"all_groups,omitempty"`
+}
+
+// NDMSRoutingProfiles presents both the current and legacy config formats.
+func (c *Config) NDMSRoutingProfiles() iter.Seq[NDMSProfile] {
+	if c.NDMSPolicy != "" && len(c.NDMSProfiles) == 0 {
+		return func(yield func(NDMSProfile) bool) {
+			yield(NDMSProfile{ID: c.NDMSPolicy, AllGroups: true})
+		}
+	}
+	return slices.Values(c.NDMSProfiles)
+}
+
+// NDMSProfileParticipates checks assigned groups even when they are disabled:
+// disabling a group does not remove a client's participation setting.
+func (c *Config) NDMSProfileParticipates(p NDMSProfile) bool {
+	return p.AllGroups || slices.ContainsFunc(c.Groups, func(g Group) bool {
+		return g.MatchesNDMSProfile(p)
+	})
+}
+
 // Group routes either domain/address entries or IP-database selectors to one
 // target. Countries come from country databases and Categories from category
 // databases (labels such as RU-BLOCKED); Except negates their union.
@@ -394,6 +422,9 @@ type Group struct {
 	Countries  []string `yaml:"countries,omitempty" json:"countries,omitempty"`   // uppercase ISO country codes
 	Categories []string `yaml:"categories,omitempty" json:"categories,omitempty"` // uppercase category labels
 	Except     bool     `yaml:"except,omitempty" json:"except,omitempty"`
+	// NDMSProfiles limits which scoped profiles use this group. It has no
+	// effect on global blocks or on ordinary client and network split routing.
+	NDMSProfiles []string `yaml:"ndms_profiles,omitempty" json:"ndms_profiles,omitempty"`
 
 	// Disabled selectors retain their configured values and preset membership.
 	// Sets are value-based, so reordering rules cannot change activation state.
@@ -404,6 +435,11 @@ type Group struct {
 
 // IsGeo reports whether the group matches IP-database selectors rather than entries.
 func (g Group) IsGeo() bool { return len(g.Countries) > 0 || len(g.Categories) > 0 }
+
+// MatchesNDMSProfile reports whether a non-block group applies to the profile.
+func (g Group) MatchesNDMSProfile(p NDMSProfile) bool {
+	return g.Target != TargetBlock && (p.AllGroups || slices.Contains(g.NDMSProfiles, p.ID))
+}
 
 // Network applies a routing policy to a CIDR unless a client overrides it.
 type Network struct {
@@ -656,9 +692,30 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if c.NDMSPolicy != "" && len(c.NDMSProfiles) != 0 {
+		add("ndms_policy and ndms_profiles cannot be used together")
+	}
+	profiles := make(map[string]bool, len(c.NDMSProfiles))
+	for i, p := range c.NDMSProfiles {
+		if strings.TrimSpace(p.ID) == "" {
+			add("ndms_profiles[%d]: policy ID is required", i)
+		} else if profiles[p.ID] {
+			add("ndms_profiles[%d]: duplicate policy ID", i)
+		} else {
+			profiles[p.ID] = true
+		}
+	}
+
 	for i, g := range c.Groups {
 		where := fmt.Sprintf("groups[%d] %q", i, g.Name)
 		target(where, g.Target, false)
+		for j, id := range g.NDMSProfiles {
+			if !profiles[id] {
+				add("%s ndms_profiles[%d]: unknown policy ID", where, j)
+			} else if slices.Contains(g.NDMSProfiles[:j], id) {
+				add("%s ndms_profiles[%d]: duplicate policy ID", where, j)
+			}
+		}
 		if g.IsGeo() && len(g.Entries) > 0 {
 			add("%s: entries and countries or categories must be in separate groups", where)
 		}

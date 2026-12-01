@@ -451,10 +451,10 @@ func TestCompilePinnedOffExcludesActiveScopedSource(t *testing.T) {
 					{MAC: splitMAC, Mode: model.ModeSplit},
 				},
 			}
-			var members map[string]bool
+			var members map[string]string
 			if tc.ndms {
 				cfg.Clients[0].Mode = model.ModeInherit
-				members = map[string]bool{offMAC: false}
+				members = map[string]string{offMAC: ""}
 			}
 			cfg.Defaults()
 			neighbors := devices.Neighbors{Unique: map[string]devices.ARPBinding{

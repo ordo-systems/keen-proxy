@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -117,7 +118,7 @@ func configChanges(prev, cfg *model.Config) string {
 	count("groups", len(prev.Groups), len(cfg.Groups), reflect.DeepEqual(prev.Groups, cfg.Groups))
 	count("networks", len(prev.Networks), len(cfg.Networks), reflect.DeepEqual(prev.Networks, cfg.Networks))
 	count("devices", len(prev.Clients), len(cfg.Clients), reflect.DeepEqual(prev.Clients, cfg.Clients))
-	if prev.NDMSPolicy != cfg.NDMSPolicy {
+	if prev.NDMSPolicy != cfg.NDMSPolicy || !slices.Equal(prev.NDMSProfiles, cfg.NDMSProfiles) {
 		parts = append(parts, "NDMS policy selection changed")
 	}
 	if lanIngressChanged(prev.LAN, cfg.LAN) {

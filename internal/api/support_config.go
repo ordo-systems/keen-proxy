@@ -14,7 +14,7 @@ type supportFields = map[string]any
 // can only leave this boundary as per-archive aliases or fixed enum values.
 func supportConfig(c *model.Config, alias func(kind, value string) string) any {
 	p := supportProjection(alias)
-	return supportFields{
+	out := supportFields{
 		"restorable": false, "schema_version": c.SchemaVersion,
 		"api": supportFields{
 			"listen_port":             supportListenPort(c.API.Listen),
@@ -39,12 +39,18 @@ func supportConfig(c *model.Config, alias func(kind, value string) string) any {
 		"groups":               supportList(c.Groups, p.group),
 		"networks":             supportList(c.Networks, p.network),
 		"clients":              supportList(c.Clients, p.client),
-		"ndms_policy_selected": c.NDMSPolicy != "",
+		"ndms_policy_selected": c.NDMSPolicy != "" || len(c.NDMSProfiles) != 0,
 		"geoip":                supportFields{"databases": supportList(c.GeoIP.Databases, p.geoDatabase)},
 		"filters": supportFields{
 			"sources": supportList(c.Filters.Sources, p.filterSource), "exception_count": len(c.Filters.Exceptions),
 		},
 	}
+	if len(c.NDMSProfiles) != 0 {
+		out["ndms_profiles"] = supportList(c.NDMSProfiles, func(profile model.NDMSProfile) supportFields {
+			return supportFields{"id": p("ndms-policy", profile.ID), "all_groups": profile.AllGroups}
+		})
+	}
+	return out
 }
 
 // supportProjection shares the archive's alias namespaces across config sections.
@@ -147,6 +153,9 @@ func (p supportProjection) group(g model.Group) supportFields {
 		"country_count": len(g.Countries), "category_count": len(g.Categories),
 		"disabled_entry_count":   len(g.DisabledEntries),
 		"disabled_country_count": len(g.DisabledCountries), "disabled_category_count": len(g.DisabledCategories),
+	}
+	if len(g.NDMSProfiles) != 0 {
+		out["ndms_profiles"] = supportList(g.NDMSProfiles, func(id string) string { return p("ndms-policy", id) })
 	}
 	if g.Preset != nil {
 		out["preset"] = supportFields{"id": p("preset", g.Preset.ID), "auto_update": g.Preset.AutoUpdate}

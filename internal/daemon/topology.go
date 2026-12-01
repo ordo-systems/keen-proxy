@@ -110,7 +110,7 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 	}
 	previousNeighbors := d.neighbors
 	d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, multiLAN)
-	out, err := d.compileConfigLocked(d.cfg, topology, d.ndms.acceptedFor(d.cfg.NDMSPolicy))
+	out, err := d.compileConfigLocked(d.cfg, topology, d.ndms.acceptedFor(d.cfg))
 	if err != nil {
 		d.neighbors = previousNeighbors
 		d.log.Error("recompile topology change", "err", err)

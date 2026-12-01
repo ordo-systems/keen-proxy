@@ -39,10 +39,10 @@ type Input struct {
 	IngressInterfaces []string
 	// Neighbors is the ARP snapshot for clients without static IPs.
 	Neighbors devices.Neighbors
-	// NDMSMembers is the runtime-only overlay: known MACs mapped to selected
-	// membership. An explicit client mode or target takes precedence; identity
-	// rows (name and/or pinned address) follow the overlay.
-	NDMSMembers map[string]bool
+	// NDMSMembers is the runtime-only overlay: known MACs mapped to participating
+	// profile IDs, or the empty string for Off. An explicit client mode or target
+	// takes precedence; identity rows (name and/or pinned address) follow the overlay.
+	NDMSMembers map[string]string
 	// RuleSetDir holds local rule-set files referenced by the generated configuration.
 	RuleSetDir string
 }
@@ -70,12 +70,13 @@ type Output struct {
 	Plan          netfilter.Plan
 }
 
-// Client classes depend only on configured connections; address updates change
-// file contents without changing the class set.
+// Client classes depend only on configuration. Address and membership updates
+// change file contents without changing the class set.
 const (
-	classOff   = "clients-off"
-	classSplit = "clients-split"
-	classFull  = "clients-full-" // + connection ID
+	classOff     = "clients-off"
+	classSplit   = "clients-split"
+	classFull    = "clients-full-"    // + connection ID
+	classProfile = "clients-profile-" // + configured profile ordinal
 )
 
 // noSource keeps empty classes from matching every source.
@@ -86,6 +87,7 @@ type policy struct {
 	source netip.Prefix
 	mode   model.Mode
 	target string
+	class  string // optional NDMS split class
 }
 
 // excludedPolicy is a deferred Off policy; a pinned address is global rather
@@ -135,19 +137,20 @@ func Compile(in Input) (Output, error) {
 		Bypass:            bypass,
 		ProtectedPrefixes: in.ProtectedPrefixes,
 	}
-	clients, networks := policies(in, &plan)
+	classes, splitClasses := clientClasses(c)
+	clients, networks := policies(in, &plan, splitClasses)
 	if err := checkIngressRuleBudget(c, &plan); err != nil {
 		return Output{}, err
 	}
 
 	chains, tags := failover(c)
 	subChains := subscriptions(c, tags)
-	sb, err := json.MarshalIndent(singBox(c, in.RuleSetDir, networks, conns, chains, subChains, tags), "", "  ")
+	engineConfig, geo := singBox(c, in.RuleSetDir, networks, classes, conns, chains, subChains, tags)
+	sb, err := json.MarshalIndent(engineConfig, "", "  ")
 	if err != nil {
 		return Output{}, err
 	}
-	_, _, _, geo := groupRuleSets(c.Groups, in.RuleSetDir)
-	sets, err := clientRuleSets(c, clients)
+	sets, err := clientRuleSets(classes, clients)
 	if err != nil {
 		return Output{}, err
 	}
@@ -182,11 +185,11 @@ func checkIngressRuleBudget(c *model.Config, plan *netfilter.Plan) error {
 
 // policies resolves client inheritance, populates firewall sources and
 // exclusions, and returns the client and network rules for the engine.
-func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
+func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (clients, networks []policy) {
 	c := in.Config
 	for _, n := range c.Networks {
 		p, _ := netip.ParsePrefix(n.CIDR)
-		networks = append(networks, policy{p.Masked(), n.Mode, n.Target})
+		networks = append(networks, policy{source: p.Masked(), mode: n.Mode, target: n.Target})
 	}
 	multiLAN := len(c.LAN.AdditionalInterfaces) != 0
 	allowedIngress := make(map[string]bool, len(plan.Interfaces))
@@ -201,7 +204,7 @@ func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 	// first matching network may be Off while another subnet or client still
 	// intercepts the same address.
 	var excluded []excludedPolicy
-	for cl := range routingClients(in) {
+	for cl, class := range routingClients(in, splitClasses) {
 		var ip netip.Addr
 		var bindings []devices.ARPBinding
 		if cl.IP != "" {
@@ -257,7 +260,7 @@ func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 		if target == "" && network != nil {
 			target = network.target
 		}
-		pol := policy{netip.PrefixFrom(ip, ip.BitLen()), mode, target}
+		pol := policy{netip.PrefixFrom(ip, ip.BitLen()), mode, target, class}
 		if mode == model.ModeOff {
 			excluded = append(excluded, excludedPolicy{pol, cl.IP != ""})
 			continue
@@ -308,13 +311,17 @@ func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 
 // routingClients streams the two sources through the same address rules
 // without modifying or copying the persisted client list.
-func routingClients(in Input) iter.Seq[model.Client] {
-	// Without an accepted overlay every persisted row is authoritative, so
-	// stream it unchanged without per-MAC parsing or bookkeeping.
-	if len(in.NDMSMembers) == 0 {
-		return slices.Values(in.Config.Clients)
-	}
-	return func(yield func(model.Client) bool) {
+func routingClients(in Input, splitClasses map[string]string) iter.Seq2[model.Client, string] {
+	return func(yield func(model.Client, string) bool) {
+		// Without an accepted overlay every persisted row is authoritative.
+		if len(in.NDMSMembers) == 0 {
+			for _, cl := range in.Config.Clients {
+				if !yield(cl, "") {
+					return
+				}
+			}
+			return
+		}
 		// Only an explicit mode or target is a manual routing override. An
 		// identity-only row (name and/or pinned address) keeps its settings but
 		// yields routing to the NDMS overlay when the overlay knows the MAC.
@@ -323,7 +330,14 @@ func routingClients(in Input) iter.Seq[model.Client] {
 			override = make(map[string]bool, len(in.Config.Clients))
 			identity = make(map[string]bool, len(in.Config.Clients))
 		}
+		overlayMode := func(class string) model.Mode {
+			if class != "" {
+				return model.ModeSplit
+			}
+			return model.ModeOff
+		}
 		for _, cl := range in.Config.Clients {
+			class := ""
 			key := ""
 			if mac, err := net.ParseMAC(cl.MAC); err == nil {
 				key = mac.String()
@@ -336,14 +350,12 @@ func routingClients(in Input) iter.Seq[model.Client] {
 				if identity != nil && key != "" {
 					identity[key] = true
 				}
-				if known, ok := in.NDMSMembers[key]; ok && key != "" {
-					cl.Mode = model.ModeOff
-					if known {
-						cl.Mode = model.ModeSplit
-					}
+				if profile, ok := in.NDMSMembers[key]; ok && key != "" {
+					class = splitClasses[profile]
+					cl.Mode = overlayMode(class)
 				}
 			}
-			if !yield(cl) {
+			if !yield(cl, class) {
 				return
 			}
 		}
@@ -365,11 +377,8 @@ func routingClients(in Input) iter.Seq[model.Client] {
 		}
 		slices.Sort(bound)
 		for _, mac := range bound {
-			mode := model.ModeOff
-			if in.NDMSMembers[mac] {
-				mode = model.ModeSplit
-			}
-			if !yield(model.Client{MAC: mac, Mode: mode}) {
+			class := splitClasses[in.NDMSMembers[mac]]
+			if !yield(model.Client{MAC: mac, Mode: overlayMode(class)}, class) {
 				return
 			}
 		}
@@ -458,7 +467,7 @@ func subscriptions(c *model.Config, tags map[string]string) []SubscriptionChain 
 }
 
 // singBox orders global blocks, client policies, and network policies after sniffing.
-func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string) obj {
+func singBox(c *model.Config, ruleSetDir string, networks []policy, classes []clientSourceClass, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string) (obj, geoCodes) {
 	inbounds := []obj{{"type": "redirect", "tag": tagTCPIn, "listen": "0.0.0.0", "listen_port": c.Intercept.TCPPort}}
 	sniffIn := []string{tagTCPIn}
 	if c.Intercept.Mode == model.InterceptTProxy {
@@ -466,7 +475,7 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOu
 		sniffIn = append(sniffIn, tagUDPIn)
 	}
 
-	ruleSets, blockSets, groupSets, _ := groupRuleSets(c.Groups, ruleSetDir)
+	ruleSets, blockSets, groupSets, geo := groupRuleSets(c.Groups, ruleSetDir)
 	rules := []obj{
 		{"inbound": sniffIn, "action": "sniff"},
 		{"ip_is_private": true, "outbound": tagDirect},
@@ -476,7 +485,7 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOu
 		r["action"] = "reject"
 		rules = append(rules, r)
 	}
-	clientSets, clientRules := clientRouting(c, ruleSetDir, groupSets, tags)
+	clientSets, clientRules := clientRouting(c.Groups, classes, ruleSetDir, groupSets, tags)
 	ruleSets = append(clientSets, ruleSets...)
 	rules = append(rules, clientRules...)
 	rules = append(rules, sourceRules(networks, groupSets, tags)...)
@@ -502,7 +511,7 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, conns connOu
 			break
 		}
 	}
-	return cfg
+	return cfg, geo
 }
 
 // connectionOutbounds supplies the same dependency graph to runtime and validation.
@@ -555,6 +564,7 @@ func blockOutbound() obj {
 type groupSet struct {
 	tags   []string // one set per country for country groups
 	target string
+	group  int // index of the originating configured group
 	// invert matches addresses outside the union of country sets.
 	invert bool
 	dns    bool
@@ -593,7 +603,7 @@ func groupRuleSets(groups []model.Group, dir string) (sets []obj, block, routed 
 			continue
 		}
 		if g.IsGeo() {
-			gs := groupSet{target: g.Target, invert: g.Except}
+			gs := groupSet{target: g.Target, group: i, invert: g.Except}
 			add := func(prefix, code string, list *[]string) {
 				tag := prefix + strings.ToLower(code)
 				gs.tags = append(gs.tags, tag)
@@ -643,7 +653,7 @@ func groupRuleSets(groups []model.Group, dir string) (sets []obj, block, routed 
 		}
 		tag := "group-" + strconv.Itoa(i)
 		sets = append(sets, obj{"type": "inline", "tag": tag, "rules": []obj{rule}})
-		gs := groupSet{tags: []string{tag}, target: g.Target}
+		gs := groupSet{tags: []string{tag}, target: g.Target, group: i}
 		if g.Target == model.TargetBlock {
 			block = append(block, gs)
 		} else {
@@ -653,7 +663,7 @@ func groupRuleSets(groups []model.Group, dir string) (sets []obj, block, routed 
 
 	var dnsBlock, dnsRouted []groupSet
 	declaredDNS := map[string]bool{}
-	for _, g := range groups {
+	for i, g := range groups {
 		if g.Disabled {
 			continue
 		}
@@ -665,7 +675,7 @@ func groupRuleSets(groups []model.Group, dir string) (sets []obj, block, routed 
 			sets = append(sets, obj{"type": "local", "tag": tag, "format": "source", "path": filepath.Join(dir, tag+".json")})
 			declaredDNS[tag] = true
 		}
-		gs := groupSet{tags: []string{tag}, target: g.Target, dns: true}
+		gs := groupSet{tags: []string{tag}, target: g.Target, group: i, dns: true}
 		if g.Target == model.TargetBlock {
 			dnsBlock = append(dnsBlock, gs)
 		} else {
@@ -720,6 +730,8 @@ func sourceRules(pols []policy, groups []groupSet, tags map[string]string) []obj
 // clientClass maps a resolved client policy to its shared address set.
 func clientClass(p policy) string {
 	switch {
+	case p.class != "":
+		return p.class
 	case p.mode == model.ModeSplit:
 		return classSplit
 	case p.mode == model.ModeFull && p.target != "" && p.target != model.TargetDirect:
@@ -729,37 +741,64 @@ func clientClass(p policy) string {
 	}
 }
 
+// clientSourceClass optionally narrows a split source to a configured profile.
+type clientSourceClass struct {
+	tag     string
+	profile model.NDMSProfile
+}
+
 // clientClasses lists stable class names even when no clients currently occupy
 // them. Subscription members are skipped: policy cannot target a member ID,
 // so a per-member class would only accumulate unused rule-set files across
 // credential rotations.
-func clientClasses(c *model.Config) []string {
-	classes := []string{classOff}
+func clientClasses(c *model.Config) (classes []clientSourceClass, splitClasses map[string]string) {
+	classes = []clientSourceClass{{tag: classOff}}
 	for _, cn := range c.Connections {
 		if cn.Subscription != "" {
 			continue
 		}
-		classes = append(classes, classFull+cn.ID)
+		classes = append(classes, clientSourceClass{tag: classFull + cn.ID})
 	}
 	for _, s := range c.Subscriptions {
-		classes = append(classes, classFull+s.ID)
+		classes = append(classes, clientSourceClass{tag: classFull + s.ID})
 	}
-	return append(classes, classSplit)
+	classes = append(classes, clientSourceClass{tag: classSplit})
+	ordinal := 0
+	for p := range c.NDMSRoutingProfiles() {
+		ordinal++
+		if !c.NDMSProfileParticipates(p) {
+			continue
+		}
+		if splitClasses == nil {
+			splitClasses = make(map[string]string)
+		}
+		tag := classSplit
+		if !p.AllGroups {
+			tag = classProfile + strconv.Itoa(ordinal-1)
+			classes = append(classes, clientSourceClass{tag: tag, profile: p})
+		}
+		splitClasses[p.ID] = tag
+	}
+	return classes, splitClasses
 }
 
 // clientRouting orders client class rules before network rules: disabled
 // clients, full-tunnel classes by connection, then split routing.
-func clientRouting(c *model.Config, dir string, groups []groupSet, tags map[string]string) (sets, rules []obj) {
+func clientRouting(configuredGroups []model.Group, classes []clientSourceClass, dir string, groups []groupSet, tags map[string]string) (sets, rules []obj) {
 	outbound := func(target string) string { return outboundTag(target, tags) }
-	for _, class := range clientClasses(c) {
+	for _, spec := range classes {
+		class := spec.tag
 		sets = append(sets, obj{"type": "local", "tag": class, "format": "source", "path": filepath.Join(dir, class+".json")})
 		switch {
 		case class == classOff:
 			rules = append(rules, obj{"rule_set": []string{class}, "outbound": tagDirect})
 		case strings.HasPrefix(class, classFull):
 			rules = append(rules, obj{"rule_set": []string{class}, "outbound": outbound(strings.TrimPrefix(class, classFull))})
-		case class == classSplit:
+		default: // split, optionally limited to a profile's assigned groups
 			for _, g := range groups {
+				if spec.profile.ID != "" && !configuredGroups[g.group].MatchesNDMSProfile(spec.profile) {
+					continue
+				}
 				// Multiple rule_set values are ORed; use a logical rule for AND.
 				rules = append(rules, obj{
 					"type": "logical", "mode": "and",
@@ -774,14 +813,15 @@ func clientRouting(c *model.Config, dir string, groups []groupSet, tags map[stri
 }
 
 // clientRuleSets fills stable classes with current addresses and nonmatching empty placeholders.
-func clientRuleSets(c *model.Config, clients []policy) (map[string][]byte, error) {
+func clientRuleSets(classes []clientSourceClass, clients []policy) (map[string][]byte, error) {
 	byClass := map[string][]string{}
 	for _, p := range clients {
 		cl := clientClass(p)
 		byClass[cl] = append(byClass[cl], p.source.String())
 	}
 	out := map[string][]byte{}
-	for _, class := range clientClasses(c) {
+	for _, spec := range classes {
+		class := spec.tag
 		src := byClass[class]
 		if len(src) == 0 {
 			src = []string{noSource}

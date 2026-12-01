@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { NButton } from 'naive-ui'
-import { store } from '../store'
-import { ndmsNotices, ndmsPanelVisible, ndmsPolicyName, ndmsSelectable } from '../ndmsPolicy'
+import { NButton, NSelect } from 'naive-ui'
+import { groupKey } from '../groups'
+import { store, targetLabel } from '../store'
+import {
+  ndmsGroupSelectable, ndmsNotices, ndmsPanelVisible, ndmsPolicyMissing, ndmsProfileParticipates,
+  ndmsRoutingProfiles, ndmsSelectable, removeNdmsProfile, setNdmsProfileGroups, setNdmsProfileScope,
+} from '../ndmsPolicy'
 import type { NdmsPolicyStatus } from '../types'
 
 // NDMS synchronization is opt-in and read-only. The panel edits the shared
@@ -12,20 +16,55 @@ const props = defineProps<{ status?: NdmsPolicyStatus; loading: boolean }>()
 const emit = defineEmits<{ refresh: [] }>()
 const { t } = useI18n()
 const cfg = computed(() => store.state.config)
-const selected = computed(() => cfg.value?.ndms_policy ?? '')
-const visible = computed(() => ndmsPanelVisible(props.status, selected.value))
+const profiles = computed(() => cfg.value ? ndmsRoutingProfiles(cfg.value) : [])
+const visible = computed(() => ndmsPanelVisible(props.status, profiles.value.length > 0))
 const selectable = computed(() => ndmsSelectable(props.status))
-const notices = computed(() => ndmsNotices(props.status, selected.value || undefined))
-const selectedName = computed(() => ndmsPolicyName(props.status, selected.value))
+const notices = computed(() => ndmsNotices(props.status, profiles.value.length > 0))
+const catalog = computed(() => new Map(props.status?.policies.map(policy => [policy.id, policy])))
+const addOptions = computed(() => {
+  if (!selectable.value) return []
+  const selected = new Set(profiles.value.map(profile => profile.id))
+  return Array.from(catalog.value.values())
+    .filter(policy => !selected.has(policy.id))
+    .map(policy => ({ value: policy.id, label: policy.name || t('clients.ndms.unnamed') }))
+})
+const groupOptions = computed(() => (cfg.value?.groups ?? [])
+  .filter(ndmsGroupSelectable)
+  .map(group => {
+    const name = `${group.name} · ${targetLabel(group.target)}`
+    return {
+      value: groupKey(group),
+      label: group.disabled ? t('groups.disabledChoice', { name }) : name,
+      group,
+    }
+  }))
+const rows = computed(() => profiles.value.map(profile => {
+  const policy = catalog.value.get(profile.id)
+  return {
+    profile,
+    name: policy ? (policy.name || t('clients.ndms.unnamed')) : t('clients.ndms.unknown'),
+    missing: ndmsPolicyMissing(props.status, profile.id),
+    editable: selectable.value && !!policy,
+    selectedGroups: groupOptions.value.filter(({ group }) => group.ndms_profiles?.includes(profile.id))
+      .map(option => option.value),
+    participates: !!cfg.value && ndmsProfileParticipates(cfg.value, profile),
+  }
+}))
 
-function choose(id: string) {
-  if (!cfg.value) return
-  if (id) cfg.value.ndms_policy = id
-  else delete cfg.value.ndms_policy
+function changeScope(id: string, allGroups: boolean) {
+  if (cfg.value) setNdmsProfileScope(cfg.value, id, allGroups)
 }
 
-function remove() {
-  if (cfg.value) delete cfg.value.ndms_policy
+function changeGroups(id: string, keys: string[]) {
+  if (!cfg.value) return
+  const selected = new Set(keys)
+  setNdmsProfileGroups(cfg.value, id, new Set(
+    groupOptions.value.filter(option => selected.has(option.value)).map(option => option.group),
+  ))
+}
+
+function remove(id: string) {
+  if (cfg.value) removeNdmsProfile(cfg.value, id)
 }
 </script>
 
@@ -40,30 +79,58 @@ function remove() {
         {{ t('clients.ndms.refresh') }}
       </NButton>
     </header>
-    <div class="ndms-row">
-      <label v-if="selectable" class="ndms-field">
-        <span>{{ t('clients.ndms.policy') }}</span>
+    <div v-for="(row, index) in rows" :key="row.profile.id" class="ndms-row">
+      <div class="ndms-profile">
+        <strong>{{ row.name }}</strong>
+        <small v-if="row.missing" class="warn">{{ t('clients.ndms.notices.policy_missing') }}</small>
+        <small v-else-if="row.editable && !row.participates" class="muted">{{ t('clients.ndms.noGroups') }}</small>
+      </div>
+      <div class="ndms-field">
+        <label :for="`ndms-scope-${index}`">{{ t('clients.ndms.scope') }}</label>
         <select
-          class="ndms-select"
-          :value="selected"
-          :disabled="!cfg || loading"
-          :aria-describedby="notices.length ? 'ndms-status' : undefined"
-          @change="choose(($event.target as HTMLSelectElement).value)"
+          :id="`ndms-scope-${index}`"
+          class="ndms-scope"
+          :value="row.profile.all_groups ? 'all' : 'selected'"
+          :aria-label="t('clients.ndms.scopeFor', { name: row.name })"
+          :disabled="loading || !row.editable"
+          @change="changeScope(row.profile.id, ($event.target as HTMLSelectElement).value === 'all')"
         >
-          <option value="">{{ t('clients.ndms.none') }}</option>
-          <option v-for="policy in props.status!.policies" :key="policy.id" :value="policy.id">
-            {{ policy.name || policy.id }}
-          </option>
+          <option value="all">{{ t('clients.ndms.allGroups') }}</option>
+          <option value="selected">{{ t('clients.ndms.selectedGroups') }}</option>
         </select>
-      </label>
-      <p v-else-if="selected" class="ndms-selected">
-        {{ selectedName ? t('clients.ndms.selected', { name: selectedName }) : t('clients.ndms.selectedUnknown') }}
-      </p>
-      <NButton v-if="selected" size="small" quaternary type="error" @click="remove">
+      </div>
+      <div v-if="!row.profile.all_groups" class="ndms-field ndms-groups">
+        <label :for="`ndms-groups-${index}`">{{ t('clients.ndms.groups') }}</label>
+        <NSelect
+          size="small"
+          multiple
+          filterable
+          :value="row.selectedGroups"
+          :options="groupOptions"
+          :input-props="{ id: `ndms-groups-${index}`, 'aria-label': t('clients.ndms.groupsFor', { name: row.name }) }"
+          :placeholder="t('clients.ndms.pickGroups')"
+          :disabled="loading || !row.editable"
+          @update:value="(keys: string[]) => changeGroups(row.profile.id, keys)"
+        />
+      </div>
+      <NButton size="small" quaternary type="error" :aria-label="t('clients.ndms.removeFor', { name: row.name })" @click="remove(row.profile.id)">
         {{ t('clients.ndms.remove') }}
       </NButton>
     </div>
-    <ul v-if="notices.length" id="ndms-status" class="ndms-notices" aria-live="polite">
+    <div v-if="addOptions.length" class="ndms-field ndms-add">
+      <label for="ndms-add-profile">{{ t('clients.ndms.add') }}</label>
+      <NSelect
+        :value="null"
+        :options="addOptions"
+        :input-props="{ id: 'ndms-add-profile' }"
+        :placeholder="t('clients.ndms.pickProfile')"
+        :disabled="!cfg || loading"
+        size="small"
+        filterable
+        @update:value="(id: string) => changeScope(id, true)"
+      />
+    </div>
+    <ul v-if="notices.length" class="ndms-notices" aria-live="polite">
       <li v-for="notice in notices" :key="notice" :class="{ warn: notice !== 'empty' }">
         {{ t(`clients.ndms.notices.${notice}`) }}
       </li>
@@ -101,43 +168,59 @@ function remove() {
 .ndms-row {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-end;
-  gap: 10px 12px;
+  align-items: flex-start;
+  gap: 8px 12px;
   margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
 }
+.ndms-profile,
 .ndms-field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 4px;
-  min-width: 220px;
+  flex: 1 1 160px;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
-.ndms-field > span {
+.ndms-profile strong {
+  font-size: 13px;
+}
+.ndms-field > label {
   font-size: 12px;
   color: var(--muted);
 }
-.ndms-select {
-  width: 100%;
-  min-height: 32px;
+.ndms-scope {
   appearance: none;
-  padding: 4px 24px 4px 6px;
+  width: 100%;
+  min-height: 28px;
+  padding: 2px 24px 2px 6px;
   border: 1px solid var(--line);
   border-radius: 4px;
   background:
-    linear-gradient(45deg, transparent 50%, currentColor 51%) right 11px center / 4px 4px no-repeat,
-    linear-gradient(135deg, currentColor 50%, transparent 51%) right 7px center / 4px 4px no-repeat,
+    linear-gradient(45deg, transparent 50%, var(--muted) 50%) right 11px center / 4px 4px no-repeat,
+    linear-gradient(135deg, var(--muted) 50%, transparent 50%) right 7px center / 4px 4px no-repeat,
     var(--card);
   color: inherit;
   font: inherit;
+  font-size: 13px;
 }
-.ndms-select:focus-visible {
+.ndms-scope:focus-visible {
   outline: 2px solid currentColor;
-  outline-offset: -2px;
+  outline-offset: 2px;
 }
-.ndms-select:disabled {
+.ndms-scope:disabled {
   opacity: 0.7;
 }
-.ndms-selected {
-  margin: 0;
-  font-size: 13px;
+.ndms-groups {
+  flex: 2 1 240px;
+}
+.ndms-row > :last-child {
+  align-self: flex-end;
+}
+.ndms-add {
+  max-width: 320px;
+  margin-top: 12px;
 }
 .ndms-notices {
   margin: 10px 0 0;
@@ -145,7 +228,7 @@ function remove() {
   font-size: 12px;
   color: var(--muted);
 }
-.ndms-notices .warn {
+.ndms-panel .warn {
   color: var(--warn);
 }
 .ndms-help {
@@ -164,18 +247,5 @@ function remove() {
 .ndms-help summary:focus-visible {
   outline: 2px solid currentColor;
   outline-offset: 2px;
-}
-@media (max-width: 700px) {
-  .ndms-field {
-    flex: 1 1 100%;
-  }
-  .ndms-select {
-    min-height: 44px;
-  }
-}
-@media (forced-colors: active) {
-  .ndms-select {
-    appearance: auto;
-  }
 }
 </style>

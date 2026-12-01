@@ -108,6 +108,7 @@ export interface Group {
  preset?: { id:string; version:string; base:string[]; auto_update:boolean }
   name: string
   target: string
+  ndms_profiles?: string[]
   entries: string[]
   countries?: string[]
   // Labels from category databases, such as RU-BLOCKED; combined with countries.
@@ -156,6 +157,12 @@ export interface NdmsPolicyInfo {
   name: string
 }
 
+// Without all_groups, only rule groups that reference id are used.
+export interface NdmsProfile {
+  id: string
+  all_groups?: boolean
+}
+
 export interface NdmsPolicyStatus {
   state: NdmsPolicyState
   policies: NdmsPolicyInfo[]
@@ -187,8 +194,9 @@ export interface Config {
   local_presets?: LocalPreset[]
   networks: Network[] | null
   clients: Client[] | null
-  // Opaque NDMS policy ID whose membership projects Split/Off. Absent or empty is off.
+  // Legacy single NDMS profile using all rule groups.
   ndms_policy?: string
+  ndms_profiles?: NdmsProfile[]
   // Omitted or null uses the startup Go limit, or the daemon's 768 MiB default.
   system?: { memory_limit_mib?: number | null } | null
   // Opaque token stamped by the daemon; PUT carries the draft's base token.

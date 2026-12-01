@@ -822,8 +822,8 @@ func (d *Daemon) trackRemovedConnectionsLocked(prev, next *model.Config) {
 	}
 }
 
-// pruneClientClassFiles removes clients-full-*.json files the current compile
-// no longer references (retired members and deleted connections).
+// pruneClientClassFiles removes full-tunnel and NDMS profile class files the
+// current compile no longer references.
 func (d *Daemon) pruneClientClassFiles(ruleSets map[string][]byte) {
 	entries, err := os.ReadDir(d.opt.RuleSetDir)
 	if err != nil {
@@ -831,7 +831,7 @@ func (d *Daemon) pruneClientClassFiles(ruleSets map[string][]byte) {
 	}
 	for _, e := range entries {
 		name := e.Name()
-		if !strings.HasPrefix(name, "clients-full-") || !strings.HasSuffix(name, ".json") {
+		if !strings.HasSuffix(name, ".json") || !(strings.HasPrefix(name, "clients-full-") || strings.HasPrefix(name, "clients-profile-")) {
 			continue
 		}
 		if _, ok := ruleSets[name]; ok {

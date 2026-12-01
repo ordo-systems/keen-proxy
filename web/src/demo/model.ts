@@ -139,8 +139,18 @@ function validate(config: Config) {
   const subIds = (config.subscriptions ?? []).map(s => s.id)
   if (new Set(subIds).size !== subIds.length || subIds.some(id => !id || ids.includes(id))) throw new Error('Subscription IDs must be unique and distinct from connections')
   const targets = new Set([...ids, ...subIds, 'direct', 'block'])
+  const profiles = config.ndms_profiles ?? []
+  if (config.ndms_policy && profiles.length) throw new Error('ndms_policy and ndms_profiles cannot be used together')
+  const profileIds = new Set<string>()
+  for (const { id } of profiles) {
+    if (!id.trim() || profileIds.has(id)) throw new Error('NDMS profile IDs must be non-empty and unique')
+    profileIds.add(id)
+  }
   for (const group of config.groups ?? []) {
     if (!targets.has(group.target)) throw new Error('Unknown group target')
+    if (group.ndms_profiles?.some((id, i, refs) => !profileIds.has(id) || refs.indexOf(id) !== i)) {
+      throw new Error('Group must reference existing NDMS profiles without duplicates')
+    }
     for (const entry of group.entries ?? []) {
       if (canonicalEntry(entry).type === 'invalid') throw new Error(`Not a domain, IP, or subnet: ${entry}`)
     }
@@ -330,6 +340,7 @@ function preview(config: Config, id: string, target: string, index?: number) {
     entries: [...entries.values()].sort(),
     preset: { id, version: 'demo', base: [...nextBase.values()].sort(), auto_update: managed?.auto_update ?? false },
   })
+  if (previous?.ndms_profiles) group.ndms_profiles = previous.ndms_profiles
   if (index === undefined) draft.groups.push(group)
   else draft.groups[index] = group
   validate(draft)
@@ -387,7 +398,7 @@ function failover(saved: Config): Status['failover'] {
 }
 
 // Derive summary counts and health from the synthetic applied configuration.
-function status(saved: Config, started: string): Status {
+function status(saved: Config, started: string): Omit<Status, 'online_devices'> {
   const connections = saved.connections ?? []
   const active = connections.filter(connection => connectionAvailable(connections, connection))
   const subscriptions = Object.fromEntries((saved.subscriptions ?? []).map(s => {
@@ -406,7 +417,7 @@ function status(saved: Config, started: string): Status {
   return {
     started, mode: saved.intercept.mode, sources: 2, connections: saved.connections?.length ?? 0,
     groups: saved.groups?.length ?? 0, entries: (saved.groups ?? []).reduce((n, g) => n + g.entries.length, 0),
-    clients: saved.clients?.length ?? 0, online_devices: 4, dns: saved.dns.listen, firewall: true, restored: 0,
+    clients: saved.clients?.length ?? 0, dns: saved.dns.listen, firewall: true, restored: 0,
     geoip: geoSummary(saved, started), conn_countries: { fi: 'FI', nl: 'NL', de: 'DE' },
     failover: failover(saved),
     health: Object.fromEntries(connections.filter(connection => !connection.disabled).map(connection => {

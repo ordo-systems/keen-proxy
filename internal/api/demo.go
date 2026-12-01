@@ -148,11 +148,10 @@ func (d *Demo) Devices() []daemon.Device {
 		{MAC: "f0:18:98:44:55:66", IP: "192.168.7.35", Hostname: "demo-nas.local", HostnameSource: "dns", RoutingSource: "network"},
 		{MAC: "3c:22:fb:77:88:99", IP: "192.168.7.52", RoutingSource: "network"},
 	}
-	switch d.cfg.NDMSPolicy {
-	case demoNDMSPolicyVPN:
-		out[1].Mode, out[1].RoutingSource = model.ModeSplit, "ndms"
-	case demoNDMSPolicyDirect:
-		out[1].Mode, out[1].RoutingSource = model.ModeOff, "ndms"
+	printer, nas, missing := demoNDMSProfiles(d.cfg)
+	if !missing && (printer.ID != "" || nas.ID != "") {
+		out[0].Mode, out[0].RoutingSource = demoNDMSMode(d.cfg, printer), "ndms"
+		out[1].Mode, out[1].RoutingSource = demoNDMSMode(d.cfg, nas), "ndms"
 	}
 	for i, c := range d.cfg.Clients {
 		mac := c.MAC
@@ -187,6 +186,29 @@ const (
 	demoNDMSPolicyDirect = "ndms-policy-direct"
 )
 
+// The printer and NAS are known members of distinct synthetic router profiles.
+// As on the router, a missing configured profile prevents accepting the overlay.
+func demoNDMSProfiles(cfg *model.Config) (printer, nas model.NDMSProfile, missing bool) {
+	for profile := range cfg.NDMSRoutingProfiles() {
+		switch profile.ID {
+		case demoNDMSPolicyDirect:
+			printer = profile
+		case demoNDMSPolicyVPN:
+			nas = profile
+		default:
+			return model.NDMSProfile{}, model.NDMSProfile{}, true
+		}
+	}
+	return printer, nas, false
+}
+
+func demoNDMSMode(cfg *model.Config, profile model.NDMSProfile) model.Mode {
+	if profile.ID != "" && cfg.NDMSProfileParticipates(profile) {
+		return model.ModeSplit
+	}
+	return model.ModeOff
+}
+
 // NDMSPolicy exposes a synthetic catalog without using the router.
 func (d *Demo) NDMSPolicy() daemon.NDMSPolicyStatus {
 	d.mu.Lock()
@@ -198,9 +220,7 @@ func (d *Demo) NDMSPolicy() daemon.NDMSPolicyStatus {
 			{ID: demoNDMSPolicyDirect, Name: "Without VPN"},
 		},
 	}
-	switch d.cfg.NDMSPolicy {
-	case "", demoNDMSPolicyVPN, demoNDMSPolicyDirect:
-	default:
+	if _, _, missing := demoNDMSProfiles(d.cfg); missing {
 		// An imported ID is absent from the catalog but the catalog itself is
 		// valid, so the selector stays usable while no membership is applied.
 		status.State, status.Reason = "stale", "policy_missing"

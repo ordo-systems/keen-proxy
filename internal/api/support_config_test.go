@@ -109,3 +109,38 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 		t.Fatal("projection modified the live configuration")
 	}
 }
+
+func TestSupportConfigAliasesMappedNDMSProfiles(t *testing.T) {
+	const scoped, all = "PRIVATE-scoped", "PRIVATE-all"
+	c := &model.Config{
+		NDMSProfiles: []model.NDMSProfile{{ID: scoped}, {ID: all, AllGroups: true}},
+		Groups:       []model.Group{{Name: "PRIVATE-group", Target: model.TargetDirect, NDMSProfiles: []string{scoped}}},
+	}
+	alias := func(kind, value string) string {
+		switch {
+		case kind == "ndms-policy" && value == scoped:
+			return "ndms-policy-one"
+		case kind == "ndms-policy" && value == all:
+			return "ndms-policy-two"
+		default:
+			return kind + "-alias"
+		}
+	}
+	raw, err := json.Marshal(supportConfig(c, alias))
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := string(raw)
+	if strings.Contains(output, "PRIVATE") {
+		t.Fatalf("projection exposed a private value: %s", output)
+	}
+	for _, want := range []string{
+		`"ndms_policy_selected":true`,
+		`"ndms_profiles":["ndms-policy-one"]`,
+		`"ndms_profiles":[{"all_groups":false,"id":"ndms-policy-one"},{"all_groups":true,"id":"ndms-policy-two"}]`,
+	} {
+		if !strings.Contains(output, want) {
+			t.Errorf("projection lost %s: %s", want, output)
+		}
+	}
+}

@@ -674,6 +674,7 @@ const en: Messages = {
     participates: 'Included',
     removeAria: 'Remove from clients',
     noDevices: 'No devices',
+    refreshDevicesFailed: 'Could not refresh devices. The list still shows the previous data.',
     ndms: {
       title: 'NDMS policy sync',
       intro: 'Route discovered devices by one NDMS policy. KeenProxy only reads NDMS and never changes its policies. The choice is part of the shared draft and takes effect with Apply.',

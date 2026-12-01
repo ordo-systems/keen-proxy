@@ -8,8 +8,8 @@ const rememberedNetworkModes = reactive(new WeakMap<Network, RoutingMode>())
 </script>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, toRaw, watch } from 'vue'
-import { NButton, NInput, NSwitch, NTooltip, useDialog } from 'naive-ui'
+import { computed, onBeforeUnmount, onMounted, ref, toRaw, watch } from 'vue'
+import { NButton, NInput, NSwitch, NTooltip, useDialog, useMessage } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { Users, Plus, Trash2, RefreshCw, ChevronDown, ChevronRight, Network as NetIcon, Search, UserPlus } from '@lucide/vue'
 import {
@@ -31,6 +31,7 @@ import VPNNetworkHints from '../components/VPNNetworkHints.vue'
 import NdmsPolicyPanel from '../components/NdmsPolicyPanel.vue'
 
 const dialog = useDialog()
+const message = useMessage()
 const { t } = useI18n()
 const cfg = computed(() => store.state.config!)
 const q = ref('')
@@ -78,44 +79,36 @@ async function loadInventory() {
     inventoryLoading.value = false
   }
 }
-// The NDMS catalog is read-only and reflects the daemon's latest snapshot.
-// Device rows still use the applied overlay until the next Apply.
+// The catalog and the accepted device modes can both change on a watchdog tick.
 const ndms = ref<NdmsPolicyStatus>()
 const ndmsLoading = ref(false)
 let ndmsRequest = 0
-async function loadNdms() {
+async function loadNdmsAndDevices() {
   const request = ++ndmsRequest
   ndmsLoading.value = true
-  try {
-    const status = await api.ndmsPolicy()
-    if (request === ndmsRequest) ndms.value = status
-  } catch {
-    // An unsupported or unreadable endpoint must not hide a saved selection.
-    if (request === ndmsRequest) ndms.value = { state: 'unavailable', policies: [], reason: 'read' }
-  } finally {
-    if (request === ndmsRequest) ndmsLoading.value = false
-  }
+  const [catalog, devices] = await Promise.allSettled([api.ndmsPolicy(), store.refreshDevices()])
+  if (request !== ndmsRequest) return
+  ndms.value = catalog.status === 'fulfilled'
+    ? catalog.value
+    : { state: 'unavailable', policies: [], reason: 'read' }
+  ndmsLoading.value = false
+  if (devices.status === 'rejected') message.warning(t('clients.refreshDevicesFailed'))
 }
 
-onMounted(() => {
-  void loadInventory()
-  void loadNdms()
-})
+onMounted(refresh)
+onBeforeUnmount(() => { ndmsRequest++ })
 
-// Apply advances the saved snapshot; refresh the catalog and device overlay,
-// which also carries the effective NDMS source for unconfigured devices.
+// Refresh after Apply while this view is mounted; entering it also reads changes
+// applied elsewhere.
 watch(() => store.state.saved, (next, previous) => {
   // Logout clears the snapshot; it must not start new authenticated reads.
   if (!next || next === previous) return
-  void loadNdms()
-  void store.refreshDevices().catch(() => {}) // A failed refresh is not a failed save.
+  void loadNdmsAndDevices()
 })
 
 function refresh() {
-  const devices = store.refreshDevices()
   void loadInventory()
-  void loadNdms()
-  return devices
+  return loadNdmsAndDevices()
 }
 
 // Every record can resolve a configured row, but only observed ones feed
@@ -452,7 +445,7 @@ function modeText(m: string) {
       {{ t('clients.editWithoutDiscovery') }}
     </NButton>
 
-    <NdmsPolicyPanel :status="ndms" :loading="ndmsLoading" @refresh="loadNdms" />
+    <NdmsPolicyPanel :status="ndms" :loading="ndmsLoading" @refresh="loadNdmsAndDevices" />
 
     <div class="table">
       <div class="thead">

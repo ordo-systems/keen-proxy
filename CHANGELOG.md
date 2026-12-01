@@ -4,6 +4,13 @@
 
 No unreleased product changes are listed here. For upgrade notes and usage details, see the [English release history](docs/en/releases/index.md) or the [Russian release history](docs/ru/releases/index.md).
 
+## [0.14.1](https://github.com/ordo-systems/keen-proxy/compare/v0.14.0...v0.14.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **ndms:** scope participation to assigned rule groups ([#113](https://github.com/ordo-systems/keen-proxy/issues/113)) ([0782b9c](https://github.com/ordo-systems/keen-proxy/commit/0782b9c8e8a8524c4db174256f939cae65ff063d))
+
 ## [0.14.0](https://github.com/ordo-systems/keen-proxy/compare/v0.13.0...v0.14.0) (2026-12-01)
 
 

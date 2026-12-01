@@ -274,7 +274,7 @@ func demoActive(cfg *model.Config, target string) string {
 	return demoChainExit(cfg, target, demoChain(cfg, target))
 }
 
-// A typed detour uses the AWG profile itself, not the carrier's fallback.
+// A typed detour uses the carrying tunnel itself, not its fallback.
 func demoConnectionIssue(cfg *model.Config, id string) string {
 	for i := range cfg.Connections {
 		cn := &cfg.Connections[i]

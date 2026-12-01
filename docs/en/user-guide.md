@@ -57,13 +57,15 @@ Raw sing-box profiles keep their `detour` and selector references to the configu
 
 ![Connection creation wizard](../assets/screenshots/en-wizard.png)
 
-### Connect VLESS through AmneziaWG { #vless-over-amneziawg }
+### Connect through a WireGuard or AmneziaWG tunnel { #vless-over-amneziawg }
 
-In `v0.13.0`, you can send the VLESS server connection through a standalone AmneziaWG profile. In **Connections**, select the VLESS profile, click **Edit** (the pencil icon), choose the tunnel under **Connect through**, then choose **Save** and **Apply**. Use literal IP addresses for both the VLESS server and the AmneziaWG peer endpoint. The VLESS TLS server name can still be a hostname. Routing rules still target the VLESS profile, not the AmneziaWG hop.
+In **Connections**, edit a standalone WireGuard, AmneziaWG, or VLESS profile. Under **Connect through**, choose an existing standalone WireGuard or AmneziaWG tunnel, then choose **Save** and **Apply**. The selected tunnel must not itself use **Connect through**. Point the routing rule at the profile you edited, not at the tunnel carrying it.
 
-The picker accepts standalone VLESS links and raw VLESS outbounds without their own `detour`. Separate socket and DNS dial settings and enabled ECH are not supported in this mode. If the hop is disabled or fails, KeenProxy does not dial the VLESS server directly or use the AmneziaWG profile's backup. The VLESS profile's own explicit fallback still applies.
+Use literal IP addresses for the server or peer of both connections. The carrying tunnel's `AllowedIPs` must cover the inner server or peer IP. The VLESS TLS server name can still be a hostname. VLESS links and raw VLESS outbounds are supported, but not raw outbounds with their own `detour`, separate socket or resolver settings, or enabled ECH. An inner AmneziaWG profile cannot have a fixed listen port.
 
-Before rolling back to a version earlier than `v0.13.0`, select **No AmneziaWG hop** and apply, or restore a configuration saved before using the feature.
+If the carrying tunnel is disabled or fails, KeenProxy does not dial the inner server or peer directly and does not use the carrying tunnel's fallback. The inner profile's own explicit fallback still applies.
+
+Before downgrading to a version that does not support your pair, clear **Connect through** and apply, or restore a compatible YAML backup. Check the resulting routes before opting into a direct connection.
 
 ### AmneziaWG profiles (experimental) { #amneziawg-profiles }
 

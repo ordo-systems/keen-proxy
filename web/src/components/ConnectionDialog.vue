@@ -6,8 +6,9 @@ import { api } from '../api'
 import { store } from '../store'
 import type { Connection, LinkPreview, RouterInterface } from '../types'
 import { slugify, wireGuardToConf } from '../wgconf'
-import { connectionErrorKey, DRAFT_CHANGED, detourChoices, detourSourceError, editedConnection, importConnections, manualConnection, parseEditedRawProfile, stageConnectionEdit } from '../connectionDraft'
+import { connectionErrorKey, DRAFT_CHANGED, detourChoices, detourSourceError, editedConnection, hasDetourDependents, importConnections, manualConnection, parseEditedRawProfile, stageConnectionEdit } from '../connectionDraft'
 import { boundRouterInterface, canUseRouterVPN, editRouterInterface } from '../routerInterface'
+import { protocolOf } from '../conn'
 import RouterInterfaceSelect from './RouterInterfaceSelect.vue'
 
 // Edit a local form copy so cancellation leaves the shared draft unchanged.
@@ -38,25 +39,32 @@ const canUseRouterDevice = computed(() => !configuredDevice.value ||
   canUseRouterVPN(routerInventory.value, routerDevice.value, configuredDevice.value, store.state.config?.lan))
 
 const canEditDetour = computed(() => {
-  if (configuredDevice.value || (tab.value !== 'link' && tab.value !== 'singbox')) return false
+  if (configuredDevice.value || props.edit?.subscription) return false
   try {
     return !detourSourceError(build())
   } catch {
     return false
   }
 })
+const connections = computed(() => store.state.config?.connections ?? [])
+const detourBlocked = computed(() =>
+  hasDetourDependents(connections.value, props.edit?.id ?? id.value.trim()))
+const carrierName = computed(() => {
+  const carrier = connections.value.find((c) => c.id === detour.value)
+  return carrier?.name || detour.value
+})
 const detourOptions = computed(() => {
-  const list = store.state.config?.connections ?? []
-  const options: SelectOption[] = detourChoices(list, id.value.trim(), props.edit?.detour)
-    .filter((c) => canEditDetour.value || c.id === detour.value)
-    .map((c) => ({
-      value: c.id,
-      label: c.disabled ? t('groups.disabledChoice', { name: c.name || c.id }) : (c.name || c.id),
-    }))
+  const options: SelectOption[] = canEditDetour.value
+    ? detourChoices(connections.value, props.edit?.id ?? id.value.trim(), props.edit?.detour)
+      .filter((c) => c.id !== id.value.trim())
+      .map((c) => {
+        const name = `${c.name || c.id} · ${protocolOf(c)}`
+        return { value: c.id, label: c.disabled ? t('groups.disabledChoice', { name }) : name }
+      })
+    : []
   // Keep the current value visible after an incompatible edit or a change to the draft.
   if (detour.value && !options.some((option) => option.value === detour.value)) {
-    const name = list.find((c) => c.id === detour.value)?.name || detour.value
-    options.push({ value: detour.value, label: t('dialog.detourUnavailable', { name }), disabled: true })
+    options.push({ value: detour.value, label: t('dialog.detourUnavailable', { name: carrierName.value }), disabled: true })
   }
   return [{ value: '', label: t('dialog.detourNone') }, ...options]
 })
@@ -259,8 +267,11 @@ async function save() {
 
       <NForm v-if="canEditDetour || detour" label-placement="top" style="margin-top: 12px">
         <NFormItem :label="t('dialog.detour')">
-          <NSelect v-model:value="detour" :options="detourOptions" :disabled="busy" :aria-label="t('dialog.detour')" />
-          <template #feedback>{{ t('dialog.detourHint') }}</template>
+          <NSelect v-model:value="detour" :options="detourOptions" :disabled="busy || (detourBlocked && !detour)" :aria-label="t('dialog.detour')" />
+          <template #feedback>
+            <div v-if="detour">{{ t('dialog.detourRoute', { carrier: carrierName, source: name.trim() || id.trim() }) }}</div>
+            {{ t(detourBlocked ? 'dialog.errDetourChain' : 'dialog.detourHint') }}
+          </template>
         </NFormItem>
       </NForm>
 

@@ -283,9 +283,13 @@ func assertAWGEcho(t *testing.T, c net.Conn, payload []byte) {
 }
 
 func awgClientProfile(version int, clientPrivate, serverPublic string, port int) string {
+	return awgInteropProfile(version, "10.77.0.2", fmt.Sprintf("127.0.0.1:%d", port), "10.77.0.0/24", serverPublic, clientPrivate)
+}
+
+func awgInteropProfile(version int, clientIP, endpoint, allowed, serverPublic, clientPrivate string) string {
 	return fmt.Sprintf(`[Interface]
 PrivateKey = %s
-Address = 10.77.0.2/32
+Address = %s/32
 MTU = 1280
 Jc = 2
 Jmin = 40
@@ -301,9 +305,9 @@ H4 = 4001-4010
 %s
 [Peer]
 PublicKey = %s
-Endpoint = 127.0.0.1:%d
-AllowedIPs = 10.77.0.0/24
-`, clientPrivate, awg3Profile(version), serverPublic, port)
+Endpoint = %s
+AllowedIPs = %s
+`, clientPrivate, clientIP, awg3Profile(version), serverPublic, endpoint, allowed)
 }
 
 func awg3Profile(version int) string {
@@ -315,8 +319,15 @@ func awg3Profile(version int) string {
 
 func officialAWGServer(t *testing.T, version int) (*netstack.Net, string, func() error) {
 	t.Helper()
-	serverKey := bytes.Repeat([]byte{1}, 32)
-	clientKey := bytes.Repeat([]byte{2}, 32)
+	stack, port, public, private, down := officialTunnelServer(t, version, conn.NewDefaultBind(), "10.77.0.1", "10.77.0.2", 1)
+	return stack, awgClientProfile(version, private, public, port), down
+}
+
+// With no obfuscation fields, the official AWG implementation speaks WireGuard.
+func officialTunnelServer(t *testing.T, version int, bind conn.Bind, serverIP, clientIP string, seed byte) (*netstack.Net, int, string, string, func() error) {
+	t.Helper()
+	serverKey := bytes.Repeat([]byte{seed}, 32)
+	clientKey := bytes.Repeat([]byte{seed + 1}, 32)
 	serverPublic, err := curve25519.X25519(serverKey, curve25519.Basepoint)
 	if err != nil {
 		t.Fatal(err)
@@ -325,17 +336,20 @@ func officialAWGServer(t *testing.T, version int) (*netstack.Net, string, func()
 	if err != nil {
 		t.Fatal(err)
 	}
-	tun, stack, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr("10.77.0.1")}, nil, 1280)
+	tun, stack, err := netstack.CreateNetTUN([]netip.Addr{netip.MustParseAddr(serverIP)}, nil, 1280)
 	if err != nil {
 		t.Fatal(err)
 	}
-	d := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelError, "test-awg: "))
+	d := device.NewDevice(tun, bind, device.NewLogger(device.LogLevelError, "test-awg: "))
 	t.Cleanup(d.Close)
 	extra := ""
-	if version == 3 {
-		extra = "header_protection_key=" + hex.EncodeToString(bytes.Repeat([]byte{5}, 32)) + "\ncontent_padding_addition=0-16\nrandom_trailers=1\n"
+	if version != 0 {
+		extra = "jc=2\njmin=40\njmax=60\ns1=20\ns2=30\ns3=12\ns4=12\nh1=1001-1010\nh2=2001-2010\nh3=3001-3010\nh4=4001-4010\n"
 	}
-	ipc := fmt.Sprintf("private_key=%s\nlisten_port=0\njc=2\njmin=40\njmax=60\ns1=20\ns2=30\ns3=12\ns4=12\nh1=1001-1010\nh2=2001-2010\nh3=3001-3010\nh4=4001-4010\n%spublic_key=%s\nallowed_ip=10.77.0.2/32\n", hex.EncodeToString(serverKey), extra, hex.EncodeToString(clientPublic))
+	if version == 3 {
+		extra += "header_protection_key=" + hex.EncodeToString(bytes.Repeat([]byte{5}, 32)) + "\ncontent_padding_addition=0-16\nrandom_trailers=1\n"
+	}
+	ipc := fmt.Sprintf("private_key=%s\nlisten_port=0\n%spublic_key=%s\nallowed_ip=%s/32\n", hex.EncodeToString(serverKey), extra, hex.EncodeToString(clientPublic), clientIP)
 	if err := d.IpcSet(ipc); err != nil {
 		t.Fatal(err)
 	}
@@ -352,10 +366,9 @@ func officialAWGServer(t *testing.T, version int) (*netstack.Net, string, func()
 			if err != nil || port == 0 {
 				t.Fatalf("invalid AWG listen port: %q", value)
 			}
-			profile := awgClientProfile(version, base64.StdEncoding.EncodeToString(clientKey), base64.StdEncoding.EncodeToString(serverPublic), port)
-			return stack, profile, d.Down
+			return stack, port, base64.StdEncoding.EncodeToString(serverPublic), base64.StdEncoding.EncodeToString(clientKey), d.Down
 		}
 	}
 	t.Fatal("official AWG server did not expose its UDP port")
-	return nil, "", nil
+	return nil, 0, "", "", nil
 }

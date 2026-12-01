@@ -341,6 +341,26 @@ test('demo detour validation, Apply and DNS checks reflect the typed hop and VLE
   assert.equal((await api.diagnosticCheck(vless.id)).results.every(result => result.ok), true)
 })
 
+test('static demo applies AWG through native WireGuard but rejects a second typed edge', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  const outer = draft.connections!.find(c => c.id === 'fi')!
+  const awg: Connection = {
+    id: 'nested-awg', name: 'Nested AWG', type: 'amneziawg', detour: outer.id,
+    amneziawg: '[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.1.0.2/32\nJc = 0\n' +
+      '[Peer]\nPublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nEndpoint = 192.0.2.7:51820',
+  }
+  draft.connections!.push(awg)
+  await api.validateConfig(draft)
+  assert.equal((await api.saveConfig(draft)).connections!.find(c => c.id === awg.id)?.detour, outer.id)
+  const vless = draft.connections!.find(c => c.id === 'nl')!
+  vless.detour = awg.id
+  vless.disabled = true
+  await assert.rejects(api.validateConfig(draft), /connection_detour_chain/)
+  await assert.rejects(api.saveConfig(draft), /connection_detour_chain/)
+})
+
 test('demo rejects Apply when an existing DNS tunnel gains an interface fallback', async (t) => {
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })

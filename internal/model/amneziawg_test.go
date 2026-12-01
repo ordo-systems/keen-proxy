@@ -149,12 +149,12 @@ func TestConnectionDetourValidation(t *testing.T) {
 		{"block", func(c *Config) { c.Connections[0].Detour = TargetBlock }, `cannot target "block"`},
 		{"raw tunnel carrier", func(c *Config) {
 			c.Connections[1] = Connection{ID: "carrier", Type: ConnSingBox, Endpoint: map[string]any{"type": "wireguard"}}
-		}, "must be a standalone AmneziaWG"},
+		}, "must be a standalone WireGuard or AmneziaWG"},
 		{"subscription carrier", func(c *Config) {
 			c.Subscriptions = []Subscription{{ID: "feed", URL: "https://example.com/profiles", Mode: SubscriptionAuto}}
 			c.Connections[1].Subscription = "feed"
-		}, "must be a standalone AmneziaWG"},
-		{"carrier has detour", func(c *Config) { c.Connections[1].Detour = "vless" }, "only standalone VLESS"},
+		}, "must be a standalone WireGuard or AmneziaWG"},
+		{"carrier has detour", func(c *Config) { c.Connections[1].Detour = "vless" }, "must not have a detour of its own"},
 		{"carrier hostname", func(c *Config) { c.Connections[1].AmneziaWG = awgProfile }, "carrier peer Endpoint must be an IP literal"},
 		{"link hostname", func(c *Config) {
 			c.Connections[0].Link = strings.Replace(c.Connections[0].Link, "203.0.113.10", "edge.example", 1)
@@ -162,14 +162,14 @@ func TestConnectionDetourValidation(t *testing.T) {
 		{"raw scoped address", func(c *Config) {
 			c.Connections[0] = detourTestRaw(map[string]any{"server": "fe80::1%br0"})
 		}, "VLESS server must be an IP literal"},
-		{"non VLESS link", func(c *Config) { c.Connections[0].Link = "socks5://203.0.113.2:1080" }, "only standalone VLESS"},
+		{"non VLESS link", func(c *Config) { c.Connections[0].Link = "socks5://203.0.113.2:1080" }, "only standalone WireGuard, AmneziaWG"},
 		{"raw endpoint source", func(c *Config) {
 			c.Connections[0] = Connection{ID: "vless", Type: ConnSingBox, Detour: "carrier", Endpoint: map[string]any{"type": "wireguard"}}
-		}, "only standalone VLESS"},
+		}, "only standalone WireGuard, AmneziaWG"},
 		{"subscription VLESS", func(c *Config) {
 			c.Subscriptions = []Subscription{{ID: "feed", URL: "https://example.com/profiles", Mode: SubscriptionAuto}}
 			c.Connections[0].Subscription = "feed"
-		}, "only standalone VLESS"},
+		}, "only standalone WireGuard, AmneziaWG"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := detourTestConfig()

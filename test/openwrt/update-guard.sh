@@ -38,6 +38,10 @@ ip -n lan -6 route add default via 2001:db8:1::1
 ip -n wan -6 route add default via 2001:db8:2::1
 echo 1 >/proc/sys/net/ipv6/conf/all/forwarding
 
+/work/keenproxy-detour-test -test.list '^TestPlatformNativeDetourTraffic$' | grep -qx TestPlatformNativeDetourTraffic
+KP_PLATFORM_IPTABLES="$(command -v iptables)" KP_PLATFORM_IPTABLES_RESTORE="$(command -v iptables-restore)" \
+    /work/keenproxy-detour-test -test.run '^TestPlatformNativeDetourTraffic$' -test.v
+
 mkdir -p /etc/keenproxy
 cat >/etc/keenproxy/config.yaml <<'YAML'
 lan: {interface: kp-lan}

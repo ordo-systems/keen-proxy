@@ -11,7 +11,7 @@
 
 Если KeenProxy вам пригодился, можете [поддержать проект на Boosty](https://boosty.to/ordosystems/donate).
 
-KeenProxy требует **не менее 256 МиБ общей оперативной памяти роутера**. Оставьте запас для прошивки и других служб: минимум не гарантирует работу при любой нагрузке. Экспериментальные сборки OpenWrt доступны для x86-64, 32-битного x86 с SSE2, ARM32, ARM64 и MIPS с обоими порядками байтов. [Требования к роутеру](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#experimental-openwrt-support)
+KeenProxy требует **не менее 256 МиБ общей оперативной памяти роутера**. Оставьте запас для прошивки и других служб: минимум не гарантирует работу при любой нагрузке. Сборки OpenWrt доступны для x86-64, 32-битного x86 с SSE2, ARM32, ARM64 и MIPS с обоими порядками байтов. [Требования к роутеру](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#experimental-openwrt-support)
 
 [![Обзор веб-панели с синтетическим трафиком, нагрузкой роутера и состоянием соединений](../assets/screenshots/ru-landing-overview.png)](https://ordo-systems.github.io/keen-proxy/demo/)
 

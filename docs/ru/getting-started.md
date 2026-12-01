@@ -1,6 +1,6 @@
 # Начало работы
 
-## Экспериментальная поддержка OpenWrt { #experimental-openwrt-support }
+## Поддержка OpenWrt { #experimental-openwrt-support }
 
 KeenProxy требует **не менее 256 МиБ общей оперативной памяти** на роутерах OpenWrt и Keenetic/Netcraze, а также достаточного места для бинарника и его данных. В релизах доступны обычные сборки и lite для Linux на x86-64 (`amd64`, базовый уровень v1), 32-битной x86 (`386`, требуется SSE2), ARM32 (ARMv5 и новее, soft float, суффикс `armv5`), ARM64 (`arm64`), MIPS little-endian (`mipsle`, soft float) и MIPS big-endian (`mipsbe`, soft float).
 

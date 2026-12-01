@@ -29,7 +29,7 @@ There are two ways to start that check:
 | Trigger | Where it is available | What happens |
 | --- | --- | --- |
 | **Netfilter hook** | Compatible Keenetic/Netcraze NDM firmware on a managed installation | After an IPv4 `nat`, `filter`, or `mangle` table change, NDM runs KeenProxy's small callback. It notifies the running daemon, which checks its current entry jumps and repairs them if a check fails. The engine does not restart. |
-| **Watchdog timer** | Every supported runtime, including experimental OpenWrt installations | The periodic check runs every 30 seconds by default. It remains enabled even when the NDM callback is active or could not be installed. |
+| **Watchdog timer** | Every supported runtime, including OpenWrt | The periodic check runs every 30 seconds by default. It remains enabled even when the NDM callback is active or could not be installed. |
 
 The optional callback is enabled only for a root Linux process using the managed executable and configuration (equivalent configuration paths and symlinks are accepted), with the NDM core socket and OPKG hook infrastructure present. Ordinary OpenWrt installations do not provide NDM, so no NDM hook is installed; recovery continues through the timer. This does not add native firewall4/nftables support or change the existing [OpenWrt requirements](getting-started.md#experimental-openwrt-support).
 

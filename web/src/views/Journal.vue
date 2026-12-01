@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // Route, audit, and system journals combine SSE updates with server-filtered pages.
-import { computed, h, onUnmounted, reactive, ref, watch, type ComputedRef } from 'vue'
+import { computed, h, onUnmounted, reactive, ref, shallowRef, watch, type ComputedRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
@@ -60,7 +60,7 @@ watch(kind, (k) => router.replace({ query: { tab: k } }))
 const search = ref('')
 const limit = ref(50)
 const filters = reactive<Record<string, string>>({})
-const { entries, facets, hasMore, needsRefresh, reloadRequired, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal } = useJournalHistory(
+const { entries, facets, hasMore, needsRefresh, reloadRequired, loading, missed, unreadOverflow, hideQUICCancel, setHideQUICCancel: changeHideQUICCancel, load, receive, invalidate, reconnect, resume, switchJournal } = useJournalHistory(
   limit,
   () => kind.value,
   (before, hide_quic_cancel) => api.journal(kind.value, {
@@ -75,12 +75,57 @@ const { entries, facets, hasMore, needsRefresh, reloadRequired, loading, missed,
 const live = ref(true)
 const reloadBlocked = computed(() => store.dirty.value || store.state.applying)
 const fresh = ref(new Set<number>())
+const rendered = shallowRef<JournalEntry[]>([])
+let renderTimer: number | undefined
+const pendingHighlights = new Set<number>()
+const highlightTimers = new Set<number>()
+
+function publishRender() {
+  window.clearTimeout(renderTimer)
+  renderTimer = undefined
+  rendered.value = entries.value
+  if (pendingHighlights.size === 0) return
+  const ids: number[] = []
+  for (const { id } of rendered.value) {
+    if (!pendingHighlights.has(id)) continue
+    ids.push(id)
+    fresh.value.add(id)
+  }
+  pendingHighlights.clear()
+  if (ids.length === 0) return
+  const expiry = window.setTimeout(() => {
+    highlightTimers.delete(expiry)
+    for (const id of ids) fresh.value.delete(id)
+  }, 1500)
+  highlightTimers.add(expiry)
+}
+
+// Keep SSE reconciliation synchronous; only the expensive table updates wait for a batch.
+function scheduleRender() {
+  if (renderTimer !== undefined || rendered.value === entries.value) return
+  renderTimer = window.setTimeout(publishRender, 100)
+}
+
+function resetRender() {
+  window.clearTimeout(renderTimer)
+  renderTimer = undefined
+  pendingHighlights.clear()
+  for (const expiry of highlightTimers) window.clearTimeout(expiry)
+  highlightTimers.clear()
+  fresh.value.clear()
+  rendered.value = []
+}
+
+watch(entries, scheduleRender)
+// Replace the previous table in the same render that removes its loading state.
+watch(loading, (busy) => { if (!busy) publishRender() })
+
 const expanded = ref<number[]>([])
 const full = ref(false)
 const grouped = ref(true)
-const routeGroups = computed(() => groupRoutes(entries.value))
+const routeGroups = computed(() => groupRoutes(rendered.value))
 const displayed = computed(() =>
-  kind.value === 'routes' && grouped.value ? routeGroups.value : entries.value,
+  kind.value === 'routes' && grouped.value ? routeGroups.value : rendered.value,
 )
 watch(grouped, () => (expanded.value = []))
 
@@ -178,14 +223,19 @@ function connect() {
     // EventSource can inherit lastEventId from a previous connection.
     const generation = typeof e.generation === 'string' ? e.generation : ''
     if (!receive(e, live.value, generation, matches)) return
-    fresh.value.add(e.id)
-    setTimeout(() => fresh.value.delete(e.id), 1500)
+    pendingHighlights.add(e.id)
+    if (pendingHighlights.size > entries.value.length) {
+      // Old highlights are cosmetic; never retain an unbounded burst between renders.
+      const oldest = pendingHighlights.values().next().value
+      if (oldest !== undefined) pendingHighlights.delete(oldest)
+    }
   }
 }
 watch(reloadRequired, (required) => {
   if (!required) return
   source?.close()
   source = null
+  resetRender()
 })
 
 function reloadPanel() {
@@ -197,6 +247,7 @@ onUnmounted(() => {
   source?.close()
   source = null
   clearTimeout(timer)
+  resetRender()
   invalidate()
 })
 
@@ -205,6 +256,7 @@ watch(
   () => {
     for (const k of Object.keys(filters)) delete filters[k]
     expanded.value = []
+    resetRender()
     void switchJournal()
     connect()
   },
@@ -217,8 +269,14 @@ watch(search, () => {
 })
 watch(limit, () => load())
 function toggleLive() {
+  if (live.value) publishRender()
   live.value = !live.value
   if (live.value) void resume()
+}
+
+function setHideQUICCancel(hide: boolean) {
+  void changeHideQUICCancel(hide)
+  publishRender()
 }
 
 function onFilters(state: DataTableFilterState) {

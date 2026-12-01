@@ -1,4 +1,4 @@
-import { computed, ref, type Ref } from 'vue'
+import { computed, ref, shallowRef, type Ref } from 'vue'
 import { appendJournalPage, isRemoteQUICCancel } from './journal.ts'
 import type { JournalEntry, JournalKind, JournalPage } from './types.ts'
 
@@ -13,7 +13,8 @@ export function useJournalHistory(
   reportError: (error: Error) => void,
   reloadRequired = documentReloadRequired,
 ) {
-  const entries = ref<JournalEntry[]>([])
+  // Publish whole snapshots so the view can defer rendering without observing partial updates.
+  const entries = shallowRef<JournalEntry[]>([])
   const facets = ref<Record<string, string[]>>({})
   const hasMore = ref(false)
   const needsRefresh = ref(false)
@@ -261,7 +262,11 @@ export function useJournalHistory(
       }
     }
     if (existing) {
-      if ((entry.count ?? 1) >= (existing.count ?? 1)) rows[i] = entry
+      if ((entry.count ?? 1) >= (existing.count ?? 1)) {
+        const next = rows.slice()
+        next[i] = entry
+        entries.value = next
+      }
       return false
     }
     if (!live) {

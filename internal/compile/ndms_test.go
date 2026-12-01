@@ -1,14 +1,26 @@
 package compile
 
 import (
+	"bytes"
+	"context"
+	"maps"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/devices"
+	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	box "github.com/sagernet/sing-box"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/route/rule"
+	sjson "github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 // TestNDMSOverlayRespectsOnlyExplicitClientRouting guards the reset contract:
@@ -23,8 +35,9 @@ func TestNDMSOverlayRespectsOnlyExplicitClientRouting(t *testing.T) {
 		unnamedMAC = "02:00:00:00:00:05"
 	)
 	cfg := &model.Config{
-		LAN:      model.LAN{Interface: "br0"},
-		Networks: []model.Network{{Name: "LAN", CIDR: "192.0.2.0/24", Mode: model.ModeFull, Target: model.TargetDirect}},
+		LAN:        model.LAN{Interface: "br0"},
+		NDMSPolicy: "legacy",
+		Networks:   []model.Network{{Name: "LAN", CIDR: "192.0.2.0/24", Mode: model.ModeFull, Target: model.TargetDirect}},
 		Clients: []model.Client{
 			{Name: "Named", MAC: namedMAC},
 			{Name: "Pinned", MAC: pinnedMAC, IP: "192.0.2.12"},
@@ -39,21 +52,22 @@ func TestNDMSOverlayRespectsOnlyExplicitClientRouting(t *testing.T) {
 		targetMAC:  {IP: netip.MustParseAddr("192.0.2.14")},
 		unnamedMAC: {IP: netip.MustParseAddr("192.0.2.15")},
 	}}
-	members := map[string]bool{
-		namedMAC:   true,  // identity: follows NDMS Split
-		pinnedMAC:  false, // identity with a pinned IP: follows NDMS Off
-		manualMAC:  false, // explicit Full wins over NDMS Off
-		targetMAC:  true,  // explicit target wins over NDMS Split
-		unnamedMAC: false, // identity: follows NDMS Off
+	members := map[string]string{
+		namedMAC:   "legacy", // identity: follows NDMS Split
+		pinnedMAC:  "",       // identity with a pinned IP: follows NDMS Off
+		manualMAC:  "",       // explicit Full wins over NDMS Off
+		targetMAC:  "legacy", // explicit target wins over NDMS Split
+		unnamedMAC: "",       // identity: follows NDMS Off
 	}
 	plan := netfilter.Plan{}
-	clients, _ := policies(Input{Config: cfg, Neighbors: neighbors, NDMSMembers: members}, &plan)
+	_, splitClasses := clientClasses(cfg)
+	clients, _ := policies(Input{Config: cfg, Neighbors: neighbors, NDMSMembers: members}, &plan, splitClasses)
 	want := map[netip.Addr]policy{
-		netip.MustParseAddr("192.0.2.11"): {netip.MustParsePrefix("192.0.2.11/32"), model.ModeSplit, model.TargetDirect},
-		netip.MustParseAddr("192.0.2.12"): {netip.MustParsePrefix("192.0.2.12/32"), model.ModeOff, model.TargetDirect},
-		netip.MustParseAddr("192.0.2.13"): {netip.MustParsePrefix("192.0.2.13/32"), model.ModeFull, model.TargetDirect},
-		netip.MustParseAddr("192.0.2.14"): {netip.MustParsePrefix("192.0.2.14/32"), model.ModeFull, model.TargetDirect},
-		netip.MustParseAddr("192.0.2.15"): {netip.MustParsePrefix("192.0.2.15/32"), model.ModeOff, model.TargetDirect},
+		netip.MustParseAddr("192.0.2.11"): {netip.MustParsePrefix("192.0.2.11/32"), model.ModeSplit, model.TargetDirect, classSplit},
+		netip.MustParseAddr("192.0.2.12"): {netip.MustParsePrefix("192.0.2.12/32"), model.ModeOff, model.TargetDirect, ""},
+		netip.MustParseAddr("192.0.2.13"): {netip.MustParsePrefix("192.0.2.13/32"), model.ModeFull, model.TargetDirect, ""},
+		netip.MustParseAddr("192.0.2.14"): {netip.MustParsePrefix("192.0.2.14/32"), model.ModeFull, model.TargetDirect, ""},
+		netip.MustParseAddr("192.0.2.15"): {netip.MustParsePrefix("192.0.2.15/32"), model.ModeOff, model.TargetDirect, ""},
 	}
 	if len(clients) != len(want) {
 		t.Fatalf("client policies = %+v, want one per address", clients)
@@ -75,7 +89,7 @@ func TestNDMSOverlayRespectsOnlyExplicitClientRouting(t *testing.T) {
 
 	// Without an overlay the same identity rows keep their legacy inheritance.
 	legacyPlan := netfilter.Plan{}
-	legacy, _ := policies(Input{Config: cfg, Neighbors: neighbors}, &legacyPlan)
+	legacy, _ := policies(Input{Config: cfg, Neighbors: neighbors}, &legacyPlan, splitClasses)
 	if len(legacy) != len(cfg.Clients) || len(legacyPlan.Excluded) != 0 {
 		t.Fatalf("legacy policies = %+v (excluded %v)", legacy, legacyPlan.Excluded)
 	}
@@ -110,7 +124,7 @@ func TestNDMSOffExcludedFromOverlappingSources(t *testing.T) {
 	cfg.Defaults()
 	out, err := Compile(Input{
 		Config:      cfg,
-		NDMSMembers: map[string]bool{pinnedMAC: false, learnedMAC: false},
+		NDMSMembers: map[string]string{pinnedMAC: "", learnedMAC: ""},
 		Neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{
 			learnedMAC: {IP: netip.MustParseAddr("192.0.2.11")},
 		}},
@@ -135,5 +149,170 @@ func TestNDMSOffExcludedFromOverlappingSources(t *testing.T) {
 		if !strings.Contains(off, ip.String()+"/32") {
 			t.Errorf("Off class does not contain %s: %s", ip, off)
 		}
+	}
+}
+
+func TestNDMSScopedProfilesRouteOnlyAssignedGroups(t *testing.T) {
+	cfg, err := model.Parse([]byte(`
+connections:
+  - {id: first, type: link, link: "socks5://203.0.113.1:1080"}
+  - {id: second, type: link, link: "socks5://203.0.113.2:1080"}
+ndms_profiles:
+  - {id: "../web"}
+  - {id: whole-lan, all_groups: true}
+  - {id: unassigned}
+  - {id: media}
+groups:
+  - {name: Country, target: second, countries: [RU], ndms_profiles: [media]}
+  - {name: First, target: first, entries: [example.com], ndms_profiles: ["../web"]}
+  - {name: Second, target: second, entries: [video.example.com], ndms_profiles: ["../web", media]}
+  - {name: TLD, target: first, entries: ["*.ru"], ndms_profiles: ["../web"]}
+  - {name: Global block, target: block, entries: [ads.test]}
+networks:
+  - {name: LAN, cidr: 192.0.2.0/24, mode: split}
+clients:
+  - {name: Manual, mac: "02:00:00:00:00:05", mode: split}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		webMAC   = "02:00:00:00:00:01"
+		mediaMAC = "02:00:00:00:00:02"
+		allMAC   = "02:00:00:00:00:03"
+		offMAC   = "02:00:00:00:00:04"
+		manual   = "02:00:00:00:00:05"
+		emptyMAC = "02:00:00:00:00:06"
+		webIP    = "192.0.2.11"
+		mediaIP  = "192.0.2.12"
+		allIP    = "192.0.2.13"
+		offIP    = "192.0.2.14"
+		manualIP = "192.0.2.15"
+		emptyIP  = "192.0.2.16"
+		otherIP  = "192.0.2.17"
+	)
+	dir := t.TempDir()
+	in := Input{
+		Config:     cfg,
+		RuleSetDir: dir,
+		NDMSMembers: map[string]string{
+			webMAC: "../web", mediaMAC: "media", allMAC: "whole-lan",
+			offMAC: "", manual: "media", emptyMAC: "unassigned",
+		},
+		Neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{
+			webMAC:   {IP: netip.MustParseAddr(webIP)},
+			mediaMAC: {IP: netip.MustParseAddr(mediaIP)},
+			allMAC:   {IP: netip.MustParseAddr(allIP)},
+			offMAC:   {IP: netip.MustParseAddr(offIP)},
+			manual:   {IP: netip.MustParseAddr(manualIP)},
+			emptyMAC: {IP: netip.MustParseAddr(emptyIP)},
+		}},
+	}
+	out, err := Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(out.Plan.Excluded, []netip.Addr{netip.MustParseAddr(offIP), netip.MustParseAddr(emptyIP)}) {
+		t.Fatalf("firewall exclusions = %v, want the unmatched and unassigned clients", out.Plan.Excluded)
+	}
+	if split := out.RuleSets[classSplit+".json"]; !bytes.Contains(split, []byte(allIP+"/32")) || !bytes.Contains(split, []byte(manualIP+"/32")) {
+		t.Fatalf("all-groups and manual Split must share the existing class: %s", split)
+	}
+	for name, ip := range map[string]string{"clients-profile-0.json": webIP, "clients-profile-3.json": mediaIP} {
+		if !bytes.Contains(out.RuleSets[name], []byte(ip+"/32")) {
+			t.Fatalf("%s does not contain %s", name, ip)
+		}
+	}
+	if bytes.Contains(out.SingBox, []byte("../web")) {
+		t.Fatal("opaque policy ID leaked into engine JSON")
+	}
+	noOverlay := in
+	noOverlay.NDMSMembers = nil
+	inactive, err := Compile(noOverlay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(inactive.SingBox, out.SingBox) || !slices.Equal(slices.Sorted(maps.Keys(inactive.RuleSets)), slices.Sorted(maps.Keys(out.RuleSets))) {
+		t.Fatal("membership changed the engine JSON or rule-set filenames")
+	}
+
+	const dnsCountryIP = "198.51.100.10"
+	const dnsOnlyIP = "203.0.113.11"
+	const blockIP = "203.0.113.12"
+	const otherDest = "203.0.113.13"
+	sets := maps.Clone(out.RuleSets)
+	maps.Copy(sets, DNSRuleSets(cfg, map[string][]string{
+		"www.example.ru": {dnsCountryIP, dnsOnlyIP},
+		"ads.test":       {blockIP},
+	}))
+	sets["geoip-ru.json"] = CountryRuleSet([]netip.Prefix{netip.MustParsePrefix(dnsCountryIP + "/32")})
+	for name, raw := range sets {
+		if filepath.Base(name) != name {
+			t.Fatalf("unsafe rule-set filename: %q", name)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := engine.Context(context.Background())
+	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, out.SingBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = instance.Close() })
+	rules := instance.Router().Rules()
+	// Initialize matchers without opening listeners or making network requests.
+	for _, r := range rules {
+		if err := r.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name, src, dest, host, want string
+	}{
+		{"web retains first rule", webIP, dnsCountryIP, "video.example.com", "first"},
+		{"media skips unassigned first rule", mediaIP, otherDest, "video.example.com", "second"},
+		{"media falls back to direct", mediaIP, otherDest, "www.example.com", "direct"},
+		{"web uses TLD match", webIP, otherDest, "www.example.ru", "first"},
+		{"web uses TLD DNS fallback", webIP, dnsOnlyIP, "", "first"},
+		{"media skips TLD DNS fallback", mediaIP, dnsOnlyIP, "", "direct"},
+		{"web does not use cache with SNI", webIP, dnsOnlyIP, "unrelated.test", "direct"},
+		{"web DNS fallback precedes country for all groups", allIP, dnsCountryIP, "", "first"},
+		{"media uses country match", mediaIP, dnsCountryIP, "", "second"},
+		{"web skips country match", webIP, dnsCountryIP, "unrelated.test", "direct"},
+		{"global block applies to web", webIP, otherDest, "ads.test", "reject"},
+		{"global DNS block applies to media", mediaIP, blockIP, "", "reject"},
+		{"all-groups uses first route", allIP, otherDest, "www.example.com", "first"},
+		{"manual split still uses all groups", manualIP, otherDest, "www.example.com", "first"},
+		{"unknown device follows network split", otherIP, otherDest, "www.example.com", "first"},
+		{"known off bypasses network split", offIP, otherDest, "www.example.com", "direct"},
+		{"unassigned profile bypasses network split", emptyIP, otherDest, "www.example.com", "direct"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			md := adapter.InboundContext{
+				Source:      M.Socksaddr{Addr: netip.MustParseAddr(tc.src)},
+				Destination: M.Socksaddr{Addr: netip.MustParseAddr(tc.dest)},
+				Domain:      tc.host,
+			}
+			got := opts.Route.Final
+			for _, r := range rules {
+				md.ResetRuleCache()
+				if !adapter.IsFinalAction(r.Action()) || !r.Match(&md) {
+					continue
+				}
+				got = r.Action().Type()
+				if action, ok := r.Action().(*rule.RuleActionRoute); ok {
+					got = action.Outbound
+				}
+				break
+			}
+			if got != tc.want {
+				t.Fatalf("route = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

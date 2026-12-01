@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"slices"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 // NDMSPolicy identifies one router-owned policy by its opaque ID.
@@ -19,10 +21,12 @@ type NDMSPolicyStatus struct {
 }
 
 // ndmsRouting represents a complete overlay accepted by the routing plan.
-// A nonempty policy with an empty map is a valid, empty host snapshot.
+// The raw host IDs let Apply reproject the same selection when group assignments
+// change during a failed poll. A nonempty selection can have an empty host table.
 type ndmsRouting struct {
-	policy  string
-	members map[string]bool // known MAC -> belongs to policy
+	profiles map[string]bool   // configured ID -> participates in routing
+	hosts    map[string]string // last accepted, unfiltered host table
+	members  map[string]string // known MAC -> participating ID, or empty for Off
 }
 
 type ndmsState struct {
@@ -38,46 +42,99 @@ func (s *ndmsState) observe(snapshot ndmsSnapshot, reason string) {
 	}
 }
 
-func (s *ndmsState) readReason(policy string) string {
+func ndmsConfigured(cfg *model.Config) bool {
+	return cfg != nil && (cfg.NDMSPolicy != "" || len(cfg.NDMSProfiles) != 0)
+}
+
+func (s *ndmsState) readReason(cfg *model.Config) string {
 	if s.reason != "" {
 		return s.reason
 	}
 	if s.latest.policies == nil {
 		return ndmsPlatform
 	}
-	if policy != "" && !slices.ContainsFunc(s.latest.policies, func(p NDMSPolicy) bool { return p.ID == policy }) {
-		return ndmsMissing
+	if cfg != nil {
+		for p := range cfg.NDMSRoutingProfiles() {
+			if !slices.ContainsFunc(s.latest.policies, func(discovered NDMSPolicy) bool { return discovered.ID == p.ID }) {
+				return ndmsMissing
+			}
+		}
 	}
 	return ""
 }
 
-func (s *ndmsState) acceptedFor(policy string) ndmsRouting {
-	if policy != "" && s.accepted.policy == policy {
-		return s.accepted
+func (s *ndmsState) acceptedFor(cfg *model.Config) ndmsRouting {
+	if cfg == nil || len(s.accepted.profiles) == 0 {
+		return ndmsRouting{}
 	}
-	return ndmsRouting{}
+	n := 0
+	for p := range cfg.NDMSRoutingProfiles() {
+		if _, ok := s.accepted.profiles[p.ID]; !ok {
+			return ndmsRouting{}
+		}
+		n++
+	}
+	if n != len(s.accepted.profiles) {
+		return ndmsRouting{}
+	}
+	return s.accepted
 }
 
-// candidate reuses an immutable accepted map until a complete snapshot for the
-// requested policy changes it. Read errors never turn known members into Off.
-func (s *ndmsState) candidate(policy string) (ndmsRouting, bool) {
-	accepted := s.acceptedFor(policy)
-	if policy == "" || s.readReason(policy) != "" || s.matches(accepted, policy) {
+// candidate uses a complete poll or the last accepted host table for the exact
+// same mapped IDs. The boolean reports a changed projection that must be applied
+// before the candidate can be accepted.
+func (s *ndmsState) candidate(cfg *model.Config) (ndmsRouting, bool) {
+	if !ndmsConfigured(cfg) {
+		return ndmsRouting{}, false
+	}
+	accepted := s.acceptedFor(cfg)
+	projectionChanged := accepted.profiles == nil
+	if !projectionChanged {
+		for p := range cfg.NDMSRoutingProfiles() {
+			if accepted.profiles[p.ID] != cfg.NDMSProfileParticipates(p) {
+				projectionChanged = true
+				break
+			}
+		}
+	}
+	hosts := s.latest.hosts
+	if s.readReason(cfg) != "" {
+		if accepted.profiles == nil || !projectionChanged {
+			return accepted, false
+		}
+		hosts = accepted.hosts
+	}
+	if !projectionChanged && s.matches(accepted) {
+		// Even a move between two Off profiles matters if one is enabled later.
+		accepted.hosts = hosts
 		return accepted, false
 	}
-	members := make(map[string]bool, len(s.latest.hosts))
-	for mac, id := range s.latest.hosts {
-		members[mac] = id == policy
+	routing := ndmsRouting{profiles: accepted.profiles, hosts: hosts, members: make(map[string]string, len(hosts))}
+	if projectionChanged {
+		routing.profiles = make(map[string]bool)
+		for p := range cfg.NDMSRoutingProfiles() {
+			routing.profiles[p.ID] = cfg.NDMSProfileParticipates(p)
+		}
 	}
-	return ndmsRouting{policy: policy, members: members}, true
+	for mac, id := range hosts {
+		routing.members[mac] = routing.participatingID(id)
+	}
+	return routing, true
 }
 
-func (s *ndmsState) matches(routing ndmsRouting, policy string) bool {
-	if routing.policy != policy || len(routing.members) != len(s.latest.hosts) {
+func (r ndmsRouting) participatingID(id string) string {
+	if r.profiles[id] {
+		return id
+	}
+	return ""
+}
+
+func (s *ndmsState) matches(routing ndmsRouting) bool {
+	if len(routing.profiles) == 0 || len(routing.members) != len(s.latest.hosts) {
 		return false
 	}
 	for mac, id := range s.latest.hosts {
-		if member, known := routing.members[mac]; !known || member != (id == policy) {
+		if member, known := routing.members[mac]; !known || member != routing.participatingID(id) {
 			return false
 		}
 	}
@@ -95,25 +152,21 @@ func (d *Daemon) pollNDMS(ctx context.Context) (ndmsSnapshot, string) {
 func (d *Daemon) NDMSPolicy() NDMSPolicyStatus {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	var policy string
-	if d.cfg != nil {
-		policy = d.cfg.NDMSPolicy
-	}
-	status := NDMSPolicyStatus{State: "ready", Policies: slices.Clone(d.ndms.latest.policies), Reason: d.ndms.readReason(policy)}
+	status := NDMSPolicyStatus{State: "ready", Policies: slices.Clone(d.ndms.latest.policies), Reason: d.ndms.readReason(d.cfg)}
 	if status.Policies == nil {
 		status.Policies = []NDMSPolicy{}
 	}
-	accepted := d.ndms.acceptedFor(policy)
-	if status.Reason == "" && policy != "" && d.startupBlocked == nil && !d.ndms.matches(accepted, policy) {
+	accepted := d.ndms.acceptedFor(d.cfg)
+	if status.Reason == "" && ndmsConfigured(d.cfg) && d.startupBlocked == nil && !d.ndms.matches(accepted) {
 		status.Reason = ndmsRead // the latest router state is not in the accepted plan yet
 	}
 	switch {
 	case status.Reason == "":
-	case status.Reason == ndmsPlatform && accepted.policy == "":
+	case status.Reason == ndmsPlatform && len(accepted.profiles) == 0:
 		// Only a real platform without an accepted overlay is unsupported. A
 		// retained overlay keeps its catalog selectable while it still applies.
 		status.State = "unsupported"
-	case d.ndms.latest.policies != nil || accepted.policy != "":
+	case d.ndms.latest.policies != nil || len(accepted.profiles) != 0:
 		// A catalog read at least once (even an empty one) or a retained
 		// overlay keeps the selection usable while the reason is reported.
 		status.State = "stale"

@@ -22,6 +22,7 @@ import { normalizeMAC } from '../mac.ts'
 import { api } from '../api'
 import { discoveredLANs, discoveredLANState, inNet, setDiscoveredLANMode } from '../lanDiscovery'
 import { routerInterfaceName } from '../routerInterface'
+import { ndmsRoutingProfiles } from '../ndmsPolicy'
 import {
   canResetClientOverride, clientOverridesPolicy, clientRoutingView, clientTargetOverride, networkParticipationMode, networkRoutingMode,
   networkRoutingPolicy, participationPolicy, policyNetwork, resetClientOverride, routingPolicy,
@@ -34,6 +35,7 @@ const dialog = useDialog()
 const message = useMessage()
 const { t } = useI18n()
 const cfg = computed(() => store.state.config!)
+const hasNdmsProfiles = computed(() => ndmsRoutingProfiles(cfg.value).length > 0)
 const q = ref('')
 const closed = ref<Record<string, boolean>>({})
 // Full-mode tunnels include subscriptions: a subscription-only configuration
@@ -341,7 +343,7 @@ function resetClientRouting(r: PolicyRow) {
 // With NDMS synchronization configured, removing an override may hand the
 // device to the NDMS policy or to its network, depending on NDMS membership.
 function resetRoutingLabel() {
-  return t(cfg.value.ndms_policy ? 'clients.resetRoutingAuto' : 'clients.resetRouting')
+  return t(hasNdmsProfiles.value ? 'clients.resetRoutingAuto' : 'clients.resetRouting')
 }
 
 // Create a draft override only when a discovered device is edited.
@@ -556,7 +558,7 @@ function modeText(m: string) {
                 <small v-if="r.effective.source === 'ndms'" class="muted">{{ t('clients.ndmsSourceUnnamed') }}</small>
                 <small v-else-if="r.effective.source === 'network'" class="muted">{{ t('clients.inheritsNetwork') }}</small>
                 <small v-else-if="r.effective.source === 'own'" class="muted">{{ t('clients.clientOverride') }}</small>
-                <small v-if="cfg.ndms_policy && !r.suppressed && clientOverridesPolicy(r.client)" class="muted">
+                <small v-if="hasNdmsProfiles && !r.suppressed && clientOverridesPolicy(r.client)" class="muted">
                   {{ t('clients.ndmsManualWins') }}
                 </small>
                 <small v-if="r.suppressed" class="conflict-note">
@@ -564,7 +566,7 @@ function modeText(m: string) {
                   {{ suppressionFallback(r) }}
                 </small>
                 <NButton
-                  v-if="canResetClientOverride(r.client, r.network, r.suppressed, !!cfg.ndms_policy)"
+                  v-if="canResetClientOverride(r.client, r.network, r.suppressed, hasNdmsProfiles)"
                   class="reset-routing"
                   text
                   size="small"

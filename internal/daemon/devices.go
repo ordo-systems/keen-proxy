@@ -35,9 +35,9 @@ func (d *Daemon) Devices() []Device {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	known := map[string]model.Client{}
-	var ndmsMembers map[string]bool
+	var ndmsMembers map[string]string
 	if d.cfg != nil {
-		ndmsMembers = d.ndms.acceptedFor(d.cfg.NDMSPolicy).members
+		ndmsMembers = d.ndms.acceptedFor(d.cfg).members
 		for _, c := range d.cfg.Clients {
 			if mac, err := net.ParseMAC(c.MAC); err == nil {
 				known[mac.String()] = c
@@ -108,7 +108,7 @@ func (d *Daemon) Devices() []Device {
 	return out
 }
 
-func (dev *Device) setRouting(manual map[string]model.Client, ndmsMembers map[string]bool) {
+func (dev *Device) setRouting(manual map[string]model.Client, ndmsMembers map[string]string) {
 	var pinned bool
 	if cl, ok := manual[dev.MAC]; ok {
 		if cl.Mode != model.ModeInherit || cl.Target != "" {
@@ -120,8 +120,8 @@ func (dev *Device) setRouting(manual map[string]model.Client, ndmsMembers map[st
 		dev.Client = cl.Name
 		pinned = cl.IP != ""
 	}
-	if selected, known := ndmsMembers[dev.MAC]; known {
-		if !selected {
+	if id, known := ndmsMembers[dev.MAC]; known {
+		if id == "" {
 			dev.Mode, dev.RoutingSource = model.ModeOff, "ndms"
 			return
 		}

@@ -1,5 +1,6 @@
 import { catalog, createDemo } from './model.ts'
 import { normalizeMAC } from '../mac.ts'
+import { ndmsProfileParticipates, ndmsRoutingProfiles } from '../ndmsPolicy.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
 import { createDemoUpdates, demoRevision } from './updates.ts'
 import type { Config, Connection, Device, JournalKind, LinkPreview, NdmsPolicyStatus, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
@@ -10,15 +11,15 @@ const demo = createDemo()
 const updates = createDemoUpdates()
 const resourceFileUnavailable = 'Resource file conversion requires the Go backend.'
 
-// Synthetic NDMS catalog. The NAS is the only discovered device without a
-// configured row, so the demo can show the overlay taking effect after Apply.
+// Synthetic NDMS catalog. The NAS and printer are discovered-only devices in
+// distinct profiles, so both can show the overlay taking effect after Apply.
 const ndmsPolicies = [
   { id: 'ndms-policy-vpn', name: 'With VPN' },
   { id: 'ndms-policy-direct', name: 'Without VPN' },
 ]
-const ndmsMembers: Record<string, string[]> = {
-  'ndms-policy-vpn': ['02:00:00:00:00:40'],
-  'ndms-policy-direct': [],
+const ndmsMembers: Record<string, string | undefined> = {
+  '02:00:00:00:00:40': 'ndms-policy-vpn',
+  '02:00:00:00:00:50': 'ndms-policy-direct',
 }
 // Discovered neighbors only. Configured identity and routing are derived from
 // the demo configuration so metadata-only rows keep the NDMS overlay.
@@ -27,6 +28,7 @@ const demoDevices = [
   { mac: 'aa:bb:cc:dd:ee:01', ip: '192.168.7.20' },
   { mac: 'aa:bb:cc:dd:ee:02', ip: '192.168.7.30' },
   { mac: '02:00:00:00:00:40', ip: '192.168.7.40', hostname: 'nas.local', hostname_source: 'dns' as const },
+  { mac: '02:00:00:00:00:50', ip: '192.168.7.50', hostname: 'printer.local', hostname_source: 'dhcp' as const },
 ]
 
 // The demo accepts only metadata previews; it never connects to the supplied endpoint.
@@ -60,6 +62,10 @@ function redactIdentifiers(config: Config) {
   for (const network of networks ?? []) network.name = alias('network', network.name)
   // The NDMS policy ID is opaque host data; internal/api/yaml.go aliases it too.
   if (config.ndms_policy) config.ndms_policy = alias('ndms-policy', config.ndms_policy)
+  for (const profile of config.ndms_profiles ?? []) profile.id = alias('ndms-policy', profile.id)
+  for (const group of config.groups ?? []) {
+    if (group.ndms_profiles) group.ndms_profiles = group.ndms_profiles.map(id => alias('ndms-policy', id))
+  }
 }
 
 // Poll the local journal and deliver only records added after subscription.
@@ -135,16 +141,15 @@ export const api = {
   // An imported but unknown ID keeps its configuration while the valid catalog
   // stays selectable, like a policy removed from NDMS without an accepted overlay.
   ndmsPolicy: async (): Promise<NdmsPolicyStatus> => {
-    const policy = demo.config().ndms_policy
-    const known = !policy || ndmsPolicies.some(entry => entry.id === policy)
+    const known = ndmsRoutingProfiles(demo.config()).every(profile => ndmsPolicies.some(entry => entry.id === profile.id))
     return known
       ? { state: 'ready', policies: ndmsPolicies }
       : { state: 'stale', policies: ndmsPolicies, reason: 'policy_missing' }
   },
   devices: async (): Promise<Device[]> => {
     const config = demo.config()
-    const policy = config.ndms_policy
-    const selected = ndmsPolicies.find(entry => entry.id === policy)
+    const profiles = ndmsRoutingProfiles(config)
+    const active = profiles.length > 0 && profiles.every(profile => ndmsPolicies.some(entry => entry.id === profile.id))
     const configured = new Map((config.clients ?? []).map(client => [normalizeMAC(client.mac), client]))
     return demoDevices.map((device) => {
       const mac = normalizeMAC(device.mac)
@@ -156,12 +161,14 @@ export const api = {
         return { ...device, ...identity, routing_source: 'manual' as const, mode: row.mode || undefined }
       }
       // Unrecognized evidence never projects Off; the device keeps its network.
-      if (!selected) return { ...device, ...identity, routing_source: 'network' as const }
+      const membership = ndmsMembers[mac]
+      if (!active || !membership) return { ...device, ...identity, routing_source: 'network' as const }
+      const profile = profiles.find(profile => profile.id === membership)
       return {
         ...device,
         ...identity,
         routing_source: 'ndms' as const,
-        mode: ndmsMembers[selected.id]?.some(member => normalizeMAC(member) === mac) ? 'split' as const : 'off' as const,
+        mode: profile && ndmsProfileParticipates(config, profile) ? 'split' as const : 'off' as const,
       }
     })
   },

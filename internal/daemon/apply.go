@@ -115,7 +115,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	if activation != nil || prev == nil || ingressChanged || runtimeIngressChanged || d.neighborUpdatePending {
 		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
 	}
-	routing, _ := d.ndms.candidate(cfg.NDMSPolicy)
+	routing, _ := d.ndms.candidate(cfg)
 	if err := d.applyProtectedLocked(ctx, cfg, topology, routing); err != nil {
 		// Rollback must compile from the previous snapshot, not from draft ingress
 		// or a second ARP scan.
@@ -240,9 +240,9 @@ func (d *Daemon) applyLocked(ctx context.Context, cfg *model.Config) error {
 	if err != nil {
 		return err
 	}
-	routing := d.ndms.acceptedFor(cfg.NDMSPolicy)
+	routing := d.ndms.acceptedFor(cfg)
 	if d.startingInterception {
-		routing, _ = d.ndms.candidate(cfg.NDMSPolicy)
+		routing, _ = d.ndms.candidate(cfg)
 	}
 	return d.applyProtectedLocked(ctx, cfg, topology, routing)
 }
@@ -386,9 +386,10 @@ func dnsFrontendChanged(prev, next model.DNS) bool {
 	return !reflect.DeepEqual(prev, next)
 }
 
-// dnsGroupsChanged treats the empty lists inserted by the panel as omissions.
+// dnsGroupsChanged ignores NDMS source routing and treats empty entries as omissions.
 func dnsGroupsChanged(prev, next []model.Group) bool {
 	return !slices.EqualFunc(prev, next, func(a, b model.Group) bool {
+		a.NDMSProfiles, b.NDMSProfiles = nil, nil
 		if len(a.Entries) == 0 && len(b.Entries) == 0 {
 			a.Entries, b.Entries = nil, nil
 		}

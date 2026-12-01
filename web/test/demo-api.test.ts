@@ -57,7 +57,7 @@ test('demo API drives the UI without HTTP or EventSource operations', async () =
     const config = await api.config()
     assert.equal((await api.checkDNS(config)).demo, true)
     assert.equal((await api.validateConfig(config)).ok, true)
-    assert.equal((await api.devices()).length, 4)
+    assert.equal((await api.devices()).length, 5)
     const status = await api.status()
     assert.equal(status.connections, 5)
     assert.equal(status.build?.version, demoVersion())
@@ -596,6 +596,80 @@ test('demo NDMS policy projects Split and Off without overriding configured rows
   assert.equal((await unconfigured()).routing_source, 'network')
 })
 
+test('demo projects two NDMS profile mappings independently and rejects incomplete membership evidence', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = structuredClone(original)
+  draft.ndms_profiles = [
+    { id: 'ndms-policy-vpn' },
+    { id: 'ndms-policy-direct', all_groups: true },
+  ]
+  draft.groups = [{ name: 'Scoped', target: 'direct', entries: ['example.org'], disabled: true, ndms_profiles: ['ndms-policy-vpn'] }]
+  draft.clients = (draft.clients ?? []).filter(client => client.mac !== 'aa:bb:cc:dd:ee:02')
+  const macs = ['02:00:00:00:00:40', '02:00:00:00:00:50', 'aa:bb:cc:dd:ee:01', 'aa:bb:cc:dd:ee:02']
+  const routing = async () => {
+    const devices = await api.devices()
+    return macs.map(mac => {
+      const device = devices.find(item => item.mac === mac)!
+      return [device.routing_source, device.mode]
+    })
+  }
+  assert.deepEqual(await api.validateConfig(draft), { ok: true })
+  const noOverlay = [['network', undefined], ['network', undefined], ['manual', 'split'], ['network', undefined]]
+  assert.deepEqual(await routing(), [['network', undefined], ['network', undefined], ['manual', 'split'], ['manual', 'off']])
+  await api.saveConfig(draft)
+  assert.deepEqual(await routing(), [['ndms', 'split'], ['ndms', 'split'], ['manual', 'split'], ['network', undefined]])
+
+  delete draft.groups[0].ndms_profiles
+  await api.saveConfig(draft)
+  assert.deepEqual(await routing(), [['ndms', 'off'], ['ndms', 'split'], ['manual', 'split'], ['network', undefined]])
+
+  draft.ndms_profiles[1].id = 'missing-policy'
+  await api.saveConfig(draft)
+  assert.deepEqual(await routing(), noOverlay)
+  assert.deepEqual(await api.ndmsPolicy(), {
+    state: 'stale',
+    reason: 'policy_missing',
+    policies: [{ id: 'ndms-policy-vpn', name: 'With VPN' }, { id: 'ndms-policy-direct', name: 'Without VPN' }],
+  })
+
+  delete draft.ndms_profiles
+  await api.saveConfig(draft)
+  assert.deepEqual(await routing(), noOverlay)
+  assert.equal((await api.ndmsPolicy()).state, 'ready')
+})
+
+test('updating a bundled preset preserves its NDMS profile participation', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const { config: draft } = await api.previewPreset(original, 'sample-work', 'nl')
+  const index = draft.groups!.length - 1
+  draft.ndms_profiles = [{ id: 'ndms-policy-vpn' }]
+  draft.groups![index]!.ndms_profiles = ['ndms-policy-vpn']
+  await api.saveConfig(draft)
+
+  const { config: updated } = await api.previewPreset(await api.config(), 'sample-work', 'nl', index)
+  await api.saveConfig(updated)
+  const nas = (await api.devices()).find(device => device.mac === '02:00:00:00:00:40')
+  assert.equal(nas?.routing_source, 'ndms')
+  assert.equal(nas?.mode, 'split')
+})
+
+test('demo rejects invalid NDMS mappings without replacing the saved configuration', async () => {
+  const saved = await api.config()
+  const draft = structuredClone(saved)
+  draft.ndms_profiles = [{ id: 'ndms-policy-vpn' }]
+  draft.ndms_policy = 'ndms-policy-direct'
+  await assert.rejects(api.saveConfig(draft), /cannot be used together/)
+  delete draft.ndms_policy
+  draft.ndms_profiles.push({ id: 'ndms-policy-vpn' })
+  await assert.rejects(api.saveConfig(draft), /must be non-empty and unique/)
+  draft.ndms_profiles.pop()
+  draft.groups![0]!.ndms_profiles = ['missing-profile']
+  await assert.rejects(api.saveConfig(draft), /must reference existing NDMS profiles/)
+  assert.deepEqual(await api.config(), saved)
+})
+
 test('demo NDMS keeps metadata-only rows under the overlay but lets overrides win', async (t) => {
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })
@@ -679,4 +753,31 @@ test('demo support YAML aliases the NDMS policy while the backup keeps it', asyn
   assert.equal((await readConfigExport()).ndms_policy, policy)
   assert.equal((await api.config()).ndms_policy, policy)
   assert.equal(applied.ndms_policy, policy)
+})
+
+test('demo support YAML aliases profile mappings and group references together', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const scope = 'private-demo-scope-40'
+  const all = 'private-demo-all-50'
+  const draft = {
+    ...original,
+    ndms_profiles: [{ id: scope }, { id: all, all_groups: true }],
+    groups: [{ name: 'Scoped', target: 'direct', entries: ['example.org'], ndms_profiles: [scope] }],
+  }
+  await api.saveConfig(draft)
+  const support = await readConfigExport(true)
+  assert.equal(support.redacted, true)
+  assert.equal(JSON.stringify(support).includes('private-demo-'), false)
+  const [scopeAlias, allAlias] = support.ndms_profiles
+  assert.match(scopeAlias.id, /^ndms-policy:\d+$/)
+  assert.match(allAlias.id, /^ndms-policy:\d+$/)
+  assert.notEqual(scopeAlias.id, allAlias.id)
+  assert.equal(allAlias.all_groups, true)
+  assert.deepEqual(support.groups[0].ndms_profiles, [scopeAlias.id])
+
+  for (const full of [await api.config(), await readConfigExport()]) {
+    assert.deepEqual(full.ndms_profiles, draft.ndms_profiles)
+    assert.deepEqual(full.groups[0].ndms_profiles, [scope])
+  }
 })

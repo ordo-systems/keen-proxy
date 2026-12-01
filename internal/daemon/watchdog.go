@@ -38,7 +38,11 @@ func (d *Daemon) watch(ctx context.Context) {
 	}
 	n := d.readNeighbors(topology.Ingress.Interfaces, len(d.cfg.LAN.AdditionalInterfaces) != 0)
 	uniqueChanged := !maps.Equal(n.Unique, d.neighbors.Unique)
-	routing, ndmsChanged := d.ndms.candidate(d.cfg.NDMSPolicy)
+	routing, ndmsChanged := d.ndms.candidate(d.cfg)
+	if !ndmsChanged {
+		// Raw host IDs may change without changing the installed projection.
+		d.ndms.accepted = routing
+	}
 	if ndmsChanged || d.neighborUpdatePending || uniqueChanged || !maps.EqualFunc(n.Multiple, d.neighbors.Multiple, slices.Equal) {
 		previous := d.neighbors
 		d.neighbors = n

@@ -151,6 +151,24 @@ func TestDescribeRule(t *testing.T) {
 	}
 }
 
+func TestDescribeNDMSProfileRule(t *testing.T) {
+	cfg := &model.Config{
+		NDMSProfiles: []model.NDMSProfile{{ID: "region"}},
+		Groups: []model.Group{
+			{Name: "Unassigned", Countries: []string{"RU"}, Except: true},
+			{Name: "Assigned", Countries: []string{"RU"}, Except: true, NDMSProfiles: []string{"region"}},
+		},
+	}
+	for raw, want := range map[string]string{
+		"rule_set=clients-profile-0 && !(rule_set=geoip-ru)": "device: group «Assigned» (all except RU)",
+		"rule_set=clients-profile-0":                         "device: no group matched — direct",
+	} {
+		if got := DescribeRule(cfg, raw); got != want {
+			t.Errorf("%q: got %q; want %q", raw, got, want)
+		}
+	}
+}
+
 func TestMasker(t *testing.T) {
 	cfg, err := model.Parse([]byte(strings.Replace(rulesYAML, "name: All except Russia", `name: "All except Russia"`, 1)))
 	if err != nil {

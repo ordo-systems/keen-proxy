@@ -17,7 +17,7 @@ import (
 func (d *Daemon) compileLocked(protected []netip.Prefix) (compile.Output, error) {
 	topology := d.topology
 	topology.ProtectedPrefixes = protected
-	out, err := d.compileConfigLocked(d.cfg, topology, d.ndms.acceptedFor(d.cfg.NDMSPolicy))
+	out, err := d.compileConfigLocked(d.cfg, topology, d.ndms.acceptedFor(d.cfg))
 	if err != nil {
 		return out, err
 	}

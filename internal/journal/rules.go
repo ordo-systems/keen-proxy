@@ -13,12 +13,13 @@ import (
 
 // Rule-set tags emitted by internal/compile.
 const (
-	tagGroup      = "group-"
-	tagGeoIP      = "geoip-"
-	tagGeoCat     = "geocat-"
-	tagClientOff  = "clients-off"
-	tagClientFull = "clients-full-"
-	tagClientSplt = "clients-split"
+	tagGroup         = "group-"
+	tagGeoIP         = "geoip-"
+	tagGeoCat        = "geocat-"
+	tagClientOff     = "clients-off"
+	tagClientFull    = "clients-full-"
+	tagClientSplt    = "clients-split"
+	tagClientProfile = "clients-profile-"
 )
 
 var (
@@ -40,6 +41,7 @@ func DescribeRule(cfg *model.Config, rule string) string {
 		return "private address — always direct"
 	}
 	var who, what string
+	var profile *model.NDMSProfile
 	for _, m := range reRuleSet.FindAllStringSubmatch(rule, -1) {
 		tags := list(m[2])
 		invert := m[1] != ""
@@ -50,19 +52,25 @@ func DescribeRule(cfg *model.Config, rule string) string {
 			who = "device in full tunnel"
 		case t == tagClientSplt:
 			who = "device"
+		case strings.HasPrefix(t, tagClientProfile):
+			who = "device"
+			index, err := strconv.Atoi(strings.TrimPrefix(t, tagClientProfile))
+			if err == nil && cfg != nil && index >= 0 && index < len(cfg.NDMSProfiles) {
+				profile = &cfg.NDMSProfiles[index]
+			}
 		case strings.HasPrefix(t, tagGroup):
 			what = groupByIndex(cfg, t)
 		case strings.HasPrefix(t, "dns-"):
 			if cfg != nil {
 				for _, g := range cfg.Groups {
-					if compile.DomainTag(g) == t {
+					if !g.Disabled && (profile == nil || g.MatchesNDMSProfile(*profile)) && compile.DomainTag(g) == t {
 						what = "DNS IP fallback: group «" + g.Name + "»"
 						break
 					}
 				}
 			}
 		case strings.HasPrefix(t, tagGeoIP), strings.HasPrefix(t, tagGeoCat):
-			what = countryGroup(cfg, tags, invert)
+			what = countryGroup(cfg, profile, tags, invert)
 		}
 	}
 	if who == "" {
@@ -93,7 +101,7 @@ func groupByIndex(cfg *model.Config, tag string) string {
 
 // countryGroup labels country and category tags and inversion, using a
 // configured group name only for an exact match.
-func countryGroup(cfg *model.Config, tags []string, invert bool) string {
+func countryGroup(cfg *model.Config, profile *model.NDMSProfile, tags []string, invert bool) string {
 	var codes, cats []string
 	for _, t := range tags {
 		if c, ok := strings.CutPrefix(t, tagGeoCat); ok {
@@ -112,6 +120,9 @@ func countryGroup(cfg *model.Config, tags []string, invert bool) string {
 	}
 	if cfg != nil {
 		for _, g := range cfg.Groups {
+			if profile != nil && !g.MatchesNDMSProfile(*profile) {
+				continue
+			}
 			if g.IsGeo() && !g.Disabled && g.Except == invert && sameSelectors(g.ActiveCountries(), codes) && sameSelectors(g.ActiveCategories(), cats) {
 				return "group «" + g.Name + "» (" + desc + ")"
 			}

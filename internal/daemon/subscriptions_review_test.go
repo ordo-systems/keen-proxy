@@ -349,20 +349,21 @@ func TestManualRemapUniqueKeepsBlocked(t *testing.T) {
 func TestPruneClientClassFiles(t *testing.T) {
 	dir := t.TempDir()
 	d := New(Options{RuleSetDir: dir})
-	for _, name := range []string{"clients-full-keep.json", "clients-full-gone.json", "dns-keep.json"} {
+	for _, name := range []string{"clients-full-keep.json", "clients-full-gone.json", "clients-profile-0.json", "clients-profile-1.json", "dns-keep.json"} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(`{}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	d.pruneClientClassFiles(map[string][]byte{"clients-full-keep.json": {}})
-	if _, err := os.Stat(filepath.Join(dir, "clients-full-gone.json")); !os.IsNotExist(err) {
-		t.Error("unreferenced class file not pruned")
+	d.pruneClientClassFiles(map[string][]byte{"clients-full-keep.json": {}, "clients-profile-0.json": {}})
+	for _, name := range []string{"clients-full-gone.json", "clients-profile-1.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Errorf("unreferenced class file %q not pruned: %v", name, err)
+		}
 	}
-	if _, err := os.Stat(filepath.Join(dir, "clients-full-keep.json")); err != nil {
-		t.Error("referenced class file pruned")
-	}
-	if _, err := os.Stat(filepath.Join(dir, "dns-keep.json")); err != nil {
-		t.Error("dns rule-set files must not be touched")
+	for _, name := range []string{"clients-full-keep.json", "clients-profile-0.json", "dns-keep.json"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("file %q should be preserved: %v", name, err)
+		}
 	}
 }
 

@@ -115,7 +115,8 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	if activation != nil || prev == nil || ingressChanged || runtimeIngressChanged || d.neighborUpdatePending {
 		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
 	}
-	if err := d.applyProtectedLocked(ctx, cfg, topology); err != nil {
+	routing, _ := d.ndms.candidate(cfg.NDMSPolicy)
+	if err := d.applyProtectedLocked(ctx, cfg, topology, routing); err != nil {
 		// Rollback must compile from the previous snapshot, not from draft ingress
 		// or a second ARP scan.
 		d.neighbors = neighbors
@@ -239,17 +240,21 @@ func (d *Daemon) applyLocked(ctx context.Context, cfg *model.Config) error {
 	if err != nil {
 		return err
 	}
-	return d.applyProtectedLocked(ctx, cfg, topology)
+	routing := d.ndms.acceptedFor(cfg.NDMSPolicy)
+	if d.startingInterception {
+		routing, _ = d.ndms.candidate(cfg.NDMSPolicy)
+	}
+	return d.applyProtectedLocked(ctx, cfg, topology, routing)
 }
 
-func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, topology netfilter.Topology) error {
+func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, topology netfilter.Topology, routing ndmsRouting) error {
 	prev := d.cfg
 	var timing startupTiming
 	if d.startingInterception {
 		timing.log = d.log
 	}
 	phase := timing.begin("compile configuration")
-	out, err := d.compileConfigLocked(cfg, topology)
+	out, err := d.compileConfigLocked(cfg, topology, routing)
 	timing.end("compile configuration", phase, err == nil)
 	if err != nil {
 		return err
@@ -360,6 +365,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	if d.startupBlocked == nil {
 		d.commitMemoryLimit(cfg)
 	}
+	d.ndms.accepted = routing
 	applied = true
 	return nil
 }

@@ -43,6 +43,9 @@ func (d *Daemon) runWatchdog(ctx context.Context) {
 func (d *Daemon) checkFirewallEvent(ctx context.Context, trigger string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.startupBlocked != nil {
+		return
+	}
 	if _, ok := d.refreshTopologyLocked(ctx); !ok {
 		return
 	}

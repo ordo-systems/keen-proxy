@@ -80,6 +80,7 @@ type Daemon struct {
 	moduleAutoload    func(context.Context, string) (bool, error)
 
 	readTopology func(model.LAN) (netfilter.Topology, error)
+	readNDMS     func(context.Context) (ndmsSnapshot, string)
 	// startupTopology is the single snapshot consumed by the first activation.
 	startupTopology *netfilter.Topology
 	// Set only around startup activation while mu is held, even if Apply ran first.
@@ -122,6 +123,7 @@ type Daemon struct {
 
 	neighbors   devices.Neighbors
 	deviceNames map[string]cachedDeviceName
+	ndms        ndmsState
 	started     time.Time
 	restored    int // number of watchdog firewall restorations
 	stats       *stats.Tracker
@@ -196,6 +198,7 @@ func New(opt Options) *Daemon {
 	d.moduleDiagnostics = opt.Firewall.KernelModuleDiagnostics
 	d.moduleAutoload = opt.Firewall.AutoloadKernelModule
 	d.readTopology = netfilter.ReadTopology
+	d.readNDMS = newNDMSReader()
 	d.memoryBaseline = baseline
 	d.memoryDefault = memoryDefault
 	d.memoryActive = baseline
@@ -213,12 +216,14 @@ func New(opt Options) *Daemon {
 // Run serves until ctx is canceled. Interception starts last and stops first
 // so clients retain access to a DNS resolver during lifecycle transitions.
 func (d *Daemon) Run(ctx context.Context) error {
+	snapshot, reason := d.pollNDMS(ctx)
 	d.mu.Lock()
 	if d.runCtx != nil || d.closed {
 		d.mu.Unlock()
 		return errors.New("daemon cannot run more than once")
 	}
 	d.runCtx = ctx
+	d.ndms.observe(snapshot, reason)
 	defer d.shutdown()
 	activated, err := func() (<-chan struct{}, error) {
 		defer d.mu.Unlock()
@@ -233,6 +238,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	go d.stats.Run(ctx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		d.runWatchdog(ctx)
+	}()
 	if activated != nil {
 		// The API can activate interception by applying a configuration while Run waits.
 		select {
@@ -247,8 +257,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 		go d.runDomains(ctx)
 		go d.runFilterUpdates(ctx)
 		go d.runDeviceNames(ctx)
-		d.runWatchdog(ctx)
 	}
+	<-watchDone
 	d.log.Info("stopping keenProxy")
 	d.audit("system", "Stop keenProxy", "core", "info", "interception rules removed, network uses direct routing")
 	return nil

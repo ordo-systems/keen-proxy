@@ -35,6 +35,7 @@ import { api } from '../api'
 import { clientIP, groupRoutes, lowerJournalText, matchesJournalText, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
+import { observedDevices } from '../deviceIndex'
 import { useJournalHistory } from '../useJournalHistory'
 import type { JournalEntry, JournalKind } from '../types'
 
@@ -117,7 +118,7 @@ function firewallView(entry: JournalEntry) {
 // Resolve device names from configured clients and discovered addresses.
 const deviceNames = computed(() => {
   const m = new Map<string, string>()
-  for (const d of store.state.devices) if (d.client && d.ip) m.set(d.ip, d.client)
+  for (const d of observedDevices(store.state.devices)) if (d.client && d.ip) m.set(d.ip, d.client)
   for (const c of store.state.config?.clients ?? [])
     if (c.ip) m.set(c.ip, c.name)
   return m

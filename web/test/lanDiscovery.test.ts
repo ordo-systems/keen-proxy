@@ -142,6 +142,20 @@ test('a host-only bridge is not offered but still marks an overlapping candidate
   assert.equal(readState(draft, list[0], { inventory: hostInventory }).blocked, 'overlap')
 })
 
+test('discovery context matches a configured hyphen MAC to its canonical device address', () => {
+  const mac = '02:00:00:00:00:10'
+  const client: Client = { name: 'Phone', mac: '02-00-00-00-00-10', mode: 'full', target: 'fi' }
+  const draft = { ...config(), clients: [client] }
+  const context = { inventory, onlineIPs: new Map([[mac, '192.168.51.7']]) }
+  assert.equal(discoveredLANState(draft, guest, context).blocked, 'otherClient')
+  const before = structuredClone(draft)
+  setDiscoveredLANMode(draft, guest, 'Guest', undefined, context)
+  assert.deepEqual(draft, before)
+
+  const unresolved = { inventory, bindingUnresolved: new Set([mac]) }
+  assert.equal(discoveredLANState(draft, guest, unresolved).blocked, undefined)
+})
+
 test('automatic ingress protects explicit client policies outside the selected subnet', () => {
   const mac = '02:00:00:00:00:10'
   const client: Client = { name: 'Phone', mac, mode: 'full', target: 'fi' }

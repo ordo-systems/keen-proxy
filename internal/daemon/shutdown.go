@@ -56,6 +56,7 @@ func (d *Daemon) restoreInactiveLocked(cfg *model.Config) {
 	d.stopInterceptionLocked()
 	debug.SetMemoryLimit(d.memoryActive)
 	d.plan = netfilter.Plan{}
+	d.ndms.accepted = ndmsRouting{}
 	if !reflect.DeepEqual(d.cfg.GeoIP, cfg.GeoIP) {
 		d.reloadGeoLocked(cfg)
 	}

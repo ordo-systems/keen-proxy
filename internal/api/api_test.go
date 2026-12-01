@@ -80,6 +80,10 @@ func (f *fakeDaemon) Devices() []daemon.Device {
 	return []daemon.Device{{MAC: "aa:bb:cc:dd:ee:ff", IP: "192.168.7.10"}}
 }
 
+func (f *fakeDaemon) NDMSPolicy() daemon.NDMSPolicyStatus {
+	return daemon.NDMSPolicyStatus{State: "ready", Policies: []daemon.NDMSPolicy{}}
+}
+
 func (f *fakeDaemon) Stats(bool) stats.Snapshot { return stats.Snapshot{} }
 func (f *fakeDaemon) Hosts(_, _ string, limit int) ([]stats.Host, int) {
 	f.limits = append(f.limits, limit)

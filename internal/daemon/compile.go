@@ -17,16 +17,17 @@ import (
 func (d *Daemon) compileLocked(protected []netip.Prefix) (compile.Output, error) {
 	topology := d.topology
 	topology.ProtectedPrefixes = protected
-	out, err := d.compileConfigLocked(d.cfg, topology)
+	out, err := d.compileConfigLocked(d.cfg, topology, d.ndms.acceptedFor(d.cfg.NDMSPolicy))
 	if err != nil {
 		return out, err
 	}
 	return out, d.publishCompiledLocked(out)
 }
 
-func (d *Daemon) compileConfigLocked(cfg *model.Config, topology netfilter.Topology) (compile.Output, error) {
+func (d *Daemon) compileConfigLocked(cfg *model.Config, topology netfilter.Topology, routing ndmsRouting) (compile.Output, error) {
 	return compile.Compile(compile.Input{
 		Config: cfg, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir,
+		NDMSMembers:       routing.members,
 		ProtectedPrefixes: topology.ProtectedPrefixes, IngressInterfaces: topology.Ingress.Interfaces,
 	})
 }

@@ -174,7 +174,7 @@ func TestIngressBudgetKeepsManagementAvailableOnStartup(t *testing.T) {
 
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), func(ctx context.Context, cfg *model.Config) error {
-		err := d.applyProtectedLocked(ctx, cfg, netfilter.Topology{})
+		err := d.applyProtectedLocked(ctx, cfg, netfilter.Topology{}, ndmsRouting{})
 		if !errors.Is(err, compile.ErrIngressRuleBudget) {
 			t.Errorf("startup activation returned %v, want budget rejection", err)
 		}

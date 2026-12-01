@@ -418,6 +418,75 @@ func TestCompileAmbiguousOffKeepsOtherIngress(t *testing.T) {
 	}
 }
 
+// TestCompilePinnedOffExcludesActiveScopedSource guards the global scope of a
+// pinned Off address: an active learned host at the same address must not keep
+// interception on its ingress, even when no participating subnet covers it.
+func TestCompilePinnedOffExcludesActiveScopedSource(t *testing.T) {
+	const (
+		offMAC   = "02:00:00:00:00:01"
+		splitMAC = "02:00:00:00:00:02"
+	)
+	pinned := netip.MustParseAddr("192.0.2.10")
+	subnet := netip.MustParsePrefix("192.0.2.0/24")
+	for _, tc := range []struct {
+		name     string
+		networks []model.Network
+		sources  []netip.Prefix
+		ndms     bool
+	}{
+		{name: "scoped source without subnet"},
+		{name: "NDMS Off without subnet", ndms: true},
+		{
+			name:     "scoped source with active subnet",
+			networks: []model.Network{{CIDR: subnet.String(), Mode: model.ModeSplit}},
+			sources:  []netip.Prefix{subnet},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &model.Config{
+				LAN:      model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1"}},
+				Networks: tc.networks,
+				Clients: []model.Client{
+					{MAC: offMAC, IP: pinned.String(), Mode: model.ModeOff},
+					{MAC: splitMAC, Mode: model.ModeSplit},
+				},
+			}
+			var members map[string]bool
+			if tc.ndms {
+				cfg.Clients[0].Mode = model.ModeInherit
+				members = map[string]bool{offMAC: false}
+			}
+			cfg.Defaults()
+			neighbors := devices.Neighbors{Unique: map[string]devices.ARPBinding{
+				splitMAC: {IP: pinned, Interface: "br0"},
+			}}
+			out, err := Compile(Input{Config: cfg, Neighbors: neighbors, NDMSMembers: members})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(out.Plan.Excluded, []netip.Addr{pinned}) {
+				t.Fatalf("Excluded = %v, want pinned Off address", out.Plan.Excluded)
+			}
+			if len(out.Plan.ExcludedIngress) != 0 {
+				t.Fatalf("ExcludedIngress = %v, want global exclusion only", out.Plan.ExcludedIngress)
+			}
+			if !slices.Equal(out.Plan.Sources, tc.sources) {
+				t.Fatalf("Sources = %v, want %v", out.Plan.Sources, tc.sources)
+			}
+			if !strings.Contains(string(out.RuleSets[classOff+".json"]), pinned.String()+"/32") {
+				t.Fatalf("Off class lacks %s", pinned)
+			}
+			rules := out.Plan.Render()
+			if !strings.Contains(rules, "-s "+pinned.String()+"/32 -j RETURN") {
+				t.Fatalf("firewall lacks global exclusion:\n%s", rules)
+			}
+			if strings.Contains(rules, "-i br0 -s "+pinned.String()+"/32 -j RETURN") {
+				t.Fatalf("scoped exclusion survived:\n%s", rules)
+			}
+		})
+	}
+}
+
 func TestCompileConflictingLearnedIPv4DoesNotCreatePositiveOverride(t *testing.T) {
 	const arp = `IP address HW type Flags HW address Mask Device
 192.0.2.10 0x1 0x2 02:00:00:00:00:01 * br0

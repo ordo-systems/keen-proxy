@@ -1,4 +1,4 @@
-import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, LinkPreview, StatsSnapshot, Status, SubscriptionPreview } from './types'
+import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, LinkPreview, NdmsPolicyStatus, StatsSnapshot, Status, SubscriptionPreview } from './types'
 import type { TProxyReadiness, UpdatePreferences, UpdateSelection, UpdateStatus } from './types'
 import type { KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from './resourceExchange'
@@ -110,6 +110,8 @@ export const api = {
   saveConfig: (cfg: Config, oneShotToken?: string) => request<Config>('PUT', '/api/config', cfg, { oneShotToken }),
   validateConfig: (cfg: Config) => request<{ ok: boolean }>('POST', '/api/config/validate', cfg),
   devices: () => request<Device[]>('GET', '/api/devices'),
+  // Read-only NDMS policy catalog and synchronization capability.
+  ndmsPolicy: () => request<NdmsPolicyStatus>('GET', '/api/ndms-policy'),
   interfaces: () => request<RouterInterface[]>('GET', '/api/interfaces'),
   parseLink: (link: string) => request<LinkPreview>('POST', '/api/links/parse', { link }),
   subscriptionPreview: (url: string) => request<SubscriptionPreview>('POST', '/api/subscriptions/preview', { url }),

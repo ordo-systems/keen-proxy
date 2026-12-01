@@ -1,3 +1,4 @@
+import { normalizeMAC } from './mac.ts'
 import type { Config, Mode, Network, RouterInterface } from './types'
 
 function ip4(s: string): number | null {
@@ -70,8 +71,8 @@ function hasOtherClientPolicy(config: Draft, subnet: DiscoveredLAN, context: Dis
   return config.clients?.some(client => {
     if (client.mode !== 'split' && client.mode !== 'full') return false
     // A static IP keeps the policy active, so only learned policies are skipped.
-    if (!client.ip && context.bindingUnresolved?.has(client.mac.toLowerCase())) return false
-    const ip = client.ip || context.onlineIPs?.get(client.mac.toLowerCase())
+    if (!client.ip && context.bindingUnresolved?.has(normalizeMAC(client.mac))) return false
+    const ip = client.ip || context.onlineIPs?.get(normalizeMAC(client.mac))
     if (!ip) return true
     if (inNet(ip, subnet.cidr)) return false
     if (subnet.devices[0].ipv4_subnets?.some(cidr => inNet(ip, cidr))) return true

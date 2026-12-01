@@ -1,5 +1,5 @@
 import { inNet } from './lanDiscovery.ts'
-import type { Client, Network } from './types'
+import type { Client, Device, Mode, Network } from './types'
 
 export type RoutingMode = 'split' | 'full'
 type Policy = { mode: RoutingMode | 'off'; target?: string }
@@ -38,7 +38,9 @@ export function policyNetwork(networks: readonly Network[], ip: string): Network
 export interface ClientRoutingPolicy {
   mode: RoutingMode | 'off'
   target?: string
-  source: 'none' | 'network' | 'mixed' | 'own'
+  // "ndms" is a projected Split/Off policy for a discovered device whose row
+  // carries no explicit mode or target. Any manual routing override wins.
+  source: 'none' | 'network' | 'mixed' | 'own' | 'ndms'
   editableTarget?: string
 }
 
@@ -50,11 +52,27 @@ export interface ClientRoutingStatus {
   suppressed: boolean
 }
 
-export function clientRouting(client?: Client, network?: Network): ClientRoutingPolicy {
-  const configuredMode = client?.mode || network?.mode
+// Only an explicit mode or target is a manual routing override. A name and a
+// pinned address are identity: they survive a reset and never suppress NDMS.
+export function clientOverridesPolicy(client: Client | undefined): boolean {
+  return !!client && !!(client.mode || client.target)
+}
+
+// NDMS projects only Split and Off for MACs without an explicit routing
+// override. The daemon already applies the same MAC/IP binding caveats as the
+// compiler, so a row that only names or pins the device keeps the overlay.
+function ndmsRoutingMode(client: Client | undefined, device: Device | undefined): Mode | undefined {
+  if (device?.routing_source !== 'ndms' || clientOverridesPolicy(client)) return
+  const mode = device.mode
+  return mode === 'split' || mode === 'full' || mode === 'off' ? mode : undefined
+}
+
+export function clientRouting(client?: Client, network?: Network, device?: Device): ClientRoutingPolicy {
+  const ndmsMode = ndmsRoutingMode(client, device)
+  const configuredMode = client?.mode || ndmsMode || network?.mode
   const mode: ClientRoutingPolicy['mode'] = configuredMode ? configuredMode : 'off'
   const target = client?.target || network?.target || (mode === 'full' ? 'direct' : undefined)
-  const source = client?.mode ? 'own' : !network ? 'none' : client?.target ? 'mixed' : 'network'
+  const source = client?.mode ? 'own' : ndmsMode ? 'ndms' : !network ? 'none' : client?.target ? 'mixed' : 'network'
   // An off network's target may just be a fallback for other clients.
   const editableTarget = mode === 'off' ? client?.target : target
   return { mode, target, source, editableTarget }
@@ -68,9 +86,12 @@ export function clientRoutingView(
   network: Network | undefined,
   addressConflict = false,
   bindingUnresolved = false,
+  device?: Device,
 ): ClientRoutingStatus {
-  const saved = clientRouting(client, network)
-  const suppressed = (addressConflict || bindingUnresolved) && !!client && !client.ip && saved.source !== 'network' &&
+  // A suppressed explicit override falls back to the network policy only: the
+  // compiler does not apply the NDMS overlay to a MAC with an explicit row.
+  const saved = clientRouting(client, network, device)
+  const suppressed = (addressConflict || bindingUnresolved) && !client?.ip && clientOverridesPolicy(client) &&
     (saved.mode === 'full' || saved.mode === 'split')
   return { saved, effective: suppressed ? clientRouting(undefined, network) : saved, suppressed }
 }
@@ -82,24 +103,27 @@ export function clientTargetOverride(target: string | undefined, knownTarget: (t
   return known ? { target: known } : undefined
 }
 
-// A suppressed override without a matching network would otherwise leave
-// disabled controls and no reset action. A network-inheriting row has no
-// override to clear.
-export function canResetClientOverride(client: Client | undefined, network: Network | undefined, policy: ClientRoutingPolicy, suppressed: boolean): boolean {
-  return !!client && (!!network || suppressed) && policy.source !== 'network'
+// Reset needs somewhere for the device to go: its network, an inactive override
+// whose fallback is already shown, or a selected NDMS policy that applies even
+// outside every configured subnet. A network-inheriting or NDMS-sourced row has
+// no override of its own to clear, so its identity is never dropped here.
+export function canResetClientOverride(client: Client | undefined, network: Network | undefined, suppressed: boolean, ndms = false): boolean {
+  return clientOverridesPolicy(client) && (!!network || suppressed || ndms)
 }
 
-// Reset either clears saved policy fields or removes a row created only by
-// the routing editor for a discovered MAC.
-export function resetClientOverride(clients: Client[], client: Client | undefined, network: Network | undefined, editorOnly: boolean) {
-  if (!client || clientRouting(client, network).source === 'network') return
+// Reset clears saved policy fields or removes a row created only by the routing
+// editor. A name or pinned address is identity: it is kept, and the device then
+// follows its NDMS policy or its network settings.
+export function resetClientOverride(clients: Client[], client: Client | undefined, editorOnly: boolean) {
+  if (!client || !clientOverridesPolicy(client)) return
+  const index = clients.indexOf(client)
   if (editorOnly) {
-    const index = clients.indexOf(client)
     if (index >= 0) clients.splice(index, 1)
     return
   }
   delete client.mode
   delete client.target
+  if (!client.name && !client.ip && index >= 0) clients.splice(index, 1)
 }
 
 export function selectedRouting({ mode, target }: Policy): RoutingMode {

@@ -44,7 +44,8 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 			{Name: "PRIVATE-person", MAC: "02:00:00:00:00:01", IP: "192.0.2.9", Mode: model.ModeOff},
 			{Name: "PRIVATE-auto-address", MAC: "02:00:00:00:00:02", Mode: model.ModeInherit},
 		},
-		Filters: model.Filters{Sources: []model.FilterSource{{ID: "PRIVATE-filter", Name: "PRIVATE-filter-name", URL: "https://PRIVATE-filter.example", Enabled: true}}, Exceptions: []string{"PRIVATE-exception.example"}},
+		NDMSPolicy: "PRIVATE-router-policy",
+		Filters:    model.Filters{Sources: []model.FilterSource{{ID: "PRIVATE-filter", Name: "PRIVATE-filter-name", URL: "https://PRIVATE-filter.example", Enabled: true}}, Exceptions: []string{"PRIVATE-exception.example"}},
 		GeoIP: model.GeoIP{URL: "https://PRIVATE-legacy.example", File: "/opt/PRIVATE-legacy-file", Databases: []model.GeoIPDatabase{
 			{ID: "PRIVATE-geo", Name: "PRIVATE-geo-name", URL: "https://PRIVATE-geo.example", File: "/opt/PRIVATE-geo-file", Kind: "PRIVATE-geo-kind", Enabled: true},
 		}},
@@ -89,6 +90,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 	}
 	for _, want := range []string{
 		`"additional_interfaces":["interface-guest","interface-tunnel"]`,
+		`"ndms_policy_selected":true`,
 		`"restorable":false`, `"mode":"tproxy"`, `"mode":"full"`, `"mode":"off"`,
 		`"failure":"strict"`, `"transport":"https"`, `"port":8443`, `"transport":"udp"`, `"transport":"unknown"`,
 		`"address":"host-resolver"`, `"address":"ip-resolver"`,

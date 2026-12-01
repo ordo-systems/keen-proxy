@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import {
-  canResetClientOverride, clientRouting, clientRoutingView, clientTargetOverride, networkParticipationMode,
+  canResetClientOverride, clientOverridesPolicy, clientRouting, clientRoutingView, clientTargetOverride, networkParticipationMode,
   networkRoutingMode, networkRoutingPolicy, participationPolicy, policyNetwork, resetClientOverride,
   routingPolicy, selectedRouting, setManualNetworkMode,
 } from '../src/clientRouting.ts'
@@ -207,9 +207,9 @@ test('a suppressed override without a network can still be reset', () => {
   const saved: Client = { name: 'TV', mac: client.mac, mode: 'full', target: 'primary' }
   const savedView = clientRoutingView(saved, undefined, true)
   assert.equal(savedView.suppressed, true)
-  assert.equal(canResetClientOverride(saved, undefined, savedView.saved, savedView.suppressed), true)
+  assert.equal(canResetClientOverride(saved, undefined, savedView.suppressed), true)
   const savedRows = [saved]
-  resetClientOverride(savedRows, saved, undefined, false)
+  resetClientOverride(savedRows, saved, false)
   assert.deepEqual(savedRows, [saved])
   assert.deepEqual(saved, { name: 'TV', mac: client.mac })
   assert.equal(clientRoutingView(saved, undefined, true).suppressed, false)
@@ -217,37 +217,148 @@ test('a suppressed override without a network can still be reset', () => {
   const editorOnly: Client = { name: '', mac: client.mac, mode: 'split' }
   const editorView = clientRoutingView(editorOnly, undefined, true)
   assert.equal(editorView.suppressed, true)
-  assert.equal(canResetClientOverride(editorOnly, undefined, editorView.saved, editorView.suppressed), true)
+  assert.equal(canResetClientOverride(editorOnly, undefined, editorView.suppressed), true)
   const editorRows = [editorOnly]
-  resetClientOverride(editorRows, editorOnly, undefined, true)
+  resetClientOverride(editorRows, editorOnly, true)
   assert.deepEqual(editorRows, [])
   assert.deepEqual(editorOnly, { name: '', mac: client.mac, mode: 'split' })
 
   const unsuppressed: Client = { name: 'Phone', mac: client.mac, mode: 'full' }
   const unsuppressedView = clientRoutingView(unsuppressed, undefined, false)
-  assert.equal(canResetClientOverride(unsuppressed, undefined, unsuppressedView.saved, unsuppressedView.suppressed), false)
-  assert.equal(canResetClientOverride(undefined, undefined, savedView.saved, true), false)
+  assert.equal(canResetClientOverride(unsuppressed, undefined, unsuppressedView.suppressed), false)
+  assert.equal(canResetClientOverride(undefined, undefined, true), false)
 })
 
 test('reset removes only a discovered row created by the routing editor', () => {
   const discovered: Client = { name: '', mac: client.mac, mode: 'full' }
   const clients = [discovered]
-  resetClientOverride(clients, discovered, lan, true)
+  resetClientOverride(clients, discovered, true)
   assert.deepEqual(clients, [])
   assert.deepEqual(discovered, { name: '', mac: client.mac, mode: 'full' })
 
   const saved: Client = { name: 'TV', mac: client.mac, mode: 'full', target: 'primary' }
-  resetClientOverride([saved], saved, lan, false)
+  resetClientOverride([saved], saved, false)
   assert.deepEqual(saved, { name: 'TV', mac: client.mac })
 
   const targetOnly: Client = { name: '', mac: client.mac, target: 'direct' }
   const untouched = [targetOnly]
-  resetClientOverride(untouched, targetOnly, lan, true)
+  resetClientOverride(untouched, targetOnly, true)
   assert.deepEqual(untouched, [])
   assert.deepEqual(targetOnly, { name: '', mac: client.mac, target: 'direct' })
 
   const inherited: Client = { name: '', mac: client.mac, mode: '' }
-  resetClientOverride([inherited], inherited, lan, true)
+  resetClientOverride([inherited], inherited, true)
   assert.deepEqual(inherited, { name: '', mac: client.mac, mode: '' })
-  resetClientOverride([], undefined, lan, true)
+  resetClientOverride([], undefined, true)
+})
+
+test('reset drops a saved row that carries no identity but keeps names and static IPs', () => {
+  // The editor created this row only to carry its override, so clearing the
+  // override leaves nothing to identify.
+  const empty: Client = { name: '', mac: client.mac, mode: 'full', target: 'primary' }
+  const emptyRows = [empty]
+  resetClientOverride(emptyRows, empty, false)
+  assert.deepEqual(emptyRows, [])
+  assert.deepEqual(empty, { name: '', mac: client.mac })
+
+  const named: Client = { name: 'TV', mac: client.mac, mode: 'full', target: 'primary' }
+  const namedRows = [named]
+  resetClientOverride(namedRows, named, false)
+  assert.deepEqual(namedRows, [named])
+  assert.deepEqual(named, { name: 'TV', mac: client.mac })
+
+  const pinned: Client = { name: '', mac: client.mac, ip: '192.168.7.44', mode: 'full' }
+  const pinnedRows = [pinned]
+  resetClientOverride(pinnedRows, pinned, false)
+  assert.deepEqual(pinnedRows, [pinned])
+  assert.deepEqual(pinned, { name: '', mac: client.mac, ip: '192.168.7.44' })
+})
+
+test('NDMS projects Split and Off for rows without an explicit routing override', () => {
+  const ndmsOff: Device = { mac: client.mac, ip: '192.168.7.42', mode: 'off', routing_source: 'ndms' }
+  const off = clientRouting(undefined, lan, ndmsOff)
+  assert.equal(off.source, 'ndms')
+  assert.equal(off.mode, 'off')
+
+  // An NDMS Split overrides the network's Off; NDMS needs no network at all.
+  const ndmsSplit: Device = { ...ndmsOff, mode: 'split' }
+  assert.equal(clientRouting(undefined, { ...lan, mode: 'off' }, ndmsSplit).mode, 'split')
+  assert.equal(clientRouting(undefined, undefined, ndmsSplit).source, 'ndms')
+
+  // A device NDMS does not control keeps the existing network projection.
+  const unknown: Device = { ...ndmsOff, mode: undefined, routing_source: 'network' }
+  assert.equal(clientRouting(undefined, lan, unknown).source, 'network')
+  assert.equal(clientRouting(undefined, lan, { ...ndmsOff, routing_source: 'manual' }).source, 'network')
+
+  // A name or pinned address is identity only: it keeps the overlay.
+  const identityRows: Client[] = [
+    { name: 'NAS', mac: client.mac },
+    { name: 'NAS', mac: client.mac, mode: '' },
+    { name: '', mac: client.mac, ip: '192.168.7.44' },
+    { name: 'NAS', mac: client.mac, target: '' },
+  ]
+  for (const row of identityRows) {
+    const policy = clientRouting(row, lan, ndmsSplit)
+    assert.equal(policy.source, 'ndms')
+    assert.equal(policy.mode, 'split')
+    assert.equal(policy.target, 'primary')
+    assert.equal(clientOverridesPolicy(row), false)
+  }
+  const identityOff = clientRouting({ name: 'NAS', mac: client.mac }, lan, ndmsOff)
+  assert.equal(identityOff.source, 'ndms')
+  assert.equal(identityOff.mode, 'off')
+  assert.equal(identityOff.editableTarget, undefined)
+
+  // An explicit mode or target wins over the overlay.
+  const overrides: Client[] = [
+    { name: 'NAS', mac: client.mac, mode: 'full', target: 'primary' },
+    { name: 'NAS', mac: client.mac, mode: 'off' },
+    { name: 'NAS', mac: client.mac, target: 'direct' },
+  ]
+  for (const row of overrides) {
+    const policy = clientRouting(row, lan, ndmsSplit)
+    assert.notEqual(policy.source, 'ndms')
+    assert.deepEqual(policy, clientRouting(row, lan))
+    assert.equal(clientOverridesPolicy(row), true)
+  }
+  assert.equal(clientOverridesPolicy(undefined), false)
+
+  const view = clientRoutingView({ name: 'NAS', mac: client.mac }, lan, false, false, ndmsSplit)
+  assert.equal(view.effective.source, 'ndms')
+  assert.equal(view.effective.mode, 'split')
+  assert.equal(view.suppressed, false)
+  assert.equal(canResetClientOverride({ name: 'NAS', mac: client.mac }, lan, view.suppressed, true), false)
+  assert.equal(canResetClientOverride(undefined, lan, view.suppressed, true), false)
+})
+
+test('reset is offered for an NDMS-selected override outside every subnet and keeps identity', () => {
+  // With an explicit row the daemon reports Manual; a selected NDMS policy is
+  // the web-side signal that reset can hand the device back to NDMS.
+  const override: Client = { name: 'TV', mac: client.mac, mode: 'full', target: 'primary' }
+  const device: Device = { mac: client.mac, ip: '203.0.113.42', mode: 'full', routing_source: 'manual' }
+  const view = clientRoutingView(override, undefined, false, false, device)
+  assert.equal(view.saved.source, 'own')
+  assert.equal(view.suppressed, false)
+  assert.equal(canResetClientOverride(override, undefined, view.suppressed), false)
+  assert.equal(canResetClientOverride(override, undefined, view.suppressed, true), true)
+  const clients = [override]
+  resetClientOverride(clients, override, false)
+  assert.deepEqual(clients, [override])
+  assert.deepEqual(override, { name: 'TV', mac: client.mac })
+
+  // A target-only override is also reset outside any subnet and keeps a pin.
+  const targetOnly: Client = { name: '', mac: client.mac, ip: '203.0.113.43', target: 'direct' }
+  assert.equal(canResetClientOverride(targetOnly, undefined, false, true), true)
+  resetClientOverride([targetOnly], targetOnly, false)
+  assert.deepEqual(targetOnly, { name: '', mac: client.mac, ip: '203.0.113.43' })
+
+  // An NDMS-sourced metadata row has no override to clear or to label.
+  const metadata: Client = { name: 'NAS', mac: client.mac, ip: '203.0.113.44' }
+  const ndmsView = clientRoutingView(metadata, undefined, false, false, {
+    mac: client.mac, ip: '203.0.113.44', mode: 'split', routing_source: 'ndms',
+  })
+  assert.equal(ndmsView.saved.source, 'ndms')
+  assert.equal(canResetClientOverride(metadata, undefined, ndmsView.suppressed, true), false)
+  resetClientOverride([metadata], metadata, false)
+  assert.deepEqual(metadata, { name: 'NAS', mac: client.mac, ip: '203.0.113.44' })
 })

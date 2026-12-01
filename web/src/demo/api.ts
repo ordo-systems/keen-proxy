@@ -1,13 +1,33 @@
 import { catalog, createDemo } from './model.ts'
+import { normalizeMAC } from '../mac.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
 import { createDemoUpdates, demoRevision } from './updates.ts'
-import type { Config, Connection, JournalKind, LinkPreview, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
+import type { Config, Connection, Device, JournalKind, LinkPreview, NdmsPolicyStatus, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
 import type { KernelFeature, KernelModuleDiagnostics, RouterInterface } from '../types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from '../resourceExchange'
 
 const demo = createDemo()
 const updates = createDemoUpdates()
 const resourceFileUnavailable = 'Resource file conversion requires the Go backend.'
+
+// Synthetic NDMS catalog. The NAS is the only discovered device without a
+// configured row, so the demo can show the overlay taking effect after Apply.
+const ndmsPolicies = [
+  { id: 'ndms-policy-vpn', name: 'With VPN' },
+  { id: 'ndms-policy-direct', name: 'Without VPN' },
+]
+const ndmsMembers: Record<string, string[]> = {
+  'ndms-policy-vpn': ['02:00:00:00:00:40'],
+  'ndms-policy-direct': [],
+}
+// Discovered neighbors only. Configured identity and routing are derived from
+// the demo configuration so metadata-only rows keep the NDMS overlay.
+const demoDevices = [
+  { mac: '02:00:00:00:00:10', ip: '192.168.7.10', hostname: 'phone.local', hostname_source: 'dhcp' as const },
+  { mac: 'aa:bb:cc:dd:ee:01', ip: '192.168.7.20' },
+  { mac: 'aa:bb:cc:dd:ee:02', ip: '192.168.7.30' },
+  { mac: '02:00:00:00:00:40', ip: '192.168.7.40', hostname: 'nas.local', hostname_source: 'dns' as const },
+]
 
 // The demo accepts only metadata previews; it never connects to the supplied endpoint.
 function parseLink(link: string): LinkPreview {
@@ -19,7 +39,8 @@ function download(data: unknown, type: string) {
   return URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type }))
 }
 
-function redactInterfaces(lan: Config['lan'], networks: Config['networks']) {
+function redactIdentifiers(config: Config) {
+  const { lan, networks } = config
   const aliases = new Map<string, string>()
   function alias(kind: string, name: string) {
     if (!name) return name
@@ -37,6 +58,8 @@ function redactInterfaces(lan: Config['lan'], networks: Config['networks']) {
   // A detected kernel name can be stored as a network label. Alias every
   // network name in the support-only export; ordinary backups keep originals.
   for (const network of networks ?? []) network.name = alias('network', network.name)
+  // The NDMS policy ID is opaque host data; internal/api/yaml.go aliases it too.
+  if (config.ndms_policy) config.ndms_policy = alias('ndms-policy', config.ndms_policy)
 }
 
 // Poll the local journal and deliver only records added after subscription.
@@ -109,12 +132,39 @@ export const api = {
   config: async () => demo.config(),
   saveConfig: async (config: Config, _oneShotToken?: string) => demo.save(config),
   validateConfig: async (config: Config) => { demo.validate(config); return { ok: true } },
-  devices: async () => [
-    { mac: '02:00:00:00:00:10', ip: '192.168.7.10', client: 'Phone', mode: 'full' as const, hostname: 'phone.local', hostname_source: 'dhcp' as const },
-    { mac: 'aa:bb:cc:dd:ee:01', ip: '192.168.7.20', client: 'TV', mode: 'split' as const },
-    { mac: 'aa:bb:cc:dd:ee:02', ip: '192.168.7.30', client: 'Work laptop', mode: 'off' as const },
-    { mac: '02:00:00:00:00:40', ip: '192.168.7.40', hostname: 'nas.local', hostname_source: 'dns' as const },
-  ],
+  // An imported but unknown ID keeps its configuration while the valid catalog
+  // stays selectable, like a policy removed from NDMS without an accepted overlay.
+  ndmsPolicy: async (): Promise<NdmsPolicyStatus> => {
+    const policy = demo.config().ndms_policy
+    const known = !policy || ndmsPolicies.some(entry => entry.id === policy)
+    return known
+      ? { state: 'ready', policies: ndmsPolicies }
+      : { state: 'stale', policies: ndmsPolicies, reason: 'policy_missing' }
+  },
+  devices: async (): Promise<Device[]> => {
+    const config = demo.config()
+    const policy = config.ndms_policy
+    const selected = ndmsPolicies.find(entry => entry.id === policy)
+    const configured = new Map((config.clients ?? []).map(client => [normalizeMAC(client.mac), client]))
+    return demoDevices.map((device) => {
+      const mac = normalizeMAC(device.mac)
+      const row = configured.get(mac)
+      const identity = { client: row?.name || undefined }
+      // Only an explicit mode or target is a manual override. A row that only
+      // names or pins the device keeps the NDMS overlay, like the daemon.
+      if (row && (row.mode || row.target)) {
+        return { ...device, ...identity, routing_source: 'manual' as const, mode: row.mode || undefined }
+      }
+      // Unrecognized evidence never projects Off; the device keeps its network.
+      if (!selected) return { ...device, ...identity, routing_source: 'network' as const }
+      return {
+        ...device,
+        ...identity,
+        routing_source: 'ndms' as const,
+        mode: ndmsMembers[selected.id]?.some(member => normalizeMAC(member) === mac) ? 'split' as const : 'off' as const,
+      }
+    })
+  },
   interfaces: async (): Promise<RouterInterface[]> => [
     { name: 'br0', label: 'LAN', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.7.0/24'] },
     { name: 'br-guest', label: 'Guest', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.50.0/24'] },
@@ -143,7 +193,7 @@ export const api = {
     // Match the support-only field policy in internal/api/yaml.go. Copy only
     // connection metadata so new protocol payloads cannot leak by default.
     delete config.local_presets
-    redactInterfaces(config.lan, config.networks)
+    redactIdentifiers(config)
     config.dns.upstreams = ['REDACTED']
     delete config.dns.bypass_sources
     // Browser saves do not migrate the legacy single-database URL.

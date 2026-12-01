@@ -5,6 +5,7 @@ import { api, setUnauthorizedHandler } from '../src/demo/api.ts'
 import release from '../src/demo/release.json' with { type: 'json' }
 import { demoRevision, demoVersion } from '../src/demo/updates.ts'
 import { manualConnection } from '../src/connectionDraft.ts'
+import { ndmsSelectable } from '../src/ndmsPolicy.ts'
 import { routerInterfaceName } from '../src/routerInterface.ts'
 import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts'
 import type { Connection } from '../src/types.ts'
@@ -560,6 +561,87 @@ test('demo updates, rolls back, and saves a schedule without fetching', async (t
   assert.equal((await api.updates()).current, before.current)
 })
 
+test('demo NDMS policy projects Split and Off without overriding configured rows', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  assert.deepEqual(await api.ndmsPolicy(), {
+    state: 'ready',
+    policies: [{ id: 'ndms-policy-vpn', name: 'With VPN' }, { id: 'ndms-policy-direct', name: 'Without VPN' }],
+  })
+  const unconfigured = async () => (await api.devices()).find(device => device.mac === '02:00:00:00:00:40')!
+  assert.equal((await unconfigured()).routing_source, 'network')
+  assert.equal((await api.devices()).find(device => device.mac === 'aa:bb:cc:dd:ee:01')!.routing_source, 'manual')
+
+  const draft = structuredClone(original)
+  draft.ndms_policy = 'ndms-policy-vpn'
+  await api.saveConfig(draft)
+  assert.equal((await unconfigured()).routing_source, 'ndms')
+  assert.equal((await unconfigured()).mode, 'split')
+
+  // A known device in another policy is not included.
+  draft.ndms_policy = 'ndms-policy-direct'
+  await api.saveConfig(draft)
+  assert.equal((await unconfigured()).mode, 'off')
+  assert.equal((await api.devices()).find(device => device.mac === 'aa:bb:cc:dd:ee:01')!.mode, 'split')
+
+  // An imported but unknown ID is reported, never treated as Off, and the
+  // valid catalog stays selectable even though no overlay was accepted.
+  draft.ndms_policy = 'imported-policy'
+  await api.saveConfig(draft)
+  const unknown = await api.ndmsPolicy()
+  assert.equal(unknown.state, 'stale')
+  assert.equal(unknown.reason, 'policy_missing')
+  assert.equal(ndmsSelectable(unknown), true)
+  assert.deepEqual(unknown.policies.map(policy => policy.id), ['ndms-policy-vpn', 'ndms-policy-direct'])
+  assert.equal((await unconfigured()).routing_source, 'network')
+})
+
+test('demo NDMS keeps metadata-only rows under the overlay but lets overrides win', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const nas = async () => (await api.devices()).find(device => device.mac === '02:00:00:00:00:40')!
+  const draft = structuredClone(original)
+  draft.ndms_policy = 'ndms-policy-vpn'
+  draft.clients = [
+    ...(draft.clients ?? []).filter(client => client.mac !== '02:00:00:00:00:40'),
+    { name: 'NAS', mac: '02:00:00:00:00:40', ip: '192.168.7.40' },
+  ]
+  await api.saveConfig(draft)
+  assert.equal((await nas()).client, 'NAS')
+  assert.equal((await nas()).routing_source, 'ndms')
+  assert.equal((await nas()).mode, 'split')
+
+  // An explicit mode overrides NDMS; an empty mode would not.
+  draft.clients = [
+    ...draft.clients.filter(client => client.mac !== '02:00:00:00:00:40'),
+    { name: 'NAS', mac: '02:00:00:00:00:40', mode: '' },
+  ]
+  await api.saveConfig(draft)
+  assert.equal((await nas()).routing_source, 'ndms')
+  draft.clients = [
+    ...draft.clients.filter(client => client.mac !== '02:00:00:00:00:40'),
+    { name: 'NAS', mac: '02:00:00:00:00:40', mode: 'off' },
+  ]
+  await api.saveConfig(draft)
+  assert.equal((await nas()).routing_source, 'manual')
+  assert.equal((await nas()).mode, 'off')
+})
+
+test('demo joins configured hyphen and dotted MACs to the discovered row', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const nas = async () => (await api.devices()).find(device => device.mac === '02:00:00:00:00:40')!
+  for (const mac of ['02-00-00-00-00-40', '0200.0000.0040']) {
+    const draft = structuredClone(original)
+    draft.ndms_policy = 'ndms-policy-vpn'
+    draft.clients = [...(draft.clients ?? []), { name: 'NAS', mac, ip: '192.168.7.40' }]
+    await api.saveConfig(draft)
+    assert.equal((await nas()).client, 'NAS')
+    assert.equal((await nas()).routing_source, 'ndms')
+    assert.equal((await nas()).mode, 'split')
+  }
+})
+
 test('demo journal streams new records and stops after close', async (t) => {
   t.mock.timers.enable({ apis: ['setInterval', 'Date'], now: Date.now() })
   const { entries: [previous], generation } = await api.journal('routes', {})
@@ -579,4 +661,22 @@ test('demo journal streams new records and stops after close', async (t) => {
   stream.close()
   t.mock.timers.tick(6000)
   assert.equal(seen.length, 1)
+})
+
+test('demo support YAML aliases the NDMS policy while the backup keeps it', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  const policy = 'ndms-policy-regression-unique-9f3c'
+  draft.ndms_policy = policy
+  const applied = await api.saveConfig(draft)
+
+  const support = await readConfigExport(true)
+  assert.equal(support.redacted, true)
+  assert.match(support.ndms_policy, /^ndms-policy:\d+$/)
+  assert.equal(JSON.stringify(support).includes(policy), false)
+
+  assert.equal((await readConfigExport()).ndms_policy, policy)
+  assert.equal((await api.config()).ndms_policy, policy)
+  assert.equal(applied.ndms_policy, policy)
 })

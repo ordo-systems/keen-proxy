@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"net"
 	"net/netip"
 	"slices"
 	"sort"
@@ -143,18 +144,68 @@ func (d *Demo) Devices() []daemon.Device {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := []daemon.Device{
-		{MAC: "a4:83:e7:10:20:30", IP: "192.168.7.21", Hostname: "demo-printer", HostnameSource: "dhcp"},
-		{MAC: "f0:18:98:44:55:66", IP: "192.168.7.35", Hostname: "demo-nas.local", HostnameSource: "dns"},
-		{MAC: "3c:22:fb:77:88:99", IP: "192.168.7.52"},
+		{MAC: "a4:83:e7:10:20:30", IP: "192.168.7.21", Hostname: "demo-printer", HostnameSource: "dhcp", RoutingSource: "network"},
+		{MAC: "f0:18:98:44:55:66", IP: "192.168.7.35", Hostname: "demo-nas.local", HostnameSource: "dns", RoutingSource: "network"},
+		{MAC: "3c:22:fb:77:88:99", IP: "192.168.7.52", RoutingSource: "network"},
+	}
+	switch d.cfg.NDMSPolicy {
+	case demoNDMSPolicyVPN:
+		out[1].Mode, out[1].RoutingSource = model.ModeSplit, "ndms"
+	case demoNDMSPolicyDirect:
+		out[1].Mode, out[1].RoutingSource = model.ModeOff, "ndms"
 	}
 	for i, c := range d.cfg.Clients {
+		mac := c.MAC
+		if parsed, err := net.ParseMAC(mac); err == nil {
+			mac = parsed.String()
+		}
+		// Only an explicit mode or target overrides NDMS. An identity-only row
+		// keeps its name and the discovered or NDMS routing.
+		explicit := c.Mode != model.ModeInherit || c.Target != ""
+		if j := slices.IndexFunc(out, func(dev daemon.Device) bool { return dev.MAC == mac }); j >= 0 {
+			out[j].Client = c.Name
+			if explicit {
+				out[j].Mode, out[j].RoutingSource = c.Mode, "manual"
+			}
+			continue
+		}
 		ip := c.IP
 		if ip == "" {
 			ip = "192.168.7." + string(rune('1'+i%9)) + "0"
 		}
-		out = append(out, daemon.Device{MAC: c.MAC, IP: ip, Client: c.Name, Mode: c.Mode})
+		dev := daemon.Device{MAC: mac, IP: ip, Client: c.Name, Mode: c.Mode, RoutingSource: "network"}
+		if explicit {
+			dev.RoutingSource = "manual"
+		}
+		out = append(out, dev)
 	}
 	return out
+}
+
+const (
+	demoNDMSPolicyVPN    = "ndms-policy-vpn"
+	demoNDMSPolicyDirect = "ndms-policy-direct"
+)
+
+// NDMSPolicy exposes a synthetic catalog without using the router.
+func (d *Demo) NDMSPolicy() daemon.NDMSPolicyStatus {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	status := daemon.NDMSPolicyStatus{
+		State: "ready",
+		Policies: []daemon.NDMSPolicy{
+			{ID: demoNDMSPolicyVPN, Name: "With VPN"},
+			{ID: demoNDMSPolicyDirect, Name: "Without VPN"},
+		},
+	}
+	switch d.cfg.NDMSPolicy {
+	case "", demoNDMSPolicyVPN, demoNDMSPolicyDirect:
+	default:
+		// An imported ID is absent from the catalog but the catalog itself is
+		// valid, so the selector stays usable while no membership is applied.
+		status.State, status.Reason = "stale", "policy_missing"
+	}
+	return status
 }
 
 // demoHosts supplies synthetic statistics with group domains routed to the

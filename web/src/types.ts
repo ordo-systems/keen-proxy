@@ -144,6 +144,30 @@ export interface Client {
   target?: string
 }
 
+// NDMS policy capability reported by the daemon. "unsupported" means the
+// platform has no NDMS; "unavailable" means NDMS exists but its data could not
+// be read for the given reason.
+export type NdmsPolicyState = 'unsupported' | 'unavailable' | 'ready' | 'stale'
+export type NdmsPolicyReason = 'platform' | 'api' | 'access' | 'format' | 'read' | 'policy_missing'
+
+// One NDMS routing policy offered for synchronization, identified by an opaque ID.
+export interface NdmsPolicyInfo {
+  id: string
+  name: string
+}
+
+export interface NdmsPolicyStatus {
+  state: NdmsPolicyState
+  policies: NdmsPolicyInfo[]
+  reason?: NdmsPolicyReason
+}
+
+// Source of a discovered device's effective routing. "ndms" is a projected
+// Split/Off policy from the accepted NDMS overlay; an explicit device mode or
+// target is "manual" and wins over the overlay, while a name or pinned address
+// alone does not.
+export type RoutingSource = 'ndms' | 'manual' | 'network'
+
 // Largest MiB value whose byte size still fits in a signed 64-bit integer.
 export const maxMemoryLimitMiB = 8_796_093_022_207
 
@@ -163,6 +187,8 @@ export interface Config {
   local_presets?: LocalPreset[]
   networks: Network[] | null
   clients: Client[] | null
+  // Opaque NDMS policy ID whose membership projects Split/Off. Absent or empty is off.
+  ndms_policy?: string
   // Omitted or null uses the startup Go limit, or the daemon's 768 MiB default.
   system?: { memory_limit_mib?: number | null } | null
   // Opaque token stamped by the daemon; PUT carries the draft's base token.
@@ -254,6 +280,12 @@ export interface Device {
   // The row has no single address; the compiler ignores a positive learned-MAC
   // policy, while a static IP or Off policy stays active.
   binding_unresolved?: boolean
+  // Source of the effective routing above; omitted by older daemons.
+  routing_source?: RoutingSource
+  // False for a record synthesized for a configured MAC without a neighbor
+  // entry: it resolves the applied policy but is not a discovery result.
+  // Absent means the row came from discovery.
+  online?: boolean
 }
 
 // Kernel device with an optional firmware description. Up is administrative state, not reachability.

@@ -8,24 +8,27 @@ const rememberedNetworkModes = reactive(new WeakMap<Network, RoutingMode>())
 </script>
 
 <script setup lang="ts">
-import { computed, onMounted, ref, toRaw } from 'vue'
+import { computed, onMounted, ref, toRaw, watch } from 'vue'
 import { NButton, NInput, NSwitch, NTooltip, useDialog } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { Users, Plus, Trash2, RefreshCw, ChevronDown, ChevronRight, Network as NetIcon, Search, UserPlus } from '@lucide/vue'
 import {
   store, selectableConnections, selectableSubscriptions, targetLabel, isEditorOnlyClient, markConfiguredClient, markEditorOnlyClient,
 } from '../store'
-import type { Client, Device, Mode, RouterInterface } from '../types'
+import type { Client, Device, Mode, NdmsPolicyStatus, RouterInterface } from '../types'
 import { deviceDisplayName, deviceMatches } from '../deviceNames'
+import { deviceIndex, deviceOnline, observedDevices } from '../deviceIndex'
+import { normalizeMAC } from '../mac.ts'
 import { api } from '../api'
 import { discoveredLANs, discoveredLANState, inNet, setDiscoveredLANMode } from '../lanDiscovery'
 import { routerInterfaceName } from '../routerInterface'
 import {
-  canResetClientOverride, clientRouting, clientRoutingView, clientTargetOverride, networkParticipationMode, networkRoutingMode,
+  canResetClientOverride, clientOverridesPolicy, clientRoutingView, clientTargetOverride, networkParticipationMode, networkRoutingMode,
   networkRoutingPolicy, participationPolicy, policyNetwork, resetClientOverride, routingPolicy,
   selectedRouting, setManualNetworkMode, type ClientRoutingPolicy,
 } from '../clientRouting'
 import VPNNetworkHints from '../components/VPNNetworkHints.vue'
+import NdmsPolicyPanel from '../components/NdmsPolicyPanel.vue'
 
 const dialog = useDialog()
 const { t } = useI18n()
@@ -75,19 +78,54 @@ async function loadInventory() {
     inventoryLoading.value = false
   }
 }
-onMounted(loadInventory)
+// The NDMS catalog is read-only and reflects the daemon's latest snapshot.
+// Device rows still use the applied overlay until the next Apply.
+const ndms = ref<NdmsPolicyStatus>()
+const ndmsLoading = ref(false)
+let ndmsRequest = 0
+async function loadNdms() {
+  const request = ++ndmsRequest
+  ndmsLoading.value = true
+  try {
+    const status = await api.ndmsPolicy()
+    if (request === ndmsRequest) ndms.value = status
+  } catch {
+    // An unsupported or unreadable endpoint must not hide a saved selection.
+    if (request === ndmsRequest) ndms.value = { state: 'unavailable', policies: [], reason: 'read' }
+  } finally {
+    if (request === ndmsRequest) ndmsLoading.value = false
+  }
+}
+
+onMounted(() => {
+  void loadInventory()
+  void loadNdms()
+})
+
+// Apply advances the saved snapshot; refresh the catalog and device overlay,
+// which also carries the effective NDMS source for unconfigured devices.
+watch(() => store.state.saved, (next, previous) => {
+  // Logout clears the snapshot; it must not start new authenticated reads.
+  if (!next || next === previous) return
+  void loadNdms()
+  void store.refreshDevices().catch(() => {}) // A failed refresh is not a failed save.
+})
 
 function refresh() {
   const devices = store.refreshDevices()
   void loadInventory()
+  void loadNdms()
   return devices
 }
 
-const online = computed(() => new Map(store.state.devices.map((d) => [d.mac.toLowerCase(), d])))
+// Every record can resolve a configured row, but only observed ones feed
+// discovery: an offline synthesized record must not invent an address.
+const deviceRecords = computed(() => deviceIndex(store.state.devices))
+const observed = computed(() => observedDevices(store.state.devices))
 const discoveryContext = computed(() => ({
   inventory: inventory.value,
-  onlineIPs: new Map([...online.value].map(([mac, device]) => [mac, device.ip])),
-  bindingUnresolved: new Set([...online.value].filter(([, device]) => device.binding_unresolved).map(([mac]) => mac)),
+  onlineIPs: new Map(observed.value.map(device => [normalizeMAC(device.mac), device.ip])),
+  bindingUnresolved: new Set(observed.value.filter(device => device.binding_unresolved).map(device => normalizeMAC(device.mac))),
 }))
 
 const detected = computed(() => !cfg.value ? [] : discoveredSubnets.value.map((subnet) => ({
@@ -159,13 +197,13 @@ const rows = computed<Row[]>(() => {
   const out: Row[] = []
   const seen = new Set<string>()
   for (const c of cfg.value.clients!) {
-    const mac = c.mac.toLowerCase()
+    const mac = normalizeMAC(c.mac)
     seen.add(mac)
-    const d = online.value.get(mac)
+    const d = deviceRecords.value.get(mac)
     out.push({ key: clientKey(c), client: c, device: d, ip: c.ip || d?.ip || '', mac })
   }
-  for (const d of store.state.devices) {
-    const mac = d.mac.toLowerCase()
+  for (const d of observed.value) {
+    const mac = normalizeMAC(d.mac)
     if (!seen.has(mac)) out.push({ key: 'd:' + mac, device: d, ip: d.ip, mac })
   }
   return out
@@ -189,10 +227,12 @@ const sections = computed(() => {
   for (const r of rows.value) {
     // A pinned static IP still identifies the network even when ARP sees
     // several bindings for the MAC.
-    const bindingUnresolved = !!r.device?.binding_unresolved && !r.client?.ip
+    const bindingUnresolved = deviceOnline(r.device) && !!r.device?.binding_unresolved && !r.client?.ip
     const network = bindingUnresolved ? undefined : policyNetwork(nets, r.ip)
     const group = (network ? byNetwork.get(network) : detectedRows.find(sec => r.ip && inNet(r.ip, sec.detected!.subnet.cidr))) ?? other
-    const view = clientRoutingView(r.client, network, r.device?.address_conflict, r.device?.binding_unresolved)
+    const view = clientRoutingView(
+      r.client, network, r.device?.address_conflict, bindingUnresolved, r.device,
+    )
     group.total++
     if (view.effective.source === 'network') group.inherited++
     if (!needle || deviceMatches(needle, r.client, r.device, r.ip, r.mac)) {
@@ -302,7 +342,13 @@ function clientRoute(r: PolicyRow) {
 }
 
 function resetClientRouting(r: PolicyRow) {
-  resetClientOverride(cfg.value.clients!, r.client, r.network, r.client ? isEditorOnlyClient(r.client) : false)
+  resetClientOverride(cfg.value.clients!, r.client, r.client ? isEditorOnlyClient(r.client) : false)
+}
+
+// With NDMS synchronization configured, removing an override may hand the
+// device to the NDMS policy or to its network, depending on NDMS membership.
+function resetRoutingLabel() {
+  return t(cfg.value.ndms_policy ? 'clients.resetRoutingAuto' : 'clients.resetRouting')
 }
 
 // Create a draft override only when a discovered device is edited.
@@ -406,6 +452,8 @@ function modeText(m: string) {
       {{ t('clients.editWithoutDiscovery') }}
     </NButton>
 
+    <NdmsPolicyPanel :status="ndms" :loading="ndmsLoading" @refresh="loadNdms" />
+
     <div class="table">
       <div class="thead">
         <span>{{ t('clients.thName') }}</span><span>{{ t('clients.thIP') }}</span><span>{{ t('clients.thMAC') }}</span><span>{{ t('groups.colTarget') }}</span>
@@ -500,7 +548,7 @@ function modeText(m: string) {
         <div v-show="!closed[sec.key]" :id="`clients-${sec.key}`">
           <div v-for="r in sec.rows" :key="r.key" class="trow">
             <span class="name">
-              <i :class="['dot', r.device ? 'on' : 'off']" :title="r.device ? t('clients.online') : t('clients.offline')" />
+              <i :class="['dot', deviceOnline(r.device) ? 'on' : 'off']" :title="deviceOnline(r.device) ? t('clients.online') : t('clients.offline')" />
               <span class="device-identity">
                 <NInput v-if="r.client" :value="r.client.name" size="tiny" :placeholder="deviceDisplayName(undefined, r.device, r.ip, r.mac)" :input-props="{ 'aria-label': t('clients.thName') }" @update:value="(name: string) => setClientName(r, name)" />
                 <span v-else>{{ rowName(r) }}</span>
@@ -512,21 +560,25 @@ function modeText(m: string) {
                   {{ t(sec.detected ? 'clients.unconfiguredNetwork' : 'clients.noMatchingNetwork') }}
                 </span>
                 <span v-else-if="r.bindingUnresolved && !r.suppressed" class="muted">{{ t('clients.bindingUnresolvedHint') }}</span>
-                <small v-if="r.effective.source === 'network'" class="muted">{{ t('clients.inheritsNetwork') }}</small>
+                <small v-if="r.effective.source === 'ndms'" class="muted">{{ t('clients.ndmsSourceUnnamed') }}</small>
+                <small v-else-if="r.effective.source === 'network'" class="muted">{{ t('clients.inheritsNetwork') }}</small>
                 <small v-else-if="r.effective.source === 'own'" class="muted">{{ t('clients.clientOverride') }}</small>
+                <small v-if="cfg.ndms_policy && !r.suppressed && clientOverridesPolicy(r.client)" class="muted">
+                  {{ t('clients.ndmsManualWins') }}
+                </small>
                 <small v-if="r.suppressed" class="conflict-note">
                   {{ suppressionNote(r) }}
                   {{ suppressionFallback(r) }}
                 </small>
                 <NButton
-                  v-if="canResetClientOverride(r.client, r.network, r.policy, r.suppressed)"
+                  v-if="canResetClientOverride(r.client, r.network, r.suppressed, !!cfg.ndms_policy)"
                   class="reset-routing"
                   text
                   size="small"
                   type="info"
                   :aria-label="t('clients.resetRoutingFor', { name: rowName(r) })"
                   @click="resetClientRouting(r)"
-                >{{ t('clients.resetRouting') }}</NButton>
+                >{{ resetRoutingLabel() }}</NButton>
               </span>
             </span>
             <span class="row-field">

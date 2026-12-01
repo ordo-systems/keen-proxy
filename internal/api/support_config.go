@@ -35,11 +35,12 @@ func supportConfig(c *model.Config, alias func(kind, value string) string) any {
 		"failover": supportFields{
 			"interval": c.Failover.Interval, "down_after": c.Failover.DownAfter, "up_after": c.Failover.UpAfter,
 		},
-		"connections": supportList(c.Connections, p.connection),
-		"groups":      supportList(c.Groups, p.group),
-		"networks":    supportList(c.Networks, p.network),
-		"clients":     supportList(c.Clients, p.client),
-		"geoip":       supportFields{"databases": supportList(c.GeoIP.Databases, p.geoDatabase)},
+		"connections":          supportList(c.Connections, p.connection),
+		"groups":               supportList(c.Groups, p.group),
+		"networks":             supportList(c.Networks, p.network),
+		"clients":              supportList(c.Clients, p.client),
+		"ndms_policy_selected": c.NDMSPolicy != "",
+		"geoip":                supportFields{"databases": supportList(c.GeoIP.Databases, p.geoDatabase)},
 		"filters": supportFields{
 			"sources": supportList(c.Filters.Sources, p.filterSource), "exception_count": len(c.Filters.Exceptions),
 		},

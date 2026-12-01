@@ -4,7 +4,7 @@ import { beforeEach, test } from 'node:test'
 import 'naive-ui'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
-import type { Client, Config, Device, Network, Session, Status } from '../src/types.ts'
+import type { Client, Config, Device, Session, Status } from '../src/types.ts'
 
 register('./local-ts-resolver.mjs', import.meta.url)
 // The store's startup imports need both the resolver and the document in place.
@@ -216,9 +216,8 @@ test('resetting an editor-only override restores the saved draft byte for byte',
   markEditorOnlyClient(drafted)
   assert.equal(store.dirty.value, true)
 
-  const network: Network = { name: 'LAN', cidr: '192.168.7.0/24', mode: 'full', target: 'direct' }
   const draftedRow = clients[clients.length - 1]!
-  resetClientOverride(clients, draftedRow, network, isEditorOnlyClient(draftedRow))
+  resetClientOverride(clients, draftedRow, isEditorOnlyClient(draftedRow))
   assert.equal(JSON.stringify(store.state.config), before)
   assert.equal(store.dirty.value, false)
 })
@@ -642,9 +641,10 @@ test('a successful Apply turns only the sent editor-only client into a configure
   assert.equal(isEditorOnlyClient(store.state.config!.clients![1]!), true)
 
   const appliedRow = store.state.config!.clients![0]!
-  const network: Network = { name: 'LAN', cidr: '192.168.7.0/24', mode: 'full', target: 'direct' }
-  resetClientOverride(store.state.config!.clients!, appliedRow, network, isEditorOnlyClient(appliedRow))
-  assert.equal(store.state.config!.clients!.length, 2)
+  resetClientOverride(store.state.config!.clients!, appliedRow, isEditorOnlyClient(appliedRow))
+  // An unnamed, address-less row only held the override; dropping it keeps
+  // the device eligible for an NDMS policy.
+  assert.equal(store.state.config!.clients!.length, 1)
   assert.equal(appliedRow.mode, undefined)
 })
 

@@ -12,10 +12,15 @@ import (
 
 // watch refreshes topology and neighbor addresses and restores missing interception rules.
 func (d *Daemon) watch(ctx context.Context) {
+	snapshot, reason := d.pollNDMS(ctx)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if ctx.Err() != nil {
 		return
+	}
+	d.ndms.observe(snapshot, reason)
+	if d.startupBlocked != nil {
+		return // discovery is still useful in management-only mode
 	}
 	if prev := d.rollbackPending; prev != nil {
 		// Restore the previous snapshot before allowing neighbor refresh
@@ -33,13 +38,14 @@ func (d *Daemon) watch(ctx context.Context) {
 	}
 	n := d.readNeighbors(topology.Ingress.Interfaces, len(d.cfg.LAN.AdditionalInterfaces) != 0)
 	uniqueChanged := !maps.Equal(n.Unique, d.neighbors.Unique)
-	if d.neighborUpdatePending || uniqueChanged || !maps.EqualFunc(n.Multiple, d.neighbors.Multiple, slices.Equal) {
+	routing, ndmsChanged := d.ndms.candidate(d.cfg.NDMSPolicy)
+	if ndmsChanged || d.neighborUpdatePending || uniqueChanged || !maps.EqualFunc(n.Multiple, d.neighbors.Multiple, slices.Equal) {
 		previous := d.neighbors
 		d.neighbors = n
 		// Compile and publish separately: a rejected compile leaves the
 		// accepted artifacts untouched, while a partial publication must stay
 		// detached until every rule-set is rewritten.
-		out, err := d.compileConfigLocked(d.cfg, topology)
+		out, err := d.compileConfigLocked(d.cfg, topology, routing)
 		if err != nil {
 			d.neighbors = previous
 			d.neighborUpdatePending = true
@@ -58,19 +64,41 @@ func (d *Daemon) watch(ctx context.Context) {
 			d.discardUnsafePlanLocked(ctx)
 			return
 		}
+		previousPlan := d.plan
+		// Client addresses live in watched rule-set files, so sing-box can
+		// pick up changes without restarting.
+		if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
+			d.log.Error("restart sing-box", "err", err)
+			if ndmsChanged {
+				d.neighbors = previous
+				d.dependenciesPending = true
+				d.discardUnsafePlanLocked(ctx)
+				return
+			}
+		} else if restarted {
+			d.log.Warn("sing-box configuration changed after address updates, core restarted")
+		}
+		d.plan = out.Plan
+		if ndmsChanged {
+			// A firewall-only retry must never promote a rejected overlay.
+			// Rebuild the last accepted dependencies before admitting traffic.
+			if err := d.installFirewall(ctx); err != nil {
+				d.neighbors, d.plan = previous, previousPlan
+				d.dependenciesPending = true
+				d.log.Error("NDMS routing update could not be installed")
+				d.discardUnsafePlanLocked(ctx)
+				return
+			}
+			d.ndms.accepted = routing
+		}
 		if uniqueChanged {
 			if details := neighborsChange(previous.Unique, n.Unique); details != "" {
 				d.audit("watchdog", "Device addresses updated", "clients", "info", details)
 			}
 		}
-		// Client addresses live in watched rule-set files, so sing-box can
-		// pick up changes without restarting.
-		if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
-			d.log.Error("restart sing-box", "err", err)
-		} else if restarted {
-			d.log.Warn("sing-box configuration changed after address updates, core restarted")
+		if ndmsChanged {
+			return
 		}
-		d.plan = out.Plan
 		if !d.planPending {
 			if err := d.installFirewall(ctx); err != nil && ctx.Err() == nil {
 				d.log.Error("rule update", "err", err)

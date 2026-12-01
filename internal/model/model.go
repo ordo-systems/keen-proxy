@@ -60,6 +60,8 @@ type Config struct {
 	Groups        []Group        `yaml:"groups" json:"groups"`
 	Networks      []Network      `yaml:"networks" json:"networks"`
 	Clients       []Client       `yaml:"clients" json:"clients"`
+	// NDMSPolicy selects a router-owned policy by ID; empty disables the overlay.
+	NDMSPolicy string `yaml:"ndms_policy,omitempty" json:"ndms_policy,omitempty"`
 
 	LocalPresets []LocalPreset `yaml:"local_presets,omitempty" json:"local_presets,omitempty"`
 

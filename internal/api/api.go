@@ -56,6 +56,7 @@ type Daemon interface {
 	ApplyPendingSubscription(ctx context.Context, id, configRevision, pendingRevision string) error
 	Status(ctx context.Context) daemon.Status
 	Devices() []daemon.Device
+	NDMSPolicy() daemon.NDMSPolicyStatus
 	Stats(withSeries bool) stats.Snapshot
 	Hosts(tag, query string, limit int) ([]stats.Host, int)
 	Journal(kind journal.Kind) *journal.Journal
@@ -137,6 +138,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("PUT /api/config", s.auth(s.putConfig))
 	mux.Handle("POST /api/config/validate", s.auth(s.validateConfig))
 	mux.Handle("GET /api/devices", s.auth(s.devices))
+	mux.Handle("GET /api/ndms-policy", s.auth(s.ndmsPolicy))
 	mux.Handle("GET /api/interfaces", s.auth(s.interfaces))
 	mux.Handle("POST /api/links/parse", s.auth(s.parseLink))
 	mux.Handle("POST /api/subscriptions/preview", s.auth(s.subscriptionPreview))
@@ -386,6 +388,11 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request) {
 		list = []daemon.Device{}
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) ndmsPolicy(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.D.NDMSPolicy())
 }
 
 // stats returns per-connection summaries, including history when series=1.

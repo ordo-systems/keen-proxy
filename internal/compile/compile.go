@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -38,6 +39,10 @@ type Input struct {
 	IngressInterfaces []string
 	// Neighbors is the ARP snapshot for clients without static IPs.
 	Neighbors devices.Neighbors
+	// NDMSMembers is the runtime-only overlay: known MACs mapped to selected
+	// membership. An explicit client mode or target takes precedence; identity
+	// rows (name and/or pinned address) follow the overlay.
+	NDMSMembers map[string]bool
 	// RuleSetDir holds local rule-set files referenced by the generated configuration.
 	RuleSetDir string
 }
@@ -81,6 +86,13 @@ type policy struct {
 	source netip.Prefix
 	mode   model.Mode
 	target string
+}
+
+// excludedPolicy is a deferred Off policy; a pinned address is global rather
+// than tied to the client's observed ingress.
+type excludedPolicy struct {
+	policy
+	pinned bool
 }
 
 // Compile builds runtime artifacts from a configuration that has passed Validate.
@@ -182,10 +194,14 @@ func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 		allowedIngress[name] = true
 	}
 	var owners map[netip.Addr]string
-	if multiLAN && len(c.Clients) != 0 {
+	if multiLAN && (len(c.Clients) != 0 || len(in.NDMSMembers) != 0) {
 		owners = devices.IPv4Owners(in.Neighbors)
 	}
-	for _, cl := range c.Clients {
+	// Off addresses are excluded only after every active source is known: the
+	// first matching network may be Off while another subnet or client still
+	// intercepts the same address.
+	var excluded []excludedPolicy
+	for cl := range routingClients(in) {
 		var ip netip.Addr
 		var bindings []devices.ARPBinding
 		if cl.IP != "" {
@@ -243,10 +259,7 @@ func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 		}
 		pol := policy{netip.PrefixFrom(ip, ip.BitLen()), mode, target}
 		if mode == model.ModeOff {
-			if network != nil && network.mode != model.ModeOff {
-				plan.Excluded = append(plan.Excluded, ip)
-				clients = append(clients, pol)
-			}
+			excluded = append(excluded, excludedPolicy{pol, cl.IP != ""})
 			continue
 		}
 		clients = append(clients, pol)
@@ -271,14 +284,96 @@ func policies(in Input, plan *netfilter.Plan) (clients, networks []policy) {
 			plan.Sources = append(plan.Sources, p.source)
 		}
 	}
-	// The kernel matches the union of participating sources. Learned
-	// positives are suppressed on duplicate addresses, so only global
+	// The kernel matches the union of participating sources. An Off client must
+	// be excluded from every active source, not just the first matching network
+	// or the network selected for its address. A pinned Off address is global,
+	// so a learned host active at the same address is excluded even when no
+	// participating subnet covers it.
+	for _, off := range excluded {
+		addr := off.source.Addr()
+		if slices.ContainsFunc(plan.Sources, func(source netip.Prefix) bool { return source.Contains(addr) }) ||
+			(off.pinned && slices.ContainsFunc(plan.SourcesIngress, func(source netfilter.IngressSource) bool { return source.IP == addr })) {
+			plan.Excluded = append(plan.Excluded, addr)
+			clients = append(clients, off.policy)
+		}
+	}
+	// Learned positives are suppressed on duplicate addresses, so only global
 	// sources can overlap a learned Off client.
 	plan.ExcludedIngress = slices.DeleteFunc(plan.ExcludedIngress, func(source netfilter.IngressSource) bool {
 		return !allowedIngress[source.Interface] ||
 			!slices.ContainsFunc(plan.Sources, func(p netip.Prefix) bool { return p.Contains(source.IP) })
 	})
 	return clients, networks
+}
+
+// routingClients streams the two sources through the same address rules
+// without modifying or copying the persisted client list.
+func routingClients(in Input) iter.Seq[model.Client] {
+	// Without an accepted overlay every persisted row is authoritative, so
+	// stream it unchanged without per-MAC parsing or bookkeeping.
+	if len(in.NDMSMembers) == 0 {
+		return slices.Values(in.Config.Clients)
+	}
+	return func(yield func(model.Client) bool) {
+		// Only an explicit mode or target is a manual routing override. An
+		// identity-only row (name and/or pinned address) keeps its settings but
+		// yields routing to the NDMS overlay when the overlay knows the MAC.
+		var override, identity map[string]bool
+		if len(in.Config.Clients) != 0 {
+			override = make(map[string]bool, len(in.Config.Clients))
+			identity = make(map[string]bool, len(in.Config.Clients))
+		}
+		for _, cl := range in.Config.Clients {
+			key := ""
+			if mac, err := net.ParseMAC(cl.MAC); err == nil {
+				key = mac.String()
+			}
+			if cl.Mode != model.ModeInherit || cl.Target != "" {
+				if override != nil && key != "" {
+					override[key] = true
+				}
+			} else {
+				if identity != nil && key != "" {
+					identity[key] = true
+				}
+				if known, ok := in.NDMSMembers[key]; ok && key != "" {
+					cl.Mode = model.ModeOff
+					if known {
+						cl.Mode = model.ModeSplit
+					}
+				}
+			}
+			if !yield(cl) {
+				return
+			}
+		}
+		// NDMS never supplies or pins IPs. Sort only currently bound
+		// overlay MACs so offline hosts do not grow the runtime plan.
+		var bound []string
+		for mac := range in.Neighbors.Unique {
+			if _, known := in.NDMSMembers[mac]; known && !override[mac] && !identity[mac] {
+				bound = append(bound, mac)
+			}
+		}
+		for mac, bindings := range in.Neighbors.Multiple {
+			if _, unique := in.Neighbors.Unique[mac]; unique || len(bindings) == 0 {
+				continue
+			}
+			if _, known := in.NDMSMembers[mac]; known && !override[mac] && !identity[mac] {
+				bound = append(bound, mac)
+			}
+		}
+		slices.Sort(bound)
+		for _, mac := range bound {
+			mode := model.ModeOff
+			if in.NDMSMembers[mac] {
+				mode = model.ModeSplit
+			}
+			if !yield(model.Client{MAC: mac, Mode: mode}) {
+				return
+			}
+		}
+	}
 }
 
 // obj is a JSON-shaped engine configuration node.

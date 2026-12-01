@@ -59,6 +59,7 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 			aliases[key] = value
 			return value
 		}
+		cp.NDMSPolicy = alias("ndms-policy", cp.NDMSPolicy)
 		cp.LAN.Interface = alias("interface", cp.LAN.Interface)
 		cp.LAN.WAN = alias("interface", cp.LAN.WAN)
 		for i, name := range cp.LAN.AdditionalInterfaces {

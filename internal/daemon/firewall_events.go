@@ -5,11 +5,20 @@ import (
 	"time"
 )
 
-// NotifyFirewallChange schedules a check without blocking firmware callbacks.
-// Repeated events coalesce; a change during a repair leaves one pending check.
+// NotifyFirewallChange schedules a check from the Keenetic NDM hook.
 func (d *Daemon) NotifyFirewallChange() {
+	d.notifyFirewallChange("netfilter_hook")
+}
+
+// NotifyFW4Change schedules a check from the native OpenWrt watcher.
+func (d *Daemon) NotifyFW4Change() {
+	d.notifyFirewallChange("fw4_event")
+}
+
+// Repeated events coalesce; a change during a repair leaves one pending check.
+func (d *Daemon) notifyFirewallChange(trigger string) {
 	select {
-	case d.firewallWake <- struct{}{}:
+	case d.firewallWake <- trigger:
 	default:
 	}
 }
@@ -25,17 +34,17 @@ func (d *Daemon) runWatchdog(ctx context.Context) {
 			return
 		case <-tick.C:
 			d.watch(ctx)
-		case <-d.firewallWake:
-			d.checkFirewallEvent(ctx)
+		case trigger := <-d.firewallWake:
+			d.checkFirewallEvent(ctx, trigger)
 		}
 	}
 }
 
-func (d *Daemon) checkFirewallEvent(ctx context.Context) {
+func (d *Daemon) checkFirewallEvent(ctx context.Context, trigger string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if _, ok := d.refreshTopologyLocked(ctx); !ok {
 		return
 	}
-	d.checkFirewall(ctx, "netfilter_hook")
+	d.checkFirewall(ctx, trigger)
 }

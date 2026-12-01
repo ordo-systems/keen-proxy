@@ -149,7 +149,7 @@ func main() {
 	defer hook.Close()
 	// Only the native OpenWrt controller opts in; do not compete with the NDM hook.
 	if hook == nil && os.Getenv("KEENPROXY_FW4_EVENTS") == "1" {
-		closeWatch, err := fw4watch.Start(d.NotifyFirewallChange, log)
+		closeWatch, err := fw4watch.Start(d.NotifyFW4Change, log)
 		if err != nil {
 			log.Warn("firewall4 events unavailable; polling remains active", "err", err)
 		} else {

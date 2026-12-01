@@ -4,7 +4,7 @@ package fw4watch
 import (
 	"errors"
 	"log/slog"
-	"net"
+	"sync/atomic"
 
 	"github.com/mdlayher/netlink"
 	"golang.org/x/sys/unix"
@@ -25,29 +25,39 @@ func Start(notify func(), log *slog.Logger) (func(), error) {
 		return nil, err
 	}
 	done := make(chan struct{})
+	var stopping atomic.Bool
 	go func() {
 		defer close(done)
 		defer conn.Close()
-		for {
-			messages, err := conn.Receive()
-			if err != nil {
-				if !errors.Is(err, net.ErrClosed) {
-					log.Warn("firewall4 event watcher stopped; polling remains active", "err", err)
-				}
-				return
-			}
-			for _, msg := range messages {
-				if isFW4Change(msg) {
-					notify()
-					break
-				}
-			}
+		if err := receiveChanges(conn.Receive, notify); !stopping.Load() {
+			log.Warn("firewall4 event watcher stopped; polling remains active", "err", err)
 		}
 	}()
 	return func() {
+		stopping.Store(true)
 		conn.Close()
 		<-done
 	}, nil
+}
+
+func receiveChanges(receive func() ([]netlink.Message, error), notify func()) error {
+	for {
+		messages, err := receive()
+		if errors.Is(err, unix.ENOBUFS) {
+			// The socket is still usable, but a missed change may need repair.
+			notify()
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, msg := range messages {
+			if isFW4Change(msg) {
+				notify()
+				break
+			}
+		}
+	}
 }
 
 // Table, chain and rule events cover rebuilds that reuse existing chains.

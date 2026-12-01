@@ -8,6 +8,7 @@ const labels: Record<string, string> = {
   'journal.firewallApplyFailed': 'Could not restore interception rules',
   'journal.firewallVerifyFailed': 'Rules failed verification after recovery',
   'journal.firewallHook': 'Netfilter hook',
+  'journal.firewallFw4': 'Firewall4 event',
   'journal.firewallWatchdog': 'Watchdog timer',
   'journal.firewallUnknown': 'Not recorded',
 }
@@ -40,6 +41,9 @@ test('timer and historical entries remain distinguishable, zero duration is vali
   const unknown = firewallJournal(event({ trigger: 'future_source', duration_ms: -1 } as unknown as Partial<FirewallEvent>), t)
   assert.equal(unknown.source, 'Not recorded')
   assert.equal(unknown.summary, old.summary)
+  const fw4 = firewallJournal(event({ trigger: 'fw4_event' }), t)
+  assert.equal(fw4.source, 'Firewall4 event')
+  assert.equal(fw4.summary, 'nat / PREROUTING → KEENPROXY_TCP · Check and recovery: 56 ms')
 })
 
 test('application and verification failures expose their distinct evidence', () => {

@@ -110,4 +110,8 @@ echo 'OpenWrt: saved TPROXY and TPROXY → REDIRECT → TPROXY passed'
 kill "$pid"
 wait "$pid"
 pid=
+if grep -F 'firewall4 event watcher stopped' /tmp/daemon.log; then
+    echo 'FAIL: clean shutdown reported a firewall4 watcher failure' >&2
+    exit 1
+fi
 sh /work/update-guard.sh

@@ -231,7 +231,7 @@ func TestFirewallRecoveryIgnoresShutdown(t *testing.T) {
 				if trigger == "watchdog" {
 					d.watch(ctx)
 				} else {
-					d.checkFirewallEvent(ctx)
+					d.checkFirewallEvent(ctx, trigger)
 				}
 				entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 				if d.restored != 0 || len(entries) != 0 || logs.Len() != 0 {
@@ -333,7 +333,7 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 			} else {
 				// Residual jumps do not prove the pending rules were installed.
 				runner.missing = false
-				d.checkFirewallEvent(ctx)
+				d.checkFirewallEvent(ctx, trigger)
 			}
 			if !d.Status(ctx).Firewall || d.restored != 1 || runner.applyCalls != 4 {
 				t.Fatalf("previous plan did not recover: on=%v restorations=%d applies=%d", d.planOn, d.restored, runner.applyCalls)
@@ -500,7 +500,7 @@ func TestApplyRefreshesNeighborsOnIngressChange(t *testing.T) {
 		d.neighbors.Unique[mac].IP.String() != oldIP {
 		t.Fatal("incomplete rollback did not retain the previous config and snapshot with interception disabled")
 	}
-	d.checkFirewallEvent(ctx)
+	d.checkFirewallEvent(ctx, "netfilter_hook")
 	d.watch(ctx)
 	if runner.applyCalls != 4 || d.planOn {
 		t.Fatalf("attempted to install a plan before restoring dependencies: restores=%d", runner.applyCalls)
@@ -742,7 +742,7 @@ func TestFirewallRecoveryRetriesWhenRulesDisappearDuringVerification(t *testing.
 	runner.dropAfterInsert = true
 	var logs bytes.Buffer
 	d.log = slog.New(slog.NewTextHandler(&logs, nil))
-	d.checkFirewallEvent(context.Background())
+	d.checkFirewallEvent(context.Background(), "netfilter_hook")
 
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 	if runner.applyCalls != 2 || len(entries) != 1 || entries[0].Action != "Interception rules restored" || logs.Len() != 0 {
@@ -755,7 +755,7 @@ func TestFirewallRetryApplyFailureHasNoStaleVerification(t *testing.T) {
 	runner.dropAfterInsert = true
 	runner.applyErrAt = 2
 	runner.applyErr = errors.New("synthetic retry contention")
-	d.checkFirewallEvent(context.Background())
+	d.checkFirewallEvent(context.Background(), "netfilter_hook")
 
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 	if len(entries) != 1 || entries[0].Firewall == nil {

@@ -1,6 +1,9 @@
 package fw4watch
 
 import (
+	"errors"
+	"net"
+	"os"
 	"testing"
 
 	"github.com/mdlayher/netlink"
@@ -41,5 +44,30 @@ func TestFW4ChangesOnly(t *testing.T) {
 				t.Fatal("truncated event woke watchdog")
 			}
 		})
+	}
+}
+
+func TestReceiveChangesContinuesAfterOverflow(t *testing.T) {
+	attrs, err := netlink.MarshalAttributes([]netlink.Attribute{{Type: unix.NFTA_TABLE_NAME, Data: []byte("fw4\x00")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reads, wakes := 0, 0
+	err = receiveChanges(func() ([]netlink.Message, error) {
+		reads++
+		switch reads {
+		case 1:
+			return nil, &os.SyscallError{Syscall: "recvmsg", Err: unix.ENOBUFS}
+		case 2:
+			return []netlink.Message{{
+				Header: netlink.Header{Type: nftablesSubsystem<<8 | unix.NFT_MSG_NEWTABLE},
+				Data:   append([]byte{unix.NFPROTO_INET, 0, 0, 0}, attrs...),
+			}}, nil
+		default:
+			return nil, net.ErrClosed
+		}
+	}, func() { wakes++ })
+	if !errors.Is(err, net.ErrClosed) || wakes != 2 {
+		t.Fatalf("got %d wakes and %v, want one recovery check and one live event before close", wakes, err)
 	}
 }

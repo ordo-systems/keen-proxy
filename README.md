@@ -184,7 +184,7 @@ Run `make integration` separately for real DNS/firewall/tunnel tests in disposab
 - Rule-set file updates are reloaded asynchronously. A written file does not prove immediate packet-level application.
 - WireGuard file import accepts the supported single-peer subset. Unsupported options, commands, and multiple peers are rejected.
 - AWG import accepts standalone Amnezia `vpn://` client exports, not subscription/service activation keys or server provisioning profiles. Profile DNS does not change KeenProxy DNS; application UDP needs TPROXY, and participant UDP/443 remains rejected.
-- Firewall recovery uses a periodic watchdog and, on supported managed Keenetic/Netcraze installations, an NDM callback. It does not guarantee zero packet loss or hardware fast-path acceleration.
+- Firewall recovery uses a periodic watchdog, an NDM callback on compatible Keenetic/Netcraze installations, and read-only firewall4 notifications on managed native OpenWrt. It does not guarantee zero packet loss or hardware fast-path acceleration.
 - Validate full tunneling, kernel features, memory use, and protocol compatibility on the specific router model.
 
 ## Contribute

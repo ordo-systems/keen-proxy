@@ -211,11 +211,79 @@ retry_release_bootstrap() {
     exit 1
 }
 
+# Only use package managers from the validated native OpenWrt root.
+install_openwrt_packages() (
+    if [ -x "$prefix/usr/bin/apk" ]; then
+        manager="$prefix/usr/bin/apk"
+        kind=apk
+    elif [ -x "$prefix/sbin/apk" ]; then
+        manager="$prefix/sbin/apk"
+        kind=apk
+    elif [ -x "$prefix/bin/opkg" ]; then
+        manager="$prefix/bin/opkg"
+        kind=opkg
+    else
+        fail "missing OpenWrt dependencies ($*); no native apk or opkg found"
+    fi
+    # Never resolve an isolated installation's manager to the host via a symlink.
+    if [ "$prefix" != / ]; then
+        path=${manager#"$prefix"/}
+        while [ "$path" != . ]; do
+            [ ! -L "$prefix/$path" ] || fail "unsupported symlink package manager path: $path"
+            case "$path" in */*) path=${path%/*} ;; *) path=. ;; esac
+        done
+    fi
+    missing=
+    for package do
+        if [ "$kind" = apk ]; then
+            "$manager" info -e "$package" >/dev/null 2>&1 && continue
+        else
+            installed=$("$manager" list-installed "$package") || fail 'could not query OpenWrt opkg packages'
+            printf '%s\n' "$installed" | grep -q "^$package - " && continue
+        fi
+        missing="$missing $package"
+    done
+    [ -n "$missing" ] || return 0
+    "$manager" update || fail "could not refresh OpenWrt $kind package indexes"
+    # Package names come only from the fixed lists below.
+    set -- $missing
+    if [ "$kind" = apk ]; then
+        "$manager" add "$@" || fail "could not install OpenWrt packages: $*"
+    else
+        "$manager" install "$@" || fail "could not install OpenWrt packages: $*"
+    fi
+)
+
+native_tproxy_tools_ready() {
+    "$guard4" -t mangle -S >/dev/null 2>&1 &&
+        "$guard4" -t mangle -j TPROXY -h 2>&1 | grep -q -- '--on-port'
+}
+
+ensure_openwrt_firewall_tools() {
+    set --
+    if [ ! -x "$guard4" ] || [ ! -x "$prefix/$firewall_path/iptables-restore" ]; then
+        if [ -x "$guard4" ] && ! "$guard4" --version | grep -q '(nf_tables)'; then
+            fail 'native iptables-restore is missing for the installed backend; repair that backend manually'
+        fi
+        set -- iptables-nft
+    fi
+    if ! "$guard4" -t nat -S >/dev/null 2>&1; then
+        if [ ! -x "$guard4" ] || "$guard4" --version | grep -q '(nf_tables)'; then
+            set -- "$@" kmod-nft-nat
+        fi
+    fi
+    if [ "$planned_udp" = 1 ] && ! native_tproxy_tools_ready; then
+        set -- "$@" iptables-mod-tproxy
+    fi
+    if [ "$#" -ne 0 ]; then install_openwrt_packages "$@"; fi
+    if [ "$planned_udp" = 1 ]; then
+        native_tproxy_tools_ready || fail 'OpenWrt TPROXY tools unavailable; check the firmware and its packet-filter modules'
+    fi
+}
+
 ensure_firewall_tools() {
     if [ "$platform" = openwrt ]; then
-        [ -x "$prefix/$firewall_path/iptables" ] &&
-            [ -x "$prefix/$firewall_path/iptables-restore" ] ||
-            fail 'native iptables tools are missing; install iptables and iptables-mod-nat'
+        ensure_openwrt_firewall_tools
     elif [ ! -x "$prefix/sbin/iptables" ] || [ ! -x "$prefix/sbin/iptables-restore" ]; then
         [ -x "$prefix/bin/opkg" ] || fail 'opkg is required to install iptables'
         "$prefix/bin/opkg" update && "$prefix/bin/opkg" install iptables || fail 'cannot install Entware iptables'

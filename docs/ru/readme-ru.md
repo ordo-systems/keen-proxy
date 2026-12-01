@@ -48,7 +48,7 @@ TCP перехватывается через REDIRECT. В режиме `tproxy`
 - Go **1.27.4** (версия объявлена в `go.mod`; Makefile выбирает её через `GOTOOLCHAIN`).
 - Node.js **22.12+** или другая версия, совместимая с Vite, и npm.
 - Для обязательных проверок памяти и интеграционных тестов: Docker с поддержкой привилегированных контейнеров и минимум 2 CPU у движка, Python 3.12+ и история репозитория.
-- На роутере: Entware или нативный OpenWrt с procd, поддерживаемые возможности ядра и подходящие утилиты iptables.
+- На роутере: Entware или нативный OpenWrt с procd, поддерживаемые возможности ядра и подходящие утилиты iptables. На нативном OpenWrt установщик сам ставит недостающие пользовательские пакеты из настроенных репозиториев.
 
 Из корня репозитория скачайте закреплённые Go-модули. Подмодули Git не нужны:
 
@@ -122,11 +122,13 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 Замените `vX.Y.Z` реальным тегом. Для Entware релиз должен содержать бинарник, `install.sh`, `S99keenproxy` и `SHA256SUMS`. Если файлы ещё публикуются, дождитесь завершения. Проверить или остановить службу можно через `/opt/etc/init.d/S99keenproxy status` или `/opt/etc/init.d/S99keenproxy stop`.
 
-На **нативном OpenWrt без Entware** установите системные зависимости по [инструкции](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#native-openwrt-installation), затем выполните:
+На **нативном OpenWrt без Entware** установите `curl` и сертификаты CA, если их нет, затем выполните:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | KEENPROXY_PLATFORM=openwrt /bin/sh
 ```
+
+Установщик сам ставит недостающие пользовательские пакеты межсетевого экрана из репозиториев прошивки: `iptables-nft`, `iptables-mod-tproxy` — если проверенный план использует UDP TPROXY, а поддержки нет, и `kmod-nft-nat` — если для iptables на nft нет поддержки NAT. Названия соответствуют семейству OpenWrt 24.10/25.12; список пакетов обновляется только при необходимости что-то установить. Существующий backend iptables установщик сохраняет, конфигурацию firewall4 не меняет и Entware не трогает. Пакеты ставятся после проверки плана, до захвата блокировки службы и до её остановки: при ошибке ничего не заменяется. Если позже произойдёт откат, установленные пакеты останутся; при удалении они тоже остаются. Подробнее — в [инструкции по нативной установке](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#native-openwrt-installation).
 
 Выпуск для установки или отката должен содержать `keenproxy.openwrt` с контрольной суммой. Для адреса панели и токена добавьте `-config /etc/keenproxy/config.yaml` к соответствующей команде `keenproxy`: путь по умолчанию у CLI остался путём Entware. Службой управляет `/etc/init.d/keenproxy` (`status`, `start`, `stop`, `restart`). Для удаления замените окончание команды на `/bin/sh -s -- --uninstall`; настройки, токен и параметры обновления сохранятся. Готовая установка Entware на OpenWrt автоматически не переносится.
 

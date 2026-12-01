@@ -190,6 +190,7 @@ func TestSupportFirewallTriggerAndTiming(t *testing.T) {
 	for _, tc := range []struct{ name, metadata, want string }{
 		{"legacy", "", `"outcome":"restored"`},
 		{"hook", `,"trigger":"netfilter_hook","duration_ms":0`, `"trigger":"netfilter_hook"`},
+		{"fw4", `,"trigger":"fw4_event","duration_ms":7`, `"trigger":"fw4_event"`},
 		{"poll", `,"trigger":"watchdog","duration_ms":42`, `"trigger":"watchdog"`},
 		{"unknown", `,"trigger":"private-source","duration_ms":-1`, `"outcome":"restored"`},
 	} {
@@ -214,9 +215,38 @@ func TestSupportFirewallTriggerAndTiming(t *testing.T) {
 			if tc.name == "poll" && !strings.Contains(text, `"duration_ms":42`) {
 				t.Fatalf("duration lost: %s", data)
 			}
+			if tc.name == "fw4" && !strings.Contains(text, `"duration_ms":7`) {
+				t.Fatalf("firewall4 event duration lost: %s", data)
+			}
 			if (tc.name == "legacy" || tc.name == "unknown") && (strings.Contains(text, `"trigger"`) || strings.Contains(text, `"duration_ms"`)) {
 				t.Fatalf("missing/invalid metadata invented: %s", data)
 			}
 		})
+	}
+}
+
+// A native OpenWrt firewall4 event keeps its own trigger in the archive,
+// distinct from the Keenetic NDM hook and the periodic watchdog.
+func TestSupportFirewallSanitizesFw4EventTrigger(t *testing.T) {
+	var entry journal.Entry
+	raw := `{"actor":"watchdog","target":"firewall","firewall":{"trigger":"fw4_event","duration_ms":0,"outcome":"restored","before":{"table":"nat","chain":"PREROUTING","target":"KEENPROXY_TCP","exit_code":1,"reason":"check_failed"}}}`
+	if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+		t.Fatal(err)
+	}
+	got := supportFirewall(entry)
+	if got == nil || got.Trigger != "fw4_event" || got.DurationMS == nil || *got.DurationMS != 0 || got.Before == nil {
+		t.Fatalf("firewall4 event dropped or changed: %+v", got)
+	}
+	data, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"trigger":"fw4_event"`) {
+		t.Fatalf("firewall4 trigger missing from archive: %s", data)
+	}
+
+	entry.Firewall.Trigger = "fw4_watcher"
+	if got := supportFirewall(entry); got == nil || got.Trigger != "" {
+		t.Fatalf("unknown trigger retained: %+v", got)
 	}
 }

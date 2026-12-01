@@ -49,7 +49,7 @@ func TestTopologyReadFailureQueuesSameIngressRollback(t *testing.T) {
 	if reads != 3 || d.rollbackPending == nil || d.planOn || d.planPending || !runner.missing || len(d.Config().DNS.BypassSources) != 0 {
 		t.Fatal("failed rollback read did not retain the previous configuration with its hooks detached")
 	}
-	d.checkFirewallEvent(ctx)
+	d.checkFirewallEvent(ctx, "netfilter_hook")
 	if runner.applyCalls != 2 {
 		t.Fatal("firewall hook retried an unprepared draft")
 	}
@@ -109,7 +109,7 @@ func TestTopologyFailureRetriesUnconfirmedDetach(t *testing.T) {
 		t.Fatal("failed detach hid residual jumps or exposed a stale plan as healthy")
 	}
 	runner.denyDetach = false
-	d.checkFirewallEvent(ctx)
+	d.checkFirewallEvent(ctx, "netfilter_hook")
 	if d.planDetachPending || d.planOn || !d.planPending || !base.missing || runner.applyCalls != 0 {
 		t.Fatal("firewall hook did not finish detaching or reinstalled without fresh topology")
 	}

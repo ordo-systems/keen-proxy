@@ -81,6 +81,9 @@ start_service() {
         -iptables "$keenproxy_root/usr/sbin/iptables" \
         -iptables-restore "$keenproxy_root/usr/sbin/iptables-restore"
     set -- "KEENPROXY_STARTUP_STATE_FILE=$keenproxy_startup_state"
+    if [ -x "$keenproxy_root/sbin/fw4" ]; then
+        set -- "$@" "KEENPROXY_FW4_EVENTS=1"
+    fi
     if [ -r "$keenproxy_root/etc/ssl/certs/ca-certificates.crt" ]; then
         set -- "$@" "SSL_CERT_FILE=$keenproxy_root/etc/ssl/certs/ca-certificates.crt"
     fi

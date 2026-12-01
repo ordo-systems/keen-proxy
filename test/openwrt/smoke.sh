@@ -33,7 +33,7 @@ cleanup() {
     exit "$rc"
 }
 trap cleanup EXIT
-/work/keenproxy -config "$config" -rule-sets /tmp/rules \
+KEENPROXY_FW4_EVENTS=1 /work/keenproxy -config "$config" -rule-sets /tmp/rules -watch 10m \
     -iptables "$(command -v iptables)" -iptables-restore "$(command -v iptables-restore)" >/tmp/daemon.log 2>&1 &
 pid=$!
 
@@ -77,6 +77,20 @@ test ! -e "$marker"
 echo 'PASS: OpenWrt nftables rejects Keenetic firmware autoload enrollment'
 assert_active tproxy
 assert_tproxy_rule
+
+# The namespace is disposable. Mimic fw4 rebuilding its own inet table
+# after an entry jump was lost; the periodic watchdog is set to ten minutes.
+iptables -w -t mangle -D PREROUTING -j KEENPROXY_UDP
+printf 'add table inet fw4\nadd chain inet fw4 recovery_probe\n' | nft -f -
+for i in $(seq 1 10); do
+    if iptables -w -t mangle -C PREROUTING -j KEENPROXY_UDP; then break; fi
+    kill -0 "$pid"
+    sleep 1
+done
+assert_tproxy_rule
+nft delete table inet fw4
+echo 'PASS: fw4 table event restores the jump without a watchdog tick'
+
 sed 's/"mode"[[:space:]]*:[[:space:]]*"tproxy"/"mode":"redirect"/' /tmp/tproxy.json >/tmp/redirect.json
 apply /tmp/redirect.json
 assert_active redirect
@@ -96,4 +110,8 @@ echo 'OpenWrt: saved TPROXY and TPROXY → REDIRECT → TPROXY passed'
 kill "$pid"
 wait "$pid"
 pid=
+if grep -F 'firewall4 event watcher stopped' /tmp/daemon.log; then
+    echo 'FAIL: clean shutdown reported a firewall4 watcher failure' >&2
+    exit 1
+fi
 sh /work/update-guard.sh

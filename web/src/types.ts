@@ -333,7 +333,7 @@ export interface FirewallCheckFailure {
 
 // Evidence for one watchdog repair. A restored outcome includes verification.
 export interface FirewallEvent {
-  trigger?: 'netfilter_hook' | 'watchdog'
+  trigger?: 'netfilter_hook' | 'fw4_event' | 'watchdog'
   // Time spent checking and repairing; absent in historical entries.
   duration_ms?: number
   before: FirewallCheckFailure | null

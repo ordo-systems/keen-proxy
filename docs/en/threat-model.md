@@ -62,7 +62,7 @@ Main data flows:
 
 | ID | Boundary | Entry points | Main controls |
 | --- | --- | --- | --- |
-| TB1 | WAN to router | Router listeners reachable from WAN: ports 8086, 5354, 7901, 7902 | The API rejects peers outside private, loopback, and link-local ranges. Other listeners rely on the firmware firewall (assumption S1). |
+| TB1 | WAN to router | Router listeners reachable from WAN: `api.listen`, `dns.listen`, `intercept.tcp_port`, and `intercept.udp_port` (defaults 8086, 5354, 7901, 7902) | The API rejects peers outside private, loopback, and link-local ranges. Other listeners rely on the firmware firewall (assumption S1). |
 | TB2 | LAN device to data plane | Port 53 redirect, TCP REDIRECT, UDP TPROXY, UDP/443 reject | Matching by ingress interface and source IPv4; validated interface names; typed addresses. |
 | TB3 | LAN browser to management API | `/api/*`, panel | Token or a configured token-exempt network; SameSite=Strict cookie; cross-origin checks on sensitive routes; body size limits. |
 | TB4 | Router to external data sources | Subscriptions, IP databases, filter lists, DoH/DoT upstreams | HTTPS for IP databases and filter lists, size and time limits, field allowlists, a public-address dial guard for subscription fetches (with the exceptions in U4; custom IP database and filter list URLs are not restricted), format checks. |
@@ -72,7 +72,7 @@ Main data flows:
 
 ## Assumptions
 
-- **S1.** The firmware firewall drops unsolicited WAN connections to router services, including KeenProxy ports 8086, 5354, 7901, and 7902, over IPv4 and IPv6. KeenProxy does not add INPUT rules for these ports.
+- **S1.** The firmware firewall drops unsolicited WAN connections to router services, including the KeenProxy listener ports (by default 8086, 5354, 7901, and 7902), over IPv4 and IPv6. KeenProxy does not add INPUT rules for these ports.
 - **S2.** Devices that can reach the router's private addresses are at least partially trusted. Guest networks are isolated from router services by the firmware.
 - **S3.** The GitHub organization, branch rules, release environments, and App installations are protected. These settings live outside the repository.
 - **S4.** The administrator keeps an SSH recovery path, as recommended in SECURITY.md.
@@ -175,7 +175,7 @@ Each entry lists the STRIDE category (Spoofing, Tampering, Repudiation, Informat
 - Prefer the panel token. Configure token-exempt networks only when every device and browser on them is trusted, and open the panel by IP address or a local name.
 - Set `api.token_file` to a file path. If its parent directory already exists, check the directory's ownership and permissions even when the file does not exist yet. When reusing an existing file, also check the file and use a high-entropy secret. KeenProxy does not tighten existing permissions or check the token's strength.
 - Do not use `http://` subscription URLs.
-- Confirm that the firmware firewall blocks WAN access to ports 8086, 5354, 7901, and 7902 over IPv4 and IPv6, and that guest networks cannot reach router services.
+- Confirm that the firmware firewall blocks WAN access over IPv4 and IPv6 to the effective listener ports: `api.listen`, `dns.listen`, `intercept.tcp_port`, and `intercept.udp_port` when TPROXY is enabled (by default 8086, 5354, 7901, and 7902). Also confirm that guest networks cannot reach router services.
 - Disable IPv6 on the LAN, or accept that IPv6 traffic bypasses KeenProxy.
 - Use TPROXY mode when UDP must not leave directly. TPROXY intercepts eligible IPv4 UDP only; split rules or a Direct fallback can still select a direct exit, and a failed TPROXY startup leaves interception inactive. Verify that interception is active, that the relevant clients use a tunnel policy without Direct fallback, and that UDP leaves through the tunnel in an end-to-end check.
 - Treat per-device policies as routing preferences, not access control.

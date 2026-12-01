@@ -232,12 +232,17 @@ install_openwrt_packages() (
             [ ! -L "$prefix/$path" ] || fail "unsupported symlink package manager path: $path"
             case "$path" in */*) path=${path%/*} ;; *) path=. ;; esac
         done
+        if [ "$kind" = opkg ]; then
+            [ -f "$prefix/etc/opkg.conf" ] && [ ! -L "$prefix/etc/opkg.conf" ] ||
+                fail 'isolated OpenWrt opkg needs its own etc/opkg.conf'
+        fi
     fi
     package_command() {
         if [ "$prefix" != / ]; then
             case "$kind" in
                 apk) set -- --root "$prefix" "$@" ;;
-                opkg) set -- --offline-root "$prefix" "$@" ;;
+                # Offline opkg does not load the firmware's main config by default.
+                opkg) set -- --offline-root "$prefix" --conf-file "$prefix/etc/opkg.conf" "$@" ;;
             esac
         fi
         "$manager" "$@"

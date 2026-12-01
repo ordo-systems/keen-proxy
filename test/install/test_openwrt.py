@@ -15,6 +15,7 @@ class NativeFixture(BootstrapFixture):
         (self.prefix / 'etc/init.d/rc.unslung').unlink()
         for directory in ('usr/bin', 'usr/sbin', 'usr/share/keenproxy', 'etc/rc.d'):
             (self.prefix / directory).mkdir(parents=True, exist_ok=True)
+        (self.prefix / 'etc/opkg.conf').write_text('option check_signature\n')
         (self.prefix / 'etc/openwrt_release').write_text("DISTRIB_ID='OpenWrt'\n")
         self.executable(self.prefix / 'sbin/procd', 'exit 0')
         for name in ('iptables', 'iptables-restore', 'ip6tables'):
@@ -584,8 +585,9 @@ class NativeDependenciesTest(NativeFixture):
             f'                    touch "$KEENPROXY_PREFIX/installed-{package}" ;;\n'
             for package, action in packages.items())
         if kind == 'opkg':
-            script = f'''test "$1" = --offline-root && test "$2" = "$KEENPROXY_PREFIX" || exit 99
-shift 2
+            script = f'''test "$1" = --offline-root && test "$2" = "$KEENPROXY_PREFIX" &&
+    test "$3" = --conf-file && test "$4" = "$KEENPROXY_PREFIX/etc/opkg.conf" || exit 99
+shift 4
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
     update) exit 0 ;;
@@ -689,8 +691,9 @@ exit 1''')
         actions = (self.prefix / 'actions').read_bytes()
         self.remove_tools(*self.firewall_tools)
         self.executable(self.prefix / 'bin/opkg', '''
-test "$1" = --offline-root && test "$2" = "$KEENPROXY_PREFIX" || exit 99
-shift 2
+test "$1" = --offline-root && test "$2" = "$KEENPROXY_PREFIX" &&
+    test "$3" = --conf-file && test "$4" = "$KEENPROXY_PREFIX/etc/opkg.conf" || exit 99
+shift 4
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
     update) exit 0 ;;

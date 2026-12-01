@@ -4,6 +4,21 @@
 
 No unreleased product changes are listed here. For upgrade notes and usage details, see the [English release history](docs/en/releases/index.md) or the [Russian release history](docs/ru/releases/index.md).
 
+## [0.14.0](https://github.com/ordo-systems/keen-proxy/compare/v0.13.0...v0.14.0) (2026-12-01)
+
+
+### Features
+
+* **release:** attest build provenance for release payload ([#103](https://github.com/ordo-systems/keen-proxy/issues/103)) ([fcfea69](https://github.com/ordo-systems/keen-proxy/commit/fcfea69a3e60186dc2c279e9b7cb1d291f379de3))
+* **security:** add vulnerability scans, CodeQL, and release SBOM ([#105](https://github.com/ordo-systems/keen-proxy/issues/105)) ([a3c42db](https://github.com/ordo-systems/keen-proxy/commit/a3c42db3ed438c33b7813ff24f4d3167e3fb63b5))
+* sync client participation from Keenetic NDMS policies ([#112](https://github.com/ordo-systems/keen-proxy/issues/112)) ([c170027](https://github.com/ordo-systems/keen-proxy/commit/c17002756e06c42f00c8e0c563f18905bd2d68e7))
+
+
+### Bug Fixes
+
+* **api:** block DNS rebinding and panel access escalation ([#107](https://github.com/ordo-systems/keen-proxy/issues/107)) ([7a4c186](https://github.com/ordo-systems/keen-proxy/commit/7a4c186b009b2f26b9280530768a515bb8480e63))
+* **openwrt:** install missing native firewall dependencies ([#111](https://github.com/ordo-systems/keen-proxy/issues/111)) ([aab1711](https://github.com/ordo-systems/keen-proxy/commit/aab171142ca7d991ed3c19093ce721820d266327))
+
 ## [0.13.0](https://github.com/ordo-systems/keen-proxy/compare/v0.12.2...v0.13.0) (2026-11-30)
 
 

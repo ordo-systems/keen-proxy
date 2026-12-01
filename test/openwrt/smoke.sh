@@ -3,7 +3,7 @@ set -eu
 
 mkdir -p /var/lock
 opkg update
-opkg install iptables-nft iptables-mod-tproxy nftables-nojson curl
+opkg install iptables-nft iptables-mod-tproxy curl
 iptables --version | grep -F '(nf_tables)'
 
 umask 077
@@ -80,9 +80,8 @@ assert_tproxy_rule
 
 # The namespace is disposable. Mimic fw4 rebuilding its own inet table
 # after an entry jump was lost; the periodic watchdog is set to ten minutes.
-nft add table inet fw4
 iptables -w -t mangle -D PREROUTING -j KEENPROXY_UDP
-nft add chain inet fw4 recovery_probe
+printf 'add table inet fw4\nadd chain inet fw4 recovery_probe\n' | nft -f -
 for i in $(seq 1 10); do
     if iptables -w -t mangle -C PREROUTING -j KEENPROXY_UDP; then break; fi
     kill -0 "$pid"

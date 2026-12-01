@@ -328,7 +328,10 @@ type Connection struct {
 	Outbound    map[string]any `yaml:"outbound,omitempty" json:"outbound,omitempty"`
 	Endpoint    map[string]any `yaml:"endpoint,omitempty" json:"endpoint,omitempty"`
 	TrustTunnel *TrustTunnel   `yaml:"trusttunnel,omitempty" json:"trusttunnel,omitempty"`
-	// Detour names the native AmneziaWG connection carrying this VLESS server dial.
+	// Detour names a standalone native WireGuard or AmneziaWG connection that
+	// carries the dial to this connection's peer. Only one typed edge is allowed
+	// per path: the carrier must not have a detour of its own. Fallback is
+	// separate and never redirects this dial when the carrier is disabled or down.
 	Detour string `yaml:"detour,omitempty" json:"detour,omitempty"`
 	// Fallback names another connection or direct. After Failover.DownAfter of
 	// failure, traffic follows this chain to the next available member.
@@ -649,11 +652,17 @@ func (c *Config) Validate() error {
 			case cn.Detour == cn.ID:
 				add("%s: detour: cannot target the connection itself", where)
 			case cn.Detour == TargetDirect || cn.Detour == TargetBlock:
-				add("%s: detour: cannot target %q; use a standalone AmneziaWG connection", where, cn.Detour)
+				add("%s: detour: cannot target %q; use a standalone WireGuard or AmneziaWG connection", where, cn.Detour)
 			case carrier == nil:
 				add("%s: detour: unknown connection %q", where, cn.Detour)
-			case carrier.Type != ConnAmneziaWG || carrier.Subscription != "":
-				add("%s: detour: %q must be a standalone AmneziaWG connection", where, cn.Detour)
+			case carrier.Subscription != "":
+				add("%s: detour: %q must be a standalone WireGuard or AmneziaWG connection", where, cn.Detour)
+			case carrier.Detour != "":
+				// One typed edge per path. Checked even while the carrier is
+				// disabled, so enabling it cannot silently create A via B via C.
+				add("%s: detour: %q must not have a detour of its own; only one typed detour per path is supported", where, cn.Detour)
+			case carrier.Type != ConnWireGuard && carrier.Type != ConnAmneziaWG:
+				add("%s: detour: %q must be a standalone WireGuard or AmneziaWG connection", where, cn.Detour)
 			}
 		}
 		switch {
@@ -820,6 +829,7 @@ func validateConnection(cn *Connection, detourTarget bool, add func(string, ...a
 		add("%s: multiple connection definitions; expected one", where)
 	}
 	var outbound map[string]any
+	var awgEndpoint map[string]any
 	switch cn.Type {
 	case ConnWireGuard:
 		if cn.WireGuard == nil {
@@ -832,8 +842,8 @@ func validateConnection(cn *Connection, detourTarget bool, add func(string, ...a
 			add("%s: missing amneziawg profile", where)
 		} else if endpoint, err := awg.Parse(cn.AmneziaWG); err != nil {
 			add("%s: amneziawg: %v", where, err)
-		} else if detourTarget && !detourIP(endpoint["peers"].([]map[string]any)[0]["address"]) {
-			add("%s: detour: carrier peer Endpoint must be an IP literal", where)
+		} else {
+			awgEndpoint = endpoint
 		}
 	case ConnLink:
 		if cn.Link == "" {
@@ -865,12 +875,85 @@ func validateConnection(cn *Connection, detourTarget bool, add func(string, ...a
 		add("%s: unknown type %q (wireguard, amneziawg, link, singbox)", where, cn.Type)
 	}
 	if cn.Detour != "" {
-		if cn.Subscription != "" || outbound["type"] != "vless" {
-			add("%s: detour: only standalone VLESS links or raw VLESS outbounds are supported", where)
+		validateDetourSource(cn, outbound, awgEndpoint, add)
+	} else if detourTarget {
+		validateDetourCarrier(cn, awgEndpoint, add)
+	}
+}
+
+// detourSourceKinds is the accepted source whitelist: native WireGuard and
+// native AmneziaWG pairs with either native carrier, while VLESS keeps the
+// original link/raw restriction set.
+const detourSourceKinds = "only standalone WireGuard, AmneziaWG, VLESS links or raw VLESS outbounds are supported"
+
+// validateDetourSource accepts the supported typed pairs: a standalone native
+// WireGuard, native AmneziaWG, or VLESS link/raw outbound carried by a
+// standalone native WireGuard or AmneziaWG tunnel. The source peer is dialed
+// inside the carrier, so it must be a literal IP address. A detoured AmneziaWG
+// endpoint must not listen: sing-box rejects detour with a fixed ListenPort.
+// Raw VLESS restrictions keep the legacy AmneziaWG-only contract unchanged.
+func validateDetourSource(cn *Connection, outbound map[string]any, awgEndpoint map[string]any, add func(string, ...any)) {
+	where := fmt.Sprintf("connection %q", cn.ID)
+	if cn.Subscription != "" {
+		add("%s: detour: %s", where, detourSourceKinds)
+		return
+	}
+	switch cn.Type {
+	case ConnWireGuard:
+		if cn.WireGuard != nil && !validDetourWGEndpoint(cn.WireGuard.Peer.Endpoint) {
+			add("%s: detour: WireGuard peer Endpoint must be an IP literal with a port from 1 to 65535", where)
+		}
+	case ConnAmneziaWG:
+		peer := awgPeer(awgEndpoint)
+		if peer == nil {
+			return // the profile parser already reported the failure
+		}
+		if !detourIP(peer["address"]) {
+			add("%s: detour: AmneziaWG peer Endpoint must be an IP literal", where)
+		}
+		if port, _ := awgEndpoint["listen_port"].(uint64); port != 0 {
+			add("%s: detour: AmneziaWG ListenPort must be zero for a detoured tunnel", where)
+		}
+	case ConnLink, ConnSingBox:
+		if outbound["type"] != "vless" {
+			add("%s: detour: %s", where, detourSourceKinds)
 			return
 		}
 		validateDetourOutbound(where, outbound, add)
+	default:
+		add("%s: detour: %s", where, detourSourceKinds)
 	}
+}
+
+// validateDetourCarrier requires a real native WireGuard or AmneziaWG endpoint
+// with a literal peer. Validate rejects every other carrier type and any
+// carrier that already uses a detour, including disabled ones.
+func validateDetourCarrier(cn *Connection, awgEndpoint map[string]any, add func(string, ...any)) {
+	where := fmt.Sprintf("connection %q", cn.ID)
+	switch cn.Type {
+	case ConnWireGuard:
+		if cn.WireGuard != nil && !validDetourWGEndpoint(cn.WireGuard.Peer.Endpoint) {
+			add("%s: detour: carrier peer Endpoint must be an IP literal with a port from 1 to 65535", where)
+		}
+	case ConnAmneziaWG:
+		if peer := awgPeer(awgEndpoint); peer != nil && !detourIP(peer["address"]) {
+			add("%s: detour: carrier peer Endpoint must be an IP literal", where)
+		}
+	}
+}
+
+// awgPeer returns the single parsed AmneziaWG peer, or nil when parsing failed.
+func awgPeer(endpoint map[string]any) map[string]any {
+	peers, _ := endpoint["peers"].([]map[string]any)
+	if len(peers) == 0 {
+		return nil
+	}
+	return peers[0]
+}
+
+func validDetourWGEndpoint(endpoint string) bool {
+	peer, err := netip.ParseAddrPort(endpoint)
+	return err == nil && peer.Addr().Zone() == "" && peer.Port() != 0
 }
 
 func detourIP(host any) bool {
@@ -883,8 +966,8 @@ func validateDetourOutbound(where string, outbound map[string]any, add func(stri
 	if !detourIP(outbound["server"]) {
 		add("%s: detour: VLESS server must be an IP literal", where)
 	}
-	// Only VLESS protocol fields apply when AWG owns the dial, not socket or DNS
-	// options. Keep raw detour settings untouched unless explicitly opting in.
+	// Only VLESS protocol fields apply when a native carrier owns the dial, not
+	// socket or DNS options. Keep raw detour settings untouched unless opting in.
 	for field := range outbound {
 		switch field {
 		case "type", "server", "server_port", "uuid", "flow", "encryption",

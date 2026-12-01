@@ -143,3 +143,7 @@ test ! -e /opt/etc/keenproxy/config.yaml.autoload-guard
 echo 'PASS: Entware without Keenetic firmware rejects autoload enrollment'
 /opt/bin/sh /opt/etc/init.d/S99keenproxy stop
 printf '%s\n' 'PASS: Entware S99keenproxy update and rollback with real IPv4/IPv6 packets'
+
+/work/keenproxy-detour-test -test.list '^TestPlatformNativeDetourTraffic$' | grep -qx TestPlatformNativeDetourTraffic
+KP_PLATFORM_IPTABLES=/opt/sbin/iptables KP_PLATFORM_IPTABLES_RESTORE=/opt/sbin/iptables-restore \
+    /work/keenproxy-detour-test -test.run '^TestPlatformNativeDetourTraffic$' -test.v

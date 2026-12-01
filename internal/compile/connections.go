@@ -30,21 +30,26 @@ type connOut struct {
 // connections assigns stable tags and collects server addresses for interception bypass.
 func connections(c *model.Config) (connOut, error) {
 	out := connOut{hosts: map[string]string{}}
-	var disabledAWG map[string]bool
+	var disabled map[string]bool
 	for i := range c.Connections {
 		cn := &c.Connections[i]
-		if cn.Type == model.ConnAmneziaWG && cn.Disabled {
-			if disabledAWG == nil {
-				disabledAWG = make(map[string]bool)
+		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
+			if disabled == nil {
+				disabled = make(map[string]bool)
 			}
-			disabledAWG[cn.ID] = true
+			disabled[cn.ID] = true
 		}
 	}
 	addServer := func(cn *model.Connection, host string) {
 		if _, seen := out.hosts[cn.ID]; !seen && host != "" {
 			out.hosts[cn.ID] = host
 		}
-		// The nested server is reached inside AWG, not on the WAN.
+		// The nested server is reached inside its carrier, not on the WAN, so it
+		// never adds a destination exemption of its own. Host metadata is still
+		// kept above for country lookup. A WARP-in-WARP peer may share the
+		// carrier's public address: the carrier's own exemption already covers
+		// that literal, so sharing adds no new exposure. An unrelated standalone
+		// profile can still justify its independent exemption for the same IP.
 		if cn.Detour != "" {
 			return
 		}
@@ -55,17 +60,23 @@ func connections(c *model.Config) (connOut, error) {
 			}
 		}
 	}
+	// attachDetour binds a source to the exact carrier tag. A disabled carrier
+	// blocks the edge instead of using the carrier's failover selector, so the
+	// carrier's own fallback can never leak the nested dial onto the WAN.
+	attachDetour := func(cn *model.Connection, o obj) {
+		if cn.Detour == "" {
+			return
+		}
+		tag := cn.Detour
+		if disabled[tag] {
+			tag = model.TargetBlock
+			out.blockedDetour = true
+		}
+		o["detour"] = tag
+	}
 	addOutbound := func(cn *model.Connection, o obj) {
 		o["tag"] = cn.ID
-		if detour := cn.Detour; detour != "" {
-			if disabledAWG[detour] {
-				// A typed carrier has no fallback, even when the same AWG
-				// connection has a fallback for its own routed traffic.
-				detour = model.TargetBlock
-				out.blockedDetour = true
-			}
-			o["detour"] = detour
-		}
+		attachDetour(cn, o)
 		out.outbounds = append(out.outbounds, o)
 		if host, ok := o["server"].(string); ok {
 			addServer(cn, host)
@@ -111,7 +122,9 @@ func connections(c *model.Config) (connOut, error) {
 		}
 		switch cn.Type {
 		case model.ConnWireGuard:
-			out.endpoints = append(out.endpoints, wireGuard(cn))
+			ep := wireGuard(cn)
+			attachDetour(cn, ep)
+			out.endpoints = append(out.endpoints, ep)
 			host, _, _ := net.SplitHostPort(cn.WireGuard.Peer.Endpoint)
 			addServer(cn, host)
 		case model.ConnAmneziaWG:
@@ -120,6 +133,7 @@ func connections(c *model.Config) (connOut, error) {
 				return out, fmt.Errorf("connection %q: amneziawg: %w", cn.ID, err)
 			}
 			e["tag"] = cn.ID
+			attachDetour(cn, e)
 			out.endpoints = append(out.endpoints, e)
 			for _, peer := range e["peers"].([]map[string]any) {
 				addServer(cn, peer["address"].(string))

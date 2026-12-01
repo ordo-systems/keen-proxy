@@ -643,6 +643,13 @@ function carrier(id: string, host = '203.0.113.1'): Connection {
   return { id, name: id, type: 'amneziawg', amneziawg: awgProfile.replace('vpn.example.test', host) }
 }
 
+function wireGuardTunnel(id: string, endpoint = '198.51.100.1:51820'): Connection {
+  return {
+    id, name: id, type: 'wireguard',
+    wireguard: { private_key: 'private-key', address: ['10.2.0.2/32'], peer: { public_key: 'peer-key', endpoint } },
+  }
+}
+
 function detourConfig(...connections: Connection[]): Config {
   return {
     api: { listen: ':8080', token_file: 'panel.token' },
@@ -699,14 +706,72 @@ test('carrier choices only offer native IP tunnels and retain the selected disab
   const retained = { ...carrier('awg'), disabled: true, fallback: 'direct' }
   const list = [
     retained, carrier('ipv6', '[2001:db8::1]'), carrier('self'), carrier('direct'),
+    wireGuardTunnel('wg'), wireGuardTunnel('wg-domain', 'peer.example.test:51820'),
+    wireGuardTunnel('wg-scoped', '[fe80::1%eth0]:51820'), wireGuardTunnel('wg-port', '198.51.100.1:65536'),
     carrier('hostname', 'vpn.example.test'), carrier('unbracketed', '2001:db8::1'), carrier('scoped', '[fe80::1%eth0]'),
     { ...carrier('disabled'), disabled: true }, { ...carrier('member'), subscription: 'feed' },
     { ...carrier('chained'), detour: 'ipv6' }, detouredVLESS,
   ]
-  assert.deepEqual(detourChoices(list, 'self', retained.id).map((c) => c.id), ['awg', 'ipv6'])
-  assert.deepEqual(detourChoices(list, 'self').map((c) => c.id), ['ipv6'])
+  assert.deepEqual(detourChoices(list, 'self', retained.id).map((c) => c.id), ['awg', 'ipv6', 'wg'])
+  assert.deepEqual(detourChoices(list, 'self').map((c) => c.id), ['ipv6', 'wg'])
   assert.equal(connectionDetourError(list, detouredVLESS), undefined)
   assert.equal(connectionDetourError(list, { ...detouredVLESS, detour: 'hostname' }), 'connection_detour_carrier')
+})
+
+test('all supported source and native tunnel carrier pairs allow one typed edge', () => {
+  for (const outer of [carrier('awg'), wireGuardTunnel('wg')]) {
+    const sources = [
+      carrier('inner-awg', '[2001:db8::1]'), wireGuardTunnel('inner-wg'),
+      detouredVLESS, manualConnection({ ...base, server: '2001:db8::1' }),
+    ].map((source) => ({ ...source, detour: outer.id }))
+    const list = [outer, ...sources]
+    for (const source of sources) assert.equal(connectionDetourError(list, source), undefined)
+  }
+  assert.equal(detourSourceError(carrier('hostname', 'peer.example.test')), 'connection_detour_source')
+  assert.equal(detourSourceError(wireGuardTunnel('scoped', '[fe80::1%eth0]:51820')), 'connection_detour_source')
+  const bracketedIPv4 = wireGuardTunnel('bracketed', '[198.51.100.20]:51820')
+  assert.equal(detourSourceError(bracketedIPv4), 'connection_detour_source')
+  assert.deepEqual(detourChoices([bracketedIPv4], 'other'), [])
+  assert.equal(connectionDetourError([bracketedIPv4], { ...detouredVLESS, detour: bracketedIPv4.id }), 'connection_detour_carrier')
+  const inner = carrier('inner')
+  for (const port of [0, 5000]) {
+    const awg = { ...inner, amneziawg: inner.amneziawg!.replace('[Interface]', `[Interface]\r\nListenPort = ${port} # fixed port`) }
+    assert.equal(detourSourceError(awg), port ? 'connection_detour_config' : undefined)
+    assert.deepEqual(detourChoices([awg], 'other'), [awg])
+  }
+})
+
+test('staging rejects a second edge in either direction, including when renaming a disabled carrier', async () => {
+  const outer = wireGuardTunnel('outer')
+  const middle = { ...carrier('middle'), disabled: true }
+  const child = { ...detouredVLESS, detour: middle.id, disabled: true }
+  const config = detourConfig(child, middle, outer)
+  const validate = async () => assert.fail('Invalid chain reached server validation')
+  assert.deepEqual(detourChoices(config.connections!, middle.id), [])
+  await assert.rejects(stageConnectionEdit(config, middle, { ...middle, id: 'renamed', detour: outer.id }, validate, () => true), {
+    message: 'connection_detour_chain',
+  })
+  assert.deepEqual(config.connections, [child, middle, outer])
+  const chained = { ...middle, disabled: false, detour: outer.id }
+  const standalone = { ...child, detour: undefined }
+  const reverse = detourConfig(outer, chained, standalone)
+  assert.deepEqual(detourChoices(reverse.connections!, standalone.id), [outer])
+  await assert.rejects(stageConnectionEdit(reverse, standalone, child, validate, () => true), {
+    message: 'connection_detour_chain',
+  })
+  assert.deepEqual(reverse.connections, [outer, chained, standalone])
+})
+
+test('staging retains a configured disabled WireGuard carrier but forbids selecting it for a new edge', async () => {
+  const outer = { ...wireGuardTunnel('outer'), disabled: true, fallback: 'direct' }
+  const source = { ...detouredVLESS, detour: outer.id }
+  const config = detourConfig(outer, source)
+  await stageConnectionEdit(config, source, { ...source, name: 'Renamed' }, async (candidate) => {
+    assert.equal(candidate.connections![1]!.detour, outer.id)
+  }, () => true)
+  await assert.rejects(stageConnectionEdit(config, null, { ...source, id: 'new' }, async () => {
+    assert.fail('New disabled carrier reached server validation')
+  }, () => true), { message: 'connection_detour_carrier' })
 })
 
 test('reimport preserves the hop and fallback or requires an explicit clear', () => {

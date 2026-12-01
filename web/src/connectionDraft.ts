@@ -1,4 +1,3 @@
-import { serverOf } from './conn.ts'
 import { boundRouterInterface } from './routerInterface.ts'
 import type { Config, Connection, WireGuard } from './types'
 
@@ -358,6 +357,7 @@ export function importConnections(
 const DETOUR_SOURCE = 'connection_detour_source'
 const DETOUR_RAW = 'connection_detour_raw'
 const DETOUR_CARRIER = 'connection_detour_carrier'
+const DETOUR_CHAIN = 'connection_detour_chain'
 const DETOUR_CONFIG = 'connection_detour_config'
 
 // Keep the typed subset aligned with internal/model.validateDetourOutbound.
@@ -390,8 +390,30 @@ function literalEndpointHost(host: string): boolean {
   return literalIP(host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host)
 }
 
+function nativeTunnelIP(connection: Connection): boolean {
+  const endpoint = connection.type === 'wireguard'
+    ? connection.wireguard?.peer?.endpoint
+    : connection.type === 'amneziawg'
+      ? connection.amneziawg?.match(/^[^\S\r\n]*Endpoint[^\S\r\n]*=[^\S\r\n]*([^#\r\n]+)/im)?.[1]?.trim()
+      : undefined
+  if (!endpoint) return false
+  const match = endpoint.match(/^(\[[^\]]+\]|[^:]+):(\d+)$/)
+  if (!match) return false
+  const [, host, port] = match as [string, string, string]
+  if (connection.type === 'wireguard' && host.startsWith('[') && !ipv6(host.slice(1, -1))) return false
+  return literalEndpointHost(host) && Number(port) > 0 && Number(port) <= 65535
+}
+
 export function detourSourceError(connection: Connection): string | undefined {
   if (connection.subscription) return DETOUR_SOURCE
+  if (connection.type === 'wireguard' || connection.type === 'amneziawg') {
+    if (!nativeTunnelIP(connection)) return DETOUR_SOURCE
+    if (connection.type === 'amneziawg' &&
+        Number(connection.amneziawg?.match(/^[^\S\r\n]*ListenPort[^\S\r\n]*=[^\S\r\n]*(\d+)[^\S\r\n]*(?:#.*)?\r?$/im)?.[1] ?? 0) > 0) {
+      return DETOUR_CONFIG
+    }
+    return
+  }
   if (connection.type === 'singbox' && !connection.endpoint && connection.outbound?.type === 'vless') {
     // The engine's JSON decoder also accepts differently cased field names.
     if (Object.keys(connection.outbound).some((key) => key.toLowerCase() === 'detour')) return DETOUR_RAW
@@ -412,25 +434,25 @@ export function detourSourceError(connection: Connection): string | undefined {
 }
 
 function isDetourCarrier(connection: Connection): boolean {
-  if (connection.type !== 'amneziawg' || connection.subscription || connection.detour ||
-      connection.id === 'direct' || connection.id === 'block') return false
-  const { host, port } = serverOf(connection)
-  return (!host.includes(':') || host.startsWith('[')) && literalEndpointHost(host) &&
-    /^\d+$/.test(port) && Number(port) > 0 && Number(port) <= 65535
+  return !connection.subscription && !connection.detour &&
+    connection.id !== 'direct' && connection.id !== 'block' && nativeTunnelIP(connection)
 }
 
 // A disabled tunnel can be kept on a connection already using it, but not newly selected.
 export function detourChoices(connections: readonly Connection[], self: string, retained?: string): Connection[] {
+  if (hasDetourDependents(connections, self)) return []
   return connections.filter((c) => c.id !== self && (!c.disabled || c.id === retained) && isDetourCarrier(c))
 }
 
-// Validate relationships even when a saved VLESS or AWG profile is disabled.
+// Validate typed edges even when either profile is disabled.
 export function connectionDetourError(connections: readonly Connection[], connection: Connection): string | undefined {
   if (!connection.detour) return
+  if (connection.detour === connection.id) return DETOUR_CARRIER
+  const carrier = connections.find((c) => c.id === connection.detour)
+  if (carrier?.detour || hasDetourDependents(connections, connection.id)) return DETOUR_CHAIN
   const source = detourSourceError(connection)
   if (source) return source
-  const carrier = connections.find((c) => c.id === connection.detour)
-  if (!carrier || carrier.id === connection.id || !isDetourCarrier(carrier)) return DETOUR_CARRIER
+  if (!carrier || !isDetourCarrier(carrier)) return DETOUR_CARRIER
 }
 
 export function hasDetourDependents(connections: readonly Connection[], id: string): boolean {
@@ -618,6 +640,7 @@ const connectionErrors: Record<string, string> = {
   [DETOUR_SOURCE]: 'dialog.errDetourSource',
   [DETOUR_RAW]: 'dialog.errDetourRaw',
   [DETOUR_CARRIER]: 'dialog.errDetourCarrier',
+  [DETOUR_CHAIN]: 'dialog.errDetourChain',
   [DETOUR_CONFIG]: 'dialog.errDetourConfig',
   [DETOUR_WRAPPER]: 'dialog.errDetourWrapper',
 }

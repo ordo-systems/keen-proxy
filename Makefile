@@ -160,8 +160,8 @@ integration:
 
 .PHONY: integration-openwrt
 integration-openwrt:
-	sh test/openwrt/run.sh $(GO) build -tags $(TAGS)
+	sh test/openwrt/run.sh "$(TAGS)" $(GO)
 
 .PHONY: integration-entware
 integration-entware:
-	sh test/entware/run.sh $(GO) build -tags $(TAGS)
+	sh test/entware/run.sh "$(TAGS)" $(GO)

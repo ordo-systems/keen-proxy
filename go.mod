@@ -5,8 +5,8 @@ go 1.27.4
 require (
 	github.com/amnezia-vpn/amneziawg-go/v3 v3.1.20260828
 	github.com/fsnotify/fsnotify v1.9.0
-	github.com/mdlayher/netlink v1.11.2
 	github.com/maxmind/mmdbwriter v1.2.0
+	github.com/mdlayher/netlink v1.11.2
 	github.com/miekg/dns v1.1.73
 	github.com/oschwald/maxminddb-golang/v2 v2.9.0
 	github.com/sagernet/sing v0.9.7-0.20261125120655-610c8699131b

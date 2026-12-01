@@ -574,7 +574,7 @@ class NativeDependenciesTest(NativeFixture):
         return (f'cp {shlex.quote(str(source))} {shlex.quote(str(target))} && '
                 f'chmod 755 {shlex.quote(str(target))}')
 
-    def package_manager(self, kind, packages, location=None):
+    def package_manager(self, kind, packages, location=None, *, fail_at=None):
         if location is None:
             location = 'bin/opkg' if kind == 'opkg' else 'usr/bin/apk'
         path = self.prefix / location
@@ -590,11 +590,12 @@ class NativeDependenciesTest(NativeFixture):
 shift 4
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
-    update) exit 0 ;;
+    update) exit {int(fail_at == 'update')} ;;
     list-installed)
         test -f "$KEENPROXY_PREFIX/installed-$2" || exit 0
         printf '%s - 1.0\\n' "$2" ;;
     install)
+        { 'exit 1' if fail_at == 'install' else ':' }
         shift
         for package do
             case "$package" in
@@ -608,10 +609,11 @@ esac'''
 shift 2
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
-    update) exit 0 ;;
+    update) exit {int(fail_at == 'update')} ;;
     info)
         test -f "$KEENPROXY_PREFIX/installed-$3" ;;
     add)
+        { 'exit 1' if fail_at == 'install' else ':' }
         shift
         for package do
             case "$package" in
@@ -690,33 +692,57 @@ exit 1''')
         self.assertEqual(self.install().returncode, 0)
         actions = (self.prefix / 'actions').read_bytes()
         self.remove_tools(*self.firewall_tools)
-        self.executable(self.prefix / 'bin/opkg', '''
-test "$1" = --offline-root && test "$2" = "$KEENPROXY_PREFIX" &&
-    test "$3" = --conf-file && test "$4" = "$KEENPROXY_PREFIX/etc/opkg.conf" || exit 99
-shift 4
-printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
-case "$1" in
-    update) exit 0 ;;
-    list-installed) exit 0 ;;
-    install) exit 1 ;;
-    *) exit 2 ;;
-esac''')
+        first_record = self.release_record.read_bytes()
         self.release('v1.2.4')
 
-        result = self.install('--version', 'v1.2.4', '--expect-current', 'v1.2.3')
+        for kind, install in (('opkg', 'install'), ('apk', 'add')):
+            for stage in ('update', 'install'):
+                with self.subTest(manager=kind, stage=stage):
+                    manager = self.package_manager(kind, {}, fail_at=stage)
+                    log = self.prefix / 'manager.log'
+                    log.unlink(missing_ok=True)
+                    try:
+                        result = self.install('--version', 'v1.2.4', '--expect-current', 'v1.2.3')
+                    finally:
+                        manager.unlink()
+
+                    self.assertNotEqual(result.returncode, 0)
+                    message = ('could not refresh OpenWrt' if stage == 'update'
+                               else 'could not install OpenWrt packages')
+                    self.assertIn(message, result.stderr)
+                    self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+                    self.assertEqual(self.release_record.read_bytes(), first_record)
+                    self.assertTrue((self.prefix / 'enabled').exists())
+                    self.assert_installed(first)
+                    arguments = [args for _, args in self.manager_transactions()]
+                    self.assertIn('update', arguments)
+                    transactions = [args for args in arguments if args.startswith(install + ' ')]
+                    if stage == 'update':
+                        self.assertEqual(transactions, [])
+                    else:
+                        self.assertEqual(len(transactions), 1)
+                        self.assertIn('iptables-nft', transactions[0].split())
+
+    def test_registered_package_with_missing_tool_fails_before_service_actions(self):
+        first = self.release('v1.2.3')
+        self.assertEqual(self.install().returncode, 0)
+        actions = (self.prefix / 'actions').read_bytes()
+        self.remove_tools('iptables-restore')
+        self.executable(self.prefix / 'usr/sbin/iptables', '''
+case "$1" in --version) echo 'iptables v1.8.9 (nf_tables)' ;; esac
+''')
+        (self.prefix / 'installed-iptables-nft').touch()
+        self.package_manager('opkg', {})
+        self.release('v1.2.4')
+
+        result = self.install('--version', 'v1.2.4')
 
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('could not install OpenWrt packages', result.stderr)
+        self.assertIn('iptables tools are missing', result.stderr)
         self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
-        self.assertEqual(self.binary.read_bytes(), first.read_bytes())
-        self.assertTrue((self.prefix / 'running').exists())
-        self.assertTrue((self.prefix / 'enabled').exists())
-        self.assert_clean()
-        arguments = [arguments for _, arguments in self.manager_transactions()]
-        installs = [arguments for arguments in arguments
-                    if arguments.startswith('install ')]
-        self.assertTrue(installs, arguments)
-        self.assertIn('iptables-nft', installs[-1].split())
+        self.assertEqual([args for _, args in self.manager_transactions()],
+                         ['list-installed iptables-nft'])
+        self.assert_installed(first)
 
     def test_nft_backend_without_restore_installs_the_tool_package(self):
         self.executable(self.prefix / 'usr/sbin/iptables', '''

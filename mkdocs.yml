@@ -49,6 +49,9 @@ nav:
   - Browser demo: browser-demo.md
   - Release history:
       - Versions: releases/index.md
+      - "0.14.2": releases/0.14.2.md
+      - "0.14.1": releases/0.14.1.md
+      - "0.14.0": releases/0.14.0.md
       - "0.13.0": releases/0.13.0.md
       - "0.12.2": releases/0.12.2.md
       - "0.12.1": releases/0.12.1.md

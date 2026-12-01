@@ -398,7 +398,7 @@ function failover(saved: Config): Status['failover'] {
 }
 
 // Derive summary counts and health from the synthetic applied configuration.
-function status(saved: Config, started: string): Status {
+function status(saved: Config, started: string): Omit<Status, 'online_devices'> {
   const connections = saved.connections ?? []
   const active = connections.filter(connection => connectionAvailable(connections, connection))
   const subscriptions = Object.fromEntries((saved.subscriptions ?? []).map(s => {
@@ -417,7 +417,7 @@ function status(saved: Config, started: string): Status {
   return {
     started, mode: saved.intercept.mode, sources: 2, connections: saved.connections?.length ?? 0,
     groups: saved.groups?.length ?? 0, entries: (saved.groups ?? []).reduce((n, g) => n + g.entries.length, 0),
-    clients: saved.clients?.length ?? 0, online_devices: 4, dns: saved.dns.listen, firewall: true, restored: 0,
+    clients: saved.clients?.length ?? 0, dns: saved.dns.listen, firewall: true, restored: 0,
     geoip: geoSummary(saved, started), conn_countries: { fi: 'FI', nl: 'NL', de: 'DE' },
     failover: failover(saved),
     health: Object.fromEntries(connections.filter(connection => !connection.disabled).map(connection => {

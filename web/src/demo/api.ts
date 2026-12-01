@@ -128,6 +128,7 @@ export const api = {
     const { current: version } = updates.status()
     return {
       ...demo.status(),
+      online_devices: demoDevices.length,
       build: { version, variant: 'lite', arch: 'arm64', revision: version ? demoRevision(version) : undefined },
     }
   },

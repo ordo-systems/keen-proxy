@@ -39,7 +39,7 @@ Main data flows:
 | --- | --- | --- |
 | A1 | Root control of the router | The daemon, installer, and updates run as root. Compromise gives full control of the router and the ability to intercept LAN traffic. |
 | A2 | Connection secrets | WireGuard and AmneziaWG private keys, proxy links, subscription URLs with access tokens, TrustTunnel credentials. Stored in `config.yaml` (mode 0600). |
-| A3 | Panel token | A secret that grants full API access, including updates; 128-bit when KeenProxy generates it, while an existing non-empty file is used as is, without length or entropy checks. Stored at `api.token_file`; a newly generated file is created with mode 0600 in a 0700 directory, but an existing file and its parent directory keep their permissions. |
+| A3 | Panel token | A secret that grants full API access, including updates; 128-bit when KeenProxy generates it, while an existing non-empty file is used as is, without length or entropy checks. Stored at `api.token_file`; a newly generated file is created with mode 0600 and a missing parent directory with mode 0700; an existing file or parent directory keeps its permissions. |
 | A4 | Routing and blocking policy | Decides which traffic uses a tunnel, goes direct, or is blocked. A wrong decision exposes traffic to the ISP or blocks access. |
 | A5 | LAN privacy | DNS queries, the per-device connection journal (host, destination, client, outbound), and the MAC/IP/name inventory. |
 | A6 | LAN availability | KeenProxy is in the DNS and forwarding path for the whole LAN. |
@@ -135,7 +135,7 @@ Each entry lists the STRIDE category (Spoofing, Tampering, Repudiation, Informat
 | ID | Threat | Existing controls | Residual risk | Rating, status |
 | --- | --- | --- | --- | --- |
 | H1 | Every component runs as root (E) | Validated inputs; no shell; field allowlists for untrusted profiles. | The daemon, engine, API, and parsers share one root process without privilege separation. A parser bug becomes a root compromise. Raw sing-box outbounds written by the administrator are not allowlisted. | Medium; Accepted |
-| H2 | Local file disclosure (I) | Configuration and backup 0600; a newly created token file 0600 in a 0700 directory; update state 0700/0600; journal file 0600; the Entware service sets `umask 077`; the installer refuses symlinked targets. | An existing token file or its parent directory is reused without checking or tightening its mode or ownership. The OpenWrt service sets no umask. Client-class rule sets (client addresses) and IP database sets are written with mode 0644. | Low; Partial |
+| H2 | Local file disclosure (I) | Configuration and backup 0600; a newly created token file 0600, and 0700 for a parent directory that KeenProxy creates; update state 0700/0600; journal file 0600; the Entware service sets `umask 077`; the installer refuses symlinked targets. | An existing token file or its parent directory is reused without checking or tightening its mode or ownership. The OpenWrt service sets no umask. Client-class rule sets (client addresses) and IP database sets are written with mode 0644. | Low; Partial |
 | H3 | Tampered install script (T, E) | The bootstrap runs inside a subshell, so a truncated download does not execute; payload files are checked against `SHA256SUMS`; foreign init scripts are not replaced; locking and rollback. | The documented install command pipes `tools/bootstrap.sh` from the `main` branch into a root shell without pinning it to a release or verifying it. | Medium; Open |
 | H4 | Journal privacy (I) | Journal file 0600; size-bounded rotation; masked export; allowlisted diagnostic ZIP. | Per-device browsing history (host, destination, client, outbound) is kept with size-based retention only. The routes journal cannot be turned off. | Low to medium; Open |
 
@@ -173,7 +173,7 @@ Each entry lists the STRIDE category (Spoofing, Tampering, Repudiation, Informat
 ## Guidance for administrators
 
 - Prefer the panel token. Configure token-exempt networks only when every device and browser on them is trusted, and open the panel by IP address or a local name.
-- Set `api.token_file` to a file path. When reusing an existing file, check the ownership and permissions of both the file and its parent directory, and use a high-entropy secret; KeenProxy does not tighten the permissions or check the token's strength.
+- Set `api.token_file` to a file path. If its parent directory already exists, check the directory's ownership and permissions even when the file does not exist yet. When reusing an existing file, also check the file and use a high-entropy secret. KeenProxy does not tighten existing permissions or check the token's strength.
 - Do not use `http://` subscription URLs.
 - Confirm that the firmware firewall blocks WAN access to ports 8086, 5354, 7901, and 7902 over IPv4 and IPv6, and that guest networks cannot reach router services.
 - Disable IPv6 on the LAN, or accept that IPv6 traffic bypasses KeenProxy.

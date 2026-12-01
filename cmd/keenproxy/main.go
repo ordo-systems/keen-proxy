@@ -20,6 +20,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
+	"github.com/ordo-systems/keen-proxy/internal/fw4watch"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/ndmhook"
@@ -146,6 +147,15 @@ func main() {
 		log.Info("netfilter event hook enabled; polling remains active")
 	}
 	defer hook.Close()
+	// Only the native OpenWrt controller opts in; do not compete with the NDM hook.
+	if hook == nil && os.Getenv("KEENPROXY_FW4_EVENTS") == "1" {
+		closeWatch, err := fw4watch.Start(d.NotifyFirewallChange, log)
+		if err != nil {
+			log.Warn("firewall4 events unavailable; polling remains active", "err", err)
+		} else {
+			defer closeWatch()
+		}
+	}
 	updates := update.NewManaged(*configPath, log)
 	go updates.Run(ctx)
 	// A management API failure must not stop the independent routing daemon.

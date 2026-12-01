@@ -138,7 +138,7 @@ type Daemon struct {
 	geoStore *geoip.Store
 	geoWake  chan struct{}
 	// firewallWake coalesces external checks; the watchdog remains the sole consumer.
-	firewallWake chan struct{}
+	firewallWake chan string
 	// serverHosts maps connection IDs to server hosts from the latest compilation.
 	serverHosts map[string]string
 	journals    journal.Set
@@ -205,7 +205,7 @@ func New(opt Options) *Daemon {
 	d.filters = filterlist.New(filepath.Join(filepath.Dir(opt.RuleSetDir), "filters"), nil)
 	d.geoStore = geoip.NewStore(filepath.Join(filepath.Dir(opt.RuleSetDir), "geoip"))
 	d.geoWake = make(chan struct{}, 1)
-	d.firewallWake = make(chan struct{}, 1)
+	d.firewallWake = make(chan string, 1)
 	d.resetDomainGeneration()
 	d.stats.OnRoute = d.onRoute
 	d.eng.Tracker = d.stats

@@ -275,7 +275,7 @@ func TestTopologyChangeBuildsOnePlanWithARPAndProtection(t *testing.T) {
 	eligible = []string{"br0", "br1"}
 	protected = []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}
 	applies := runner.applyCalls
-	d.checkFirewallEvent(ctx)
+	d.checkFirewallEvent(ctx, "netfilter_hook")
 	if runner.applyCalls != applies+1 {
 		t.Fatalf("topology update installed %d plans, want 1", runner.applyCalls-applies)
 	}
@@ -313,7 +313,7 @@ func TestTopologyUpdateFailureDetachesStaleInterception(t *testing.T) {
 	eligible = []string{"br0", "br1"}
 	runner.applyErr = errors.New("reject unsafe topology update")
 	runner.applyErrAt = runner.applyCalls + 1
-	d.checkFirewallEvent(ctx)
+	d.checkFirewallEvent(ctx, "netfilter_hook")
 	if d.planOn || !d.planPending || d.planDetachPending {
 		t.Fatalf("failed topology update was not confirmed detached: planOn=%t pending=%t detachPending=%t", d.planOn, d.planPending, d.planDetachPending)
 	}
@@ -353,7 +353,7 @@ func TestTopologyRevertWaitsForDependentRepublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	eligible = []string{"br0", "br1"}
-	d.checkFirewallEvent(ctx)
+	d.checkFirewallEvent(ctx, "netfilter_hook")
 	if !d.dependenciesPending || d.planOn || !d.planPending {
 		t.Fatalf("failed publish did not stay detached: dirty=%t planOn=%t pending=%t", d.dependenciesPending, d.planOn, d.planPending)
 	}
@@ -366,7 +366,7 @@ func TestTopologyRevertWaitsForDependentRepublish(t *testing.T) {
 	// The snapshot reverts, but dirty dependencies must block reactivation.
 	eligible = []string{"br0"}
 	applies := runner.applyCalls
-	d.checkFirewallEvent(ctx)
+	d.checkFirewallEvent(ctx, "netfilter_hook")
 	if d.planOn || !d.dependenciesPending || runner.applyCalls != applies {
 		t.Fatalf("reverted snapshot restored jumps with dirty dependencies: planOn=%t dirty=%t applies=%d", d.planOn, d.dependenciesPending, runner.applyCalls-applies)
 	}
@@ -379,7 +379,7 @@ func TestTopologyRevertWaitsForDependentRepublish(t *testing.T) {
 	if err := os.Remove(blocked); err != nil {
 		t.Fatal(err)
 	}
-	d.checkFirewallEvent(ctx)
+	d.checkFirewallEvent(ctx, "netfilter_hook")
 	if d.dependenciesPending || !d.planOn || runner.applyCalls != applies+1 {
 		t.Fatalf("successful republish did not restore interception: dirty=%t planOn=%t applies=%d", d.dependenciesPending, d.planOn, runner.applyCalls-applies)
 	}

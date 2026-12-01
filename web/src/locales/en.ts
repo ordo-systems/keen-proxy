@@ -705,6 +705,7 @@ const en: Messages = {
     firewallApplyFailed: 'Could not restore interception rules',
     firewallVerifyFailed: 'Rules failed verification after recovery',
     firewallHook: 'Netfilter hook',
+    firewallFw4: 'Firewall4 event',
     firewallWatchdog: 'Watchdog timer',
     firewallUnknown: 'Not recorded',
     firewallTrigger: 'Check triggered by',

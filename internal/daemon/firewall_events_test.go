@@ -34,6 +34,16 @@ func eventDaemon(t *testing.T, interval time.Duration) (*Daemon, *watchdogRunner
 }
 
 func TestFirewallEventRecoversBeforePolling(t *testing.T) {
+	t.Run("NDM", func(t *testing.T) {
+		testFirewallEventRecovery(t, (*Daemon).NotifyFirewallChange, "netfilter_hook")
+	})
+	t.Run("firewall4", func(t *testing.T) {
+		testFirewallEventRecovery(t, (*Daemon).NotifyFW4Change, "fw4_event")
+	})
+}
+
+func testFirewallEventRecovery(t *testing.T, notify func(*Daemon), trigger string) {
+	t.Helper()
 	d, _ := eventDaemon(t, time.Hour)
 	var logs bytes.Buffer
 	d.log = slog.New(slog.NewTextHandler(&logs, nil))
@@ -41,14 +51,14 @@ func TestFirewallEventRecoversBeforePolling(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); d.runWatchdog(ctx) }()
 	defer func() { cancel(); <-done }()
-	d.NotifyFirewallChange()
+	notify(d)
 	deadline := time.After(time.Second)
 	for {
 		d.mu.Lock()
 		restored := d.restored
 		d.mu.Unlock()
 		if restored == 1 {
-			assertFirewallTrigger(t, d, "netfilter_hook")
+			assertFirewallTrigger(t, d, trigger)
 			if logs.Len() != 0 {
 				t.Fatalf("event recovery duplicated into system log: %s", logs.String())
 			}
@@ -140,7 +150,7 @@ func TestFirewallEventDoesNotInstallAfterCancellation(t *testing.T) {
 func TestFirewallEventLeavesStoppedInterceptionAlone(t *testing.T) {
 	d, runner := eventDaemon(t, time.Hour)
 	d.planOn = false
-	d.checkFirewallEvent(context.Background())
+	d.checkFirewallEvent(context.Background(), "netfilter_hook")
 	if d.restored != 0 || !runner.missing {
 		t.Fatal("event reinstalled stopped interception")
 	}

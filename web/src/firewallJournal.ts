@@ -17,6 +17,7 @@ export function firewallJournal(event: FirewallEvent, t: Translate, fallbackTitl
   // Journals can contain outcomes written by a newer version.
   const title = Object.hasOwn(titles, event.outcome) ? t(titles[event.outcome]) : fallbackTitle
   const sourceKey = event.trigger === 'netfilter_hook' ? 'journal.firewallHook'
+    : event.trigger === 'fw4_event' ? 'journal.firewallFw4'
     : event.trigger === 'watchdog' ? 'journal.firewallWatchdog' : 'journal.firewallUnknown'
   const source = t(sourceKey)
   const duration = event.duration_ms != null && event.duration_ms >= 0

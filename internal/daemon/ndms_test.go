@@ -157,7 +157,7 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	if err := os.Remove(blocked); err != nil {
 		t.Fatal(err)
 	}
-	d.checkFirewallEvent(ctx)
+	d.checkFirewallEvent(ctx, "netfilter_hook")
 	assertSplit("192.0.2.1")
 	assertArtifacts("192.0.2.2")
 	assertDevice(selectedMAC, "ndms", model.ModeSplit)
@@ -169,7 +169,7 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	if !firewall.missing {
 		t.Fatal("failed NDMS firewall update did not detach the rejected plan")
 	}
-	d.checkFirewallEvent(ctx)
+	d.checkFirewallEvent(ctx, "netfilter_hook")
 	assertSplit("192.0.2.1")
 	assertArtifacts("192.0.2.2")
 

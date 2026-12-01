@@ -704,6 +704,7 @@ const ru = {
     firewallApplyFailed: 'Не удалось восстановить правила перехвата',
     firewallVerifyFailed: 'Правила не прошли проверку после восстановления',
     firewallHook: 'Хук netfilter',
+    firewallFw4: 'Событие fw4',
     firewallWatchdog: 'Сторож · таймер',
     firewallUnknown: 'Не указан',
     firewallTrigger: 'Источник проверки',

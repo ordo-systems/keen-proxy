@@ -17,7 +17,7 @@ func supportFirewall(e journal.Entry) *journal.FirewallEvent {
 		return nil
 	}
 	return &journal.FirewallEvent{
-		Trigger:    known(e.Firewall.Trigger, "netfilter_hook", "watchdog"),
+		Trigger:    known(e.Firewall.Trigger, "netfilter_hook", "fw4_event", "watchdog"),
 		DurationMS: supportFirewallDuration(e.Firewall.DurationMS),
 		Outcome:    outcome,
 		Before:     supportFirewallCheck(e.Firewall.Before),

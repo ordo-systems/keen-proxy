@@ -4,6 +4,13 @@
 
 No unreleased product changes are listed here. For upgrade notes and usage details, see the [English release history](docs/en/releases/index.md) or the [Russian release history](docs/ru/releases/index.md).
 
+## [0.14.4](https://github.com/ordo-systems/keen-proxy/compare/v0.14.3...v0.14.4) (2026-12-02)
+
+
+### Bug Fixes
+
+* **installer:** retry the IPv4 NAT probe on xtables contention ([#124](https://github.com/ordo-systems/keen-proxy/issues/124)) ([d8da31a](https://github.com/ordo-systems/keen-proxy/commit/d8da31a5a3c72040da4074efe8ab250ffb3b44bf))
+
 ## [0.14.3](https://github.com/ordo-systems/keen-proxy/compare/v0.14.2...v0.14.3) (2026-12-02)
 
 

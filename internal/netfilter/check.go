@@ -22,27 +22,27 @@ type CheckFailure struct {
 func (f *Firewall) Check(ctx context.Context, p Plan) *CheckFailure {
 	for _, j := range p.Jumps() {
 		if err := f.Run.Run(ctx, "", f.IPTables, "-w", "-t", j.Table, "-C", j.From, "-j", j.To); err != nil {
-			return failedCheck(ctx, j, err)
+			exitCode, reason := jumpCommandStatus(ctx, err)
+			if reason == "command_failed" && exitCode == 1 {
+				reason = "check_failed"
+			}
+			return &CheckFailure{Table: j.Table, Chain: j.From, Target: j.To, ExitCode: exitCode, Reason: reason, Error: err.Error()}
 		}
 	}
 	return nil
 }
 
-func failedCheck(ctx context.Context, j Jump, err error) *CheckFailure {
-	failure := &CheckFailure{Table: j.Table, Chain: j.From, Target: j.To, ExitCode: -1, Reason: "execution_failed", Error: err.Error()}
+func jumpCommandStatus(ctx context.Context, err error) (exitCode int, reason string) {
+	exitCode, reason = -1, "execution_failed"
 	var exit interface{ ExitCode() int }
 	if errors.As(err, &exit) && exit.ExitCode() >= 0 {
-		failure.ExitCode = exit.ExitCode()
-		failure.Reason = "command_failed"
-		if failure.ExitCode == 1 {
-			failure.Reason = "check_failed"
-		}
+		exitCode, reason = exit.ExitCode(), "command_failed"
 	}
 	switch {
 	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
-		failure.Reason = "timeout"
+		reason = "timeout"
 	case errors.Is(ctx.Err(), context.Canceled), errors.Is(err, context.Canceled):
-		failure.Reason = "canceled"
+		reason = "canceled"
 	}
-	return failure
+	return exitCode, reason
 }

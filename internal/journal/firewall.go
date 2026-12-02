@@ -16,6 +16,7 @@ type FirewallEvent struct {
 	Outcome    string             `json:"outcome"`
 	ApplyError string             `json:"apply_error,omitempty"`
 	Restore    *RestoreDiagnostic `json:"restore,omitempty"`
+	Insert     *FirewallCheck     `json:"insert,omitempty"`
 }
 
 // FirewallApplyDiagnostic keeps the rejected draft separate from rollback.
@@ -36,7 +37,7 @@ type RestoreDiagnostic struct {
 	Target    string `json:"target,omitempty"`
 }
 
-// FirewallCheck is the persisted evidence from the first unsuccessful entry-jump probe.
+// FirewallCheck is the persisted status of a failed entry-jump check or insertion.
 // ExitCode is -1 when the command did not exit normally.
 type FirewallCheck struct {
 	Table    string `json:"table"`

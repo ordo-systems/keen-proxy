@@ -67,10 +67,35 @@ func (f *Firewall) Apply(ctx context.Context, p Plan) error {
 			continue
 		}
 		if err := f.Run.Run(ctx, "", f.IPTables, "-w", "-t", j.Table, "-I", j.From, "1", "-j", j.To); err != nil {
-			return err
+			return describeJumpInsertFailure(ctx, j, err)
 		}
 	}
 	return nil
+}
+
+// MissingJumpTarget identifies the legacy diagnostic for an absent owned chain.
+const MissingJumpTarget = "missing_target"
+
+// JumpInsertFailure describes the failing insertion, not the preceding probe.
+type JumpInsertFailure struct {
+	Jump
+	ExitCode int
+	Reason   string
+	Err      error
+}
+
+func (f *JumpInsertFailure) Error() string { return f.Err.Error() }
+func (f *JumpInsertFailure) Unwrap() error { return f.Err }
+
+func describeJumpInsertFailure(ctx context.Context, j Jump, err error) *JumpInsertFailure {
+	code, reason := jumpCommandStatus(ctx, err)
+	if reason == "command_failed" {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && missingJumpTarget(exit.Stderr, j.To) {
+			reason = MissingJumpTarget
+		}
+	}
+	return &JumpInsertFailure{Jump: j, ExitCode: code, Reason: reason, Err: err}
 }
 
 func restoreRejectsWait(err error) bool {
@@ -115,8 +140,12 @@ func jumpAbsent(err error, j Jump) bool {
 	}
 	return bytes.Contains(exit.Stderr, []byte("Bad rule (does a matching rule exist in that chain?)")) ||
 		bytes.Contains(exit.Stderr, []byte("No chain/target/match by that name.")) ||
-		bytes.Contains(exit.Stderr, []byte("Couldn't load target `"+j.To+"':No such file or directory")) ||
+		missingJumpTarget(exit.Stderr, j.To) ||
 		bytes.Contains(exit.Stderr, []byte("can't initialize iptables table `"+j.Table+"': Table does not exist"))
+}
+
+func missingJumpTarget(stderr []byte, target string) bool {
+	return bytes.Contains(stderr, []byte("Couldn't load target `"+target+"':No such file or directory"))
 }
 
 // Remove detaches jumps before flushing and deleting owned chains so client

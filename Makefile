@@ -156,7 +156,9 @@ integration:
 		iptables iproute2 iputils-ping dnsmasq-base curl dnsutils python3 >/dev/null 2>&1 && \
 		ip netns add policy-route-test && ip -n policy-route-test link set lo up && \
 		ip netns exec policy-route-test /work/keenproxy-daemon-test -test.run "^TestEnrolledTProxyRollbackPreservesExistingPolicyRoute$$" -test.v && \
-		ip netns del policy-route-test && sh /work/test/netns/run.sh'
+		ip netns del policy-route-test && ip netns add firewall-recovery-test && \
+		ip netns exec firewall-recovery-test /work/keenproxy-daemon-test -test.run "^TestFirewallRecoversWhenChainDisappearsBeforeInsert$$" -test.v && \
+		ip netns del firewall-recovery-test && sh /work/test/netns/run.sh'
 
 .PHONY: integration-openwrt
 integration-openwrt:

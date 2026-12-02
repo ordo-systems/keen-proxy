@@ -5,7 +5,7 @@ User-facing changes, compatibility notes, and upgrade guidance by version. Versi
 | Version | Status | Notes |
 | --- | --- | --- |
 | [0.14.3](0.14.3.md) | [GitHub release status](https://github.com/ordo-systems/keen-proxy/releases) | More reliable firewall recovery when an interception chain disappears during repair. |
-| [0.14.2](0.14.2.md) | [GitHub release status](https://github.com/ordo-systems/keen-proxy/releases) | More responsive live journal and one-hop connections through WireGuard or AmneziaWG. |
+| [0.14.2](0.14.2.md) | Released on 2026-12-02 | More responsive live journal and one-hop connections through WireGuard or AmneziaWG. |
 | [0.14.1](0.14.1.md) | Released on 2026-12-01 | Assign selected routing groups to each Keenetic NDMS profile. |
 | [0.14.0](0.14.0.md) | Released on 2026-12-01 | Keenetic NDMS policy sync, stricter panel access, and native OpenWrt firewall setup fixes. |
 | [0.13.0](0.13.0.md) | Released on 2026-11-30 | VLESS through AmneziaWG, bundled preset IP prefixes, cheaper DNS fallback rebuilds, and BusyBox installer compatibility. |

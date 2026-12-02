@@ -153,6 +153,8 @@ Automatic installation is off by default. The panel still checks for releases. E
 
 The published `v0.9.3` and `v0.10.0` panels still use the older installer. If an update fails because forwarding cannot be blocked, follow the [0.10.1 SSH recovery instructions](releases/0.10.1.md#entware-update-recovery) on Keenetic or Netcraze with Entware. On native OpenWrt, use the [separate OpenWrt bootstrap command](#native-openwrt-installation). The bootstrap from the `v0.10.0` tag does not include the fix.
 
+The installer downloads and verifies the release files while the old service is still running. If the IPv4 NAT check encounters a busy `xtables` lock, it retries briefly before switching versions. If the lock stays busy, the update stops without replacing the running installation.
+
 Before stopping the old service, the installer tries to block forwarded IPv4 traffic and, if IPv6 forwarding is enabled, IPv6 traffic. The router remains reachable from the LAN. If a rule cannot be installed (for example, `ip6tables` is missing or the kernel rejects the rule), the installer logs a warning and continues. It keeps any rule it did install. Traffic in an unprotected address family may bypass KeenProxy during the restart. The installer still requires working interception after the restart and rolls back if the new release cannot restore it.
 
 For a strict command-line update, add `--require-guard` to the `main` bootstrap command. When replacing or starting an existing managed installation, this stops the update before stopping the service or replacing files if the IPv4 rule, or the IPv6 rule when forwarding is enabled, cannot be installed. It does not change panel or scheduled updates.

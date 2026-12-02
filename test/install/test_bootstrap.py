@@ -532,6 +532,59 @@ done
         self.assertEqual(self.binary.read_bytes(), first.read_bytes())
         self.assertTrue((self.prefix / 'running').exists())
 
+    def test_entware_update_waits_for_xtables_before_switching(self):
+        first = self.release('v1.2.3', stop='''
+cp "$REQUESTS" "$KEENPROXY_PREFIX/requests-before-stop"
+touch "$KEENPROXY_PREFIX/stopped"
+rm -f "$state"
+''')
+        self.assert_panel_access(self.install())
+        second = self.release('v1.2.4')
+        self.executable(self.prefix / 'sbin/iptables', '''
+if [ "$*" != "-t nat -S" ]; then exit 0; fi
+[ -f "$KEENPROXY_PREFIX/running" ] && [ ! -e "$KEENPROXY_PREFIX/stopped" ] || exit 1
+case "$NAT_PROBE" in
+    missing) echo 'Table does not exist' >&2; exit 3 ;;
+    transient)
+        if [ -e "$KEENPROXY_PREFIX/waited" ]; then
+            echo 'NAT probe warning from iptables' >&2
+            exit 0
+        fi
+        ;;
+esac
+echo 'Another app is currently holding the xtables lock. Perhaps you want to use the -w option?' >&2
+exit 4
+''')
+        self.command('sleep', 'echo "$1" >> "$KEENPROXY_PREFIX/waited"')
+        waited = self.prefix / 'waited'
+        for state, error, delays in (
+            ('busy', 'xtables lock remained busy', ['1', '1', '1']),
+            ('missing', 'IPv4 NAT unavailable', []),
+            ('transient', None, ['1']),
+        ):
+            with self.subTest(state=state):
+                waited.unlink(missing_ok=True)
+                self.env['NAT_PROBE'] = state
+                result = self.install('--version', 'v1.2.4')
+                if error is None:
+                    self.assert_panel_access(result)
+                    self.assertIn('NAT probe warning from iptables', result.stderr)
+                    self.assertEqual(self.binary.read_bytes(), second.read_bytes())
+                    self.assertTrue((self.prefix / 'stopped').exists())
+                    before_stop = (self.prefix / 'requests-before-stop').read_text()
+                    self.assertEqual(self.requests.read_text(), before_stop)
+                    for asset in ('SHA256SUMS', 'keenproxy-linux-arm64', 'S99keenproxy', 'install.sh'):
+                        self.assertIn(f'/releases/download/v1.2.4/{asset}',
+                                      [url.removeprefix('https://github.com/ordo-systems/keen-proxy')
+                                       for url in before_stop.splitlines()])
+                else:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(error, result.stderr)
+                    self.assertFalse((self.prefix / 'stopped').exists())
+                    self.assertEqual(self.binary.read_bytes(), first.read_bytes())
+                self.assertTrue((self.prefix / 'running').exists())
+                self.assertEqual(waited.read_text().splitlines() if waited.exists() else [], delays)
+
     def test_entware_preflight_rejects_changed_staged_binary(self):
         first = self.release('v1.2.3', stop='touch "$KEENPROXY_PREFIX/stopped"; rm -f "$state"')
         self.assert_panel_access(self.install())

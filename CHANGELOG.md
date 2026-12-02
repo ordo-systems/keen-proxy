@@ -4,6 +4,14 @@
 
 No unreleased product changes are listed here. For upgrade notes and usage details, see the [English release history](docs/en/releases/index.md) or the [Russian release history](docs/ru/releases/index.md).
 
+## [0.14.2](https://github.com/ordo-systems/keen-proxy/compare/v0.14.1...v0.14.2) (2026-12-01)
+
+
+### Bug Fixes
+
+* **connections:** support one-hop WireGuard and AmneziaWG detours ([#115](https://github.com/ordo-systems/keen-proxy/issues/115)) ([4823a87](https://github.com/ordo-systems/keen-proxy/commit/4823a87c0c23d9c9f893528faf19c8e0911740fb))
+* **web:** batch live journal rendering ([#117](https://github.com/ordo-systems/keen-proxy/issues/117)) ([a3281bf](https://github.com/ordo-systems/keen-proxy/commit/a3281bf861c13545716d3e873cfbb8e80c404787)), closes [#116](https://github.com/ordo-systems/keen-proxy/issues/116)
+
 ## [0.14.1](https://github.com/ordo-systems/keen-proxy/compare/v0.14.0...v0.14.1) (2026-12-01)
 
 

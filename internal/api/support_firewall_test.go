@@ -80,6 +80,48 @@ func TestSupportBundleFirewallDiagnostics(t *testing.T) {
 	t.Fatal("audit journal missing")
 }
 
+func TestSupportBundleRetainsJumpInsertionFailureWithoutRawEvidence(t *testing.T) {
+	s, d := newServer()
+	j := journal.New(journal.Options{File: t.TempDir() + "/audit.jsonl"})
+	defer j.Close()
+	d.journals[journal.Audit] = j
+	want := journal.FirewallCheck{Table: "filter", Chain: "FORWARD", Target: "KEENPROXY_QUIC", ExitCode: 2, Reason: "missing_target"}
+	local := want
+	local.Error = "private stderr with permission denied"
+	j.Add(journal.Entry{
+		Actor: "watchdog", Action: "Interception rules not restored", Target: "firewall", Result: "error",
+		Firewall: &journal.FirewallEvent{
+			Outcome:    "apply_failed",
+			Before:     &journal.FirewallCheck{Table: "nat", Chain: "PREROUTING", Target: "KEENPROXY_TCP", ExitCode: 1},
+			ApplyError: "private command arguments",
+			Insert:     &local,
+		},
+	})
+	w := do(t, s.Handler(), "GET", bundlePath, "", s.Token, lan)
+	if w.Code != 200 {
+		t.Fatalf("bundle status = %d", w.Code)
+	}
+	z, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := fs.ReadFile(z, "journals/audit.jsonl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte("private")) {
+		t.Fatalf("private insertion evidence leaked: %s", data)
+	}
+	var got journal.Entry
+	if err := json.Unmarshal(data, &got); err != nil {
+		t.Fatal(err)
+	}
+	f := got.Firewall
+	if f == nil || f.Insert == nil || *f.Insert != want || f.Before == nil || f.Before.ExitCode != 1 {
+		t.Fatalf("insertion evidence missing or confused with probe: %s", data)
+	}
+}
+
 func TestSupportBundleRetainsRestoreFailureWithoutRawEvidence(t *testing.T) {
 	s, d := newServer()
 	j := journal.New(journal.Options{File: t.TempDir() + "/audit.jsonl"})
@@ -138,6 +180,7 @@ func TestSupportFirewallRejectsUntrustedMetadata(t *testing.T) {
 		{"unknown chain", `{"actor":"watchdog","target":"firewall","firewall":{"outcome":"restored","before":{"table":"nat","chain":"private","target":"KEENPROXY_TCP"}}}`, true, false},
 		{"unknown target", `{"actor":"watchdog","target":"firewall","firewall":{"outcome":"restored","before":{"table":"nat","chain":"PREROUTING","target":"private"}}}`, true, false},
 		{"wrong combination", `{"actor":"watchdog","target":"firewall","firewall":{"outcome":"restored","before":{"table":"filter","chain":"PREROUTING","target":"KEENPROXY_TCP"}}}`, true, false},
+		{"wrong insert combination", `{"actor":"watchdog","target":"firewall","firewall":{"outcome":"apply_failed","insert":{"table":"nat","chain":"FORWARD","target":"KEENPROXY_QUIC"}}}`, true, false},
 		{"untrusted reason", `{"actor":"watchdog","target":"firewall","firewall":{"outcome":"restored","before":{"table":"nat","chain":"PREROUTING","target":"KEENPROXY_TCP","reason":"private","error":"private","exit_code":999},"apply_error":"private"}}`, true, true},
 		{"negative exit", `{"actor":"watchdog","target":"firewall","firewall":{"outcome":"restored","before":{"table":"nat","chain":"PREROUTING","target":"KEENPROXY_TCP","exit_code":-50}}}`, true, true},
 	} {
@@ -159,6 +202,9 @@ func TestSupportFirewallRejectsUntrustedMetadata(t *testing.T) {
 			}
 			if got.Firewall != nil && (got.Firewall.Before != nil) != tc.wantBefore {
 				t.Fatalf("unexpected check: %s", data)
+			}
+			if got.Firewall != nil && got.Firewall.Insert != nil {
+				t.Fatalf("unexpected insertion: %s", data)
 			}
 			if tc.wantBefore && (got.Firewall.Before.ExitCode != -1 || got.Firewall.Before.Reason != "" || got.Firewall.Before.Error != "") {
 				t.Fatalf("metadata was not sanitized: %s", data)

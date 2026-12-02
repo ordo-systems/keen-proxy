@@ -6,7 +6,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
 
-// supportFirewall retains only known probe metadata. Historical journal
+// supportFirewall retains only known firewall metadata. Historical journal
 // payloads are untrusted, even when they claim to originate from the watchdog.
 func supportFirewall(e journal.Entry) *journal.FirewallEvent {
 	if e.Firewall == nil || e.Actor != "watchdog" || e.Target != "firewall" {
@@ -16,6 +16,13 @@ func supportFirewall(e journal.Entry) *journal.FirewallEvent {
 	if outcome == "" {
 		return nil
 	}
+	var insert *journal.FirewallCheck
+	if outcome == "apply_failed" {
+		insert = supportFirewallCheck(e.Firewall.Insert)
+		if insert != nil {
+			insert.Error = ""
+		}
+	}
 	return &journal.FirewallEvent{
 		Trigger:    known(e.Firewall.Trigger, "netfilter_hook", "fw4_event", "watchdog"),
 		DurationMS: supportFirewallDuration(e.Firewall.DurationMS),
@@ -24,6 +31,7 @@ func supportFirewall(e journal.Entry) *journal.FirewallEvent {
 		After:      supportFirewallCheck(e.Firewall.After),
 		ApplyError: failureClass(e.Firewall.ApplyError),
 		Restore:    supportRestoreDiagnostic(e.Firewall.Restore),
+		Insert:     insert,
 	}
 }
 
@@ -77,7 +85,7 @@ func supportFirewallCheck(check *journal.FirewallCheck) *journal.FirewallCheck {
 			}
 			return &journal.FirewallCheck{
 				Table: jump.Table, Chain: jump.From, Target: jump.To, ExitCode: exitCode,
-				Reason: known(check.Reason, "execution_failed", "command_failed", "check_failed", "timeout", "canceled"),
+				Reason: known(check.Reason, "execution_failed", "command_failed", "check_failed", "timeout", "canceled", netfilter.MissingJumpTarget),
 				Error:  failureClass(check.Error),
 			}
 		}

@@ -83,11 +83,12 @@ func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
 	d.recordFirewallRecovery(event)
 }
 
-// repairFirewall gives a firmware rebuild one bounded retry if rules disappear
-// between installation and verification. The caller records the final outcome.
+// repairFirewall retries once when an owned jump disappears during installation
+// or the subsequent verification fails. The audit describes the final attempt.
 func (d *Daemon) repairFirewall(ctx context.Context, event *journal.FirewallEvent) {
 	d.applyAndVerifyFirewall(ctx, event)
-	if event.Outcome != "verify_failed" || ctx.Err() != nil {
+	targetMissing := event.Insert != nil && event.Insert.Reason == netfilter.MissingJumpTarget
+	if (!targetMissing && event.Outcome != "verify_failed") || ctx.Err() != nil {
 		return
 	}
 	timer := time.NewTimer(firewallVerifyRetryDelay)
@@ -103,10 +104,17 @@ func (d *Daemon) repairFirewall(ctx context.Context, event *journal.FirewallEven
 
 func (d *Daemon) applyAndVerifyFirewall(ctx context.Context, event *journal.FirewallEvent) {
 	// Evidence describes the final attempt, which may fail before verification.
-	event.After = nil
+	event.After, event.Restore, event.Insert, event.ApplyError = nil, nil, nil, ""
 	if err := d.installFirewall(ctx); err != nil {
 		event.Outcome, event.ApplyError = "apply_failed", err.Error()
 		event.Restore = journalRestoreFailure(err)
+		var insert *netfilter.JumpInsertFailure
+		if errors.As(err, &insert) {
+			event.Insert = &journal.FirewallCheck{
+				Table: insert.Table, Chain: insert.From, Target: insert.To,
+				ExitCode: insert.ExitCode, Reason: insert.Reason,
+			}
+		}
 		return
 	}
 	event.After = journalFirewallCheck(d.opt.Firewall.Check(ctx, d.plan))

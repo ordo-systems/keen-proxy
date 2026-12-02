@@ -310,7 +310,22 @@ ensure_firewall_tools() {
         "$prefix/bin/opkg" update && "$prefix/bin/opkg" install iptables || fail 'cannot install Entware iptables'
     fi
     [ -x "$prefix/$firewall_path/iptables" ] && [ -x "$prefix/$firewall_path/iptables-restore" ] || fail 'iptables tools are missing'
-    "$prefix/$firewall_path/iptables" -t nat -S >/dev/null || fail 'IPv4 NAT unavailable; check the firmware Netfilter component'
+    # Retry only lock contention. Older iptables may not accept a timeout for -w.
+    nat_attempts=4
+    while ! nat_error=$(LC_ALL=C "$prefix/$firewall_path/iptables" -t nat -S 2>&1 >/dev/null); do
+        case "$nat_error" in
+            *'Another app is currently holding the xtables lock.'*)
+                nat_attempts=$((nat_attempts - 1))
+                [ "$nat_attempts" -gt 0 ] || fail 'xtables lock remained busy during the IPv4 NAT check; retry the update'
+                sleep 1
+                ;;
+            *)
+                if [ -n "$nat_error" ]; then printf '%s\n' "$nat_error" >&2; fi
+                fail 'IPv4 NAT unavailable; check the firmware Netfilter component'
+                ;;
+        esac
+    done
+    if [ -n "$nat_error" ]; then printf '%s\n' "$nat_error" >&2; fi
 }
 
 lock_service() {

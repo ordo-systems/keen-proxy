@@ -4,6 +4,13 @@
 
 No unreleased product changes are listed here. For upgrade notes and usage details, see the [English release history](docs/en/releases/index.md) or the [Russian release history](docs/ru/releases/index.md).
 
+## [0.14.3](https://github.com/ordo-systems/keen-proxy/compare/v0.14.2...v0.14.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **firewall:** retry recovery when a jump target disappears ([#121](https://github.com/ordo-systems/keen-proxy/issues/121)) ([d748f16](https://github.com/ordo-systems/keen-proxy/commit/d748f16d1bc428e26d801a5994f686f77dd99579)), closes [#120](https://github.com/ordo-systems/keen-proxy/issues/120)
+
 ## [0.14.2](https://github.com/ordo-systems/keen-proxy/compare/v0.14.1...v0.14.2) (2026-12-01)
 
 

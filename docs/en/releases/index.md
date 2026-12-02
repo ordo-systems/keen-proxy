@@ -4,7 +4,7 @@ User-facing changes, compatibility notes, and upgrade guidance by version. Versi
 
 | Version | Status | Notes |
 | --- | --- | --- |
-| [0.14.4](0.14.4.md) | [GitHub release status](https://github.com/ordo-systems/keen-proxy/releases) | The installer retries the IPv4 NAT check when the `xtables` lock is busy. |
+| [0.14.4](0.14.4.md) | Released on 2026-12-02 | The installer retries the IPv4 NAT check when the `xtables` lock is busy. |
 | [0.14.3](0.14.3.md) | Released on 2026-12-02 | More reliable firewall recovery when an interception chain disappears during repair. |
 | [0.14.2](0.14.2.md) | Released on 2026-12-02 | More responsive live journal and one-hop connections through WireGuard or AmneziaWG. |
 | [0.14.1](0.14.1.md) | Released on 2026-12-01 | Assign selected routing groups to each Keenetic NDMS profile. |

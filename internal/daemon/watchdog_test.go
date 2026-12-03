@@ -497,14 +497,12 @@ func TestApplyRefreshesNeighborsOnIngressChange(t *testing.T) {
 	// Reject another draft after its dependencies were installed, then block
 	// restoring the previous client rule-set before its plan can be installed.
 	next.DNS.FirefoxCanary = !cfg.DNS.FirefoxCanary
-	blockedWrite := filepath.Join(d.opt.RuleSetDir, "clients-split.json.tmp")
+	blockedWrite := filepath.Join(d.opt.RuleSetDir, "clients-split.json")
 	runner.applyErrAt = 4
 	runner.onRestore = func(context.Context) {
 		if runner.applyCalls == 4 {
 			check("draft before incomplete rollback", newIP)
-			if err := os.Mkdir(blockedWrite, 0o700); err != nil {
-				t.Fatal(err)
-			}
+			blockRuleSetDestination(t, blockedWrite)
 		}
 	}
 	if err := d.Apply(ctx, next); !errors.Is(err, runner.applyErr) {
@@ -654,15 +652,13 @@ func TestApplyAndWatchdogPreserveAmbiguousOff(t *testing.T) {
 	writeARP(row(staleIP, "lan0"), guest, wan)
 	next = d.Config()
 	next.LAN.AdditionalInterfaces = nil
-	blockedWrite := filepath.Join(d.opt.RuleSetDir, "clients-off.json.tmp")
+	blockedWrite := filepath.Join(d.opt.RuleSetDir, "clients-off.json")
 	runner.applyErr = errors.New("reject draft firewall plan")
 	runner.applyErrAt = runner.applyCalls + 1
 	runner.onRestore = func(context.Context) {
 		if runner.applyCalls == runner.applyErrAt {
 			check("draft before failure", staleIP)
-			if err := os.Mkdir(blockedWrite, 0o700); err != nil {
-				t.Fatal(err)
-			}
+			blockRuleSetDestination(t, blockedWrite)
 		}
 	}
 	if err := d.Apply(ctx, next); !errors.Is(err, runner.applyErr) {
@@ -827,8 +823,11 @@ func TestWatchdogRetriesClientRuleSetWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(d.opt.RuleSetDir, "clients-split.json")
-	blocked := path + ".tmp"
-	if err := os.Mkdir(blocked, 0700); err != nil {
+	// A directory at the destination prevents the atomic publication.
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
 		t.Fatal(err)
 	}
 	const ip = "192.0.2.10"
@@ -841,7 +840,7 @@ func TestWatchdogRetriesClientRuleSetWrite(t *testing.T) {
 	if runner.applyCalls != 0 {
 		t.Fatal("installed firewall before writing client rule-set")
 	}
-	if err := os.Remove(blocked); err != nil {
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
 	d.watch(ctx)

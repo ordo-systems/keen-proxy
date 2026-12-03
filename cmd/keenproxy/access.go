@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 // ifaceLookup returns addresses configured on a local interface. It must not
@@ -41,12 +42,12 @@ func rejectAccessConflict(key, showURL, dryRun, uiDemo bool) error {
 func discloseAccess(w io.Writer, configPath string, key bool) error {
 	cfg, err := configstore.Load(configPath)
 	if err != nil {
-		return err
+		return errors.New("load configuration: " + configstore.DiagnosticReason(err))
 	}
 	if key {
 		return printToken(w, cfg.API.TokenFile)
 	}
-	return printPanelURL(w, cfg.API.Listen, cfg.LAN.Interface, interfaceAddrs)
+	return printPanelURL(w, panelScheme(cfg.API), cfg.API.Listen, cfg.LAN.Interface, interfaceAddrs)
 }
 
 // printToken writes the trimmed token already stored at path.
@@ -64,11 +65,19 @@ func printToken(w io.Writer, path string) error {
 	return err
 }
 
-// printPanelURL writes one http URL for listen. An explicit host is kept as
+// panelScheme treats any TLS setting as a request for HTTPS, never plaintext.
+func panelScheme(cfg model.API) string {
+	if cfg.TLSCertFile != "" || cfg.TLSKeyFile != "" {
+		return "https"
+	}
+	return "http"
+}
+
+// printPanelURL writes the URL for the listener. An explicit host is kept as
 // configured, including bracketed IPv6. A wildcard uses an address configured
 // on iface in the listener's address family and never substitutes 0.0.0.0 or ::.
-func printPanelURL(w io.Writer, listen, iface string, lookup ifaceLookup) error {
-	raw, err := panelURL(listen, iface, lookup)
+func printPanelURL(w io.Writer, scheme, listen, iface string, lookup ifaceLookup) error {
+	raw, err := panelURL(scheme, listen, iface, lookup)
 	if err != nil {
 		return err
 	}
@@ -76,7 +85,7 @@ func printPanelURL(w io.Writer, listen, iface string, lookup ifaceLookup) error 
 	return err
 }
 
-func panelURL(listen, iface string, lookup ifaceLookup) (string, error) {
+func panelURL(scheme, listen, iface string, lookup ifaceLookup) (string, error) {
 	ap, err := netip.ParseAddrPort(listen)
 	if err != nil {
 		return "", fmt.Errorf("api.listen: %w", err)
@@ -85,23 +94,23 @@ func panelURL(listen, iface string, lookup ifaceLookup) (string, error) {
 		return "", errors.New("api.listen: port is 0; bound port is unknown")
 	}
 	if ap.Addr().IsUnspecified() {
-		return wildcardURL(ap, iface, lookup)
+		return wildcardURL(scheme, ap, iface, lookup)
 	}
-	return explicitURL(listen, ap)
+	return explicitURL(scheme, listen, ap)
 }
 
-func explicitURL(listen string, ap netip.AddrPort) (string, error) {
+func explicitURL(scheme, listen string, ap netip.AddrPort) (string, error) {
 	if ap.Addr().Zone() == "" {
-		raw := "http://" + listen
+		raw := scheme + "://" + listen
 		if _, err := url.Parse(raw); err != nil {
 			return "", fmt.Errorf("api.listen: %w", err)
 		}
 		return raw, nil
 	}
-	return formatHostURL(ap.Addr(), ap.Port())
+	return formatHostURL(scheme, ap.Addr(), ap.Port())
 }
 
-func wildcardURL(ap netip.AddrPort, iface string, lookup ifaceLookup) (string, error) {
+func wildcardURL(scheme string, ap netip.AddrPort, iface string, lookup ifaceLookup) (string, error) {
 	if lookup == nil {
 		return "", errors.New("lan interface: address lookup is unavailable")
 	}
@@ -116,7 +125,7 @@ func wildcardURL(ap netip.AddrPort, iface string, lookup ifaceLookup) (string, e
 	if addr.Is6() && addr.IsLinkLocalUnicast() && addr.Zone() == "" {
 		addr = addr.WithZone(iface)
 	}
-	return formatHostURL(addr, ap.Port())
+	return formatHostURL(scheme, addr, ap.Port())
 }
 
 func familyName(v4 bool) string {
@@ -155,9 +164,9 @@ func usablePanelAddr(addr netip.Addr) bool {
 
 // Callers supply a validated address and nonzero port. Keep stdlib URL escaping
 // authoritative, including percent-encoded IPv6 zones.
-func formatHostURL(addr netip.Addr, port uint16) (string, error) {
+func formatHostURL(scheme string, addr netip.Addr, port uint16) (string, error) {
 	host := net.JoinHostPort(addr.String(), strconv.Itoa(int(port)))
-	raw := (&url.URL{Scheme: "http", Host: host}).String()
+	raw := (&url.URL{Scheme: scheme, Host: host}).String()
 	if _, err := url.Parse(raw); err != nil {
 		return "", errors.New("api.listen: cannot format URL")
 	}

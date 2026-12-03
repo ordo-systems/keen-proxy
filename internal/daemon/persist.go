@@ -3,14 +3,17 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"golang.org/x/sys/unix"
 )
 
 func (d *Daemon) persistConfig(cfg *model.Config, recovery bool) error {
@@ -31,19 +34,32 @@ func (d *Daemon) persistConfig(cfg *model.Config, recovery bool) error {
 		}
 		defer unlock()
 	}
-	err = configstore.Save(path, cfg)
+	err = d.saveConfig(path, cfg)
 	d.recordConfigDurability(err)
-	if err == nil {
-		d.migrationPending = false
+	if recovery && errors.Is(err, configstore.ErrDurabilityUncertain) {
+		// The visible root may now be cfg while a blocked startup restores its
+		// previous retained configuration. Saved retry must not activate that
+		// stale snapshot; an explicit Apply re-establishes the saved root.
+		d.recoveryConfigStale = true
 	}
 	return err
 }
 
-// Keep uncertainty until a save or migration confirms a durable root.
+// Keep uncertainty until a save or confirmation establishes a durable root.
 func (d *Daemon) recordConfigDurability(err error) {
 	if err == nil || errors.Is(err, configstore.ErrDurabilityUncertain) {
+		d.migrationPending = false // A managed root is now visible.
 		d.saveDurabilityUncertain = err != nil
 	}
+}
+
+// Seeing a managed root on restart does not prove its rename reached disk.
+// Check it before publishing the startup configuration or its status.
+func (d *Daemon) confirmConfigStorageLocked() error {
+	managed, err := d.confirmManagedConfig(d.opt.ConfigPath)
+	d.migrationPending = err == nil && !managed
+	d.saveDurabilityUncertain = err != nil
+	return err
 }
 
 // lockConfigUpgrade shares the directory lock used by the 0.x bootstrap.
@@ -69,58 +85,65 @@ func (d *Daemon) lockConfigUpgrade() (func(), error) {
 	}, nil
 }
 
-// runConfigMigration reports a legacy root immediately, but never changes it
-// before routing is active or while an old installer could still roll back.
+// runConfigMigration retries storage confirmation even during a management-only
+// startup; only the conversion of a legacy root needs to wait for interception.
 func (d *Daemon) runConfigMigration(ctx context.Context, activated <-chan struct{}) {
-	legacy, err := configstore.Legacy(d.opt.ConfigPath)
-	if !legacy && err == nil {
-		return
-	}
-	d.mu.Lock()
-	d.migrationPending = true
-	d.mu.Unlock()
-	if activated != nil {
-		select {
-		case <-activated:
-		case <-ctx.Done():
-			return
-		}
-	}
 	var lastReason string
 	for {
 		d.mu.Lock()
-		if d.closed || ctx.Err() != nil {
+		if d.closed || ctx.Err() != nil || (!d.migrationPending && !d.saveDurabilityUncertain) {
 			d.mu.Unlock()
 			return
 		}
-		unlock, err := d.lockConfigUpgrade()
-		reason := "could not validate or write the saved configuration"
-		lockHeld := errors.Is(err, os.ErrExist)
-		if err == nil {
-			err = configstore.Migrate(d.opt.ConfigPath)
-			d.recordConfigDurability(err)
-			unlock()
-			if errors.Is(err, configstore.ErrDurabilityUncertain) {
+		confirming := d.saveDurabilityUncertain
+		if !confirming && activated != nil {
+			d.mu.Unlock()
+			select {
+			case <-activated:
+				activated = nil
+				continue
+			case <-ctx.Done():
+				return
+			}
+		}
+		var reason string
+		lockHeld := false
+		if confirming {
+			if err := d.confirmConfigStorageLocked(); err != nil {
 				reason = "could not confirm the configuration write on disk"
 			}
-		} else if lockHeld {
+		} else if unlock, err := d.lockConfigUpgrade(); err == nil {
+			err := configstore.Migrate(d.opt.ConfigPath)
+			unlock()
+			d.recordConfigDurability(err)
+			switch {
+			case err == nil:
+				d.retryPersistLocked()
+			case errors.Is(err, configstore.ErrDurabilityUncertain):
+				reason = "could not confirm the configuration write on disk"
+			default:
+				reason = "could not validate or write the saved configuration"
+			}
+		} else if errors.Is(err, os.ErrExist) {
+			lockHeld = true
 			reason = "keenproxy-install.lock is already held"
 		} else {
 			reason = "could not acquire keenproxy-install.lock"
 		}
-		if err == nil {
-			d.migrationPending = false
-			d.retryPersistLocked()
-		}
 		d.mu.Unlock()
-		if err == nil {
-			d.log.Info("configuration storage migration complete")
-			return
+		if reason == "" {
+			if confirming {
+				d.log.Info("configuration storage check complete")
+			} else {
+				d.log.Info("configuration storage migration complete")
+			}
+			lastReason = ""
+			continue
 		}
 		// The system journal also renders slog attributes as plain text.
 		// Keep parser and filesystem error text out of this background log.
 		if reason != lastReason {
-			d.log.Warn("configuration storage migration pending", "reason", reason)
+			d.log.Warn("configuration storage pending", "reason", reason)
 			lastReason = reason
 		}
 		delay := 30 * time.Second
@@ -137,15 +160,60 @@ func (d *Daemon) runConfigMigration(ctx context.Context, activated <-chan struct
 	}
 }
 
-// writeFile atomically replaces a file through a temporary file and rename.
-// Identical contents are left untouched to avoid unnecessary watcher reloads.
-func writeFile(path string, data []byte, perm os.FileMode) error {
-	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
+// writeFile atomically replaces a direct child in the configured rule-set
+// directory. Identical regular files are left untouched for sing-box watchers.
+func writeFile(dir, name string, data []byte, perm os.FileMode) error {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\\x00") {
+		return fmt.Errorf("rule-set name is not a child filename: %w", os.ErrInvalid)
+	}
+	dirFD, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "open rule-set directory", Path: dir, Err: err}
+	}
+	defer unix.Close(dirFD)
+	if sameFileContentsAt(dirFD, name, data) {
 		return nil
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, perm); err != nil {
-		return err
+
+	tmp := ".rule-set-" + rand.Text()
+	fd, err := unix.Openat(dirFD, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(perm.Perm()))
+	if err == nil {
+		f := os.NewFile(uintptr(fd), tmp)
+		_, err = f.Write(data)
+		err = errors.Join(err, f.Close())
+		if err == nil {
+			err = unix.Renameat(dirFD, tmp, dirFD, name)
+		}
+		if err != nil {
+			unix.Unlinkat(dirFD, tmp, 0)
+		}
 	}
-	return os.Rename(tmp, path)
+	if err != nil {
+		return &os.PathError{Op: "publish rule set", Path: filepath.Join(dir, name), Err: err}
+	}
+	return nil
+}
+
+// sameFileContentsAt compares regular files without following links, blocking
+// on special files, or copying the potentially large rule set into memory.
+func sameFileContentsAt(dirFD int, name string, data []byte) bool {
+	fd, err := unix.Openat(dirFD, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(data)) {
+		return false
+	}
+	var buf [4096]byte
+	for len(data) > 0 {
+		n, err := f.Read(buf[:min(len(data), len(buf))])
+		if err != nil || n == 0 || !bytes.Equal(buf[:n], data[:n]) {
+			return false
+		}
+		data = data[n:]
+	}
+	return true
 }

@@ -69,38 +69,37 @@ func readTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
 	if err != nil {
 		return Topology{}, err
 	}
+	return topologyFromSnapshot(links, routes, addrs, addrErr, lan, scope)
+}
+
+func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error, lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
 	protected, err := protectedPrefixes(links, routes, lan)
 	if err != nil {
 		return Topology{}, err
 	}
-	ingress := ingressSelection(links, routes, addrs, addrErr, lan)
-	scopeIfIndex := 0
-	if scope != nil {
-		if i := slices.Index(ingress.Interfaces, scope.Ingress); i >= 0 {
-			listen, _ := netip.ParseAddrPort(scope.DNSListen)
-			for _, link := range links {
-				if link.Attrs().Name != scope.Ingress {
-					continue
-				}
-				for _, addr := range addrs[link.Attrs().Index] {
-					if ip, ok := netip.AddrFromSlice(addr.IP); ok && ip.Unmap() == listen.Addr() {
-						scopeIfIndex = link.Attrs().Index
-						break
-					}
-				}
-				break
-			}
-			if scopeIfIndex == 0 {
-				ingress.Interfaces = slices.Delete(ingress.Interfaces, i, i+1)
-				ingress.Skipped = append(ingress.Skipped, IngressSkip{Interface: scope.Ingress, Reason: "scoped DNS listen address is not assigned to this interface"})
+	topology := Topology{
+		ProtectedPrefixes: protected,
+		Ingress:           ingressSelection(links, routes, addrs, addrErr, lan),
+	}
+	if scope == nil || !slices.Contains(topology.Ingress.Interfaces, scope.Ingress) {
+		return topology, nil
+	}
+	listen, _ := netip.ParseAddrPort(scope.DNSListen)
+	for _, link := range links {
+		attr := link.Attrs()
+		if attr.Name != scope.Ingress {
+			continue
+		}
+		for _, addr := range addrs[attr.Index] {
+			if ip, ok := netip.AddrFromSlice(addr.IP); ok && ip.Unmap() == listen.Addr() {
+				topology.ScopeIfIndex = attr.Index
+				return topology, nil
 			}
 		}
+		break
 	}
-	return Topology{
-		ProtectedPrefixes: protected,
-		Ingress:           ingress,
-		ScopeIfIndex:      scopeIfIndex,
-	}, nil
+	topology.ScopeUnavailable = fmt.Sprintf("scoped DNS listen address %s is not assigned to ingress %q", listen.Addr(), scope.Ingress)
+	return topology, nil
 }
 
 func isIPv4Default(route netlink.Route) bool {

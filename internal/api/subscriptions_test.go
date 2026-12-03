@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
@@ -49,41 +50,92 @@ func TestSubscriptionPreview(t *testing.T) {
 	}
 }
 
+func TestSubscriptionPreviewLocalDestinationPolicy(t *testing.T) {
+	var calls atomic.Int32
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		_, _ = w.Write([]byte("trojan://pw@b.example:443#B"))
+	}))
+	defer feed.Close()
+
+	s, d := newServer()
+	d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+	h := s.Handler()
+	const path = "/api/subscriptions/preview"
+	body := `{"url":"` + feed.URL + `"}`
+	for _, token := range []string{"", "wrong"} {
+		w := do(t, h, "POST", path, body, token, lan)
+		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "subscription destination is not allowed") {
+			t.Fatalf("trusted LAN without a valid token: %d %s", w.Code, w.Body.String())
+		}
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("local feed received %d calls without token authentication", got)
+	}
+
+	r := httptest.NewRequest("POST", path, strings.NewReader(body))
+	r.Host, r.RemoteAddr = routerHost, lan
+	r.Header.Set("Content-Type", "application/json")
+	r.AddCookie(loginPanelSession(t, h, routerOrigin))
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("trusted LAN with a valid session cookie: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestSubscriptionPreviewInstallationID(t *testing.T) {
-	var received string
+	received := make(chan string, 1)
 	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		received = r.Header.Get("X-Hwid")
+		received <- r.Header.Get("X-Hwid")
 		_, _ = w.Write([]byte("trojan://pw@b.example:443#B"))
 	}))
 	defer feed.Close()
 
 	s, fake := newServer()
+	fake.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	fake.feedDaemon = daemon.New(daemon.Options{ConfigPath: filepath.Join(dir, "config.yaml")})
+	path := filepath.Join(dir, "config.yaml")
+	fake.feedDaemon = daemon.New(daemon.Options{ConfigPath: path})
 	h := s.Handler()
-	preview := func(option string) {
+	const endpoint = "/api/subscriptions/preview"
+	const optIn = `,"send_hwid":true`
+	body := func(option string) string { return `{"url":"` + feed.URL + `"` + option + `}` }
+	w := do(t, h, "POST", endpoint, body(optIn), "", lan)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("tokenless HWID preview: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(path + ".installation-secret"); !os.IsNotExist(err) {
+		t.Fatalf("tokenless preview accessed the identity store: %v", err)
+	}
+	select {
+	case <-received:
+		t.Fatal("tokenless HWID preview contacted the feed")
+	default:
+	}
+
+	preview := func(option string) string {
 		t.Helper()
-		w := do(t, h, "POST", "/api/subscriptions/preview", `{"url":"`+feed.URL+`"`+option+`}`, "secret", lan)
+		w := do(t, h, "POST", endpoint, body(option), "secret", lan)
 		if w.Code != http.StatusOK {
 			t.Fatalf("preview: %d %s", w.Code, w.Body.String())
 		}
-		if received != "" && strings.Contains(w.Body.String(), received) {
+		id := <-received
+		if id != "" && strings.Contains(w.Body.String(), id) {
 			t.Fatal("preview exposed the installation ID")
 		}
+		return id
 	}
-	preview("")
-	if received != "" {
+	if preview("") != "" {
 		t.Fatal("preview sent the installation ID by default")
 	}
-	preview(`,"send_hwid":true`)
-	if received == "" {
+	if preview(optIn) == "" {
 		t.Fatal("opted-in preview did not send the installation ID")
 	}
-	preview(`,"send_hwid":false`)
-	if received != "" {
+	if preview(`,"send_hwid":false`) != "" {
 		t.Fatal("opted-out preview sent the installation ID")
 	}
 }

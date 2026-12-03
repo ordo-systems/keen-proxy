@@ -20,6 +20,7 @@ func (d *Daemon) watch(ctx context.Context) {
 	}
 	d.ndms.observe(snapshot, reason)
 	if d.startupBlocked != nil {
+		_ = d.retryInactiveScopeCleanupLocked(ctx)
 		return // discovery is still useful in management-only mode
 	}
 	if prev := d.rollbackPending; prev != nil {
@@ -31,7 +32,7 @@ func (d *Daemon) watch(ctx context.Context) {
 		// Keep its detached guard alive without depending on an fw4 event.
 		d.ensureDetachedScopeGuard(retryCtx)
 		if err := d.restoreConfigurationLocked(retryCtx, prev); err != nil {
-			d.log.Error("retry previous configuration", "err", err)
+			d.log.Error("retry previous configuration", "reason", configFailureReason(err))
 		}
 		return
 	}

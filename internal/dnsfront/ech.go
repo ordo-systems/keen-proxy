@@ -13,6 +13,9 @@ func stripECH(req, resp *dns.Msg, match func(string) bool) {
 	if resp.Rcode != dns.RcodeSuccess || resp.Truncated {
 		return
 	}
+	if req.AuthenticatedData && resp.AuthenticatedData {
+		return
+	}
 	if opt := req.IsEdns0(); opt != nil && opt.Do() {
 		return
 	}

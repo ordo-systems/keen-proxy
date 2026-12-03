@@ -176,6 +176,9 @@ func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
 			http.Redirect(w, r, "https://mirror.geo.test/db.mmdb", http.StatusFound)
 		case "mirror.geo.test":
 			mirror.Add(1)
+			if r.Header.Get("Referer") != "" {
+				t.Error("GeoIP redirect sent a Referer header through the configured route")
+			}
 			if slow.Load() {
 				w.WriteHeader(http.StatusOK)
 				w.(http.Flusher).Flush()

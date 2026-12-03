@@ -391,7 +391,8 @@ func TestNativeUpdaterLifecyclePersistsJobAndPlatform(t *testing.T) {
 	gate := filepath.Join(m.dir, "proceed")
 	t.Cleanup(func() { _ = os.WriteFile(gate, nil, 0600) })
 	script := []byte(fmt.Sprintf(`
-printf '%%s %%s\n' "$KEENPROXY_PLATFORM" "$KEENPROXY_PREFIX" > '%s'
+printf '%%s %%s\n' "$KEENPROXY_PLATFORM" "$KEENPROXY_PREFIX" > '%s.tmp'
+mv '%s.tmp' '%s'
 printf '%%s\n' "$*" > '%s'
 [ "$*" = '--version v0.4.0 --expect-current v0.3.0 --expect-variant lite' ] || exit 1
 [ ! -e /proc/self/fd/3 ] || exit 1
@@ -400,7 +401,7 @@ for try in 1 2 3 4 5 6 7 8 9 10; do
     sleep 1
 done
 exit 1
-`, seen, argsPath, gate))
+`, seen, seen, seen, argsPath, gate))
 	current := installState{Current: "v0.3.0", Variant: "lite"}
 	target := releaseIdentity{tag: "v0.4.0", variant: "full"}
 	if err := m.startWorker(current, target, script); err != nil {

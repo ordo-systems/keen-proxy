@@ -30,12 +30,13 @@ type Demo struct {
 	cfg         *model.Config
 	started     time.Time
 	journals    journal.Set
-	geoFetched  map[string]bool // databases "downloaded" by a demo update
+	geoFetched  map[string]bool // synthetic remote databases available in this session
 }
 
 // NewDemo seeds in-memory configuration, DNS observations, and synthetic journal activity.
 func NewDemo(cfg *model.Config) *Demo {
 	d := &Demo{domainCache: domaincache.New(time.Now), cfg: cfg, started: time.Now()}
+	_ = d.syncGeoLocked("")
 	demoResolve(d.domainCache, compile.DomainNames(cfg))
 	d.startJournals(demoFirewallJSON)
 	return d
@@ -62,6 +63,7 @@ func (d *Demo) Apply(ctx context.Context, cfg *model.Config) error {
 		return err
 	}
 	d.cfg = cfg
+	_ = d.syncGeoLocked("")
 	demoResolve(d.domainCache, compile.DomainNames(cfg))
 	d.mu.Unlock()
 	d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Apply configuration", Target: "config", Result: "ok", Details: "demo: configuration saved in memory"})
@@ -89,9 +91,12 @@ func (d *Demo) Status(context.Context) daemon.Status {
 	}
 	st.GeoIP = daemon.GeoInfo{}
 	for _, db := range d.cfg.GeoIP.Databases {
-		if db.Enabled && db.IsCategory() {
+		if !db.Enabled || !d.geoPresent(db) {
+			continue
+		}
+		if db.IsCategory() {
 			st.GeoIP.Categories++
-		} else if db.Enabled {
+		} else {
 			st.GeoIP.Active++
 			if b, ok := geoip.FindBuiltin(db.ID); ok && b.Attribution != "" {
 				st.GeoIP.Attributions = append(st.GeoIP.Attributions, daemon.GeoAttribution{Text: b.Attribution, URL: b.AttributionURL})
@@ -101,7 +106,7 @@ func (d *Demo) Status(context.Context) daemon.Status {
 	if st.GeoIP.Active > 0 {
 		st.GeoIP.Loaded, st.GeoIP.Built, st.GeoIP.Type = true, time.Now().Format("2006-01")+"-01", "Synthetic demo"
 	} else {
-		st.GeoIP.Error = "no enabled country databases"
+		st.GeoIP.Error = "no country databases are available"
 	}
 	st.ConnCountries = map[string]string{}
 	st.Health = map[string]daemon.ConnHealth{}
@@ -429,35 +434,59 @@ func demoKind(db model.GeoIPDatabase) string {
 	return geoip.KindCountry
 }
 
-// GeoDatabases reports configured databases as loaded synthetic data.
+// geoPresent reports synthetic availability without requiring a real file or request.
+func (d *Demo) geoPresent(db model.GeoIPDatabase) bool {
+	return db.File != "" || d.geoFetched[db.ID]
+}
+
+// GeoDatabases reports which synthetic data is present and in use.
 func (d *Demo) GeoDatabases() []daemon.GeoDatabaseInfo {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := []daemon.GeoDatabaseInfo{}
 	for _, db := range d.cfg.GeoIP.Databases {
-		info := daemon.GeoDatabaseInfo{ID: db.ID, Name: db.DisplayName(), Builtin: db.IsBuiltin(), Kind: demoKind(db), Enabled: db.Enabled, Local: db.File != "", Loaded: db.Enabled}
-		if db.Enabled || d.geoFetched[db.ID] {
-			info.Present, info.Built, info.Type, info.Version = true, time.Now().Format("2006-01")+"-01", "Synthetic demo", "demo"
-			info.Checked, info.Updated = d.started, d.started
+		present := d.geoPresent(db)
+		info := daemon.GeoDatabaseInfo{ID: db.ID, Name: db.DisplayName(), Builtin: db.IsBuiltin(), Kind: demoKind(db), Enabled: db.Enabled, Local: db.File != "", Loaded: db.Enabled && present, Present: present}
+		if present {
+			info.Built, info.Type, info.Version = d.started.Format("2006-01")+"-01", "Synthetic demo", "demo"
+			if !info.Local {
+				info.Checked, info.Updated = d.started, d.started
+			}
 		}
 		out = append(out, info)
 	}
 	return out
 }
 
-// UpdateGeo marks databases as downloaded without network access.
+// UpdateGeo simulates availability on the applied route without using the network or disk.
 func (d *Demo) UpdateGeo(_ context.Context, id string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.geoFetched == nil {
-		d.geoFetched = map[string]bool{}
-	}
+	return d.syncGeoLocked(id)
+}
+
+// syncGeoLocked makes only reachable remote databases available; local fixtures need no exit.
+func (d *Demo) syncGeoLocked(id string) error {
+	via := d.cfg.GeoIP.DownloadVia
+	checkRoute := via != "" && via != model.TargetDirect
 	for _, db := range d.cfg.GeoIP.Databases {
-		if db.ID == id || id == "" && db.Enabled {
-			d.geoFetched[db.ID] = true
-			if id != "" {
-				return nil
+		if id == "" && !db.Enabled || id != "" && db.ID != id {
+			continue
+		}
+		if db.File == "" {
+			if checkRoute {
+				if issue := demoConnectionIssue(d.cfg, via); issue != "" {
+					return fmt.Errorf("GeoIP download via %q: %s", via, issue)
+				}
+				checkRoute = false
 			}
+			if d.geoFetched == nil {
+				d.geoFetched = map[string]bool{}
+			}
+			d.geoFetched[db.ID] = true
+		}
+		if id != "" {
+			return nil
 		}
 	}
 	if id != "" {
@@ -479,7 +508,7 @@ func (d *Demo) LookupGeo(ip netip.Addr, id string) (daemon.GeoLookup, error) {
 		if db.IsCategory() {
 			r.Country = demoLabel(demoCategories, ip)
 		}
-		if !db.Enabled && !d.geoFetched[db.ID] {
+		if !d.geoPresent(db) {
 			r.Country, r.Error = "", "database not downloaded yet"
 		}
 		switch {

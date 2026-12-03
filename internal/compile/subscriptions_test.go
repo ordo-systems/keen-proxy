@@ -42,12 +42,12 @@ func TestSubscriptionOnlyFullMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := out.RuleSets["clients-full-feed.json"]; !ok {
+	if _, ok := out.RuleSets[FullClientRuleSetFilename("feed")]; !ok {
 		t.Fatal("subscription client class missing")
 	}
-	for name := range out.RuleSets {
-		if name == "clients-full-feed-aaa.json" || name == "clients-full-feed-bbb.json" {
-			t.Errorf("member client class must not exist: %s", name)
+	for _, id := range c.SubscriptionMembers("feed") {
+		if _, ok := out.RuleSets[FullClientRuleSetFilename(id)]; ok {
+			t.Errorf("member client class must not exist: %s", id)
 		}
 	}
 	var doc struct {

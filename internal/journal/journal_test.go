@@ -181,6 +181,26 @@ func TestMasker(t *testing.T) {
 	}
 }
 
+func TestTextExportPreservesRecordBoundaries(t *testing.T) {
+	const secret = "demo\r\nsecret"
+	j := New(Options{})
+	j.Add(Entry{Message: "value=" + secret + "\r\nnext\u2028field\u001b"})
+	j.Add(Entry{Message: "second event"})
+
+	var out bytes.Buffer
+	if err := j.Export(&out, System, time.Time{}, func(line string) string {
+		return strings.ReplaceAll(line, secret, "[redacted]")
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "value=[redacted]") ||
+		!strings.Contains(lines[1], "second event") || strings.ContainsAny(got, "\r\u2028\u001b") {
+		t.Fatalf("unexpected text export: %q", got)
+	}
+}
+
 func TestReadSingBox(t *testing.T) {
 	j := New(Options{Dedup: true})
 	in := "+0300 2026-11-05 23:24:50 WARN [3881452 5.1s] outbound/fi: dial tcp: i/o timeout\n" +

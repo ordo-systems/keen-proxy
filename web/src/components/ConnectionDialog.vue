@@ -174,7 +174,7 @@ async function save() {
       error.value = t('dialog.errDup', { id: conn.id })
       return
     }
-    await stageConnectionEdit(config, edit, conn, api.validateConfig, () =>
+    await stageConnectionEdit(config, edit, conn, store.validateDraftEdit, () =>
       generation === saveGeneration && props.show && props.edit === edit &&
       store.state.config === config && canUseRouterDevice.value &&
       formValues().every((value, i) => value === form[i]),

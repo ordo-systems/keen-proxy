@@ -273,6 +273,7 @@ function removeGroup(g: Group) {
 }
 
 function renameGroup(g: Group) {
+  if (store.groupRenameLocked.value) return
   const name = ref(g.name)
   dialog.create({
     title: t('domains.editGroup'),
@@ -285,7 +286,7 @@ function renameGroup(g: Group) {
     negativeText: t('common.cancel'),
     onPositiveClick: () => {
       if (!name.value.trim()) return false
-      store.renameGroup(g, name.value.trim())
+      return store.renameGroup(g, name.value.trim())
     },
   })
 }
@@ -300,7 +301,7 @@ const nameCell = (g: Group) =>
       title: targetLabel(g.target),
     }),
     h('div', { class: 'gname-text' }, [
-      h(NButton, { text: true, strong: true, onClick: () => renameGroup(g) }, { default: () => g.name }),
+      h(NButton, { text: true, strong: true, disabled: store.groupRenameLocked.value, onClick: () => renameGroup(g) }, { default: () => g.name }),
       scopeBadge(g)
         ? h(RouterLink, { class: 'pill dim', to: scopeSettings }, { default: () => scopeBadge(g) })
         : null,
@@ -713,7 +714,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
                   :refreshing="refreshing.has(g)"
                   @refresh="(names) => refresh(g, names)"
                 />
-                <NButton size="small" @click="renameGroup(g)">{{
+                <NButton size="small" :disabled="store.groupRenameLocked.value" @click="renameGroup(g)">{{
                   t('common.edit')
                 }}</NButton>
                 <NButton size="small" type="error" @click="removeGroup(g)">{{

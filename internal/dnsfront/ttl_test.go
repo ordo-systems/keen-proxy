@@ -155,22 +155,23 @@ func upstreamWithResponse(t *testing.T, build func(*dns.Msg) *dns.Msg) model.Ups
 	h := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
 		_ = w.WriteMsg(build(r))
 	})
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", pc.LocalAddr().String())
+	pc, ln, err := listenDNS("udp", "tcp", "127.0.0.1:0", net.ListenPacket, net.Listen)
 	if err != nil {
 		t.Fatal(err)
 	}
 	udp := &dns.Server{PacketConn: pc, Handler: h}
 	tcp := &dns.Server{Listener: ln, Handler: h}
-	go func() { _ = udp.ActivateAndServe() }()
-	go func() { _ = tcp.ActivateAndServe() }()
-	t.Cleanup(func() {
-		_ = udp.Shutdown()
-		_ = tcp.Shutdown()
-	})
+	if err := activateDNS(udp); err != nil {
+		pc.Close()
+		ln.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = udp.Shutdown() })
+	if err := activateDNS(tcp); err != nil {
+		ln.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tcp.Shutdown() })
 	return model.Upstream{Kind: model.UpstreamUDP, Host: "127.0.0.1", Port: uint16(pc.LocalAddr().(*net.UDPAddr).Port)}
 }
 

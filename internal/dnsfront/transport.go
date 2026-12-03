@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -75,7 +76,7 @@ func (s *Server) exchangeTransport(ctx context.Context, u model.Upstream, req *d
 
 		r, err := http.NewRequestWithContext(ctx, "POST", "https://"+u.Addr()+u.Path, bytes.NewReader(wire))
 		if err != nil {
-			return nil, err
+			return nil, errors.New("invalid DoH request URL")
 		}
 		r.Header.Set("Content-Type", "application/dns-message")
 		r.Header.Set("Accept", "application/dns-message")
@@ -94,6 +95,10 @@ func (s *Server) exchangeTransport(ctx context.Context, u model.Upstream, req *d
 		}
 		res, err := client.Do(r)
 		if err != nil {
+			// The wrapper includes the URL, whose path may identify a private profile.
+			if cause := errors.Unwrap(err); cause != nil {
+				err = cause
+			}
 			return nil, err
 		}
 		defer res.Body.Close()

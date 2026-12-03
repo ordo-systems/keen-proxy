@@ -406,7 +406,7 @@ function report(cause: unknown, fallback = 'ui.invalid') {
   error.value = key === 'duplicate' ? t('ui.duplicate') : t(connectionErrorKey(cause, fallback))
 }
 
-// Validate the candidate in a copied full config without saving or starting the engine.
+// Validate the profile as a draft edit without saving or starting the engine.
 async function build(): Promise<Connection> {
   let candidate: Connection
   if (isRouterInterface.value) {
@@ -440,10 +440,7 @@ async function build(): Promise<Connection> {
   const config = store.state.config
   if (!config) throw new Error(DRAFT_CHANGED)
   const seq = fileSequence
-  const cfg = JSON.parse(JSON.stringify(config))
-  cfg.connections ??= []
-  cfg.connections.push(candidate)
-  await api.validateConfig(cfg)
+  await store.validateDraftEdit({ ...config, connections: [...(config.connections ?? []), candidate] })
   if (!alive) throw new Error(STALE_IMPORT)
   if (seq !== fileSequence || store.state.config !== config) throw new Error(DRAFT_CHANGED)
   if (isRouterInterface.value && (!canUseRouterDevice.value || routerDevice.value !== boundRouterInterface(candidate))) throw new Error(DRAFT_CHANGED)

@@ -5,7 +5,7 @@ import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, group
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
 import { dnsTunnelError, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
 import { isGeoDownloadConnection } from '../geoip.ts'
-import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
+import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
 // Only synthetic examples are bundled; the demo never imports runtime configuration.
 export const catalog: Catalog = {
@@ -124,6 +124,9 @@ function validateIngress({ lan, dns, networks, clients }: Config) {
 
 // This small validation subset protects the demo state; the real daemon is authoritative.
 function validate(config: Config) {
+  if (Boolean(config.api.tls_cert_file) !== Boolean(config.api.tls_key_file)) {
+    throw new Error('api.tls_cert_file and api.tls_key_file must be set together')
+  }
   const ingress = validateIngress(config)
   const connections = config.connections ?? []
   const ids = connections.map(c => c.id)
@@ -219,6 +222,11 @@ function dnsExit(config: Config): string {
   return exit === 'block' ? 'direct' : exit
 }
 
+// Local files are always synthetic fixtures; remote data must be staged in the demo.
+function demoGeoPresent(db: GeoIPDatabase, fetched: ReadonlySet<string>): boolean {
+  return !!db.file || fetched.has(db.id)
+}
+
 // Owns one browser session's synthetic applied state and previous configuration.
 export function createDemo(now: () => number = () => Date.now()) {
   let saved = copy(initial as Config)
@@ -230,6 +238,10 @@ export function createDemo(now: () => number = () => Date.now()) {
     telemetry.sync(saved)
     previous = copy(saved)
     saved = copy(config)
+    if (!saved.api.tls_cert_file) {
+      delete saved.api.tls_cert_file
+      delete saved.api.tls_key_file
+    }
     saved.lan.interface = primary
     saved.dns.listen = listen
     if (!saved.lan.additional_interfaces?.length) delete saved.lan.additional_interfaces
@@ -240,6 +252,7 @@ export function createDemo(now: () => number = () => Date.now()) {
       if (saved.system) delete saved.system.memory_limit_mib
       if (!saved.system || Object.keys(saved.system).length === 0) delete saved.system
     }
+    syncGeo()
     telemetry.applied()
     return copy(saved)
   }
@@ -258,25 +271,42 @@ export function createDemo(now: () => number = () => Date.now()) {
     return dnsExit({ ...saved, dns: config.dns })
   }
 
-  // Databases "downloaded" by a demo update; enabled databases count as present.
+  // Remote databases made available by the synthetic updater in this session.
   const fetched = new Set<string>()
   const kind = (id: string, own?: string) => (catalog.geoip.find(b => b.id === id)?.kind ?? (own === 'category' ? 'category' : 'country'))
   function geoip(): GeoStatus {
     return { demo: true, databases: saved.geoip.databases.map(db => {
-      const present = db.enabled || fetched.has(db.id)
-      return { id: db.id, name: catalog.geoip.find(b => b.id === db.id)?.name ?? (db.name || db.id), builtin: catalog.geoip.some(b => b.id === db.id), kind: kind(db.id, db.kind), enabled: db.enabled, local: !!db.file, loaded: db.enabled, present, built: present ? telemetry.started.slice(0, 10) : undefined, type: present ? 'Synthetic demo' : undefined, checked: present ? telemetry.started : undefined, updated: present ? telemetry.started : undefined }
+      const present = demoGeoPresent(db, fetched)
+      const remote = present && !db.file
+      return { id: db.id, name: catalog.geoip.find(b => b.id === db.id)?.name ?? (db.name || db.id), builtin: catalog.geoip.some(b => b.id === db.id), kind: kind(db.id, db.kind), enabled: db.enabled, local: !!db.file,
+        loaded: db.enabled && present, present, built: present ? telemetry.started.slice(0, 10) : undefined, type: present ? 'Synthetic demo' : undefined,
+        checked: remote ? telemetry.started : undefined, updated: remote ? telemetry.started : undefined }
     }) }
   }
-  function updateGeo(id = ''): GeoStatus {
-    if (id && !saved.geoip.databases.some(db => db.id === id)) throw new Error('Unknown database')
+  // Simulate availability on the applied route without reading files or making requests.
+  function syncGeo(id = ''): string | undefined {
     const via = saved.geoip.download_via
-    const connection = via && via !== 'direct' ? saved.connections?.find(c => c.id === via) : undefined
-    let error: string | undefined
+    let checkRoute = !!via && via !== 'direct'
     for (const db of saved.geoip.databases) {
       if (id ? db.id !== id : !db.enabled) continue
-      if (!db.file && connection?.disabled) error = `GeoIP download connection "${connection.id}" is disabled`
-      else fetched.add(db.id)
+      if (!db.file) {
+        if (checkRoute) {
+          const connections = saved.connections ?? []
+          const connection = connections.find(c => c.id === via)
+          if (!connection || !connectionAvailable(connections, connection)) {
+            const issue = !connection ? 'connection is unavailable' : connection.disabled ? 'connection is disabled' : 'detour carrier is unavailable'
+            return `GeoIP download via "${via}": ${issue}`
+          }
+          checkRoute = false
+        }
+        fetched.add(db.id)
+      }
+      if (id) return
     }
+    if (id) throw new Error('Unknown database')
+  }
+  function updateGeo(id = ''): GeoStatus {
+    const error = syncGeo(id)
     const status = geoip()
     if (error) status.error = error
     return status
@@ -285,7 +315,7 @@ export function createDemo(now: () => number = () => Date.now()) {
     const n = ipv4(ip)
     if (n === undefined) throw new Error('The demo checks IPv4 addresses only')
     const results = saved.geoip.databases.filter(db => (id ? db.id === id : db.enabled)).map(db => {
-      const ready = db.enabled || fetched.has(db.id)
+      const ready = demoGeoPresent(db, fetched)
       const k = kind(db.id, db.kind)
       const answer = demoCountry(n, k === 'category' ? demoCategories : demoGeo)
       return { id: db.id, name: catalog.geoip.find(b => b.id === db.id)?.name ?? (db.name || db.id), enabled: db.enabled, kind: k, country: ready ? answer || undefined : undefined, error: ready ? undefined : 'Not downloaded yet' }
@@ -296,6 +326,7 @@ export function createDemo(now: () => number = () => Date.now()) {
     return { ip: ip.trim(), country: hit?.country, database: hit?.id, categories, results }
   }
 
+  syncGeo()
   telemetry.sync(saved)
 
 
@@ -304,7 +335,7 @@ export function createDemo(now: () => number = () => Date.now()) {
     config: () => copy(saved), previous: () => copy(previous), save, validate, preview,
     dnsExit: () => dnsExit(saved), checkDNS,
     diagnostics: (connection: string) => diagnostics(saved, connection),
-    domains: (names?: string[]) => domains(saved, names), status: () => status(saved, telemetry.started),
+    domains: (names?: string[]) => domains(saved, names), status: () => status(saved, telemetry.started, fetched),
     stats(series = true) {
       telemetry.sync(saved)
       return telemetry.stats(saved, series)
@@ -386,16 +417,16 @@ function domains(saved: Config, names = routingNames(saved)): DomainStatus {
   return { demo: true, limited: false, conflicts: {}, written_at: now, application: 'synthetic', records: [...new Set(names)].map(name => ({ name, source: 'demo', checked_at: now, attempted_at: now, had_addresses: name.endsWith('.invalid') ? undefined : true, addresses: name.endsWith('.invalid') ? [] : [{ ip: '192.0.2.10', expires_at: new Date(Date.now() + 300000).toISOString() }], error: name.endsWith('.invalid') ? 'Synthetic NXDOMAIN' : undefined })) }
 }
 
-// Summarize enabled demo databases with the credits their licenses require.
-function geoSummary(saved: Config, started: string): Status['geoip'] {
-  const enabled = saved.geoip.databases.filter(db => db.enabled)
+// Summarize available and enabled demo databases with their license credits.
+function geoSummary(saved: Config, started: string, fetched: ReadonlySet<string>): Status['geoip'] {
+  const enabled = saved.geoip.databases.filter(db => db.enabled && demoGeoPresent(db, fetched))
   const isCat = (id: string) => catalog.geoip.find(b => b.id === id)?.kind === 'category'
   const countries = enabled.filter(db => !isCat(db.id) && db.kind !== 'category')
   const attributions = enabled.flatMap(db => {
     const b = catalog.geoip.find(x => x.id === db.id)
     return b?.attribution ? [{ text: b.attribution, url: b.attribution_url ?? '' }] : []
   })
-  return { loaded: countries.length > 0, type: 'Synthetic demo', built: started.slice(0, 10), active: countries.length, categories: enabled.length - countries.length, attributions, error: countries.length ? undefined : 'No enabled country databases' }
+  return { loaded: countries.length > 0, type: 'Synthetic demo', built: started.slice(0, 10), active: countries.length, categories: enabled.length - countries.length, attributions, error: countries.length ? undefined : 'No country databases are available' }
 }
 
 function failover(saved: Config): Status['failover'] {
@@ -408,7 +439,7 @@ function failover(saved: Config): Status['failover'] {
 }
 
 // Derive summary counts and health from the synthetic applied configuration.
-function status(saved: Config, started: string): Omit<Status, 'online_devices'> {
+function status(saved: Config, started: string, fetched: ReadonlySet<string>): Omit<Status, 'online_devices'> {
   const connections = saved.connections ?? []
   const active = connections.filter(connection => connectionAvailable(connections, connection))
   const subscriptions = Object.fromEntries((saved.subscriptions ?? []).map(s => {
@@ -428,7 +459,7 @@ function status(saved: Config, started: string): Omit<Status, 'online_devices'> 
     started, mode: saved.intercept.mode, sources: 2, connections: saved.connections?.length ?? 0,
     groups: saved.groups?.length ?? 0, entries: (saved.groups ?? []).reduce((n, g) => n + g.entries.length, 0),
     clients: saved.clients?.length ?? 0, dns: saved.dns.listen, firewall: true, restored: 0,
-    geoip: geoSummary(saved, started), conn_countries: { fi: 'FI', nl: 'NL', de: 'DE' },
+    geoip: geoSummary(saved, started, fetched), conn_countries: { fi: 'FI', nl: 'NL', de: 'DE' },
     failover: failover(saved),
     health: Object.fromEntries(connections.filter(connection => !connection.disabled).map(connection => {
       const ok = connectionAvailable(connections, connection)

@@ -36,6 +36,36 @@ func TestSchemaAndDNSPolicy(t *testing.T) {
 	}
 }
 
+func TestLegacyDNSFallbackValidation(t *testing.T) {
+	cfg, err := Parse([]byte("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.DNS.Fallback; got != "127.0.0.1:53" {
+		t.Fatalf("default legacy resolver = %q", got)
+	}
+	for _, fallback := range []string{"192.168.10.53:1", "[fd00::53]:65535", "[fe80::53%lan0]:53", "router.lan:53"} {
+		cfg.DNS.Fallback = fallback
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("valid fallback %q: %v", fallback, err)
+		}
+	}
+	for _, fallback := range []string{
+		"192.168.10.53", ":53", "[invalid::host]:53", "192.168.10.53:0", "192.168.10.53:65536",
+		"192.168.10.53:53extra", "192.168.10.53: 53", "PRIVATE_TOKEN\nresolver:53",
+	} {
+		cfg.DNS.Fallback = fallback
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "dns.fallback") || strings.Contains(err.Error(), "PRIVATE_TOKEN") {
+			t.Errorf("invalid fallback %q: %v", fallback, err)
+		}
+	}
+	cfg.DNS.Route = "direct"
+	cfg.DNS.Upstreams = []string{"192.0.2.53"}
+	if err := cfg.Validate(); err != nil {
+		t.Errorf("explicit DNS route must ignore unused legacy fallback: %v", err)
+	}
+}
+
 func TestDNSRejectsHiddenDirect(t *testing.T) {
 	c := &Config{Connections: []Connection{{ID: "hidden", Type: ConnSingBox, Outbound: map[string]any{"type": "direct"}}}}
 	c.Defaults()

@@ -799,7 +799,7 @@ async function save() {
           ><b>{{ reviewedDevice ? t('ui.routerVPN') : protocolOf(validated) }}</b>
         </div>
         <div v-if="reviewedDevice" class="data-row">
-          <span>{{ t('ui.routerDevice') }}</span><b class="mono">{{ reviewedDevice }}</b>
+          <span>{{ t('ui.routerEditDevice') }}</span><b class="mono">{{ reviewedDevice }}</b>
         </div>
         <div v-else-if="serverOf(validated).host || serverOf(validated).port" class="data-row">
           <span>{{ t('ui.server') }}</span

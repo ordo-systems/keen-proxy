@@ -163,7 +163,7 @@ const rows = computed<Row[]>(() => {
   if (c) {
     const sv = serverOf(c)
     if (routerDevice.value) {
-      base.push({ icon: Router, label: t('ui.routerDevice'), value: routerDevice.value, mono: true })
+      base.push({ icon: Router, label: t('ui.routerEditDevice'), value: routerDevice.value, mono: true })
     } else {
       base.push({
         icon: Server,

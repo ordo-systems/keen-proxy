@@ -113,6 +113,14 @@ class OpkgRetryTest(unittest.TestCase):
         self.assertNotIn('SCENARIO-STARTED', result.stdout)
         self.assertIn('postinst script returned status 1', result.stderr)
 
+    def test_download_and_postinst_failure_with_binary_stderr_is_fatal_at_once(self) -> None:
+        # A NUL byte makes GNU grep treat stderr as binary data.
+        binary = 'postinst: \0corrupt diagnostic\n'
+        self.attempt(1, 255, binary + DOWNLOAD_FAILURE + POSTINST_FAILURE)
+        self.attempt(2, 0)
+        result = self.provision('install', 'entware-opt', 'iptables')
+        self.assert_fatal_at_once(result, 255)
+
     def test_download_with_unrecognized_stderr_is_fatal_at_once(self) -> None:
         self.attempt(1, 1, DOWNLOAD_FAILURE + 'postinst: cannot create /opt/etc/profile\n')
         result = self.provision('install', 'entware-opt')

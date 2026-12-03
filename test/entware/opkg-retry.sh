@@ -10,17 +10,21 @@
 # index. Only GNU Wget statuses 4 (network failure) and 8 (server error
 # response) count as network failures; a local error such as status 3 (file
 # I/O) or a missing package cannot recover by rerunning against the same index.
+# Both logs are read as text (-a) so binary script output cannot hide a line,
+# and a rerun requires grep -v to exit 1 (no other line), not 2 (read error).
 opkg_only_download_failed() {
-    grep -q '^ \* opkg_download: Failed to download ' "$1" || return 1
-    ! grep -q '^Unknown package ' "$2" || return 1
-    ! grep -v \
+    grep -a -q '^ \* opkg_download: Failed to download ' "$1" || return 1
+    ! grep -a -q '^Unknown package ' "$2" || return 1
+    rejected=0
+    grep -a -q -v \
         -e '^$' \
         -e '^Collected errors:$' \
         -e '^ \* opkg_download: Failed to download .*, wget returned [48]\.$' \
         -e '^ \* opkg_download: Check your network settings and connectivity\.$' \
         -e "^ \\* opkg_install_pkg: Failed to download [^ ]*\\. Perhaps you need to run 'opkg update'?$" \
         -e '^ \* opkg_install_cmd: Cannot install package [^ ]*\.$' \
-        "$1" | grep -q .
+        "$1" || rejected=$?
+    [ "$rejected" -eq 1 ]
 }
 
 # Runs opkg with the provisioning wgetrc. A failed download is rerun up to

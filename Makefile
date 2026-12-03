@@ -139,9 +139,13 @@ docs: $(DOCS_VENV)/bin/mkdocs
 docs-preview: docs
 	python3 -m http.server $(DOCS_PORT) --bind 127.0.0.1 --directory site
 
-# Exercise real interception inside disposable Docker network namespaces.
-integration:
+# Share the daemon build between both disposable network namespace fixtures.
+.PHONY: integration-netns-binary integration-adguard
+integration-netns-binary:
 	CGO_ENABLED=0 GOOS=linux $(GO) build -tags $(TAGS) -o dist/keenproxy-test ./cmd/keenproxy
+
+# The required Network integration job exercises both fixtures.
+integration: integration-netns-binary integration-adguard
 	CGO_ENABLED=0 GOOS=linux $(GO) build -tags $(TAGS) -o dist/sbserver-test ./test/netns/sbserver
 	CGO_ENABLED=0 GOOS=linux $(GO) build -o dist/mkgeo-test ./test/netns/mkgeo
 	CGO_ENABLED=0 GOOS=linux $(GO) test -c -tags $(TAGS),keenproxy_netns -o dist/keenproxy-daemon-test ./internal/daemon
@@ -159,6 +163,12 @@ integration:
 		ip netns del policy-route-test && ip netns add firewall-recovery-test && \
 		ip netns exec firewall-recovery-test /work/keenproxy-daemon-test -test.run "^TestFirewallRecoversWhenChainDisappearsBeforeInsert$$" -test.v && \
 		ip netns del firewall-recovery-test && sh /work/test/netns/run.sh'
+
+integration-adguard: integration-netns-binary
+	docker build -t keenproxy-adguard-test -f test/netns/adguard.Dockerfile test/netns
+	docker run --rm --init --privileged --network none \
+		-v "$(CURDIR)/dist/keenproxy-test:/work/keenproxy:ro" \
+		keenproxy-adguard-test timeout -k 5s 60s sh /work/adguard.sh
 
 .PHONY: integration-openwrt
 integration-openwrt:

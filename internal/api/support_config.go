@@ -94,7 +94,8 @@ func (p supportProjection) dns(d model.DNS) supportFields {
 		"failure": supportEnum(d.Failure, "", "direct", "strict"), "listen_port": supportListenPort(d.Listen),
 		"block_encrypted": d.BlockEncrypted, "firefox_canary": d.FirefoxCanary,
 		"system_fallback_configured": d.Fallback != "", "bootstrap_count": len(d.Bootstrap),
-		"upstreams": supportList(d.Upstreams, p.upstream),
+		"client_ip_forwarding": d.ClientIPUpstream != "",
+		"upstreams":            supportList(d.Upstreams, p.upstream),
 	}
 }
 

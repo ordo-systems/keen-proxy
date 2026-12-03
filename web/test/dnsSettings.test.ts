@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { dnsTunnelChoices, dnsUpstreamsIncomplete, selectDNSResolver } from '../src/dnsSettings.ts'
+import { dnsTunnelChoices, dnsUpstreamsIncomplete, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../src/dnsSettings.ts'
 import type { Connection, DNSConfig } from '../src/types'
 
 const primary = 'https://one.example/dns-query'
@@ -42,6 +42,83 @@ test('selecting the secondary first leaves an explicit empty primary slot', () =
   selectDNSResolver(dns, 0, primary)
   assert.deepEqual(dns.upstreams, [primary, extra])
   assert.equal(dns.bootstrap, undefined)
+})
+
+test('client IP forwarding requires an explicit direct route and a sole DoH URL with an unscoped unicast address', () => {
+  const url = 'https://Remote.example:8443/dns-query'
+  const literal = 'https://[0:0:0:0:0:0:0:1]/dns-query'
+  const dns: DNSConfig = {
+    listen: '127.0.0.1:5353', fallback: '', route: 'direct', upstreams: [url],
+    bootstrap: { 'Remote.example': '192.0.2.42' },
+  }
+  assert.deepEqual(eligibleDoHResolver(dns), { url, address: '192.0.2.42' })
+  assert.equal(eligibleDoHResolver({ ...dns, upstreams: ['https://127.0.0.1'] })?.address, '127.0.0.1')
+  assert.equal(eligibleDoHResolver({ ...dns, upstreams: ['https://127.0.0.1/local/dns[1]'] })?.address, '127.0.0.1')
+  assert.deepEqual(eligibleDoHResolver({ ...dns, upstreams: [literal] }), { url: literal, address: '0:0:0:0:0:0:0:1' })
+  assert.equal(eligibleDoHResolver({ ...dns, upstreams: [literal], bootstrap: { '0:0:0:0:0:0:0:1': '192.0.2.1' } })?.address, '192.0.2.1')
+  for (const address of ['192.168.1.1', '8.8.8.8', '::ffff:127.0.0.1', '::ffff:192.0.2.1', 'fd00::1', '2001:db8::42']) {
+    const authority = address.includes(':') ? `[${address}]` : address
+    assert.equal(eligibleDoHResolver({ ...dns, upstreams: [`https://${authority}/dns-query`] })?.address, address)
+    assert.equal(eligibleDoHResolver({ ...dns, bootstrap: { 'Remote.example': address } })?.address, address)
+  }
+  assert.equal(eligibleDoHResolver({ ...dns, bootstrap: { 'remote.example': '192.0.2.42' } }), undefined)
+  assert.equal(eligibleDoHResolver({ ...dns, upstreams: [url, literal] }), undefined)
+  assert.equal(eligibleDoHResolver({ ...dns, route: '' }), undefined)
+  assert.equal(eligibleDoHResolver({
+    ...dns, upstreams: ['https://[fe80::53%25eth0]/dns-query'],
+    bootstrap: { 'fe80::53%eth0': '2001:db8::53' },
+  }), undefined)
+  for (const address of [
+    '0.0.0.0', '255.255.255.255', '169.254.1.1', '224.0.0.1', '239.0.0.1',
+    '::', 'ff02::1', 'fe80::1', 'febf::1', '::ffff:169.254.1.1', '::ffff:e000:1', 'fe80::1%25eth0',
+  ]) {
+    const authority = address.includes(':') ? `[${address}]` : address
+    assert.equal(eligibleDoHResolver({ ...dns, upstreams: [`https://${authority}/dns-query`] }), undefined, address)
+    assert.equal(eligibleDoHResolver({ ...dns, bootstrap: { 'Remote.example': address } }), undefined, address)
+  }
+  for (const upstream of [
+    'https://127.1/dns-query', 'https://127.0.0.1:0/dns-query', 'tls://127.0.0.1',
+    'https://[::1%25lo]/dns-query', 'https://localhost/dns-query',
+    'https://@127.0.0.1/dns-query', `${url}?`, `${url}#`, `${url}%zz`,
+    'https://[127.0.0.1]/dns-query', `${url}%3Fother`, 'https://127.0.0.1/local%2Fdns-query',
+  ]) {
+    assert.equal(eligibleDoHResolver({ ...dns, upstreams: [upstream] }), undefined, upstream)
+  }
+})
+
+test('eligible public presets never grant consent and resolver edits revoke it', () => {
+  const url = 'https://remote.example/dns-query'
+  const next = 'https://remote.example/other-query'
+  const dns: DNSConfig = {
+    listen: '127.0.0.1:5353', fallback: '', route: 'direct', upstreams: [url],
+    bootstrap: { 'remote.example': '192.0.2.1' }, client_ip_upstream: url,
+  }
+  selectDNSResolver(dns, 0, url)
+  editDNSResolver(dns, { bootstrap: { ...dns.bootstrap, 'other.example': '192.0.2.1' } })
+  assert.equal(dns.client_ip_upstream, url)
+  selectDNSResolver(dns, 0, next)
+  assert.equal(eligibleDoHResolver(dns)?.url, next)
+  assert.equal(dns.client_ip_upstream, undefined)
+  selectDNSResolver(dns, 0, url)
+  assert.equal(dns.client_ip_upstream, undefined)
+
+  dns.client_ip_upstream = url
+  editDNSResolver(dns, { route: 'connection' })
+  editDNSResolver(dns, { route: 'direct' })
+  assert.equal(dns.client_ip_upstream, undefined)
+  dns.client_ip_upstream = url
+  editDNSResolver(dns, { bootstrap: { 'remote.example': '192.0.2.2' } })
+  assert.ok(eligibleDoHResolver(dns))
+  assert.equal(dns.client_ip_upstream, undefined)
+  dns.client_ip_upstream = url
+  selectDNSResolver(dns, 1, next)
+  assert.equal(dns.client_ip_upstream, undefined)
+
+  editDNSResolver(dns, { upstreams: [] })
+  const publicPreset = 'https://dns.google/dns-query'
+  selectDNSResolver(dns, 0, publicPreset, '8.8.8.8')
+  assert.deepEqual(eligibleDoHResolver(dns), { url: publicPreset, address: '8.8.8.8' })
+  assert.equal(dns.client_ip_upstream, undefined)
 })
 
 test('DNS tunnel choices omit direct interfaces and tunnels that fall back to one', () => {

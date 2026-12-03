@@ -1,4 +1,5 @@
 import { connectionChain } from './connectionDraft.ts'
+import { canonicalEntry } from './activation.ts'
 import type { Connection, DNSConfig, Subscription } from './types'
 
 // Keep in sync with raw tunnel types accepted by internal/model/features.go.
@@ -42,14 +43,72 @@ export function dnsUpstreamsIncomplete(current: string[], saved: string[]): bool
   return !primary || (current.length > 1 && (!secondary || primary === secondary))
 }
 
+// Opaque URLs preserve host names for exact bootstrap lookups, unlike HTTPS URL normalization.
+export function parseResolverURL(raw: string): { protocol: string; host: string; port: string } | undefined {
+  const scheme = /^(https|tls|udp):\/\//i.exec(raw)?.[1]
+  if (!scheme) return undefined
+  try {
+    const rawAuthority = raw.slice(scheme.length + 3).split(/[/?#]/, 1)[0]!
+    const bracketHost = /^(?:.*@)?\[([^\]]+)\]/.exec(rawAuthority)?.[1]
+    // WHATWG rejects IPv6 zones; parse the URL without the zone and keep the raw literal.
+    const authority = raw.slice(scheme.length).replace(/^(:\/\/(?:[^/?#]*@)?\[[a-f\d:.]+)%25(?:%[\da-f]{2}|[^\]%/?#])+\]/i, '$1]')
+    const { hostname, port } = new URL(`resolver${authority}`)
+    // Go accepts UTF-8 host escapes, but not escaped ASCII except percent.
+    if (hostname && !/%(?!25)[0-7][\da-f]/i.test(hostname)) {
+      return { protocol: scheme.toLowerCase(), host: decodeURIComponent(bracketHost ?? hostname), port }
+    }
+  } catch { /* Invalid upstream URL. */ }
+}
+
+// Eligibility alone does not grant consent. Require a single explicitly direct DoH endpoint.
+export function eligibleDoHResolver({ route, upstreams, bootstrap }: DNSConfig) {
+  if (route !== 'direct' || upstreams?.length !== 1) return
+  const url = upstreams[0]
+  if (typeof url !== 'string' || /[?#\x00-\x1f\x7f]|%(?![\da-f]{2})/i.test(url) || /^https:\/\/[^/]*@/i.test(url)) return
+  const pathStart = url.indexOf('/', 'https://'.length)
+  if (pathStart !== -1 && !/^\/[A-Za-z0-9._~!$&'()*+,;=:@/\[\]-]*$/.test(url.slice(pathStart))) return
+  const endpoint = parseResolverURL(url)
+  if (endpoint?.protocol !== 'https' || endpoint.port === '0') return
+
+  const { host } = endpoint
+  if (host.includes('%')) return
+  const address = bootstrap && Object.hasOwn(bootstrap, host) ? bootstrap[host] : host
+  if (typeof address !== 'string' || /[\s/%#]/.test(address)) return
+  const ip = canonicalEntry(address)
+  if (ip.type !== 'ip_cidr') return
+
+  // Match netip.Unmap followed by IsLoopback or IsGlobalUnicast.
+  const hostIP = ip.value.slice(0, ip.value.indexOf('/')).replace(/^::ffff:(?=\d+\.)/, '')
+  if (hostIP.includes('.')) {
+    const first = Number(hostIP.split('.', 1)[0])
+    if ((first >= 224 && first <= 239) || hostIP.startsWith('169.254.') ||
+        hostIP === '0.0.0.0' || hostIP === '255.255.255.255') return
+  } else if (hostIP === '::' || /^(?:fe[89ab][\da-f]|ff[\da-f]{2}):/.test(hostIP)) {
+    return
+  }
+  return { url, address }
+}
+
+// Resolver edits may revoke existing consent but never copy it to a new recipient.
+export function editDNSResolver(dns: DNSConfig, changes: Partial<Pick<DNSConfig, 'upstreams' | 'route' | 'bootstrap'>>) {
+  const prior = dns.client_ip_upstream ? eligibleDoHResolver(dns) : undefined
+  Object.assign(dns, changes)
+  if (!dns.client_ip_upstream) return
+  const current = eligibleDoHResolver(dns)
+  if (!current || current.url !== dns.client_ip_upstream || current.url !== prior?.url || current.address !== prior.address) {
+    delete dns.client_ip_upstream
+  }
+}
+
 // Replace one priority slot while preserving the route, extra servers, and manual pins.
 export function selectDNSResolver(dns: DNSConfig, slot: 0 | 1, endpoint: string, bootstrapIP?: string) {
   const upstreams = [...dns.upstreams]
   if (!upstreams.length && slot === 1) upstreams.push('')
   upstreams[slot] = endpoint
-  dns.upstreams = upstreams
   if (bootstrapIP) {
     const host = new URL(endpoint).hostname
-    dns.bootstrap = { [host]: bootstrapIP, ...dns.bootstrap }
+    editDNSResolver(dns, { upstreams, bootstrap: { [host]: bootstrapIP, ...dns.bootstrap } })
+  } else {
+    editDNSResolver(dns, { upstreams })
   }
 }

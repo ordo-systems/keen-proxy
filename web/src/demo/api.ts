@@ -203,6 +203,7 @@ export const api = {
     delete config.local_presets
     redactIdentifiers(config)
     config.dns.upstreams = ['REDACTED']
+    delete config.dns.client_ip_upstream
     delete config.dns.bypass_sources
     // Browser saves do not migrate the legacy single-database URL.
     if (config.geoip.url) config.geoip.url = 'REDACTED'

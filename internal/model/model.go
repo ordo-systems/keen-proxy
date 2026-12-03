@@ -243,6 +243,8 @@ type DNS struct {
 	Failure    string `yaml:"failure,omitempty" json:"failure,omitempty"`
 	// BypassSources exempts listed LAN source addresses from IPv4 port 53 interception.
 	BypassSources []string `yaml:"bypass_sources,omitempty" json:"bypass_sources,omitempty"`
+	// ClientIPUpstream opts the exact, sole trusted DoH URL into receiving client identity.
+	ClientIPUpstream string `yaml:"client_ip_upstream,omitempty" json:"client_ip_upstream,omitempty"`
 	// Bootstrap pins upstream hostnames to IPs without an initial DNS lookup.
 	Bootstrap      map[string]string `yaml:"bootstrap,omitempty" json:"bootstrap,omitempty"`
 	BlockEncrypted bool              `yaml:"block_encrypted,omitempty" json:"block_encrypted,omitempty"`

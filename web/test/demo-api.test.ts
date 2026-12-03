@@ -256,6 +256,35 @@ test('demo DNS Check previews draft DNS but only uses applied connection profile
   assert.deepEqual((await api.config()).dns, original.dns)
 })
 
+test('demo validates client IP forwarding, keeps DNS Check read-only and redacts the opt-in URL', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected network request') })
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const url = 'https://Remote.example:8443/dns-query'
+  const draft = { ...original, dns: {
+    ...original.dns, route: 'direct' as const, upstreams: [url],
+    bootstrap: { 'Remote.example': '192.0.2.53' }, client_ip_upstream: url,
+  } }
+  const error = /dns\.client_ip_upstream/
+  for (const dns of [
+    { ...draft.dns, route: '' as const },
+    { ...draft.dns, upstreams: ['https://Remote.example:8443/other-query'] },
+    { ...draft.dns, upstreams: [url, 'https://127.0.0.1/dns-query'] },
+    { ...draft.dns, bootstrap: { 'remote.example': '192.0.2.53' } },
+    { ...draft.dns, bootstrap: { 'Remote.example': '169.254.1.1' } },
+  ]) {
+    await assert.rejects(api.checkDNS({ ...draft, dns }), error)
+    await assert.rejects(api.saveConfig({ ...draft, dns }), error)
+  }
+  assert.equal((await api.checkDNS(draft)).route, 'simulated: direct')
+  assert.deepEqual(await api.config(), original)
+  assert.equal((await api.saveConfig(draft)).dns.client_ip_upstream, url)
+  assert.equal((await readConfigExport()).dns.client_ip_upstream, url)
+  assert.equal(Object.hasOwn((await readConfigExport(true)).dns, 'client_ip_upstream'), false)
+  draft.dns.client_ip_upstream = ''
+  assert.equal(Object.hasOwn((await api.saveConfig(draft)).dns, 'client_ip_upstream'), false)
+})
+
 test('demo detour validation, Apply and DNS checks reflect the typed hop and VLESS fallback', async (t) => {
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })

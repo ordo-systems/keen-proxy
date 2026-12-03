@@ -75,6 +75,7 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 			cp.Networks[i].Name = alias("network", cp.Networks[i].Name)
 		}
 		cp.DNS.Upstreams = []string{"REDACTED"}
+		cp.DNS.ClientIPUpstream = ""
 		cp.DNS.BypassSources = nil
 		for i := range cp.GeoIP.Databases {
 			if cp.GeoIP.Databases[i].URL != "" {

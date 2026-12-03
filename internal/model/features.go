@@ -30,6 +30,34 @@ type FilterSource struct {
 	AutoUpdate bool   `yaml:"auto_update,omitempty" json:"auto_update"`
 }
 
+// Check the effective dial address, including pins for IP-literal hosts.
+func (d DNS) validClientIPUpstream() bool {
+	raw := d.ClientIPUpstream
+	u, err := ParseUpstream(raw)
+	if err != nil || u.Kind != UpstreamHTTPS || u.Port == 0 || strings.ContainsAny(raw, "?#") {
+		return false
+	}
+	endpoint, err := url.Parse(raw)
+	if err != nil || endpoint.User != nil {
+		return false
+	}
+	// The DoH transport uses Path; an encoded path must not select a different handler.
+	if endpoint.EscapedPath() != endpoint.Path || strings.HasPrefix(endpoint.Host, "[") && !strings.Contains(u.Host, ":") {
+		return false
+	}
+	host := u.Host
+	// A bootstrap pin changes the socket address, not the host in the HTTPS URL.
+	if strings.Contains(host, "%") {
+		return false
+	}
+	if pin := d.Bootstrap[host]; pin != "" {
+		host = pin
+	}
+	addr, err := netip.ParseAddr(host)
+	ip := addr.Unmap()
+	return err == nil && addr.Zone() == "" && (ip.IsLoopback() || ip.IsGlobalUnicast())
+}
+
 // validateFeatures checks schema, DNS route safety, filter sources, and preset metadata.
 func (c *Config) validateFeatures(add func(string, ...any)) {
 	if c.SchemaVersion != 1 {
@@ -40,6 +68,13 @@ func (c *Config) validateFeatures(add func(string, ...any)) {
 		ip, err := netip.ParseAddr(source)
 		if err != nil || !ip.Is4() || !(ip.IsGlobalUnicast() || ip.IsLinkLocalUnicast()) {
 			add("dns.bypass_sources[%d]: expected a unicast IPv4 address", i)
+		}
+	}
+	if d.ClientIPUpstream != "" {
+		if d.Route != "direct" || len(d.Upstreams) != 1 || d.Upstreams[0] != d.ClientIPUpstream {
+			add("dns.client_ip_upstream: must match the sole upstream with route=direct")
+		} else if !d.validClientIPUpstream() {
+			add("dns.client_ip_upstream: requires an HTTPS URL with a unicast IP or bootstrap pin, a plain path, and no credentials, query, or fragment")
 		}
 	}
 	if d.Route != "" && d.Route != "direct" && d.Route != "connection" {

@@ -131,6 +131,7 @@ func TestDNSBypassSourcesApplyAndExport(t *testing.T) {
 func TestSupportExportRemovesURLSecrets(t *testing.T) {
 	s, d := newServer()
 	d.cfg.DNS.Upstreams = []string{"https://dns.example/private-token"}
+	d.cfg.DNS.ClientIPUpstream = d.cfg.DNS.Upstreams[0]
 	d.cfg.GeoIP.Databases = []model.GeoIPDatabase{{ID: "custom-1", URL: "https://geo.example/geo-token", Enabled: true}}
 	d.cfg.Failover.URL = "https://health.example/health-token"
 	w := do(t, s.Handler(), "GET", "/api/config/yaml?redacted=1", "", "secret", lan)

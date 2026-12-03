@@ -2,8 +2,12 @@
 # Exercise the real Entware controller and firewall tools in a disposable router.
 set -eu
 
-[ -f /.dockerenv ] && [ -f /work/keenproxy ] && [ -f /work/release-0.9.2/SHA256SUMS ] ||
+[ -f /.dockerenv ] && [ -f /work/keenproxy ] && [ -f /work/releases/v0.9.2/SHA256SUMS ] &&
+    [ -f /work/releases/v0.14.4/bootstrap.sh ] ||
     { echo 'Run this scenario with make integration-entware' >&2; exit 1; }
+
+config=/opt/etc/keenproxy/config.yaml
+install_lock=/opt/var/lock/keenproxy-install.lock
 . /work/topology.sh
 
 mkdir -p /opt/etc/keenproxy
@@ -14,8 +18,11 @@ dns: {listen: '127.0.0.1:5354', upstreams: ['udp://198.51.100.2:53']}
 intercept: {mode: redirect}
 YAML
 
-mkdir -p /tmp/mirror
-cp -R /work/release-0.9.2 /tmp/mirror/v0.9.2
+cp -R /work/releases /tmp/mirror
+# This released asset is byte-identical to the bootstrap embedded at c9bbff79.
+(cd /tmp/mirror/v0.14.4 &&
+    grep -Fx 'a73b6a28d599848956a3f62553277a13840baedd12f74417b1196fd957c1a62d  bootstrap.sh' SHA256SUMS |
+        sha256sum -c -)
 for tag in v1.2.4 v1.2.5; do
     dir=/tmp/mirror/$tag
     mkdir -p "$dir"
@@ -48,6 +55,29 @@ curl() {
     done
     cp "/tmp/mirror/$src" "$out"
 }
+install_lock=/opt/var/lock/keenproxy-install.lock
+legacy_unchanged() {
+    [ -d "$install_lock" ] &&
+        cmp /tmp/config-v1.yaml /opt/etc/keenproxy/config.yaml &&
+        cmp /tmp/previous-v1.yaml /opt/etc/keenproxy/config.yaml.previous &&
+        [ ! -e /opt/etc/keenproxy/config.yaml.store ]
+}
+service_active() {
+    grep -Fxq "active $(cat /var/run/keenproxy/pid)" /var/run/keenproxy/startup-state
+}
+# The old bootstrap ignores lock cleanup errors, so record the observation
+# before letting it release the real lock. On rollback its old service is up.
+rmdir() {
+    if [ "$#" = 1 ] && [ "$1" = "$install_lock" ] && [ -n "${EXPECT_AT_UNLOCK:-}" ]; then
+        if grep -Fxq "current $EXPECT_AT_UNLOCK" /opt/share/keenproxy/release &&
+            service_active && legacy_unchanged; then
+            touch "/tmp/legacy-at-unlock-$EXPECT_AT_UNLOCK"
+        else
+            echo 'FAIL: expected active release and unchanged legacy files at installer unlock' >&2
+        fi
+    fi
+    command rmdir "$@"
+}
 # Sample the stopped window before delegating to the unmodified controller.
 sh() {
     if [ "$#" = 2 ] && [ "$1" = /opt/etc/init.d/S99keenproxy ] &&
@@ -64,13 +94,42 @@ sh() {
         printf '%s\n' 'Guarded startup: WAN IPv4/IPv6 blocked, router reachable from LAN.'
         printf '%s\n' start >> /tmp/guarded-starts
     fi
-    /opt/bin/sh "$@"
+    /opt/bin/sh "$@" || return $?
+    if [ "$#" = 2 ] && [ "$1" = /opt/etc/init.d/S99keenproxy ] && [ "$2" = start ] &&
+        [ -n "${EXPECT_AT_UNLOCK:-}" ] && grep -Fxq 'current v1.2.5' /opt/share/keenproxy/release; then
+        service_active || return 1
+        # Give an active daemon time to try migration while the installer is still locked.
+        sleep 2
+        legacy_unchanged || return 1
+        token=$(cat /opt/etc/keenproxy/token) || return 1
+        command curl -fsS --max-time 5 -H "Authorization: Bearer $token" \
+            http://127.0.0.1:8086/api/status | grep -q '"config_migration_pending":true' || return 1
+        if [ "$EXPECT_AT_UNLOCK" = v0.14.4 ]; then
+            # Fail the shipped bootstrap's routing readiness check, not preflight
+            # or process startup. The live candidate has installed this jump.
+            /opt/sbin/iptables -w -t nat -D PREROUTING -j KEENPROXY_TCP || return 1
+            touch /tmp/candidate-readiness-fault || return 1
+        fi
+    fi
 }
 export KEENPROXY_PLATFORM=entware KEENPROXY_PREFIX=/opt
-. /work/tools/bootstrap.sh
+. "${SMOKE_BOOTSTRAP:-/work/tools/bootstrap.sh}"
 SH
 
-install() { /opt/bin/sh /tmp/observe-bootstrap.sh --version "$1"; }
+bootstrap() { /opt/bin/sh /tmp/observe-bootstrap.sh "$@"; }
+install() { bootstrap --version "$1"; }
+stock_install() {
+    SMOKE_BOOTSTRAP=/tmp/mirror/v0.14.4/bootstrap.sh bootstrap --version "$@"
+}
+wait_for_migration() {
+    attempts=15
+    until grep -Fxq 'schema_version: 2' "$config" && [ ! -e "$install_lock" ]; do
+        [ "$attempts" -gt 0 ] ||
+            { echo 'FAIL: configuration did not migrate after installer unlock' >&2; return 1; }
+        attempts=$((attempts - 1))
+        sleep 1
+    done
+}
 assert_ready() {
     grep -Fxq "current $1" /opt/share/keenproxy/release
     grep -Eq '^active [0-9]+$' /var/run/keenproxy/startup-state
@@ -106,6 +165,7 @@ test ! -e /opt/etc/keenproxy/config.yaml.autoload-guard
 echo 'PASS: Entware without Keenetic firmware rejects autoload enrollment'
 
 # A valid OpenWrt draft must not replace the live Entware rules or saved YAML.
+wait_for_migration
 cp /opt/etc/keenproxy/config.yaml /tmp/pre-scope.yaml
 code=$(curl -sS --max-time 5 -o /tmp/scope-rejection -w '%{http_code}' -X PUT \
     -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
@@ -130,6 +190,101 @@ ip netns exec lan ping -n -c 1 -W 2 198.51.100.2
 echo 'PASS: OpenWrt scope rejected without disrupting Entware'
 /opt/bin/sh /opt/etc/init.d/S99keenproxy stop
 printf '%s\n' 'PASS: Entware S99keenproxy update and rollback with real IPv4/IPv6 packets'
+
+# Start another upgrade with the released 0.14.4 bootstrap and real ARM64 daemon.
+rm -f /tmp/check-forwarding
+bootstrap --uninstall
+rm -rf "$config.store"
+cat >/tmp/config-v1.yaml <<'YAML'
+# Legacy snapshot, including formatting the downgrade backup must preserve.
+schema_version: 1
+lan: {interface: kp-lan, wan: kp-wan}
+api: {listen: '127.0.0.1:8086', token_file: /opt/etc/keenproxy/token}
+dns: {listen: '127.0.0.1:5354', upstreams: ['udp://198.51.100.2:53']}
+intercept: {mode: redirect}
+connections: []
+networks: []
+clients: []
+groups:
+  - name: Current
+    target: direct
+    entries: [current.example.test, 203.0.113.10/32, disabled.example.test]
+    disabled_entries: [disabled.example.test]
+    preset: {id: smoke, version: original, base: [excluded.example.test, disabled.example.test]}
+  - {name: Empty, target: direct}
+YAML
+sed 's/Current/Previous/; s/current\.example/previous.example/; s/:53'\''/:54'\''/' \
+    /tmp/config-v1.yaml > /tmp/previous-v1.yaml
+cp /tmp/config-v1.yaml "$config"
+cp /tmp/previous-v1.yaml "$config.previous"
+stock_install v0.14.4
+assert_ready v0.14.4
+old_pid=$(cat /var/run/keenproxy/pid)
+IFS= read -r token </opt/etc/keenproxy/token
+config_url=http://127.0.0.1:8086/api/config
+config_api() { curl -fsS --max-time 5 -H "Authorization: Bearer $token" "$@"; }
+config_api "$config_url" > /tmp/legacy-current.json
+config_api "$config_url/previous" > /tmp/legacy-previous.json
+
+if EXPECT_AT_UNLOCK=v0.14.4 stock_install v1.2.5 --expect-current v0.14.4 --expect-variant full \
+    > /tmp/legacy-rollback.log 2>&1; then
+    echo 'FAIL: stock bootstrap accepted the candidate without the TCP jump' >&2
+    exit 1
+fi
+cat /tmp/legacy-rollback.log
+grep -Fxq 'KeenProxy: traffic interception is not active' /tmp/legacy-rollback.log
+test -f /tmp/candidate-readiness-fault
+test -f /tmp/legacy-at-unlock-v0.14.4
+test ! -e "$install_lock"
+test ! -e "$config.store"
+cmp /tmp/config-v1.yaml "$config"
+cmp /tmp/previous-v1.yaml "$config.previous"
+cmp /tmp/mirror/v0.14.4/keenproxy-linux-arm64 /opt/bin/keenproxy
+cmp /tmp/mirror/v0.14.4/S99keenproxy /opt/etc/init.d/S99keenproxy
+test "$old_pid" != "$(cat /var/run/keenproxy/pid)"
+assert_ready v0.14.4
+
+EXPECT_AT_UNLOCK=v1.2.5 stock_install v1.2.5 --expect-current v0.14.4 --expect-variant full
+test -f /tmp/legacy-at-unlock-v1.2.5
+wait_for_migration
+config_api http://127.0.0.1:8086/api/status > /tmp/migration-status.json
+if grep -q '"config_migration_pending":true' /tmp/migration-status.json; then
+    echo 'FAIL: migration is still pending after the durable root commit' >&2
+    exit 1
+fi
+grep -Eq '^previous: [0-9a-f]{64}$' "$config"
+digest=$(sha256sum /tmp/config-v1.yaml)
+cmp /tmp/config-v1.yaml "$config.store/pre-upgrade-${digest%% *}.yaml"
+
+# Restart from disk rather than checking only the already assembled live config.
+/opt/bin/sh /opt/etc/init.d/S99keenproxy restart
+assert_ready v1.2.5
+config_api "$config_url" > /tmp/migrated-current.json
+config_api "$config_url/previous" > /tmp/migrated-previous.json
+config_api "$config_url/yaml" > /tmp/portable.yaml
+grep -Fxq 'schema_version: 2' /tmp/portable.yaml
+config_api -H 'Content-Type: application/yaml' --data-binary @/tmp/portable.yaml \
+    "$config_url/import" > /tmp/portable.json
+python3 - <<'PY'
+import json
+
+
+def snapshot(name):
+    with open(f"/tmp/{name}.json") as stream:
+        config = json.load(stream)
+    config.pop("revision", None)
+    assert config["schema_version"] == 1
+    return config
+
+
+for name in ("current", "previous"):
+    legacy = snapshot(f"legacy-{name}")
+    assert [group["name"] for group in legacy["groups"]] == [name.title(), "Empty"]
+    assert snapshot(f"migrated-{name}") == legacy, f"{name} snapshot changed during migration"
+assert snapshot("portable") == snapshot("migrated-current"), "portable backup changed the config"
+PY
+/opt/bin/sh /opt/etc/init.d/S99keenproxy stop
+echo 'PASS: v0.14.4 bootstrap preserves v1 during rollback and migrates only after successful unlock'
 
 /work/keenproxy-detour-test -test.list '^TestPlatformNativeDetourTraffic$' | grep -qx TestPlatformNativeDetourTraffic
 KP_PLATFORM_IPTABLES=/opt/sbin/iptables KP_PLATFORM_IPTABLES_RESTORE=/opt/sbin/iptables-restore \

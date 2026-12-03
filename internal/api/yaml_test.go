@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -15,7 +16,18 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"gopkg.in/yaml.v3"
 )
+
+func TestYAMLExportBeforeStartup(t *testing.T) {
+	s := &Server{D: daemon.New(daemon.Options{}), Token: "secret"}
+	for _, path := range []string{"/api/config/yaml", "/api/config/yaml?redacted=1"} {
+		w := do(t, s.Handler(), "GET", path, "", s.Token, lan)
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Content-Disposition") != "" {
+			t.Fatalf("%s: expected startup error, got %d %s", path, w.Code, w.Body)
+		}
+	}
+}
 
 func TestYAMLPreviewAndExport(t *testing.T) {
 	s, d := newServer()
@@ -42,11 +54,111 @@ func TestYAMLPreviewAndExport(t *testing.T) {
 		t.Fatal(w.Code)
 	}
 	w = do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	if w.Code != 200 {
-		t.Fatal(w.Code)
+	if w.Code != http.StatusOK || w.Header().Get("Content-Disposition") != `attachment; filename="keenproxy-backup.yaml"` ||
+		w.Header().Get("Content-Type") != "application/yaml; charset=utf-8" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("download: %d %v", w.Code, w.Header())
 	}
-	if w.Header().Get("Content-Disposition") == "" {
-		t.Fatal("missing download header")
+	var wire model.Config
+	if err := yaml.Unmarshal(w.Body.Bytes(), &wire); err != nil || wire.SchemaVersion != 2 || wire.Groups == nil || len(wire.Groups) != 0 {
+		t.Fatalf("empty portable backup: version=%d groups=%#v (%v)", wire.SchemaVersion, wire.Groups, err)
+	}
+	if restored := previewYAMLBackup(t, h, w, s.Token); restored.SchemaVersion != 1 || len(restored.Groups) != 0 {
+		t.Fatalf("empty backup preview: version=%d groups=%v", restored.SchemaVersion, restored.Groups)
+	}
+}
+
+func TestPortableYAMLRoundTrip(t *testing.T) {
+	const legacy = `schema_version: 1
+ndms_profiles: [{id: work}]
+groups:
+  - name: mixed
+    target: direct
+    entries: [example.org, 192.0.2.0/24]
+    disabled_entries: [example.org]
+    ndms_profiles: [work]
+    preset: {id: test, version: original, base: [example.org], auto_update: true}
+  - name: geo-block
+    target: block
+    countries: [gb, de]
+    disabled_countries: [gb]
+    except: true
+  - {name: empty, target: direct, disabled: true}
+`
+	source, d := newServer()
+	h := source.Handler()
+	legacyPreview := httptest.NewRecorder()
+	h.ServeHTTP(legacyPreview, yamlImportRequest(strings.NewReader(legacy), source.Token))
+	if legacyPreview.Code != http.StatusOK || d.applyCalls != 0 {
+		t.Fatalf("legacy preview: %d %s, apply calls=%d", legacyPreview.Code, legacyPreview.Body, d.applyCalls)
+	}
+	// A save failure can leave the entire new revision live.
+	d.afterApply = func(*model.Config) error { return daemon.ErrConfigNotSaved }
+	if w := do(t, h, http.MethodPut, "/api/config", legacyPreview.Body.String(), source.Token, lan); w.Code != http.StatusOK {
+		t.Fatalf("apply legacy preview: %d %s", w.Code, w.Body)
+	}
+	if w := do(t, h, http.MethodPost, "/api/config/import", `{"yaml":"schema_version: 2\ngroups: []"}`, source.Token, lan); w.Code != http.StatusOK {
+		t.Fatalf("preview a different draft: %d %s", w.Code, w.Body)
+	}
+	backup := do(t, h, http.MethodGet, "/api/config/yaml", "", source.Token, lan)
+	var wire model.Config
+	if err := yaml.Unmarshal(backup.Body.Bytes(), &wire); backup.Code != http.StatusOK || err != nil || wire.SchemaVersion != 2 ||
+		len(wire.Groups) != 3 || wire.Groups[0].Name != "mixed" || wire.Groups[1].Name != "geo-block" || wire.Groups[2].Name != "empty" {
+		t.Fatalf("download did not embed applied groups in order: %d %s (%v)", backup.Code, backup.Body, err)
+	}
+	if d.cfg.SchemaVersion != 1 || d.applyCalls != 1 {
+		t.Fatalf("export changed applied config: version=%d apply calls=%d", d.cfg.SchemaVersion, d.applyCalls)
+	}
+
+	target, fresh := newServer()
+	h = target.Handler()
+	preview := httptest.NewRecorder()
+	h.ServeHTTP(preview, yamlImportRequest(bytes.NewReader(backup.Body.Bytes()), target.Token))
+	var restored model.Config
+	if err := json.Unmarshal(preview.Body.Bytes(), &restored); preview.Code != http.StatusOK || err != nil || restored.SchemaVersion != 1 ||
+		!reflect.DeepEqual(restored.Groups, d.cfg.Groups) || !slices.Equal(restored.NDMSProfiles, d.cfg.NDMSProfiles) {
+		t.Fatalf("portable preview lost rules or profile mappings: %d %s (%v)", preview.Code, preview.Body, err)
+	}
+	if fresh.applyCalls != 0 || len(fresh.cfg.Groups) != 0 {
+		t.Fatal("portable preview changed the live configuration")
+	}
+	if w := do(t, h, http.MethodPut, "/api/config", preview.Body.String(), target.Token, lan); w.Code != http.StatusOK ||
+		fresh.applyCalls != 1 || !reflect.DeepEqual(fresh.cfg.Groups, d.cfg.Groups) {
+		t.Fatalf("apply portable preview: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestPortableYAMLRejectsInvalidInput(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	digest := strings.Repeat("a", 64)
+	for _, tt := range []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"disk root", "schema_version: 2\nsettings: {}\nrules: " + digest + "\nprevious: " + digest, "rules"},
+		{"embedded and reference", "schema_version: 2\ngroups: []\nrules: " + digest, "rules"},
+		{"previous reference", "schema_version: 2\ngroups: []\nprevious: " + digest, "previous"},
+		{"reference in groups", "schema_version: 2\ngroups: {path: rules.yaml}", "cannot unmarshal"},
+		{"include", "schema_version: 2\ngroups: !include /opt/etc/keenproxy/rules.yaml", "!include"},
+		{"missing groups", "schema_version: 2", "groups"},
+		{"null groups", "schema_version: 2\ngroups: null", "groups"},
+		{"null group member", "schema_version: 2\ngroups: [null]", "groups"},
+		{"merged headers", "<<: {schema_version: 2, groups: []}", "schema_version"},
+		{"fractional version", "schema_version: 2.5\ngroups: []", "schema_version"},
+		{"future version", "schema_version: 3\ngroups: []", "schema_version"},
+		{"unknown nested field", "schema_version: 2\ngroups: [{name: test, target: direct, rule_path: rules.yaml}]", "rule_path"},
+		{"duplicate field", "schema_version: 2\ngroups: []\ngroups: []", "groups"},
+		{"extra document", "schema_version: 2\ngroups: []\n---\n{}", "exactly one YAML document"},
+		{"redacted v2", "schema_version: 2\ngroups: []\nredacted: true", "redacted"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, yamlImportRequest(strings.NewReader(tt.yaml), s.Token))
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), tt.want) || d.applyCalls != 0 {
+				t.Fatalf("expected rejection mentioning %q: %d %s, apply calls=%d", tt.want, w.Code, w.Body, d.applyCalls)
+			}
+		})
 	}
 }
 
@@ -71,9 +183,9 @@ func TestAdditionalLANInterfacesAPIAndBackup(t *testing.T) {
 		t.Fatalf("GET: %d %s (%v)", current.Code, current.Body, err)
 	}
 	backup := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	restored, err := model.Parse(backup.Body.Bytes())
-	if backup.Code != http.StatusOK || err != nil || !slices.Equal(restored.LAN.AdditionalInterfaces, want) {
-		t.Fatalf("full backup: %d %s (%v)", backup.Code, backup.Body, err)
+	restored := previewYAMLBackup(t, h, backup, s.Token)
+	if !slices.Equal(restored.LAN.AdditionalInterfaces, want) {
+		t.Fatalf("full backup additional interfaces: %v", restored.LAN.AdditionalInterfaces)
 	}
 	support := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
 	if raw := support.Body.String(); support.Code != http.StatusOK || strings.Contains(raw, want[0]) ||
@@ -112,13 +224,7 @@ func TestDNSBypassSourcesApplyAndExport(t *testing.T) {
 		t.Fatalf("redacted export: %d %s", redacted.Code, redacted.Body)
 	}
 	full := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	if full.Code != http.StatusOK {
-		t.Fatalf("backup: %d %s", full.Code, full.Body)
-	}
-	cfg, err := model.Parse(full.Body.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
+	cfg := previewYAMLBackup(t, h, full, s.Token)
 	if got := cfg.DNS.BypassSources; len(got) != 1 || got[0] != resolver {
 		t.Fatalf("bypass sources in backup = %v", got)
 	}
@@ -179,6 +285,14 @@ func TestRedactedYAMLOmitsAmneziaWGSecrets(t *testing.T) {
 	if !strings.Contains(body, "redacted: true") || !strings.Contains(body, "type: amneziawg") {
 		t.Fatalf("redacted export lost connection identity: %s", body)
 	}
+	if w.Header().Get("Content-Disposition") != `attachment; filename="keenproxy-support-redacted.yaml"` {
+		t.Fatalf("support download: %v", w.Header())
+	}
+	rejected := httptest.NewRecorder()
+	h.ServeHTTP(rejected, yamlImportRequest(strings.NewReader(body), s.Token))
+	if rejected.Code != http.StatusBadRequest || !strings.Contains(rejected.Body.String(), "redacted") || d.applyCalls != 0 {
+		t.Fatalf("support YAML was not rejected by its marker: %d %s", rejected.Code, rejected.Body)
+	}
 	if d.cfg.Connections[0].AmneziaWG != profile {
 		t.Fatal("export mutated the live profile")
 	}
@@ -192,13 +306,7 @@ func TestLocalPresetYAMLBackupAndRedaction(t *testing.T) {
 	}}
 	h := s.Handler()
 	backup := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	if backup.Code != http.StatusOK {
-		t.Fatal(backup.Code, backup.Body.String())
-	}
-	restored, err := model.Parse(backup.Body.Bytes())
-	if err != nil {
-		t.Fatal(err)
-	}
+	restored := previewYAMLBackup(t, h, backup, s.Token)
 	if len(restored.LocalPresets) != 1 || len(restored.LocalPresets[0].DisabledEntries) != 1 || restored.LocalPresets[0].DisabledEntries[0] != "internal-only.example" {
 		t.Fatalf("backup lost local preset: %+v", restored.LocalPresets)
 	}
@@ -378,6 +486,20 @@ func TestYAMLImportSerializesWithResourceExchangeBeforeReading(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("YAML import did not release gate: %d %s", w.Code, w.Body)
 	}
+}
+
+func previewYAMLBackup(t *testing.T, h http.Handler, backup *httptest.ResponseRecorder, token string) *model.Config {
+	t.Helper()
+	if backup.Code != http.StatusOK {
+		t.Fatalf("backup: %d %s", backup.Code, backup.Body)
+	}
+	preview := httptest.NewRecorder()
+	h.ServeHTTP(preview, yamlImportRequest(bytes.NewReader(backup.Body.Bytes()), token))
+	var restored model.Config
+	if err := json.Unmarshal(preview.Body.Bytes(), &restored); preview.Code != http.StatusOK || err != nil {
+		t.Fatalf("backup preview: %d %s (%v)", preview.Code, preview.Body, err)
+	}
+	return &restored
 }
 
 func yamlImportRequest(body io.Reader, token string) *http.Request {

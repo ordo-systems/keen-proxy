@@ -10,12 +10,15 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/api"
+	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
@@ -51,7 +54,7 @@ func TestStartupStateRequiresAnActiveDaemonOrAPIBindWhenParked(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			called := false
-			err := serveAPI(ctx, cfg, api.NewDemo(cfg), nil, log, func(apiCtx context.Context) {
+			err := serveAPI(ctx, cfg.API, api.NewDemo(cfg), nil, log, func(apiCtx context.Context) {
 				called = true
 				listening <- apiCtx
 				if tc.mode == "" {
@@ -94,7 +97,7 @@ func TestNewAPITokenIsNotLogged(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&logs, nil))
 	// Token creation runs before bind. A held port exercises that branch
 	// without starting an HTTP server.
-	if err := serveAPI(t.Context(), cfg, api.NewDemo(cfg), nil, log, nil); err == nil {
+	if err := serveAPI(t.Context(), cfg.API, api.NewDemo(cfg), nil, log, nil); err == nil {
 		t.Fatal("occupied API listener unexpectedly started")
 	}
 	raw, err := os.ReadFile(cfg.API.TokenFile)
@@ -133,6 +136,44 @@ func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 		if !strings.Contains(rules, "-d "+prefix.String()+" -j RETURN") {
 			t.Errorf("dry-run plan lost protected destination %s:\n%s", prefix, rules)
 		}
+	}
+}
+
+func TestDryRunPreservesRoutingAcrossConfigMigration(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	raw := []byte(`schema_version: 1
+groups:
+  - name: Block
+    target: block
+    entries: [blocked.example]
+  - name: Direct
+    target: direct
+    entries: [work.example, 198.51.100.0/24, excluded.example]
+    disabled_entries: [excluded.example]
+`)
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dryRun := func() compile.Output {
+		t.Helper()
+		out, err := dryRunOutput(path, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), func(model.LAN) (netfilter.Topology, error) {
+			return netfilter.Topology{}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	before := dryRun()
+	if got, err := os.ReadFile(path); err != nil || string(got) != string(raw) {
+		t.Fatalf("read-only dry-run changed the legacy configuration: %q, %v", got, err)
+	}
+	if err := configstore.Migrate(path); err != nil {
+		t.Fatal(err)
+	}
+	if after := dryRun(); !reflect.DeepEqual(before, after) {
+		t.Fatal("disk migration changed the compiled routing or firewall configuration")
 	}
 }
 

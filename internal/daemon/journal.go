@@ -115,6 +115,7 @@ func configChanges(prev, cfg *model.Config) string {
 		}
 	}
 	count("connections", len(prev.Connections), len(cfg.Connections), reflect.DeepEqual(prev.Connections, cfg.Connections))
+	count("subscriptions", len(prev.Subscriptions), len(cfg.Subscriptions), slices.Equal(prev.Subscriptions, cfg.Subscriptions))
 	count("groups", len(prev.Groups), len(cfg.Groups), reflect.DeepEqual(prev.Groups, cfg.Groups))
 	count("networks", len(prev.Networks), len(cfg.Networks), reflect.DeepEqual(prev.Networks, cfg.Networks))
 	count("devices", len(prev.Clients), len(cfg.Clients), reflect.DeepEqual(prev.Clients, cfg.Clients))

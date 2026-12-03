@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
@@ -218,7 +219,7 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertDevice(defaultMAC, "network", "")
-	saved, err := model.Load(d.opt.ConfigPath)
+	saved, err := configstore.Load(d.opt.ConfigPath)
 	if err != nil || saved.NDMSPolicy != "" || !slices.Equal(saved.Clients, cfg.Clients) {
 		t.Fatalf("NDMS runtime changes were persisted: %v (%v)", saved, err)
 	}

@@ -10,6 +10,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/filterlist"
@@ -30,7 +31,7 @@ type DNSInfo struct {
 
 // PreviousConfig loads the validated snapshot saved before the latest persisted change.
 func (d *Daemon) PreviousConfig() (*model.Config, error) {
-	return model.Load(d.opt.ConfigPath + ".previous")
+	return configstore.Previous(d.opt.ConfigPath)
 }
 
 // DNSCheck reports a single resolver probe with latency in milliseconds.

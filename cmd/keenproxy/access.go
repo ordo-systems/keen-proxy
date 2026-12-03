@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 )
 
 // ifaceLookup returns addresses configured on a local interface. It must not
@@ -39,7 +39,7 @@ func rejectAccessConflict(key, showURL, dryRun, uiDemo bool) error {
 // discloseAccess prints the current token or configured panel URL.
 // A printed URL is only an address from configuration; it is not a reachability check.
 func discloseAccess(w io.Writer, configPath string, key bool) error {
-	cfg, err := model.Load(configPath)
+	cfg, err := configstore.Load(configPath)
 	if err != nil {
 		return err
 	}

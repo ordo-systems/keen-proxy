@@ -2,6 +2,26 @@
 # Drive the native bootstrap and procd on a real nftables forwarding path.
 set -eu
 
+config=/etc/keenproxy/config.yaml
+lock=/var/lock/keenproxy-install.lock
+unchanged_legacy() {
+    cmp /tmp/legacy-current.yaml "$config"
+    cmp /tmp/legacy-previous.yaml "$config.previous"
+    test ! -e "$config.store"
+}
+
+# Called by rc.common only after the real procd instance reported startup.
+if [ "${1:-}" = legacy-ready ]; then
+    test -d "$lock"
+    grep -Eq '^active [0-9]+$' /var/run/keenproxy/startup-state
+    unchanged_legacy
+    if [ "$2" = fail ]; then
+        # Fail the old installer's routing check, not candidate validation or procd startup.
+        iptables -w -t nat -D PREROUTING -j KEENPROXY_TCP
+    fi
+    exit 0
+fi
+
 opkg install ip-full ip6tables-nft
 ip6tables --version | grep -F '(nf_tables)'
 mkdir -p /var/run/ubus
@@ -55,12 +75,20 @@ printf '%s\n' "$output"
 printf '%s\n' "$output" | grep -q '^--- PASS: TestPlatformNativeECHRouting'
 
 mkdir -p /etc/keenproxy
-cat >/etc/keenproxy/config.yaml <<'YAML'
+cat >"$config" <<'YAML'
+# Keep the exact legacy bytes for a manual downgrade.
+schema_version: 1
 lan: {interface: kp-lan}
 api: {listen: '127.0.0.1:8086', token_file: /etc/keenproxy/token}
 dns: {listen: '127.0.0.1:5354', upstreams: ['udp://198.51.100.2:53']}
 intercept: {mode: redirect}
+groups:
+  - {name: Current mixed, target: block, entries: [match.test, 203.0.113.42], disabled_entries: [match.test]}
+  - {name: Current direct, target: direct, entries: [direct.test]}
 YAML
+sed 's/Current mixed/Previous mixed/; s/203\.0\.113\.42/203.0.113.43/' "$config" >"$config.previous"
+cp "$config" /tmp/legacy-current.yaml
+cp "$config.previous" /tmp/legacy-previous.yaml
 cat >/usr/bin/probe-forwarding <<'SH'
 #!/bin/sh
 set -eu
@@ -103,6 +131,21 @@ done
 cp "/tmp/mirror/$src" "$out"
 SH
 chmod 755 "$curl_path"
+
+snapshot_config() {
+    token=$(cat /etc/keenproxy/token)
+    for endpoint in config config/previous; do
+        "$curl_path.original" -fsS --retry 4 --retry-delay 1 --retry-connrefused --max-time 5 \
+            -H "Authorization: Bearer $token" "http://127.0.0.1:8086/api/$endpoint" \
+            -o "/tmp/$1-${endpoint##*/}.json"
+        # The API's draft revision token intentionally changes after a restart.
+        jsonfilter -i "/tmp/$1-${endpoint##*/}.json" \
+            -e '@.groups' -e '@.lan' -e '@.dns' -e '@.intercept' \
+            >"/tmp/$1-${endpoint##*/}.routing"
+        test -s "/tmp/$1-${endpoint##*/}.routing"
+    done
+}
+
 for tag in v1.2.3 v1.2.4 v1.2.5; do
     dir="/tmp/mirror/$tag"
     mkdir -p "$dir"
@@ -110,7 +153,14 @@ for tag in v1.2.3 v1.2.4 v1.2.5; do
     {
         printf '%s\n' '#!/bin/sh /etc/rc.common' \
             'if [ "${action:-}" = start ] && [ -f /tmp/check-forwarding ]; then probe-forwarding blocked || exit 1; fi'
-        tail -n +2 /work/tools/keenproxy.openwrt
+        sed '1d; s/^service_started()/stock_service_started()/' /work/tools/keenproxy.openwrt
+        cat <<'SH'
+service_started() {
+    stock_service_started || return 1
+    [ -z "${KP_LEGACY_UPGRADE:-}" ] ||
+        sh /work/update-guard.sh legacy-ready "$KP_LEGACY_UPGRADE"
+}
+SH
     } >"$dir/keenproxy.openwrt"
     if [ "$tag" = v1.2.4 ]; then
         printf '%s\n' '#!/bin/sh' '[ "$1" = -dry-run ]' >"$dir/keenproxy-linux-arm64"
@@ -119,6 +169,11 @@ for tag in v1.2.3 v1.2.4 v1.2.5; do
 done
 
 install() { KEENPROXY_PLATFORM=openwrt sh /work/tools/bootstrap.sh --version "$1"; }
+legacy=/tmp/mirror/v0.14.4
+legacy_upgrade() {
+    KP_LEGACY_UPGRADE="$1" KEENPROXY_PLATFORM=openwrt sh -s -- \
+        --version v1.2.3 --expect-current v0.14.4 --expect-variant full <"$legacy/bootstrap.sh"
+}
 if ! probe-forwarding open; then
     ip -n lan -6 route get 2001:db8:2::2
     ip -n wan -6 route get 2001:db8:1::2
@@ -132,8 +187,44 @@ if ! probe-forwarding open; then
     echo 'FAIL: OpenWrt packet test requires direct forwarding before upgrade' >&2
     exit 1
 fi
-install v1.2.3
+install v0.14.4
 touch /tmp/check-forwarding
+
+if legacy_upgrade fail >/tmp/legacy-upgrade.log 2>&1; then
+    cat /tmp/legacy-upgrade.log
+    echo 'FAIL: old installer accepted a candidate without TCP interception' >&2
+    exit 1
+fi
+cat /tmp/legacy-upgrade.log
+grep -Fxq 'KeenProxy: traffic interception is not active' /tmp/legacy-upgrade.log
+grep -Fxq 'KeenProxy: restoring the previous installation' /tmp/legacy-upgrade.log
+test ! -e "$lock"
+unchanged_legacy
+test ! -e /tmp/forwarding-leak
+grep -Fxq 'current v0.14.4' /usr/share/keenproxy/release
+cmp "$legacy/keenproxy-linux-arm64" /usr/bin/keenproxy
+cmp "$legacy/keenproxy.openwrt" /etc/init.d/keenproxy
+iptables -t nat -C PREROUTING -j KEENPROXY_DNS
+probe-forwarding open
+snapshot_config old
+
+legacy_upgrade success
+for attempt in $(seq 1 15); do
+    if grep -qx 'schema_version: 2' "$config" && [ ! -e "$lock" ]; then break; fi
+    sleep 1
+done
+grep -qx 'schema_version: 2' "$config"
+test ! -e "$lock"
+digest=$(sha256sum /tmp/legacy-current.yaml)
+cmp /tmp/legacy-current.yaml "$config.store/pre-upgrade-${digest%% *}.yaml"
+
+# Restart from the v2 root and require previous to load without the legacy sidecar.
+rm -f "$config.previous"
+/etc/init.d/keenproxy restart
+snapshot_config migrated
+cmp /tmp/old-config.routing /tmp/migrated-config.routing
+cmp /tmp/old-previous.routing /tmp/migrated-previous.routing
+echo 'OpenWrt: v0.14.4 rollback leaves v1 intact; successful upgrade migrates current and previous after unlock'
 
 cat >/etc/config/firewall <<'UCI'
 config defaults

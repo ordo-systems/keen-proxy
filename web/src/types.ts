@@ -53,6 +53,7 @@ export interface Subscription {
   id: string
   name: string
   url: string
+  send_hwid?: boolean
   disabled?: boolean
   mode: SubscriptionMode
   // Member connection ID used in manual mode.
@@ -279,6 +280,8 @@ export interface Status {
   // A live configuration whose YAML write failed is being retried; a restart
   // before it succeeds would restore older state.
   save_pending?: boolean
+  save_durability_uncertain?: boolean
+  config_migration_pending?: boolean
 }
 
 // Discovered LAN device and its resolved client/routing identity.

@@ -62,6 +62,10 @@ type Status struct {
 	// SavePending marks a live configuration whose YAML write failed and is
 	// being retried; a restart before it succeeds would restore older state.
 	SavePending bool `json:"save_pending,omitempty"`
+	// SaveDurabilityUncertain distinguishes an unconfirmed root commit from a failed write before commit.
+	SaveDurabilityUncertain bool `json:"save_durability_uncertain,omitempty"`
+	// ConfigMigrationPending means startup has not yet committed the split format.
+	ConfigMigrationPending bool `json:"config_migration_pending,omitempty"`
 }
 
 // Status snapshots runtime health under d.mu and checks active firewall entry jumps.
@@ -99,6 +103,8 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	}
 	st.OpenWrtScope = d.openWrtScopeStateLocked(scopeCfg, st.Firewall)
 	st.SavePending = d.unsaved != nil
+	st.SaveDurabilityUncertain = d.saveDurabilityUncertain
+	st.ConfigMigrationPending = d.migrationPending
 	st.ConfigRevision = d.cfg.Revision
 	st.GeoIP = d.geoInfoLocked()
 	st.ConnCountries = d.geo.conns

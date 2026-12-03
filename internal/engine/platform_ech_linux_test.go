@@ -114,10 +114,7 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 	if err := os.WriteFile(tokenPath, []byte(token+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	startPlatformDetourDaemon(t, dir, configPath, iptables, restore)
-	waitPlatformECH(t, ctx, "native DNS REDIRECT", func() error {
-		return exec.CommandContext(ctx, iptables, "-w", "-t", "nat", "-C", "PREROUTING", "-j", "KEENPROXY_DNS").Run()
-	})
+	done := startPlatformDetourDaemon(t, dir, configPath, iptables, restore)
 	probeLAN := func(role string) {
 		t.Helper()
 		if out, err := inNamespace("lan", role).CombinedOutput(); err != nil {
@@ -126,7 +123,6 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 			t.Logf("%s", out)
 		}
 	}
-	probeLAN("lan")
 	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}}
 	t.Cleanup(client.CloseIdleConnections)
 	apiRequest := func(method, path string, body io.Reader, result any) error {
@@ -153,6 +149,27 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 		}
 		return json.NewDecoder(resp.Body).Decode(result)
 	}
+	// The DNS jump can appear before startup finishes installing the other
+	// firewall rules and resumes DNS admission. Wait for the active plan.
+	waitPlatformECH(t, ctx, "active interception", func() error {
+		select {
+		case <-done:
+			t.Fatal("daemon exited before activating interception")
+		default:
+		}
+		var status struct {
+			Firewall bool   `json:"firewall"`
+			DNS      string `json:"dns"`
+		}
+		if err := apiRequest(http.MethodGet, "status", nil, &status); err != nil {
+			return err
+		}
+		if !status.Firewall || status.DNS == "" {
+			return fmt.Errorf("interception not active: %+v", status)
+		}
+		return nil
+	})
+	probeLAN("lan")
 	waitPlatformECH(t, ctx, "routes for both TLS connections", func() error {
 		var page struct{ Entries []journal.Entry }
 		if err := apiRequest(http.MethodGet, "journal/routes?limit=50", nil, &page); err != nil {

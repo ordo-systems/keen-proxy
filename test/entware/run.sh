@@ -1,5 +1,5 @@
 #!/bin/sh
-# Stage a released ARM64 baseline and a current test build for the Docker router.
+# Stage released ARM64 baselines and a current test build for the Docker router.
 # KP_ENTWARE_ARCH=amd64 instead stages the current build against the real x64
 # Entware feed and runs only the native ECH regression: the released update
 # assets and the AdGuard fixture exist for ARM64 only.
@@ -32,13 +32,20 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+fetch_release() {
+    tag=$1
+    shift
+    release="$work/releases/$tag"
+    mkdir -p "$release"
+    base="https://github.com/ordo-systems/keen-proxy/releases/download/$tag"
+    for asset in SHA256SUMS keenproxy-linux-arm64 S99keenproxy install.sh "$@"; do
+        curl -fsSL --retry 2 --max-time 120 "$base/$asset" -o "$release/$asset"
+    done
+}
 
 if [ "$arch" = arm64 ]; then
-    mkdir "$work/release"
-    base=https://github.com/ordo-systems/keen-proxy/releases/download/v0.9.2
-    for asset in SHA256SUMS keenproxy-linux-arm64 S99keenproxy install.sh; do
-        curl -fsSL --retry 2 --max-time 120 "$base/$asset" -o "$work/release/$asset"
-    done
+    fetch_release v0.9.2
+    fetch_release v0.14.4 bootstrap.sh
 fi
 
 CGO_ENABLED=0 GOOS=linux GOARCH=$goarch "$@" build -tags "$tags" -o "$work/keenproxy" ./cmd/keenproxy
@@ -60,7 +67,7 @@ docker build --platform "$platform" --build-arg DEBIAN_BASE=arm64v8/debian:bookw
 docker run --rm --init --privileged --platform "$platform" -e "KP_ENTWARE_FEED=$feed" -e "KP_ENTWARE_ARCH=$arch" \
     --mount "type=bind,source=$work/keenproxy,target=/work/keenproxy,readonly" \
     --mount "type=bind,source=$work/keenproxy-detour-test,target=/work/keenproxy-detour-test,readonly" \
-    --mount "type=bind,source=$work/release,target=/work/release-0.9.2,readonly" \
+    --mount "type=bind,source=$work/releases,target=/work/releases,readonly" \
     --mount "type=bind,source=$PWD/tools,target=/work/tools,readonly" \
     --mount "type=bind,source=$PWD/test/entware/topology.sh,target=/work/topology.sh,readonly" \
     --mount "type=bind,source=$PWD/test/entware/smoke.sh,target=/work/smoke.sh,readonly" \

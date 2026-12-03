@@ -944,7 +944,10 @@ ok "SIGTERM removed all KEENPROXY rules"
 # that the real generated shell hook, rather than polling, repairs traffic.
 mkdir -p /opt/bin /opt/etc/keenproxy /opt/etc/ndm /var/run
 cp "$KEENPROXY" /opt/bin/keenproxy
+# Copy the entire saved snapshot only after its writer has stopped.
 cp /tmp/config.yaml /opt/etc/keenproxy/config.yaml
+mkdir -p -m 700 /opt/etc/keenproxy/config.yaml.store
+cp -R /tmp/config.yaml.store/. /opt/etc/keenproxy/config.yaml.store/
 # The same /opt layout can be used without NDM (for example OpenWrt/Entware).
 # It must create no hook state and still repair through the periodic watchdog.
 /opt/bin/keenproxy -config /opt/etc/keenproxy/config.yaml -rule-sets /tmp/portable/rule-sets -watch 1s \

@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
@@ -212,11 +213,11 @@ func TestMemoryLimitStartupApplyAndClear(t *testing.T) {
 	unsaved := d.Config()
 	unsaved.System.MemoryLimitMiB = new(model.MemoryLimitMiB(250))
 	err := d.Apply(context.Background(), unsaved)
-	if err == nil || !strings.Contains(err.Error(), "not saved") {
+	if !errors.Is(err, ErrConfigNotSaved) {
 		t.Fatalf("applied-but-unsaved: %v", err)
 	}
 	requireLimit(t, 250*memoryMiB)
-	saved, err := model.Load(path)
+	saved, err := configstore.Load(path)
 	if err != nil || saved.System.MemoryLimitMiB == nil || *saved.System.MemoryLimitMiB != 400 {
 		t.Fatalf("unsaved apply changed the file: %+v %v", saved, err)
 	}
@@ -287,7 +288,7 @@ func TestMemoryLimitStartupApplyAndClear(t *testing.T) {
 	if details := lastAudit(t, d, "memory limit cleared"); !strings.Contains(details, "core not restarted") {
 		t.Fatalf("clear audit: %s", details)
 	}
-	reloaded, err := model.Load(path)
+	reloaded, err := configstore.Load(path)
 	if err != nil || reloaded.System.MemoryLimitMiB != nil {
 		t.Fatalf("clear was not saved: %+v %v", reloaded, err)
 	}

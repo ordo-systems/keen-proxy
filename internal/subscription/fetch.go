@@ -2,7 +2,10 @@ package subscription
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/tls"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/idna"
 
 	"github.com/ordo-systems/keen-proxy/internal/publicip"
 )
@@ -170,7 +175,46 @@ func checkFeedRedirect(req *http.Request, via []*http.Request) error {
 		req.Header.Del("Cookie")
 		req.URL.User = nil
 	}
+	if req.Header.Get("X-Hwid") != "" && hwidOrigin(req.URL) != hwidOrigin(original) {
+		req.Header.Del("X-Hwid")
+	}
 	return nil
+}
+
+// hwidOrigin is shared by ID derivation and redirect admission. Unlike the
+// transport's local-address exception, it equates explicit default ports.
+func hwidOrigin(u *url.URL) string {
+	host, port := u.Hostname(), u.Port()
+	if ip, err := netip.ParseAddr(host); err == nil && ip.Is6() {
+		host = ip.String() // Preserve the case of any IPv6 zone.
+	} else if !strings.Contains(host, ":") {
+		if strings.ContainsFunc(host, func(r rune) bool { return r > 127 }) {
+			// Match net/http's IDNA lookup; Unicode case folding alone is unsafe.
+			if ascii, err := idna.Lookup.ToASCII(host); err == nil {
+				host = strings.ToLower(ascii)
+			}
+		} else {
+			host = strings.ToLower(host)
+		}
+	}
+	if port == "" {
+		port = "80"
+		if u.Scheme == "https" {
+			port = "443"
+		}
+	} else if n, err := strconv.ParseUint(port, 10, 16); err == nil {
+		port = strconv.FormatUint(n, 10)
+	}
+	return u.Scheme + "://" + net.JoinHostPort(host, port)
+}
+
+// feedHWID derives a stable 128-bit identifier without exposing the secret.
+func feedHWID(secret string, u *url.URL) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	mac.Write([]byte("keenproxy:subscription-hwid:v1\x00"))
+	mac.Write([]byte(hwidOrigin(u)))
+	var digest [sha256.Size]byte
+	return hex.EncodeToString(mac.Sum(digest[:0])[:16])
 }
 
 // Fetch downloads a subscription body and its traffic accounting header.
@@ -178,7 +222,7 @@ func checkFeedRedirect(req *http.Request, via []*http.Request) error {
 // the response is size-bounded. Errors are safe categories: raw transport
 // error text can embed the feed URL or a provider-controlled Location header,
 // and these errors reach the status API and the audit journal.
-func Fetch(ctx context.Context, rawURL string) ([]byte, *Userinfo, error) {
+func Fetch(ctx context.Context, rawURL, installationSecret string) ([]byte, *Userinfo, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, nil, fmt.Errorf("subscription URL must be http:// or https://")
@@ -191,6 +235,9 @@ func Fetch(ctx context.Context, rawURL string) ([]byte, *Userinfo, error) {
 	}
 	// Some providers gate feeds on a client User-Agent.
 	req.Header.Set("User-Agent", "KeenProxy")
+	if installationSecret != "" {
+		req.Header.Set("X-Hwid", feedHWID(installationSecret, u))
+	}
 	client := newFeedClient(u)
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)

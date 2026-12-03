@@ -48,6 +48,8 @@ type Daemon interface {
 	RefreshDomains(context.Context, []string, bool) (daemon.DomainStatus, error)
 	Config() *model.Config
 	Apply(ctx context.Context, cfg *model.Config) error
+	// FetchSubscription downloads a feed using the installation identity when requested.
+	FetchSubscription(context.Context, string, bool) ([]byte, *subscription.Userinfo, error)
 	// RefreshSubscription downloads one feed now; a changed list waits for an
 	// idle window unless applied through the revision-checked override.
 	RefreshSubscription(ctx context.Context, id string) error
@@ -360,6 +362,10 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 		ctx = daemon.RestrictPanelAccess(ctx)
 	}
 	if err := s.D.Apply(ctx, cfg); err != nil {
+		if errors.Is(err, daemon.ErrConfigStarting) {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		if errors.Is(err, daemon.ErrStaleConfig) {
 			writeError(w, http.StatusConflict, err.Error())
 			return
@@ -480,14 +486,15 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		URL string `json:"url"`
+		URL      string `json:"url"`
+		SendHWID bool   `json:"send_hwid"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 	url := strings.TrimSpace(req.URL)
-	body, userinfo, err := subscription.Fetch(r.Context(), url)
+	body, userinfo, err := s.D.FetchSubscription(r.Context(), url, req.SendHWID)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return

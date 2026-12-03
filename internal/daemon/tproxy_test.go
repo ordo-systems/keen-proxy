@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
@@ -82,6 +83,10 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	cfg.Intercept.Mode = model.InterceptTProxy
 	cfg.API.NoTokenFrom = []string{"192.0.2.0/24"}
 	path := writeSavedConfig(t, cfg)
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	runner := &recoveryFirewall{fail: true, jumps: make(map[[3]string]bool), chains: make(map[[2]string]bool)}
 	// Model stale jumps from both modes, with unrelated firewall state.
 	staleDNS := [3]string{"nat", "PREROUTING", netfilter.ChainDNS}
@@ -136,7 +141,7 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 		}
 	}
 	assertInactive()
-	if _, err := os.Stat(path + ".previous"); !errors.Is(err, os.ErrNotExist) {
+	if _, err := d.PreviousConfig(); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("startup unexpectedly wrote a backup: %v", err)
 	}
 	if err := d.Apply(ctx, d.Config()); err == nil || !strings.Contains(err.Error(), readiness.Reason) || runner.attempts != 0 {
@@ -161,19 +166,15 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	if got := lastAudit(t, d, "Configuration apply failed"); !strings.Contains(got, "interception remains inactive") {
 		t.Errorf("failed recovery audit: %s", got)
 	}
-	if saved, err := model.Load(path); err != nil || saved.Intercept.Mode != model.InterceptTProxy {
-		t.Fatalf("failed recovery modified persisted config: %v (%v)", saved, err)
+	if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, original) {
+		t.Fatalf("failed recovery modified persisted config: %v", err)
 	}
 
 	// Stop before starting a transparent socket or changing host policy routing.
 	// Both a ready and an inconclusive retry must enter the normal apply path.
 	ruleSetDir := d.opt.RuleSetDir
-	backup := []byte("# distinct rollback snapshot\n")
+	backup := []byte("# distinct rollback snapshot\nschema_version: 1\n")
 	if err := os.WriteFile(path+".previous", backup, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	original, err := os.ReadFile(path)
-	if err != nil {
 		t.Fatal(err)
 	}
 	d.opt.RuleSetDir = path // An existing file cannot serve as the rule-set directory.
@@ -205,8 +206,9 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	if err := os.Mkdir(path+".previous", 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Apply(ctx, redirect); err == nil || !strings.Contains(err.Error(), "rollback snapshot could not be read") {
-		t.Fatalf("failed read of existing snapshot: %v", err)
+	var saveErr *os.PathError
+	if err := d.Apply(ctx, redirect); !errors.As(err, &saveErr) || saveErr.Path != path+".previous" || runner.attempts != 2 {
+		t.Fatalf("activation did not fail after firewall installation with an unreadable rollback snapshot: attempts=%d, error=%v", runner.attempts, err)
 	}
 	assertInactive()
 	if got := debug.SetMemoryLimit(-1); got != memoryBefore {
@@ -224,9 +226,6 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	if err := os.Rename(path+".held", path+".previous"); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path+".tmp", []byte("# interrupted recovery\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	if err := d.Apply(ctx, redirect); err != nil {
 		t.Fatalf("activate REDIRECT from blocked startup: %v", err)
 	}
@@ -242,10 +241,10 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	if err := d.RetrySavedTProxy(ctx); !errors.Is(err, ErrStartupNotBlocked) {
 		t.Fatalf("active daemon accepted saved retry: %v", err)
 	}
-	if saved, err := model.Load(path); err != nil || saved.Intercept.Mode != model.InterceptRedirect {
+	if saved, err := configstore.Load(path); err != nil || saved.Intercept.Mode != model.InterceptRedirect {
 		t.Fatalf("recovered config not saved: %v (%v)", saved, err)
 	}
-	if previous, err := model.Load(path + ".previous"); err != nil || previous.Intercept.Mode != model.InterceptTProxy {
+	if previous, err := d.PreviousConfig(); err != nil || previous.Intercept.Mode != model.InterceptTProxy {
 		t.Fatalf("original config was not kept as the previous configuration: %v (%v)", previous, err)
 	}
 
@@ -301,35 +300,6 @@ func TestActiveStartupSignalsAfterApplyUnderLock(t *testing.T) {
 	case <-active:
 		t.Fatal("active startup callback fired during Apply")
 	default:
-	}
-}
-
-func TestRecoverySaveRestoresPreviousAfterFinalRenameFails(t *testing.T) {
-	// Renaming the staged YAML over a directory fails after the .previous
-	// update succeeds. Keep both the existing and initially absent cases.
-	for _, withBackup := range []bool{true, false} {
-		path := t.TempDir() + "/config.yaml"
-		if err := os.Mkdir(path, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		backup := []byte("# distinct rollback snapshot\n")
-		if withBackup {
-			if err := os.WriteFile(path+".previous", backup, 0o600); err != nil {
-				t.Fatal(err)
-			}
-		}
-		err := persistRecoveryConfig(path, []byte("# original\n"), []byte("# replacement\n"))
-		var renameErr *os.LinkError
-		if !errors.As(err, &renameErr) || renameErr.Op != "rename" || renameErr.New != path {
-			t.Fatalf("expected final rename failure, got %v", err)
-		}
-		got, err := os.ReadFile(path + ".previous")
-		if withBackup && (err != nil || !bytes.Equal(got, backup)) {
-			t.Fatalf("rollback snapshot was not restored: %q (%v)", got, err)
-		}
-		if !withBackup && !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("rollback snapshot should still be absent: %q (%v)", got, err)
-		}
 	}
 }
 
@@ -399,7 +369,7 @@ func TestSuccessfulSavedRetryPreservesConfigurationFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	original := append([]byte("# preserve this YAML comment\n"), raw...)
-	backup := []byte("# distinct rollback snapshot\n")
+	backup := []byte("# distinct rollback snapshot\nschema_version: 1\n")
 	if err := os.WriteFile(path, original, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -417,6 +387,17 @@ func TestSuccessfulSavedRetryPreservesConfigurationFiles(t *testing.T) {
 	d.live.Store(cfg)
 	activated := make(chan struct{})
 	d.startupBlocked = activated
+	// A reload can activate the live snapshot only while its storage commit is known.
+	d.saveDurabilityUncertain = true
+	if err := d.RetrySavedTProxy(t.Context()); err == nil {
+		t.Fatal("saved retry activated interception against an unconfirmed root")
+	}
+	select {
+	case <-activated:
+		t.Fatal("saved retry released startup before persistence was confirmed")
+	default:
+	}
+	d.saveDurabilityUncertain = false
 	if err := d.RetrySavedTProxy(t.Context()); err != nil {
 		t.Fatal(err)
 	}

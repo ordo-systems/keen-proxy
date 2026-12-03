@@ -561,10 +561,7 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, classes []cl
 
 // connectionOutbounds supplies the same dependency graph to runtime and validation.
 func connectionOutbounds(c *model.Config, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string) []obj {
-	// Each failover chain can add a disabled-ID relay as well as its selector.
-	out := make([]obj, 1, 2+len(conns.outbounds)+2*len(chains)+len(subChains))
-	out[0] = obj{"type": "direct", "tag": tagDirect}
-	out = append(out, conns.outbounds...)
+	out := slices.Concat([]obj{{"type": "direct", "tag": tagDirect}}, conns.outbounds)
 	// Raw dependencies keep their configured tag without starting its disabled transport.
 	for i := range c.Connections {
 		cn := &c.Connections[i]

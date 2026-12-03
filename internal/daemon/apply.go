@@ -205,13 +205,13 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	d.syncSubscriptionSourcesLocked(prev, cfg)
 	d.trackRemovedConnectionsLocked(prev, cfg)
 	d.live.Store(cfg)
-	geoChanged := geoDownloadChanged(prev, cfg)
-	if geoChanged {
-		d.cancelGeoUpdateLocked(errGeoSuperseded)
-	}
 	if activation != nil {
 		d.startupBlocked = nil
 		close(activation)
+	}
+	geoChanged := geoDownloadChanged(prev, cfg)
+	if geoChanged {
+		d.cancelGeoUpdateLocked(errGeoSuperseded)
 	}
 	if geoChanged || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases) {
 		// Check the new download policy and newly enabled databases promptly.

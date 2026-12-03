@@ -981,13 +981,13 @@ class StressTests(unittest.TestCase):
             self.assertEqual(capture["echo"]["timeouts"], [{"at": closed, "peer_port": 50000}])
 
     def test_stop_error_reports_dump_and_publication_times_without_attribution(self):
-        def run(go, publish=None):
+        def run(go, publish=None, client=None, stop_error="stress client failed: 1"):
             """`go` builds the Go fakes for a directory; `publish` writes the client state."""
             with tempfile.TemporaryDirectory() as tmp:
                 directory = Path(tmp)
                 output = directory / "result.json"
                 state_path = directory / "state.json"
-                client = Proc(steps=[1])
+                client = client or Proc(steps=[1])
                 if publish is not None:
                     publish(state_path)
                 fixture = type("F", (), {
@@ -1005,7 +1005,7 @@ class StressTests(unittest.TestCase):
                     stress.guarded(directory, output, scenario.Cleanup(), fixture, run_state, stall)
                 report = json.loads(output.read_text())
                 self.assertEqual(report["error"], "stream 3 is not progressing")
-                self.assertEqual(report["stop_error"], "stress client failed: 1")
+                self.assertEqual(report["stop_error"], stop_error)
                 return report, json.loads((directory / "live-stall.json").read_text())
 
         def final(state_path, errors):
@@ -1023,14 +1023,15 @@ class StressTests(unittest.TestCase):
         report, capture = run(dump_resets_client, healthy)
         self.assertNotIn("stop_after_diagnostic_shutdown", report)
         self.assertEqual(report["diagnostic_signal_at"], capture["diagnostic_signal_at"])
-        self.assertGreater(report["client_final_published_at"], report["diagnostic_signal_at"])
+        self.assertGreater(report["client_last_publication"]["published_at"], report["diagnostic_signal_at"])
+        self.assertEqual(report["client_last_publication"]["live"], 0)
 
         # A reset published before the dump: the times show the order, and
         # there is still no attribution.
         report, capture = run(lambda d, _s: [("keenproxy", GoProc(45, d / "keenproxy.log"))],
                               lambda path: final(path, reset))
         self.assertNotIn("stop_after_diagnostic_shutdown", report)
-        self.assertLess(report["client_final_published_at"], report["diagnostic_signal_at"])
+        self.assertLess(report["client_last_publication"]["published_at"], report["diagnostic_signal_at"])
 
         # Exit 2 from a panic, with no SIGQUIT header, is not a dump.
         def panicked(directory, _state_path):
@@ -1044,13 +1045,36 @@ class StressTests(unittest.TestCase):
 
         # An unreadable client publication has no publication time.
         report, capture = run(lambda d, _s: [("keenproxy", GoProc(45, d / "keenproxy.log"))])
-        self.assertIsNone(report["client_final_published_at"])
+        self.assertIn("error", report["client_last_publication"])
         self.assertIn("publication_error", capture["client_before_signal"])
+
+        # A client killed after the stop timeout leaves a heartbeat. It is
+        # reported with its live count, never as a terminal publication.
+        def heartbeat(path):
+            scenario.save_json(path, dict(live_state(10.0), published_at=stress.time.monotonic()))
+        report, capture = run(lambda d, _s: [("keenproxy", GoProc(45, d / "keenproxy.log"))], heartbeat,
+                              client=Proc(steps=["timeout", -9]), stop_error="stress client stop timed out")
+        self.assertIn("diagnostic_signal_at", report)
+        self.assertEqual(report["client_last_publication"]["live"], 32)
+        self.assertNotIn("client_final_published_at", report)
 
         # No live Go process: no signal at all.
         report, capture = run(lambda d, _s: [("keenproxy", GoProc(45, d / "keenproxy.log", code=2))], healthy)
         self.assertNotIn("diagnostic_signal_at", report)
         self.assertNotIn("diagnostic_signal_at", capture)
+
+    def test_client_snapshot_samples_liveness_once(self):
+        class Exiting(Proc):
+            def __init__(self):
+                super().__init__()
+                self.polls = [None, 1]
+
+            def poll(self):
+                return self.polls.pop(0) if self.polls else 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = stress.client_snapshot({"client": (Exiting(), Path(tmp) / "state.json", Path(tmp) / "stop")})
+        self.assertEqual((snapshot["running"], snapshot["returncode"]), (True, None))
 
     def test_echo_list_and_count_share_the_watch_cutoff(self):
         with tempfile.TemporaryDirectory() as tmp:

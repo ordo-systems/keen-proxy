@@ -830,7 +830,8 @@ def client_snapshot(run_state):
     if client is None:
         return {"running": False, "error": "stress client is not owned"}
     process, state_path, _stop_path = client
-    snapshot = {"running": process.poll() is None, "returncode": process.poll()}
+    returncode = process.poll()  # one sample, so both fields agree
+    snapshot = {"running": returncode is None, "returncode": returncode}
     try:
         snapshot["publication"] = read_state(state_path)
     except Exception as exc:
@@ -1041,16 +1042,19 @@ def attempt(action, result, key):
     return None
 
 
-def final_published_at(state_path):
-    """Publication time of the client's last state, or None when unreadable.
+def last_publication(state_path):
+    """Time and live count of the last client state written, if readable.
 
-    The client stamps its final publication after closing sockets, so this
-    time follows the error it reports and does not order it against SIGQUIT.
+    A killed client or a failed final write can leave a heartbeat (`live` > 0)
+    instead of the terminal publication (`live` == 0). Neither time orders a
+    client error against SIGQUIT: the terminal one is stamped after the
+    sockets close.
     """
     try:
-        return read_state(state_path).get("published_at")
-    except Exception:
-        return None
+        state = read_state(state_path)
+    except Exception as exc:
+        return {"error": str(exc)}
+    return {"published_at": state.get("published_at"), "live": state.get("live")}
 
 
 def guarded(directory, output, cleanup, fixture, run_state, body):
@@ -1073,7 +1077,7 @@ def guarded(directory, output, cleanup, fixture, run_state, body):
             # Report times only. A client error cannot be ordered against the
             # dump reliably, so no attribution is made.
             result["diagnostic_signal_at"] = run_state["diagnostic_signal_at"]
-            result["client_final_published_at"] = final_published_at(client[1])
+            result["client_last_publication"] = last_publication(client[1])
         if isinstance(exc, StreamStalled) and exc.sample_error is not None:
             result["stall_sample_error"] = exc.sample_error
             attempt(lambda: capture_live_stall(fixture, exc), result, "live_diagnostic_error")

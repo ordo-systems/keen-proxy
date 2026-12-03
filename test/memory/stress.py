@@ -785,6 +785,52 @@ def udp_snapshots(fixture):
     return snapshots
 
 
+def link_snapshots(fixture):
+    """Interface RX/TX error and drop counters.
+
+    The WAN tunnel interfaces (memwg1, memwg2) are non-persistent TUN devices
+    owned by sbserver, so they disappear once SIGQUIT ends it.
+    """
+    snapshots = {}
+    for role, namespace in (("router", fixture.router), ("wan", fixture.wan)):
+        snapshot = {"started_at": time.monotonic()}
+        try:
+            snapshot["output"] = fixture.execute(namespace, "ip", "-s", "link", "show", timeout=0.5)
+        except Exception as exc:
+            snapshot["error"] = str(exc)
+        snapshots[role] = snapshot
+    return snapshots
+
+
+def echo_interruptions(fixture, until):
+    """Echo connections the fixture closed itself before `until`.
+
+    The echo server drops a connection after scenario.ECHO_IDLE_TIMEOUT seconds of
+    blocked I/O. A client reset or a flat counter after that point reflects the
+    fixture, not a tunnel that never recovered.
+    """
+    try:
+        state = json.loads((fixture.directory / "server-active.json").read_text())
+    except Exception as exc:
+        return {"error": "echo server state unreadable: " + str(exc)}
+    timeouts = [event for event in state.get("timeouts") or [] if event.get("at", until + 1) <= until]
+    return {"timeouts": timeouts, "timeout_count": state.get("timeout_count", 0)}
+
+
+def client_snapshot(run_state):
+    """Client state just before diagnostics start ending processes."""
+    client = (run_state or {}).get("client")
+    if client is None:
+        return {"running": False, "error": "stress client is not owned"}
+    process, state_path, _stop_path = client
+    snapshot = {"running": process.poll() is None, "returncode": process.poll()}
+    try:
+        snapshot["publication"] = read_state(state_path)
+    except Exception as exc:
+        snapshot["publication_error"] = str(exc)
+    return snapshot
+
+
 def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=time.monotonic,
                    sleep=time.sleep, interval=SAMPLE_INTERVAL):
     """Diagnostic only: tell a transient pause from a stream that never resumes.
@@ -794,7 +840,7 @@ def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=t
     recovers on its own (TCP backoff) or stays stuck (a lost wakeup or deadlock).
     """
     started = monotonic()
-    report = {"stalled_verified": before["verified"][index], "recovered": False}
+    report = {"stalled_verified": before["verified"][index], "recovered": False, "started_at": started}
     others = sum(value for position, value in enumerate(before["verified"]) if position != index)
     last_seq, advanced_at = before.get("seq"), started
     while True:
@@ -867,6 +913,14 @@ def capture_live_stall(fixture, stall, run_state=None):
             capture["recovery"] = {"error": "stress client is not running"}
         else:
             capture["recovery"] = watch_recovery(lambda: read_state(client[1]), stall.index, stall.publication)
+        recovery = capture["recovery"]
+        echo = echo_interruptions(fixture, time.monotonic())
+        capture["echo"] = echo
+        if echo.get("timeouts"):
+            # The fixture cut the observation short; the stream could not have
+            # recovered after this point regardless of the tunnel.
+            recovery["interrupted"] = "echo server closed a blocked connection"
+            recovery["interrupted_at"] = echo["timeouts"][0]["at"]
         capture["tcp_after_watch"] = tcp_snapshots(fixture)
         try:
             # Query the endpoint directly: fixture.stats() rejects the run when
@@ -874,8 +928,15 @@ def capture_live_stall(fixture, stall, run_state=None):
             capture["api_stats"] = fixture.api("stats")
         except Exception as exc:
             capture["api_stats_error"] = str(exc)
-        # SIGQUIT closes the tunnel sockets, so keep their drop counters first.
+        # SIGQUIT closes the tunnel sockets and removes the sbserver TUN
+        # interfaces, so keep their drop and error counters first.
         capture["udp"] = udp_snapshots(fixture)
+        capture["links"] = link_snapshots(fixture)
+        capture["client_before_signal"] = client_snapshot(run_state)
+        # Client errors after this point may be caused by the goroutine dump.
+        capture["diagnostic_shutdown_at"] = time.monotonic()
+        if run_state is not None:
+            run_state["diagnostic_shutdown_at"] = capture["diagnostic_shutdown_at"]
         scenario.save_json(path, capture)
         capture["goroutines"] = dump_goroutines(fixture)
     scenario.save_json(path, capture)
@@ -956,7 +1017,11 @@ def guarded(directory, output, cleanup, fixture, run_state, body):
             attempt(lambda: capture_live_stall(fixture, exc, run_state), result, "live_diagnostic_error")
         # Stop before the post-mortem snapshot and other expensive diagnostics.
         # A failed stop retains ownership so cleanup can retry.
-        attempt(lambda: release_client(fixture, run_state), result, "stop_error")
+        stop_error = attempt(lambda: release_client(fixture, run_state), result, "stop_error")
+        if stop_error is not None and "diagnostic_shutdown_at" in run_state:
+            # SIGQUIT ended the tunnel while the client still ran; this stop
+            # error can come from the diagnostics, not from the original stall.
+            result["stop_after_diagnostic_shutdown"] = True
         if isinstance(exc, StreamStalled) and exc.sample_error is not None:
             result["stall_sample_error"] = exc.sample_error
             attempt(lambda: capture_live_stall(fixture, exc), result, "live_diagnostic_error")

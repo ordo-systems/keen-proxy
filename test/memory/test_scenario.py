@@ -2,6 +2,10 @@
 import importlib.util
 from pathlib import Path
 import json
+import socket
+import subprocess
+import sys
+import time
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -249,6 +253,47 @@ class ScenarioTests(unittest.TestCase):
             cleanup.close()
         self.assertEqual(calls, ["failed", "first"])
         cleanup.close()
+
+    def test_echo_server_records_the_connection_it_closes_on_timeout(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            active = Path(tmp) / "server-active.json"
+            launcher = ("import importlib.util, sys\n"
+                        "spec = importlib.util.spec_from_file_location('s', sys.argv[1])\n"
+                        "s = importlib.util.module_from_spec(spec); spec.loader.exec_module(s)\n"
+                        "s.TARGETS, s.PORT, s.ECHO_IDLE_TIMEOUT = ('127.0.0.1',), int(sys.argv[2]), 0.2\n"
+                        "s.echo_server(sys.argv[3])\n")
+            server = subprocess.Popen([sys.executable, "-B", "-c", launcher,
+                                       str(Path(__file__).with_name("scenario.py")), str(port), str(active)])
+            self.addCleanup(lambda: server.poll() is None and (server.kill(), server.wait()))
+            client = None
+            for _ in range(100):
+                try:
+                    client = socket.create_connection(("127.0.0.1", port), timeout=5)
+                    break
+                except ConnectionRefusedError:
+                    time.sleep(0.05)
+            self.assertIsNotNone(client, "echo server did not start listening")
+            self.addCleanup(client.close)
+            before = time.monotonic()
+            deadline = before + 5
+            state = {}
+            while time.monotonic() < deadline and not state.get("timeout_count"):
+                time.sleep(0.05)
+                try:
+                    state = json.loads(active.read_text())
+                except (OSError, ValueError):
+                    state = {}
+            server.terminate()
+            server.wait(timeout=5)
+            self.assertEqual(state["timeout_count"], 1)
+            self.assertEqual(state["tcp_connections"], 0)
+            event = state["timeouts"][0]
+            self.assertEqual(event["peer_port"], client.getsockname()[1])
+            self.assertLessEqual(before, event["at"])
+            self.assertLessEqual(event["at"], time.monotonic())
 
 
 if __name__ == "__main__":

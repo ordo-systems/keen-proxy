@@ -25,6 +25,10 @@ import uuid
 TAGS = ("wg1", "wg2")
 TARGETS = ("203.0.113.81", "203.0.113.82")
 PORT = 18080
+# The echo server closes a connection after this much blocked I/O. Stress
+# diagnostics read the recorded timeouts to tell fixture shutdown from a stall.
+ECHO_IDLE_TIMEOUT = 5
+ECHO_TIMEOUT_EVENTS = 64
 
 
 class ScenarioError(RuntimeError):
@@ -468,22 +472,38 @@ class Fixture:
 def echo_server(active_path):
     lock = threading.Lock()
     active = 0
+    timeouts = []
+    count = 0
+    def save():
+        save_json(active_path, {"tcp_connections": active, "timeout_count": count, "timeouts": list(timeouts)})
     def update(delta):
         nonlocal active
         with lock:
             active += delta
-            save_json(active_path, {"tcp_connections": active})
+            save()
+    def timed_out(peer):
+        # CLOCK_MONOTONIC is shared across network namespaces, so the stress
+        # runner can compare this time with its own observations.
+        nonlocal count
+        with lock:
+            count += 1
+            if len(timeouts) < ECHO_TIMEOUT_EVENTS:
+                timeouts.append({"at": time.monotonic(), "peer_port": peer[1]})
+            save()
     update(0)
     class TCP(socketserver.BaseRequestHandler):
         def handle(self):
             update(1)
             try:
-                self.request.settimeout(5)
+                self.request.settimeout(ECHO_IDLE_TIMEOUT)
                 while True:
                     data = self.request.recv(65536)
                     if not data:
                         return
                     self.request.sendall(data)
+            except socket.timeout:
+                timed_out(self.client_address)
+                return
             except OSError:
                 return
             finally:

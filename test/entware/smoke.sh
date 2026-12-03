@@ -10,6 +10,17 @@ config=/opt/etc/keenproxy/config.yaml
 install_lock=/opt/var/lock/keenproxy-install.lock
 . /work/topology.sh
 
+# The update guard must prove that both IPv4 and IPv6 forwarding are blocked.
+/opt/sbin/ip6tables --version
+/opt/sbin/ip6tables -w -t filter -S
+ip addr add 2001:db8:1::1/64 dev kp-lan nodad
+ip addr add 2001:db8:2::1/64 dev kp-wan nodad
+ip -n lan addr add 2001:db8:1::2/64 dev eth0 nodad
+ip -n wan addr add 2001:db8:2::2/64 dev eth0 nodad
+ip -n lan -6 route add default via 2001:db8:1::1
+ip -n wan -6 route add default via 2001:db8:2::1
+echo 1 >/proc/sys/net/ipv6/conf/all/forwarding
+
 mkdir -p /opt/etc/keenproxy
 cat >/opt/etc/keenproxy/config.yaml <<'YAML'
 lan: {interface: kp-lan}

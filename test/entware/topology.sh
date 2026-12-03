@@ -17,11 +17,9 @@ apt-get -qq -o Acquire::Retries=5 install -y --no-install-recommends ca-certific
     iputils-ping procps >/dev/null
 mkdir -p /opt/bin /opt/etc /opt/tmp /opt/var/lock
 feed=${KP_ENTWARE_FEED:-https://bin.entware.net/aarch64-k3.10}
-fetch() {
-    curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 10 --max-time 30 "$1" -o "$2"
-}
-fetch "$feed/installer/opkg" /opt/bin/opkg
-fetch "$feed/installer/opkg.conf" /opt/tmp/opkg.conf
+. /work/download.sh
+download "$feed/installer/opkg" /opt/bin/opkg
+download "$feed/installer/opkg.conf" /opt/tmp/opkg.conf
 sed s,http://,https://, /opt/tmp/opkg.conf > /opt/etc/opkg.conf
 chmod 755 /opt/bin/opkg
 # The feed's opkg invokes GNU Wget, which retries each file a few seconds apart.

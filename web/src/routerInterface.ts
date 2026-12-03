@@ -24,13 +24,13 @@ export function routerInterfaceName(device: RouterInterface): string {
   return device.label?.trim() || device.name
 }
 
-function isVPNCandidate(device: RouterInterface, lan?: Config['lan']) {
-  return device.role === 'vpn-candidate' && device.name !== lan?.interface && device.name !== lan?.wan &&
+function canSelectInterface(device: RouterInterface, lan?: Config['lan'], showAll = false) {
+  return showAll || device.role === 'vpn-candidate' && device.name !== lan?.interface && device.name !== lan?.wan &&
     !lan?.additional_interfaces?.includes(device.name)
 }
 
-export function routerVPNOptions(inventory: readonly RouterInterface[], retained?: string, lan?: Config['lan']) {
-  const choices = inventory.filter(device => isVPNCandidate(device, lan) || device.name === retained).map(device => {
+export function routerVPNOptions(inventory: readonly RouterInterface[], retained?: string, lan?: Config['lan'], showAll = false) {
+  const choices = inventory.filter(device => canSelectInterface(device, lan, showAll) || device.name === retained).map(device => {
     const label = routerInterfaceName(device)
     return { value: device.name, label: label === device.name ? label : `${label} (${device.name})` }
   })
@@ -40,8 +40,8 @@ export function routerVPNOptions(inventory: readonly RouterInterface[], retained
   return choices
 }
 
-export function canUseRouterVPN(inventory: readonly RouterInterface[] | null, value: string | null, retained?: string, lan?: Config['lan']) {
-  return value !== null && (value === retained || inventory?.some(device => device.name === value && isVPNCandidate(device, lan)) === true)
+export function canUseRouterVPN(inventory: readonly RouterInterface[] | null, value: string | null, retained?: string, lan?: Config['lan'], showAll = false) {
+  return value !== null && (value === retained || inventory?.some(device => device.name === value && canSelectInterface(device, lan, showAll)) === true)
 }
 
 // Keep the generated ID usable without asking for another field in the wizard.

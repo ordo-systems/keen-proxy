@@ -3,6 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { onBeforeRouteLeave } from 'vue-router'
 import {
   NButton,
+  NCheckbox,
   NInput,
   NSelect,
   NAlert,
@@ -54,7 +55,10 @@ const step = ref(0),
   advanced = ref(false)
 const routerDevice = ref<string | null>(null)
 const routerInventory = ref<RouterInterface[] | null>(null)
-const canUseRouterDevice = computed(() => canUseRouterVPN(routerInventory.value, routerDevice.value, undefined, store.state.config?.lan))
+const showAllRouterInterfaces = ref(false)
+const canUseRouterDevice = computed(() => canUseRouterVPN(
+  routerInventory.value, routerDevice.value, undefined, store.state.config?.lan, showAllRouterInterfaces.value,
+))
 const isRouterInterface = computed(() => protocol.value === 'router-interface')
 const fields = reactive<ManualFields>({
   id: '',
@@ -139,11 +143,16 @@ function selectProtocol(value: string) {
   if (changed) {
     routerDevice.value = null
     routerInventory.value = null
+    showAllRouterInterfaces.value = false
     fileSequence++
     resetImport(true)
   }
   error.value = ''
   validated.value = null
+}
+function setShowAllRouterInterfaces(checked: boolean) {
+  showAllRouterInterfaces.value = checked
+  if (!canUseRouterDevice.value) routerDevice.value = null
 }
 function chooseRouterDevice(device: RouterInterface) {
   applyImportedName(routerInterfaceName(device))
@@ -577,7 +586,19 @@ async function save() {
             <span>{{ t('dialog.name') }}</span>
             <NInput v-model:value="fields.name" size="large" :disabled="busy" />
           </label>
-          <RouterInterfaceSelect v-model:value="routerDevice" :disabled="busy" @inventory="routerInventory = $event" @choose="chooseRouterDevice" />
+          <NCheckbox
+            :checked="showAllRouterInterfaces"
+            :disabled="busy"
+            @update:checked="setShowAllRouterInterfaces"
+          >{{ t('ui.routerAdvancedMode') }}</NCheckbox>
+          <p v-if="showAllRouterInterfaces" class="muted">{{ t('ui.routerAdvancedHint') }}</p>
+          <RouterInterfaceSelect
+            v-model:value="routerDevice"
+            :show-all="showAllRouterInterfaces"
+            :disabled="busy"
+            @inventory="routerInventory = $event"
+            @choose="chooseRouterDevice"
+          />
         </div>
       </section>
       <section v-else>
@@ -778,7 +799,7 @@ async function save() {
           ><b>{{ reviewedDevice ? t('ui.routerVPN') : protocolOf(validated) }}</b>
         </div>
         <div v-if="reviewedDevice" class="data-row">
-          <span>{{ t('ui.routerDevice') }}</span><b class="mono">{{ reviewedDevice }}</b>
+          <span>{{ t('ui.routerEditDevice') }}</span><b class="mono">{{ reviewedDevice }}</b>
         </div>
         <div v-else-if="serverOf(validated).host || serverOf(validated).port" class="data-row">
           <span>{{ t('ui.server') }}</span

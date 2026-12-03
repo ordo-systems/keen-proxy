@@ -342,6 +342,14 @@ grep -Fxq 'current v1.2.5' "$backup/release"
 /opt/bin/sh /opt/etc/init.d/S99keenproxy stop
 echo 'PASS: offline downgrade restores v0.14.4 with both legacy snapshots and LAN DNS forwarding'
 
+# The later AdGuard fixture tests the candidate's live Apply, not the legacy API.
+mv /opt/etc/keenproxy "$backup/downgraded-config"
+mv "$backup/config" /opt/etc/keenproxy
+mv "$backup/keenproxy" /opt/bin/keenproxy
+mv "$backup/S99keenproxy" /opt/etc/init.d/S99keenproxy
+mv "$backup/release" /opt/share/keenproxy/release
+if [ -f "$backup/preferences.json" ]; then mv "$backup/preferences.json" "$preferences"; fi
+
 /work/keenproxy-detour-test -test.list '^TestPlatformNativeDetourTraffic$' | grep -qx TestPlatformNativeDetourTraffic
 KP_PLATFORM_IPTABLES=/opt/sbin/iptables KP_PLATFORM_IPTABLES_RESTORE=/opt/sbin/iptables-restore \
     /work/keenproxy-detour-test -test.run '^TestPlatformNativeDetourTraffic$' -test.v

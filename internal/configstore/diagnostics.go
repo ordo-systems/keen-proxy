@@ -6,6 +6,8 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 // DiagnosticReason classifies a storage error for logs without including paths
@@ -16,6 +18,8 @@ func DiagnosticReason(err error) string {
 	switch {
 	case errors.Is(err, ErrDurabilityUncertain):
 		return "could not confirm the configuration write on disk"
+	case errors.Is(err, model.ErrIncompletePanelTLS):
+		return model.ErrIncompletePanelTLS.Error()
 	case errors.Is(err, fs.ErrNotExist):
 		return "configuration file or directory is missing"
 	case errors.Is(err, fs.ErrPermission):

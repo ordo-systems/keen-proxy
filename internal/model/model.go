@@ -3,6 +3,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -616,6 +617,9 @@ func normalizeConnection(cn *Connection) error {
 	}
 }
 
+// ErrIncompletePanelTLS identifies a mismatched TLS file pair without exposing either path.
+var ErrIncompletePanelTLS = errors.New("api.tls_cert_file and api.tls_key_file must be set together")
+
 // Validate checks the complete configuration and aggregates errors.
 func (c *Config) Validate() error {
 	var errs []string
@@ -650,9 +654,6 @@ func (c *Config) Validate() error {
 	}
 	if _, err := netip.ParseAddrPort(c.API.Listen); err != nil {
 		add("api.listen: %v", err)
-	}
-	if (c.API.TLSCertFile == "") != (c.API.TLSKeyFile == "") {
-		add("api.tls_cert_file and api.tls_key_file must be set together")
 	}
 	for i, s := range c.API.NoTokenFrom {
 		if _, err := netip.ParsePrefix(strings.TrimSpace(s)); err != nil {
@@ -839,6 +840,12 @@ func (c *Config) Validate() error {
 		}
 	}
 
+	if (c.API.TLSCertFile == "") != (c.API.TLSKeyFile == "") {
+		if len(errs) == 0 {
+			return ErrIncompletePanelTLS
+		}
+		return fmt.Errorf("invalid configuration:\n  %s\n  %w", strings.Join(errs, "\n  "), ErrIncompletePanelTLS)
+	}
 	if len(errs) > 0 {
 		return fmt.Errorf("invalid configuration:\n  %s", strings.Join(errs, "\n  "))
 	}

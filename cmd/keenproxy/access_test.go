@@ -359,11 +359,14 @@ func TestCLIAccessFlags(t *testing.T) {
 	})
 	t.Run("incomplete TLS config", func(t *testing.T) {
 		tlsPath := filepath.Join(dir, "incomplete-tls.yaml")
-		if err := os.WriteFile(tlsPath, []byte("api: {listen: '192.0.2.9:8086', tls_key_file: /tmp/key.pem}\n"), 0o600); err != nil {
+		const privateValue = "private-fixture-value"
+		config := "api: {listen: '" + privateValue + "', tls_key_file: /tmp/key.pem}\n"
+		if err := os.WriteFile(tlsPath, []byte(config), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		stdout, stderr, code := runKeenproxy(t, "-url", "-config", tlsPath)
-		if code == 0 || stdout != "" || !strings.Contains(stderr, "api.tls_cert_file and api.tls_key_file must be set together") {
+		if code == 0 || stdout != "" || !strings.Contains(stderr, "api.tls_cert_file and api.tls_key_file must be set together") ||
+			strings.Contains(stderr, privateValue) || strings.Contains(stderr, "/tmp/key.pem") {
 			t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
 		}
 	})

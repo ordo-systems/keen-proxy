@@ -170,7 +170,36 @@ func checkFeedRedirect(req *http.Request, via []*http.Request) error {
 		req.Header.Del("Cookie")
 		req.URL.User = nil
 	}
+	if !sameHWIDOrigin(req.URL, original) {
+		req.Header.Del("X-Hwid")
+	}
 	return nil
+}
+
+// sameHWIDOrigin treats explicit default ports and DNS host case as equivalent
+// without expanding the transport's exact-authority local-address exception.
+func sameHWIDOrigin(a, b *url.URL) bool {
+	if a.Scheme != b.Scheme {
+		return false
+	}
+	ah, bh := a.Hostname(), b.Hostname()
+	if ah != bh {
+		// Unicode case folding can equate distinct IDNA names.
+		nonASCII := func(r rune) bool { return r > 127 }
+		if !strings.EqualFold(ah, bh) || strings.ContainsFunc(ah, nonASCII) || strings.ContainsFunc(bh, nonASCII) {
+			return false
+		}
+	}
+	port := func(u *url.URL) string {
+		if p := u.Port(); p != "" {
+			return p
+		}
+		if u.Scheme == "https" {
+			return "443"
+		}
+		return "80"
+	}
+	return port(a) == port(b)
 }
 
 // Fetch downloads a subscription body and its traffic accounting header.
@@ -178,7 +207,7 @@ func checkFeedRedirect(req *http.Request, via []*http.Request) error {
 // the response is size-bounded. Errors are safe categories: raw transport
 // error text can embed the feed URL or a provider-controlled Location header,
 // and these errors reach the status API and the audit journal.
-func Fetch(ctx context.Context, rawURL string) ([]byte, *Userinfo, error) {
+func Fetch(ctx context.Context, rawURL, hwid string) ([]byte, *Userinfo, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, nil, fmt.Errorf("subscription URL must be http:// or https://")
@@ -191,6 +220,9 @@ func Fetch(ctx context.Context, rawURL string) ([]byte, *Userinfo, error) {
 	}
 	// Some providers gate feeds on a client User-Agent.
 	req.Header.Set("User-Agent", "KeenProxy")
+	if hwid != "" {
+		req.Header.Set("X-Hwid", hwid)
+	}
 	client := newFeedClient(u)
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)

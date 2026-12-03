@@ -172,6 +172,9 @@ type Daemon struct {
 	subChains []compile.SubscriptionChain
 	subs      map[string]*subState
 	subWake   chan struct{}
+
+	// Serialize first use across concurrent subscription previews and refreshes.
+	subscriptionHWIDMu sync.Mutex
 }
 
 // New creates a daemon with default paths and in-memory journals when omitted.

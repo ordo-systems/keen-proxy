@@ -53,6 +53,7 @@ export interface Subscription {
   id: string
   name: string
   url: string
+  send_hwid?: boolean
   disabled?: boolean
   mode: SubscriptionMode
   // Member connection ID used in manual mode.

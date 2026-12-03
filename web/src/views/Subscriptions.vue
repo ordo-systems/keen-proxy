@@ -24,7 +24,7 @@ const busy = ref<Record<string, boolean>>({})
 const showForm = ref(false)
 const isNew = ref(false)
 let editRevision: string | undefined
-const form = ref({ id: '', name: '', url: '', mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, auto_update: true, minutes: 10 })
+const form = ref({ id: '', name: '', url: '', send_hwid: false, mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, auto_update: true, minutes: 10 })
 const preview = ref<SubscriptionPreview | null>(null)
 const previewBusy = ref(false)
 const previewError = ref('')
@@ -42,7 +42,7 @@ function validURL(raw: string): boolean {
 }
 function openAdd() {
   isNew.value = true
-  form.value = { id: newId(), name: '', url: '', mode: 'auto', selected: undefined, auto_update: true, minutes: 10 }
+  form.value = { id: newId(), name: '', url: '', send_hwid: false, mode: 'auto', selected: undefined, auto_update: true, minutes: 10 }
   preview.value = null
   previewError.value = ''
   showForm.value = true
@@ -50,7 +50,7 @@ function openAdd() {
 function openEdit(s: Subscription) {
   isNew.value = false
   editRevision = cfg.value.revision
-  form.value = { id: s.id, name: s.name, url: s.url, mode: s.mode, selected: s.selected, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
+  form.value = { id: s.id, name: s.name, url: s.url, send_hwid: s.send_hwid ?? false, mode: s.mode, selected: s.selected, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
   preview.value = null
   previewError.value = ''
   showForm.value = true
@@ -70,7 +70,13 @@ function setFormMode(mode: SubscriptionMode) {
     form.value.selected = undefined
   }
 }
+function setSendHWID(checked: boolean) {
+  form.value.send_hwid = checked
+  preview.value = null
+  previewError.value = ''
+}
 async function runPreview() {
+  if (previewBusy.value) return
   if (!validURL(form.value.url)) {
     previewError.value = t('subs.urlInvalid')
     return
@@ -79,7 +85,7 @@ async function runPreview() {
   previewError.value = ''
   preview.value = null
   try {
-    preview.value = await api.subscriptionPreview(form.value.url)
+    preview.value = await api.subscriptionPreview(form.value.url, form.value.send_hwid)
   } catch (e) {
     previewError.value = (e as Error).message
   } finally {
@@ -106,6 +112,7 @@ function saveForm() {
   const existing = subs.value.find((s) => s.id === f.id)
   const patch = {
     name, url: f.url.trim(), mode: f.mode,
+    send_hwid: f.send_hwid || undefined,
     selected: f.mode === 'manual' ? f.selected : undefined,
     selection_required: f.mode === 'manual' && !f.selected && existing
       ? (existing.selection_required || members(existing).length > 0 || undefined)
@@ -365,6 +372,9 @@ function userinfoText(s: Subscription): string {
           <NInput v-model:value="form.url" placeholder="https://provider.example/sub/…" />
           <NButton :loading="previewBusy" @click="runPreview">{{ t('subs.preview') }}</NButton>
         </NInputGroup>
+      </NFormItem>
+      <NFormItem>
+        <NCheckbox :checked="form.send_hwid" :disabled="previewBusy" @update:checked="setSendHWID">{{ t('subs.sendHWID') }}</NCheckbox>
       </NFormItem>
       <NAlert v-if="previewError" type="error" style="margin-bottom: 12px">{{ previewError }}</NAlert>
       <div v-if="preview" class="preview-box">

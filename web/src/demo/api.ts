@@ -182,7 +182,7 @@ export const api = {
     { name: 'wg0', up: false, kind: 'wireguard', role: 'vpn-candidate' },
   ],
   parseLink: async (link: string) => parseLink(link),
-  subscriptionPreview: async (_url: string): Promise<SubscriptionPreview> => { throw new Error('Subscription preview requires the router backend.') },
+  subscriptionPreview: async (_url: string, _sendHWID: boolean): Promise<SubscriptionPreview> => { throw new Error('Subscription preview requires the router backend.') },
   subscriptionRefresh: async (_id: string, _force = false) => ({ ok: true }),
   // The demo never stages feed updates, so there is nothing to force-apply.
   subscriptionApply: async (_id: string, _configRevision: string, _pendingRevision: string): Promise<{ ok: boolean }> => { throw new Error('No pending subscription update.') },

@@ -20,6 +20,7 @@ import (
 // another host through Referer, and the chain stays bounded.
 func TestFetchRedirectStripsReferer(t *testing.T) {
 	var sawReferer string
+	var sawHWID string
 	var hops int
 	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/sub" {
@@ -28,11 +29,12 @@ func TestFetchRedirectStripsReferer(t *testing.T) {
 			return
 		}
 		sawReferer = r.Header.Get("Referer")
+		sawHWID = r.Header.Get("X-Hwid")
 		w.Write([]byte(vlessLink))
 	}))
 	defer feed.Close()
 
-	body, _, err := Fetch(context.Background(), feed.URL+"/sub?token=secret")
+	body, _, err := Fetch(context.Background(), feed.URL+"/sub?token=secret", "test-device")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,6 +43,9 @@ func TestFetchRedirectStripsReferer(t *testing.T) {
 	}
 	if hops != 1 {
 		t.Fatalf("redirect not followed once: %d", hops)
+	}
+	if sawHWID != "test-device" {
+		t.Errorf("same-origin redirect dropped the installation ID: %q", sawHWID)
 	}
 	if sawReferer != "" {
 		t.Errorf("Referer leaked the feed URL to the redirect target: %q", sawReferer)
@@ -56,7 +61,7 @@ func TestFeedRedirectDoesNotReachAnotherLocalService(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
 	defer feed.Close()
-	if _, _, err := Fetch(t.Context(), feed.URL); !errors.Is(err, errFeedDestination) {
+	if _, _, err := Fetch(t.Context(), feed.URL, ""); !errors.Is(err, errFeedDestination) {
 		t.Fatalf("redirect to a different local service was not denied: %v", err)
 	}
 }
@@ -88,11 +93,33 @@ func TestFeedRedirectNeverRestoresOriginalCredentialsAtAnotherOrigin(t *testing.
 	secondHop := httptest.NewRequest(http.MethodGet, "https://test:secret@cdn.example.org/list", nil)
 	secondHop.Header.Set("Authorization", "Bearer test-token")
 	secondHop.Header.Set("Cookie", "session=test-token")
+	secondHop.Header.Set("X-Hwid", "test-device")
 	if err := checkFeedRedirect(secondHop, []*http.Request{original, firstHop}); err != nil {
 		t.Fatal(err)
 	}
-	if secondHop.Header.Get("Authorization") != "" || secondHop.Header.Get("Cookie") != "" || secondHop.URL.User != nil {
+	if secondHop.Header.Get("Authorization") != "" || secondHop.Header.Get("Cookie") != "" || secondHop.Header.Get("X-Hwid") != "" || secondHop.URL.User != nil {
 		t.Fatal("redirect away from the feed origin retained credentials")
+	}
+}
+
+func TestFeedRedirectHWIDOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		source, target, want string
+	}{
+		{"https://feed.example/sub", "https://FEED.example:443/list", "test-device"},
+		{"https://feed.example/sub", "https://feed.example:8443/list", ""},
+		{"https://feed.example/sub", "https://cdn.feed.example/list", ""},
+		{"https://\u03c3.example/sub", "https://\u03c2.example/list", ""},
+	} {
+		original := httptest.NewRequest(http.MethodGet, tc.source, nil)
+		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		req.Header.Set("X-Hwid", "test-device")
+		if err := checkFeedRedirect(req, []*http.Request{original}); err != nil {
+			t.Fatal(err)
+		}
+		if got := req.Header.Get("X-Hwid"); got != tc.want {
+			t.Errorf("redirect to %s: HWID = %q, want %q", tc.target, got, tc.want)
+		}
 	}
 }
 
@@ -108,7 +135,7 @@ func TestFetchRedirectLimit(t *testing.T) {
 		http.Redirect(w, r, server.URL+"/next", http.StatusFound)
 	}))
 	defer server.Close()
-	_, _, err := Fetch(context.Background(), server.URL+"/sub")
+	_, _, err := Fetch(context.Background(), server.URL+"/sub", "")
 	if err == nil {
 		t.Fatal("endless redirect chain accepted")
 	}
@@ -125,7 +152,7 @@ func TestFetchMalformedRedirectErrorIsSafe(t *testing.T) {
 		w.WriteHeader(http.StatusFound)
 	}))
 	defer feed.Close()
-	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret")
+	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret", "")
 	if err == nil {
 		t.Fatal("malformed redirect accepted")
 	}
@@ -144,7 +171,7 @@ func TestFetchHTTPErrorIsSafe(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer feed.Close()
-	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret")
+	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret", "")
 	if err == nil {
 		t.Fatal("HTTP 403 accepted")
 	}
@@ -170,7 +197,7 @@ func TestFetchResponseSizeLimit(t *testing.T) {
 				}
 			}))
 			defer feed.Close()
-			body, _, err := Fetch(t.Context(), feed.URL)
+			body, _, err := Fetch(t.Context(), feed.URL, "")
 			if size <= MaxBodyBytes {
 				if err != nil || len(body) != size {
 					t.Fatalf("got %d bytes, error %v; want %d bytes", len(body), err, size)

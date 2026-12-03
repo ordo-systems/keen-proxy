@@ -24,6 +24,8 @@ type Subscription struct {
 	Name     string `yaml:"name" json:"name"`
 	URL      string `yaml:"url" json:"url"`
 	Disabled bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	// SendHWID opts this feed into the installation ID header.
+	SendHWID bool `yaml:"send_hwid,omitempty" json:"send_hwid,omitempty"`
 	// Mode is auto (best latency) or manual (Selected member).
 	Mode string `yaml:"mode" json:"mode"`
 	// Selected names a member connection for manual mode.

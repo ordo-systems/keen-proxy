@@ -170,6 +170,10 @@ When certificate verification is enabled, `custom_sni` must match the exported `
 
 In `v0.12.0` and later, open **Connections → Subscriptions → Add subscription** to add a provider feed. Paste its HTTP(S) URL and optionally choose **Preview** to fetch and validate the feed without changing the configuration. Plain or base64-encoded link lists and sing-box JSON outbounds are supported; Clash YAML is not. JSON feeds import allowlisted proxy profiles, not the provider's engine configuration. Choose **Save**, then **Apply**. The first server list appears after the router downloads and activates it. The browser demo shows a preloaded example and cannot fetch or preview real feeds.
 
+If your provider requires `x-hwid`, turn on **Send installation ID (HWID)** before previewing or saving the subscription. This is off by default. KeenProxy sends the same randomly generated installation ID on previews and refreshes for feeds that opt in, including same-origin redirects. It does not send the router's MAC address or serial number. The ID survives restarts and upgrades; a YAML export includes the setting (`send_hwid`), not the ID. Prefer an HTTPS feed URL.
+
+If KeenProxy reports a malformed stored HWID, restore the `.hwid` file next to the active configuration (for example, `config.yaml.hwid`) from a backup. If it cannot be restored, removing that file lets KeenProxy generate a new ID at the next opted-in download. Your provider may count the new ID as another device.
+
 Use the subscription itself as the target for routing groups, full-tunnel networks or devices, or the DNS route. Manage individual members on the subscription card; their switches and server selection change the draft and need **Apply**. Members cannot have their own backup or be targeted individually. Disabling the subscription preserves its configuration but stops downloads and members. A disabled or empty feed blocks routed application traffic; DNS follows its separate failure policy. To delete a feed, first change any references to it.
 
 Server selection has two modes:

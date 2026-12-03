@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -43,6 +45,41 @@ func TestSubscriptionPreview(t *testing.T) {
 	}
 	if out.Userinfo == nil || out.Userinfo.Total != 3 {
 		t.Errorf("userinfo: %+v", out.Userinfo)
+	}
+}
+
+func TestSubscriptionPreviewInstallationID(t *testing.T) {
+	var received string
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received = r.Header.Get("X-Hwid")
+		_, _ = w.Write([]byte("trojan://pw@b.example:443#B"))
+	}))
+	defer feed.Close()
+
+	s, fake := newServer()
+	fake.feedDaemon = daemon.New(daemon.Options{ConfigPath: filepath.Join(t.TempDir(), "config.yaml")})
+	h := s.Handler()
+	preview := func(option string) {
+		t.Helper()
+		w := do(t, h, "POST", "/api/subscriptions/preview", `{"url":"`+feed.URL+`"`+option+`}`, "secret", lan)
+		if w.Code != http.StatusOK {
+			t.Fatalf("preview: %d %s", w.Code, w.Body.String())
+		}
+		if received != "" && strings.Contains(w.Body.String(), received) {
+			t.Fatal("preview exposed the installation ID")
+		}
+	}
+	preview("")
+	if received != "" {
+		t.Fatal("preview sent the installation ID by default")
+	}
+	preview(`,"send_hwid":true`)
+	if received == "" {
+		t.Fatal("opted-in preview did not send the installation ID")
+	}
+	preview(`,"send_hwid":false`)
+	if received != "" {
+		t.Fatal("opted-out preview sent the installation ID")
 	}
 }
 

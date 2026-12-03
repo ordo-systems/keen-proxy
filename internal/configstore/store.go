@@ -19,6 +19,9 @@ import (
 // failed. Retrying Save with the same configuration does not rotate history.
 var ErrDurabilityUncertain = errors.New("configuration durability is uncertain")
 
+// ErrNoPrevious means the current root has no saved predecessor.
+var ErrNoPrevious = errors.New("no previous configuration")
+
 // Load reads a legacy or managed configuration without migrating or repairing it.
 func Load(path string) (*model.Config, error) {
 	s, err := openStore(path, unix.LOCK_SH)
@@ -40,8 +43,8 @@ func Load(path string) (*model.Config, error) {
 	return s.load(&m)
 }
 
-// Previous returns the saved snapshot, or os.ErrNotExist if there is none.
-// A missing object referenced by a managed configuration is an error instead.
+// Previous returns the saved snapshot, or ErrNoPrevious if none is recorded.
+// Errors reading the root or any referenced objects indicate broken storage.
 func Previous(path string) (*model.Config, error) {
 	s, err := openStore(path, unix.LOCK_SH)
 	if err != nil {
@@ -54,6 +57,9 @@ func Previous(path string) (*model.Config, error) {
 	}
 	if legacy != nil {
 		raw, err := readFile(s.dir, s.name+".previous")
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNoPrevious
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -64,7 +70,7 @@ func Previous(path string) (*model.Config, error) {
 		return cfg, nil
 	}
 	if m.Previous == "" {
-		return nil, os.ErrNotExist
+		return nil, ErrNoPrevious
 	}
 	return s.loadSnapshot(m.Previous)
 }
@@ -84,6 +90,28 @@ func Legacy(path string) (bool, error) {
 		return true, nil
 	}
 	return legacy != nil, err
+}
+
+// ConfirmManaged synchronizes a visible managed root under the store's writer
+// lock without replacing it or rotating history. Legacy roots are left alone.
+func ConfirmManaged(path string) (bool, error) {
+	s, err := openStore(path, unix.LOCK_EX)
+	if err != nil {
+		return false, err
+	}
+	defer s.close()
+	return s.confirmManaged()
+}
+
+func (s *store) confirmManaged() (bool, error) {
+	m, _, err := s.readRoot()
+	if err != nil || m.Rules == "" {
+		return false, err
+	}
+	if err := s.verifyRules(m.Rules); err != nil {
+		return true, err
+	}
+	return true, s.confirm()
 }
 
 // Save commits a defaulted configuration and retains the prior distinct
@@ -187,6 +215,7 @@ func (s *store) save(cfg *model.Config) error {
 	if err != nil && !(missing && cfg != nil) {
 		return err
 	}
+	defer s.discardUnpublished(&old)
 	if legacy != nil {
 		return s.saveLegacy(cfg, legacy)
 	}
@@ -415,7 +444,11 @@ func (s *store) commit(m *manifest) error {
 	if err != nil {
 		return err
 	}
-	defer s.unlinkObject(tmp)
+	defer func() {
+		if tmp != "" {
+			s.unlinkObject(tmp)
+		}
+	}()
 	// First persist every object and the directory entry for a new store. A
 	// crash may expose either root after rename, but both must be readable.
 	if err := s.sync(s.objects, syncObjects); err != nil {
@@ -430,6 +463,10 @@ func (s *store) commit(m *manifest) error {
 	if err := unix.Renameat(int(s.objects.Fd()), tmp, int(s.dir.Fd()), s.name); err != nil {
 		return &os.LinkError{Op: "rename", Old: filepath.Join(s.objects.Name(), tmp), New: filepath.Join(s.dir.Name(), s.name), Err: err}
 	}
+	// Either root can survive a crash until the directory sync succeeds.
+	// From this point on the published objects belong to those revisions.
+	tmp = ""
+	s.unpublished = nil
 	return s.confirm()
 }
 

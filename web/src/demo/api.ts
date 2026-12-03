@@ -111,7 +111,7 @@ export const api = {
   previewResources: async (_format: ResourceFormat, _file: Blob): Promise<ResourcePreview> => { throw new Error(resourceFileUnavailable) },
   exportResources: async (_format: ResourceFormat, _list: ResourceList): Promise<ResourceExport> => { throw new Error(resourceFileUnavailable) },
   refreshFilters: async () => ({ demo: true }),
-  checkDNS: async (config: Config) => {
+  checkDNS: async (config: Config, _oneShotToken?: string) => {
     const route = demo.checkDNS(config)
     return { demo: true, rcode: route === 'block' ? 2 : 0, latency_ms: 0, route: `simulated: ${route}`, error: route === 'block' ? 'Configured DNS path is unavailable' : undefined }
   },
@@ -203,6 +203,8 @@ export const api = {
     // connection metadata so new protocol payloads cannot leak by default.
     delete config.local_presets
     redactIdentifiers(config)
+    delete config.api.tls_cert_file
+    delete config.api.tls_key_file
     config.dns.upstreams = ['REDACTED']
     delete config.dns.client_ip_upstream
     delete config.dns.bypass_sources

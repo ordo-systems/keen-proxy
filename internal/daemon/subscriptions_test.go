@@ -14,7 +14,6 @@ import (
 	"reflect"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -654,30 +653,11 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	// Reserve the same port on both DNS transports while choosing the
 	// redirect port so an independent UDP :0 cannot select a TCP port in use.
-	var cfg *model.Config
-	for range 8 {
-		udp, err := net.ListenPacket("udp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		addr := udp.LocalAddr().String()
-		tcp, err := net.Listen("tcp4", addr)
-		if err == nil {
-			cfg = quietConfig(t)
-			cfg.DNS.Listen = addr
-			tcp.Close()
-		}
-		udp.Close()
-		if !errors.Is(err, syscall.EADDRINUSE) {
-			if err != nil {
-				t.Fatal(err)
-			}
-			break
-		}
-	}
-	if cfg == nil {
-		t.Fatal("could not reserve a port for both DNS transports")
-	}
+	udp, tcp := listenDNSPair(t)
+	cfg := quietConfig(t)
+	cfg.DNS.Listen = udp.LocalAddr().String()
+	tcp.Close()
+	udp.Close()
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://feed.example/sub", Mode: model.SubscriptionAuto}}
 	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
 	if err := d.Apply(ctx, cfg); err != nil {
@@ -700,7 +680,7 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	if !ok {
 		t.Fatal("old member is not running")
 	}
-	file := filepath.Join(d.opt.RuleSetDir, "clients-full-obsolete.json")
+	file := filepath.Join(d.opt.RuleSetDir, compile.FullClientRuleSetFilename("obsolete"))
 	if err := os.WriteFile(file, []byte("fixture"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -724,12 +704,12 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	defer inbound.Close()
 	var flow net.Conn
 	readTopology := d.readTopology
-	d.readTopology = func(lan model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
 		if flow == nil {
 			meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
 			flow = d.stats.RoutedConnection(ctx, inbound, meta, nil, tagOutbound{tag: member})
 		}
-		return readTopology(lan)
+		return readTopology(cfg)
 	}
 	if err := applyPending(); err != nil {
 		t.Fatal(err)

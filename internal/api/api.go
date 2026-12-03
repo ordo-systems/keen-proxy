@@ -1,7 +1,7 @@
 // Package api serves the keenProxy HTTP API and web interface.
 //
-// Authentication accepts Authorization: Bearer or the keenproxy_token cookie.
-// The token is loaded from api.token_file or created on first startup.
+// Authentication accepts Authorization: Bearer or a server-side panel session.
+// The management token is loaded from api.token_file or created on first startup.
 // A separate address guard restricts access to private, loopback, and link-local
 // peers even when the listening port is exposed.
 package api
@@ -40,16 +40,14 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/update"
 )
 
-const cookieName = "keenproxy_token"
-
 // Daemon defines the daemon capabilities used by the API and its test doubles.
 type Daemon interface {
 	Domains() daemon.DomainStatus
 	RefreshDomains(context.Context, []string, bool) (daemon.DomainStatus, error)
 	Config() *model.Config
 	Apply(ctx context.Context, cfg *model.Config) error
-	// FetchSubscription downloads a feed using the installation identity when requested.
-	FetchSubscription(context.Context, string, bool) ([]byte, *subscription.Userinfo, error)
+	// FetchSubscription downloads a feed under the preview's destination policy.
+	FetchSubscription(context.Context, string, bool, subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error)
 	// RefreshSubscription downloads one feed now; a changed list waits for an
 	// idle window unless applied through the revision-checked override.
 	RefreshSubscription(ctx context.Context, id string) error
@@ -76,6 +74,7 @@ type Server struct {
 	Log     *slog.Logger
 	Updates *update.Manager
 
+	sessions     panelSessions
 	supportBusy  atomic.Bool
 	resourceBusy atomic.Bool
 
@@ -171,7 +170,7 @@ func (s *Server) lanOnly(next http.Handler) http.Handler {
 	})
 }
 
-// tokenOK compares the bearer token or session cookie without trusting URL parameters.
+// tokenOK requires management credentials rather than a trusted-network exemption.
 func (s *Server) tokenOK(r *http.Request) bool {
 	if got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "); got != "" {
 		return subtle.ConstantTimeCompare([]byte(got), []byte(s.Token)) == 1
@@ -180,8 +179,7 @@ func (s *Server) tokenOK(r *http.Request) bool {
 }
 
 func (s *Server) tokenCookieOK(r *http.Request) bool {
-	c, err := r.Cookie(cookieName)
-	return err == nil && c.Value != "" && subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.Token)) == 1
+	return s.sessions.valid(r)
 }
 
 // trustedNet finds the configured token-exempt network containing the peer.
@@ -233,10 +231,15 @@ func localHost(hostport string) bool {
 	return false
 }
 
+func (s *Server) panelAuthorized(r *http.Request) bool {
+	_, trusted := s.trustedNet(r)
+	return trusted || s.tokenOK(r)
+}
+
 // auth accepts trusted-network peers or a valid token before calling the endpoint.
 func (s *Server) auth(h http.HandlerFunc) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if _, trusted := s.trustedNet(r); !trusted && !s.tokenOK(r) {
+		if !s.panelAuthorized(r) {
 			writeError(w, http.StatusUnauthorized, "token login required")
 			return
 		}
@@ -244,26 +247,36 @@ func (s *Server) auth(h http.HandlerFunc) http.Handler {
 	})
 }
 
-// login bounds token input, audits attempts, and issues a 30-day HttpOnly cookie.
+// login validates the management token and issues a new panel session.
 // Failed comparisons incur a fixed delay before the unauthorized response.
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !requireSessionOrigin(w, r) || !requireJSON(w, r) {
+		return
+	}
 	var req struct {
 		Token string `json:"token"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+	if err := decodeJSONRequest(w, r, 4<<10, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
-	if subtle.ConstantTimeCompare([]byte(strings.TrimSpace(req.Token)), []byte(s.Token)) != 1 {
+	if token := strings.TrimSpace(req.Token); token == "" || subtle.ConstantTimeCompare([]byte(token), []byte(s.Token)) != 1 {
 		s.auditLogin(r, "error", "invalid token")
 		time.Sleep(500 * time.Millisecond) // Slow repeated token guesses.
 		writeError(w, http.StatusUnauthorized, "invalid token")
 		return
 	}
-	http.SetCookie(w, &http.Cookie{
-		Name: cookieName, Value: s.Token, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteStrictMode, MaxAge: int((30 * 24 * time.Hour).Seconds()),
-	})
+	c := newPanelCookie(r)
+	c.Value, c.Expires = s.sessions.start(r)
+	c.MaxAge = int(panelSessionTTL / time.Second)
+	http.SetCookie(w, c)
+	if c.Secure {
+		if _, err := r.Cookie(httpPanelCookie); err == nil {
+			// Remove the old cookie, which may contain the legacy panel token.
+			expirePanelCookie(w, &http.Cookie{Name: httpPanelCookie, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		}
+	}
 	s.auditLogin(r, "ok", "token login")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -271,6 +284,7 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 // session reports authentication requirements so trusted-network clients
 // can enter the UI without a login prompt.
 func (s *Server) session(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	p, trusted := s.trustedNet(r)
 	out := map[string]any{"authed": trusted || s.tokenOK(r), "trusted": trusted, "ip": clientIP(r)}
 	if trusted {
@@ -297,7 +311,12 @@ func (s *Server) firstTrustedVisit(ip string) bool {
 }
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
-	http.SetCookie(w, &http.Cookie{Name: cookieName, Value: "", Path: "/", MaxAge: -1})
+	w.Header().Set("Cache-Control", "no-store")
+	if !requireSessionOrigin(w, r) {
+		return
+	}
+	s.sessions.revoke(r)
+	expirePanelCookie(w, newPanelCookie(r))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
@@ -462,15 +481,17 @@ func (s *Server) parseLink(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// subscriptionGuard rejects cross-origin browser requests and non-JSON bodies
-// before a subscription handler performs router-side I/O: s.auth admits
-// tokenless LAN peers, so a page open on such a client must not be able to
-// trigger feed downloads or forced refreshes.
-func subscriptionGuard(w http.ResponseWriter, r *http.Request) bool {
+// requireBrowserJSON rejects cross-origin browser requests and non-JSON bodies
+// before handlers that can act on behalf of a token-exempt peer.
+func requireBrowserJSON(w http.ResponseWriter, r *http.Request) bool {
 	if err := browserOrigin.Check(r); err != nil {
-		writeError(w, http.StatusForbidden, "cross-origin subscription request denied")
+		writeError(w, http.StatusForbidden, "cross-origin request denied")
 		return false
 	}
+	return requireJSON(w, r)
+}
+
+func requireJSON(w http.ResponseWriter, r *http.Request) bool {
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
 		writeError(w, http.StatusUnsupportedMediaType, "expected Content-Type: application/json")
@@ -482,7 +503,7 @@ func subscriptionGuard(w http.ResponseWriter, r *http.Request) bool {
 // subscriptionPreview downloads and parses a feed without touching the draft,
 // so the creation dialog can show what a subscription URL contains.
 func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
-	if !subscriptionGuard(w, r) {
+	if !requireBrowserJSON(w, r) {
 		return
 	}
 	var req struct {
@@ -493,8 +514,15 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
+	policy := subscription.PublicOnly
+	if s.tokenOK(r) {
+		policy = subscription.AllowLocalLiteral
+	} else if req.SendHWID {
+		writeError(w, http.StatusForbidden, "token authentication is required to send the installation ID in a preview")
+		return
+	}
 	url := strings.TrimSpace(req.URL)
-	body, userinfo, err := s.D.FetchSubscription(r.Context(), url, req.SendHWID)
+	body, userinfo, err := s.D.FetchSubscription(r.Context(), url, req.SendHWID, policy)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
@@ -533,7 +561,7 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 
 // subscriptionRefresh triggers an immediate feed download for one subscription.
 func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
-	if !subscriptionGuard(w, r) {
+	if !requireBrowserJSON(w, r) {
 		return
 	}
 	var req struct {
@@ -560,7 +588,7 @@ func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
 // subscriptionApply applies the staged feed without re-downloading it. Both
 // the displayed configuration and pending list must still be current.
 func (s *Server) subscriptionApply(w http.ResponseWriter, r *http.Request) {
-	if !subscriptionGuard(w, r) {
+	if !requireBrowserJSON(w, r) {
 		return
 	}
 	var req struct {

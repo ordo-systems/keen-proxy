@@ -1,6 +1,6 @@
 # User guide
 
-This guide covers [KeenProxy v0.13.0](https://github.com/ordo-systems/keen-proxy/releases/tag/v0.13.0). The screenshots are from the [browser demo](browser-demo.md), which runs the same Vue screens with synthetic profiles, addresses, counters, and results. Use the router panel to test real traffic.
+This guide covers the KeenProxy 1.0 series. The screenshots are from the [browser demo](browser-demo.md), which runs the same Vue screens with synthetic profiles, addresses, counters, and results. Use the router panel to test real traffic.
 
 ## Access the panel
 
@@ -11,6 +11,10 @@ keenproxy --key
 ```
 
 Paste the token into the sign-in form. Treat it as a password: do not include it in screenshots, support reports or shared terminal output. The installer does not print the token automatically.
+
+Use [HTTPS](#panel-https) for token sign-in, or connect through an SSH tunnel to a panel bound to loopback. Plain HTTP does not protect the token or session cookie in transit. Keep it on a trusted management network if you use it directly.
+
+After signing in, the browser stores a random session ID in a cookie, not the panel token. The session expires 30 days after sign-in, ends when you sign out or KeenProxy restarts, and can end earlier if too many sessions are opened. An HTTPS session is not valid over HTTP, or vice versa. After upgrading from a version that stored the token in the cookie, sign in again with your existing token if prompted. Trusted networks still allow token-free access, and API clients can still use the panel token as a bearer token.
 
 You can display the URL again with `keenproxy --url`. Both commands read the existing configuration without starting the daemon or changing its settings. `--key` reads the configured `api.token_file`; it does not create or rotate a missing token. The commands default to the Entware configuration path. On native OpenWrt, pass `--config /etc/keenproxy/config.yaml`. For any other configuration, pass its path:
 
@@ -67,7 +71,7 @@ Use literal IP addresses for the server or peer of both connections. The carryin
 
 If the carrying tunnel is disabled or fails, KeenProxy does not dial the inner server or peer directly and does not use the carrying tunnel's fallback. The inner profile's own explicit fallback still applies.
 
-Before downgrading to a version that does not support your pair, clear **Connect through** and apply, or restore a compatible YAML backup made before the incompatible upgrade. Check the resulting routes before opting into a direct connection.
+For a downgrade within the same storage format to a version that does not support your pair, clear **Connect through** and apply, or restore a compatible YAML backup made before the incompatible upgrade. Check the resulting routes before opting into a direct connection.
 
 ### Connect through a router interface
 
@@ -119,7 +123,7 @@ connections:
       AllowedIPs = 0.0.0.0/0
 ```
 
-Replace the placeholders and obfuscation values with those exported by your server. Before rolling back to an official-sing-box build, remove or replace AmneziaWG connections in the draft and Apply: the older engine cannot use this profile type. For a downgrade from `v1.0.0` to 0.x, restore a full YAML backup made before the upgrade instead; see [back up and restore settings](#yaml-backups).
+Replace the placeholders and obfuscation values with those exported by your server. Before rolling back within the same storage format to an official-sing-box build, remove or replace AmneziaWG connections in the draft and Apply: the older engine cannot use this profile type. To return from `v1.0.0` to 0.x, use the [manual offline downgrade](getting-started.md#offline-downgrade-to-0x) instead.
 
 ### sing-box-lx compatibility
 
@@ -170,7 +174,9 @@ When certificate verification is enabled, `custom_sni` must match the exported `
 
 In `v0.12.0` and later, open **Connections → Subscriptions → Add subscription** to add a provider feed. Paste its HTTP(S) URL and optionally choose **Preview** to fetch and validate the feed without changing the configuration. Plain or base64-encoded link lists and sing-box JSON outbounds are supported; Clash YAML is not. JSON feeds import allowlisted proxy profiles, not the provider's engine configuration. Choose **Save**, then **Apply**. The first server list appears after the router downloads and activates it. The browser demo shows a preloaded example and cannot fetch or preview real feeds.
 
-If your provider requires `x-hwid`, turn on **Send installation ID (HWID)** before previewing or saving the subscription. This is off by default. KeenProxy derives a stable ID from a local installation secret and the feed's origin (scheme, hostname and port). Two subscriptions on the same origin get the same ID, even if they use different URLs or tokens. Changing the origin changes the ID. The header is sent on previews and refreshes, never on a redirect to another origin. KeenProxy does not send the secret, MAC address or serial number. Prefer an HTTPS feed URL.
+If your provider requires `x-hwid`, turn on **Send installation ID (HWID)** before previewing or saving the subscription. This is off by default. KeenProxy derives a stable ID from a local installation secret and the feed's origin (scheme, hostname and port). Two subscriptions on the same origin get the same ID, even if they use different URLs or tokens. Changing the origin changes the ID. The header is sent on opted-in, token-authenticated previews and on refreshes for saved subscriptions that enable it, never on a redirect to another origin. KeenProxy does not send the secret, MAC address or serial number. Prefer an HTTPS feed URL.
+
+When using **Sign-in without token**, you can preview public feeds only and cannot send HWID in a preview. To preview a local feed or send HWID, sign in with the panel token (for example, open the panel from outside the exempt ranges), or authenticate the preview API request with a bearer token. You can skip the optional preview. **Apply** still asks for the token when you add or change a local feed address, enable HWID, or change the address of a feed that sends HWID. Refreshes of approved feeds keep using their configured URL and HWID setting.
 
 The secret is generated on first use and survives restarts and upgrades. A YAML export includes the `send_hwid` setting, not the secret. When transferring an installation, separately back up and restore its `config.yaml.installation-secret` file (named after the active configuration), with mode `0600` and owned by the daemon user. Do not copy it when cloning a setup to another router. If the file is damaged, restore it from a backup; as a last resort, remove it and restart KeenProxy to generate a new secret on the next opted-in download. Providers may count the new IDs as another device.
 
@@ -185,7 +191,7 @@ Server selection has two modes:
 
 If activating a new list would restart the core, the update waits until there are no active connections to interrupt. A failed probe does not make an active flow idle. **Refresh** downloads a list but does not force a restart. With no pending draft, use **Apply now** on a downloaded update only if an interruption is acceptable. It applies the pending list without downloading it again and requires the list and active configuration to still match what you confirmed. An invalid update (including one exceeding the 8 MiB configuration limit) leaves the last working list in place. An unchanged feed or a provider-side rename does not restart the core.
 
-Feed downloads follow at most five redirects, never forward the feed URL as a Referer, refuse redirects from HTTPS to HTTP, and report failures without echoing URLs or tokens. If an applied configuration cannot be written to disk, it stays live, the panel shows a save warning, and the daemon retries the write without another restart; a restart before the write succeeds restores the last saved configuration.
+Feed downloads follow at most five redirects, never forward the feed URL as a Referer, refuse redirects from HTTPS to HTTP, and report failures without echoing URLs or tokens. An applied server list stays live if saving is pending or the disk write cannot be confirmed. KeenProxy retries without restarting the core. A pending write can leave the old list on disk; a visible but unconfirmed write can leave either complete revision after a reboot. See [configuration save warnings](#configuration-save-warnings).
 
 Feed hostnames must resolve to public addresses. To use a LAN feed, configure its literal IP address. A redirect to a private address is allowed only on the feed's original scheme, IP address, and port. JSON feed entries that use Shadowsocks plugins are not imported. Imports retain up to 256 supported servers per feed and scan up to 4096 JSON outbound entries. XHTTP profiles with padding above 4096 bytes, session IDs above 256 characters, or a POST buffer above 1 MiB are skipped.
 
@@ -232,7 +238,7 @@ Use the on/off switches to pause an entire group or an individual domain/IP rule
 
 An off group or rule is skipped, not blocked: the rest of the routing policy still applies. Disabling a block rule stops that rule from blocking. Off domain rules do not contribute active DNS rule sets or start background lookups. A country/category group with no active selectors is inactive even in **All except these** mode; it never becomes a match-all rule. Review the shared draft and **Apply** to change live behavior.
 
-In YAML, connection and group switches use `disabled: true`. Per-rule states are retained in `disabled_entries`, `disabled_countries`, and `disabled_categories`; the original entries/selectors remain present. Missing fields preserve the previous enabled behavior. Older releases reject unknown activation fields: prepare and validate a compatible configuration before downgrading within the same storage generation. For a downgrade from `v1.0.0` to 0.x, use a full YAML backup made before the upgrade; see [back up and restore settings](#yaml-backups). Removing the fields re-enables the corresponding items, so review the resulting routes first.
+In YAML, connection and group switches use `disabled: true`. Per-rule states are retained in `disabled_entries`, `disabled_countries`, and `disabled_categories`; the original entries/selectors remain present. Missing fields preserve the previous enabled behavior. Older releases reject unknown activation fields: prepare and validate a compatible configuration before downgrading within the same storage format. Removing the fields re-enables the corresponding items, so review the resulting routes first. To return from `v1.0.0` to 0.x, use the [manual offline downgrade](getting-started.md#offline-downgrade-to-0x).
 
 ![Domain groups, targets, and address observations](../assets/screenshots/en-rules.png)
 
@@ -330,11 +336,11 @@ A MAC-based rule adds interception only on interfaces where the client address w
 
 Keep inter-segment access rules on the router. For ordinary IPv4 TCP and UDP, including QUIC, KeenProxy skips interception for router-local addresses and directly attached destinations on configured ingress or detected non-uplink LAN bridges. It uses a snapshot of the kernel's local and main route tables, not a per-flow policy routing lookup. Route changes take effect after the next runtime check and do not undo interception of existing connections. Adding ingress does not change panel access. DNS interception and the encrypted-DNS guard are separate settings; they can apply even without a network policy.
 
-Keep a compatible YAML backup from before upgrading and before enabling additional interfaces if you may return to a release that does not recognize `additional_interfaces`. Restore that backup or clear the list and Apply before downgrading.
+Keep a compatible YAML backup from before upgrading and before enabling additional interfaces if you may return to a release that does not recognize `additional_interfaces`. For a downgrade within the same storage format, restore that backup or clear the list and Apply first.
 
 ## 6. Review and Apply
 
-The change bar appears when the draft differs from the applied configuration. Review changes across screens, then choose **Apply**. If Apply is rejected, read the error and correct the draft. If the configuration changed in the background, note your edits before reloading and re-entering them. If KeenProxy reports that a configuration is active but not saved to disk, it is already live but not yet durable: wait for the write to succeed before restarting. A restart before the write succeeds restores the last saved configuration. **Discard** restores the applied snapshot; signing out or reloading the page loses unapplied edits.
+The change bar appears when the draft differs from the applied configuration. Review changes across screens, then choose **Apply**. If Apply is rejected, read the error and correct the draft. If the configuration changed in the background, note your edits before reloading and re-entering them. A save warning is different from a rejected Apply: the configuration is already live, but the write is still pending or its persistence after reboot is uncertain. [Check the save warning](#configuration-save-warnings) before restarting. **Discard** restores the applied snapshot; signing out or reloading the page loses unapplied edits.
 
 ![A pending change with shared Apply and Discard controls](../assets/screenshots/en-apply.png)
 
@@ -383,6 +389,16 @@ If a LAN DNS forwarder's own queries are being redirected back to it, open **Adv
 
 Use **Settings → Panel access** to edit the listener, token path, or **Sign-in without token** networks. Every client from a trusted subnet can use the panel without a token: do not include guest or untrusted subnets. Remove these networks to require a token. Token-free access applies only when the panel is opened by IP address, `localhost`, or a name ending in `.localhost`, `.lan`, `.local`, `.home.arpa`, or `.internal`. Other names, including names without dots, ask for the token; this stops a web page from reaching the panel through DNS rebinding. Changing these settings requires the token, even from a trusted subnet: **Apply** asks for it, uses it for that change only without signing you in, and keeps your edits if you cancel or the attempt fails. Apply your changes; a new listener or token path also needs a service restart. Restrict access in the router firewall and keep an existing LAN or SSH recovery path while changing these settings.
 
+#### Use HTTPS for the panel { #panel-https }
+
+The panel uses plaintext HTTP by default. For HTTPS, set both PEM paths under `api` in [YAML configuration](#yaml-backups): `tls_cert_file` for the server certificate (include required intermediate certificates) and `tls_key_file` for its matching unencrypted private key. Apply with the panel token and restart the service. Changes to the paths or renewed certificate files take effect only after a restart. Omit or clear both settings to use HTTP again.
+
+HTTPS serves the same `api.listen` address and port; it does not add a separate HTTP listener, redirect, or fallback. KeenProxy does not infer HTTPS from proxy headers. Use a certificate your browser trusts, with a subject alternative name (SAN) matching the DNS name or IP you open. The installer and `keenproxy --url` report the configured scheme; if the reported address is an IP not covered by the certificate, open the certified DNS name instead.
+
+HTTP and HTTPS use separate sign-in cookies. After switching protocols and restarting, sign in again if the panel requires a token.
+
+Keep the key private and back it up separately. A YAML export includes the paths, not the certificate or key files. If the certificate or key is invalid or unreadable, the panel cannot start. Existing routing does not depend on the panel listener; keep LAN or SSH recovery access so you can fix the files and restart.
+
 ### Back up and restore settings { #yaml-backups }
 
 Starting with `v1.0.0`, `config.yaml` keeps the non-rule settings and references a managed rules file and an optional complete previous saved snapshot. Routing groups are no longer stored in `config.yaml`. Do not copy just that file as a backup, and do not edit the split files in KeenProxy's configuration directory directly; the daemon manages them. The supported manual workflow is still a full portable export, edit, preview, **Load into draft**, and **Apply**.
@@ -391,11 +407,17 @@ Open **Settings → YAML configuration**. **Download full YAML** exports the app
 
 To restore, use **Import file** or paste YAML and choose **Validate import**, then **Load into draft**, review, and **Apply**. The same flow accepts a `v1.0.0` portable export and a full YAML backup from a 0.x release without reading other configuration files from the router. **Restore previous YAML** previews the previous successfully saved snapshot, not a live configuration that has not been saved. **Load into draft** replaces the entire shared draft. The static demo uses JSON-compatible export and does not import YAML.
 
-If the panel reports that a configuration is active but not saved to disk, it is already live but not durable. Wait for the write to succeed before restarting; the daemon retries it. If the process restarts before a durable save is confirmed, it loads either the previously saved complete revision or the newly applied complete revision, never a mix; **Download full YAML** shows which one is active. Before that restart, a full export can include the live configuration that has not yet been saved.
+If KeenProxy reports a missing previous snapshot, there is no history to restore. A storage error while reading the previous snapshot is different: keep the current files and use a known-good full YAML backup rather than assuming there is no history.
 
-Storage migration is one-way. `v1.0.0` can import a 0.x full YAML backup, but it does not convert its storage back to the 0.x format, and 0.x releases cannot read the split layout. Before upgrading from 0.x, download a full YAML backup with the old version and keep the old release available if you may need to downgrade intentionally. A portable export made after the upgrade is for restoring into `v1.0.0`, not into 0.x. See [updates and recovery](getting-started.md#updates-and-recovery).
+#### Configuration save warnings { #configuration-save-warnings }
 
-During migration, KeenProxy preserves the original 0.x bytes beside the configuration as `<config-path>.store/pre-upgrade-<sha256>.yaml` (for example `/opt/etc/keenproxy/config.yaml.store/pre-upgrade-<sha256>.yaml`) and a legacy previous snapshot as `<config-path>.store/pre-upgrade-previous-<sha256>.yaml`. These are recovery artifacts, not a portable backup. Do not guess which hash is newer; for an intentional downgrade, use the full YAML export you saved before upgrading.
+- **Applied but not yet saved:** the new configuration is live, but the new revision has not been written to the active file. A restart before the write succeeds loads the last saved configuration.
+- **Could not confirm the write on disk:** the configuration is live and visible on disk now, but KeenProxy could not confirm that it will survive a power loss. Recovery can load either complete revision, never a mix.
+- **Configuration storage migration is pending:** the configuration still uses the previous storage format. Wait for migration to finish before relying on split storage.
+
+KeenProxy retries the save or confirmation without creating another previous snapshot for the same revision. Wait for the warning to clear before restarting. At startup, KeenProxy checks the visible revision again; a service restart alone does not prove that the write was durable. **Download full YAML** always exports the live configuration, even before a pending save finishes. After restarting, the export shows which configuration loaded.
+
+Storage migration is one-way. Importing 0.x YAML into `v1.0.0` restores settings, not the 0.x file format. An export made after migration is for restoring into 1.x. For a return to 0.x, save a full YAML export with the old version and prepare the other files listed under [manual offline downgrade](getting-started.md#offline-downgrade-to-0x) before upgrading.
 
 The panel accepts YAML backup files up to 3 MiB for preview and processes only one file conversion at a time. Applying the resulting draft still requires it to fit the 8 MiB configuration request limit. A larger full backup can exceed the panel's restore limit.
 
@@ -420,4 +442,4 @@ Only positive whole MiB values are accepted. To remove the override, omit `memor
 
 The panel footer shows the running release and build variant, architecture, and short commit hash. A local build may lack a release tag or commit hash. **Settings → Updates** also shows the available update and the previous version when known. **Diagnostics → Build details** lets you copy the running build identity. The diagnostics ZIP includes the same information in `status.json`.
 
-Open **Settings → Updates** and choose **Check for updates** if needed. Apply or discard the routing draft before installing or rolling back. Confirm the version and wait for the service to reconnect; reload the panel if offered. Save a time for automatic installation in the router's time zone, or leave it off to install manually. Updates, rollbacks, and schedule changes require token authorization, even on a trusted network. Before upgrading from 0.x to `v1.0.0`, download a full YAML backup for a possible intentional downgrade; after migration, 0.x releases cannot read the new layout. See [back up and restore settings](#yaml-backups), [managed updates and rollback](getting-started.md#update-from-the-panel), and [release history](releases/index.md) before changing versions.
+Open **Settings → Updates** and choose **Check for updates** if needed. Apply or discard the routing draft before installing or rolling back. Confirm the version and wait for the service to reconnect; reload the panel if offered. Save a time for automatic installation in the router's time zone, or leave it off to install manually. Updates, rollbacks, and schedule changes require token authorization, even on a trusted network. After the `v1.0.0` storage migration, the panel cannot roll back to 0.x. Prepare for the [manual offline downgrade](getting-started.md#offline-downgrade-to-0x) before upgrading. See [managed updates and rollback](getting-started.md#update-from-the-panel) and [release history](releases/index.md) before changing versions.

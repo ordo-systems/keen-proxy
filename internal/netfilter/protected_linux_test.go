@@ -296,3 +296,27 @@ func TestProtectedPrefixesRejectsMixedMultipathNexthops(t *testing.T) {
 		t.Fatalf("worse mixed route must not poison a better single route: %v, %v", got, err)
 	}
 }
+
+func TestScopedDNSAddressLossKeepsOrdinaryIngress(t *testing.T) {
+	lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-work"}}
+	scope := &model.OpenWrtScope{Ingress: "br-work", DNSListen: "192.168.7.5:15354"}
+	links := []netlink.Link{testLink("bridge", 2, "br-home", 0), testLink("bridge", 3, "br-work", 0)}
+	dnsAddress := testIPv4("192.168.7.5/24")
+	addrs := map[int][]netlink.Addr{
+		2: {testIPv4("192.168.6.1/24")},
+		3: {testIPv4("192.168.7.1/24"), dnsAddress},
+	}
+	start, err := topologyFromSnapshot(links, nil, addrs, nil, lan, scope)
+	if err != nil || start.ScopeIfIndex != 3 || start.ScopeUnavailable != "" {
+		t.Fatalf("scope address on its ingress should be ready: %+v (%v)", start, err)
+	}
+	addrs[3] = addrs[3][:1]
+	addrs[2] = append(addrs[2], dnsAddress) // The address on a different link cannot satisfy scope.
+	got, err := topologyFromSnapshot(links, nil, addrs, nil, lan, scope)
+	if err != nil || got.ScopeIfIndex != 0 || !strings.Contains(got.ScopeUnavailable, "192.168.7.5") {
+		t.Fatalf("lost scoped IPv4 should block scoped sockets: %+v (%v)", got, err)
+	}
+	if !slices.Equal(got.Ingress.Interfaces, []string{"br-home", "br-work"}) || got.Ingress.Reason("br-work") != "" {
+		t.Fatalf("losing only the DNS address removed ordinary ingress: %+v", got.Ingress)
+	}
+}

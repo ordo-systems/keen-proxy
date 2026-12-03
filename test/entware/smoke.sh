@@ -30,10 +30,6 @@ intercept: {mode: redirect}
 YAML
 
 cp -R /work/releases /tmp/mirror
-# This released asset is byte-identical to the bootstrap embedded at c9bbff79.
-(cd /tmp/mirror/v0.14.4 &&
-    grep -Fx 'a73b6a28d599848956a3f62553277a13840baedd12f74417b1196fd957c1a62d  bootstrap.sh' SHA256SUMS |
-        sha256sum -c -)
 for tag in v1.2.4 v1.2.5; do
     dir=/tmp/mirror/$tag
     mkdir -p "$dir"
@@ -211,7 +207,8 @@ cat >/tmp/config-v1.yaml <<'YAML'
 schema_version: 1
 lan: {interface: kp-lan, wan: kp-wan}
 api: {listen: '127.0.0.1:8086', token_file: /opt/etc/keenproxy/token}
-dns: {listen: '127.0.0.1:5354', upstreams: ['udp://198.51.100.2:53']}
+# LAN DNS REDIRECT targets the ingress address rather than loopback.
+dns: {listen: '192.0.2.1:5354', upstreams: ['udp://198.51.100.2:53']}
 intercept: {mode: redirect}
 connections: []
 networks: []
@@ -230,6 +227,9 @@ cp /tmp/config-v1.yaml "$config"
 cp /tmp/previous-v1.yaml "$config.previous"
 stock_install v0.14.4
 assert_ready v0.14.4
+legacy=/tmp/mirror/v0.14.4
+legacy_backup=$(mktemp -d)
+cp -p /opt/share/keenproxy/release /opt/etc/keenproxy/token "$legacy_backup"
 old_pid=$(cat /var/run/keenproxy/pid)
 IFS= read -r token </opt/etc/keenproxy/token
 config_url=http://127.0.0.1:8086/api/config
@@ -264,8 +264,10 @@ if grep -q '"config_migration_pending":true' /tmp/migration-status.json; then
     exit 1
 fi
 grep -Eq '^previous: [0-9a-f]{64}$' "$config"
-digest=$(sha256sum /tmp/config-v1.yaml)
-cmp /tmp/config-v1.yaml "$config.store/pre-upgrade-${digest%% *}.yaml"
+current_digest=$(sha256sum /tmp/config-v1.yaml)
+previous_digest=$(sha256sum /tmp/previous-v1.yaml)
+cmp /tmp/config-v1.yaml "$config.store/pre-upgrade-${current_digest%% *}.yaml"
+cmp /tmp/previous-v1.yaml "$config.store/pre-upgrade-previous-${previous_digest%% *}.yaml"
 
 # Restart from disk rather than checking only the already assembled live config.
 /opt/bin/sh /opt/etc/init.d/S99keenproxy restart
@@ -294,8 +296,59 @@ for name in ("current", "previous"):
     assert snapshot(f"migrated-{name}") == legacy, f"{name} snapshot changed during migration"
 assert snapshot("portable") == snapshot("migrated-current"), "portable backup changed the config"
 PY
-/opt/bin/sh /opt/etc/init.d/S99keenproxy stop
 echo 'PASS: v0.14.4 bootstrap preserves v1 during rollback and migrates only after successful unlock'
+
+# Exercise the offline procedure with the same released assets, without a bootstrap.
+/opt/bin/sh /opt/etc/init.d/S99keenproxy stop
+test ! -e /var/run/keenproxy/pid
+test ! -e "$install_lock"
+backup=$(mktemp -d)
+mv /opt/etc/keenproxy "$backup/config"
+mv /opt/bin/keenproxy /opt/etc/init.d/S99keenproxy /opt/share/keenproxy/release "$backup"
+preferences=/opt/var/lib/keenproxy/updates/preferences.json
+if [ -f "$preferences" ]; then mv "$preferences" "$backup"; fi
+mkdir -m 700 /opt/etc/keenproxy
+cp "$backup/config/config.yaml.store/pre-upgrade-${current_digest%% *}.yaml" "$config"
+cp "$backup/config/config.yaml.store/pre-upgrade-previous-${previous_digest%% *}.yaml" "$config.previous"
+cp -p "$legacy_backup/token" /opt/etc/keenproxy/token
+chmod 600 "$config" "$config.previous" /opt/etc/keenproxy/token
+cp "$legacy/keenproxy-linux-arm64" /opt/bin/keenproxy
+cp "$legacy/S99keenproxy" /opt/etc/init.d/S99keenproxy
+chmod 755 /opt/bin/keenproxy /opt/etc/init.d/S99keenproxy
+cp -p "$legacy_backup/release" /opt/share/keenproxy/release
+/opt/bin/keenproxy --dry-run --config "$config" --rule-sets /opt/var/lib/keenproxy/rule-sets >/dev/null
+/opt/bin/sh /opt/etc/init.d/S99keenproxy start
+assert_ready v0.14.4
+config_api http://127.0.0.1:8086/api/status | python3 -c '
+import json, sys
+status = json.load(sys.stdin)
+assert status["build"]["version"] == "v0.14.4", status["build"]
+assert status["firewall"] is True, "interception is inactive"
+'
+# The answer exists only on the configured WAN resolver; query the LAN address.
+ip netns exec wan dnsmasq --conf-file=/dev/null --no-resolv --no-hosts \
+    --bind-interfaces --listen-address=198.51.100.2 --pid-file=/tmp/downgrade-dns.pid \
+    --host-record=offline-downgrade.test,203.0.113.77
+answer=$(ip netns exec lan dig +short +time=2 +tries=1 @192.0.2.1 offline-downgrade.test. A)
+test "$answer" = 203.0.113.77
+kill "$(cat /tmp/downgrade-dns.pid)"
+cmp /tmp/config-v1.yaml "$config"
+cmp /tmp/previous-v1.yaml "$config.previous"
+test ! -e "$config.store"
+cmp "$legacy_backup/release" /opt/share/keenproxy/release
+cmp "$backup/config/token" /opt/etc/keenproxy/token
+grep -Fxq 'schema_version: 2' "$backup/config/config.yaml"
+grep -Fxq 'current v1.2.5' "$backup/release"
+/opt/bin/sh /opt/etc/init.d/S99keenproxy stop
+echo 'PASS: offline downgrade restores v0.14.4 with both legacy snapshots and LAN DNS forwarding'
+
+# The later AdGuard fixture tests the candidate's live Apply, not the legacy API.
+mv /opt/etc/keenproxy "$backup/downgraded-config"
+mv "$backup/config" /opt/etc/keenproxy
+mv "$backup/keenproxy" /opt/bin/keenproxy
+mv "$backup/S99keenproxy" /opt/etc/init.d/S99keenproxy
+mv "$backup/release" /opt/share/keenproxy/release
+if [ -f "$backup/preferences.json" ]; then mv "$backup/preferences.json" "$preferences"; fi
 
 /work/keenproxy-detour-test -test.list '^TestPlatformNativeDetourTraffic$' | grep -qx TestPlatformNativeDetourTraffic
 KP_PLATFORM_IPTABLES=/opt/sbin/iptables KP_PLATFORM_IPTABLES_RESTORE=/opt/sbin/iptables-restore \

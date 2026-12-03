@@ -7,7 +7,6 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -55,7 +54,7 @@ type Config struct {
 	Upstreams      []model.Upstream
 	// ClientIPUpstream alone may receive the original peer IP over direct DoH.
 	ClientIPUpstream *model.Upstream
-	Fallback         string // System resolver host:port over UDP.
+	Fallback         string // Legacy system resolver host:port over UDP.
 	Timeout          time.Duration
 	// Blocked reports whether a domain should receive a local block response.
 	Blocked func(name string) bool
@@ -73,6 +72,7 @@ type Server struct {
 	cancel     context.CancelFunc
 	cfg        Config
 	ups        []*upstream
+	fallback   model.Upstream
 	udp        *dns.Server
 	udpWriteMu sync.Mutex
 	tcp        *dns.Server
@@ -110,6 +110,12 @@ func New(cfg Config) *Server {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{cfg: cfg, lifetime: ctx, cancel: cancel, clients: map[string]*http.Client{}}
+	if cfg.Route == "" && cfg.Fallback != "" {
+		var err error
+		if s.fallback, err = model.ParseDNSFallback(cfg.Fallback); err != nil {
+			cfg.Log.Warn("invalid system resolver; fallback disabled")
+		}
+	}
 	for _, u := range cfg.Upstreams {
 		s.ups = append(s.ups, &upstream{Upstream: u})
 	}
@@ -392,8 +398,11 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg) (*dns.Msg, time.T
 			}
 		}
 	}
-	if s.cfg.Fallback != "" {
-		resp, err := s.exchange(ctx, model.Upstream{Kind: model.UpstreamUDP, Host: hostOf(s.cfg.Fallback), Port: portOf(s.cfg.Fallback)}, req)
+	if s.fallback.Port != 0 {
+		// Keep the fallback deadline visible after the transport cancels its own context.
+		fallbackCtx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
+		defer cancel()
+		resp, err := s.exchange(fallbackCtx, s.fallback, req)
 		if err == nil {
 			receivedAt := time.Now()
 			if s.cfg.OnRoute != nil {
@@ -401,7 +410,7 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg) (*dns.Msg, time.T
 			}
 			return resp, receivedAt
 		}
-		s.cfg.Log.Warn("system resolver did not respond", "addr", s.cfg.Fallback, "err", err)
+		s.cfg.Log.Warn("system resolver did not respond", "reason", fallbackFailureReason(fallbackCtx, err))
 	}
 	// All upstreams are in cooldown; let the next request retry them.
 	for _, u := range s.ups {
@@ -574,14 +583,18 @@ func blocked(req *dns.Msg, q dns.Question) *dns.Msg {
 	return m
 }
 
-func hostOf(addr string) string {
-	h, _, _ := net.SplitHostPort(addr)
-	return h
-}
-
-func portOf(addr string) uint16 {
-	_, p, _ := net.SplitHostPort(addr)
-	var n uint16
-	fmt.Sscan(p, &n)
-	return n
+// fallbackFailureReason reports a bounded category without endpoint or request data.
+func fallbackFailureReason(ctx context.Context, err error) string {
+	if cause := ctx.Err(); cause != nil {
+		err = cause
+	}
+	var timeout net.Error
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+		return "timeout"
+	default:
+		return "transport"
+	}
 }

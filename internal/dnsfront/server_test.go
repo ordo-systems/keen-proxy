@@ -1,9 +1,12 @@
 package dnsfront
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
+	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -21,27 +24,9 @@ import (
 // fakeUpstream serves the specified A record over UDP and TCP.
 func fakeUpstream(t *testing.T, ip string) model.Upstream {
 	t.Helper()
-	h := dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
-		m := new(dns.Msg)
-		m.SetReply(r)
-		m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP(ip)}}
-		w.WriteMsg(m)
+	return upstreamWithAnswer(t, func(name string) []dns.RR {
+		return []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 300}, A: net.ParseIP(ip)}}
 	})
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ln, err := net.Listen("tcp", pc.LocalAddr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	udp := &dns.Server{PacketConn: pc, Handler: h}
-	tcp := &dns.Server{Listener: ln, Handler: h}
-	go udp.ActivateAndServe()
-	go tcp.ActivateAndServe()
-	t.Cleanup(func() { udp.Shutdown(); tcp.Shutdown() })
-	addr := pc.LocalAddr().(*net.UDPAddr)
-	return model.Upstream{Kind: model.UpstreamUDP, Host: "127.0.0.1", Port: uint16(addr.Port)}
 }
 
 // deadUpstream returns an address with no listener.
@@ -203,6 +188,70 @@ func TestFallbackWhenAllUpstreamsDown(t *testing.T) {
 	s := startServer(t, Config{Upstreams: []model.Upstream{deadUpstream(t)}, Fallback: fb.Addr()})
 	if got := firstA(query(t, s.Addr(), "udp", "example.com", dns.TypeA)); got != "5.6.7.8" {
 		t.Errorf("response %q, want system resolver 5.6.7.8", got)
+	}
+}
+
+func TestLegacyFallbackLogsOnlyFailureReason(t *testing.T) {
+	for _, reason := range []string{"canceled", "timeout", "transport"} {
+		t.Run(reason, func(t *testing.T) {
+			var logs bytes.Buffer
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			dials := 0
+			timeout := time.Minute
+			if reason == "timeout" {
+				timeout = 20 * time.Millisecond
+			}
+			s := New(Config{
+				Fallback: "[fd00::53]:5353",
+				Log:      slog.New(slog.NewTextHandler(&logs, nil)),
+				Timeout:  timeout,
+				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					dials++
+					if network != "udp" || address != "[fd00::53]:5353" {
+						t.Errorf("unexpected fallback target %s %s", network, address)
+					}
+					switch reason {
+					case "canceled":
+						cancel()
+						<-ctx.Done()
+					case "timeout":
+						<-ctx.Done()
+					}
+					return nil, errors.New("PRIVATE_TOKEN\nunexpected log entry")
+				},
+			})
+			defer s.CloseIdle()
+			resp, _ := s.ResolveRaw(ctx, new(dns.Msg).SetQuestion("example.test.", dns.TypeA))
+			if resp.Rcode != dns.RcodeServerFailure || dials != 1 {
+				t.Fatalf("response code = %d, fallback dials = %d", resp.Rcode, dials)
+			}
+			got := logs.String()
+			if !strings.Contains(got, "reason="+reason) || strings.Contains(got, "PRIVATE_TOKEN") ||
+				strings.Contains(got, "fd00::53") || strings.Count(got, "\n") != 1 {
+				t.Fatalf("unexpected fallback log: %q", got)
+			}
+		})
+	}
+}
+
+func TestSystemFallbackDisabledForExplicitRoutes(t *testing.T) {
+	for _, route := range []string{"direct", "connection:tunnel"} {
+		t.Run(route, func(t *testing.T) {
+			s := New(Config{
+				Route:    route,
+				Fallback: "192.168.10.53:53",
+				DialContext: func(context.Context, string, string) (net.Conn, error) {
+					t.Error("explicit DNS route attempted legacy fallback")
+					return nil, io.ErrUnexpectedEOF
+				},
+			})
+			defer s.CloseIdle()
+			resp, _ := s.ResolveRaw(context.Background(), new(dns.Msg).SetQuestion("example.test.", dns.TypeA))
+			if resp.Rcode != dns.RcodeServerFailure {
+				t.Errorf("response code = %d, want SERVFAIL", resp.Rcode)
+			}
+		})
 	}
 }
 

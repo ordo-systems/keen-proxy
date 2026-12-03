@@ -565,7 +565,7 @@ print_panel_access() {
     url=$("$prefix/$binary_path" --url -config "$config" 2>/dev/null) || url_status=$?
     if [ "$url_status" -eq 0 ]; then
         case "$url" in
-            http://?*) ;;
+            http://?*|https://?*) ;;
             *) url_status=1 ;;
         esac
     fi

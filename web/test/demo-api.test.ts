@@ -556,6 +556,11 @@ test('demo support YAML removes protocol payloads and other sensitive fields wit
       trusttunnel: { link: 'tt://?synthetic-legacy-token' } },
   ] satisfies (Connection & { trusttunnel?: { link: string } })[]
   draft.connections!.push(...profiles)
+  const cert = '/synthetic-panel/cert.pem'
+  const key = '/synthetic-panel/key.pem'
+  draft.api.tls_cert_file = cert
+  await assert.rejects(api.saveConfig(draft), /tls_cert_file and api.tls_key_file must be set together/)
+  draft.api.tls_key_file = key
   draft.dns.upstreams = ['https://resolver.example/synthetic-dns-token']
   draft.dns.bootstrap = { 'resolver.example': '192.0.2.53' }
   draft.dns.bypass_sources = ['192.0.2.54']
@@ -570,6 +575,8 @@ test('demo support YAML removes protocol payloads and other sensitive fields wit
 
   const support = await readConfigExport(true)
   assert.equal(support.redacted, true)
+  assert.equal(Object.hasOwn(support.api, 'tls_cert_file'), false)
+  assert.equal(Object.hasOwn(support.api, 'tls_key_file'), false)
   assert.deepEqual(support.connections, applied.connections!.map(({ id, name, type, disabled, fallback, subscription }) => ({
     id, name, type, link: 'REDACTED',
     ...(disabled === undefined ? {} : { disabled }),
@@ -588,6 +595,8 @@ test('demo support YAML removes protocol payloads and other sensitive fields wit
   assert.equal(Object.hasOwn(support.groups[0], 'disabled_entries'), false)
   assert.deepEqual(support.groups[0].entries, applied.groups![0]!.entries)
   assert.equal(Object.hasOwn(support, 'local_presets'), false)
+  assert.equal(applied.api.tls_cert_file, cert)
+  assert.equal(applied.api.tls_key_file, key)
   assert.deepEqual(await readConfigExport(), applied)
   assert.deepEqual(await api.config(), applied)
 })

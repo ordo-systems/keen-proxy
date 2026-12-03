@@ -252,7 +252,7 @@ func newGeoClient(lifetime, engineCtx context.Context, out adapter.Outbound, bou
 				return dialIP(ctx, ip, uint16(p))
 			}
 			if len(cfg.Upstreams) == 0 {
-				return nil, fmt.Errorf("GeoIP download requires a usable DoH or DoT upstream with an IP address or dns.bootstrap pin")
+				return nil, geoip.ErrRouteResolver
 			}
 			// net/http dials can outlive a canceled request. Bind resolution and
 			// every subsequent socket explicitly to the update lifetime too.
@@ -304,7 +304,7 @@ func geoDialableIP(ip netip.Addr, bound bool) bool {
 
 func geoDialIP(ctx, lifetime, engineCtx context.Context, out adapter.Outbound, bound bool, ip netip.Addr, port uint16) (net.Conn, error) {
 	if port == 0 || !geoDialableIP(ip, bound) {
-		return nil, fmt.Errorf("GeoIP download connection cannot dial destination %s", netip.AddrPortFrom(ip, port))
+		return nil, geoip.ErrRouteDestination
 	}
 	if err := context.Cause(lifetime); err != nil {
 		return nil, err

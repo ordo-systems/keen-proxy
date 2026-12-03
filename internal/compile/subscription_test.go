@@ -158,7 +158,7 @@ func TestSubscriptionFullClientClass(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := out.RuleSets["clients-full-feed.json"]; !ok {
+	if _, ok := out.RuleSets[FullClientRuleSetFilename("feed")]; !ok {
 		t.Fatal("missing clients-full-feed class")
 	}
 	if !strings.Contains(string(out.SingBox), `"clients-full-feed"`) {

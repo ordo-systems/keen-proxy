@@ -11,7 +11,10 @@ import (
 func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T) {
 	c := &model.Config{
 		SchemaVersion: 1,
-		API:           model.API{Listen: "192.0.2.9:8086", TokenFile: "/opt/PRIVATE-token", NoTokenFrom: []string{"192.0.2.0/24"}},
+		API: model.API{
+			Listen: "192.0.2.9:8086", TokenFile: "/opt/PRIVATE-token", NoTokenFrom: []string{"192.0.2.0/24"},
+			TLSCertFile: "/opt/PRIVATE-panel-cert", TLSKeyFile: "/opt/PRIVATE-panel-key",
+		},
 		LAN:           model.LAN{Interface: "PRIVATE-lan", WAN: "PRIVATE-wan", AdditionalInterfaces: []string{"PRIVATE-guest", "PRIVATE-tunnel"}},
 		DNS: model.DNS{
 			Route: "connection", Connection: "PRIVATE-main", Failure: "strict",

@@ -108,19 +108,21 @@ func TestFirmwareModuleActionRequiresTokenAndSameOrigin(t *testing.T) {
 		!got.Guard.CanLoad || !got.TokenRequired || got.Guard.IPv4 != "unregistered" || got.Guard.IPv6 != "not_required" {
 		t.Fatalf("read-only diagnostics: %d %s", w.Code, w.Body)
 	}
+	cookie := loginPanelSession(t, h, routerOrigin)
 	for _, tc := range []struct {
-		path, token, origin string
-		want                int
+		path, origin string
+		cookie       *http.Cookie
+		want         int
 	}{
-		{"guard", "", routerOrigin, http.StatusForbidden},
-		{"guard", "secret", "https://other.example", http.StatusForbidden},
-		{"xt_socket", "secret", routerOrigin, http.StatusNotFound},
+		{"guard", routerOrigin, nil, http.StatusForbidden},
+		{"guard", "https://other.example", cookie, http.StatusForbidden},
+		{"xt_socket", routerOrigin, cookie, http.StatusNotFound},
 	} {
 		r := httptest.NewRequest("POST", routerOrigin+base+"/"+tc.path+"/load", nil)
 		r.RemoteAddr = lan
 		r.Header.Set("Origin", tc.origin)
-		if tc.token != "" {
-			r.AddCookie(&http.Cookie{Name: cookieName, Value: tc.token})
+		if tc.cookie != nil {
+			r.AddCookie(tc.cookie)
 		}
 		w = httptest.NewRecorder()
 		h.ServeHTTP(w, r)
@@ -128,9 +130,10 @@ func TestFirmwareModuleActionRequiresTokenAndSameOrigin(t *testing.T) {
 			t.Fatalf("%+v: status %d, loaded %q", tc, w.Code, stub.loaded)
 		}
 	}
-	r := httptest.NewRequest("POST", base+"/guard/load", nil)
+	r := httptest.NewRequest("POST", routerOrigin+base+"/guard/load", nil)
 	r.RemoteAddr = lan
-	r.AddCookie(&http.Cookie{Name: cookieName, Value: "secret"})
+	r.Header.Set("Origin", routerOrigin)
+	r.AddCookie(cookie)
 	w = httptest.NewRecorder()
 	h.ServeHTTP(w, r)
 	got = kernelModuleResponse{}

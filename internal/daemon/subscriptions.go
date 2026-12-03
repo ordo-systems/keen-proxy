@@ -12,13 +12,14 @@ import (
 	"reflect"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
+	"golang.org/x/sys/unix"
 )
 
 // MaxConfigJSONBytes is the JSON request limit for a complete operator
@@ -34,15 +35,15 @@ var errInvalidRevision = errors.New("invalid subscription revision")
 // configuration, or staged list is no longer current.
 var ErrStaleRevision = errors.New("subscription revision is stale")
 
-// subState tracks one applied source generation. An in-flight fetch holds the
-// pointer, so replacing the state invalidates it even if the URL changes back.
+// subState tracks one applied source generation. Replacing it cancels any
+// in-flight fetch and invalidates its result even if the URL changes back.
 type subState struct {
 	lastCheck   time.Time
 	lastUpdated time.Time
 	err         string
 	userinfo    *subscription.Userinfo
 	pending     *pendingSubscriptionUpdate
-	fetching    bool
+	cancelFetch context.CancelFunc // non-nil while this generation is refreshing
 	failures    int
 	nextRetry   time.Time
 	healthFetch time.Time
@@ -116,7 +117,7 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 		}
 		// Downloads stay eligible while a revision is stuck in apply backoff:
 		// the provider may publish a list the current config accepts.
-		if st.fetching || now.Before(st.nextRetry) {
+		if st.cancelFetch != nil || now.Before(st.nextRetry) {
 			continue
 		}
 		switch {
@@ -212,15 +213,17 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 		return fmt.Errorf("subscription %q is disabled", id)
 	}
 	st := d.subStateLocked(id)
-	if st.fetching {
+	if st.cancelFetch != nil {
 		d.mu.Unlock()
 		return fmt.Errorf("subscription %q is already refreshing", id)
 	}
-	st.fetching = true
+	fetchCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	st.cancelFetch = cancel
 	url, sendHWID := sub.URL, sub.SendHWID
 	d.mu.Unlock()
 
-	body, userinfo, err := d.FetchSubscription(ctx, url, sendHWID)
+	body, userinfo, err := d.FetchSubscription(fetchCtx, url, sendHWID, subscription.AllowLocalLiteral)
 	var servers []subscription.Server
 	if err == nil {
 		servers, err = subscription.Parse(body)
@@ -231,7 +234,7 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	if d.closed || d.subs[id] != st {
 		return fmt.Errorf("%w: subscription source changed while downloading", ErrStaleRevision)
 	}
-	st.fetching = false
+	st.cancelFetch = nil
 	st.lastCheck = time.Now()
 	if err != nil {
 		st.err = err.Error()
@@ -754,9 +757,12 @@ func (d *Daemon) syncSubscriptionSourcesLocked(prev, next *model.Config) {
 	if prev == nil {
 		return
 	}
-	for id := range d.subs {
+	for id, st := range d.subs {
 		old, s := prev.SubscriptionByID(id), next.SubscriptionByID(id)
 		if old == nil || s == nil || old.URL != s.URL || old.Disabled != s.Disabled || old.SendHWID != s.SendHWID {
+			if st.cancelFetch != nil {
+				st.cancelFetch()
+			}
 			delete(d.subs, id)
 		}
 	}
@@ -775,7 +781,7 @@ func (d *Daemon) retryPersistLocked() {
 		return
 	}
 	if err := d.persistConfig(d.unsaved, false); err != nil {
-		d.log.Debug("configuration still not saved", "err", err)
+		d.log.Debug("configuration still not saved", "reason", configstore.DiagnosticReason(err))
 		return
 	}
 	d.unsaved = nil
@@ -794,8 +800,8 @@ func (d *Daemon) retireRemovedLocked() {
 		if d.cfg.SubscriptionByID(tag) != nil {
 			continue // a subscription may reuse this connection's class name
 		}
-		name := "clients-full-" + tag + ".json"
-		if err := os.Remove(filepath.Join(d.opt.RuleSetDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		name := compile.FullClientRuleSetFilename(tag)
+		if err := unix.Unlink(filepath.Join(d.opt.RuleSetDir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			d.log.Warn("retired rule-set file not removed", "file", name, "err", err)
 		}
 	}
@@ -819,24 +825,5 @@ func (d *Daemon) trackRemovedConnectionsLocked(prev, next *model.Config) {
 			}
 			d.retiredTags[cn.ID] = true
 		}
-	}
-}
-
-// pruneClientClassFiles removes full-tunnel and NDMS profile class files the
-// current compile no longer references.
-func (d *Daemon) pruneClientClassFiles(ruleSets map[string][]byte) {
-	entries, err := os.ReadDir(d.opt.RuleSetDir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasSuffix(name, ".json") || !(strings.HasPrefix(name, "clients-full-") || strings.HasPrefix(name, "clients-profile-")) {
-			continue
-		}
-		if _, ok := ruleSets[name]; ok {
-			continue
-		}
-		os.Remove(filepath.Join(d.opt.RuleSetDir, name))
 	}
 }

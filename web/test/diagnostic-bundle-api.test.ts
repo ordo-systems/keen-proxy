@@ -64,6 +64,29 @@ test('module confirmation sends a token only on the load request, without a brow
   assert.equal(new Headers(init.headers).get('Authorization'), 'Bearer fixture-token')
 })
 
+test('DNS confirmation checks the same draft with a request-scoped token', async (t) => {
+  const draft = { dns: { upstreams: ['https://resolver.example/dns-query'] } } as Parameters<typeof api.checkDNS>[0]
+  const fetch = t.mock.method(globalThis, 'fetch', async () => Response.json({ route: 'direct' }))
+
+  await api.checkDNS(draft)
+  await api.checkDNS(draft, 'fixture-token')
+
+  const calls = fetch.mock.calls.map(({ arguments: args }) => args as unknown as [string, RequestInit])
+  assert.equal(calls.length, 2)
+  for (const [url, init] of calls) {
+    assert.equal(url, '/api/dns/check')
+    assert.equal(init.method, 'POST')
+    assert.deepEqual(JSON.parse(init.body as string), draft)
+  }
+  const [, initial] = calls[0]!
+  const [, confirmed] = calls[1]!
+  assert.equal(initial.credentials, 'same-origin')
+  assert.equal(new Headers(initial.headers).get('Authorization'), null)
+  assert.equal(confirmed.credentials, 'omit')
+  assert.equal(confirmed.redirect, 'error')
+  assert.equal(new Headers(confirmed.headers).get('Authorization'), 'Bearer fixture-token')
+})
+
 test('startup loading uses a request-scoped bearer and returns kernel diagnostics', async (t) => {
   const before = { guard: { state: 'registered', can_autoload: true }, tproxy: { state: 'unknown' }, token_required: true }
   const after = { ...before, guard: { ...before.guard, autoload: true } }

@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,6 +34,15 @@ var maxDatabase int64 = 512 << 20
 var ErrBusy = errors.New("IP database update already in progress")
 
 var errTooLarge = errors.New("unpacked database exceeds the size limit")
+
+// These route errors carry trusted diagnostics across the HTTP transport boundary.
+var (
+	ErrRouteDestination = errors.New("GeoIP download connection cannot dial destination")
+	ErrRouteResolver    = errors.New("GeoIP download requires a usable DoH or DoT upstream with an IP address or dns.bootstrap pin")
+	errRedirectScheme   = errors.New("IP database redirects require HTTPS")
+	errRedirectLimit    = errors.New("too many IP database redirects")
+	errHTTPTransport    = errors.New("HTTP transport failed")
+)
 
 // State is persisted beside each managed database as <id>.json.
 type State struct {
@@ -70,11 +78,15 @@ func Backoff(failures int) time.Duration {
 	return min(d, 6*time.Hour)
 }
 
-// NewClient returns an HTTP client that follows at most five HTTPS-only redirects.
+// NewClient follows at most five HTTPS-only redirects without sending Referer.
 func NewClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if r.URL.Scheme != "https" || len(via) > 5 {
-			return fmt.Errorf("redirect to %s is not allowed", r.URL.Redacted())
+		r.Header.Del("Referer")
+		if r.URL.Scheme != "https" {
+			return errRedirectScheme
+		}
+		if len(via) > 5 {
+			return errRedirectLimit
 		}
 		return nil
 	}}
@@ -124,6 +136,10 @@ func (s *Store) State(id string) State {
 	var st State
 	if raw, err := os.ReadFile(s.statePath(id)); err == nil {
 		json.Unmarshal(raw, &st)
+	}
+	// Older releases copied full request URLs into status diagnostics.
+	if strings.Contains(st.Error, "://") {
+		st.Error = "Previous IP database download failed"
 	}
 	return st
 }
@@ -259,14 +275,9 @@ func (s *Store) update(ctx context.Context, client *http.Client, tmp string, src
 
 // fetch downloads one artifact to tmp and verifies it before publication.
 func (s *Store) fetch(ctx context.Context, client *http.Client, tmp string, a Artifact, st *State, have bool) (bool, error) {
-	u, err := url.Parse(a.URL)
-	if err != nil || u.Scheme != "https" || u.Host == "" {
-		return false, fmt.Errorf("an HTTPS URL is required, not %q", a.URL)
-	}
-	shown := u.Redacted()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, a.URL, nil)
-	if err != nil {
-		return false, err
+	if err != nil || req.URL.Scheme != "https" || req.URL.Hostname() == "" {
+		return false, errors.New("IP database download requires a valid HTTPS URL")
 	}
 	req.Header.Set("User-Agent", userAgent)
 	if have && a.URL == st.URL {
@@ -279,23 +290,52 @@ func (s *Store) fetch(ctx context.Context, client *http.Client, tmp string, a Ar
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("IP database request: %w", safeHTTPError(err))
 	}
 	defer res.Body.Close()
 	if res.StatusCode == http.StatusNotModified && have {
 		return false, nil
 	}
 	if res.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("%s: HTTP %d", shown, res.StatusCode)
+		return false, fmt.Errorf("IP database request: HTTP %d", res.StatusCode)
 	}
-	if err := s.receive(ctx, res.Body, a.SHA256, tmp); err != nil {
+	if err := s.receive(ctx, httpBodyReader{res.Body}, a.SHA256, tmp); err != nil {
 		os.Remove(tmp)
-		return false, fmt.Errorf("%s: %w", shown, err)
+		return false, err
 	}
 	st.URL, st.Version = a.URL, a.Version
 	st.ETag, st.LastModified = res.Header.Get("ETag"), res.Header.Get("Last-Modified")
 	st.Updated = s.now()
 	return true, nil
+}
+
+// safeHTTPError keeps only known diagnostics. Neither url.Error.URL nor an
+// underlying transport error's arbitrary text is safe to put in update state.
+func safeHTTPError(err error) error {
+	for _, safe := range []error{
+		context.Canceled, context.DeadlineExceeded, io.ErrUnexpectedEOF,
+		errRedirectScheme, errRedirectLimit, ErrRouteDestination, ErrRouteResolver,
+	} {
+		if errors.Is(err, safe) {
+			return safe
+		}
+	}
+	var timeout interface{ Timeout() bool }
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return os.ErrDeadlineExceeded
+	}
+	return errHTTPTransport
+}
+
+// httpBodyReader sanitizes transport errors before they reach a parser or disk copy.
+type httpBodyReader struct{ io.Reader }
+
+func (r httpBodyReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if err != nil && err != io.EOF {
+		err = fmt.Errorf("read HTTP response: %w", safeHTTPError(err))
+	}
+	return n, err
 }
 
 // receive stores the body as a validated MMDB at path, verifying the digest of

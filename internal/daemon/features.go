@@ -167,9 +167,28 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	if err := cfg.Validate(); err != nil {
 		return DNSCheck{}, err
 	}
+	// Match the live route to the exact engine instance that owns its profile.
+	// An Apply may replace that instance while a probe runs, but it may not
+	// change which profile a probe dials.
+	routes := d.live.Load()
+	var gen engine.Generation
+	if cfg.DNS.Route == "connection" {
+		d.mu.Lock()
+		routes = d.cfg
+		if d.startupBlocked == nil && d.rollbackPending == nil && !d.dependenciesPending {
+			gen = d.eng.Generation()
+		}
+		d.mu.Unlock()
+	}
+	if err := CheckDNSProbeAccess(ctx, routes, cfg); err != nil {
+		return DNSCheck{}, err
+	}
+	c := d.dnsConfig(cfg.DNS, routes)
+	if cfg.DNS.Route == "connection" {
+		id := cfg.DNS.Connection
+		c.DialContext = d.scopedDNSDial(dnsOutboundPrefix(routes, id)+id, func(context.Context) engine.Generation { return gen })
+	}
 	route := ""
-	// The draft supplies DNS policy, but only the applied profiles are running.
-	c := d.dnsConfig(cfg.DNS, d.live.Load())
 	c.OnRoute = func(r string) { route = r }
 	s := dnsfront.New(c)
 	defer s.CloseIdle()

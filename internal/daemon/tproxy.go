@@ -12,6 +12,8 @@ import (
 // ErrStartupNotBlocked means there is no saved startup activation to retry.
 var ErrStartupNotBlocked = errors.New("interception startup is not blocked")
 
+var errRecoveryConfigStale = errors.New("saved configuration may have changed during a failed activation; apply a configuration to recover")
+
 // TProxyDiagnostic combines a fresh readiness probe with the startup state.
 type TProxyDiagnostic struct {
 	netfilter.TProxyReadiness
@@ -64,6 +66,9 @@ func (d *Daemon) RetrySavedTProxy(ctx context.Context) error {
 	if d.saveDurabilityUncertain {
 		return errors.New("saved configuration is not confirmed; apply the draft again or restart to load the saved configuration")
 	}
+	if d.recoveryConfigStale {
+		return errRecoveryConfigStale
+	}
 	return d.applyConfigLocked(ctx, d.cfg, false)
 }
 
@@ -73,10 +78,11 @@ func (d *Daemon) tproxyPreflight(ctx context.Context, cfg *model.Config, autoloa
 	}
 	readiness := d.tproxyProbe(ctx)
 	if readiness.State == netfilter.TProxyUnavailable {
-		return fmt.Errorf("TPROXY interception is unavailable (%s)", readiness.Reason)
+		// Reason is a fixed probe result, not command output or configuration.
+		return &configStageError{reason: fmt.Sprintf("TPROXY interception is unavailable (%s)", readiness.Reason)}
 	}
 	if autoloadErr != nil && readiness.State != netfilter.TProxyReady {
-		return fmt.Errorf("TPROXY module autoload failed: %w", autoloadErr)
+		return atConfigStage(fmt.Errorf("TPROXY module autoload failed: %w", autoloadErr), "TPROXY module autoload failed")
 	}
 	return nil
 }

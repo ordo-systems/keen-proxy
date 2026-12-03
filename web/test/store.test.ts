@@ -163,6 +163,55 @@ test('successful Apply commits scope removal and consumes Undo even when newer e
   assert.equal(store.applied.value?.lan.wan, 'eth0')
 })
 
+test('a pending Apply locks scope group renames without losing other draft edits', async (t) => {
+  store.setDraft(scopedConfig())
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  const group = draft.groups![0]!
+  store.renameGroup(group, 'Work tunnel')
+
+  const reply = Promise.withResolvers<Config>()
+  const save = t.mock.method(api, 'saveConfig', (_cfg: Config) => reply.promise)
+  t.mock.method(api, 'status', async () => status('2026-12-03T10:00:00Z'))
+  const pending = store.apply()
+  store.renameGroup(group, 'Office tunnel')
+  draft.lan.wan = 'eth1'
+  reply.resolve(save.mock.calls[0]!.arguments[0])
+  await pending
+
+  assert.equal(group.name, 'Work tunnel')
+  assert.equal(store.applied.value?.openwrt_scope?.group, group.name)
+  assert.equal(store.state.config!.lan.wan, 'eth1')
+  store.removeOpenWrtScope()
+  assert.equal(store.scopeGroupState(group.name), 'appliedOnly')
+  store.renameGroup(group, 'Office tunnel')
+  assert.equal(group.name, 'Office tunnel')
+  assert.equal(store.scopeGroupState(group.name), 'appliedOnly')
+})
+
+test('the scope group in a pending or refused Apply stays reserved when the draft selection changes', async (t) => {
+  store.setDraft(scopedConfig())
+  const draft = store.state.config!
+  const group = draft.groups![0]!
+  draft.groups!.push({ ...group, name: 'Other' })
+  const reply = Promise.withResolvers<Config>()
+  t.mock.method(api, 'saveConfig', () => reply.promise)
+  const pending = assert.rejects(store.apply(), { code: 'panel_token_required' })
+
+  draft.openwrt_scope!.group = 'Other'
+  assert.equal(store.scopeGroupState('Work'), 'draft')
+  assert.equal(store.scopeGroupState('Other'), 'draft')
+  reply.reject(new ApiError(403, 'panel token required', 'panel_token_required'))
+  await pending
+
+  store.renameGroup(group, 'Office tunnel')
+  assert.equal(group.name, 'Work')
+  assert.equal(store.scopeGroupState('Work'), 'draft')
+  store.cancelTokenPrompt()
+  assert.equal(store.scopeGroupState('Work'), undefined)
+  assert.equal(store.scopeGroupState('Other'), 'draft')
+})
+
 test('entry validation projects out only an unfinished scope, not the ordinary draft or final Apply', async (t) => {
   const draft = scopedConfig()
   draft.openwrt_scope!.dns_upstream = ''
@@ -172,7 +221,7 @@ test('entry validation projects out only an unfinished scope, not the ordinary d
   edited.groups![0]!.entries.push('10.20.0.0/16')
   const validate = t.mock.method(api, 'validateConfig', async (_cfg: Config) => ({ ok: true }))
   const save = t.mock.method(api, 'saveConfig', async (cfg: Config) => cfg)
-  await store.validateGroupEntryDraft(edited)
+  await store.validateDraftEdit(edited)
   const body = validate.mock.calls[0]!.arguments[0]
   assert.equal(body.openwrt_scope, undefined)
   assert.deepEqual(body.groups, edited.groups)
@@ -181,18 +230,44 @@ test('entry validation projects out only an unfinished scope, not the ordinary d
   assert.deepEqual(draft.groups![0]!.entries, ['example.com'])
 
   validate.mock.mockImplementationOnce(async () => { throw new Error('ordinary config rejected') })
-  await assert.rejects(() => store.validateGroupEntryDraft(edited), { message: 'ordinary config rejected' })
+  await assert.rejects(() => store.validateDraftEdit(edited), { message: 'ordinary config rejected' })
   assert.equal(store.invalidOpenWrtScope.value, true)
   await assert.rejects(store.apply())
   assert.equal(save.mock.callCount(), 0)
 
   edited.openwrt_scope!.dns_upstream = 'udp://10.77.0.53'
-  await store.validateGroupEntryDraft(edited)
+  await store.validateDraftEdit(edited)
   assert.strictEqual(validate.mock.calls[2]!.arguments[0], edited)
   store.setDraft(scopedConfig())
   edited.groups![0]!.entries = ['example.com']
-  await store.validateGroupEntryDraft(edited)
+  await store.validateDraftEdit(edited)
   assert.strictEqual(validate.mock.calls[3]!.arguments[0], edited)
+})
+
+test('a new scope can be staged tunnel first and applied with its completed group', async (t) => {
+  const expected = scopedConfig()
+  const draft = store.state.config!
+  const tunnel = expected.connections![0]!
+  draft.intercept.mode = 'tproxy'
+  store.configureOpenWrtScope()
+  const validate = t.mock.method(api, 'validateConfig', async (_cfg: Config) => ({ ok: true }))
+  const save = t.mock.method(api, 'saveConfig', async (cfg: Config) => cfg)
+  t.mock.method(api, 'status', async () => status('2026-12-03T10:00:00Z'))
+
+  await store.validateDraftEdit({ ...draft, connections: [tunnel] })
+  const candidate = validate.mock.calls[0]!.arguments[0]
+  assert.equal(candidate.openwrt_scope, undefined)
+  assert.deepEqual(candidate.connections, [tunnel])
+  draft.connections!.push(tunnel)
+  await assert.rejects(store.apply())
+  assert.equal(save.mock.callCount(), 0)
+
+  draft.groups = expected.groups
+  draft.openwrt_scope = expected.openwrt_scope
+  await store.apply()
+  assert.equal(save.mock.callCount(), 1)
+  assert.deepEqual(save.mock.calls[0]!.arguments[0], expected)
+  assert.deepEqual(store.applied.value, expected)
 })
 
 test('Apply sends one snapshot and preserves edits made before the canonical reply', async (t) => {

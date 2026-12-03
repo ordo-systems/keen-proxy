@@ -173,8 +173,9 @@ type Daemon struct {
 	subs      map[string]*subState
 	subWake   chan struct{}
 
-	// Serialize first use across concurrent subscription previews and refreshes.
-	subscriptionHWIDMu sync.Mutex
+	// Loaded once from private persistent storage on the first opted-in fetch.
+	installationSecretMu sync.Mutex
+	installationSecret   string
 }
 
 // New creates a daemon with default paths and in-memory journals when omitted.

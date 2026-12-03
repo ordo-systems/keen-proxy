@@ -3,56 +3,113 @@ package daemon
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"errors"
+	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
+	"golang.org/x/sys/unix"
 )
+
+const installationSecretSize = 32
 
 // FetchSubscription shares the router's feed policy between preview and refresh.
 func (d *Daemon) FetchSubscription(ctx context.Context, url string, sendHWID bool) ([]byte, *subscription.Userinfo, error) {
-	var hwid string
+	var secret string
 	if sendHWID {
 		var err error
-		hwid, err = d.subscriptionHWID()
+		secret, err = d.loadInstallationSecret()
 		if err != nil {
 			return nil, nil, err
 		}
 	}
-	return subscription.Fetch(ctx, url, hwid)
+	return subscription.Fetch(ctx, url, secret)
 }
 
-// subscriptionHWID keeps the identifier outside YAML exports and revision history.
-// A malformed identity is not silently replaced: providers may count that as a new device.
-func (d *Daemon) subscriptionHWID() (string, error) {
+// loadInstallationSecret only publishes a secret once it is durable. A malformed
+// or inaccessible file is not replaced: that would change all provider identities.
+func (d *Daemon) loadInstallationSecret() (string, error) {
 	if d.opt.ConfigPath == "" {
 		return "", errors.New("subscription HWID requires a persistent configuration path")
 	}
-	d.subscriptionHWIDMu.Lock()
-	defer d.subscriptionHWIDMu.Unlock()
-
-	path := d.opt.ConfigPath + ".hwid"
-	var id [16]byte
-	data, err := os.ReadFile(path)
-	switch {
-	case err == nil:
-		if len(data) != hex.EncodedLen(len(id)) {
-			return "", errors.New("stored subscription HWID is invalid")
-		}
-		if _, err := hex.Decode(id[:], data); err != nil {
-			return "", errors.New("stored subscription HWID is invalid")
-		}
-		return string(data), nil
-	case !errors.Is(err, os.ErrNotExist):
-		return "", errors.New("could not read subscription HWID")
+	d.installationSecretMu.Lock()
+	defer d.installationSecretMu.Unlock()
+	if d.installationSecret != "" {
+		return d.installationSecret, nil
 	}
 
-	rand.Read(id[:])
-	var encoded [32]byte
-	hex.Encode(encoded[:], id[:])
-	if err := writeFile(path, encoded[:], 0o600); err != nil {
-		return "", errors.New("could not save subscription HWID")
+	path := d.opt.ConfigPath + ".installation-secret"
+	dir, err := unix.Open(filepath.Dir(path), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return "", errors.New("could not open installation secret directory")
 	}
-	return string(encoded[:]), nil
+	defer unix.Close(dir)
+	var st unix.Stat_t
+	uid := uint32(os.Geteuid())
+	if err := unix.Fstat(dir, &st); err != nil || st.Mode&0o022 != 0 || (st.Uid != 0 && st.Uid != uid) {
+		return "", errors.New("installation secret directory is not private for writes")
+	}
+
+	name := filepath.Base(path)
+	secret, err := readInstallationSecret(dir, name, uid)
+	if errors.Is(err, os.ErrNotExist) {
+		rand.Read(secret[:])
+		if err = saveInstallationSecret(dir, name, &secret); errors.Is(err, os.ErrExist) {
+			// Another process won the first-use race. Use its secret, not ours.
+			secret, err = readInstallationSecret(dir, name, uid)
+		}
+	}
+	if err != nil {
+		return "", errors.New("installation secret could not be loaded or created securely")
+	}
+	// Also required when the file is visible but a previous creator did not
+	// finish syncing the directory before it exited.
+	if err := unix.Fsync(dir); err != nil {
+		return "", errors.New("could not sync installation secret directory")
+	}
+	d.installationSecret = string(secret[:])
+	return d.installationSecret, nil
+}
+
+func readInstallationSecret(dir int, name string, uid uint32) ([installationSecretSize]byte, error) {
+	var secret [installationSecretSize]byte
+	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return secret, err
+	}
+	f := os.NewFile(uintptr(fd), name)
+	defer f.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return secret, err
+	}
+	if st.Mode != unix.S_IFREG|0o600 || st.Uid != uid || st.Size != installationSecretSize {
+		return secret, errors.New("invalid installation secret file")
+	}
+	_, err = io.ReadFull(f, secret[:])
+	return secret, err
+}
+
+// saveInstallationSecret installs a synced file without replacing an existing one.
+func saveInstallationSecret(dir int, name string, secret *[installationSecretSize]byte) error {
+	tmp := ".installation-secret-" + rand.Text()
+	fd, err := unix.Openat(dir, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	defer unix.Unlinkat(dir, tmp, 0)
+	f := os.NewFile(uintptr(fd), tmp)
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return err
+	}
+	_, err = f.Write(secret[:])
+	if err == nil {
+		err = f.Sync()
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return unix.Linkat(dir, tmp, dir, name, 0)
 }

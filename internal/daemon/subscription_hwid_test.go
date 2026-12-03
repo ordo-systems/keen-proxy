@@ -20,8 +20,8 @@ func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
 	}))
 	defer feed.Close()
 
-	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
-	path := cfgPath + ".hwid"
+	cfgPath := filepath.Join(savedConfigDir(t), "config.yaml")
+	path := cfgPath + ".installation-secret"
 	options := Options{ConfigPath: cfgPath}
 	d := New(options)
 	fetch := func(d *Daemon, sendHWID bool) {
@@ -43,7 +43,7 @@ func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
 		t.Fatal("opted-in download did not send a valid 128-bit identity")
 	}
 	info, err := os.Stat(path)
-	if err != nil || info.Mode().Perm() != 0o600 {
+	if err != nil || info.Mode().Perm() != 0o600 || info.Size() != 32 {
 		t.Fatalf("identity file not private: %v, %v", info, err)
 	}
 
@@ -62,8 +62,8 @@ func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	received = "not contacted"
-	if err := restarted.RefreshSubscription(t.Context(), "feed"); err == nil || received != "not contacted" {
-		t.Fatal("refresh must not silently replace or omit a malformed installation ID")
+	if _, _, err := New(options).FetchSubscription(t.Context(), feed.URL, true); err == nil || received != "not contacted" {
+		t.Fatal("fetch must not silently replace or omit a malformed installation secret")
 	}
 }
 
@@ -78,7 +78,7 @@ func TestSubscriptionHWIDChangeRejectsStaleRefresh(t *testing.T) {
 	defer feed.Close()
 	defer unblock()
 
-	d := New(Options{ConfigPath: filepath.Join(t.TempDir(), "config.yaml")})
+	d := New(Options{ConfigPath: filepath.Join(savedConfigDir(t), "config.yaml")})
 	cfg := stageConfig()
 	cfg.Subscriptions[0].URL = feed.URL
 	d.cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA))
@@ -108,5 +108,66 @@ func TestSubscriptionHWIDChangeRejectsStaleRefresh(t *testing.T) {
 	members := d.cfg.ActiveSubscriptionMembers("feed")
 	if len(members) != 1 || members[0] != originalMember {
 		t.Fatal("changing the identity policy replaced the active server")
+	}
+}
+
+func TestInstallationSecretRejectsUnsafeStorage(t *testing.T) {
+	for _, kind := range []string{"symlink", "insecure mode", "writable directory"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := savedConfigDir(t)
+			config := filepath.Join(dir, "config.yaml")
+			path := config + ".installation-secret"
+			switch kind {
+			case "symlink":
+				target := filepath.Join(dir, "target")
+				if err := os.WriteFile(target, make([]byte, 32), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, path); err != nil {
+					t.Fatal(err)
+				}
+			case "insecure mode":
+				if err := os.WriteFile(path, make([]byte, 32), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(path, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			case "writable directory":
+				if err := os.Chmod(dir, 0o770); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := New(Options{ConfigPath: config}).loadInstallationSecret(); err == nil {
+				t.Fatal("accepted unsafe installation secret storage")
+			}
+		})
+	}
+}
+
+func TestInstallationSecretConcurrentFirstUse(t *testing.T) {
+	opt := Options{ConfigPath: filepath.Join(savedConfigDir(t), "config.yaml")}
+	first, second := New(opt), New(opt)
+	start := make(chan struct{})
+	type result struct {
+		secret string
+		err    error
+	}
+	results := make(chan result, 2)
+	for _, d := range []*Daemon{first, second} {
+		go func() {
+			<-start
+			s, err := d.loadInstallationSecret()
+			results <- result{s, err}
+		}()
+	}
+	close(start)
+	a, b := <-results, <-results
+	if a.err != nil || b.err != nil {
+		t.Fatalf("concurrent secret initialization failed: %v, %v", a.err, b.err)
+	}
+	persisted, err := New(opt).loadInstallationSecret()
+	if err != nil || len(a.secret) != 32 || a.secret != b.secret || a.secret != persisted {
+		t.Fatal("concurrent first use did not agree on the persisted secret")
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -57,7 +58,11 @@ func TestSubscriptionPreviewInstallationID(t *testing.T) {
 	defer feed.Close()
 
 	s, fake := newServer()
-	fake.feedDaemon = daemon.New(daemon.Options{ConfigPath: filepath.Join(t.TempDir(), "config.yaml")})
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fake.feedDaemon = daemon.New(daemon.Options{ConfigPath: filepath.Join(dir, "config.yaml")})
 	h := s.Handler()
 	preview := func(option string) {
 		t.Helper()

@@ -531,7 +531,6 @@ const en: Messages = {
     inUse: 'The connection is in use: {g} groups, {c} devices and networks{backup}. Reassign them first.',
     inUseBackup: ', backup for {n}',
     inUseDetour: 'Other connections use this tunnel. Clear it under “Connect through” in those connections before deleting it.',
-    inUseGeoIP: 'This connection downloads GeoIP databases. Change “Download through” on the country databases page before deleting it.',
     deleteTitle: 'Delete the connection?',
     deleteText: '“{name}” will be deleted after “Apply”.',
     new: 'New connection',
@@ -550,6 +549,7 @@ const en: Messages = {
     thHost: 'Host',
     thRequests: 'Requests',
     thSeen: 'Last seen',
+    inUseGeoIP: 'This connection downloads GeoIP databases. Change “Download through” on the country databases page before deleting it.',
   },
   dialog: {
     editTitle: 'Edit connection',
@@ -565,7 +565,6 @@ const en: Messages = {
     errDetourCarrier: 'Select a standalone WireGuard or AmneziaWG tunnel with an IP peer address and no intermediate tunnel of its own.',
     errDetourChain: 'Only one intermediate tunnel is allowed. A connection cannot use an intermediate tunnel and serve as one for another connection.',
     errDetourConfig: 'The configuration rejected this route. Check the server IP addresses and remove incompatible settings such as a fixed local listen port, custom dialing, or ECH.',
-    errGeoIPDownloadVia: 'This change would make the GeoIP download route invalid. Choose another route on the country databases page first.',
     errId: 'ID: lowercase Latin letters, digits, “-” and “_”',
     errReserved: 'The IDs direct and block are reserved',
     errDup: 'A connection with ID “{id}” already exists',
@@ -580,6 +579,7 @@ const en: Messages = {
     fallback: 'Backup connection',
     noFallback: 'None — this connection only',
     fallbackHint: 'If this connection does not respond for {down} s, traffic automatically moves to the backup, and if that one is down too — to its backup. Once this connection works again for {up} s, traffic comes back. With “Direct” as a backup, blocking bypass is lost while it is in use.',
+    errGeoIPDownloadVia: 'This change would make the GeoIP download route invalid. Choose another route on the country databases page first.',
   },
   clients: {
     discoveredName: '{name} · discovered via {source}',

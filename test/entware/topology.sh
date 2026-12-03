@@ -9,24 +9,49 @@ if [ "$actual_arch" != "$KP_ENTWARE_ARCH" ]; then
     exit 1
 fi
 
-apt-get -qq update
-apt-get -qq install -y --no-install-recommends ca-certificates curl wget iproute2 \
+# Provisioning fetches from external hosts are retried with bounded backoff.
+# A fetch that keeps failing is still fatal, and the controller, firewall and
+# traffic checks after provisioning still run once.
+apt-get -qq -o Acquire::Retries=5 update
+apt-get -qq -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl wget iproute2 \
     iputils-ping procps >/dev/null
 mkdir -p /opt/bin /opt/etc /opt/tmp /opt/var/lock
 feed=${KP_ENTWARE_FEED:-https://bin.entware.net/aarch64-k3.10}
-curl -fsSL --retry 3 --retry-max-time 45 --max-time 20 "$feed/installer/opkg" -o /opt/bin/opkg
-curl -fsSL --retry 3 --retry-max-time 45 --max-time 20 "$feed/installer/opkg.conf" -o /opt/tmp/opkg.conf
+fetch() {
+    curl -fsSL --retry 5 --retry-all-errors --retry-max-time 120 --connect-timeout 10 --max-time 30 "$1" -o "$2"
+}
+fetch "$feed/installer/opkg" /opt/bin/opkg
+fetch "$feed/installer/opkg.conf" /opt/tmp/opkg.conf
 sed s,http://,https://, /opt/tmp/opkg.conf > /opt/etc/opkg.conf
 chmod 755 /opt/bin/opkg
-# The feed's opkg invokes GNU Wget. Retry transient HTTP failures during
-# provisioning only; controller, firewall and traffic checks still run once.
+# The feed's opkg invokes GNU Wget, which retries each file a few seconds apart.
 cat >/opt/tmp/entware.wgetrc <<'WGETRC'
-retry_on_http_error = 500,502,503,504
+retry_on_http_error = 429,500,502,503,504
+retry_connrefused = on
 tries = 3
 timeout = 20
 WGETRC
-WGETRC=/opt/tmp/entware.wgetrc /opt/bin/opkg update
-WGETRC=/opt/tmp/entware.wgetrc /opt/bin/opkg install entware-opt iptables
+# A feed outage can outlast Wget's retries. Rerun opkg, which skips packages it
+# already installed, only when it reports a failed download; any other opkg
+# error is fatal at once.
+opkg_fetch() {
+    attempt=1
+    while :; do
+        status=0
+        WGETRC=/opt/tmp/entware.wgetrc /opt/bin/opkg "$@" >/opt/tmp/opkg.log 2>&1 || status=$?
+        cat /opt/tmp/opkg.log
+        [ "$status" -eq 0 ] && return 0
+        if [ "$attempt" -ge 4 ] || ! grep -q 'opkg_download: Failed to download' /opt/tmp/opkg.log; then
+            echo "opkg $* failed with status $status" >&2
+            return "$status"
+        fi
+        echo "opkg $* could not download from the feed (attempt $attempt); retrying in $((attempt * 15))s" >&2
+        sleep $((attempt * 15))
+        attempt=$((attempt + 1))
+    done
+}
+opkg_fetch update
+opkg_fetch install entware-opt iptables
 test -x /opt/bin/sh
 test -x /opt/etc/init.d/rc.unslung
 /opt/sbin/iptables --version

@@ -39,7 +39,7 @@ fetch_release() {
     mkdir -p "$release"
     base="https://github.com/ordo-systems/keen-proxy/releases/download/$tag"
     for asset in SHA256SUMS keenproxy-linux-arm64 S99keenproxy install.sh "$@"; do
-        curl -fsSL --retry 2 --max-time 120 "$base/$asset" -o "$release/$asset"
+        curl -fsSL --retry 5 --retry-all-errors --retry-max-time 300 --connect-timeout 10 --max-time 120 "$base/$asset" -o "$release/$asset"
     done
 }
 

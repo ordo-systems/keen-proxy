@@ -22,6 +22,10 @@ cat /opt/etc/keenproxy/token
 
 Use your configured `api.token_file` path if it differs from the default. Keep the output private: it is a login credential, not a diagnostic attachment.
 
+## Configuration migration is still pending { #configuration-migration-pending }
+
+If the system journal says `keenproxy-install.lock is already held`, let any running install, update, or rollback finish first. A power loss can leave this lock directory on persistent storage. If you have confirmed no installer or service action is running and the directory is stale, connect from the LAN, stop KeenProxy, remove only the empty lock directory with `rmdir`, and start KeenProxy again. The default paths are `/opt/var/lock/keenproxy-install.lock` on Entware and `/var/lock/keenproxy-install.lock` on native OpenWrt. Do not remove the lock while an installer is running or remove configuration files to clear the warning.
+
 ## HTTP passes but the application fails
 
 Run HTTPS and transfer checks separately. Inspect certificate/time errors, profile details, system logs, and fallback behavior. A process being alive or one HTTP response succeeding is weaker evidence than a successful application transfer.

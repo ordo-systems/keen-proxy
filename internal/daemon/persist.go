@@ -86,7 +86,7 @@ func (d *Daemon) runConfigMigration(ctx context.Context, activated <-chan struct
 			return
 		}
 	}
-	var lastError string
+	var lastReason string
 	for {
 		d.mu.Lock()
 		if d.closed || ctx.Err() != nil {
@@ -94,10 +94,19 @@ func (d *Daemon) runConfigMigration(ctx context.Context, activated <-chan struct
 			return
 		}
 		unlock, err := d.lockConfigUpgrade()
+		reason := "could not validate or write the saved configuration"
+		lockHeld := errors.Is(err, os.ErrExist)
 		if err == nil {
 			err = configstore.Migrate(d.opt.ConfigPath)
 			d.recordConfigDurability(err)
 			unlock()
+			if errors.Is(err, configstore.ErrDurabilityUncertain) {
+				reason = "could not confirm the configuration write on disk"
+			}
+		} else if lockHeld {
+			reason = "keenproxy-install.lock is already held"
+		} else {
+			reason = "could not acquire keenproxy-install.lock"
 		}
 		if err == nil {
 			d.migrationPending = false
@@ -108,12 +117,14 @@ func (d *Daemon) runConfigMigration(ctx context.Context, activated <-chan struct
 			d.log.Info("configuration storage migration complete")
 			return
 		}
-		if msg := err.Error(); msg != lastError {
-			d.log.Warn("configuration storage migration pending", "err", err)
-			lastError = msg
+		// The system journal also renders slog attributes as plain text.
+		// Keep parser and filesystem error text out of this background log.
+		if reason != lastReason {
+			d.log.Warn("configuration storage migration pending", "reason", reason)
+			lastReason = reason
 		}
 		delay := 30 * time.Second
-		if errors.Is(err, os.ErrExist) {
+		if lockHeld {
 			delay = time.Second
 		}
 		timer := time.NewTimer(delay)

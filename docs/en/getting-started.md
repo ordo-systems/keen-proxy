@@ -149,7 +149,9 @@ Releases that include `keenproxy.spdx.json` also ship an SPDX software bill of m
 
 ## Update from the panel
 
-On a managed Entware or native OpenWrt installation, **Settings → Updates** shows the installed version, the latest available stable release, and the previous installed version when recorded. Upgrade once with the command-line bootstrap if the current build predates panel updates. To make that older release a rollback target, first rerun the current bootstrap with the exact tag and build variant already installed, then upgrade. Native OpenWrt additionally requires that target release's procd asset. After `v1.0.0` has migrated the configuration, a 0.x release is not a rollback target; use a full YAML backup made before the upgrade instead (see [updates and recovery](#updates-and-recovery)). Update actions and schedule changes require the panel token, including on trusted networks.
+On a managed Entware or native OpenWrt installation, **Settings → Updates** shows the installed version, the latest available stable release, and the previous installed version when recorded. Upgrade once with the command-line bootstrap if the current build predates panel updates. To make that older release a rollback target, first rerun the current bootstrap with the exact tag and build variant already installed, then upgrade. Native OpenWrt additionally requires that target release's procd asset. Update actions and schedule changes require the panel token, including on trusted networks.
+
+After `v1.0.0` has migrated the configuration, the panel may still show **Roll back** for the recorded 0.x release. The installer rejects it during configuration validation before replacing the running version. To downgrade, follow [updates and recovery](#updates-and-recovery) with the full backup made before the upgrade.
 
 Automatic installation is off by default. The panel still checks for releases. Enable automatic installation and save a time to install available releases during that minute in the router's local time, once per day while the service is running. Installation briefly restarts KeenProxy.
 

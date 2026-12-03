@@ -2,13 +2,26 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
 )
+
+type cancelAfterLog struct {
+	bytes.Buffer
+	cancel context.CancelFunc
+}
+
+func (l *cancelAfterLog) Write(p []byte) (int, error) {
+	defer l.cancel()
+	return l.Buffer.Write(p)
+}
 
 func TestPersistConfigRespectsInstallerLockDuringMigration(t *testing.T) {
 	prefix := t.TempDir()
@@ -36,6 +49,15 @@ func TestPersistConfigRespectsInstallerLockDuringMigration(t *testing.T) {
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
 		t.Fatalf("persistence changed the legacy file while the lock was held: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	log := &cancelAfterLog{cancel: cancel}
+	d.log = slog.New(slog.NewTextHandler(log, nil))
+	d.runConfigMigration(ctx, nil)
+	if !bytes.Contains(log.Bytes(), []byte("keenproxy-install.lock is already held")) {
+		t.Fatalf("migration warning does not identify the held lock: %s", log.String())
 	}
 
 	if err := os.Remove(lock); err != nil {

@@ -4,10 +4,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"github.com/ordo-systems/keen-proxy/internal/model"
 	"net/netip"
 	"sort"
 	"strings"
+
+	"github.com/miekg/dns"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 // DomainTag is stable when unrelated groups move and changes with group content.
@@ -53,11 +56,11 @@ func (m *DomainMatcher) Match(name string) bool {
 		if m.names[name] {
 			return true
 		}
-		_, rest, ok := strings.Cut(name, ".")
-		if !ok {
+		next, end := dns.NextLabel(name, 0)
+		if end {
 			return false
 		}
-		name = rest
+		name = name[next:]
 	}
 }
 

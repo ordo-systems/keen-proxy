@@ -1,0 +1,151 @@
+package dnsfront
+
+import (
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
+)
+
+func TestDeviceHTTPSResponsePolicy(t *testing.T) {
+	upstream := upstreamWithResponse(t, func(req *dns.Msg) *dns.Msg {
+		m := new(dns.Msg).SetReply(req)
+		m.AuthenticatedData = true
+		name := req.Question[0].Name
+		for _, data := range []string{
+			`1 . alpn=h2 ech=AAE= ipv4hint=192.0.2.1`,
+			`2 alternate.example. mandatory=ech ech=AAE=`,
+		} {
+			rr, err := dns.NewRR(name + " 300 IN HTTPS " + data)
+			if err != nil {
+				panic(err)
+			}
+			m.Answer = append(m.Answer, rr)
+		}
+		return m
+	})
+	s := startServer(t, Config{
+		Upstreams: []model.Upstream{upstream},
+		StripECH:  func(name string) bool { return name == "routed.example." },
+	})
+	for _, tc := range []struct {
+		name      string
+		dnssec    bool
+		wantECH   bool
+		transport string
+	}{
+		{"routed.example.", false, false, "udp"},
+		{"other.example.", false, true, "tcp"},
+		{"routed.example.", true, true, "tcp"},
+	} {
+		t.Run(tc.name+tc.transport, func(t *testing.T) {
+			q := new(dns.Msg).SetQuestion(tc.name, dns.TypeHTTPS)
+			if tc.dnssec {
+				q.SetEdns0(1232, true)
+			}
+			c := dns.Client{Net: tc.transport, Timeout: time.Second}
+			r, _, err := c.Exchange(q, s.Addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantAnswers := 1
+			if tc.wantECH {
+				wantAnswers++
+			}
+			if r.Rcode != dns.RcodeSuccess || len(r.Answer) != wantAnswers || r.AuthenticatedData != tc.wantECH {
+				t.Fatalf("HTTPS response: %v", r)
+			}
+			first, ok := r.Answer[0].(*dns.HTTPS)
+			if !ok || first.Priority != 1 || first.Target != "." {
+				t.Fatalf("service binding: %v", r.Answer[0])
+			}
+			have := make(map[dns.SVCBKey]string)
+			for _, param := range first.Value {
+				have[param.Key()] = param.String()
+			}
+			if have[dns.SVCB_ALPN] != "h2" || have[dns.SVCB_IPV4HINT] != "192.0.2.1" || (have[dns.SVCB_ECHCONFIG] != "") != tc.wantECH {
+				t.Fatalf("service parameters: %v", first.Value)
+			}
+		})
+	}
+}
+
+func TestDeviceHTTPSAliasResponsePolicy(t *testing.T) {
+	const question = "routed.example."
+	parse := func(lines []string) []dns.RR {
+		t.Helper()
+		var records []dns.RR
+		for _, line := range lines {
+			rr, err := dns.NewRR(line)
+			if err != nil {
+				t.Fatal(err)
+			}
+			records = append(records, rr)
+		}
+		return records
+	}
+	for _, tc := range []struct {
+		name       string
+		answer     []string
+		extra      []string
+		wantKey    dns.SVCBKey
+		wantValue  string
+		additional bool
+	}{
+		{
+			name: "external CNAME target",
+			answer: []string{
+				"routed.example. 300 IN CNAME shared.cdn.test.",
+				"shared.cdn.test. 300 IN HTTPS 1 . ech=AAE=",
+			},
+			wantKey: dns.SVCB_ECHCONFIG, wantValue: "AAE=",
+		},
+		{
+			name:    "in-rule HTTPS alias supplied in Additional",
+			answer:  []string{"routed.example. 300 IN HTTPS 0 svc.routed.example."},
+			extra:   []string{"svc.routed.example. 300 IN HTTPS 1 . alpn=h2 ech=AAE="},
+			wantKey: dns.SVCB_ALPN, wantValue: "h2",
+			additional: true,
+		},
+		{
+			name:   "signed HTTPS alias target supplied in Additional",
+			answer: []string{"routed.example. 300 IN HTTPS 0 svc.routed.example."},
+			extra: []string{
+				"svc.routed.example. 300 IN HTTPS 1 . ech=AAE=",
+				"svc.routed.example. 300 IN RRSIG HTTPS 13 3 300 20301231000000 20200101000000 12345 routed.example. AA==",
+			},
+			wantKey: dns.SVCB_ECHCONFIG, wantValue: "AAE=",
+			additional: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer, extra := parse(tc.answer), parse(tc.extra)
+			upstream := upstreamWithResponse(t, func(req *dns.Msg) *dns.Msg {
+				m := new(dns.Msg).SetReply(req)
+				m.Answer, m.Extra = answer, extra
+				return m
+			})
+			s := startServer(t, Config{
+				Upstreams: []model.Upstream{upstream},
+				StripECH:  func(name string) bool { return dns.IsSubDomain(question, name) },
+			})
+			r := query(t, s.Addr(), "tcp", question, dns.TypeHTTPS)
+			if r.Rcode != dns.RcodeSuccess || len(r.Answer) != len(answer) || len(r.Extra) != len(extra) {
+				t.Fatalf("HTTPS alias response: %v", r)
+			}
+			if !dns.IsDuplicate(r.Answer[0], answer[0]) {
+				t.Fatalf("alias target changed: %v", r.Answer[0])
+			}
+			binding := r.Answer[len(r.Answer)-1]
+			if tc.additional {
+				binding = r.Extra[0]
+			}
+			https, ok := binding.(*dns.HTTPS)
+			if !ok || len(https.Value) != 1 || https.Value[0].Key() != tc.wantKey || https.Value[0].String() != tc.wantValue {
+				t.Fatalf("binding parameters: %v, want only %v=%s", binding, tc.wantKey, tc.wantValue)
+			}
+		})
+	}
+}

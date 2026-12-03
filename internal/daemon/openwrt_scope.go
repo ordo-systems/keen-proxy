@@ -95,6 +95,10 @@ func (d *Daemon) startScopedDNS(cfg dnsfront.Config) error {
 	cfg.SnapshotQuery = func(ctx context.Context) context.Context {
 		return context.WithValue(ctx, scopedDNSGenerationKey{}, d.eng.Generation())
 	}
+	stripOrdinaryECH := cfg.StripECH
+	cfg.StripECH = func(name string) bool {
+		return matchesScopedDomain(domains, name) || stripOrdinaryECH(name)
+	}
 	cfg.Observe = func(name string, msg *dns.Msg, receivedAt time.Time) {
 		if !matchesScopedDomain(domains, name) {
 			d.observeDomain(name, msg, receivedAt)

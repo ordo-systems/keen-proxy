@@ -462,6 +462,7 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 	cfg.Admission = &d.dnsAdmission
 	cfg.IPv4Only = len(d.cfg.LAN.AdditionalInterfaces) != 0
 	cfg.Observe = d.observeDomain
+	cfg.StripECH = compile.NewDomainMatcher(d.cfg).Match
 	cfg.DropAAAA = true
 	cfg.Blocked = func(name string) bool { return m.Domain(name) != lists.NoMatch }
 	canary := d.cfg.DNS.FirefoxCanary

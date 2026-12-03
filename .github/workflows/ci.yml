@@ -269,7 +269,49 @@ jobs:
         with:
           go-version: ${{ steps.go-version.outputs.version }}
           cache-dependency-path: go.sum
-      - run: make integration-openwrt
+      - name: OpenWrt 24.10.5
+        run: make integration-openwrt
+      - name: OpenWrt 24.10.6
+        # A release call may check out a historical revision without this selector.
+        if: ${{ !inputs.source_ref }}
+        env:
+          KP_OPENWRT_VERSION: '24.10.6'
+        run: make integration-openwrt
+
+  entware:
+    name: Entware integration (${{ matrix.arch }})
+    # Keep the new matrix on PR/manual CI; release calls may pin historical scripts.
+    if: ${{ !inputs.source_ref }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+          - arch: amd64
+            runner: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Prepare legacy IPv6 Netfilter for the update guard
+        if: matrix.arch == 'arm64'
+        run: |
+          if ! sudo modprobe ip6table_filter; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install -y --no-install-recommends "linux-modules-extra-$(uname -r)"
+            sudo modprobe ip6table_filter
+          fi
+          sudo ip6tables-legacy -w -t filter -S
+      - env:
+          KP_ENTWARE_ARCH: ${{ matrix.arch }}
+        run: make integration-entware
 
   # Pull requests scan only their own commits. main scans every commit
   # reachable from main. tools/scan-secrets.sh pins the MIT gitleaks binary;

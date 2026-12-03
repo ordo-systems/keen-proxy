@@ -1,6 +1,12 @@
 #!/bin/sh
 set -eu
 
+[ -f /.dockerenv ] && [ -f /work/keenproxy ] && [ -n "${KP_OPENWRT_VERSION:-}" ] ||
+    { echo 'Run this scenario with make integration-openwrt' >&2; exit 1; }
+# The rootfs tarball is pinned by URL and checksum; verify its identity too.
+grep -Fxq -e "DISTRIB_RELEASE='$KP_OPENWRT_VERSION'" -e "DISTRIB_RELEASE=\"$KP_OPENWRT_VERSION\"" \
+    /etc/openwrt_release
+
 mkdir -p /var/lock
 opkg update
 opkg install iptables-nft iptables-mod-tproxy curl

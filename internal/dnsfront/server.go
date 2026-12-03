@@ -44,10 +44,12 @@ type Config struct {
 	BlockReason      func(string) string
 	OnBlock          func(name, client, source string)
 	Observe          func(name string, response *dns.Msg, receivedAt time.Time)
-	Listen           string
-	IPv4Only         bool   // Limit wildcard listeners, not upstream transports.
-	BindInterface    string // Linux listener device; empty leaves both transports unbound.
-	ReplyMark        uint32 // Socket mark for both transports when BindInterface is set.
+	// StripECH identifies HTTPS questions whose ordinary TLS name is needed for routing.
+	StripECH      func(name string) bool
+	Listen        string
+	IPv4Only      bool   // Limit wildcard listeners, not upstream transports.
+	BindInterface string // Linux listener device; empty leaves both transports unbound.
+	ReplyMark     uint32 // Socket mark for both transports when BindInterface is set.
 	// SelectResolver receives the DNS question name. A nil result keeps the default resolver.
 	SelectResolver func(name string) *Server
 	Upstreams      []model.Upstream
@@ -311,17 +313,23 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time
 		return reply(req, dns.RcodeSuccess), time.Time{}
 	}
 
+	resolver := s
 	if selectResolver := s.cfg.SelectResolver; selectResolver != nil {
-		if resolver := selectResolver(q.Name); resolver != nil {
-			ctx, cancel := context.WithCancel(ctx)
+		if selected := selectResolver(q.Name); selected != nil {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
 			defer cancel()
 			stop := context.AfterFunc(s.lifetime, cancel)
 			defer stop()
-			return resolver.ResolveRaw(ctx, req)
+			resolver = selected
 		}
 	}
 
-	return s.resolveRaw(ctx, req)
+	resp, receivedAt := resolver.resolveRaw(ctx, req)
+	if match := s.cfg.StripECH; q.Qtype == dns.TypeHTTPS && match != nil && match(q.Name) {
+		stripECH(req, resp, match)
+	}
+	return resp, receivedAt
 }
 
 func (s *Server) observe(req, resp *dns.Msg, receivedAt time.Time) {

@@ -41,8 +41,11 @@ ip -n wan link set eth0 up && ip -n wan link set lo up
 ip -n wan route add 192.168.77.11/32 via 198.51.100.1
 
 # --- Synthetic internet: controlled DNS and HTTP targets
+ECH_RDATA=$(python3 /work/test/netns/ech-client.py rr)
 ip netns exec wan dnsmasq -k --no-resolv --no-hosts --listen-address=198.51.100.2,198.51.100.3 --bind-interfaces \
-	--local-ttl=5 --address=/fallback.test/198.51.100.5 --address=/example.test/198.51.100.2 --address=/ads.test/198.51.100.2 --log-queries --log-facility=/tmp/dnsmasq.log &
+	--local-ttl=5 --address=/fallback.test/198.51.100.5 --address=/unrelated.test/198.51.100.5 \
+	--dns-rr="fallback.test,65,$ECH_RDATA" --dns-rr="unrelated.test,65,$ECH_RDATA" \
+	--address=/example.test/198.51.100.2 --address=/ads.test/198.51.100.2 --log-queries --log-facility=/tmp/dnsmasq.log &
 ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.3 >/tmp/http.log 2>&1 &
 ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.4 >/tmp/steam.log 2>&1 &
 ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.5 >/tmp/fallback-http.log 2>&1 &
@@ -226,6 +229,9 @@ ok "clearing DNS bypass through Apply restores UDP/TCP interception"
 
 api_post domains/resolve '{"names":["fallback.test"],"preview":true}' >/tmp/dns-preview.json
 api_get domains | python3 -c 'import json,sys; assert not any(r["name"]=="fallback.test" for r in json.load(sys.stdin)["records"])' || fail "preview changed active cache"
+ech_dns() { ip netns exec client dig "$3" +short +time=2 +tries=1 @192.168.77.1 "$1" "$2"; }
+before=$(ech_dns fallback.test HTTPS +notcp)
+case "$before" in *' ech='*) ;; *) fail "ECH missing before adding the domain rule: $before";; esac
 api_get config | python3 -c 'import json,sys; c=json.load(sys.stdin);c["groups"].append({"name":"DNS reserve","target":"vless","entries":["fallback.test"]});print(json.dumps(c))' >/tmp/dns-config.json
 curl -fsS -m 10 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @/tmp/dns-config.json http://127.0.0.1:8086/api/config >/dev/null || fail "DNS group apply"
 api_post domains/resolve '{"names":["fallback.test"]}' >/dev/null
@@ -240,6 +246,25 @@ done
 dns_routed || { cat /tmp/keenproxy.log; fail "no-SNI DNS fallback"; }
 ip netns exec client curl -fsS -m 3 -H 'Host: unrelated.test' http://198.51.100.5/ >/dev/null
 api_get 'journal/routes?limit=200' | python3 -c 'import json,sys; assert any(x["host"]=="unrelated.test" and x["outbound"]=="direct" for x in json.load(sys.stdin)["entries"])' || fail "shared IP overrode Host"
+for transport in +notcp +tcp; do
+	target=$(ech_dns fallback.test HTTPS "$transport")
+	other=$(ech_dns unrelated.test HTTPS "$transport")
+	[ "$target" = '1 .' ] || fail "routed domain did not preserve HTTPS record without ECH ($transport): $target"
+	[ "$other" = "$before" ] || fail "unrelated domain lost ECH ($transport): $other"
+done
+for name in fallback.test unrelated.test; do
+	address=$(ech_dns "$name" A +notcp)
+	[ "$address" = "198.51.100.5" ] || fail "$name no longer resolves to the shared address"
+	answer=$(ech_dns "$name" HTTPS +notcp)
+	ip netns exec client python3 /work/test/netns/ech-client.py "$name" "$address" "$answer"
+done
+api_get 'journal/routes?limit=200' | python3 -c '
+import json,sys
+entries=json.load(sys.stdin)["entries"]
+assert any(x["host"]=="fallback.test" and x["outbound"]=="vless" and "DNS IP fallback" not in x["rule"] for x in entries), entries[:6]
+assert any(x["host"]=="public.ech.test" and x["outbound"]=="direct" for x in entries), entries[:6]
+' || fail "HTTPS DNS policy did not separate TLS routes at a shared address"
+ok "DNS HTTPS: configured domain SNI routes through VLESS, unrelated ECH stays direct"
 # The live resolver renews this answer. Reject its UDP queries so the last
 # positive answer has to expire, rather than replacing it with an empty answer.
 iptables -I OUTPUT -d 198.51.100.2 -p udp --dport 53 -j REJECT

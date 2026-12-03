@@ -5,15 +5,26 @@ set -eu
 tags=$1
 shift
 
-rootfs=openwrt-24.10.5-armsr-armv8-rootfs.tar.gz
-url=https://downloads.openwrt.org/releases/24.10.5/targets/armsr/armv8/$rootfs
-sha=f8f6bba184d691365e15bf6241a3f88afe7af47fc443c6e9ee5de15e1c9d6d43
+# Pinned userspace variants; KP_OPENWRT_VERSION selects one, default unchanged.
+version=${KP_OPENWRT_VERSION:-24.10.5}
+case "$version" in
+    24.10.5) sha=f8f6bba184d691365e15bf6241a3f88afe7af47fc443c6e9ee5de15e1c9d6d43 ;;
+    24.10.6) sha=a0f7bdda2fe581e044b06d2f48788b76cbdb37cfa1e974d72ea981e391e04392 ;;
+    *)
+        echo "KP_OPENWRT_VERSION must be 24.10.5 or 24.10.6; got '$version'" >&2
+        exit 2
+        ;;
+esac
+rootfs=openwrt-$version-armsr-armv8-rootfs.tar.gz
+url=https://downloads.openwrt.org/releases/$version/targets/armsr/armv8/$rootfs
+echo "OpenWrt userspace: $version"
+
 legacy=v0.14.4
 legacy_url=https://github.com/ordo-systems/keen-proxy/releases/download/$legacy
 legacy_sha=762699fe294bce0cf301964b7caf6c4f1fd6de775f380e3eba8f217e076f7f59
 work=$(mktemp -d)
 owner=keenproxy-openwrt-$(basename "$work" | tr '[:upper:]' '[:lower:]')
-image=$owner:24.10.5
+image=$owner:$version
 cleanup() {
     rc=$?
     trap - EXIT
@@ -57,6 +68,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$@" build -tags "$tags" -o "$work/keenpro
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$@" test -c -tags "$tags" -o "$work/keenproxy-detour-test" ./internal/engine
 docker import --platform linux/arm64 --change "LABEL keenproxy.openwrt.owner=$owner" "$work/$rootfs" "$image" >/dev/null
 docker run --rm --init --privileged --name "$owner" --label "keenproxy.openwrt.owner=$owner" \
+    -e "KP_OPENWRT_VERSION=$version" \
     -v "$work/keenproxy:/work/keenproxy:ro" -v "$PWD/test/openwrt/smoke.sh:/work/smoke.sh:ro" \
     -v "$work/keenproxy-detour-test:/work/keenproxy-detour-test:ro" \
     -v "$PWD/test/openwrt/update-guard.sh:/work/update-guard.sh:ro" \

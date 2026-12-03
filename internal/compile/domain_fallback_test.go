@@ -75,6 +75,9 @@ func TestDNSFallbackMatchesTopLevelSuffixAtLabelBoundary(t *testing.T) {
 	group := model.Group{Name: "tld", Target: "direct", Entries: []string{"*.ru"}}
 	cfg := &model.Config{Groups: []model.Group{group}}
 	matcher := NewDomainMatcher(cfg)
+	if matcher.Match(`example\.ru.`) {
+		t.Fatal("escaped dot inside a DNS label matched the ru suffix")
+	}
 	records := map[string][]string{
 		"ru":             {"203.0.113.1"},
 		"www.example.ru": {"203.0.113.2"},

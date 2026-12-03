@@ -140,11 +140,15 @@ Local `make build`, `make build-router`, and `make build-router-lite` run this g
 
 **Tests and builds** and **Network integration** are unchanged. A green **Router builds** result is not a memory result.
 
-**OpenWrt TPROXY integration** (`make integration-openwrt`) runs the ARM64 daemon in Docker with pinned OpenWrt 24.10.5 userspace and real `iptables-nft`. It checks saved TPROXY startup and switching to REDIRECT and back, including the kernel's entry jump and TPROXY rule. Use an ARM64 Docker engine with `NET_ADMIN` and nftables/TPROXY support. The test uses Docker's Linux kernel, not the OpenWrt firmware kernel, and does not exercise UDP forwarding.
+**OpenWrt TPROXY integration** (`make integration-openwrt`) runs the ARM64 daemon with pinned OpenWrt 24.10.5 userspace and real `iptables-nft`. Set `KP_OPENWRT_VERSION=24.10.6` to run the same suite against the second pinned image; pull request and manual CI runs test both. The suite checks saved TPROXY startup, switching to REDIRECT and back, and the kernel's entry jump and TPROXY rule. It requires privileged ARM64 Docker with nftables/TPROXY support and uses Docker's Linux kernel, not the OpenWrt firmware kernel.
 
 **Entware update integration** (`make integration-entware`) installs official ARM64 Entware packages in a disposable Debian container and runs the protected bootstrap with the released 0.9.2 baseline and a local candidate. Actual IPv4 and IPv6 probes check that forwarding is blocked before service startup and restored after a successful update or automatic rollback. LAN access to the router stays available. The test uses the stock `S99keenproxy` controller and requires a privileged ARM64 Docker engine with legacy IPv4 and IPv6 Netfilter support. It exercises Docker's Linux kernel rather than Keenetic firmware.
 
+Set `KP_ENTWARE_ARCH=amd64` to run the DNS regression alone against the official x64 Entware feed on a privileged amd64 Docker engine with legacy Netfilter. Pull request and manual CI runs test both Entware variants.
+
 Both platform targets also send LAN TCP traffic through two nested AmneziaWG tunnels using the platform's firewall tools. They verify that disabling the carrying tunnel does not make the nested tunnel dial directly, even when the carrier has a direct fallback.
+
+The platform DNS regression uses two domains on one IPv4 address. It checks UDP and TCP DNS, completes real TLS 1.3 handshakes, verifies that the domain rule selects its configured outbound while the other domain keeps ECH and goes Direct, and confirms that disabling the rule through Apply restores ECH.
 
 For a new release, the payload build uses the CI-only router targets once, with the release tag and revision embedded. The two memory checks run once on the same commit in parallel, and publication waits for all CI and the retained payload. Repair of an already published AWG tag retains the original tagged-source gates and public router targets: `make -o memory-stress -o memory-regression build-router build-router-lite` is allowed there only after both memory gates succeed in that same job. It is not a local shortcut. A missing gate never selects historical recovery.
 

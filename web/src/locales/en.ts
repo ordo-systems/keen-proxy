@@ -992,6 +992,8 @@ const en: Messages = {
     dnsUpstreamsRequired: 'Choose a primary DNS server. If you add a secondary, choose a different server.',
     staleConfig: 'The configuration changed on the router since this draft was opened (for example, a subscription updated in the background). Reload the page and reapply your edits.',
     savePending: 'Configuration is applied but not yet saved to disk; the router is retrying the write. A restart before it succeeds would restore the previous configuration.',
+    saveDurabilityUncertain: 'The configuration write could not be confirmed on disk. A restart may load either the current or the previous configuration.',
+    configMigrationPending: 'The configuration migration has not finished. KeenProxy may still be using the legacy format. See the system log for details.',
     dnsRouteTitle: 'DNS route',
     dnsAdvanced: 'Advanced settings',
     additionalDNS: 'Additional DNS servers',

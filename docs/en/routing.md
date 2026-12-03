@@ -116,7 +116,7 @@ In **Settings → Network and interception → OpenWrt dedicated ingress**, conf
 
 In the panel, select the group before adding its corporate names to avoid an ordinary DNS preview. The group can be selected before its rules are complete if it already targets the bound tunnel. Finish adding its domain suffixes and private IPv4 prefixes before choosing **Apply**.
 
-To configure in YAML instead, download the full applied YAML from **Settings → YAML configuration** and keep an unmodified backup. Merge the following example into a copy: reuse your existing `lan` and `intercept` sections and append to the existing `connections` and `groups` lists. This is a fragment, not a replacement for the full configuration.
+To configure in YAML instead, download the full portable YAML from **Settings → YAML configuration** and keep an unmodified backup. Do not edit the on-disk configuration files directly; the daemon manages `config.yaml` and the rules file it references. Merge the following example into a copy: reuse your existing `lan` and `intercept` sections and append to the existing `connections` and `groups` lists. This is a fragment, not a replacement for the full configuration.
 
 ```yaml
 lan:

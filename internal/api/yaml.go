@@ -35,13 +35,9 @@ func decodeJSONRequest(w http.ResponseWriter, r *http.Request, limit int64, v an
 // yamlExport serves a restorable backup or an explicitly non-restorable redacted support file.
 func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 	c := s.D.Config()
-	raw, err := c.Marshal()
-	if err != nil {
-		writeError(w, 500, err.Error())
-		return
-	}
 	name := "keenproxy-backup.yaml"
-	if r.URL.Query().Get("redacted") == "1" {
+	redacted := r.URL.Query().Get("redacted") == "1"
+	if redacted {
 		// An intentionally non-restorable support file. Clear entire connection
 		// profiles, including AmneziaWG text, instead of guessing secret field names.
 		cp := c.Clone()
@@ -105,13 +101,21 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 				cp.Groups[i].NDMSProfiles[j] = alias("ndms-policy", id)
 			}
 		}
-		raw, err = cp.Marshal()
-		if err != nil {
-			writeError(w, 500, err.Error())
-			return
-		}
-		raw = append([]byte("# SUPPORT ONLY — secrets removed; not a restorable backup\nredacted: true\n"), raw...)
+		c = cp
 		name = "keenproxy-support-redacted.yaml"
+	} else {
+		// Change only the backup's wire version, not the live snapshot.
+		cp := *c
+		cp.SchemaVersion = portableSchemaVersion
+		c = &cp
+	}
+	raw, err := c.Marshal()
+	if err != nil {
+		writeError(w, 500, err.Error())
+		return
+	}
+	if redacted {
+		raw = append([]byte("# SUPPORT ONLY — secrets removed; not a restorable backup\nredacted: true\n"), raw...)
 	}
 	w.Header().Set("Content-Type", "application/yaml; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
@@ -177,7 +181,7 @@ func (s *Server) yamlImport(w http.ResponseWriter, r *http.Request) {
 		}
 		raw = []byte(req.YAML)
 	}
-	c, err := model.Parse(raw)
+	c, err := parseYAMLBackup(raw)
 	if err != nil {
 		writeError(w, 400, err.Error())
 		return

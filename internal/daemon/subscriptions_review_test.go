@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 	"github.com/sagernet/sing-box/adapter"
@@ -164,7 +165,7 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.retryPersistLocked()
-	persisted, err := model.Load(cfgPath)
+	persisted, err := configstore.Load(cfgPath)
 	if err != nil {
 		t.Fatalf("retry did not persist a valid config: %v", err)
 	}

@@ -225,8 +225,11 @@ async function logout() {
         <NAlert v-if="ready && store.state.statusError" class="status-warning" type="warning" role="status">
           {{ t('shell.statusRefreshFailed') }} {{ store.state.statusError }}
         </NAlert>
-        <NAlert v-if="ready && store.state.status?.save_pending" class="status-warning" type="warning" role="status">
-          {{ t('settings.savePending') }}
+        <NAlert v-if="ready && (store.state.status?.save_pending || store.state.status?.save_durability_uncertain)" class="status-warning" type="warning" role="status">
+          {{ t(store.state.status?.save_durability_uncertain ? 'settings.saveDurabilityUncertain' : 'settings.savePending') }}
+        </NAlert>
+        <NAlert v-if="ready && store.state.status?.config_migration_pending" class="status-warning" type="warning" role="status">
+          {{ t('settings.configMigrationPending') }}
         </NAlert>
         <NSpin :show="!ready">
           <router-view v-if="ready" />

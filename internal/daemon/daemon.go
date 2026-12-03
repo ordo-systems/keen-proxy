@@ -21,6 +21,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/catalog"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domaincache"
@@ -40,6 +41,7 @@ var errProtectionPreflight = errors.New("prepare runtime topology snapshot")
 // Options supplies local paths, runtime dependencies, and watchdog settings.
 type Options struct {
 	ConfigPath    string
+	InitialConfig *model.Config // optional validated startup snapshot; ownership transfers to the daemon
 	ARPPath       string        // /proc/net/arp
 	RuleSetDir    string        // local sing-box client address rule-sets
 	WatchInterval time.Duration // watchdog interval for firewall and neighbor checks
@@ -101,6 +103,9 @@ type Daemon struct {
 	// unsaved keeps an applied configuration whose YAML write failed, for
 	// persistence retries without another engine restart.
 	unsaved *model.Config
+	// A root rename was visible, but its directory sync did not confirm durability.
+	saveDurabilityUncertain bool
+	migrationPending        bool
 	// retiredTags lists removed connection IDs whose tracker history and
 	// rule-set files are dropped once their last flow closes.
 	retiredTags            map[string]bool
@@ -247,6 +252,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return err
 	}
 	go d.stats.Run(ctx)
+	go d.runConfigMigration(ctx, activated)
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)
@@ -298,10 +304,15 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	started := time.Now()
 	timing := startupTiming{log: d.log}
 	phase := timing.begin("configuration")
-	cfg, err := model.Load(d.opt.ConfigPath)
-	if err != nil {
-		timing.end("configuration", phase, false)
-		return nil, err
+	cfg := d.opt.InitialConfig
+	d.opt.InitialConfig = nil
+	if cfg == nil {
+		var err error
+		cfg, err = configstore.Load(d.opt.ConfigPath)
+		if err != nil {
+			timing.end("configuration", phase, false)
+			return nil, err
+		}
 	}
 	catalog.AutoUpdate(cfg)
 	if cfg.OpenWrtScope != nil {

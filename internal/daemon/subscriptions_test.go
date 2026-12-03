@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
@@ -430,7 +432,7 @@ func TestOversizedRefreshKeepsWorkingConfigAndRetries(t *testing.T) {
 	if n := len(raw) + 1; n > MaxConfigJSONBytes || n+len(oversized)-len(linkB) <= MaxConfigJSONBytes {
 		t.Fatalf("fixture did not fit before refresh or will not exceed the JSON budget after it: %d bytes", n)
 	}
-	before, err := os.ReadFile(path)
+	before, err := configstore.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,11 +448,11 @@ func TestOversizedRefreshKeepsWorkingConfigAndRetries(t *testing.T) {
 	if st.Pending || st.Error != err.Error() || !time.Now().Before(d.subs["feed"].nextRetry) {
 		t.Fatalf("oversized revision was not discarded with a visible error and backoff: %+v", st)
 	}
-	after, err := os.ReadFile(path)
+	after, err := configstore.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.cfg != cfg || d.live.Load() != cfg || !bytes.Equal(before, after) || selectorNow(t, d, compile.SubscriptionTagPrefix+"feed") != oldMember {
+	if d.cfg != cfg || d.live.Load() != cfg || !reflect.DeepEqual(before, after) || selectorNow(t, d, compile.SubscriptionTagPrefix+"feed") != oldMember {
 		t.Fatal("oversized refresh changed working configuration, routing, or disk")
 	}
 
@@ -638,8 +640,8 @@ func TestInvalidRevisionRecoveryViaTick(t *testing.T) {
 	if len(d.cfg.SubscriptionMembers("feed")) != 2 {
 		t.Errorf("recovered config members: %v", d.cfg.SubscriptionMembers("feed"))
 	}
-	if _, err := os.Stat(filepath.Join(dir, "config.yaml")); err != nil {
-		t.Errorf("recovered config not persisted: %v", err)
+	if saved, err := configstore.Load(filepath.Join(dir, "config.yaml")); err != nil || len(saved.SubscriptionMembers("feed")) != 2 {
+		t.Errorf("recovered config not persisted: %v (%v)", saved, err)
 	}
 }
 
@@ -702,7 +704,7 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	if err := os.WriteFile(file, []byte("fixture"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	before, err := os.ReadFile(path)
+	before, err := configstore.Load(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -736,8 +738,8 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 		t.Fatal("the attempt never reached topology preparation")
 	}
 	defer flow.Close()
-	after, err := os.ReadFile(path)
-	if err != nil || !bytes.Equal(before, after) || st.pending != pending || d.live.Load() != cfg || oldCore.Err() != nil {
+	after, err := configstore.Load(path)
+	if err != nil || !reflect.DeepEqual(before, after) || st.pending != pending || d.live.Load() != cfg || oldCore.Err() != nil {
 		t.Fatal("late flow did not preserve the active configuration, core, and staged list")
 	}
 	if d.domainGeneration.Load() != generation || runner.attempts != attempts {

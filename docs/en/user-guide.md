@@ -67,7 +67,7 @@ Use literal IP addresses for the server or peer of both connections. The carryin
 
 If the carrying tunnel is disabled or fails, KeenProxy does not dial the inner server or peer directly and does not use the carrying tunnel's fallback. The inner profile's own explicit fallback still applies.
 
-Before downgrading to a version that does not support your pair, clear **Connect through** and apply, or restore a compatible YAML backup. Check the resulting routes before opting into a direct connection.
+Before downgrading to a version that does not support your pair, clear **Connect through** and apply, or restore a compatible YAML backup made before the incompatible upgrade. Check the resulting routes before opting into a direct connection.
 
 ### AmneziaWG profiles (experimental) { #amneziawg-profiles }
 
@@ -111,7 +111,7 @@ connections:
       AllowedIPs = 0.0.0.0/0
 ```
 
-Replace the placeholders and obfuscation values with those exported by your server. Before rolling back to an official-sing-box build, remove or replace AmneziaWG connections in the draft and Apply: the older engine cannot use this profile type.
+Replace the placeholders and obfuscation values with those exported by your server. Before rolling back to an official-sing-box build, remove or replace AmneziaWG connections in the draft and Apply: the older engine cannot use this profile type. For a downgrade from `v1.0.0` to 0.x, restore a full YAML backup made before the upgrade instead; see [back up and restore settings](#yaml-backups).
 
 ### sing-box-lx compatibility
 
@@ -173,7 +173,7 @@ Server selection has two modes:
 
 If activating a new list would restart the core, the update waits until there are no active connections to interrupt. A failed probe does not make an active flow idle. **Refresh** downloads a list but does not force a restart. With no pending draft, use **Apply now** on a downloaded update only if an interruption is acceptable. It applies the pending list without downloading it again and requires the list and active configuration to still match what you confirmed. An invalid update (including one exceeding the 8 MiB configuration limit) leaves the last working list in place. An unchanged feed or a provider-side rename does not restart the core.
 
-Feed downloads follow at most five redirects, never forward the feed URL as a Referer, refuse redirects from HTTPS to HTTP, and report failures without echoing URLs or tokens. If an applied configuration cannot be written to disk, it stays live, the panel shows a save warning, and the daemon retries the write without another restart; a restart before the write succeeds restores the previous configuration.
+Feed downloads follow at most five redirects, never forward the feed URL as a Referer, refuse redirects from HTTPS to HTTP, and report failures without echoing URLs or tokens. If an applied configuration cannot be written to disk, it stays live, the panel shows a save warning, and the daemon retries the write without another restart; a restart before the write succeeds restores the last saved configuration.
 
 Feed hostnames must resolve to public addresses. To use a LAN feed, configure its literal IP address. A redirect to a private address is allowed only on the feed's original scheme, IP address, and port. JSON feed entries that use Shadowsocks plugins are not imported. Imports retain up to 256 supported servers per feed and scan up to 4096 JSON outbound entries. XHTTP profiles with padding above 4096 bytes, session IDs above 256 characters, or a POST buffer above 1 MiB are skipped.
 
@@ -220,7 +220,7 @@ Use the on/off switches to pause an entire group or an individual domain/IP rule
 
 An off group or rule is skipped, not blocked: the rest of the routing policy still applies. Disabling a block rule stops that rule from blocking. Off domain rules do not contribute active DNS rule sets or start background lookups. A country/category group with no active selectors is inactive even in **All except these** mode; it never becomes a match-all rule. Review the shared draft and **Apply** to change live behavior.
 
-In YAML, connection and group switches use `disabled: true`. Per-rule states are retained in `disabled_entries`, `disabled_countries`, and `disabled_categories`; the original entries/selectors remain present. Missing fields preserve the previous enabled behavior. Older releases reject unknown activation fields: prepare and validate a compatible configuration before downgrading. Removing the fields re-enables the corresponding items, so review the resulting routes first.
+In YAML, connection and group switches use `disabled: true`. Per-rule states are retained in `disabled_entries`, `disabled_countries`, and `disabled_categories`; the original entries/selectors remain present. Missing fields preserve the previous enabled behavior. Older releases reject unknown activation fields: prepare and validate a compatible configuration before downgrading within the same storage generation. For a downgrade from `v1.0.0` to 0.x, use a full YAML backup made before the upgrade; see [back up and restore settings](#yaml-backups). Removing the fields re-enables the corresponding items, so review the resulting routes first.
 
 ![Domain groups, targets, and address observations](../assets/screenshots/en-rules.png)
 
@@ -277,7 +277,7 @@ If NDMS becomes temporarily unreadable, the panel shows the retained policy list
 
 Availability depends on the platform and read access to NDMS, not on a specific firmware version. On other platforms, the section is hidden unless saved mappings need to remain visible and removable. A working NDMS without policies is reported separately from an unreachable NDMS endpoint.
 
-Keep a YAML backup from before editing mappings if you may downgrade to a release that only supports a single NDMS policy. Such releases cannot read the new mappings.
+Keep a YAML backup from before upgrading and before editing mappings if you may downgrade to a release that only supports a single NDMS policy. Such releases cannot read the new mappings.
 
 ### Discover local networks
 
@@ -318,11 +318,11 @@ A MAC-based rule adds interception only on interfaces where the client address w
 
 Keep inter-segment access rules on the router. For ordinary IPv4 TCP and UDP, including QUIC, KeenProxy skips interception for router-local addresses and directly attached destinations on configured ingress or detected non-uplink LAN bridges. It uses a snapshot of the kernel's local and main route tables, not a per-flow policy routing lookup. Route changes take effect after the next runtime check and do not undo interception of existing connections. Adding ingress does not change panel access. DNS interception and the encrypted-DNS guard are separate settings; they can apply even without a network policy.
 
-Keep a compatible YAML backup before enabling additional interfaces if you may return to a release that does not recognize `additional_interfaces`. Restore that backup or clear the list and Apply before downgrading.
+Keep a compatible YAML backup from before upgrading and before enabling additional interfaces if you may return to a release that does not recognize `additional_interfaces`. Restore that backup or clear the list and Apply before downgrading.
 
 ## 6. Review and Apply
 
-The change bar appears when the draft differs from the applied configuration. Review changes across screens, then choose **Apply**. If Apply is rejected, read the error and correct the draft. If the configuration changed in the background, note your edits before reloading and re-entering them. If KeenProxy reports that a configuration is active but not saved to disk, wait for the write to succeed before restarting. **Discard** restores the applied snapshot; signing out or reloading the page loses unapplied edits.
+The change bar appears when the draft differs from the applied configuration. Review changes across screens, then choose **Apply**. If Apply is rejected, read the error and correct the draft. If the configuration changed in the background, note your edits before reloading and re-entering them. If KeenProxy reports that a configuration is active but not saved to disk, it is already live but not yet durable: wait for the write to succeed before restarting. A restart before the write succeeds restores the last saved configuration. **Discard** restores the applied snapshot; signing out or reloading the page loses unapplied edits.
 
 ![A pending change with shared Apply and Discard controls](../assets/screenshots/en-apply.png)
 
@@ -373,7 +373,17 @@ Use **Settings → Panel access** to edit the listener, token path, or **Sign-in
 
 ### Back up and restore settings { #yaml-backups }
 
-Open **Settings → YAML configuration**. **Download full YAML** exports the applied configuration, not the draft. Keep it private. The **Redacted support YAML** omits connection secrets and is not a restorable backup. To restore, use **Import file** or paste YAML and choose **Validate import**, or use **Restore previous YAML** to preview the previous saved snapshot. **Load into draft** replaces the entire shared draft; review it before **Apply**. The static demo uses JSON-compatible export and does not import YAML.
+Starting with `v1.0.0`, `config.yaml` keeps the non-rule settings and references a managed rules file and an optional complete previous saved snapshot. Routing groups are no longer stored in `config.yaml`. Do not copy just that file as a backup, and do not edit the split files in KeenProxy's configuration directory directly; the daemon manages them. The supported manual workflow is still a full portable export, edit, preview, **Load into draft**, and **Apply**.
+
+Open **Settings → YAML configuration**. **Download full YAML** exports the applied configuration, not the draft, as one self-contained portable file: groups are embedded and it contains no references to KeenProxy's internal files. Keep it private. The **Redacted support YAML** omits connection secrets and is not a restorable backup.
+
+To restore, use **Import file** or paste YAML and choose **Validate import**, then **Load into draft**, review, and **Apply**. The same flow accepts a `v1.0.0` portable export and a full YAML backup from a 0.x release without reading other configuration files from the router. **Restore previous YAML** previews the previous successfully saved snapshot, not a live configuration that has not been saved. **Load into draft** replaces the entire shared draft. The static demo uses JSON-compatible export and does not import YAML.
+
+If the panel reports that a configuration is active but not saved to disk, it is already live but not durable. Wait for the write to succeed before restarting; the daemon retries it. If the process restarts before a durable save is confirmed, it loads either the previously saved complete revision or the newly applied complete revision, never a mix; **Download full YAML** shows which one is active. Before that restart, a full export can include the live configuration that has not yet been saved.
+
+Storage migration is one-way. `v1.0.0` can import a 0.x full YAML backup, but it does not convert its storage back to the 0.x format, and 0.x releases cannot read the split layout. Before upgrading from 0.x, download a full YAML backup with the old version and keep the old release available if you may need to downgrade intentionally. A portable export made after the upgrade is for restoring into `v1.0.0`, not into 0.x. See [updates and recovery](getting-started.md#updates-and-recovery).
+
+During migration, KeenProxy preserves the original 0.x bytes beside the configuration as `<config-path>.store/pre-upgrade-<sha256>.yaml` (for example `/opt/etc/keenproxy/config.yaml.store/pre-upgrade-<sha256>.yaml`) and a legacy previous snapshot as `<config-path>.store/pre-upgrade-previous-<sha256>.yaml`. These are recovery artifacts, not a portable backup. Do not guess which hash is newer; for an intentional downgrade, use the full YAML export you saved before upgrading.
 
 The panel accepts YAML backup files up to 3 MiB for preview and processes only one file conversion at a time. Applying the resulting draft still requires it to fit the 8 MiB configuration request limit. A larger full backup can exceed the panel's restore limit.
 
@@ -398,4 +408,4 @@ Only positive whole MiB values are accepted. To remove the override, omit `memor
 
 The panel footer shows the running release and build variant, architecture, and short commit hash. A local build may lack a release tag or commit hash. **Settings → Updates** also shows the available update and the previous version when known. **Diagnostics → Build details** lets you copy the running build identity. The diagnostics ZIP includes the same information in `status.json`.
 
-Open **Settings → Updates** and choose **Check for updates** if needed. Apply or discard the routing draft before installing or rolling back. Confirm the version and wait for the service to reconnect; reload the panel if offered. Save a time for automatic installation in the router's time zone, or leave it off to install manually. Updates, rollbacks, and schedule changes require token authorization, even on a trusted network. See [managed updates and rollback](getting-started.md#update-from-the-panel) and [release history](releases/index.md) before changing versions.
+Open **Settings → Updates** and choose **Check for updates** if needed. Apply or discard the routing draft before installing or rolling back. Confirm the version and wait for the service to reconnect; reload the panel if offered. Save a time for automatic installation in the router's time zone, or leave it off to install manually. Updates, rollbacks, and schedule changes require token authorization, even on a trusted network. Before upgrading from 0.x to `v1.0.0`, download a full YAML backup for a possible intentional downgrade; after migration, 0.x releases cannot read the new layout. See [back up and restore settings](#yaml-backups), [managed updates and rollback](getting-started.md#update-from-the-panel), and [release history](releases/index.md) before changing versions.

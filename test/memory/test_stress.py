@@ -468,6 +468,73 @@ class StressTests(unittest.TestCase):
         self.assertEqual(stress.server_tcp({"tcp_connections": 0}), 0)
         self.assertEqual(stress.daemon_active(heavy_stats()), 32)
 
+    def test_exited_process_is_reported_by_its_owner(self):
+        with self.assertRaisesRegex(stress.FatalStress, "^stress client exited$"):
+            stress.require_live(Proc(pid=7, code=1), 7, "stress client")
+        with self.assertRaisesRegex(stress.FatalStress, "^measured daemon exited$"):
+            stress.require_live(Proc(pid=7, code=1), 7)
+
+    def test_socket_failure_names_the_stream_and_port(self):
+        sock = Echo()
+        sock.recv = lambda _size: (_ for _ in ()).throw(ConnectionResetError(104, "Connection reset by peer"))
+        lookup, _ordered = stress.bind_states([sock])
+        with self.assertRaisesRegex(stress.StressError, r"^stream 0 \(port 12345\): .*reset by peer"):
+            stress.pump_all([sock], lookup, 1.0, lambda r, w, e, timeout: (list(r), [], []))
+
+    def test_longest_pause_between_verified_echoes_is_published(self):
+        sock = Echo(limit=4)
+        lookup, ordered = stress.bind_states([sock])
+        state = ordered[0]
+        for now in (1.0, 1.5, 3.25, 3.5):
+            stress.write_ready(state, sock)
+            stress.read_ready(state, sock, now)
+        self.assertEqual(state["max_gap"], 1.75)
+        published = stress.publication(ordered, [], 4.0, 1)
+        self.assertEqual(published["max_gap"], [1.75])
+        idle = stress.bind_states([Echo()])[1]
+        self.assertEqual(stress.publication(idle, [], 4.0, 1)["max_gap"], [0.0])
+
+    def test_recovery_watch_distinguishes_a_pause_from_a_stuck_stream(self):
+        before = live_state(10.0)
+        resumed = [live_state(10.2), live_state(10.4, verified=2048)]
+        resumed[0]["verified"][3] = 1024
+        resumed[1]["verified"][3] = 1024
+        resumed.append(live_state(10.6, verified=4096))
+        monotonic, sleep, _intervals = clock()
+        report = stress.watch_recovery(lambda: resumed.pop(0), 3, before, 5, monotonic, sleep)
+        self.assertTrue(report["recovered"])
+        self.assertEqual(report["stalled_delta"], 3072)
+        self.assertAlmostEqual(report["watched_seconds"], 0.4)
+
+        stuck = live_state(10.0, verified=8192)
+        stuck["verified"][3] = 1024
+        monotonic, sleep, _intervals = clock()
+        report = stress.watch_recovery(lambda: stuck, 3, before, 1, monotonic, sleep)
+        self.assertFalse(report["recovered"])
+        self.assertEqual(report["stalled_delta"], 0)
+        self.assertEqual(report["others_delta"], (8192 - 1024) * 31)
+        self.assertAlmostEqual(report["watched_seconds"], 1.0)
+
+        failed = dict(stuck, errors=["stream 3 (port 1): reset"])
+        report = stress.watch_recovery(lambda: failed, 3, before, 5, *clock()[:2])
+        self.assertEqual(report["errors"], ["stream 3 (port 1): reset"])
+        self.assertEqual(report["watched_seconds"], 0)
+
+    def test_goroutine_dump_signals_only_live_owned_go_processes(self):
+        signals = []
+
+        class Signalled(Proc):
+            def send_signal(self, number):
+                signals.append((self.pid, number))
+                self.returncode = 2
+
+        daemon, server = Signalled(pid=1), Signalled(pid=2, code=0)
+        fixture = type("F", (), {"processes": [("keenproxy", daemon), ("sbserver", server), ("stress", Signalled(pid=3))]})()
+        report = stress.dump_goroutines(fixture)
+        self.assertEqual(signals, [(1, stress.signal.SIGQUIT)])
+        self.assertEqual(report["keenproxy"], "dumped to keenproxy.log, status 2")
+        self.assertEqual(report["sbserver"], "not running")
+
     def test_same_pid_and_reaped_child_are_required(self):
         live = Proc(pid=7)
         self.assertTrue(stress.require_live(live, 7))
@@ -766,7 +833,12 @@ class StressTests(unittest.TestCase):
             self.assertIn("timed out", capture["tcp"]["router"]["error"])
             self.assertEqual(capture["tcp"]["wan"]["output"], "wan: socket state")
             self.assertEqual(calls, [(name, None, False, ("ss", "-tinmp"), 0.5)
-                                     for name in ("client", "router", "wan")])
+                                     for name in ("client", "router", "wan")] * 2)
+            self.assertEqual(capture["tcp_after_watch"]["wan"]["output"], "wan: socket state")
+            self.assertIn("unreadable traffic publication", capture["recovery"]["error"])
+            self.assertFalse(capture["recovery"]["recovered"])
+            self.assertIn("api_stats_error", capture)
+            self.assertEqual(capture["goroutines"], {"keenproxy": "not running", "sbserver": "not running"})
             self.assertEqual(process.poll(), 0)
             self.assertTrue(stop.exists())
 

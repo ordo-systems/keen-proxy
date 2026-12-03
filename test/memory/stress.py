@@ -36,6 +36,7 @@ FRESH_SECONDS = 2.0
 READY_TIMEOUT = 20
 DRAIN_WAIT = 20
 STOP_TIMEOUT = 10
+STALL_WATCH_SECONDS = 10
 KILL_TIMEOUT = 5
 CLIENT_DEADLINE = 90
 PAGE_BYTES = 65536
@@ -136,6 +137,10 @@ def read_ready(state, sock, now):
     if not chunk:
         raise StressError("echo closed during transfer")
     count = verify_span(PAGES[state["index"]], state["verified"], chunk)
+    if state["verified"]:
+        # Longest pause between verified echoes. Green runs record the same
+        # distribution that the live freshness check rejects at FRESH_SECONDS.
+        state["max_gap"] = max(state.get("max_gap", 0.0), now - state["last"])
     state["verified"] += count
     state["last"] = now
     return count
@@ -149,9 +154,17 @@ def pump_all(sockets, lookup, now, select_fn):
     if exceptional:
         raise StressError("socket exception during transfer")
     for sock in writable:
-        write_ready(lookup[sock], sock)
+        pump_one(write_ready, lookup[sock], sock)
     for sock in readable:
-        read_ready(lookup[sock], sock, now)
+        pump_one(read_ready, lookup[sock], sock, now)
+
+
+def pump_one(action, state, sock, *args):
+    """Name the failing stream so a reset can be matched to its socket snapshots."""
+    try:
+        return action(state, sock, *args)
+    except (OSError, StressError) as exc:
+        raise StressError("stream %s (port %s): %s" % (state.get("index"), state.get("local_port"), exc)) from exc
 
 
 def publication(states, errors, now, seq):
@@ -160,6 +173,7 @@ def publication(states, errors, now, seq):
         "live": sum(1 for state in states if state["live"]),
         "verified": [state["verified"] for state in states],
         "last": [state["last"] for state in states],
+        "max_gap": [state.get("max_gap", 0.0) for state in states],
         "local_ports": [state["local_port"] for state in states],
         "published_at": now,
         "seq": seq,
@@ -247,6 +261,7 @@ def traffic_report(verified_bytes, elapsed, state):
         "verified_bytes": verified_bytes,
         "verified_bps": int(verified_bps(verified_bytes, elapsed)),
         "per_stream_verified": list(verified_list(state)),
+        "per_stream_max_gap_seconds": state.get("max_gap"),
         "progressing": STREAMS,
     }
 
@@ -419,11 +434,12 @@ def require_heavy_tunnel(stats):
     return True
 
 
-def require_live(process, pid):
+def require_live(process, pid, label="measured daemon"):
+    """Name the owner: a stress client exit must not read as a daemon crash."""
     if process is None or process.pid != pid:
-        raise FatalStress("measured daemon pid changed")
+        raise FatalStress(label + " pid changed")
     if process.poll() is not None:
-        raise FatalStress("measured daemon exited")
+        raise FatalStress(label + " exited")
     return True
 
 
@@ -743,21 +759,97 @@ def launch_client(fixture):
     return process, state_path, stop_path
 
 
-def capture_live_stall(fixture, stall):
-    """Save the rejected publication and, when safe, bounded live TCP snapshots."""
+def tcp_snapshots(fixture):
     snapshots = {}
-    if stall.sample_error is None:
-        for role, namespace in (("client", fixture.client), ("router", fixture.router), ("wan", fixture.wan)):
-            snapshot = {"started_at": time.monotonic()}
-            try:
-                snapshot["output"] = fixture.execute(namespace, "ss", "-tinmp", timeout=0.5)
-            except Exception as exc:
-                snapshot["error"] = str(exc)
-            snapshots[role] = snapshot
-    scenario.save_json(fixture.directory / "live-stall.json", {
+    for role, namespace in (("client", fixture.client), ("router", fixture.router), ("wan", fixture.wan)):
+        snapshot = {"started_at": time.monotonic()}
+        try:
+            snapshot["output"] = fixture.execute(namespace, "ss", "-tinmp", timeout=0.5)
+        except Exception as exc:
+            snapshot["error"] = str(exc)
+        snapshots[role] = snapshot
+    return snapshots
+
+
+def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=time.monotonic,
+                   sleep=time.sleep, interval=SAMPLE_INTERVAL):
+    """Diagnostic only: tell a transient pause from a stream that never resumes.
+
+    The run has already failed. The stalled stream's verified counter is
+    followed for a bounded time so the next failure shows whether the path
+    recovers on its own (TCP backoff) or stays stuck (a lost wakeup or deadlock).
+    """
+    started = monotonic()
+    report = {"stalled_verified": before["verified"][index], "recovered": False}
+    others = sum(value for position, value in enumerate(before["verified"]) if position != index)
+    while True:
+        elapsed = monotonic() - started
+        try:
+            state = read()
+        except Exception as exc:
+            report["error"] = str(exc)
+            break
+        verified = state.get("verified")
+        if type(verified) is not list or len(verified) != len(before["verified"]):
+            report["error"] = "invalid traffic publication"
+            break
+        report["stalled_delta"] = verified[index] - report["stalled_verified"]
+        report["others_delta"] = sum(value for position, value in enumerate(verified) if position != index) - others
+        report["errors"] = state.get("errors")
+        if report["stalled_delta"] > 0:
+            report["recovered"] = True
+            break
+        if state.get("errors") or not state.get("live") or elapsed >= seconds:
+            break
+        sleep(interval)
+    report["watched_seconds"] = monotonic() - started
+    return report
+
+
+def dump_goroutines(fixture, labels=("keenproxy", "sbserver"), timeout=KILL_TIMEOUT):
+    """SIGQUIT makes the Go runtime write every goroutine stack to the owned log.
+
+    Run only after a stall is captured: it ends both processes, so it must
+    follow the live socket and recovery evidence.
+    """
+    report = {}
+    processes = dict(getattr(fixture, "processes", []))
+    for label in labels:
+        process = processes.get(label)
+        if process is None or process.poll() is not None:
+            report[label] = "not running"
+            continue
+        try:
+            process.send_signal(signal.SIGQUIT)
+            process.wait(timeout=timeout)
+            report[label] = "dumped to " + label + ".log, status " + str(process.returncode)
+        except Exception as exc:
+            report[label] = "dump failed: " + str(exc)
+    return report
+
+
+def capture_live_stall(fixture, stall, run_state=None):
+    """Save the rejected publication and, when safe, bounded live diagnostics."""
+    capture = {
         "stream_index": stall.index, "observed_at": stall.observed_at,
-        "publication": stall.publication, "tcp": snapshots,
-    })
+        "publication": stall.publication, "tcp": {},
+    }
+    path = fixture.directory / "live-stall.json"
+    if stall.sample_error is None:
+        capture["tcp"] = tcp_snapshots(fixture)
+        scenario.save_json(path, capture)
+        client = (run_state or {}).get("client")
+        if client is None:
+            capture["recovery"] = {"error": "stress client is not running"}
+        else:
+            capture["recovery"] = watch_recovery(lambda: read_state(client[1]), stall.index, stall.publication)
+        capture["tcp_after_watch"] = tcp_snapshots(fixture)
+        try:
+            capture["api_stats"] = fixture.stats()
+        except Exception as exc:
+            capture["api_stats_error"] = str(exc)
+        capture["goroutines"] = dump_goroutines(fixture)
+    scenario.save_json(path, capture)
 
 
 def execute(fixture, result, run_state, monotonic=time.monotonic, sleep=time.sleep):
@@ -780,7 +872,7 @@ def execute(fixture, result, run_state, monotonic=time.monotonic, sleep=time.sle
     def loaded():
         nonlocal previous
         require_live(fixture.daemon, pid)
-        require_live(run_state["client"][0], run_state["client"][0].pid)
+        require_live(run_state["client"][0], run_state["client"][0].pid, "stress client")
         previous = load_observation(read_state(run_state["client"][1]), monotonic(), previous)
 
     run_timed(result, "loaded", LOAD_SECONDS, memory, loaded, cpu, ticks, monotonic, sleep)
@@ -832,7 +924,7 @@ def guarded(directory, output, cleanup, fixture, run_state, body):
         failure_trace = traceback.format_exc()
         # Only an individual stream stall needs the bounded live snapshot.
         if isinstance(exc, StreamStalled) and exc.sample_error is None:
-            attempt(lambda: capture_live_stall(fixture, exc), result, "live_diagnostic_error")
+            attempt(lambda: capture_live_stall(fixture, exc, run_state), result, "live_diagnostic_error")
         # Stop before the post-mortem snapshot and other expensive diagnostics.
         # A failed stop retains ownership so cleanup can retry.
         attempt(lambda: release_client(fixture, run_state), result, "stop_error")

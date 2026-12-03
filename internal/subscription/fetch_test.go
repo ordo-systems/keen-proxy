@@ -36,7 +36,7 @@ func TestFetchRedirectStripsReferer(t *testing.T) {
 	}))
 	defer feed.Close()
 
-	body, _, err := Fetch(context.Background(), feed.URL+"/sub?token=secret", "test-device")
+	body, _, err := Fetch(context.Background(), feed.URL+"/sub?token=secret", "test-device", AllowLocalLiteral)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +63,7 @@ func TestFeedRedirectDoesNotReachAnotherLocalService(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
 	defer feed.Close()
-	if _, _, err := Fetch(t.Context(), feed.URL, ""); !errors.Is(err, errFeedDestination) {
+	if _, _, err := Fetch(t.Context(), feed.URL, "", AllowLocalLiteral); !errors.Is(err, errFeedDestination) {
 		t.Fatalf("redirect to a different local service was not denied: %v", err)
 	}
 }
@@ -167,7 +167,7 @@ func TestFetchRedirectLimit(t *testing.T) {
 		http.Redirect(w, r, server.URL+"/next", http.StatusFound)
 	}))
 	defer server.Close()
-	_, _, err := Fetch(context.Background(), server.URL+"/sub", "")
+	_, _, err := Fetch(context.Background(), server.URL+"/sub", "", AllowLocalLiteral)
 	if err == nil {
 		t.Fatal("endless redirect chain accepted")
 	}
@@ -184,7 +184,7 @@ func TestFetchMalformedRedirectErrorIsSafe(t *testing.T) {
 		w.WriteHeader(http.StatusFound)
 	}))
 	defer feed.Close()
-	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret", "")
+	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret", "", AllowLocalLiteral)
 	if err == nil {
 		t.Fatal("malformed redirect accepted")
 	}
@@ -203,7 +203,7 @@ func TestFetchHTTPErrorIsSafe(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer feed.Close()
-	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret", "")
+	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret", "", AllowLocalLiteral)
 	if err == nil {
 		t.Fatal("HTTP 403 accepted")
 	}
@@ -229,7 +229,7 @@ func TestFetchResponseSizeLimit(t *testing.T) {
 				}
 			}))
 			defer feed.Close()
-			body, _, err := Fetch(t.Context(), feed.URL, "")
+			body, _, err := Fetch(t.Context(), feed.URL, "", AllowLocalLiteral)
 			if size <= MaxBodyBytes {
 				if err != nil || len(body) != size {
 					t.Fatalf("got %d bytes, error %v; want %d bytes", len(body), err, size)
@@ -411,8 +411,9 @@ func TestDialFeedLiteralLocalException(t *testing.T) {
 }
 
 func TestFeedTransportIsIsolatedAndDoesNotProxy(t *testing.T) {
-	local := newFeedClient(&url.URL{Scheme: "http", Host: "127.0.0.1"}).Transport.(*localFeedTransport)
-	public := newFeedClient(&url.URL{Scheme: "https", Host: "feed.example"}).Transport.(*http.Transport)
+	origin := &url.URL{Scheme: "http", Host: "127.0.0.1"}
+	local := newFeedClient(origin, AllowLocalLiteral).Transport.(*localFeedTransport)
+	public := newFeedClient(origin, PublicOnly).Transport.(*http.Transport)
 	if local.local == local.public || local.public == public {
 		t.Fatal("different feed policies share a connection pool")
 	}

@@ -436,6 +436,12 @@ done
         self.assertEqual(token.read_text(), 'test fixture\n')
         self.assert_url_queries(3)
 
+    def test_https_access_url(self):
+        url = 'https://[2001:db8::10]:8086'
+        self.release('v1.2.3', url=self.url_boundary(f"echo '{url}'\nexit 0\n"))
+        self.assert_panel_access(self.install(), url=url)
+        self.assert_url_queries(1)
+
     def test_url_query_problems_keep_installation_and_hide_command_output(self):
         self.release('v1.2.3', url=self.url_boundary('echo synthetic-secret >&2\nexit 1\n'))
         result = self.install()

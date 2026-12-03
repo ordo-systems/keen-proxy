@@ -403,13 +403,52 @@ test('GeoIP demo downloads use the applied choice without a disabled connection 
   assert.equal(demo.updateGeo('dbip').error, undefined)
   assert.equal(demo.save(draft).geoip.download_via, connection.id)
   const failed = demo.updateGeo('runetfreedom-ru')
-  assert.match(failed.error ?? '', /"fi" is disabled/)
+  assert.match(failed.error ?? '', /"fi": connection is disabled/)
   assert.equal(failed.databases.find(db => db.id === 'runetfreedom-ru')?.present, false)
   assert.equal(demo.updateGeo('local').error, undefined)
   draft.geoip.download_via = 'direct'
-  assert.match(demo.updateGeo('runetfreedom-ru').error ?? '', /"fi" is disabled/)
+  assert.match(demo.updateGeo('runetfreedom-ru').error ?? '', /"fi": connection is disabled/)
   demo.save(draft)
   const updated = demo.updateGeo('runetfreedom-ru')
   assert.equal(updated.error, undefined)
   assert.equal(updated.databases.find(db => db.id === 'runetfreedom-ru')?.present, true)
+})
+
+test('GeoIP demo keeps cached and local data but cannot fetch new data through a disabled carrier', () => {
+  const demo = createDemo()
+  const draft = demo.config()
+  const carrier = {
+    id: 'carrier', name: 'Router tunnel', type: 'singbox' as const, disabled: true,
+    outbound: { type: 'direct', bind_interface: 'tun0' },
+  }
+  draft.connections!.push(
+    { id: 'edge', name: 'Edge', type: 'singbox', detour: carrier.id, fallback: 'direct',
+      outbound: { type: 'trojan', server: '10.77.0.7', server_port: 443, password: 'example-password' } },
+    carrier,
+  )
+  draft.geoip.download_via = 'edge'
+  draft.geoip.databases.push(
+    { id: 'remote', enabled: true, url: 'https://geo.example/db.mmdb' },
+    { id: 'local', enabled: false, file: '/opt/etc/demo.mmdb' },
+  )
+  demo.save(draft)
+
+  const blocked = demo.updateGeo()
+  assert.equal(blocked.demo, true)
+  assert.match(blocked.error ?? '', /"edge": detour carrier is unavailable/)
+  assert.equal(blocked.databases.find(db => db.id === 'remote')?.present, false)
+  assert.equal(blocked.databases.find(db => db.id === 'remote')?.loaded, false)
+  assert.match(demo.lookupGeo('77.88.8.8', 'remote').results[0]!.error ?? '', /not downloaded/i)
+  assert.equal(blocked.databases.find(db => db.id === 'dbip')?.present, true)
+
+  const updatedLocal = demo.updateGeo('local')
+  assert.equal(updatedLocal.error, undefined)
+  const local = updatedLocal.databases.find(db => db.id === 'local')
+  assert.equal(local?.present, true)
+  assert.equal(local?.updated, undefined)
+  assert.equal(demo.lookupGeo('77.88.8.8', 'local').country, 'RU')
+
+  carrier.disabled = false
+  demo.save(draft)
+  assert.equal(demo.geoip().databases.find(db => db.id === 'remote')?.loaded, true)
 })

@@ -81,8 +81,8 @@ func TestResourceExchangeAuth(t *testing.T) {
 			}
 		})
 	}
-	r := resourceRequest(resourcePreviewPath+"?format=txt", "application/octet-stream", strings.NewReader("example.org"), "")
-	r.AddCookie(&http.Cookie{Name: cookieName, Value: s.Token})
+	r := resourceRequest(routerOrigin+resourcePreviewPath+"?format=txt", "application/octet-stream", strings.NewReader("example.org"), "")
+	r.AddCookie(loginPanelSession(t, h, routerOrigin))
 	if got := resourceResponse[resourceexchange.Preview](t, h, r, http.StatusOK); !got.Valid {
 		t.Fatalf("cookie-authenticated preview invalid: %+v", got)
 	}

@@ -28,28 +28,26 @@ func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config) (
 			return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 		}
 	}
+	var topology netfilter.Topology
 	if d.startupTopology != nil {
-		topology := *d.startupTopology
+		topology = *d.startupTopology
 		d.startupTopology = nil
-		return topology, nil
+	} else {
+		var err error
+		topology, err = d.readTopology(cfg)
+		if err == nil {
+			err = ctx.Err()
+		}
+		if err != nil {
+			return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
+		}
+		d.normalizeTopology(&topology, cfg.LAN)
+		d.logIngress(topology.Ingress)
 	}
-	topology, err := d.readConfigTopology(cfg)
-	if err == nil {
-		err = ctx.Err()
+	if topology.ScopeUnavailable != "" {
+		return netfilter.Topology{}, fmt.Errorf("%w: %s", compile.ErrOpenWrtScopeTopology, topology.ScopeUnavailable)
 	}
-	if err != nil {
-		return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
-	}
-	d.normalizeTopology(&topology, cfg.LAN)
-	d.logIngress(topology.Ingress)
 	return topology, nil
-}
-
-func (d *Daemon) readConfigTopology(cfg *model.Config) (netfilter.Topology, error) {
-	if cfg.OpenWrtScope != nil {
-		return netfilter.ReadScopedTopology(cfg.LAN, cfg.OpenWrtScope)
-	}
-	return d.readTopology(cfg.LAN)
 }
 
 // normalizeTopology keeps compile-only stubs on the configured interface list
@@ -104,7 +102,7 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 	if d.rollbackPending != nil || d.cfg == nil || (!d.planOn && !d.planPending && !d.dependenciesPending) {
 		return netfilter.Topology{}, false
 	}
-	topology, err := d.readConfigTopology(d.cfg)
+	topology, err := d.readTopology(d.cfg)
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -133,6 +131,9 @@ func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter
 		return netfilter.Topology{}, false
 	}
 	d.logIngress(topology.Ingress)
+	if topology.ScopeUnavailable != "" && topology.ScopeUnavailable != d.topology.ScopeUnavailable {
+		d.log.Warn("OpenWrt scoped DNS unavailable", "reason", topology.ScopeUnavailable)
+	}
 	// Legacy single-ingress does not depend on the runtime interface snapshot.
 	multiLAN := len(d.cfg.LAN.AdditionalInterfaces) != 0
 	ingressChanged := (multiLAN || d.cfg.OpenWrtScope != nil) && !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)

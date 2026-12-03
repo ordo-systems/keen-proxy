@@ -627,9 +627,10 @@ func TestAddressChangeKeepsConfig(t *testing.T) {
 	if string(a.SingBox) != string(b.SingBox) {
 		t.Error("sing-box configuration must not depend on device address")
 	}
-	full := string(b.RuleSets["clients-full-fi.json"])
+	name := FullClientRuleSetFilename("fi")
+	full := string(b.RuleSets[name])
 	if !strings.Contains(full, "192.168.7.120/32") || strings.Contains(full, "192.168.7.104") {
-		t.Errorf("clients-full-fi.json:\n%s", full)
+		t.Errorf("%s:\n%s", name, full)
 	}
 	if split := string(b.RuleSets["clients-split.json"]); !strings.Contains(split, noSource) {
 		t.Errorf("empty class must contain a placeholder:\n%s", split)

@@ -3,6 +3,8 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -89,6 +91,32 @@ func TestPresetPreviewIncludesCatalogPrefixes(t *testing.T) {
 	}
 	if d.applied != nil || len(d.cfg.Groups) != 0 {
 		t.Fatal("preview changed live config")
+	}
+}
+
+func TestDNSCheckRequiresSameOriginJSON(t *testing.T) {
+	s, d := newServer()
+	d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+	h := s.Handler()
+	for _, tt := range []struct {
+		name, origin, contentType string
+		status                    int
+	}{
+		{"same origin", routerOrigin, "application/json", http.StatusOK},
+		{"cross origin", "http://unrelated.example", "application/json", http.StatusForbidden},
+		{"non-JSON body", routerOrigin, "text/plain", http.StatusUnsupportedMediaType},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/api/dns/check", strings.NewReader("{}"))
+			r.Host, r.RemoteAddr = routerHost, lan
+			r.Header.Set("Origin", tt.origin)
+			r.Header.Set("Content-Type", tt.contentType)
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, r)
+			if w.Code != tt.status {
+				t.Fatalf("status = %d, want %d: %s", w.Code, tt.status, w.Body)
+			}
+		})
 	}
 }
 

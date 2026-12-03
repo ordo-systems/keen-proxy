@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
@@ -46,6 +47,7 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		// An intentionally non-restorable support file. Clear entire connection
 		// profiles, including AmneziaWG text, instead of guessing secret field names.
 		cp := c.Clone()
+		cp.API.TLSCertFile, cp.API.TLSKeyFile = "", ""
 		cp.LocalPresets = nil
 		aliases := make(map[string]string)
 		alias := func(kind, name string) string {
@@ -131,18 +133,22 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 // previousConfig returns the optional prior configuration as an uncached draft candidate.
 // It never restores or applies the returned configuration.
 func (s *Server) previousConfig(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	d, ok := s.D.(interface{ PreviousConfig() (*model.Config, error) })
 	if !ok {
-		writeError(w, 404, "Previous file is unavailable in demo")
+		writeError(w, http.StatusNotFound, "Previous file is unavailable in demo")
 		return
 	}
 	c, err := d.PreviousConfig()
-	if err != nil {
-		writeError(w, 404, err.Error())
+	if errors.Is(err, configstore.ErrNoPrevious) {
+		writeError(w, http.StatusNotFound, "No previous configuration")
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, 200, c)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "Previous configuration could not be read: "+configstore.DiagnosticReason(err))
+		return
+	}
+	writeJSON(w, http.StatusOK, c)
 }
 
 // yamlImport parses and validates YAML for preview without applying it.

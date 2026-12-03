@@ -2,8 +2,10 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -21,6 +23,20 @@ const (
 	openWrtScopeGuarded     = "guarded"
 	openWrtScopeUnavailable = "unavailable"
 )
+
+var errScopedDNSListener = errors.New("OpenWrt scoped DNS listener")
+
+// Match only conflicts from the scoped listeners, not other core or DNS failures.
+func isScopedBindConflict(err error, scope *model.OpenWrtScope) bool {
+	if scope == nil || !errors.Is(err, syscall.EADDRINUSE) {
+		return false
+	}
+	if errors.Is(err, errScopedDNSListener) {
+		return true
+	}
+	var bindErr *engine.TCPListenerStartError
+	return errors.As(err, &bindErr) && bindErr.Port == scope.TCPPort
+}
 
 // openWrtScopeProbeTimeout bounds the read-only feature probe, not a traffic test.
 const openWrtScopeProbeTimeout = 2 * time.Second
@@ -114,7 +130,7 @@ func (d *Daemon) startScopedDNS(cfg dnsfront.Config) error {
 	if err := server.Start(); err != nil {
 		server.Close()
 		resolver.CloseIdle()
-		return fmt.Errorf("OpenWrt scoped listener: %w", err)
+		return fmt.Errorf("%w: %w", errScopedDNSListener, err)
 	}
 	d.dnsScoped, d.dnsScopeResolver = server, resolver
 	return nil

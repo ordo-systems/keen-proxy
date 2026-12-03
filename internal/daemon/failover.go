@@ -3,12 +3,11 @@ package daemon
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
-	"net/url"
-	"strconv"
 	"sync"
 	"time"
 
@@ -168,15 +167,10 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 	if !ok {
 		return 0, fmt.Errorf("connection is not running")
 	}
-	u, err := url.Parse(rawURL)
+	u, port, err := model.ParseProbeURL(rawURL)
 	if err != nil {
 		return 0, err
 	}
-	port := u.Port()
-	if port == "" {
-		port = map[string]string{"http": "80", "https": "443"}[u.Scheme]
-	}
-	p, _ := strconv.Atoi(port)
 	addr, err := netip.ParseAddr(u.Hostname())
 	if err != nil {
 		ips, lerr := net.DefaultResolver.LookupNetIP(ctx, "ip4", u.Hostname())
@@ -192,7 +186,7 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 	defer stop()
 
 	start := time.Now()
-	conn, err := out.DialContext(dctx, "tcp", M.SocksaddrFrom(addr.Unmap(), uint16(p)))
+	conn, err := out.DialContext(dctx, "tcp", M.SocksaddrFrom(addr.Unmap(), port))
 	if err != nil {
 		return 0, err
 	}
@@ -213,6 +207,10 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 	}
 	resp, err := client.Do(req)
 	if err != nil {
+		// net/http wraps transport errors with the full probe URL, including its query.
+		if cause := errors.Unwrap(err); cause != nil {
+			err = cause
+		}
 		return 0, err
 	}
 	resp.Body.Close()

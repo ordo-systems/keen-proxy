@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	N "github.com/sagernet/sing/common/network"
@@ -119,6 +120,9 @@ func MemoryLimitBytes(cfg *Config, baseline int64) (int64, bool) {
 type API struct {
 	Listen    string `yaml:"listen" json:"listen"`         // 0.0.0.0:8086
 	TokenFile string `yaml:"token_file" json:"token_file"` // login token created on first startup
+	// Set both PEM file paths to serve the panel over TLS.
+	TLSCertFile string `yaml:"tls_cert_file,omitempty" json:"tls_cert_file,omitempty"`
+	TLSKeyFile  string `yaml:"tls_key_file,omitempty" json:"tls_key_file,omitempty"`
 	// NoTokenFrom permits dashboard access without a token from these CIDR ranges.
 	NoTokenFrom []string `yaml:"no_token_from,omitempty" json:"no_token_from,omitempty"`
 }
@@ -295,6 +299,25 @@ type Failover struct {
 	// UpAfter is the continuous success duration in seconds before returning
 	// to a higher-priority connection.
 	UpAfter int `yaml:"up_after" json:"up_after"`
+}
+
+// ParseProbeURL validates the configured HTTP probe authority without exposing the URL in errors.
+func ParseProbeURL(raw string) (*url.URL, uint16, error) {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, 0, fmt.Errorf("expected an http:// or https:// URL with a host")
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.ParseUint(port, 10, 16)
+		if err != nil || n == 0 {
+			return nil, 0, fmt.Errorf("port must be between 1 and 65535")
+		}
+		return u, uint16(n), nil
+	}
+	if u.Scheme == "https" {
+		return u, 443, nil
+	}
+	return u, 80, nil
 }
 
 // Intercept assigns listener ports and policy-routing identifiers for interception.
@@ -628,6 +651,9 @@ func (c *Config) Validate() error {
 	if _, err := netip.ParseAddrPort(c.API.Listen); err != nil {
 		add("api.listen: %v", err)
 	}
+	if (c.API.TLSCertFile == "") != (c.API.TLSKeyFile == "") {
+		add("api.tls_cert_file and api.tls_key_file must be set together")
+	}
 	for i, s := range c.API.NoTokenFrom {
 		if _, err := netip.ParsePrefix(strings.TrimSpace(s)); err != nil {
 			add("api.no_token_from[%d]: %q requires a network such as 192.168.1.0/24", i, s)
@@ -705,8 +731,8 @@ func (c *Config) Validate() error {
 			}
 		}
 	}
-	if u, err := url.Parse(c.Failover.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		add("failover.url: expected http:// or https:// URL, got %q", c.Failover.URL)
+	if _, _, err := ParseProbeURL(c.Failover.URL); err != nil {
+		add("failover.url: %v", err)
 	}
 	if c.Failover.Interval < 1 || c.Failover.DownAfter < c.Failover.Interval || c.Failover.UpAfter < c.Failover.Interval {
 		add("failover: interval must be at least 1 s; down_after and up_after must be at least interval")

@@ -72,7 +72,7 @@ In **Rules → Country databases**, choose **Download through**, select a connec
 
 When a connection is selected, KeenProxy resolves download hostnames through that connection. For downloads from named servers, configure a DNS-over-HTTPS or DNS-over-TLS upstream with a literal IP address or an explicit bootstrap IP. A disabled or unavailable connection fails the update without using its fallback or a direct route. The last installed database stays in use.
 
-The YAML setting is `geoip.download_via`, set to a connection ID. Before downgrading to a release that does not recognize it, remove this field from the YAML or restore a compatible backup.
+The YAML setting is `geoip.download_via`, set to a connection ID. Removing this field does not convert the split storage back to the 0.x format. To return to 0.x after migration, follow the [manual offline downgrade](getting-started.md#offline-downgrade-to-0x).
 
 ## Fallback chains { #fallback-chains }
 
@@ -85,6 +85,8 @@ Periodic health checks measure HTTP requests, not ICMP ping. They are separate f
 ## DNS
 
 DNS settings choose upstream resolvers and whether requests travel directly or through a connection. Bootstrap addresses help resolve encrypted resolver hostnames. Failure policy controls whether a failed selected path may use direct DNS. Filter lists and exceptions change DNS answers, not every possible form of application traffic.
+
+On a network configured for sign-in without a token, KeenProxy can check and apply existing DNS destinations without asking for the token. For a new direct resolver, it must be able to identify a public numeric destination from the address or a bootstrap pin. A new private or unpinned resolver, a changed tunnel destination, or a changed system fallback requires the panel token. Confirming **Check** does not apply the draft or create a login session.
 
 Routing DNS through a connection requires DoH or DoT upstreams. For a provider feed, select the [subscription](user-guide.md#subscriptions) rather than an individual server; the selected tunnel can change as the subscription switches servers.
 
@@ -113,6 +115,8 @@ To verify, query the same domain from two devices with different AdGuard Home ru
 Use `openwrt_scope` when clients on one OpenWrt LAN need corporate DNS and access to selected internal HTTP or HTTPS services through a tunnel. This experimental option reserves one routing group for one IPv4 ingress.
 
 In **Settings → Network and interception → OpenWrt dedicated ingress**, configure the scope and use the panel's shared **Apply** action. The card reports applied status separately from draft changes. Active status does not prove that the tunnel or resolver is reachable. Before applying a removal, use **Undo removal** to restore the previous ingress settings without discarding other draft edits.
+
+If you still need a tunnel profile or routing group, add them in the same draft before applying. KeenProxy checks the complete scope when you apply the configuration.
 
 ### Prepare OpenWrt
 
@@ -174,10 +178,12 @@ Use **Import file** or paste the full edited YAML and choose **Validate import �
 
 - **Corporate DNS fails:** check the actual ingress device and its assigned listener address, the client's DNS bypass setting, fw4 input policy and reachability of `dns_upstream` through the bound tunnel.
 - **DNS works but HTTPS fails:** check the service's original IPv4 address against the configured private prefixes, confirm that the connection exposes the corporate name, and check global blocks. An HTTP success does not prove HTTPS or general DNS-leak protection.
-- **The scoped interface or its IPv4 address is missing at startup:** KeenProxy starts with management access only, without interception on any LAN. Once the interface is ready, retry the saved configuration under **Settings → Network and interception**, or restart KeenProxy. The arrival of the address alone does not activate interception.
-- **The client interface disappears or becomes ineligible at runtime:** KeenProxy guards the scope and keeps interception on other eligible LANs. A replacement interface can require a brief shared-core restart. Tunnel loss alone affects only traffic that needs that tunnel.
+- **The scoped interface or its listener IPv4 address is missing, or a scoped DNS or TCP port is in use at startup:** KeenProxy keeps the panel available in management-only mode, without interception on any LAN. Once the interface, address, and ports are ready, retry the saved configuration under **Settings → Network and interception**, or correct the scope and choose **Apply**. The address or port becoming available does not itself activate interception.
+- **Retry is refused after a failed Apply that may have changed the file on disk:** review the draft and use the regular **Apply** to activate and save the intended settings.
+- **Only the `dns_listen` IPv4 address disappears at runtime:** if the interface still qualifies as a regular LAN ingress, ordinary application TCP and UDP policy stays in place. The scope guard blocks DNS captured by the scope and matching application TCP traffic rather than falling back to ordinary routing. Ordinary DNS continues on other eligible LANs.
+- **The whole client interface disappears or becomes ineligible at runtime:** KeenProxy guards the scope and removes ordinary interception rules for that interface, while keeping them on other eligible LANs. A replacement interface can require a brief shared-core restart. Tunnel loss alone affects only traffic that needs that tunnel.
 - **A separate Apply fails:** interception can still pause while rollback is pending if the previous configuration cannot be restored without the unavailable ingress.
-- **To disable or roll back:** remove the scope in the card or YAML and Apply, or restore the saved YAML. Also remove the dedicated group and connection if you do not want them to participate in ordinary routing after removing the scope. Reconnect and verify ordinary DNS and routing before downgrading.
+- **To disable the scope:** remove it in the card or YAML and Apply, or restore a compatible saved YAML. Also remove the dedicated group and connection if you do not want them to participate in ordinary routing after removing the scope. Reconnect and verify ordinary DNS and routing. To return to 0.x, follow the [manual offline downgrade](getting-started.md#offline-downgrade-to-0x).
 
 This is not a LAN ACL or a general kill switch. It does not cover IPv6, non-DNS UDP or an external flush of all firewall rules.
 

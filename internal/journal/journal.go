@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 // Kind selects the route, audit, or system journal.
@@ -331,6 +332,13 @@ func (j *Journal) Export(w io.Writer, kind Kind, since time.Time, mask func(stri
 		if mask != nil {
 			line = mask(line)
 		}
+		// Redact first so control characters cannot split a secret before masking.
+		line = strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+				return unicode.ReplacementChar
+			}
+			return r
+		}, line)
 		_, err := io.WriteString(w, line+"\n")
 		return err
 	})

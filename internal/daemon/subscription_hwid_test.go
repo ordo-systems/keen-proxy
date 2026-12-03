@@ -7,9 +7,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
 
 func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
@@ -26,7 +29,7 @@ func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
 	d := New(options)
 	fetch := func(d *Daemon, sendHWID bool) {
 		t.Helper()
-		if _, _, err := d.FetchSubscription(t.Context(), feed.URL, sendHWID); err != nil {
+		if _, _, err := d.FetchSubscription(t.Context(), feed.URL, sendHWID, subscription.AllowLocalLiteral); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -62,51 +65,79 @@ func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	received = "not contacted"
-	if _, _, err := New(options).FetchSubscription(t.Context(), feed.URL, true); err == nil ||
+	if _, _, err := New(options).FetchSubscription(t.Context(), feed.URL, true, subscription.AllowLocalLiteral); err == nil ||
 		err.Error() != "installation secret file must contain exactly 32 bytes" || received != "not contacted" {
 		t.Fatalf("malformed secret did not produce a safe size error without fetching: %v", err)
 	}
 }
 
-func TestSubscriptionHWIDChangeRejectsStaleRefresh(t *testing.T) {
-	started, release := make(chan struct{}), make(chan struct{})
-	unblock := sync.OnceFunc(func() { close(release) })
-	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		close(started)
-		<-release
-		_, _ = w.Write([]byte(linkB))
+func TestSubscriptionHWIDRevocationCancelsRefresh(t *testing.T) {
+	holdMemoryLimit(t)
+	requests := make(chan bool, 1)
+	canceled, release := make(chan struct{}), make(chan struct{})
+	var served atomic.Bool
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests <- r.Header.Get("X-Hwid") != ""
+		if served.Swap(true) {
+			_, _ = w.Write([]byte(linkA))
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			close(canceled)
+		case <-release:
+		}
 	}))
 	defer feed.Close()
-	defer unblock()
+	defer close(release)
 
-	d := New(Options{ConfigPath: filepath.Join(savedConfigDir(t), "config.yaml")})
-	cfg := stageConfig()
-	cfg.Subscriptions[0].URL = feed.URL
-	d.cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA))
-	originalMember := d.cfg.ActiveSubscriptionMembers("feed")[0]
+	d := newMemoryDaemon(t, filepath.Join(savedConfigDir(t), "config.yaml"), &gateRunner{})
+	t.Cleanup(d.shutdown)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: feed.URL, SendHWID: true}}
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA))
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	originalMember := cfg.ActiveSubscriptionMembers("feed")[0]
 	result := make(chan error, 1)
 	go func() { result <- d.RefreshSubscription(t.Context(), "feed") }()
 	select {
-	case <-started:
+	case sent := <-requests:
+		if !sent {
+			t.Fatal("opted-in refresh did not send the installation ID")
+		}
 	case err := <-result:
 		t.Fatalf("refresh never reached provider: %v", err)
 	case <-time.After(2 * time.Second):
 		t.Fatal("refresh never reached provider")
 	}
 
-	d.mu.Lock()
-	next := d.cfg.Clone()
-	next.Subscriptions[0].SendHWID = true
-	prepareSubscriptionChanges(d.cfg, next)
-	d.syncSubscriptionSourcesLocked(d.cfg, next)
-	d.cfg = next
-	d.mu.Unlock()
-	unblock()
-
-	if err := <-result; !errors.Is(err, ErrStaleRevision) {
-		t.Fatalf("refresh under the old identity policy was not discarded: %v", err)
+	next := d.Config()
+	next.Subscriptions[0].SendHWID = false
+	if err := d.Apply(t.Context(), next); err != nil {
+		t.Fatal(err)
 	}
-	members := d.cfg.ActiveSubscriptionMembers("feed")
+	select {
+	case <-canceled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("provider did not observe cancellation after Apply")
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrStaleRevision) {
+			t.Fatalf("canceled refresh did not report a stale revision: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("canceled refresh did not return")
+	}
+	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
+		t.Fatal(err)
+	}
+	if <-requests {
+		t.Fatal("refresh after revocation still sent the installation ID")
+	}
+	members := d.Config().ActiveSubscriptionMembers("feed")
 	if len(members) != 1 || members[0] != originalMember {
 		t.Fatal("changing the identity policy replaced the active server")
 	}

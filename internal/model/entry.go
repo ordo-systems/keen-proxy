@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -8,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"golang.org/x/net/idna"
 )
@@ -125,6 +127,25 @@ func ParseUpstream(s string) (Upstream, error) {
 		up.Port = uint16(n)
 	}
 	return up, nil
+}
+
+var errDNSFallback = errors.New("expected a host and numeric port 1–65535")
+
+// ParseDNSFallback parses a legacy UDP resolver without resolving its host.
+// The original host spelling is kept for DNS bootstrap lookups.
+func ParseDNSFallback(raw string) (Upstream, error) {
+	host, port, err := net.SplitHostPort(raw)
+	n, portErr := strconv.ParseUint(port, 10, 16)
+	if err != nil || portErr != nil || n == 0 || host == "" || strings.ContainsAny(host, "/\\@?#") ||
+		strings.ContainsFunc(host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return Upstream{}, errDNSFallback
+	}
+	if strings.ContainsAny(host, ":%") {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return Upstream{}, errDNSFallback
+		}
+	}
+	return Upstream{Kind: UpstreamUDP, Host: host, Port: uint16(n)}, nil
 }
 
 // Addr returns the host:port used to connect to the upstream.

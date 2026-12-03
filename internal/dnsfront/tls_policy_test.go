@@ -1,13 +1,16 @@
 package dnsfront
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
@@ -47,8 +50,15 @@ func TestDoHBootstrapPreservesTLSIdentity(t *testing.T) {
 		t.Fatal(target)
 	}
 	cfg.Upstreams[0].Host = "wrong.example"
+	const profile = "example-test-profile-id"
+	cfg.Upstreams[0].Path += "/" + profile
 	cfg.Bootstrap["wrong.example"] = "127.0.0.1"
+	var logs bytes.Buffer
+	cfg.Log = slog.New(slog.NewTextHandler(&logs, nil))
 	if r, _ := New(cfg).ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure {
 		t.Fatal("wrong TLS identity accepted")
+	}
+	if got := logs.String(); strings.Contains(got, profile) || !strings.Contains(got, "certificate") {
+		t.Fatalf("unexpected TLS diagnostic: %q", got)
 	}
 }

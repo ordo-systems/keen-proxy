@@ -183,7 +183,13 @@ export const maxMemoryLimitMiB = 8_796_093_022_207
 export interface Config {
  schema_version?: number
  filters?: {sources: FilterSource[]; exceptions:string[]}
-  api: { listen: string; token_file: string; no_token_from?: string[] }
+  api: {
+    listen: string
+    token_file: string
+    tls_cert_file?: string
+    tls_key_file?: string
+    no_token_from?: string[]
+  }
   lan: { interface: string; wan: string; additional_interfaces?: string[] }
   dns: DNSConfig
   intercept: { mode: InterceptMode; tcp_port: number; udp_port: number; fwmark: number; route_table: number }

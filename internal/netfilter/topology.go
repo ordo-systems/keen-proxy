@@ -2,6 +2,8 @@ package netfilter
 
 import (
 	"net/netip"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 // Topology is the runtime snapshot shared by protected destinations and
@@ -10,7 +12,17 @@ import (
 type Topology struct {
 	ProtectedPrefixes []netip.Prefix
 	Ingress           IngressSelection
-	ScopeIfIndex      int // eligible scoped socket device, zero when absent
+	ScopeIfIndex      int    // scoped socket device when both ingress and DNS address are eligible
+	ScopeUnavailable  string // scoped DNS address is unavailable on an otherwise eligible ingress
+}
+
+// ReadConfigTopology uses the same snapshot policy for activation and dry-run.
+// A scope needs the kernel view even on a single configured LAN.
+func ReadConfigTopology(cfg *model.Config) (Topology, error) {
+	if cfg.OpenWrtScope != nil {
+		return ReadScopedTopology(cfg.LAN, cfg.OpenWrtScope)
+	}
+	return ReadTopology(cfg.LAN)
 }
 
 // IngressSelection reports which configured client-facing interfaces can

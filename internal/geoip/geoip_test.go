@@ -9,13 +9,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	. "github.com/ordo-systems/keen-proxy/internal/geoip"
@@ -251,6 +255,146 @@ func TestStaticURLUsesConditionalRequests(t *testing.T) {
 	}
 	if st := store.State("c"); st.ETag != `"v1"` {
 		t.Errorf("state %+v", st)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestGeoRedirectOmitsReferer(t *testing.T) {
+	raw, err := os.ReadFile(testDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const first = "https://geo.example/db"
+	const second = "https://geo.example/next"
+	const final = "https://mirror.example/db"
+	var requests []string
+	store := NewStore(t.TempDir())
+	store.Client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if len(r.Header.Values("Referer")) != 0 {
+			t.Errorf("request to %s sent a Referer header", r.URL)
+		}
+		target := r.URL.String()
+		requests = append(requests, target)
+		switch target {
+		case first:
+			return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {"/next"}}, Body: http.NoBody}, nil
+		case second:
+			return &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {final}}, Body: http.NoBody}, nil
+		case final:
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(raw))}, nil
+		default:
+			t.Fatalf("unexpected request to %s", target)
+			return nil, nil
+		}
+	})
+	changed, err := store.Update(t.Context(), "db", URLSource{URL: first}, UpdateOptions{})
+	if err != nil || !changed || strings.Join(requests, " ") != first+" "+second+" "+final {
+		t.Fatalf("redirect chain %v: changed=%v err=%v", requests, changed, err)
+	}
+	if got, err := os.ReadFile(store.Path("db")); err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("redirected database was not installed intact: %v", err)
+	}
+}
+
+func TestGeoDownloadDiagnosticOmitsURLs(t *testing.T) {
+	const artifact = "https://geo.example/fixture-path-value?fixture-query-value"
+	const transportURL = "https://transport.example/fixture-transport-value"
+	source := URLSource{URL: artifact}
+	tests := []struct {
+		name        string
+		src         Source
+		response    *http.Response
+		transport   error
+		wantMessage string
+		wantCause   error
+	}{
+		{
+			name: "invalid URL", src: URLSource{URL: "http://geo.example/fixture-path-value?fixture-query-value"},
+			wantMessage: "valid HTTPS URL",
+		},
+		{
+			name: "HTTP status", src: source, response: &http.Response{StatusCode: http.StatusNotFound, Body: http.NoBody},
+			wantMessage: "HTTP 404",
+		},
+		{
+			name: "redirect scheme", src: source,
+			response:    &http.Response{StatusCode: http.StatusFound, Header: http.Header{"Location": {"http://transport.example/fixture-transport-value"}}, Body: http.NoBody},
+			wantMessage: "redirects require HTTPS",
+		},
+		{
+			name: "transport", src: source, transport: &url.Error{Op: "Get", URL: transportURL, Err: errors.New("offline")},
+			wantMessage: "HTTP transport failed",
+		},
+		{
+			name: "timeout", src: source, transport: &net.DNSError{Err: transportURL, IsTimeout: true},
+			wantMessage: "timeout", wantCause: os.ErrDeadlineExceeded,
+		},
+		{
+			name: "canceled", src: source, transport: fmt.Errorf("%s: %w", transportURL, context.Canceled),
+			wantMessage: "context canceled", wantCause: context.Canceled,
+		},
+		{
+			name: "body read", src: source,
+			response:    &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(iotest.ErrReader(errors.New(transportURL)))},
+			wantMessage: "read HTTP response",
+		},
+		{
+			name: "release metadata", src: GitHubRelease{Repo: "o/r", Asset: "Country.mmdb"},
+			transport:   &url.Error{Op: "Get", URL: transportURL, Err: errors.New("offline")},
+			wantMessage: "HTTP transport failed",
+		},
+		{
+			name: "release metadata body", src: GitHubRelease{Repo: "o/r", Asset: "Country.mmdb"},
+			response:    &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(iotest.ErrReader(errors.New(transportURL)))},
+			wantMessage: "read HTTP response",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := NewStore(t.TempDir())
+			store.Client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+				return tt.response, tt.transport
+			})
+			changed, err := store.Update(t.Context(), "db", tt.src, UpdateOptions{})
+			if changed || err == nil || !strings.Contains(err.Error(), tt.wantMessage) {
+				t.Fatalf("changed=%v error=%v, want %q", changed, err, tt.wantMessage)
+			}
+			if tt.wantCause != nil && !errors.Is(err, tt.wantCause) {
+				t.Errorf("error %v does not preserve %v", err, tt.wantCause)
+			}
+			st := store.State("db")
+			if st.Failures != 1 || st.Error != err.Error() {
+				t.Errorf("saved diagnostics: failures=%d error=%q, want %q", st.Failures, st.Error, err)
+			}
+			for _, detail := range []string{"fixture-path-value", "fixture-query-value", "fixture-transport-value"} {
+				if strings.Contains(err.Error(), detail) || strings.Contains(st.Error, detail) {
+					t.Errorf("diagnostics include private URL component %q", detail)
+				}
+			}
+		})
+	}
+}
+
+func TestGeoStateOmitsLegacyErrorURL(t *testing.T) {
+	const artifact = "https://geo.example/db?fixture-value"
+	src := URLSource{URL: artifact}
+	store := NewStore(t.TempDir())
+	now := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	store.Now = func() time.Time { return now }
+	raw := fmt.Appendf(nil, `{"source":%q,"url":%q,"error":%q,"checked":%q,"failures":1}`,
+		src.Key(), artifact, artifact+": HTTP 404", now.Format(time.RFC3339))
+	if err := os.WriteFile(filepath.Join(store.Dir, "db.json"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := store.State("db")
+	if st.Error == "" || strings.Contains(st.Error, "fixture-value") {
+		t.Errorf("legacy diagnostic not replaced: %q", st.Error)
+	}
+	if st.URL != artifact || st.Failures != 1 || store.Due("db", src) {
+		t.Error("legacy cache identity or retry backoff changed")
 	}
 }
 

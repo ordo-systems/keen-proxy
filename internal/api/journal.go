@@ -91,14 +91,21 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	}
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
+	// A browser can keep EventSource open across logout or session expiry.
 	for {
 		select {
 		case <-r.Context().Done():
 			return
 		case <-ping.C:
+			if !s.panelAuthorized(r) {
+				return
+			}
 			fmt.Fprint(w, ": ping\n\n")
 			flusher.Flush()
 		case e := <-ch:
+			if !s.panelAuthorized(r) {
+				return
+			}
 			writeEntry(e)
 			// Batch writes to avoid flushing once per entry under load.
 			for n := len(ch); n > 0; n-- {

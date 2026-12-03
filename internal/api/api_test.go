@@ -60,14 +60,14 @@ func (f *fakeDaemon) Apply(ctx context.Context, c *model.Config) error {
 	return nil
 }
 func (f *fakeDaemon) Status(context.Context) daemon.Status { return daemon.Status{Mode: "redirect"} }
-func (f *fakeDaemon) FetchSubscription(ctx context.Context, url string, sendHWID bool) ([]byte, *subscription.Userinfo, error) {
+func (f *fakeDaemon) FetchSubscription(ctx context.Context, url string, sendHWID bool, policy subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error) {
 	if f.feedDaemon == nil {
 		if sendHWID {
 			return nil, nil, errors.New("test requires a subscription identity store")
 		}
-		return subscription.Fetch(ctx, url, "")
+		return subscription.Fetch(ctx, url, "", policy)
 	}
-	return f.feedDaemon.FetchSubscription(ctx, url, sendHWID)
+	return f.feedDaemon.FetchSubscription(ctx, url, sendHWID, policy)
 }
 func (f *fakeDaemon) RefreshSubscription(_ context.Context, id string) error {
 	if f.cfg.SubscriptionByID(id) == nil {
@@ -233,10 +233,12 @@ func TestTrustedNetworkRequiresLocalHost(t *testing.T) {
 }
 
 func TestPanelAccessChangeRequiresToken(t *testing.T) {
-	api := func(listen, tokenFile, networks string) string {
-		return `"api":{"listen":"` + listen + `","token_file":"` + tokenFile + `"` + networks + `}`
+	api := func(listen, tokenFile, fields string) string {
+		return `"api":{"listen":"` + listen + `","token_file":"` + tokenFile + `"` + fields + `}`
 	}
 	const trusted = `,"no_token_from":["192.168.7.0/24"]`
+	const cert = `,"tls_cert_file":"/etc/panel/cert.pem"`
+	const key = `,"tls_key_file":"/etc/panel/key.pem"`
 	for _, tc := range []struct {
 		name, api, token string
 		want             int
@@ -244,6 +246,9 @@ func TestPanelAccessChangeRequiresToken(t *testing.T) {
 		{"unchanged without token", api("0.0.0.0:8086", "/opt/etc/keenproxy/token", trusted), "", http.StatusOK},
 		{"token file without token", api("0.0.0.0:8086", "/etc/hostname", trusted), "", http.StatusForbidden},
 		{"listener without token", api("0.0.0.0:9000", "/opt/etc/keenproxy/token", trusted), "", http.StatusForbidden},
+		{"TLS without token", api("0.0.0.0:8086", "/opt/etc/keenproxy/token", trusted+cert+key), "", http.StatusForbidden},
+		{"TLS with token", api("0.0.0.0:8086", "/opt/etc/keenproxy/token", trusted+cert+key), "secret", http.StatusOK},
+		{"incomplete TLS with token", api("0.0.0.0:8086", "/opt/etc/keenproxy/token", trusted+cert), "secret", http.StatusUnprocessableEntity},
 		{"wider network without token", api("0.0.0.0:8086", "/opt/etc/keenproxy/token", `,"no_token_from":["0.0.0.0/0"]`), "", http.StatusForbidden},
 		{"removed network without token", api("0.0.0.0:8086", "/opt/etc/keenproxy/token", ""), "", http.StatusForbidden},
 		{"token file with token", api("0.0.0.0:8086", "/etc/hostname", trusted), "secret", http.StatusOK},
@@ -280,22 +285,6 @@ func TestDemoRefusesTokenlessPanelAccessChange(t *testing.T) {
 	}
 	if got := demo.Config().API.TokenFile; got != "/opt/etc/keenproxy/token" {
 		t.Fatalf("demo token file changed to %q", got)
-	}
-}
-
-func TestLoginSetsCookie(t *testing.T) {
-	s, _ := newServer()
-	w := do(t, s.Handler(), "POST", "/api/login", `{"token":"secret"}`, "", lan)
-	if w.Code != http.StatusOK || !strings.Contains(w.Header().Get("Set-Cookie"), "keenproxy_token=secret") {
-		t.Fatalf("login: %d %q", w.Code, w.Header().Get("Set-Cookie"))
-	}
-	r := httptest.NewRequest("GET", "/api/devices", nil)
-	r.RemoteAddr = lan
-	r.AddCookie(&http.Cookie{Name: cookieName, Value: "secret"})
-	rec := httptest.NewRecorder()
-	s.Handler().ServeHTTP(rec, r)
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "aa:bb:cc:dd:ee:ff") {
-		t.Errorf("using cookie: %d %s", rec.Code, rec.Body)
 	}
 }
 

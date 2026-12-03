@@ -53,6 +53,35 @@ func TestParseValid(t *testing.T) {
 	}
 }
 
+func TestFailoverProbeURLPort(t *testing.T) {
+	for _, tt := range []struct {
+		addr string
+		port uint16
+	}{
+		{"http://example.test", 80},
+		{"https://example.test", 443},
+		{"https://[2001:db8::1]:65535", 65535},
+		{"http://example.test:1", 1},
+		{"http://example.test:0", 0},
+		{"http://example.test:", 80},
+		{"http://example.test:65536", 0},
+		{"http://example.test:invalid", 0},
+	} {
+		t.Run(tt.addr, func(t *testing.T) {
+			const secret = "demo-query-token"
+			raw := tt.addr + "/probe?token=" + secret
+			_, got, err := ParseProbeURL(raw)
+			if got != tt.port || (err == nil) != (tt.port != 0) {
+				t.Fatalf("probe port = %d, error = %v; want port %d", got, err, tt.port)
+			}
+			_, err = Parse([]byte(validYAML + "\nfailover:\n  url: " + fmt.Sprintf("%q", raw)))
+			if (err == nil) != (tt.port != 0) || err != nil && strings.Contains(err.Error(), secret) {
+				t.Fatalf("configuration validation returned %v", err)
+			}
+		})
+	}
+}
+
 func TestLANRejectsInvalidIngressBeforeCompilation(t *testing.T) {
 	for _, tc := range []struct{ config, field string }{
 		{`lan: {interface: "br0,br1"}`, "lan.interface"},

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"log/slog"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
+	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
@@ -98,6 +101,7 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	runner.jumps[staleDNS], runner.jumps[staleTCP], runner.jumps[staleUDP], runner.jumps[otherJump] = true, true, true, true
 	runner.chains[staleChain], runner.chains[otherChain] = true, true
 	d := newMemoryDaemon(t, path, runner)
+	d.log = slog.New(journal.NewHandler(slog.NewTextHandler(io.Discard, nil), d.Journal(journal.System)))
 	blocked := make(chan bool, 1)
 	d.opt.OnStartupBlocked = func() {
 		blocked <- !runner.jumps[staleDNS] && !runner.jumps[staleTCP] && !runner.jumps[staleUDP] &&
@@ -141,7 +145,10 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 		}
 	}
 	assertInactive()
-	if _, err := d.PreviousConfig(); !errors.Is(err, os.ErrNotExist) {
+	if got := lastAudit(t, d, "Start keenProxy without interception"); !strings.Contains(got, readiness.Reason) {
+		t.Errorf("known TPROXY readiness reason lost: %q", got)
+	}
+	if _, err := d.PreviousConfig(); !errors.Is(err, configstore.ErrNoPrevious) {
 		t.Fatalf("startup unexpectedly wrote a backup: %v", err)
 	}
 	if err := d.Apply(ctx, d.Config()); err == nil || !strings.Contains(err.Error(), readiness.Reason) || runner.attempts != 0 {
@@ -163,9 +170,13 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	if runner.attempts != 1 || runner.inserted != 1 {
 		t.Fatalf("failed recovery did not exercise partial installation exactly once: attempts=%d inserts=%d", runner.attempts, runner.inserted)
 	}
-	if got := lastAudit(t, d, "Configuration apply failed"); !strings.Contains(got, "interception remains inactive") {
+	if got := lastAudit(t, d, "Configuration apply failed"); !strings.Contains(got, "interception remains inactive") || !strings.Contains(got, "could not insert firewall jump") {
 		t.Errorf("failed recovery audit: %s", got)
 	}
+	if page := d.Journal(journal.System).Find(journal.Query{Text: "interception remains inactive reason=interception rules"}, nil); len(page.Entries) == 0 {
+		t.Error("system log did not record the inactive recovery state")
+	}
+	assertPrivateConfigLogs(t, d, "jump insertion failed")
 	if current, err := os.ReadFile(path); err != nil || !bytes.Equal(current, original) {
 		t.Fatalf("failed recovery modified persisted config: %v", err)
 	}
@@ -416,5 +427,93 @@ func TestSuccessfulSavedRetryPreservesConfigurationFiles(t *testing.T) {
 		if got, err := os.ReadFile(name); err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("saved retry changed %q: %v", name, err)
 		}
+	}
+}
+
+func TestAmbiguousRecoveryActivationBlocksSavedRetry(t *testing.T) {
+	holdMemoryLimit(t)
+	cfg := quietConfig(t)
+	cfg.Intercept.Mode = model.InterceptRedirect
+	cfg.LAN.Interface = "lan-before"
+	path := writeSavedConfig(t, cfg)
+	runner := &recoveryFirewall{jumps: make(map[[3]string]bool), chains: make(map[[2]string]bool)}
+	d := newMemoryDaemon(t, path, runner)
+	t.Cleanup(d.shutdown)
+	// Seed the state a management-only startup retains: A is live and the
+	// first activation is still blocked.
+	cfg.Revision = d.nextRevisionLocked()
+	d.cfg = cfg
+	d.live.Store(cfg)
+	activated := make(chan struct{})
+	d.startupBlocked = activated
+
+	// The recovery Apply publishes B by rename and then reports an unconfirmed
+	// directory sync, so memory is rolled back to A while disk holds B.
+	save := d.saveConfig
+	d.saveConfig = func(p string, candidate *model.Config) error {
+		if err := configstore.Save(p, candidate); err != nil {
+			return err
+		}
+		return configstore.ErrDurabilityUncertain
+	}
+	draft := cfg.Clone()
+	draft.LAN.Interface = "lan-after"
+	if err := d.Apply(t.Context(), draft); !errors.Is(err, configstore.ErrDurabilityUncertain) {
+		t.Fatalf("ambiguous recovery apply: %v", err)
+	}
+	d.saveConfig = save
+	if got := d.Config().LAN.Interface; got != "lan-before" {
+		t.Fatalf("failed recovery did not retain A: %q", got)
+	}
+	if got, err := configstore.Load(path); err != nil || got.LAN.Interface != "lan-after" {
+		t.Fatalf("published root B not visible: %#v, %v", got, err)
+	}
+	if !d.TProxyReadiness(t.Context()).StartupBlocked || !d.Status(t.Context()).SaveDurabilityUncertain {
+		t.Fatal("ambiguous save did not retain blocked and unconfirmed state")
+	}
+
+	// Background confirmation observes the durable B and clears uncertainty,
+	// but A is still retained in memory and must not be retried.
+	d.mu.Lock()
+	err := d.confirmConfigStorageLocked()
+	d.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Status(t.Context()).SaveDurabilityUncertain {
+		t.Fatal("confirmation did not clear the durability warning")
+	}
+	attempts := runner.attempts
+	if err := d.RetrySavedTProxy(t.Context()); !errors.Is(err, errRecoveryConfigStale) {
+		t.Fatalf("saved retry after ambiguous recovery: %v", err)
+	}
+	if runner.attempts != attempts || !d.TProxyReadiness(t.Context()).StartupBlocked {
+		t.Fatal("saved retry activated the stale configuration")
+	}
+	select {
+	case <-activated:
+		t.Fatal("stale retry released startup")
+	default:
+	}
+	if got := d.Config().LAN.Interface; got != "lan-before" {
+		t.Fatalf("retry changed the retained configuration: %q", got)
+	}
+	if got, err := configstore.Load(path); err != nil || got.LAN.Interface != "lan-after" {
+		t.Fatalf("retry changed the durable root: %#v, %v", got, err)
+	}
+
+	// Only an explicit Apply re-establishes a configuration whose save and
+	// retained snapshot agree.
+	if err := d.Apply(t.Context(), d.Config()); err != nil {
+		t.Fatalf("explicit recovery: %v", err)
+	}
+	if status := d.Status(t.Context()); !status.Firewall || status.SavePending || status.SaveDurabilityUncertain || d.TProxyReadiness(t.Context()).StartupBlocked {
+		t.Fatalf("explicit Apply did not recover: %+v", status)
+	}
+	if got, err := configstore.Load(path); err != nil || got.LAN.Interface != "lan-before" {
+		t.Fatalf("explicit Apply did not save A: %#v, %v", got, err)
+	}
+	if got, err := configstore.Previous(path); err != nil || got.LAN.Interface != "lan-after" {
+		t.Fatalf("explicit Apply did not retain B as previous: %#v, %v", got, err)
 	}
 }

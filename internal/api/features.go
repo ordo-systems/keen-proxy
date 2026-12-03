@@ -1,9 +1,8 @@
 package api
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"net/http"
 	"time"
 
@@ -120,8 +119,11 @@ func (s *Server) refreshFilters(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, d.FilterStatus())
 }
 
-// checkDNS validates draft DNS settings but requires referenced connection profiles to be applied.
+// checkDNS authorizes an unsaved DNS policy before it may issue a probe.
 func (s *Server) checkDNS(w http.ResponseWriter, r *http.Request) {
+	if !requireBrowserJSON(w, r) {
+		return
+	}
 	var c model.Config
 	if err := decodeJSONRequest(w, r, daemon.MaxConfigJSONBytes, &c); err != nil {
 		writeError(w, 400, err.Error())
@@ -132,6 +134,19 @@ func (s *Server) checkDNS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, err.Error())
 		return
 	}
+	ctx := r.Context()
+	hasToken := s.tokenOK(r)
+	if !hasToken {
+		ctx = daemon.RestrictPanelAccess(ctx)
+	}
+	var current *model.Config
+	if !hasToken || c.DNS.Route == "connection" {
+		current = s.D.Config()
+	}
+	if err := daemon.CheckDNSProbeAccess(ctx, current, &c); err != nil {
+		writeDNSCheckError(w, err)
+		return
+	}
 	d, ok := s.D.(interface {
 		CheckDNS(context.Context, *model.Config) (daemon.DNSCheck, error)
 	})
@@ -139,24 +154,20 @@ func (s *Server) checkDNS(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, daemon.DNSCheck{Demo: true, Route: "demo", Error: "Demo: network requests are disabled"})
 		return
 	}
-	// Connection profiles in a draft are not running yet. Avoid testing another
-	// live profile with the same id while presenting the draft as verified.
-	if c.DNS.Route == "connection" {
-		// Compare the API representation: raw profile numbers can be ints in a
-		// YAML-cloned applied config and float64 in a JSON request.
-		draft, draftErr := json.Marshal(c.Connections)
-		applied, appliedErr := json.Marshal(s.D.Config().Connections)
-		if draftErr != nil || appliedErr != nil || !bytes.Equal(draft, applied) {
-			writeError(w, 400, "Apply connection changes first")
-			return
-		}
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	result, err := d.CheckDNS(ctx, &c)
 	if err != nil {
-		writeError(w, 400, err.Error())
+		writeDNSCheckError(w, err)
 		return
 	}
 	writeJSON(w, 200, result)
+}
+
+func writeDNSCheckError(w http.ResponseWriter, err error) {
+	if errors.Is(err, daemon.ErrPanelAccess) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error(), "code": "panel_token_required"})
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
 }

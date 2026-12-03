@@ -14,11 +14,19 @@ apt-get -qq install -y --no-install-recommends ca-certificates curl wget iproute
     iputils-ping procps >/dev/null
 mkdir -p /opt/bin /opt/etc /opt/tmp /opt/var/lock
 feed=${KP_ENTWARE_FEED:-https://bin.entware.net/aarch64-k3.10}
-curl -fsSL "$feed/installer/opkg" -o /opt/bin/opkg
-curl -fsSL "$feed/installer/opkg.conf" | sed s,http://,https://, > /opt/etc/opkg.conf
+curl -fsSL --retry 3 --retry-max-time 45 --max-time 20 "$feed/installer/opkg" -o /opt/bin/opkg
+curl -fsSL --retry 3 --retry-max-time 45 --max-time 20 "$feed/installer/opkg.conf" -o /opt/tmp/opkg.conf
+sed s,http://,https://, /opt/tmp/opkg.conf > /opt/etc/opkg.conf
 chmod 755 /opt/bin/opkg
-/opt/bin/opkg update
-/opt/bin/opkg install entware-opt iptables
+# The feed's opkg invokes GNU Wget. Retry transient HTTP failures during
+# provisioning only; controller, firewall and traffic checks still run once.
+cat >/opt/tmp/entware.wgetrc <<'WGETRC'
+retry_on_http_error = 500,502,503,504
+tries = 3
+timeout = 20
+WGETRC
+WGETRC=/opt/tmp/entware.wgetrc /opt/bin/opkg update
+WGETRC=/opt/tmp/entware.wgetrc /opt/bin/opkg install entware-opt iptables
 test -x /opt/bin/sh
 test -x /opt/etc/init.d/rc.unslung
 /opt/sbin/iptables --version

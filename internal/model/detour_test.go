@@ -232,3 +232,128 @@ func TestDetourFanInAndCarrierListenPort(t *testing.T) {
 		t.Fatalf("fan-in through a disabled carrier with a listen port must validate: %v", err)
 	}
 }
+
+func testRouterCarrier() Connection {
+	return Connection{ID: "carrier", Type: ConnSingBox, Outbound: map[string]any{
+		"type": "direct", "bind_interface": "wg-router",
+	}}
+}
+
+func TestRouterCarrierRequiresExactStandaloneOutbound(t *testing.T) {
+	source := detourWGConnection("edge", "10.44.0.1:51820", "carrier")
+	if err := validateDetourPair(source, testRouterCarrier()); err != nil {
+		t.Fatalf("standalone interface with a private peer rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Connection)
+	}{
+		{"unbound", func(c *Connection) { delete(c.Outbound, "bind_interface") }},
+		{"blank", func(c *Connection) { c.Outbound["bind_interface"] = " " }},
+		{"non-string", func(c *Connection) { c.Outbound["bind_interface"] = 42 }},
+		{"truncated name", func(c *Connection) { c.Outbound["bind_interface"] = "wg-router12345678" }},
+		{"embedded NUL", func(c *Connection) { c.Outbound["bind_interface"] = "wg-router\x00another" }},
+		{"extra option", func(c *Connection) { c.Outbound["routing_mark"] = 42 }},
+		{"raw detour", func(c *Connection) { c.Outbound["detour"] = TargetDirect }},
+		{"endpoint", func(c *Connection) { c.Endpoint, c.Outbound = c.Outbound, nil }},
+		{"subscription", func(c *Connection) { c.Subscription = "feed" }},
+		{"nested", func(c *Connection) { c.Detour = "another" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			carrier := testRouterCarrier()
+			tc.change(&carrier)
+			if err := validateDetourPair(source, carrier); err == nil || !strings.Contains(err.Error(), ": detour:") {
+				t.Fatalf("expected a detour validation error, got %v", err)
+			}
+		})
+	}
+}
+
+func TestRouterCarrierRejectsUnboundPeerPaths(t *testing.T) {
+	for _, tc := range []struct {
+		name, address string
+	}{
+		{"hostname", "edge.example"},
+		{"IPv4 loopback", "127.0.0.1"},
+		{"IPv6 loopback", "::1"},
+		{"mapped loopback", "::ffff:127.0.0.1"},
+		{"multicast", "224.0.0.1"},
+		{"scoped address", "fe80::1%wg-router"},
+		{"unspecified", "::"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := detourTestRaw(map[string]any{"server": tc.address})
+			if err := validateDetourPair(source, testRouterCarrier()); err == nil || !strings.Contains(err.Error(), "non-virtual IP literal") {
+				t.Fatalf("server %q must be rejected, got %v", tc.address, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		source Connection
+		want   string
+	}{
+		{"WireGuard hostname", detourWGConnection("edge", "edge.example:443", "carrier"), "non-virtual IP literal"},
+		{"WireGuard port", detourWGConnection("edge", "203.0.113.10:0", "carrier"), "port from 1 to 65535"},
+		{"AmneziaWG hostname", detourAWGConnection("edge", "vpn.example", "carrier", ""), "non-virtual IP literal"},
+		{"raw endpoint", Connection{ID: "edge", Type: ConnSingBox, Detour: "carrier", Endpoint: map[string]any{"type": "wireguard"}}, "standalone"},
+		{"arbitrary outbound", detourTestRaw(map[string]any{"type": "selector"}), "standalone"},
+		{"bind interface", detourTestRaw(map[string]any{"bind_interface": "another"}), "bind_interface"},
+		{"source address", detourTestRaw(map[string]any{"inet6_bind_address": "2001:db8::1"}), "inet6_bind_address"},
+		{"existing detour", detourTestRaw(map[string]any{"detour": TargetDirect}), "conflicts with outbound.detour"},
+		{"multipath", detourTestRaw(map[string]any{"tcp_multi_path": true}), "tcp_multi_path"},
+		{"DNS resolver", detourTestRaw(map[string]any{"domain_resolver": "local"}), "domain_resolver"},
+		{"alternate server spelling", detourTestRaw(map[string]any{"\u017ferver": "127.0.0.1"}), "canonical name"},
+		{"TLS ECH", detourTestRaw(map[string]any{"tls": map[string]any{"ECH": map[string]any{"Enabled": true}}}), "enabled outbound.tls.ech"},
+		{"Hysteria2 discovery", detourTestRaw(map[string]any{"type": "hysteria2", "realm": map[string]any{}}), "realm"},
+		{"Shadowsocks plugin", detourTestRaw(map[string]any{"type": "shadowsocks", "plugin": "v2ray-plugin"}), "plugin"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A disabled carrier must not make an unsafe source valid for re-enabling.
+			carrier := testRouterCarrier()
+			carrier.Disabled = true
+			err := validateDetourPair(tc.source, carrier)
+			if err == nil || !strings.Contains(err.Error(), ": detour:") || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected detour error %q, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestRouterCarrierSOCKSPinsEveryDial(t *testing.T) {
+	carrier := testRouterCarrier()
+	link := Connection{ID: "socks", Type: ConnLink, Detour: carrier.ID, Link: "socks5://203.0.113.10:1080"}
+	if err := validateDetourPair(link, carrier); err == nil || !strings.Contains(err.Error(), "SOCKS5 requires udp_over_tcp") {
+		t.Fatalf("plain SOCKS5 link can negotiate its own UDP relay: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		fields map[string]any
+		valid  bool
+	}{
+		{"default SOCKS5", nil, false},
+		{"TCP capability alone", map[string]any{"network": "tcp"}, false},
+		{"disabled UoT", map[string]any{"udp_over_tcp": false}, false},
+		{"ambiguous UoT", map[string]any{"udp_over_tcp": map[string]any{"enabled": true, "Enabled": false}}, false},
+		{"SOCKS4", map[string]any{"version": "4"}, true},
+		{"SOCKS4a", map[string]any{"version": "4a"}, true},
+		{"SOCKS5 with UoT", map[string]any{"version": "5", "udp_over_tcp": true}, true},
+		{"default with versioned UoT", map[string]any{"udp_over_tcp": map[string]any{"enabled": true, "version": 2}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			source := Connection{ID: "socks", Type: ConnSingBox, Detour: carrier.ID, Outbound: map[string]any{
+				"type": "socks", "server": "203.0.113.10", "server_port": 1080,
+			}}
+			for field, value := range tc.fields {
+				source.Outbound[field] = value
+			}
+			err := validateDetourPair(source, carrier)
+			if tc.valid && err != nil {
+				t.Fatalf("pinned SOCKS transport rejected: %v", err)
+			}
+			if !tc.valid && (err == nil || !strings.Contains(err.Error(), "SOCKS5 requires udp_over_tcp")) {
+				t.Fatalf("native SOCKS5 relay must not be configurable: %v", err)
+			}
+		})
+	}
+}

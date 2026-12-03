@@ -69,6 +69,14 @@ If the carrying tunnel is disabled or fails, KeenProxy does not dial the inner s
 
 Before downgrading to a version that does not support your pair, clear **Connect through** and apply, or restore a compatible YAML backup. Check the resulting routes before opting into a direct connection.
 
+### Connect through a router interface
+
+First add the interface using **VPN on the router**. Then edit the client connection, select that router interface profile under **Connect through**, and **Save** and **Apply**. The rule still points to the client connection. KeenProxy opens the connection to its server through the selected system interface; it does not configure the interface or start a router VPN.
+
+The interface can carry standalone WireGuard, AmneziaWG, VLESS, VMess, Trojan, Shadowsocks without a plugin, Hysteria2 without Realm, TUIC, AnyTLS, and TrustTunnel. The protocol must be available in your build. SOCKS4/4a is supported; SOCKS5 must use UDP over TCP rather than a separate UDP relay. Subscription-managed profiles and raw outbounds with their own detour or socket binding cannot use this setting.
+
+Enter the server or peer as an IP address, not a hostname, to avoid resolving it over a different path. A TLS server name can still be a hostname. If the interface is disabled or unavailable, the client connection does not retry through the normal WAN. An explicit fallback on the client connection still applies. Use **Diagnostics** after applying to test the connection.
+
 ### AmneziaWG profiles (experimental) { #amneziawg-profiles }
 
 Import a single-peer AmneziaWG `.conf` file or paste its contents in the connection wizard. AWG fields select **AmneziaWG** automatically; you can also select the AmneziaWG protocol explicitly. The original profile stays in the shared draft and can be edited before **Apply**. Keep it private: it contains the tunnel's private key and may contain a preshared key.

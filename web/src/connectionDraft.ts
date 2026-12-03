@@ -323,13 +323,10 @@ function jsonProfiles(raw: string): Connection[] {
   if (!result.length) throw new Error('No importable connections')
   return result
 }
+const connectionLinkPattern = /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|anytls|socks5?|tt):\/\/(\S+)$/i
+
 function linkProfile(raw: string): Connection {
-  if (
-    !/^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|anytls|socks5?|tt):\/\/\S+$/i.test(
-      raw,
-    )
-  )
-    throw new Error('Invalid connection link')
+  if (!connectionLinkPattern.test(raw)) throw new Error('Invalid connection link')
   return { id: '', name: '', type: 'link', link: raw }
 }
 
@@ -367,6 +364,21 @@ const detourOutboundFields = {
 }
 const unsupportedDetourTLS = { spoof: true, spoof_method: true, kernel_tx: true, kernel_rx: true }
 
+// Keep the picker on the managed client kinds, not arbitrary sing-box profiles.
+const routerDetourProtocols = {
+  vless: true, vmess: true, trojan: true, shadowsocks: true, hysteria2: true,
+  tuic: true, anytls: true, socks: true, trusttunnel: true,
+}
+const conflictingRouterDialFields = {
+  bind_interface: true, inet4_bind_address: true, inet6_bind_address: true,
+  protect_path: true, routing_mark: true, netns: true, tcp_multi_path: true,
+  domain_resolver: true, domain_strategy: true, network_strategy: true,
+  network_type: true, fallback_network_type: true, fallback_delay: true,
+  realm: true, plugin: true, plugin_opts: true,
+}
+
+type DetourCarrierKind = 'native' | 'router'
+
 function validDetourTLS(tls: unknown): boolean {
   if (tls == null) return true
   if (!object(tls)) return false
@@ -382,15 +394,35 @@ function validDetourTLS(tls: unknown): boolean {
   return true
 }
 
-function literalIP(value: unknown): boolean {
+function literalIP(value: unknown): value is string {
   return typeof value === 'string' && !/\s/.test(value) && (ipv4(value) || ipv6(value))
 }
 
-function literalEndpointHost(host: string): boolean {
-  return literalIP(host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host)
+// Match the pinned dialer's virtual-address exception for router-bound peers.
+function routerPeerIP(value: unknown): boolean {
+  if (!literalIP(value)) return false
+  let first: number
+  if (value.includes(':')) {
+    const host = new URL(`http://[${value}]`).hostname.slice(1, -1)
+    if (!host.startsWith('::ffff:')) {
+      const firstGroup = Number.parseInt(host, 16) || 0
+      return host !== '::' && host !== '::1' && firstGroup < 0xff00
+    }
+    if (host === '::ffff:0:0') return false
+    first = Number.parseInt(host.slice(7), 16) >>> 8
+  } else {
+    if (value === '0.0.0.0') return false
+    first = Number(value.slice(0, value.indexOf('.')))
+  }
+  return first !== 127 && (first < 224 || first > 239)
 }
 
-function nativeTunnelIP(connection: Connection): boolean {
+function literalEndpointHost(host: string, kind: DetourCarrierKind = 'native'): boolean {
+  const address = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+  return kind === 'router' ? routerPeerIP(address) : literalIP(address)
+}
+
+function nativeTunnelIP(connection: Connection, kind: DetourCarrierKind = 'native'): boolean {
   const endpoint = connection.type === 'wireguard'
     ? connection.wireguard?.peer?.endpoint
     : connection.type === 'amneziawg'
@@ -401,30 +433,70 @@ function nativeTunnelIP(connection: Connection): boolean {
   if (!match) return false
   const [, host, port] = match as [string, string, string]
   if (connection.type === 'wireguard' && host.startsWith('[') && !ipv6(host.slice(1, -1))) return false
-  return literalEndpointHost(host) && Number(port) > 0 && Number(port) <= 65535
+  return literalEndpointHost(host, kind) && Number(port) > 0 && Number(port) <= 65535
 }
 
-export function detourSourceError(connection: Connection): string | undefined {
+// Check visible server addresses without interpreting client settings or changing the link.
+// TrustTunnel embeds its addresses in a binary envelope; the daemon validates that format.
+function routerDetourLink(link: string): boolean {
+  const bare = link.split('#', 1)[0]!
+  const match = connectionLinkPattern.exec(bare)
+  if (!match) return false
+  const scheme = match[1]!.toLowerCase()
+  const body = match[2]!
+  if (scheme === 'tt') return /^tt:\/\/\?[A-Za-z0-9_-]+=*$/.test(bare)
+  // SOCKS links enable native UDP, which can dial a server-supplied relay address.
+  if (scheme === 'socks' || scheme === 'socks5') return false
+  let authority = scheme === 'vmess' ? body : body.split(scheme === 'ss' ? '?' : /[/?]/, 1)[0]!
+  if (scheme === 'vmess' || (scheme === 'ss' && !authority.includes('@'))) {
+    try {
+      authority = atob(authority.replaceAll('-', '+').replaceAll('_', '/'))
+      if (scheme === 'vmess') return routerPeerIP(JSON.parse(authority)?.add)
+    } catch {
+      return false
+    }
+  }
+  const at = authority.lastIndexOf('@')
+  if (['vless', 'trojan', 'tuic', 'ss'].includes(scheme) && at <= 0) return false
+  const peer = /^(\[[^\]]+\]|[^:]+)(?::([\d,-]+))?$/.exec(authority.slice(at + 1))
+  if (!peer || !literalEndpointHost(peer[1]!, 'router')) return false
+  const port = peer[2]
+  if ((scheme === 'hysteria2' || scheme === 'hy2') && (!port || /[-,]/.test(port))) return true
+  return Number(port) > 0 && Number(port) <= 65535
+}
+
+export function detourSourceError(connection: Connection, kind: DetourCarrierKind = 'native'): string | undefined {
   if (connection.subscription) return DETOUR_SOURCE
   if (connection.type === 'wireguard' || connection.type === 'amneziawg') {
-    if (!nativeTunnelIP(connection)) return DETOUR_SOURCE
-    if (connection.type === 'amneziawg' &&
+    if (!nativeTunnelIP(connection, kind)) return DETOUR_SOURCE
+    if (kind === 'native' && connection.type === 'amneziawg' &&
         Number(connection.amneziawg?.match(/^[^\S\r\n]*ListenPort[^\S\r\n]*=[^\S\r\n]*(\d+)[^\S\r\n]*(?:#.*)?\r?$/im)?.[1] ?? 0) > 0) {
       return DETOUR_CONFIG
     }
     return
   }
-  if (connection.type === 'singbox' && !connection.endpoint && connection.outbound?.type === 'vless') {
+  const outbound = connection.outbound
+  if (connection.type === 'singbox' && !connection.endpoint && object(outbound) &&
+      (kind === 'router' ? typeof outbound.type === 'string' && Object.hasOwn(routerDetourProtocols, outbound.type) : outbound.type === 'vless')) {
+    const fields = Object.keys(outbound)
     // The engine's JSON decoder also accepts differently cased field names.
-    if (Object.keys(connection.outbound).some((key) => key.toLowerCase() === 'detour')) return DETOUR_RAW
-    if (!literalIP(connection.outbound.server)) return DETOUR_SOURCE
-    if (Object.keys(connection.outbound).some((key) => !Object.hasOwn(detourOutboundFields, key)) ||
-        !validDetourTLS(connection.outbound.tls)) return DETOUR_CONFIG
+    if (fields.some((key) => key.toLowerCase() === 'detour')) return DETOUR_RAW
+    if (!(kind === 'router' ? routerPeerIP(outbound.server) : literalIP(outbound.server))) return DETOUR_SOURCE
+    if (kind === 'router' && outbound.type === 'socks' && outbound.version !== '4' && outbound.version !== '4a') {
+      const uot = outbound.udp_over_tcp
+      if (uot !== true && !(object(uot) && uot.enabled === true &&
+        Object.keys(uot).every(key => key === 'enabled' || key === 'version'))) return DETOUR_CONFIG
+    }
+    if (!validDetourTLS(outbound.tls) || (kind === 'router'
+      ? fields.some((key) => /[^a-z0-9_]/.test(key) || Object.hasOwn(conflictingRouterDialFields, key))
+      : fields.some((key) => !Object.hasOwn(detourOutboundFields, key)))) return DETOUR_CONFIG
     return
   }
-  if (connection.type === 'link' && /^vless:\/\//i.test(connection.link?.trim() ?? '')) {
+  const link = connection.type === 'link' ? connection.link?.trim() ?? '' : ''
+  if (kind === 'router') return routerDetourLink(link) ? undefined : DETOUR_SOURCE
+  if (/^vless:\/\//i.test(link)) {
     try {
-      const endpoint = new URL(connection.link!.trim())
+      const endpoint = new URL(link)
       if (decodeURIComponent(endpoint.username) && Number(endpoint.port) > 0 && literalEndpointHost(endpoint.hostname)) return
     } catch {
       // A malformed link is not eligible for a typed detour.
@@ -433,15 +505,24 @@ export function detourSourceError(connection: Connection): string | undefined {
   return DETOUR_SOURCE
 }
 
-function isDetourCarrier(connection: Connection): boolean {
-  return !connection.subscription && !connection.detour &&
-    connection.id !== 'direct' && connection.id !== 'block' && nativeTunnelIP(connection)
+function detourCarrierKind(connection: Connection): DetourCarrierKind | undefined {
+  if (connection.subscription || connection.detour || connection.id === 'direct' || connection.id === 'block') return
+  const device = boundRouterInterface(connection)
+  // The kernel can truncate long or NUL-terminated SO_BINDTODEVICE names.
+  if (device && !device.includes('\0') && new TextEncoder().encode(device).length <= 15) return 'router'
+  if (nativeTunnelIP(connection)) return 'native'
 }
 
-// A disabled tunnel can be kept on a connection already using it, but not newly selected.
-export function detourChoices(connections: readonly Connection[], self: string, retained?: string): Connection[] {
+// Only compatible carriers are offered. A disabled one can be kept, but not newly selected.
+export function detourChoices(connections: readonly Connection[], self: string, retained?: string, source?: Connection): Connection[] {
   if (hasDetourDependents(connections, self)) return []
-  return connections.filter((c) => c.id !== self && (!c.disabled || c.id === retained) && isDetourCarrier(c))
+  const nativeEligible = !source || !detourSourceError(source, 'native')
+  const routerEligible = !source || !detourSourceError(source, 'router')
+  return connections.filter((c) => {
+    if (c.id === self || (c.disabled && c.id !== retained)) return false
+    const kind = detourCarrierKind(c)
+    return kind === 'native' ? nativeEligible : kind === 'router' && routerEligible
+  })
 }
 
 // Validate typed edges even when either profile is disabled.
@@ -450,9 +531,8 @@ export function connectionDetourError(connections: readonly Connection[], connec
   if (connection.detour === connection.id) return DETOUR_CARRIER
   const carrier = connections.find((c) => c.id === connection.detour)
   if (carrier?.detour || hasDetourDependents(connections, connection.id)) return DETOUR_CHAIN
-  const source = detourSourceError(connection)
-  if (source) return source
-  if (!carrier || !isDetourCarrier(carrier)) return DETOUR_CARRIER
+  const kind = carrier && detourCarrierKind(carrier)
+  return kind ? detourSourceError(connection, kind) : DETOUR_CARRIER
 }
 
 export function hasDetourDependents(connections: readonly Connection[], id: string): boolean {
@@ -502,10 +582,6 @@ export function editedConnection(
   next: Connection,
   detour = previous?.detour ?? next.detour,
 ): Connection {
-  if (detour) {
-    const error = detourSourceError(next)
-    if (error) throw new Error(error)
-  }
   if (!previous && detour === next.detour) return next
   const edited: Connection = { ...next }
   if (previous) {

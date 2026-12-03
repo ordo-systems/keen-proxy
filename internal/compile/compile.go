@@ -67,7 +67,10 @@ type Output struct {
 	Failover []FailoverChain
 	// Subscriptions describes subscription selectors the daemon manages.
 	Subscriptions []SubscriptionChain
-	Plan          netfilter.Plan
+	// BlockedRouterTransports indicates that runtime block outbounds replaced
+	// profiles whose actual transports must be checked before saving.
+	BlockedRouterTransports bool
+	Plan                    netfilter.Plan
 }
 
 // Client classes depend only on configuration. Address and membership updates
@@ -100,7 +103,7 @@ type excludedPolicy struct {
 // Compile builds runtime artifacts from a configuration that has passed Validate.
 func Compile(in Input) (Output, error) {
 	c := in.Config
-	conns, err := connections(c)
+	conns, err := connections(c, false)
 	if err != nil {
 		return Output{}, err
 	}
@@ -158,14 +161,15 @@ func Compile(in Input) (Output, error) {
 		sets[name] = raw
 	}
 	return Output{
-		SingBox:       sb,
-		RuleSets:      sets,
-		Countries:     geo.countries,
-		Categories:    geo.categories,
-		ServerHosts:   conns.hosts,
-		Failover:      chains,
-		Subscriptions: subChains,
-		Plan:          plan,
+		SingBox:                 sb,
+		RuleSets:                sets,
+		Countries:               geo.countries,
+		Categories:              geo.categories,
+		ServerHosts:             conns.hosts,
+		Failover:                chains,
+		Subscriptions:           subChains,
+		BlockedRouterTransports: conns.blockedRouterTransports,
+		Plan:                    plan,
 	}, nil
 }
 

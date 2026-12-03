@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 
+	N "github.com/sagernet/sing/common/network"
 	"gopkg.in/yaml.v3"
 
 	"github.com/ordo-systems/keen-proxy/internal/awg"
@@ -330,10 +331,9 @@ type Connection struct {
 	Outbound    map[string]any `yaml:"outbound,omitempty" json:"outbound,omitempty"`
 	Endpoint    map[string]any `yaml:"endpoint,omitempty" json:"endpoint,omitempty"`
 	TrustTunnel *TrustTunnel   `yaml:"trusttunnel,omitempty" json:"trusttunnel,omitempty"`
-	// Detour names a standalone native WireGuard or AmneziaWG connection that
-	// carries the dial to this connection's peer. Only one typed edge is allowed
-	// per path: the carrier must not have a detour of its own. Fallback is
-	// separate and never redirects this dial when the carrier is disabled or down.
+	// Detour names the standalone native tunnel or router interface that carries
+	// the dial to this connection's peer. Only one typed edge is allowed per
+	// path. The carrier's fallback does not redirect that dial.
 	Detour string `yaml:"detour,omitempty" json:"detour,omitempty"`
 	// Fallback names another connection or direct. After Failover.DownAfter of
 	// failure, traffic follows this chain to the next available member.
@@ -342,6 +342,22 @@ type Connection struct {
 	// Refresh replaces only connections owned by that subscription; members
 	// cannot carry their own fallback.
 	Subscription string `yaml:"subscription,omitempty" json:"subscription,omitempty"`
+}
+
+// RouterCarrierInterface identifies the exact standalone direct profile that
+// can provide a socket binding. Unlike native carriers it is not a dialer
+// dependency. Disabled profiles still describe a carrier, but cannot carry dials.
+func (cn *Connection) RouterCarrierInterface() string {
+	if cn == nil || cn.Type != ConnSingBox || cn.Endpoint != nil || cn.Detour != "" || cn.Subscription != "" ||
+		len(cn.Outbound) != 2 || cn.Outbound["type"] != "direct" {
+		return ""
+	}
+	name, _ := cn.Outbound["bind_interface"].(string)
+	// Linux SO_BINDTODEVICE can truncate long or NUL-terminated names.
+	if len(name) > 15 || strings.TrimSpace(name) == "" || strings.IndexByte(name, 0) >= 0 {
+		return ""
+	}
+	return name
 }
 
 // Chain returns a connection and its fallbacks in priority order, or just the
@@ -642,7 +658,9 @@ func (c *Config) Validate() error {
 	c.validateSubscriptions(add, conns)
 	for i := range c.Connections {
 		cn := &c.Connections[i]
-		validateConnection(cn, detourTargets[cn.ID], add)
+		carrier := conns[cn.Detour]
+		routerCarrier := cn.Detour != "" && carrier.RouterCarrierInterface() != ""
+		validateConnection(cn, detourTargets[cn.ID], routerCarrier, add)
 		where := fmt.Sprintf("connections[%d] %q", i, cn.ID)
 		if cn.Fallback != "" || cn.Disabled || c.FeedDisabled(cn.Subscription) {
 			if tag := "failover-" + cn.ID; conns[tag] != nil {
@@ -650,21 +668,21 @@ func (c *Config) Validate() error {
 			}
 		}
 		if cn.Detour != "" {
-			switch carrier := conns[cn.Detour]; {
+			switch {
 			case cn.Detour == cn.ID:
 				add("%s: detour: cannot target the connection itself", where)
 			case cn.Detour == TargetDirect || cn.Detour == TargetBlock:
-				add("%s: detour: cannot target %q; use a standalone WireGuard or AmneziaWG connection", where, cn.Detour)
+				add("%s: detour: cannot target %q; use a standalone WireGuard, AmneziaWG, or router-interface connection", where, cn.Detour)
 			case carrier == nil:
 				add("%s: detour: unknown connection %q", where, cn.Detour)
 			case carrier.Subscription != "":
-				add("%s: detour: %q must be a standalone WireGuard or AmneziaWG connection", where, cn.Detour)
+				add("%s: detour: %q must be a standalone WireGuard or AmneziaWG connection or a standalone router-interface connection", where, cn.Detour)
 			case carrier.Detour != "":
 				// One typed edge per path. Checked even while the carrier is
 				// disabled, so enabling it cannot silently create A via B via C.
 				add("%s: detour: %q must not have a detour of its own; only one typed detour per path is supported", where, cn.Detour)
-			case carrier.Type != ConnWireGuard && carrier.Type != ConnAmneziaWG:
-				add("%s: detour: %q must be a standalone WireGuard or AmneziaWG connection", where, cn.Detour)
+			case carrier.Type != ConnWireGuard && carrier.Type != ConnAmneziaWG && !routerCarrier:
+				add("%s: detour: %q must be a standalone WireGuard or AmneziaWG connection or a standalone router-interface connection", where, cn.Detour)
 			}
 		}
 		switch {
@@ -819,7 +837,7 @@ func validateMode(where string, m Mode, allowInherit bool, add func(string, ...a
 }
 
 // validateConnection checks that the selected protocol has exactly one valid description.
-func validateConnection(cn *Connection, detourTarget bool, add func(string, ...any)) {
+func validateConnection(cn *Connection, detourTarget, routerCarrier bool, add func(string, ...any)) {
 	where := fmt.Sprintf("connection %q", cn.ID)
 	set := 0
 	for _, has := range []bool{cn.WireGuard != nil, cn.AmneziaWG != "", cn.Link != "", cn.Outbound != nil, cn.Endpoint != nil, cn.TrustTunnel != nil} {
@@ -877,7 +895,7 @@ func validateConnection(cn *Connection, detourTarget bool, add func(string, ...a
 		add("%s: unknown type %q (wireguard, amneziawg, link, singbox)", where, cn.Type)
 	}
 	if cn.Detour != "" {
-		validateDetourSource(cn, outbound, awgEndpoint, add)
+		validateDetourSource(cn, outbound, awgEndpoint, routerCarrier, add)
 	} else if detourTarget {
 		validateDetourCarrier(cn, awgEndpoint, add)
 	}
@@ -888,57 +906,69 @@ func validateConnection(cn *Connection, detourTarget bool, add func(string, ...a
 // original link/raw restriction set.
 const detourSourceKinds = "only standalone WireGuard, AmneziaWG, VLESS links or raw VLESS outbounds are supported"
 
-// validateDetourSource accepts the supported typed pairs: a standalone native
-// WireGuard, native AmneziaWG, or VLESS link/raw outbound carried by a
-// standalone native WireGuard or AmneziaWG tunnel. The source peer is dialed
-// inside the carrier, so it must be a literal IP address. A detoured AmneziaWG
-// endpoint must not listen: sing-box rejects detour with a fixed ListenPort.
-// Raw VLESS restrictions keep the legacy AmneziaWG-only contract unchanged.
-func validateDetourSource(cn *Connection, outbound map[string]any, awgEndpoint map[string]any, add func(string, ...any)) {
+// validateDetourSource checks that the peer dial stays on the selected carrier.
+// The core permits a fixed AmneziaWG ListenPort with interface binding, but
+// rejects it when a native carrier owns the dial.
+func validateDetourSource(cn *Connection, outbound map[string]any, awgEndpoint map[string]any, routerCarrier bool, add func(string, ...any)) {
 	where := fmt.Sprintf("connection %q", cn.ID)
+	sourceKinds, literal := detourSourceKinds, "an IP literal"
+	if routerCarrier {
+		sourceKinds = "use a standalone WireGuard or AmneziaWG connection, or a supported client link or outbound"
+		literal = "a non-virtual IP literal"
+	}
 	if cn.Subscription != "" {
-		add("%s: detour: %s", where, detourSourceKinds)
+		add("%s: detour: %s", where, sourceKinds)
 		return
 	}
 	switch cn.Type {
 	case ConnWireGuard:
-		if cn.WireGuard != nil && !validDetourWGEndpoint(cn.WireGuard.Peer.Endpoint) {
-			add("%s: detour: WireGuard peer Endpoint must be an IP literal with a port from 1 to 65535", where)
+		if cn.WireGuard != nil && !validDetourWGEndpoint(cn.WireGuard.Peer.Endpoint, routerCarrier) {
+			add("%s: detour: WireGuard peer Endpoint must be %s with a port from 1 to 65535", where, literal)
 		}
 	case ConnAmneziaWG:
 		peer := awgPeer(awgEndpoint)
 		if peer == nil {
 			return // the profile parser already reported the failure
 		}
-		if !detourIP(peer["address"]) {
-			add("%s: detour: AmneziaWG peer Endpoint must be an IP literal", where)
+		if !detourIP(peer["address"], routerCarrier) {
+			add("%s: detour: AmneziaWG peer Endpoint must be %s", where, literal)
 		}
-		if port, _ := awgEndpoint["listen_port"].(uint64); port != 0 {
+		if port, _ := awgEndpoint["listen_port"].(uint64); !routerCarrier && port != 0 {
 			add("%s: detour: AmneziaWG ListenPort must be zero for a detoured tunnel", where)
 		}
 	case ConnLink, ConnSingBox:
-		if outbound["type"] != "vless" {
-			add("%s: detour: %s", where, detourSourceKinds)
-			return
+		if routerCarrier {
+			switch outbound["type"] {
+			case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks", "trusttunnel":
+				validateRouterCarrierOutbound(where, outbound, add)
+			default:
+				add("%s: detour: %s", where, sourceKinds)
+				return
+			}
+		} else {
+			if outbound["type"] != "vless" {
+				add("%s: detour: %s", where, sourceKinds)
+				return
+			}
+			validateDetourOutbound(where, outbound, add)
 		}
-		validateDetourOutbound(where, outbound, add)
+		validateDetourTLS(where, outbound["tls"], add)
 	default:
-		add("%s: detour: %s", where, detourSourceKinds)
+		add("%s: detour: %s", where, sourceKinds)
 	}
 }
 
-// validateDetourCarrier requires a real native WireGuard or AmneziaWG endpoint
-// with a literal peer. Validate rejects every other carrier type and any
-// carrier that already uses a detour, including disabled ones.
+// validateDetourCarrier requires literal peers on native carriers; a router
+// interface carrier has no peer of its own.
 func validateDetourCarrier(cn *Connection, awgEndpoint map[string]any, add func(string, ...any)) {
 	where := fmt.Sprintf("connection %q", cn.ID)
 	switch cn.Type {
 	case ConnWireGuard:
-		if cn.WireGuard != nil && !validDetourWGEndpoint(cn.WireGuard.Peer.Endpoint) {
+		if cn.WireGuard != nil && !validDetourWGEndpoint(cn.WireGuard.Peer.Endpoint, false) {
 			add("%s: detour: carrier peer Endpoint must be an IP literal with a port from 1 to 65535", where)
 		}
 	case ConnAmneziaWG:
-		if peer := awgPeer(awgEndpoint); peer != nil && !detourIP(peer["address"]) {
+		if peer := awgPeer(awgEndpoint); peer != nil && !detourIP(peer["address"], false) {
 			add("%s: detour: carrier peer Endpoint must be an IP literal", where)
 		}
 	}
@@ -953,19 +983,32 @@ func awgPeer(endpoint map[string]any) map[string]any {
 	return peers[0]
 }
 
-func validDetourWGEndpoint(endpoint string) bool {
+func validDetourWGEndpoint(endpoint string, routerCarrier bool) bool {
 	peer, err := netip.ParseAddrPort(endpoint)
-	return err == nil && peer.Addr().Zone() == "" && peer.Port() != 0
+	return err == nil && peer.Port() != 0 && validDetourAddr(peer.Addr(), routerCarrier)
 }
 
-func detourIP(host any) bool {
+func detourIP(host any, routerCarrier bool) bool {
 	s, _ := host.(string)
-	addr, err := netip.ParseAddr(s)
-	return err == nil && addr.Zone() == ""
+	addr, _ := netip.ParseAddr(s)
+	return validDetourAddr(addr, routerCarrier)
+}
+
+func validDetourAddr(addr netip.Addr, routerCarrier bool) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	if routerCarrier {
+		// The pinned sing control code skips bind_interface on virtual
+		// addresses. Do not let a literal use that unbound path.
+		addr = addr.Unmap()
+		return !addr.IsUnspecified() && !N.IsVirtual(addr)
+	}
+	return true
 }
 
 func validateDetourOutbound(where string, outbound map[string]any, add func(string, ...any)) {
-	if !detourIP(outbound["server"]) {
+	if !detourIP(outbound["server"], false) {
 		add("%s: detour: VLESS server must be an IP literal", where)
 	}
 	// Only VLESS protocol fields apply when a native carrier owns the dial, not
@@ -982,8 +1025,64 @@ func validateDetourOutbound(where string, outbound map[string]any, add func(stri
 			}
 		}
 	}
-	tls, ok := outbound["tls"].(map[string]any)
-	if !ok && outbound["tls"] != nil {
+}
+
+func validateRouterCarrierOutbound(where string, outbound map[string]any, add func(string, ...any)) {
+	if !detourIP(outbound["server"], true) {
+		add("%s: detour: server must be a non-virtual IP literal", where)
+	}
+	if outbound["type"] == "socks" && !routerCarrierSOCKS(outbound) {
+		add("%s: detour: SOCKS5 requires udp_over_tcp with a router interface carrier", where)
+	}
+	for field := range outbound {
+		// The core folds JSON field names. Disallow aliases that could change
+		// the validated server or sneak in a conflicting dialer option.
+		if strings.IndexFunc(field, func(r rune) bool {
+			return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_')
+		}) >= 0 {
+			add("%s: detour: outbound field %q must use its canonical name", where, field)
+			continue
+		}
+		switch field {
+		case "detour":
+			add("%s: detour: conflicts with outbound.detour", where)
+		case "bind_interface", "inet4_bind_address", "inet6_bind_address",
+			"protect_path", "routing_mark", "netns", "tcp_multi_path",
+			"domain_resolver", "domain_strategy", "network_strategy", "network_type",
+			"fallback_network_type", "fallback_delay",
+			"realm", "plugin", "plugin_opts":
+			add("%s: detour: outbound field %q is not supported with a router interface carrier", where, field)
+		}
+	}
+}
+
+// SOCKS4 cannot open a UDP relay. SOCKS5 must use UoT so it cannot dial a
+// server-selected relay address where the core could skip the interface bind.
+// The network field is only advertised capability; a detour can still dial UDP.
+func routerCarrierSOCKS(outbound map[string]any) bool {
+	if version := outbound["version"]; version == "4" || version == "4a" {
+		return true
+	}
+	switch uot := outbound["udp_over_tcp"].(type) {
+	case bool:
+		return uot
+	case map[string]any:
+		if uot["enabled"] != true {
+			return false
+		}
+		for field := range uot {
+			if field != "enabled" && strings.EqualFold(field, "enabled") {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func validateDetourTLS(where string, value any, add func(string, ...any)) {
+	tls, ok := value.(map[string]any)
+	if !ok && value != nil {
 		add("%s: detour: outbound.tls must be an object", where)
 	}
 	for field, value := range tls {

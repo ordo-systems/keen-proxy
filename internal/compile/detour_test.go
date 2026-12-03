@@ -424,3 +424,120 @@ func TestDetourLeavesRawEndpointReference(t *testing.T) {
 		t.Fatalf("raw endpoint host metadata lost: %v", out.ServerHosts)
 	}
 }
+
+func TestRouterCarrierBindsSourceTransportOrBlocksIt(t *testing.T) {
+	const iface, peer = "wg-router", "203.0.113.10"
+	for _, tc := range []struct {
+		name     string
+		disabled bool
+	}{{"enabled", false}, {"disabled", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			carrier := model.Connection{
+				ID: "carrier", Type: model.ConnSingBox, Disabled: tc.disabled, Fallback: model.TargetDirect,
+				Outbound: obj{"type": "direct", "bind_interface": iface},
+			}
+			trojan := model.Connection{
+				ID: "edge-trojan", Type: model.ConnSingBox, Detour: carrier.ID, Fallback: model.TargetDirect,
+				Outbound: obj{"type": "trojan", "server": peer, "server_port": 443, "password": "test-password",
+					"connect_timeout": "3s", "tls": obj{"enabled": true, "server_name": "edge.example"}},
+			}
+			socks := model.Connection{
+				ID: "edge-socks", Type: model.ConnSingBox, Detour: carrier.ID,
+				Outbound: obj{"type": "socks", "server": peer, "server_port": 1080, "udp_over_tcp": true},
+			}
+			awg := detourAmneziaWG("edge-awg", peer, carrier.ID)
+			awg.AmneziaWG = strings.Replace(awg.AmneziaWG, "[Peer]", "ListenPort = 51820\n[Peer]", 1)
+			relay := detourVLESSRaw("raw-relay", "203.0.113.11", "")
+			relay.Outbound["detour"] = "edge-wg"
+			cfg, out, doc := compileDetour(t,
+				detourWireGuard("edge-wg", peer+":51820", carrier.ID),
+				awg,
+				detourVLESSLink("edge-link", peer, carrier.ID),
+				socks, trojan, relay, carrier,
+			)
+			for i, typ := range []string{"wireguard", "wireguard", "vless", "socks", "trojan"} {
+				cn := cfg.Connections[i]
+				if out.ServerHosts[cn.ID] != peer {
+					t.Fatalf("%s: lost server metadata: %v", cn.ID, out.ServerHosts)
+				}
+				if tc.disabled {
+					o := outboundByTag(t, doc, cn.ID)
+					if o["type"] != "block" || len(o) != 2 || hasEndpoint(doc, cn.ID) {
+						t.Fatalf("%s: disabled carrier started source transport: %v", cn.ID, o)
+					}
+					continue
+				}
+				var transport obj
+				if typ == "wireguard" {
+					transport = endpointByTag(t, doc, cn.ID)
+				} else {
+					transport = outboundByTag(t, doc, cn.ID)
+				}
+				if transport["type"] != typ || transport["bind_interface"] != iface || transport["detour"] != nil {
+					t.Fatalf("%s: source is not bound to the exact router interface: %v", cn.ID, transport)
+				}
+			}
+			if hasBypass(out, peer) {
+				t.Fatalf("nested peer got a WAN interception exemption: %v", out.Plan.Bypass)
+			}
+			gotCarrier := outboundByTag(t, doc, carrier.ID)
+			if tc.disabled {
+				if gotCarrier["type"] != "selector" || !slices.Equal(gotCarrier["outbounds"].([]any), []any{"failover-carrier"}) {
+					t.Fatalf("disabled carrier lost its independent fallback relay: %v", gotCarrier)
+				}
+			} else {
+				if gotCarrier["type"] != "direct" || gotCarrier["bind_interface"] != iface {
+					t.Fatalf("standalone carrier transport changed: %v", gotCarrier)
+				}
+				raw := outboundByTag(t, doc, trojan.ID)
+				if raw["connect_timeout"] != "3s" || raw["tls"].(obj)["server_name"] != "edge.example" {
+					t.Fatalf("raw transport options or SNI changed: %v", raw)
+				}
+				if got := endpointByTag(t, doc, awg.ID); got["listen_port"] != float64(51820) {
+					t.Fatalf("AmneziaWG listener lost its bound port: %v", got)
+				}
+				if got := outboundByTag(t, doc, socks.ID); got["udp_over_tcp"] != true {
+					t.Fatalf("SOCKS transport lost UDP-over-TCP: %v", got)
+				}
+			}
+			if o := outboundByTag(t, doc, relay.ID); o["detour"] != "edge-wg" || o["bind_interface"] != nil {
+				t.Fatalf("legacy raw reference changed: %v", o)
+			}
+			if chain := outboundByTag(t, doc, "failover-"+trojan.ID); !slices.Equal(chain["outbounds"].([]any), []any{trojan.ID, model.TargetDirect}) {
+				t.Fatalf("source's explicit fallback changed: %v", chain)
+			}
+			if trojan.Outbound["bind_interface"] != nil || trojan.Outbound["detour"] != nil {
+				t.Fatalf("compile mutated the source profile: %v", trojan.Outbound)
+			}
+			raw, err := ConnectionValidationConfig(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := engine.Validate(t.Context(), raw); err != nil {
+				t.Fatalf("engine rejected router carrier graph: %v", err)
+			}
+		})
+	}
+}
+
+func TestDisabledRouterCarrierDoesNotHideInvalidTransport(t *testing.T) {
+	child := model.Connection{
+		ID: "child", Type: model.ConnSingBox, Detour: "carrier",
+		Outbound: obj{"type": "anytls", "server": "203.0.113.10", "server_port": 443, "password": "test-password"},
+	}
+	carrier := model.Connection{
+		ID: "carrier", Type: model.ConnSingBox, Disabled: true,
+		Outbound: obj{"type": "direct", "bind_interface": "wg-router"},
+	}
+	cfg, _, doc := compileDetour(t, child, carrier)
+	if got := outboundByTag(t, doc, child.ID); got["type"] != "block" {
+		t.Fatalf("disabled carrier activated its dependent: %v", got)
+	}
+	raw, err := ConnectionValidationConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := engine.Validate(t.Context(), raw); err == nil || !strings.Contains(strings.ToLower(err.Error()), "tls") {
+		t.Fatalf("expected validation to reject AnyTLS without TLS, got %v", err)
+	}
+}

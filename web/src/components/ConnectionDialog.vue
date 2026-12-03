@@ -38,13 +38,17 @@ const routerInventory = ref<RouterInterface[] | null>(null)
 const canUseRouterDevice = computed(() => !configuredDevice.value ||
   canUseRouterVPN(routerInventory.value, routerDevice.value, configuredDevice.value, store.state.config?.lan))
 
-const canEditDetour = computed(() => {
-  if (configuredDevice.value || props.edit?.subscription) return false
+const detourSource = computed(() => {
+  if (configuredDevice.value || props.edit?.subscription) return
   try {
-    return !detourSourceError(build())
+    return build()
   } catch {
-    return false
+    // The form is not ready to offer a carrier.
   }
+})
+const canEditDetour = computed(() => {
+  const source = detourSource.value
+  return source !== undefined && (!detourSourceError(source) || !detourSourceError(source, 'router'))
 })
 const connections = computed(() => store.state.config?.connections ?? [])
 const detourBlocked = computed(() =>
@@ -54,11 +58,14 @@ const carrierName = computed(() => {
   return carrier?.name || detour.value
 })
 const detourOptions = computed(() => {
-  const options: SelectOption[] = canEditDetour.value
-    ? detourChoices(connections.value, props.edit?.id ?? id.value.trim(), props.edit?.detour)
+  const source = detourSource.value
+  const options: SelectOption[] = source
+    ? detourChoices(connections.value, props.edit?.id ?? source.id, props.edit?.detour, source)
       .filter((c) => c.id !== id.value.trim())
       .map((c) => {
-        const name = `${c.name || c.id} · ${protocolOf(c)}`
+        const device = boundRouterInterface(c)
+        const kind = device ? `${t('ui.routerConnection')} (${device})` : protocolOf(c)
+        const name = `${c.name || c.id} · ${kind}`
         return { value: c.id, label: c.disabled ? t('groups.disabledChoice', { name }) : name }
       })
     : []

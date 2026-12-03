@@ -9,7 +9,9 @@ import (
 // ConnectionValidationConfig contains the runtime connection graph and a local
 // resolver, without listeners, routing policies, rule-set files or services.
 func ConnectionValidationConfig(cfg *model.Config) ([]byte, error) {
-	profiles, err := connections(cfg)
+	// Validate the transport that will run when a router carrier is enabled,
+	// not the block outbound used while the carrier is disabled.
+	profiles, err := connections(cfg, true)
 	if err != nil {
 		return nil, err
 	}

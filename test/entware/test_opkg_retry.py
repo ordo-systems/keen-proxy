@@ -29,13 +29,24 @@ UNKNOWN_PACKAGE = textwrap.dedent('''\
     Collected errors:
      * opkg_install_cmd: Cannot install package missing.
 ''')
+# opkg reports a package absent from the index at NOTICE level, on stdout.
+MISSING_PACKAGE_NOTICE = "Unknown package 'iptables'.\n"
+DOWNLOAD_AND_MISSING_PACKAGE = DOWNLOAD_FAILURE + " * opkg_install_cmd: Cannot install package iptables.\n"
+# GNU Wget status 3 is a local file I/O error, not a network failure.
+LOCAL_WGET_FAILURE = textwrap.dedent('''\
+    Collected errors:
+     * opkg_download: Failed to download https://feed.invalid/zoneinfo-europe_2026e-1_x64-3.2.ipk, wget returned 3.
+     * opkg_install_pkg: Failed to download zoneinfo-europe. Perhaps you need to run 'opkg update'?
+     * opkg_install_cmd: Cannot install package entware-opt.
+''')
 
-# Each attempt reads its exit status and stderr from attempt-N files.
+# Each attempt reads its exit status, stdout and stderr from attempt-N files.
 FAKE_OPKG = textwrap.dedent('''\
     #!/bin/sh
     n=$(($(cat "$FAKE_DIR/count" 2>/dev/null || echo 0) + 1))
     echo "$n" >"$FAKE_DIR/count"
     echo "opkg attempt $n: $*"
+    cat "$FAKE_DIR/attempt-$n.out" 2>/dev/null || :
     cat "$FAKE_DIR/attempt-$n.err" >&2 2>/dev/null || :
     exit "$(cat "$FAKE_DIR/attempt-$n.status" 2>/dev/null || echo 0)"
 ''')
@@ -50,9 +61,16 @@ class OpkgRetryTest(unittest.TestCase):
         opkg.write_text(FAKE_OPKG)
         opkg.chmod(0o755)
 
-    def attempt(self, number: int, status: int, stderr: str = '') -> None:
+    def attempt(self, number: int, status: int, stderr: str = '', stdout: str = '') -> None:
         (self.dir / f'attempt-{number}.status').write_text(f'{status}\n')
         (self.dir / f'attempt-{number}.err').write_text(stderr)
+        (self.dir / f'attempt-{number}.out').write_text(stdout)
+
+    def assert_fatal_at_once(self, result: subprocess.CompletedProcess, status: int) -> None:
+        self.assertEqual(result.returncode, status)
+        self.assertEqual(self.attempts(), 1)
+        self.assertEqual(self.sleeps(), [])
+        self.assertNotIn('SCENARIO-STARTED', result.stdout)
 
     def provision(self, *args: str) -> subprocess.CompletedProcess:
         # Mirror topology.sh: set -eu, then the scenario only after opkg succeeds.
@@ -108,6 +126,19 @@ class OpkgRetryTest(unittest.TestCase):
         self.assertEqual(result.returncode, 255)
         self.assertEqual(self.attempts(), 1)
         self.assertNotIn('SCENARIO-STARTED', result.stdout)
+
+    def test_download_failure_with_missing_package_is_fatal_at_once(self) -> None:
+        self.attempt(1, 255, DOWNLOAD_AND_MISSING_PACKAGE, MISSING_PACKAGE_NOTICE)
+        self.attempt(2, 0)
+        result = self.provision('install', 'entware-opt', 'iptables')
+        self.assert_fatal_at_once(result, 255)
+        self.assertIn("Unknown package 'iptables'.", result.stdout)
+
+    def test_local_wget_failure_is_fatal_at_once(self) -> None:
+        self.attempt(1, 255, LOCAL_WGET_FAILURE)
+        self.attempt(2, 0)
+        result = self.provision('install', 'entware-opt')
+        self.assert_fatal_at_once(result, 255)
 
     def test_persistent_download_failure_stops_after_four_attempts(self) -> None:
         for number in range(1, 6):

@@ -5,13 +5,18 @@
 # opkg's own status. A rerun could otherwise find a broken package already
 # installed and report success.
 
-# Succeeds when the opkg stderr in $1 reports a failed download and nothing else.
+# Succeeds when the opkg stderr in $1 reports a failed network download and
+# nothing else, and the opkg stdout in $2 reports no package missing from the
+# index. Only GNU Wget statuses 4 (network failure) and 8 (server error
+# response) count as network failures; a local error such as status 3 (file
+# I/O) or a missing package cannot recover by rerunning against the same index.
 opkg_only_download_failed() {
     grep -q '^ \* opkg_download: Failed to download ' "$1" || return 1
+    ! grep -q '^Unknown package ' "$2" || return 1
     ! grep -v \
         -e '^$' \
         -e '^Collected errors:$' \
-        -e '^ \* opkg_download: Failed to download .*, wget returned [0-9][0-9]*\.$' \
+        -e '^ \* opkg_download: Failed to download .*, wget returned [48]\.$' \
         -e '^ \* opkg_download: Check your network settings and connectivity\.$' \
         -e "^ \\* opkg_install_pkg: Failed to download [^ ]*\\. Perhaps you need to run 'opkg update'?$" \
         -e '^ \* opkg_install_cmd: Cannot install package [^ ]*\.$' \
@@ -31,7 +36,7 @@ opkg_fetch() {
         cat "$tmp/opkg.out"
         cat "$tmp/opkg.err" >&2
         [ "$status" -eq 0 ] && return 0
-        if [ "$attempt" -ge 4 ] || ! opkg_only_download_failed "$tmp/opkg.err"; then
+        if [ "$attempt" -ge 4 ] || ! opkg_only_download_failed "$tmp/opkg.err" "$tmp/opkg.out"; then
             echo "opkg $* failed with status $status" >&2
             return "$status"
         fi

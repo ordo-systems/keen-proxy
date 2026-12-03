@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -12,16 +14,31 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
+// listenDNSPair binds UDP and TCP on one loopback port. The kernel allocates
+// ephemeral ports per transport, so a UDP port can already be taken on TCP;
+// such collisions are retried with a fresh UDP port.
+func listenDNSPair(t *testing.T) (net.PacketConn, net.Listener) {
+	t.Helper()
+	const attempts = 8
+	for attempt := 1; ; attempt++ {
+		pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("tcp4", pc.LocalAddr().String())
+		if err == nil {
+			return pc, ln
+		}
+		_ = pc.Close()
+		if attempt == attempts || !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatalf("bind DNS fixture on both transports: %v", err)
+		}
+	}
+}
+
 func TestScopedDNSDialPinsGenerationAcrossTCPFallback(t *testing.T) {
-	pc, err := net.ListenPacket("udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	pc, ln := listenDNSPair(t)
 	t.Cleanup(func() { _ = pc.Close() })
-	ln, err := net.Listen("tcp4", pc.LocalAddr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
 	t.Cleanup(func() { _ = ln.Close() })
 	handler := dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
 		r := new(dns.Msg).SetReply(q)

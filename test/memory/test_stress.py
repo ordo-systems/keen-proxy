@@ -916,7 +916,7 @@ class StressTests(unittest.TestCase):
             self.assertEqual(capture["api_stats"]["outbounds"][0]["active"], 31)
             self.assertNotIn("api_stats_error", capture)
 
-    def test_echo_timeout_marks_the_watch_interrupted_by_the_fixture(self):
+    def test_echo_timeouts_are_kept_as_observations_without_a_cause(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
             before = live_state(10.0)
@@ -940,9 +940,12 @@ class StressTests(unittest.TestCase):
             stress.capture_live_stall(fixture, stall, {"client": (Proc(code=1), state_path, directory / "stop")})
             capture = json.loads((directory / "live-stall.json").read_text())
             recovery = capture["recovery"]
+            # The client error was published before the unrelated timeout and
+            # read after it: keep both without claiming a cause.
             self.assertEqual(recovery["ended_by"], "client_error")
-            self.assertEqual(recovery["interrupted"], "echo server closed a blocked connection before the client failed")
-            self.assertEqual(recovery["interrupted_at"], closed)
+            self.assertNotIn("interrupted", recovery)
+            self.assertEqual(recovery["echo_timeouts_observed"], 1)
+            self.assertEqual(recovery["errors_published_at"], 10.3)
             self.assertEqual(recovery["errors"], final["errors"])
             self.assertEqual(capture["echo"]["timeouts"], [{"at": closed, "peer_port": 50000}])
             self.assertFalse(capture["client_before_signal"]["running"])
@@ -966,13 +969,13 @@ class StressTests(unittest.TestCase):
             def send_signal(self, _number):
                 self.returncode = 2
 
-        def run(go_processes, client_errors=None):
+        def run(go_processes, client_errors=()):
             with tempfile.TemporaryDirectory() as tmp:
                 directory = Path(tmp)
                 output = directory / "result.json"
                 client = Proc(steps=[1])
                 if client_errors is not None:
-                    scenario.save_json(directory / "state.json", dict(live_state(10.0), errors=client_errors))
+                    scenario.save_json(directory / "state.json", dict(live_state(10.0), live=0, errors=list(client_errors)))
                 fixture = type("F", (), {
                     "directory": directory, "client": "client", "router": "router", "wan": "wan",
                     "processes": [("stress", client)] + go_processes, "stats_samples": [],
@@ -991,10 +994,25 @@ class StressTests(unittest.TestCase):
                 self.assertEqual(report["stop_error"], "stress client failed: 1")
                 return report, json.loads((directory / "live-stall.json").read_text())
 
+        class ExitedBeforeSend(Proc):
+            def send_signal(self, _number):
+                pass  # Popen.send_signal is silent when the target already exited.
+
         report, capture = run([("keenproxy", Go(pid=45))])
         self.assertTrue(report["stop_after_diagnostic_shutdown"])
         self.assertIn("diagnostic_signal_at", capture)
         self.assertTrue(capture["client_before_signal"]["running"])
+
+        report, capture = run([("keenproxy", ExitedBeforeSend(pid=45)), ("sbserver", ExitedBeforeSend(pid=46))])
+        self.assertNotIn("stop_after_diagnostic_shutdown", report)
+        self.assertNotIn("diagnostic_signal_at", capture)
+        self.assertEqual(capture["goroutines"], {"keenproxy": "exited without the dump, status 0",
+                                                 "sbserver": "exited without the dump, status 0"})
+
+        report, capture = run([("keenproxy", Go(pid=45))], None)
+        self.assertNotIn("stop_after_diagnostic_shutdown", report)
+        self.assertIn("diagnostic_signal_at", capture)
+        self.assertIn("publication_error", capture["client_before_signal"])
 
         report, capture = run([("keenproxy", Go(pid=45, code=2))])
         self.assertNotIn("stop_after_diagnostic_shutdown", report)

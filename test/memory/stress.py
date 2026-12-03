@@ -37,6 +37,8 @@ READY_TIMEOUT = 20
 DRAIN_WAIT = 20
 STOP_TIMEOUT = 10
 STALL_WATCH_SECONDS = 10
+# The Go runtime exits with status 2 after writing goroutine stacks on SIGQUIT.
+GO_SIGQUIT_STATUS = 2
 KILL_TIMEOUT = 5
 CLIENT_DEADLINE = 90
 PAGE_BYTES = 65536
@@ -866,6 +868,10 @@ def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=t
         report["stalled_delta"] = verified[index] - report["stalled_verified"]
         report["others_delta"] = sum(value for position, value in enumerate(verified) if position != index) - others
         report["errors"] = state.get("errors")
+        if state.get("errors") and "errors_published_at" not in report:
+            # When the client published the failure, for comparison with
+            # echo timeouts. Polling time is not the failure time.
+            report["errors_published_at"] = state.get("published_at")
         if report["stalled_delta"] > 0:
             report["recovered"], report["ended_by"] = True, "recovered"
             break
@@ -884,22 +890,17 @@ def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=t
     return report
 
 
-def mark_interruption(recovery, echo):
-    """Tie an echo timeout to the watch outcome only when it can explain it.
+def note_echo_timeouts(recovery, echo):
+    """Count echo timeouts during the watch as observations, never as a cause.
 
-    The echo log covers every connection. A timeout is reported as the cause
-    only when the watch was cut short by a client error or exit after it;
-    otherwise it stays an observation without a causal claim.
+    The echo server sees sbserver's outbound connections, so a timeout cannot
+    be matched to a client stream through the tunnel. The raw events stay in
+    `echo.timeouts` for comparison with `errors_published_at`.
     """
     ended_at = recovery.get("ended_at")
     timeouts = [event for event in echo.get("timeouts") or []
                 if ended_at is not None and event["at"] <= ended_at]
-    if not timeouts:
-        return
-    if recovery.get("ended_by") in ("client_error", "client_stopped"):
-        recovery["interrupted"] = "echo server closed a blocked connection before the client failed"
-        recovery["interrupted_at"] = timeouts[0]["at"]
-    else:
+    if timeouts:
         recovery["echo_timeouts_observed"] = len(timeouts)
 
 
@@ -908,7 +909,10 @@ def dump_goroutines(fixture, labels=("keenproxy", "sbserver"), timeout=KILL_TIME
 
     Run only after a stall is captured: it ends both processes, so it must
     follow the live socket and recovery evidence. `sent` receives the
-    monotonic time of each delivered signal.
+    monotonic time of each delivered signal. A process that exits between the
+    liveness check and the send does not receive it, and Popen.send_signal
+    does not report that, so delivery is confirmed by the Go runtime's
+    SIGQUIT exit status instead.
     """
     report = {}
     processes = dict(getattr(fixture, "processes", []))
@@ -918,10 +922,14 @@ def dump_goroutines(fixture, labels=("keenproxy", "sbserver"), timeout=KILL_TIME
             report[label] = "not running"
             continue
         try:
+            signaled_at = time.monotonic()
             process.send_signal(signal.SIGQUIT)
-            if sent is not None:
-                sent.append(time.monotonic())
             process.wait(timeout=timeout)
+            if process.returncode != GO_SIGQUIT_STATUS:
+                report[label] = "exited without the dump, status " + str(process.returncode)
+                continue
+            if sent is not None:
+                sent.append(signaled_at)
             report[label] = "dumped to " + label + ".log, status " + str(process.returncode)
         except Exception as exc:
             report[label] = "dump failed: " + str(exc)
@@ -944,7 +952,7 @@ def capture_live_stall(fixture, stall, run_state=None):
         else:
             capture["recovery"] = watch_recovery(lambda: read_state(client[1]), stall.index, stall.publication)
         capture["echo"] = echo_interruptions(fixture, time.monotonic())
-        mark_interruption(capture["recovery"], capture["echo"])
+        note_echo_timeouts(capture["recovery"], capture["echo"])
         capture["tcp_after_watch"] = tcp_snapshots(fixture)
         try:
             # Query the endpoint directly: fixture.stats() rejects the run when
@@ -966,7 +974,10 @@ def capture_live_stall(fixture, stall, run_state=None):
             capture["diagnostic_signal_at"] = sent[0]
             # Only a client that was still healthy before the first delivered
             # signal can have a later error caused by the dump.
-            healthy = client_before["running"] and not (client_before.get("publication") or {}).get("errors")
+            # An unreadable publication means unknown health, not healthy.
+            publication = client_before.get("publication")
+            healthy = (client_before["running"] and type(publication) is dict
+                       and publication.get("errors") == [])
             if healthy and run_state is not None:
                 run_state["diagnostic_signal_at"] = sent[0]
     scenario.save_json(path, capture)

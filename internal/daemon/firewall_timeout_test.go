@@ -82,7 +82,7 @@ func TestStartupDetachPrecedesManagementOnly(t *testing.T) {
 		runner := &deadlineRunner{}
 		cfg := quietConfig(t)
 		d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
-		d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+		d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 			return netfilter.Topology{}, errors.New("route snapshot unavailable")
 		}
 		return d, runner

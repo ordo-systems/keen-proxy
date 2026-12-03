@@ -3,11 +3,15 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -40,7 +44,8 @@ func main() {
 	arpPath := flag.String("arp", "/proc/net/arp", "ARP table path")
 	ruleSetDir := flag.String("rule-sets", "/opt/var/lib/keenproxy/rule-sets", "derived rule-set directory")
 	watch := flag.Duration("watch", 30*time.Second, "watchdog interval for firewall and device discovery")
-	dryRun := flag.Bool("dry-run", false, "print derived engine/firewall settings without applying them")
+	dryRun := flag.Bool("dry-run", false, "print the firewall plan without applying it")
+	showSensitive := flag.Bool("show-sensitive", false, "include engine settings and rule sets in -dry-run output (may contain secrets)")
 	iptables := flag.String("iptables", "/opt/sbin/iptables", "Entware iptables executable")
 	restore := flag.String("iptables-restore", "/opt/sbin/iptables-restore", "Entware iptables-restore executable")
 	uiDemo := flag.Bool("ui-demo", false, "serve synthetic UI demo data without changing network state")
@@ -50,6 +55,11 @@ func main() {
 	autoloadUpdateGuard := flag.Bool("autoload-update-guard", false, "load the opted-in Keenetic forwarding guard module and exit")
 
 	flag.Parse()
+
+	if *showSensitive && !*dryRun {
+		fmt.Fprintln(os.Stderr, "-show-sensitive requires -dry-run")
+		os.Exit(1)
+	}
 
 	if *autoloadUpdateGuard && (*startupProtocol || *key || *showURL || *dryRun || *uiDemo) {
 		fmt.Fprintln(os.Stderr, "-autoload-update-guard cannot be combined with other operation modes")
@@ -73,7 +83,7 @@ func main() {
 	}
 
 	if *dryRun {
-		if err := printDryRun(*configPath, *arpPath, *ruleSetDir); err != nil {
+		if err := printDryRun(*configPath, *arpPath, *ruleSetDir, *showSensitive); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -109,7 +119,7 @@ func main() {
 
 	cfg, err := configstore.Load(*configPath)
 	if err != nil {
-		log.Error("configuration", "err", err)
+		log.Error("configuration", "stage", "load", "reason", configstore.DiagnosticReason(err))
 		os.Exit(1)
 	}
 	if *uiDemo {
@@ -170,7 +180,6 @@ func main() {
 		}
 	}()
 	if err := d.Run(ctx); err != nil {
-		log.Error("keenProxy stopped with an error", "err", err)
 		hook.Close()
 		os.Exit(1)
 	}
@@ -236,9 +245,22 @@ func writeStartupState(path, mode string) error {
 	return os.Rename(f.Name(), path)
 }
 
-// serveAPI serves management requests until cancellation, using startup bind
-// and token settings; it does not apply routing changes itself.
+// serveAPI serves management requests using the startup listener and credentials.
+// Load the key pair before binding so an unusable HTTPS panel is never ready.
 func serveAPI(ctx context.Context, cfg model.API, d api.Daemon, updates *update.Manager, log *slog.Logger, onListening func(context.Context)) error {
+	scheme := panelScheme(cfg)
+	var tlsConfig *tls.Config
+	if scheme == "https" {
+		cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			// Don't copy private file paths into the journal.
+			if pathErr, ok := err.(*os.PathError); ok {
+				err = pathErr.Err
+			}
+			return fmt.Errorf("load panel TLS key pair: %w", err)
+		}
+		tlsConfig = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
+	}
 	token, created, err := api.LoadToken(cfg.TokenFile)
 	if err != nil {
 		return fmt.Errorf("token: %w", err)
@@ -250,11 +272,13 @@ func serveAPI(ctx context.Context, cfg model.API, d api.Daemon, updates *update.
 		Addr:              cfg.Listen,
 		Handler:           (&api.Server{D: d, Token: token, UI: web.FS(), Log: log, Updates: updates}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig:         tlsConfig,
 	}
 	ln, err := net.Listen("tcp", srv.Addr)
 	if err != nil {
 		return err
 	}
+	defer ln.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -263,59 +287,95 @@ func serveAPI(ctx context.Context, cfg model.API, d api.Daemon, updates *update.
 		defer cancel()
 		srv.Shutdown(shutdownCtx)
 	}()
-	log.Info("web interface", "addr", "http://"+cfg.Listen)
+	log.Info("web interface", "addr", (&url.URL{Scheme: scheme, Host: ln.Addr().String()}).String())
 	if onListening != nil {
 		onListening(ctx)
 	}
-	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		return err
+	if tlsConfig != nil {
+		// ServeTLS uses the key pair already loaded into TLSConfig.
+		err = srv.ServeTLS(ln, "", "")
+	} else {
+		err = srv.Serve(ln)
 	}
-	return nil
+	if err == http.ErrServerClosed {
+		return nil
+	}
+	return err
 }
 
-// printDryRun renders derived settings without enabling interception; output may contain secrets.
-func printDryRun(configPath, arpPath, ruleSetDir string) error {
-	out, err := dryRunOutput(configPath, arpPath, ruleSetDir, netfilter.ReadTopology)
+// printDryRun compiles the candidate without enabling interception or publishing files.
+func printDryRun(configPath, arpPath, ruleSetDir string, showSensitive bool) error {
+	out, err := dryRunOutput(configPath, arpPath, ruleSetDir, showSensitive, netfilter.ReadConfigTopology)
 	if err != nil {
 		return err
 	}
-	fmt.Println("# sing-box")
-	fmt.Println(string(out.SingBox))
-	names := make([]string, 0, len(out.RuleSets))
-	for name := range out.RuleSets {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, name := range names {
-		fmt.Printf("\n# %s/%s\n%s\n", ruleSetDir, name, out.RuleSets[name])
-	}
-	fmt.Println("\n# iptables-restore --noflush")
-	fmt.Print(out.Plan.Render())
-	fmt.Println("\n# jumps")
-	for _, j := range out.Plan.Jumps() {
-		fmt.Printf("iptables -t %s -I %s 1 -j %s\n", j.Table, j.From, j.To)
-	}
+	writeDryRun(os.Stdout, out, ruleSetDir, showSensitive)
 	return nil
+}
+
+// writeDryRun keeps ordinary validation output free of raw connection profiles.
+func writeDryRun(w io.Writer, out compile.Output, ruleSetDir string, showSensitive bool) {
+	if showSensitive {
+		fmt.Fprintln(w, "# sing-box")
+		fmt.Fprintln(w, string(out.SingBox))
+		names := make([]string, 0, len(out.RuleSets))
+		for name := range out.RuleSets {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			fmt.Fprintf(w, "\n# %s/%s\n%s\n", ruleSetDir, name, out.RuleSets[name])
+		}
+	}
+	fmt.Fprintln(w, "\n# iptables-restore --noflush")
+	fmt.Fprint(w, out.Plan.Render())
+	fmt.Fprintln(w, "\n# jumps")
+	for _, j := range out.Plan.Jumps() {
+		fmt.Fprintf(w, "iptables -t %s -I %s 1 -j %s\n", j.Table, j.From, j.To)
+	}
 }
 
 // dryRunOutput resolves the same runtime inputs as the daemon. A protected
 // destination read failure aborts so dry-run never prints a plan that differs
 // from the one the daemon would install.
-func dryRunOutput(configPath, arpPath, ruleSetDir string, readTopology func(model.LAN) (netfilter.Topology, error)) (compile.Output, error) {
+func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, readTopology func(*model.Config) (netfilter.Topology, error)) (compile.Output, error) {
+	reject := func(err error, reason string) (compile.Output, error) {
+		if showSensitive {
+			return compile.Output{}, err
+		}
+		return compile.Output{}, errors.New(reason)
+	}
 	cfg, err := configstore.Load(configPath)
 	if err != nil {
-		return compile.Output{}, err
+		return reject(err, "load configuration: "+configstore.DiagnosticReason(err))
 	}
-	topology, err := readTopology(cfg.LAN)
+	topology, err := readTopology(cfg)
 	if err != nil {
-		return compile.Output{}, fmt.Errorf("read protected IPv4 destinations: %w", err)
+		const stage = "read protected IPv4 destinations"
+		return reject(fmt.Errorf("%s: %w", stage, err), stage+" failed")
+	}
+	if topology.ScopeUnavailable != "" {
+		return reject(fmt.Errorf("OpenWrt scope unavailable: %s", topology.ScopeUnavailable),
+			"OpenWrt scope unavailable: check the configured ingress and DNS listen address")
 	}
 	if topology.Ingress.Interfaces == nil {
 		topology.Ingress.Interfaces = cfg.LAN.IngressInterfaces()
 	}
 	neighbors, _ := devices.ReadARP(arpPath, topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
-	return compile.Compile(compile.Input{
+	out, err := compile.Compile(compile.Input{
 		Config: cfg, Neighbors: neighbors, RuleSetDir: ruleSetDir,
 		ProtectedPrefixes: topology.ProtectedPrefixes, IngressInterfaces: topology.Ingress.Interfaces,
 	})
+	switch {
+	case err == nil:
+		return out, nil
+	case errors.Is(err, compile.ErrIngressRuleBudget):
+		return reject(err, compile.ErrIngressRuleBudget.Error())
+	case errors.Is(err, compile.ErrOpenWrtScopeTopology):
+		return reject(err, compile.ErrOpenWrtScopeTopology.Error())
+	case errors.Is(err, compile.ErrSubscriptionProfile):
+		return reject(err, compile.ErrSubscriptionProfile.Error())
+	default:
+		return reject(err, "compile configuration: rejected routing or connection settings")
+	}
 }

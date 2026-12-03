@@ -26,7 +26,7 @@ func (d *Daemon) openWrtScopePreflight(ctx context.Context, cfg *model.Config) e
 	if cfg.OpenWrtScope == nil {
 		return nil
 	}
-	return d.opt.Firewall.CheckOpenWrtScopePlatform(ctx)
+	return atConfigStage(d.opt.Firewall.CheckOpenWrtScopePlatform(ctx), "openwrt_scope requires nftables and the OpenWrt fw4 table")
 }
 
 // installFirewall installs the current plan and makes shutdown responsible for its cleanup.
@@ -261,6 +261,33 @@ func (d *Daemon) removeOpenWrtScope(ctx context.Context) error {
 	d.installedScope = netfilter.Plan{}
 	d.scopeMayExist = false
 	return nil
+}
+
+// retryInactiveScopeCleanupLocked runs while management is available but the
+// watchdog must not restore interception. scopeMayExist remains set on error.
+func (d *Daemon) retryInactiveScopeCleanupLocked(ctx context.Context) error {
+	if !d.scopeMayExist {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, firewallDetachTimeout)
+	defer cancel()
+	if err := d.removeOpenWrtScope(ctx); err != nil {
+		d.log.Warn("retry residual OpenWrt scope firewall cleanup", "err", err)
+		return err
+	}
+	if d.startupScopeCleanupPending {
+		d.startupScopeCleanupPending = false
+		d.log.Warn("keenProxy started without interception after residual OpenWrt scope firewall cleanup")
+		d.reportManagementOnlyLocked("residual OpenWrt scope firewall removed")
+	}
+	return nil
+}
+
+func (d *Daemon) reportManagementOnlyLocked(details string) {
+	d.audit("system", "Start keenProxy without interception", "core", "warn", details)
+	if d.opt.OnStartupBlocked != nil {
+		d.opt.OnStartupBlocked()
+	}
 }
 
 func (d *Daemon) removeLegacyFirewall() error {

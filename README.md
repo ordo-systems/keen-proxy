@@ -163,7 +163,7 @@ Enabling interception changes live LAN traffic. Back up the router configuration
 ./bin/keenproxy -dry-run -config /path/to/config.yaml
 ```
 
-The dry-run output contains generated connection settings and may include secrets. Do not post it publicly without review.
+By default, dry run prints the firewall plan, which can include local addresses. Add `-show-sensitive` to inspect the generated engine settings and rule sets. This expanded output can contain connection secrets; do not share it.
 
 ## Validation
 

@@ -69,6 +69,7 @@ func TestYAMLPreviewAndExport(t *testing.T) {
 
 func TestPortableYAMLRoundTrip(t *testing.T) {
 	const legacy = `schema_version: 1
+api: {tls_cert_file: /etc/panel/cert.pem, tls_key_file: /etc/panel/key.pem}
 ndms_profiles: [{id: work}]
 groups:
   - name: mixed
@@ -117,6 +118,13 @@ groups:
 	if err := json.Unmarshal(preview.Body.Bytes(), &restored); preview.Code != http.StatusOK || err != nil || restored.SchemaVersion != 1 ||
 		!reflect.DeepEqual(restored.Groups, d.cfg.Groups) || !slices.Equal(restored.NDMSProfiles, d.cfg.NDMSProfiles) {
 		t.Fatalf("portable preview lost rules or profile mappings: %d %s (%v)", preview.Code, preview.Body, err)
+	}
+	if restored.API.TLSCertFile != "/etc/panel/cert.pem" || restored.API.TLSKeyFile != "/etc/panel/key.pem" {
+		t.Fatalf("portable preview lost TLS paths: %s", preview.Body)
+	}
+	redacted := do(t, source.Handler(), http.MethodGet, "/api/config/yaml?redacted=1", "", source.Token, lan)
+	if redacted.Code != http.StatusOK || strings.Contains(redacted.Body.String(), "/etc/panel/") {
+		t.Fatalf("redacted export exposed TLS paths: %d %s", redacted.Code, redacted.Body)
 	}
 	if fresh.applyCalls != 0 || len(fresh.cfg.Groups) != 0 {
 		t.Fatal("portable preview changed the live configuration")

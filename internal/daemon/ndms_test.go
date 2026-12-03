@@ -145,10 +145,8 @@ func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {
 	assertArtifacts("192.0.2.2")
 
 	snapshot = ndmsSnapshot{policies: catalog, hosts: map[string]string{selectedMAC: "", defaultMAC: "Policy0", manualMAC: "Policy0"}}
-	blocked := filepath.Join(d.opt.RuleSetDir, "clients-split.json.tmp")
-	if err := os.Mkdir(blocked, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	blocked := filepath.Join(d.opt.RuleSetDir, "clients-split.json")
+	blockRuleSetDestination(t, blocked)
 	d.watch(ctx)
 	assertStatus("stale", ndmsRead)
 	assertDevice(selectedMAC, "ndms", model.ModeSplit)

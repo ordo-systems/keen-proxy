@@ -39,7 +39,7 @@ func TestRuntimeIngressEligibilityTracksNumberedInterface(t *testing.T) {
 		t.Fatal(err)
 	}
 	eligible := []string{"br0"}
-	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
@@ -112,7 +112,7 @@ func TestIngressChangeRefreshesDNSWithoutParticipatingSources(t *testing.T) {
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
 	eligible := []string{"br0"}
-	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
@@ -146,7 +146,7 @@ func TestIneligibleIngressReasonIsLoggedOnce(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	var logs bytes.Buffer
 	d.log = slog.New(slog.NewTextHandler(&logs, nil))
-	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{Ingress: netfilter.IngressSelection{
 			Interfaces: []string{"br0"},
 			Skipped:    []netfilter.IngressSkip{{Interface: "br1", Reason: "no IPv4 address"}},
@@ -183,7 +183,7 @@ func TestStartupUsesOneTopologySnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := 0
-	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		reads++
 		if reads > 1 {
 			// A second snapshot would silently widen eligibility.
@@ -223,7 +223,7 @@ func TestStartupTopologyErrorDoesNotUseConfiguredARP(t *testing.T) {
 	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{}, errors.New("route snapshot unavailable")
 	}
 	d.mu.Lock()
@@ -260,7 +260,7 @@ func TestTopologyChangeBuildsOnePlanWithARPAndProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	eligible, protected := []string{"br0"}, []netip.Prefix(nil)
-	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{
 			ProtectedPrefixes: protected,
 			Ingress:           netfilter.IngressSelection{Interfaces: eligible},
@@ -301,7 +301,7 @@ func TestTopologyUpdateFailureDetachesStaleInterception(t *testing.T) {
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
 	eligible := []string{"br0"}
-	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
@@ -342,16 +342,14 @@ func TestTopologyRevertWaitsForDependentRepublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	eligible := []string{"br0"}
-	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
-	blocked := filepath.Join(d.opt.RuleSetDir, "clients-split.json.tmp")
-	if err := os.Mkdir(blocked, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	blocked := filepath.Join(d.opt.RuleSetDir, "clients-off.json")
+	blockRuleSetDestination(t, blocked)
 	eligible = []string{"br0", "br1"}
 	d.checkFirewallEvent(ctx, "netfilter_hook")
 	if !d.dependenciesPending || d.planOn || !d.planPending {
@@ -417,10 +415,8 @@ func TestNeighborPublishFailureStaysDetachedUntilRepublish(t *testing.T) {
 	}
 	applies := runner.applyCalls
 
-	blocked := filepath.Join(d.opt.RuleSetDir, "clients-split.json.tmp")
-	if err := os.Mkdir(blocked, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	blocked := filepath.Join(d.opt.RuleSetDir, "clients-split.json")
+	blockRuleSetDestination(t, blocked)
 	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -474,7 +470,7 @@ func TestApplyRejectsAmbiguousTopologyWithoutReplacingPlan(t *testing.T) {
 	runner := &watchdogRunner{}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
-	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{"br0", "br1"}}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
@@ -482,7 +478,7 @@ func TestApplyRejectsAmbiguousTopologyWithoutReplacingPlan(t *testing.T) {
 	}
 	accepted, plan := d.cfg, d.plan.Render()
 
-	d.readTopology = func(model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{}, context.DeadlineExceeded
 	}
 	draft := d.Config()

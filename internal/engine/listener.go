@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"slices"
@@ -106,12 +107,25 @@ func (a *tcpAcceptLoop) park(p tcpPause) bool {
 	}
 }
 
+// TCPListenerStartError identifies a failed attempt to open a TCP interception
+// listener. The caller can distinguish its own inlet from other engine errors.
+type TCPListenerStartError struct {
+	Port uint16
+	Err  error
+}
+
+func (e *TCPListenerStartError) Error() string {
+	return fmt.Sprintf("listen for TCP interception on port %d: %v", e.Port, e.Err)
+}
+
+func (e *TCPListenerStartError) Unwrap() error { return e.Err }
+
 func (l *gatedListener) start() error {
 	if l.tcp == nil && slices.Contains(l.options.Network, N.NetworkTCP) {
 		socket := listener.New(l.options)
 		tcp, err := socket.ListenTCP()
 		if err != nil {
-			return err
+			return &TCPListenerStartError{Port: l.options.Listen.ListenPort, Err: err}
 		}
 		// Both ListenConfig.Listen and the pinned TFO implementation return
 		// *net.TCPListener for TCP, including via the namespace wrapper.

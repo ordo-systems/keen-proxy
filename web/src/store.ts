@@ -25,6 +25,7 @@ let devicesRequest = 0
 let pendingConfig: Promise<void> | undefined
 let configGeneration = 0
 let pendingApply: Promise<void> | undefined
+const pendingScopeGroup = shallowRef<string>()
 
 // Keep the removed scope outside the payload, but with the same draft across routes.
 const removedOpenWrtScope = shallowRef<Config['openwrt_scope']>()
@@ -63,15 +64,16 @@ const invalidDNSUpstreams = computed(() => state.config !== null && dnsUpstreams
   state.saved ? (JSON.parse(state.saved) as Config).dns.upstreams : [],
 ))
 const invalidOpenWrtScope = computed(() => state.config !== null && openWrtScopeIssues(state.config).length !== 0)
+const groupRenameLocked = computed(() => state.applying || state.tokenRequired)
 
 export const authed = ref<boolean | null>(null)
 
-// One serialized draft and the client rows it contained when it was sent.
-type DraftRequest = { sent: string; clients: Client[] }
+// The serialized draft and the local identities it held when it was sent.
+type DraftRequest = { sent: string; clients: Client[]; scopeGroup?: string }
 
 // The Apply refused for lack of the panel token, kept so a token confirmation
 // commits exactly what the user applied. Set together with state.tokenRequired.
-let refused: DraftRequest | undefined
+const refused = shallowRef<DraftRequest>()
 
 // Counts returns of the draft to its saved state. An Apply whose refusal
 // arrives after such a return no longer describes what the user wants to
@@ -79,7 +81,7 @@ let refused: DraftRequest | undefined
 let cleanGeneration = 0
 
 function setRefused(request: DraftRequest | undefined) {
-  refused = request
+  refused.value = request
   state.tokenRequired = request !== undefined
 }
 
@@ -93,7 +95,7 @@ function withoutToken(e: unknown, token: string | undefined): unknown {
 // Send one draft snapshot and reconcile the reply with edits made meanwhile.
 // oneShotToken authorizes only this write after a panel access refusal.
 function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> {
-  const { sent, clients: sentClients } = request
+  const { sent, clients: sentClients, scopeGroup } = request
   const snapshot = JSON.parse(sent) as Config
   // Compare ingress with the pre-Apply baseline, not with newer draft edits.
   const previousLAN = state.saved ? (JSON.parse(state.saved) as Config).lan : undefined
@@ -103,6 +105,7 @@ function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> 
   configGeneration++
   pendingConfig = undefined
   state.applying = true
+  pendingScopeGroup.value = scopeGroup
   state.error = ''
   // Send the same snapshot we use to check for edits when the response arrives.
   pendingApply = api.saveConfig(snapshot, oneShotToken).then((result) => {
@@ -136,6 +139,7 @@ function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> 
   }).finally(() => {
     if (sessionAtApply !== draftSession) return
     pendingApply = undefined
+    pendingScopeGroup.value = undefined
     state.applying = false
   })
   return pendingApply
@@ -248,6 +252,7 @@ export const store = {
   applied: appliedConfig,
   invalidDNSUpstreams,
   invalidOpenWrtScope,
+  groupRenameLocked,
   canUndoOpenWrtScopeRemoval: computed(() => !!removedOpenWrtScope.value && !state.config?.openwrt_scope),
 
   scopeGroupState(name: string): 'applied' | 'appliedOnly' | 'draft' | undefined {
@@ -257,10 +262,13 @@ export const store = {
     const rename = renamedAppliedScopeGroup.value
     const applied = saved === name || (rename && rename.applied === saved && rename.draft === name)
     if (applied) return draft ? 'applied' : 'appliedOnly'
-    if (draft) return 'draft'
+    // The sent scope can become active even if the group selection has since changed.
+    if (draft || pendingScopeGroup.value === name || refused.value?.scopeGroup === name) return 'draft'
   },
 
   renameGroup(group: Group, name: string) {
+    // A rename must not separate the protected group from the snapshot being saved.
+    if (groupRenameLocked.value) return false
     const config = state.config
     if (!config?.groups?.includes(group) || group.name === name) return
     const previous = group.name
@@ -276,9 +284,9 @@ export const store = {
     group.name = name
   },
 
-  validateGroupEntryDraft(candidate: Config) {
-    // An unfinished optional scope can't block preparing its group. The server
-    // still validates the ordinary candidate, and Apply always sends the full draft.
+  validateDraftEdit(candidate: Config) {
+    // An unfinished scope must not block staging its tunnel or group rules.
+    // The server validates the candidate, and Apply always sends the full draft.
     const unfinished = invalidOpenWrtScope.value && openWrtScopeIssues(candidate).length !== 0
     return api.validateConfig(unfinished ? { ...candidate, openwrt_scope: undefined } : candidate)
   },
@@ -338,6 +346,7 @@ export const store = {
     draftSession++
     pendingConfig = undefined
     pendingApply = undefined
+    pendingScopeGroup.value = undefined
     devicesRequest++
     statusSettled = ++statusRequest
     state.applying = false
@@ -402,7 +411,11 @@ export const store = {
     if (!state.config || state.applying) return Promise.resolve()
     if (invalidDNSUpstreams.value) return Promise.reject(new Error(t('settings.dnsUpstreamsRequired')))
     if (invalidOpenWrtScope.value) return Promise.reject(new Error(t('openwrtScope.invalidDraft')))
-    return sendDraft({ sent: JSON.stringify(state.config), clients: state.config.clients ? [...state.config.clients] : [] })
+    return sendDraft({
+      sent: JSON.stringify(state.config),
+      clients: state.config.clients ? [...state.config.clients] : [],
+      scopeGroup: state.config.openwrt_scope?.group,
+    })
   },
 
   // Send the refused snapshot again with a one-shot token. Edits made after
@@ -410,8 +423,8 @@ export const store = {
   // protected change asks again.
   applyWithToken(token: string): Promise<void> {
     if (pendingApply) return pendingApply
-    if (!refused) return Promise.reject(new Error('no refused Apply to confirm'))
-    return sendDraft(refused, token.trim())
+    if (!refused.value) return Promise.reject(new Error('no refused Apply to confirm'))
+    return sendDraft(refused.value, token.trim())
   },
 
   // Close the token prompt; the draft stays for later Apply or Discard.

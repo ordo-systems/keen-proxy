@@ -111,7 +111,7 @@ On a clean install, the bootstrap creates `/opt/etc/keenproxy/config.yaml` with 
 
 Run the same command to update. Your configuration and token are preserved. The installer stages and validates the candidate before stopping the managed service. If the new service fails its startup check, it attempts to restore the previous files and restart the previous service. A manually started instance must be stopped before the installer can take over.
 
-Starting with `v1.0.0`, an upgrade from 0.x converts the existing configuration only after the new version is active and the installer has released the installation lock. Until then, the new version reads the existing configuration without converting it. The migration preserves the original configuration and previous saved snapshot; if it cannot complete safely, the original remains in place. See [updates and recovery](#updates-and-recovery).
+Starting with `v1.0.0`, after an upgrade from 0.x the daemon converts the configuration only once routing is active and the installer has released its lock. Until then, the new daemon reads the legacy file without converting it. Migration archives the original file and, if present and distinct, the previous saved snapshot before replacing the root. See [updates and recovery](#updates-and-recovery).
 
 For releases from `v0.10.2`, the installer can retry once with the selected release's `bootstrap.sh` if architecture detection, candidate validation, an OpenWrt service-script compatibility check, or payload staging fails before changing the installation. It verifies the script against the same release's `SHA256SUMS` and keeps the selected version and options. It does not retry on a checksum failure or after a failed service start. A panel on an older release uses its embedded installer and does not gain this fallback until upgraded; use the current command-line bootstrap if it cannot update.
 
@@ -151,7 +151,9 @@ Releases that include `keenproxy.spdx.json` also ship an SPDX software bill of m
 
 On a managed Entware or native OpenWrt installation, **Settings → Updates** shows the installed version, the latest available stable release, and the previous installed version when recorded. Upgrade once with the command-line bootstrap if the current build predates panel updates. To make that older release a rollback target, first rerun the current bootstrap with the exact tag and build variant already installed, then upgrade. Native OpenWrt additionally requires that target release's procd asset. Update actions and schedule changes require the panel token, including on trusted networks.
 
-After `v1.0.0` has migrated the configuration, the panel may still show **Roll back** for the recorded 0.x release. The installer rejects it during configuration validation before replacing the running version. To downgrade, follow [updates and recovery](#updates-and-recovery) with the full backup made before the upgrade.
+After `v1.0.0` has migrated the configuration, the panel may still show **Roll back** for the recorded 0.x release. The installer rejects the split configuration before replacing the running version. Use the [manual offline downgrade](#offline-downgrade-to-0x) instead.
+
+The `v1.0.0` panel does not accept old sessions that stored the panel token in a cookie. If asked to sign in after updating, use your existing token. [HTTPS is recommended for token sign-in](user-guide.md#panel-https).
 
 Automatic installation is off by default. The panel still checks for releases. Enable automatic installation and save a time to install available releases during that minute in the router's local time, once per day while the service is running. Installation briefly restarts KeenProxy.
 
@@ -169,7 +171,7 @@ If `ip6tables` is unavailable, the installer cannot tell whether an earlier upda
 
 Rerunning the bootstrap with the same release and build variant does not restart a running service if the installed files are unchanged. If interception is inactive, the command exits with `running service does not have active routing`. The panel may still be reachable in `management-only` mode, for example when TPROXY is unavailable. From the LAN, fix and apply the interception settings, then rerun the bootstrap with the working release. Applying settings alone does not remove a guard left by the installer.
 
-**Roll back** reinstalls the previous published tag and build variant and switches off automatic installation. Older installation records that lack the previous variant use the current variant. Rollback needs access to GitHub and keeps the existing configuration and token when the target release can read them. The installer rejects an incompatible configuration before restarting the service. A configuration already migrated to the `v1.0.0` split storage is incompatible with 0.x releases; return to 0.x by restoring a full YAML backup made before the upgrade. Rolling back to a version released before panel updates also restores that version's earlier panel. Use the command-line installer to upgrade again.
+**Roll back** reinstalls the previous published tag and build variant and switches off automatic installation. Older installation records that lack the previous variant use the current variant. Rollback needs access to GitHub and keeps the existing configuration and token when the target release can read them. The installer rejects an incompatible configuration before restarting the service. Rolling back to a version released before panel updates also restores that version's earlier panel. Use the command-line installer to upgrade again.
 
 Switch builds within the same tag from the command line with or without `--lite`. This does not create a separate panel rollback target.
 
@@ -179,13 +181,42 @@ For a scripted update that must start from a particular installation, use `--ver
 
 Follow the [user guide](user-guide.md): inspect a connection, add a domain group, choose a network/client policy, Apply, then verify using **Diagnostics** and **Logs**. Start with a small set of domains and one test device.
 
-Before starting a manually configured installation, run `keenproxy --dry-run --config /path/to/config.yaml` to inspect the generated engine configuration and firewall plan without applying them. On native OpenWrt, run `keenproxy --dry-run --config /etc/keenproxy/config.yaml --rule-sets /var/lib/keenproxy/rule-sets` to use the service's native paths. The output can include connection secrets. See the [manual installation instructions](https://github.com/ordo-systems/keen-proxy#configuration-and-router-installation) if you need to install from a local binary rather than GitHub assets.
+Before starting a manually configured installation, run `keenproxy --dry-run --config /path/to/config.yaml` to validate it and print the firewall plan and jumps without applying them. On native OpenWrt, run `keenproxy --dry-run --config /etc/keenproxy/config.yaml --rule-sets /var/lib/keenproxy/rule-sets` to use the service's paths. The plan can show local addresses. To also print the raw engine configuration and generated rule sets, explicitly add `--show-sensitive`. Do not share that output: it can contain connection secrets and private routing data. The managed installer uses the default dry-run output. See the [manual installation instructions](https://github.com/ordo-systems/keen-proxy#configuration-and-router-installation) to install from a local binary.
 
 ## Updates and recovery { #updates-and-recovery }
 
-Before updating, download a full YAML backup from **Settings → YAML configuration** and keep the old binary. Starting with `v1.0.0`, a backup made before the upgrade is required to return to a 0.x release after migration: `v1.0.0` migrates storage one way, and 0.x releases cannot read the split layout. An automatic installer rollback that happens before migration leaves the original configuration untouched. During migration, the original 0.x bytes are preserved beside the configuration under `<config-path>.store/pre-upgrade-<sha256>.yaml`, and a legacy previous snapshot as `<config-path>.store/pre-upgrade-previous-<sha256>.yaml`. Do not guess which hash is newer; keep an explicit full YAML export for a deliberate downgrade. Read release compatibility and migration notes. Settings can preview a previous configuration into the shared draft; applying it still requires **Apply**. Do not assume a successful HTTP probe establishes that all HTTPS traffic works.
+Before updating, download a [full YAML backup](user-guide.md#yaml-backups) from **Settings → YAML configuration** and read the target release's compatibility notes. Upgrading from 0.x to `v1.0.0` changes the on-disk format in one direction only. An automatic installer rollback before migration leaves the original configuration untouched; an intentional downgrade after migration requires restoring legacy files with the service stopped.
 
 Automatic recovery covers errors the installer can handle; it is not a crash-safe transaction. After power loss or a forced kill during replacement, do not assume the files all belong to the same release or that the forwarding guard survived. From the LAN, confirm that no installer or service action is still running, keep any staged recovery files, and reinstall a known-good tag and build variant before relying on client routing. A stale `keenproxy-install.lock` or service `action.lock` can block a retry.
+
+### Manually downgrade to 0.x offline { #offline-downgrade-to-0x }
+
+Use this procedure after a successful split-storage migration: the migration warning has cleared, and `config.yaml` is a schema 2 manifest with its `config.yaml.store` directory. Do not try to reverse the migration with panel rollback, bootstrap, or a 0.x backup import into 1.x. A return to 0.x also returns to HTTP and the old panel token cookie. Keep the 0.x panel on a trusted LAN only; never expose its HTTP port to untrusted clients.
+
+**Before upgrading from 0.x**, save the full YAML export from its panel. Keep a private off-router backup of the matching binary and controller (same platform, architecture, and Full/Lite variant), release record if present, token at `api.token_file`, and separately configured files such as local databases. Verify downloaded assets against that release's `SHA256SUMS`. Keep `config.yaml.previous` separately if you want to restore the previous snapshot. For native OpenWrt, save the matching `keenproxy.openwrt` controller, not the Entware script. Do not start the downgrade without a verified set of files.
+
+The following are the default paths for managed installations:
+
+| File or directory | Entware | Native OpenWrt |
+| --- | --- | --- |
+| Binary | `/opt/bin/keenproxy` | `/usr/bin/keenproxy` |
+| Service controller | `/opt/etc/init.d/S99keenproxy` | `/etc/init.d/keenproxy` |
+| Configuration directory | `/opt/etc/keenproxy/` | `/etc/keenproxy/` |
+| Managed release record | `/opt/share/keenproxy/release` | `/usr/share/keenproxy/release` |
+| Automatic update preferences | `/opt/var/lib/keenproxy/updates/preferences.json` | `/usr/share/keenproxy/updates/preferences.json` |
+| Rule-set directory | `/opt/var/lib/keenproxy/rule-sets` | `/var/lib/keenproxy/rule-sets` |
+
+1. Work as root over SSH from the LAN in a maintenance window. Disable automatic installation and make sure no update or other service action is running. Stop KeenProxy with the current controller's `stop` action and confirm that the daemon exited. The manual procedure does not install the updater's forwarding guard: isolate client traffic or block forwarding separately if traffic must not bypass KeenProxy while it is stopped.
+2. Before replacing anything, back up the stopped 1.x installation: its binary, controller, release record and update preferences, the entire configuration directory (including `config.yaml.store` and any `config.yaml.installation-secret`), and required files outside it, such as the token and panel TLS files. A separate 1.x full YAML export is useful for a later 1.x restore, not for 0.x.
+3. Move the split `config.yaml`, its `config.yaml.store` directory, and any `config.yaml.previous` out of the active configuration directory without deleting them. Restore the full pre-upgrade 0.x YAML as `config.yaml`. Restore the matching 0.x `config.yaml.previous` only if you saved it separately. Restore the token and other required files at the paths the YAML expects. Preserve ownership and private permissions (`0600` for YAML and token).
+4. Restore the saved 0.x binary and matching init script at the paths above, both executable. Use the 0.x release record only if its tag and Full/Lite variant match the binary; otherwise move the current record aside. Leave automatic updates off. Use the restored binary's `--dry-run --config` with the restored configuration and set `--rule-sets` to the corresponding directory above. Do not proceed if validation fails. A 0.x dry run can print secrets; do not share its output.
+5. Start with the restored controller's `start` action. Check the running version and active interception in the panel, then verify DNS and routing from a test device before letting other clients use the router. A working panel or HTTP probe alone is not enough.
+
+If validation, startup, or the traffic check fails, keep client traffic isolated. Stop 0.x if it started. Restore the saved 1.x binary, controller, release record, update preferences, configuration directory, and required external files together, then start with the 1.x controller and verify interception before reconnecting clients.
+
+The downgrade restores the pre-upgrade settings. Changes made in 1.x are not carried over.
+
+Migration leaves copies named `pre-upgrade-<sha256>.yaml` and, when there was a distinct previous snapshot, `pre-upgrade-previous-<sha256>.yaml` in `config.yaml.store`. They are recovery artifacts, not a substitute for keeping a known-good pre-upgrade backup. Do not pick a file by the order of its hash.
 
 ## Uninstall
 

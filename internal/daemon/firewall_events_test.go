@@ -23,8 +23,8 @@ func eventDaemon(t *testing.T, interval time.Duration) (*Daemon, *watchdogRunner
 	}
 	runner := &watchdogRunner{missing: true, applyDelay: 5 * time.Millisecond}
 	d := New(Options{ARPPath: arp, WatchInterval: interval, Firewall: &netfilter.Firewall{Run: runner, IPTables: "iptables", Restore: "iptables-restore"}})
-	d.readTopology = func(lan model.LAN) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: lan.IngressInterfaces()}}, nil
+	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()}}, nil
 	}
 	d.cfg = &model.Config{}
 	d.cfg.Defaults()

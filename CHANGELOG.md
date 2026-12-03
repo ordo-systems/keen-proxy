@@ -2,7 +2,12 @@
 
 ## Unreleased
 
-No unreleased product changes are listed here. For upgrade notes and usage details, see the [English release history](docs/en/releases/index.md) or the [Russian release history](docs/ru/releases/index.md).
+- The panel uses revocable sessions and supports optional HTTPS. After upgrading, sign in again with the existing panel token if prompted.
+- Scoped OpenWrt recovery preserves ordinary LAN interception when only the scoped DNS address is lost. Configuration recovery distinguishes a failed save from an unconfirmed durable write.
+- DNS diagnostics and subscription previews enforce destination and token policy before accessing the network. Text journal exports keep each event on one line.
+- `--dry-run` prints the firewall plan. Add `--show-sensitive` to include generated engine settings and rule sets.
+
+For upgrade instructions and known limits, see the [English documentation](docs/en/getting-started.md) or the [Russian documentation](docs/ru/getting-started.md).
 
 ## [0.14.4](https://github.com/ordo-systems/keen-proxy/compare/v0.14.3...v0.14.4) (2026-12-02)
 

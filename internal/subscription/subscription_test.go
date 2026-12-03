@@ -181,7 +181,7 @@ func TestFetch(t *testing.T) {
 		w.Write([]byte(base64.StdEncoding.EncodeToString([]byte(vlessLink))))
 	}))
 	defer srv.Close()
-	body, ui, err := Fetch(context.Background(), srv.URL, "")
+	body, ui, err := Fetch(context.Background(), srv.URL, "", AllowLocalLiteral)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,10 +199,10 @@ func TestFetchErrors(t *testing.T) {
 		http.Error(w, "nope", http.StatusForbidden)
 	}))
 	defer srv.Close()
-	if _, _, err := Fetch(context.Background(), srv.URL, ""); err == nil {
+	if _, _, err := Fetch(context.Background(), srv.URL, "", AllowLocalLiteral); err == nil {
 		t.Error("HTTP 403 accepted")
 	}
-	if _, _, err := Fetch(context.Background(), "ftp://example.com", ""); err == nil {
+	if _, _, err := Fetch(context.Background(), "ftp://example.com", "", PublicOnly); err == nil {
 		t.Error("non-HTTP scheme accepted")
 	}
 }
@@ -214,7 +214,7 @@ func TestFetchErrorDoesNotLeakURL(t *testing.T) {
 	defer srv.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, _, err := Fetch(ctx, srv.URL+"/sub/TOKEN-SECRET-123?token=TOKEN-SECRET-123", "")
+	_, _, err := Fetch(ctx, srv.URL+"/sub/TOKEN-SECRET-123?token=TOKEN-SECRET-123", "", AllowLocalLiteral)
 	if err == nil {
 		t.Fatal("expected a timeout error")
 	}

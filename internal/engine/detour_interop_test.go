@@ -39,7 +39,8 @@ func TestNativeDetourTraffic(t *testing.T) {
 	}{{"WG", 0}, {"AWG31", 3}} {
 		for _, inner := range []string{"WG", "AWG31", "VLESS-link", "VLESS-raw"} {
 			t.Run(inner+"-via-"+carrier.name, func(t *testing.T) {
-				t.Parallel()
+				// Each case runs several tunnel stacks with packet deadlines.
+				// Run them serially so race instrumentation does not starve the peers.
 				carrierStack, port, public, private, _ := officialTunnelServer(t, carrier.version, conn.NewDefaultBind(), carrierIP, carrierClientIP, 1)
 				outer := interopTunnel("carrier", carrier.version, carrierClientIP, fmt.Sprintf("127.0.0.1:%d", port), carrierIP+"/32", public, private)
 				outer.Fallback = model.TargetDirect

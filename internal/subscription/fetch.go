@@ -26,6 +26,15 @@ import (
 // MaxBodyBytes bounds a subscription download.
 const MaxBodyBytes = 8 << 20
 
+// DestinationPolicy determines whether a feed may use the exact local IP
+// literal and port written in its original URL.
+type DestinationPolicy uint8
+
+const (
+	PublicOnly DestinationPolicy = iota
+	AllowLocalLiteral
+)
+
 // maxFeedRedirects bounds the redirect chain one feed download may follow.
 const maxFeedRedirects = 5
 
@@ -34,11 +43,13 @@ var (
 	sharedIPv4         = netip.MustParsePrefix("100.64.0.0/10")
 )
 
-func newFeedClient(origin *url.URL) *http.Client {
+func newFeedClient(origin *url.URL, policy DestinationPolicy) *http.Client {
 	public := newFeedTransport(netip.AddrPort{})
 	var transport http.RoundTripper = public
-	if endpoint := localFeedEndpoint(origin); endpoint.IsValid() {
-		transport = &localFeedTransport{origin: origin, local: newFeedTransport(endpoint), public: public}
+	if policy == AllowLocalLiteral {
+		if endpoint := LocalLiteralEndpoint(origin); endpoint.IsValid() {
+			transport = &localFeedTransport{origin: origin, local: newFeedTransport(endpoint), public: public}
+		}
 	}
 	return &http.Client{Transport: transport, CheckRedirect: checkFeedRedirect}
 }
@@ -64,7 +75,9 @@ func (t *localFeedTransport) CloseIdleConnections() {
 
 func sameFeedOrigin(a, b *url.URL) bool { return a.Scheme == b.Scheme && a.Host == b.Host }
 
-func localFeedEndpoint(origin *url.URL) netip.AddrPort {
+// LocalLiteralEndpoint returns the exact local endpoint in an HTTP(S) feed
+// URL, or an invalid address and port if no local exception is available.
+func LocalLiteralEndpoint(origin *url.URL) netip.AddrPort {
 	ip, err := netip.ParseAddr(origin.Hostname())
 	if err != nil || !localFeedIP(ip.Unmap()) {
 		return netip.AddrPort{}
@@ -218,11 +231,11 @@ func feedHWID(secret string, u *url.URL) string {
 }
 
 // Fetch downloads a subscription body and its traffic accounting header.
-// The caller validates the URL scheme; redirects follow the feed policy and
-// the response is size-bounded. Errors are safe categories: raw transport
-// error text can embed the feed URL or a provider-controlled Location header,
-// and these errors reach the status API and the audit journal.
-func Fetch(ctx context.Context, rawURL, installationSecret string) ([]byte, *Userinfo, error) {
+// The destination policy and redirect checks constrain every hop, and the
+// response is size-bounded. Errors are safe categories: raw transport error
+// text can embed the feed URL or a provider-controlled Location header, and
+// these errors reach the status API and the audit journal.
+func Fetch(ctx context.Context, rawURL, installationSecret string, policy DestinationPolicy) ([]byte, *Userinfo, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, nil, fmt.Errorf("subscription URL must be http:// or https://")
@@ -238,7 +251,7 @@ func Fetch(ctx context.Context, rawURL, installationSecret string) ([]byte, *Use
 	if installationSecret != "" {
 		req.Header.Set("X-Hwid", feedHWID(installationSecret, u))
 	}
-	client := newFeedClient(u)
+	client := newFeedClient(u, policy)
 	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {

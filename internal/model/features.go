@@ -86,6 +86,11 @@ func (c *Config) validateFeatures(add func(string, ...any)) {
 	if d.Route == "" && (d.Connection != "" || d.Failure != "") {
 		add("dns.route: select a route explicitly")
 	}
+	if d.Route == "" && d.Fallback != "" {
+		if _, err := ParseDNSFallback(d.Fallback); err != nil {
+			add("dns.fallback: %v", err)
+		}
+	}
 	if d.Route != "" {
 		if len(d.Upstreams) == 0 {
 			add("dns.upstreams: at least one server is required")

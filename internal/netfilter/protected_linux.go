@@ -24,6 +24,16 @@ func ReadTopology(lan model.LAN) (Topology, error) {
 	if len(lan.AdditionalInterfaces) == 0 {
 		return Topology{Ingress: IngressSelection{Interfaces: lan.IngressInterfaces()}}, nil
 	}
+	return readTopology(lan, nil)
+}
+
+// ReadScopedTopology verifies the dedicated DNS address on the eligible ingress,
+// even on installations with only one configured LAN interface.
+func ReadScopedTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
+	return readTopology(lan, scope)
+}
+
+func readTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
 	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
 	if err != nil {
 		return Topology{}, err
@@ -63,9 +73,33 @@ func ReadTopology(lan model.LAN) (Topology, error) {
 	if err != nil {
 		return Topology{}, err
 	}
+	ingress := ingressSelection(links, routes, addrs, addrErr, lan)
+	scopeIfIndex := 0
+	if scope != nil {
+		if i := slices.Index(ingress.Interfaces, scope.Ingress); i >= 0 {
+			listen, _ := netip.ParseAddrPort(scope.DNSListen)
+			for _, link := range links {
+				if link.Attrs().Name != scope.Ingress {
+					continue
+				}
+				for _, addr := range addrs[link.Attrs().Index] {
+					if ip, ok := netip.AddrFromSlice(addr.IP); ok && ip.Unmap() == listen.Addr() {
+						scopeIfIndex = link.Attrs().Index
+						break
+					}
+				}
+				break
+			}
+			if scopeIfIndex == 0 {
+				ingress.Interfaces = slices.Delete(ingress.Interfaces, i, i+1)
+				ingress.Skipped = append(ingress.Skipped, IngressSkip{Interface: scope.Ingress, Reason: "scoped DNS listen address is not assigned to this interface"})
+			}
+		}
+	}
 	return Topology{
 		ProtectedPrefixes: protected,
-		Ingress:           ingressSelection(links, routes, addrs, addrErr, lan),
+		Ingress:           ingress,
+		ScopeIfIndex:      scopeIfIndex,
 	}, nil
 }
 

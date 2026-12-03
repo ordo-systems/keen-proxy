@@ -25,6 +25,20 @@ function config(): Config {
   }
 }
 
+function scopedConfig(): Config {
+  const c = config()
+  c.intercept.mode = 'tproxy'
+  c.connections = [
+    { id: 'work', name: 'Work VPN', type: 'singbox', outbound: { type: 'direct', bind_interface: 'tun0' } },
+  ]
+  c.groups = [{ name: 'Work', target: 'work', entries: ['example.com', '10.20.0.0/16'] }]
+  c.openwrt_scope = {
+    ingress: 'br0', group: 'Work', dns_listen: '192.168.1.5:15354',
+    dns_upstream: 'udp://10.77.0.53', tcp_port: 18082, reply_mark: 12,
+  }
+  return c
+}
+
 function status(started: string): Status {
   return {
     started, mode: 'redirect', dns: ':5353', firewall: true, restored: 0,
@@ -56,6 +70,129 @@ test('the shared draft treats empty and omitted additional ingress interfaces al
   assert.deepEqual(store.state.config!.lan.additional_interfaces, ['br-guest', 'wg0'])
   store.discard()
   assert.equal(store.dirty.value, false)
+})
+
+test('ordinary DNS actions stay excluded while either the draft or applied config reserves a group', () => {
+  const draft = scopedConfig()
+  const scoped = draft.openwrt_scope!
+  store.setDraft(draft)
+  assert.equal(store.scopeGroupState('Work'), 'draft')
+  store.state.saved = JSON.stringify(draft)
+  assert.equal(store.scopeGroupState('Work'), 'applied')
+  store.removeOpenWrtScope()
+  assert.equal(store.scopeGroupState('Work'), 'appliedOnly')
+  store.state.config!.openwrt_scope = { ...scoped, group: 'Other' }
+  assert.equal(store.scopeGroupState('Other'), 'draft')
+  assert.equal(store.scopeGroupState('Work'), 'appliedOnly')
+  assert.equal(store.scopeGroupState('Ordinary'), undefined)
+})
+
+test('Undo restores edited scope fields and follows its draft group rename', () => {
+  store.setDraft(scopedConfig())
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  const group = draft.groups![0]!
+  draft.openwrt_scope!.tcp_port = 18083
+  store.removeOpenWrtScope()
+  store.renameGroup(group, 'Work VPN')
+  draft.lan.wan = 'eth1'
+  assert.equal(store.scopeGroupState('Work'), 'appliedOnly')
+  assert.equal(store.scopeGroupState('Work VPN'), 'appliedOnly')
+  store.undoOpenWrtScopeRemoval()
+  assert.equal(draft.openwrt_scope?.group, 'Work VPN')
+  assert.equal(draft.openwrt_scope?.tcp_port, 18083)
+  assert.equal(store.scopeGroupState('Work VPN'), 'applied')
+  assert.equal(draft.lan.wan, 'eth1')
+  assert.equal(group.name, 'Work VPN')
+  assert.equal(store.applied.value?.openwrt_scope?.group, 'Work')
+  assert.equal(store.canUndoOpenWrtScopeRemoval.value, false)
+})
+
+test('a fresh scope replaces an Undo-only draft instead of resurrecting its settings', () => {
+  store.setDraft(scopedConfig())
+  store.removeOpenWrtScope()
+  assert.equal(store.canUndoOpenWrtScopeRemoval.value, true)
+  store.configureOpenWrtScope()
+  assert.deepEqual(store.state.config!.openwrt_scope, {
+    ingress: '', group: '', dns_listen: '', dns_upstream: '', tcp_port: 0, reply_mark: 0,
+  })
+  assert.equal(store.canUndoOpenWrtScopeRemoval.value, false)
+  store.removeOpenWrtScope()
+  store.undoOpenWrtScopeRemoval()
+  assert.equal(store.state.config!.openwrt_scope?.group, '')
+})
+
+test('preset staging keeps scope Undo, but Discard and draft replacement clear it', () => {
+  store.setDraft(scopedConfig())
+  store.state.saved = JSON.stringify(store.state.config)
+  store.removeOpenWrtScope()
+  store.setDraft(JSON.parse(JSON.stringify(store.state.config)), { preserveUndo: true })
+  assert.equal(store.canUndoOpenWrtScopeRemoval.value, true)
+  store.undoOpenWrtScopeRemoval()
+  assert.equal(store.dirty.value, false)
+
+  store.removeOpenWrtScope()
+  store.discard()
+  assert.equal(store.canUndoOpenWrtScopeRemoval.value, false)
+  assert.equal(store.state.config!.openwrt_scope?.group, 'Work')
+  store.removeOpenWrtScope()
+  store.setDraft(config())
+  assert.equal(store.canUndoOpenWrtScopeRemoval.value, false)
+  store.undoOpenWrtScopeRemoval()
+  assert.equal(store.state.config!.openwrt_scope, undefined)
+})
+
+test('successful Apply commits scope removal and consumes Undo even when newer edits stay in draft', async (t) => {
+  const cfg = scopedConfig()
+  store.setDraft(cfg)
+  store.state.saved = JSON.stringify(cfg)
+  store.removeOpenWrtScope()
+  const reply = Promise.withResolvers<Config>()
+  const save = t.mock.method(api, 'saveConfig', (_cfg: Config) => reply.promise)
+  t.mock.method(api, 'status', async () => status('2026-12-03T10:00:00Z'))
+  const pending = store.apply()
+  const snapshot = save.mock.calls[0]!.arguments[0]
+  assert.equal(Object.hasOwn(snapshot, 'openwrt_scope'), false)
+  store.state.config!.lan.wan = 'eth1'
+  reply.resolve(snapshot)
+  await pending
+  store.undoOpenWrtScopeRemoval()
+  assert.equal(store.canUndoOpenWrtScopeRemoval.value, false)
+  assert.equal(store.state.config!.openwrt_scope, undefined)
+  assert.equal(store.state.config!.lan.wan, 'eth1')
+  assert.equal(store.applied.value?.lan.wan, 'eth0')
+})
+
+test('entry validation projects out only an unfinished scope, not the ordinary draft or final Apply', async (t) => {
+  const draft = scopedConfig()
+  draft.openwrt_scope!.dns_upstream = ''
+  draft.groups![0]!.entries = ['example.com']
+  store.setDraft(draft)
+  const edited = structuredClone(draft)
+  edited.groups![0]!.entries.push('10.20.0.0/16')
+  const validate = t.mock.method(api, 'validateConfig', async (_cfg: Config) => ({ ok: true }))
+  const save = t.mock.method(api, 'saveConfig', async (cfg: Config) => cfg)
+  await store.validateGroupEntryDraft(edited)
+  const body = validate.mock.calls[0]!.arguments[0]
+  assert.equal(body.openwrt_scope, undefined)
+  assert.deepEqual(body.groups, edited.groups)
+  assert.deepEqual(body.dns, edited.dns)
+  assert.equal(draft.openwrt_scope?.dns_upstream, '')
+  assert.deepEqual(draft.groups![0]!.entries, ['example.com'])
+
+  validate.mock.mockImplementationOnce(async () => { throw new Error('ordinary config rejected') })
+  await assert.rejects(() => store.validateGroupEntryDraft(edited), { message: 'ordinary config rejected' })
+  assert.equal(store.invalidOpenWrtScope.value, true)
+  await assert.rejects(store.apply())
+  assert.equal(save.mock.callCount(), 0)
+
+  edited.openwrt_scope!.dns_upstream = 'udp://10.77.0.53'
+  await store.validateGroupEntryDraft(edited)
+  assert.strictEqual(validate.mock.calls[2]!.arguments[0], edited)
+  store.setDraft(scopedConfig())
+  edited.groups![0]!.entries = ['example.com']
+  await store.validateGroupEntryDraft(edited)
+  assert.strictEqual(validate.mock.calls[3]!.arguments[0], edited)
 })
 
 test('Apply sends one snapshot and preserves edits made before the canonical reply', async (t) => {
@@ -467,6 +604,41 @@ test('polling syncConfig adopts a committed change into a clean draft', async (t
   assert.equal(store.state.config!.revision, 'rotation:a')
   assert.equal(store.state.config!.connections!.length, 1)
   assert.equal(store.dirty.value, false)
+})
+
+test('background revisions keep Undo for a draft-only removal unless a scope is actually applied', async (t) => {
+  const saved = scopedConfig()
+  const pending = saved.openwrt_scope!
+  delete saved.openwrt_scope
+  saved.revision = 'old'
+  store.setDraft(saved)
+  store.state.saved = JSON.stringify(saved)
+  store.state.config!.openwrt_scope = pending
+  store.removeOpenWrtScope()
+  assert.equal(store.dirty.value, false)
+
+  const refreshed = { ...saved, revision: 'background', lan: { ...saved.lan, wan: 'eth1' } }
+  const actual = { ...scopedConfig(), revision: 'new-scope' }
+  actual.openwrt_scope!.group = 'Other'
+  actual.groups![0]!.name = 'Other'
+  const read = t.mock.method(api, 'config', async () => actual)
+  read.mock.mockImplementationOnce(async () => refreshed)
+  await store.syncConfig()
+  assert.equal(store.dirty.value, false)
+  assert.equal(store.state.config!.revision, 'background')
+  assert.equal(store.canUndoOpenWrtScopeRemoval.value, true)
+  store.undoOpenWrtScopeRemoval()
+  assert.deepEqual(store.state.config!.openwrt_scope, pending)
+  assert.equal(store.state.config!.lan.wan, 'eth1')
+  assert.equal(store.applied.value?.openwrt_scope, undefined)
+
+  store.removeOpenWrtScope()
+  await store.syncConfig()
+  assert.equal(store.dirty.value, false)
+  assert.equal(store.canUndoOpenWrtScopeRemoval.value, false)
+  store.undoOpenWrtScopeRemoval()
+  assert.deepEqual(store.state.config!.openwrt_scope, actual.openwrt_scope)
+  assert.deepEqual(store.applied.value?.openwrt_scope, actual.openwrt_scope)
 })
 
 test('polling syncConfig keeps a dirty draft and its base revision', async (t) => {

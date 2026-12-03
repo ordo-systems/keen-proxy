@@ -47,6 +47,18 @@ type Plan struct {
 	// ProtectedPrefixes also bypass QUIC rejection so the router's own
 	// forwarding policy governs these destinations.
 	ProtectedPrefixes []netip.Prefix
+	OpenWrtScope      *OpenWrtScopePlan
+	ScopeGuardOnly    bool // keep the scope fenced without admitting traffic to its listeners
+}
+
+// OpenWrtScopePlan is the dedicated IPv4 DNS and TCP inlet for one OpenWrt ingress.
+type OpenWrtScopePlan struct {
+	Ingress         string
+	DNSListen       netip.AddrPort
+	TCPPort         uint16
+	ReplyMark       uint32
+	Destinations    []netip.Prefix
+	ExcludedSources []netip.Prefix // ordinary OFF/FULL exceptions for application TCP
 }
 
 // IngressSource identifies a source address on one client-facing interface.
@@ -58,14 +70,31 @@ type IngressSource struct {
 // SourceCount counts global and ingress-scoped interception sources.
 func (p Plan) SourceCount() int { return len(p.Sources) + len(p.SourcesIngress) }
 
-// InterfaceRuleCount counts the ingress-interface-scoped rules Render emits,
-// without rendering them. Compile uses it to enforce the multi-interface
-// firewall rule budget after client addresses are resolved.
+// InterfaceRuleCount counts the ingress-interface-scoped rules and the scoped
+// DNS listener's fallback rules without rendering them. Compile uses it to
+// enforce the multi-interface firewall rule budget after address resolution.
 func (p Plan) InterfaceRuleCount() int {
 	interfaces := len(p.Interfaces)
 	n := interfaces * (2 + 2*len(p.DNSBypassSources)) // two DNS redirects and two returns per bypass address and interface
+	if scope := p.OpenWrtScope; scope != nil {
+		if slices.Contains(p.Interfaces, scope.Ingress) {
+			n -= 2 + 2*len(p.DNSBypassSources) // no ordinary DNS redirect on this ingress
+		}
+		n += 6 + 4*len(p.DNSBypassSources) // two listener rejects and four original/current DNS guards
+		if !p.ScopeGuardOnly {
+			n += 2 // scoped DNAT exception
+		}
+		n += 2*len(scope.Destinations) + len(scope.ExcludedSources)
+	}
 	if p.BlockEncryptedDNS {
 		n += 4 * interfaces // port 853 rejections before and after conntrack
+		if p.DNSPort == 853 {
+			ordinary := interfaces
+			if p.OpenWrtScope != nil && slices.Contains(p.Interfaces, p.OpenWrtScope.Ingress) {
+				ordinary--
+			}
+			n += 4 * ordinary // DNS guard exceptions and corresponding FORWARD rejects
+		}
 	}
 	if p.SourceCount() == 0 {
 		return n + len(p.ExcludedIngress) // only the unconditional QUIC source returns remain
@@ -152,6 +181,11 @@ func (p Plan) Render() string {
 	w(":%s - [0:0]", ChainDNS)
 	w(":%s - [0:0]", ChainTCP)
 	for _, in := range p.Interfaces {
+		// The separate OpenWrt table DNATs this DNS inlet before ordinary nat.
+		// Falling back to the ordinary redirect would leak the scoped queries.
+		if p.OpenWrtScope != nil && in == p.OpenWrtScope.Ingress {
+			continue
+		}
 		for _, source := range p.DNSBypassSources {
 			src := host(source)
 			for _, proto := range []string{"udp", "tcp"} {
@@ -193,12 +227,52 @@ func (p Plan) Render() string {
 	w("*filter")
 	w(":%s - [0:0]", ChainQUIC)
 	w(":%s - [0:0]", ChainDNSGuard)
+	const originalDNS = "-m conntrack --ctdir ORIGINAL --ctorigdstport 53"
+	if scope := p.OpenWrtScope; scope != nil {
+		// Fence the listener even without the nft scope table. Allow only the
+		// scoped DNS DNAT before the endpoint and general port 853 rejects.
+		for _, proto := range []string{"udp", "tcp"} {
+			if !p.ScopeGuardOnly {
+				w("-A %s -i %s -p %s -d %s --dport %d %s --ctstate DNAT -j RETURN",
+					ChainDNSGuard, scope.Ingress, proto, scope.DNSListen.Addr(), scope.DNSListen.Port(), originalDNS)
+			}
+			w("-A %s -p %s -d %s --dport %d -j REJECT",
+				ChainDNSGuard, proto, scope.DNSListen.Addr(), scope.DNSListen.Port())
+		}
+	}
 	if p.BlockEncryptedDNS {
 		for _, in := range p.Interfaces {
 			for _, proto := range []string{"tcp", "udp"} {
+				if p.DNSPort == 853 && (p.OpenWrtScope == nil || in != p.OpenWrtScope.Ingress) {
+					// DNSGuard serves INPUT and FORWARD. Only the router may
+					// receive a plaintext port 53 redirect to port 853.
+					w("-A %s -i %s -p %s --dport 853 %s --ctstate DNAT -j RETURN",
+						ChainDNSGuard, in, proto, originalDNS)
+					w("-A %s -i %s -p %s --dport 853 %s --ctstate DNAT -j REJECT",
+						ChainQUIC, in, proto, originalDNS)
+				}
 				w("-A %s -i %s -p %s --dport 853 -j REJECT", ChainDNSGuard, in, proto)
 				w("-A %s -i %s -p %s -m conntrack --ctdir ORIGINAL --ctorigdstport 853 -j REJECT", ChainDNSGuard, in, proto)
 			}
+		}
+	}
+	if scope := p.OpenWrtScope; scope != nil {
+		for _, proto := range []string{"udp", "tcp"} {
+			for _, source := range p.DNSBypassSources {
+				w("-A %s -i %s -s %s -p %s --dport 53 -j RETURN", ChainDNSGuard, scope.Ingress, host(source), proto)
+				w("-A %s -i %s -s %s -p %s %s -j RETURN", ChainDNSGuard, scope.Ingress, host(source), proto, originalDNS)
+			}
+			w("-A %s -i %s -p %s --dport 53 -j REJECT", ChainDNSGuard, scope.Ingress, proto)
+			w("-A %s -i %s -p %s %s -j REJECT", ChainDNSGuard, scope.Ingress, proto, originalDNS)
+		}
+		// Properly intercepted TCP goes to INPUT, not this FORWARD-only
+		// chain. Keep the scope from routing directly if its nft table is lost.
+		for _, source := range scope.ExcludedSources {
+			w("-A %s -i %s -s %s -p tcp -j RETURN", ChainQUIC, scope.Ingress, source)
+		}
+		for _, dest := range scope.Destinations {
+			w("-A %s -i %s -p tcp -m conntrack --ctdir ORIGINAL --ctorigdst %s ! --ctorigdstport 53 -j DROP", ChainQUIC, scope.Ingress, dest)
+			w("-A %s -i %s -p tcp -d %s ! --dport 53 -m conntrack --ctstate INVALID,UNTRACKED -j DROP", ChainQUIC, scope.Ingress, dest)
 		}
 	}
 	if hasSources {

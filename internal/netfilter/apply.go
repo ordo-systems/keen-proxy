@@ -19,6 +19,16 @@ type ExecRunner struct{}
 
 // Run executes one firewall command, forwarding optional input and preserving stderr on failure.
 func (ExecRunner) Run(ctx context.Context, stdin, name string, args ...string) error {
+	_, err := runFirewallCommand(ctx, stdin, name, args, false)
+	return err
+}
+
+// Capture executes a firewall query and returns its stdout without dropping error diagnostics.
+func (ExecRunner) Capture(ctx context.Context, name string, args ...string) ([]byte, error) {
+	return runFirewallCommand(ctx, "", name, args, true)
+}
+
+func runFirewallCommand(ctx context.Context, stdin, name string, args []string, capture bool) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	// Keep option-parser diagnostics stable across router locales.
 	cmd.Env = append(cmd.Environ(), "LC_ALL=C")
@@ -27,13 +37,21 @@ func (ExecRunner) Run(ctx context.Context, stdin, name string, args ...string) e
 	}
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
+	var stdout *bytes.Buffer
+	if capture {
+		stdout = new(bytes.Buffer)
+		cmd.Stdout = stdout
+	}
 	if err := cmd.Run(); err != nil {
 		if exit, ok := err.(*exec.ExitError); ok {
 			exit.Stderr = stderr.Bytes()
 		}
-		return fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))
 	}
-	return nil
+	if stdout == nil {
+		return nil, nil
+	}
+	return stdout.Bytes(), nil
 }
 
 // Firewall installs and removes rules through Entware iptables.
@@ -141,6 +159,7 @@ func jumpAbsent(err error, j Jump) bool {
 	return bytes.Contains(exit.Stderr, []byte("Bad rule (does a matching rule exist in that chain?)")) ||
 		bytes.Contains(exit.Stderr, []byte("No chain/target/match by that name.")) ||
 		missingJumpTarget(exit.Stderr, j.To) ||
+		bytes.Contains(exit.Stderr, []byte("Chain '"+j.To+"' does not exist")) ||
 		bytes.Contains(exit.Stderr, []byte("can't initialize iptables table `"+j.Table+"': Table does not exist"))
 }
 

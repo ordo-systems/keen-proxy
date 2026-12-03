@@ -10,6 +10,7 @@ import (
 type Topology struct {
 	ProtectedPrefixes []netip.Prefix
 	Ingress           IngressSelection
+	ScopeIfIndex      int // eligible scoped socket device, zero when absent
 }
 
 // IngressSelection reports which configured client-facing interfaces can

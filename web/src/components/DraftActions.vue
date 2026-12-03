@@ -55,8 +55,11 @@ function cancelToken() {
 <template>
   <div v-if="store.dirty.value" class="draft-strip" :class="{ 'settings-draft': settings }">
     <span role="status">{{ t('ui.draft') }}</span>
+    <RouterLink v-if="store.invalidOpenWrtScope.value" :to="{ name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }">
+      {{ t('openwrtScope.invalidDraft') }}
+    </RouterLink>
     <div class="draft-buttons">
-      <NButton type="primary" :loading="store.state.applying" @click="apply">
+      <NButton type="primary" :loading="store.state.applying" :disabled="store.invalidOpenWrtScope.value" @click="apply">
         <template #icon><Check :size="16" /></template>
         {{ t('common.apply') }}
       </NButton>

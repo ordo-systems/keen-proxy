@@ -186,6 +186,14 @@ export interface Config {
   lan: { interface: string; wan: string; additional_interfaces?: string[] }
   dns: DNSConfig
   intercept: { mode: InterceptMode; tcp_port: number; udp_port: number; fwmark: number; route_table: number }
+  openwrt_scope?: {
+    ingress: string
+    group: string
+    dns_listen: string
+    dns_upstream: string
+    tcp_port: number
+    reply_mark: number
+  }
   geoip: GeoIPConfig
   failover?: { url: string; interval: number; down_after: number; up_after: number }
   connections: Connection[] | null
@@ -256,6 +264,7 @@ export interface Status {
   online_devices: number
   dns: string
   firewall: boolean
+  openwrt_scope?: 'active' | 'guarded' | 'unavailable'
   restored: number
   // Primary database build and type; active counts databases answering lookups.
   geoip: { loaded: boolean; built?: string; type?: string; error?: string; active?: number; categories?: number; attributions?: GeoAttribution[] | null }
@@ -435,8 +444,9 @@ export interface FilterCatalog extends FilterSource {category:string;source:stri
 export interface Catalog {presets:Preset[];dns:DNSProfile[];filters:FilterCatalog[];geoip:GeoBuiltin[]}
 // Applied blocklist counts, version, and latest refresh outcome.
 export interface FilterState {id:string;rules:number;skipped:number;bytes:number;updated:string;error?:string;version?:string;enabled:boolean}
-// Runtime DNS and filter observations, optionally marked as synthetic demo data.
-export interface FeatureStatus {demo?:boolean;dns:{route:string;checked:string;fallbacks:number;blocked:number};filters:FilterState[]}
+// Runtime DNS and filter observations and optional native OpenWrt capability.
+// The opt-in capability probe reports a failure separately from unsupported hosts.
+export interface FeatureStatus {demo?:boolean;openwrt_scope_available?:boolean;openwrt_scope_probe_failed?:boolean;dns:{route:string;checked:string;fallbacks:number;blocked:number};filters:FilterState[]}
 // One DNS probe outcome; success alone does not verify the entire DNS path.
 export interface DNSCheck {rcode:number;latency_ms:number;route:string;error?:string;demo?:boolean}
 

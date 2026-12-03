@@ -72,7 +72,7 @@ export const api = {
  tproxyReadiness:()=>request<TProxyReadiness>('GET','/api/diagnostics/tproxy'),
  retryTProxy: async (): Promise<void> => { await send('POST', '/api/diagnostics/tproxy/retry') },
  catalog:()=>request<Catalog>('GET','/api/catalog'),
- features:()=>request<FeatureStatus>('GET','/api/features'),
+ features:(openWrtScope = false)=>request<FeatureStatus>('GET',openWrtScope ? '/api/features?openwrt_scope=1' : '/api/features'),
  previewPreset:(config:Config,id:string,target:string,index?:number)=>request<{config:Config;diff:{added:string[];removed:string[]}}>('POST','/api/presets/preview',{config,id,target,index}),
  resourceExchangeAvailable: true,
  previewResources: (format: ResourceFormat, file: Blob) => request<ResourcePreview>('POST', `/api/resources/preview?format=${format}`, file),

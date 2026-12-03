@@ -27,7 +27,10 @@ func (d *Daemon) watch(ctx context.Context) {
 		// or firewall-only repair to update the plan.
 		retryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if err := d.applyLocked(retryCtx, prev); err != nil {
+		// Rollback may stay pending while the previous ingress is unavailable.
+		// Keep its detached guard alive without depending on an fw4 event.
+		d.ensureDetachedScopeGuard(retryCtx)
+		if err := d.restoreConfigurationLocked(retryCtx, prev); err != nil {
 			d.log.Error("retry previous configuration", "err", err)
 		}
 		return
@@ -49,7 +52,7 @@ func (d *Daemon) watch(ctx context.Context) {
 		// Compile and publish separately: a rejected compile leaves the
 		// accepted artifacts untouched, while a partial publication must stay
 		// detached until every rule-set is rewritten.
-		out, err := d.compileConfigLocked(d.cfg, topology, routing)
+		out, err := d.compileRuntimeConfigLocked(d.cfg, topology, routing, d.currentScopeGuard())
 		if err != nil {
 			d.neighbors = previous
 			d.neighborUpdatePending = true
@@ -73,7 +76,7 @@ func (d *Daemon) watch(ctx context.Context) {
 		// pick up changes without restarting.
 		if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
 			d.log.Error("restart sing-box", "err", err)
-			if ndmsChanged {
+			if ndmsChanged || out.Plan.OpenWrtScope != nil {
 				d.neighbors = previous
 				d.dependenciesPending = true
 				d.discardUnsafePlanLocked(ctx)

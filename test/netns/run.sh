@@ -321,12 +321,28 @@ ok "primary recovered and traffic returned after up_after"
 ip netns exec wan python3 -u -m http.server 853 --bind 198.51.100.3 >/tmp/dot-guard.log 2>&1 &
 sleep 1
 ip netns exec client curl -fsS -m 3 http://198.51.100.3:853/ >/dev/null || fail "853 baseline"
-api_get config | python3 -c 'import json,sys;c=json.load(sys.stdin);c["dns"]["block_encrypted"]=True;print(json.dumps(c))' >/tmp/guard-config.json
+# A separate forwarding rule must not inherit the local listener exception.
+forward_853() {
+	iptables -t nat "$1" PREROUTING -i br0 -s 192.168.77.11 -d 198.51.100.3 -p tcp --dport 53 \
+		-j DNAT --to-destination 198.51.100.3:853
+}
+forward_853 -I
+ip netns exec client curl --interface 192.168.77.11 -fsS -m 3 http://198.51.100.3:53/ >/dev/null || fail "forwarded 53-to-853 baseline"
+api_get config | python3 -c 'import json,sys;c=json.load(sys.stdin);c["dns"].update(block_encrypted=True,listen="0.0.0.0:853");print(json.dumps(c))' >/tmp/guard-config.json
 curl -fsS -m 10 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data-binary @/tmp/guard-config.json http://127.0.0.1:8086/api/config >/dev/null || fail "guard apply"
 if ip netns exec client curl -fsS -m 3 http://198.51.100.3:853/ >/dev/null 2>&1; then fail "DoT guard bypassed by TCP redirect"; fi
+if ip netns exec client curl --interface 192.168.77.11 -fsS -m 3 http://198.51.100.3:53/ >/dev/null 2>&1; then fail "DNS guard allowed forwarded 53-to-853 DNAT"; fi
+forward_853 -D
 api_get config/previous | python3 -c 'import json,sys;assert not json.load(sys.stdin)["dns"].get("block_encrypted",False)' || fail "previous YAML backup"
-dig +short +time=2 +tries=1 @127.0.0.1 -p 5354 example.test A | grep -q '198.51.100.2' || fail "guard blocked own DNS"
-ok "DNS guard rejects redirected port 853, own resolver works, previous YAML available"
+for transport in +notcp +tcp; do
+	a=$(ip netns exec client dig "$transport" +short +time=2 +tries=1 @8.8.8.8 example.test A) || fail "DNS redirect to local port 853 ($transport)"
+	[ "$a" = "198.51.100.2" ] || fail "DNS redirect to local port 853 ($transport): '$a'"
+	if ip netns exec client dig "$transport" +short +time=2 +tries=1 @192.168.77.1 -p 853 example.test A >/dev/null 2>&1; then
+		fail "DNS guard allowed a direct query to local port 853 ($transport)"
+	fi
+done
+dig +short +time=2 +tries=1 @127.0.0.1 -p 853 example.test A | grep -q '198.51.100.2' || fail "guard blocked own DNS"
+ok "DNS guard blocks client port 853 but permits UDP/TCP DNS redirected from 53 to the local listener"
 
 # --- Activation is applied through the real API without deleting profiles or references.
 # Register cleanup before creating this phase's uniquely owned temporary directory.

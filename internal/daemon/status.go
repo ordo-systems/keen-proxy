@@ -42,8 +42,13 @@ type Status struct {
 	OnlineDevices int       `json:"online_devices"`
 	DNS           string    `json:"dns"`
 	Firewall      bool      `json:"firewall"`
-	Restored      int       `json:"restored"`
-	GeoIP         GeoInfo   `json:"geoip"`
+	// OpenWrtScope is active when the scope firewall and both listeners are
+	// ready, guarded when only the fenced plan with ordinary rules is healthy,
+	// and unavailable for any other configured state. An empty value means the
+	// applied configuration does not use openwrt_scope.
+	OpenWrtScope string  `json:"openwrt_scope,omitempty"`
+	Restored     int     `json:"restored"`
+	GeoIP        GeoInfo `json:"geoip"`
 	// ConnCountries maps connection IDs to server country codes for flags.
 	ConnCountries map[string]string `json:"conn_countries"`
 	// Failover maps fallback-enabled connection IDs to their selected members.
@@ -86,6 +91,13 @@ func (d *Daemon) Status(ctx context.Context) Status {
 		st.DNS = d.dns.Addr()
 	}
 	st.Firewall = d.planOn && !d.planPending && !d.planDetachPending && !d.dependenciesPending && d.opt.Firewall.Healthy(ctx, d.plan)
+	// A pending rollback keeps the previous snapshot even if d.cfg was briefly
+	// replaced while preparing a rejected draft.
+	scopeCfg := d.cfg
+	if d.rollbackPending != nil {
+		scopeCfg = d.rollbackPending
+	}
+	st.OpenWrtScope = d.openWrtScopeStateLocked(scopeCfg, st.Firewall)
 	st.SavePending = d.unsaved != nil
 	st.ConfigRevision = d.cfg.Revision
 	st.GeoIP = d.geoInfoLocked()

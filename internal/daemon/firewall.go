@@ -22,6 +22,13 @@ const firewallDetachTimeout = time.Second
 const firewallStartupDetachTimeout = 10 * time.Second
 const firewallRemoveTimeout = 10 * time.Second
 
+func (d *Daemon) openWrtScopePreflight(ctx context.Context, cfg *model.Config) error {
+	if cfg.OpenWrtScope == nil {
+		return nil
+	}
+	return d.opt.Firewall.CheckOpenWrtScopePlatform(ctx)
+}
+
 // installFirewall installs the current plan and makes shutdown responsible for its cleanup.
 // A failed update stays pending even when the previous entry jumps remain installed.
 func (d *Daemon) installFirewall(ctx context.Context) error {
@@ -34,9 +41,40 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 		}
 		d.plan.DNSPort = addr.Port()
 	}
+	if d.plan.ScopeGuardOnly {
+		// Stop admitting scoped traffic before changing the ordinary entry rules.
+		d.scopeMayExist = true
+		if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.plan); err != nil {
+			d.planPending = true
+			return err
+		}
+		d.installedScope = d.plan
+	}
 	// A failed restore can still leave some tables or entry jumps installed.
 	d.planOn = true
 	if err := d.opt.Firewall.Apply(ctx, d.plan); err != nil {
+		d.planPending = true
+		return err
+	}
+	if d.plan.ScopeGuardOnly {
+		d.planPending = false
+		return nil
+	}
+	if d.plan.OpenWrtScope != nil {
+		// Commit the scope only after the legacy app/DNS fallback guards exist.
+		if err := d.opt.Firewall.CheckOpenWrtScopePlatform(ctx); err != nil {
+			d.planPending = true
+			return err
+		}
+		// Cancellation can win after the kernel commits, while nft still exits
+		// with an error. Rollback must account for that possible table.
+		d.scopeMayExist = true
+		if err := d.opt.Firewall.InstallOpenWrtScope(ctx, d.plan); err != nil {
+			d.planPending = true
+			return err
+		}
+		d.installedScope = d.plan
+	} else if err := d.removeOpenWrtScope(ctx); err != nil {
 		d.planPending = true
 		return err
 	}
@@ -48,6 +86,12 @@ func (d *Daemon) detachFirewallLocked(ctx context.Context, budget time.Duration)
 	d.planDetachPending = true
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
+	if d.installedScope.OpenWrtScope != nil {
+		// Do not leave an active scope pointing at unready engine/DNS dependencies.
+		if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.installedScope); err != nil {
+			return err
+		}
+	}
 	// The superset of jumps also covers residual TPROXY rules from a crash
 	// or a partially applied mode change.
 	if err := d.opt.Firewall.Detach(ctx, netfilter.Plan{Mode: model.InterceptTProxy}); err != nil {
@@ -55,6 +99,24 @@ func (d *Daemon) detachFirewallLocked(ctx context.Context, budget time.Duration)
 	}
 	d.planOn, d.planDetachPending = false, false
 	return nil
+}
+
+// ensureDetachedScopeGuard repairs a lost guard even while topology is invalid
+// and ordinary firewall reconciliation is not allowed to install a plan.
+func (d *Daemon) ensureDetachedScopeGuard(ctx context.Context) bool {
+	if d.planOn || d.installedScope.OpenWrtScope == nil {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(ctx, firewallDetachTimeout)
+	defer cancel()
+	if d.opt.Firewall.VerifyOpenWrtScopeGuard(ctx, d.installedScope) == nil {
+		return true
+	}
+	if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.installedScope); err != nil {
+		d.log.Warn("repair detached OpenWrt scope guard", "err", err)
+		return false
+	}
+	return true
 }
 
 // checkFirewall runs under d.mu. An installed or pending plan can be repaired;
@@ -66,7 +128,11 @@ func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
 	}
 	started := time.Now()
 	before := d.opt.Firewall.Check(ctx, d.plan)
-	if ctx.Err() != nil || (before == nil && !d.planPending) {
+	if ctx.Err() != nil {
+		return
+	}
+	if before == nil && !d.planPending {
+		d.resumeDNSAfterFirewallLocked()
 		return
 	}
 
@@ -77,10 +143,18 @@ func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
 	}
 	if event.Outcome == "restored" {
 		d.restored++
+		d.resumeDNSAfterFirewallLocked()
 	}
 	duration := time.Since(started).Milliseconds()
 	event.DurationMS = &duration
 	d.recordFirewallRecovery(event)
+}
+
+func (d *Daemon) resumeDNSAfterFirewallLocked() {
+	if d.dnsResumeAfterFirewall {
+		d.dnsResumeAfterFirewall = false
+		d.dnsAdmission.Resume()
+	}
 }
 
 // repairFirewall retries once when an owned jump disappears during installation
@@ -168,6 +242,28 @@ func (d *Daemon) recordFirewallRecovery(event *journal.FirewallEvent) {
 
 // removeFirewall removes active interception rules using a fresh bounded context.
 func (d *Daemon) removeFirewall() error {
+	var legacyErr error
+	if d.planOn || d.planPending || d.planDetachPending || d.rollbackPending != nil {
+		legacyErr = d.removeLegacyFirewall()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), firewallRemoveTimeout)
+	defer cancel()
+	return errors.Join(legacyErr, d.removeOpenWrtScope(ctx))
+}
+
+func (d *Daemon) removeOpenWrtScope(ctx context.Context) error {
+	if !d.scopeMayExist {
+		return nil
+	}
+	if err := d.opt.Firewall.RemoveOpenWrtScope(ctx); err != nil {
+		return err
+	}
+	d.installedScope = netfilter.Plan{}
+	d.scopeMayExist = false
+	return nil
+}
+
+func (d *Daemon) removeLegacyFirewall() error {
 	// Cleanup must also run after the serving context is canceled. A full
 	// Remove flushes and deletes owned chains, so it needs more than the short
 	// watchdog detach budget to leave clients fail-open.

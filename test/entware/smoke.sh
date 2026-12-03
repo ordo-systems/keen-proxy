@@ -141,6 +141,30 @@ code=$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' -X PUT \
 test "$code" = 409
 test ! -e /opt/etc/keenproxy/config.yaml.autoload-guard
 echo 'PASS: Entware without Keenetic firmware rejects autoload enrollment'
+
+# A valid OpenWrt draft must not replace the live Entware rules or saved YAML.
+cp /opt/etc/keenproxy/config.yaml /tmp/pre-scope.yaml
+code=$(curl -sS --max-time 5 -o /tmp/scope-rejection -w '%{http_code}' -X PUT \
+    -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+    --data-binary @- http://127.0.0.1:8086/api/config <<'JSON'
+{
+  "lan": {"interface": "kp-lan", "wan": "kp-wan"},
+  "api": {"listen": "127.0.0.1:8086", "token_file": "/opt/etc/keenproxy/token"},
+  "dns": {"listen": "127.0.0.1:5354", "upstreams": ["udp://198.51.100.2:53"]},
+  "intercept": {"mode": "tproxy"},
+  "openwrt_scope": {"ingress":"kp-lan","group":"Work","dns_listen":"192.0.2.1:15354","dns_upstream":"udp://10.77.0.53","tcp_port":18082,"reply_mark":12},
+  "connections": [{"id":"corporate","name":"Corporate","type":"singbox","outbound":{"type":"direct","bind_interface":"oc-work"}}],
+  "groups": [{"name":"Work","target":"corporate","entries":["work.example","10.77.0.80/32"]}]
+}
+JSON
+)
+cat /tmp/scope-rejection
+test "$code" = 422
+grep -Fq 'openwrt_scope requires nftables and the OpenWrt fw4 table' /tmp/scope-rejection
+cmp /tmp/pre-scope.yaml /opt/etc/keenproxy/config.yaml
+/opt/sbin/iptables -t nat -C PREROUTING -j KEENPROXY_DNS
+ip netns exec lan ping -n -c 1 -W 2 198.51.100.2
+echo 'PASS: OpenWrt scope rejected without disrupting Entware'
 /opt/bin/sh /opt/etc/init.d/S99keenproxy stop
 printf '%s\n' 'PASS: Entware S99keenproxy update and rollback with real IPv4/IPv6 packets'
 

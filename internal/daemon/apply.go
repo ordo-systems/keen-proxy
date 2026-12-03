@@ -92,6 +92,10 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		cfg = &candidate
 	}
 	by, from := applyActor(ctx)
+	if err := d.openWrtScopePreflight(ctx, cfg); err != nil {
+		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		return err
+	}
 	if err := d.tproxyPreflight(ctx, cfg, nil); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
@@ -99,7 +103,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	if err := d.applyAdmissionLocked(ctx); err != nil {
 		return err
 	}
-	topology, err := d.prepareTopologyLocked(ctx, cfg.LAN)
+	topology, err := d.prepareTopologyLocked(ctx, cfg)
 	if err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
@@ -120,7 +124,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		// Rollback must compile from the previous snapshot, not from draft ingress
 		// or a second ARP scan.
 		d.neighbors = neighbors
-		if errors.Is(err, compile.ErrIngressRuleBudget) || errors.Is(err, compile.ErrSubscriptionProfile) {
+		if errors.Is(err, compile.ErrIngressRuleBudget) || errors.Is(err, compile.ErrOpenWrtScopeTopology) || errors.Is(err, compile.ErrSubscriptionProfile) {
 			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 			return err
 		}
@@ -143,13 +147,13 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 				parent = context.Background()
 			}
 			rollbackCtx, cancel := context.WithTimeout(parent, 10*time.Second)
-			rbErr := d.applyLocked(rollbackCtx, prev)
+			rbErr := d.restoreConfigurationLocked(rollbackCtx, prev)
 			cancel()
 			if rbErr != nil {
 				d.log.Error("rollback also failed", "err", rbErr)
 				details += "; rollback also failed: " + rbErr.Error()
 				rollbackRestore = journalRestoreFailure(rbErr)
-				if errors.Is(rbErr, errProtectionPreflight) || !d.planPending {
+				if !errors.Is(rbErr, errInstallInterception) {
 					// The previous plan is not prepared even if ingress did not
 					// change. Never allow a firewall-only retry of the draft.
 					if d.planOn && !d.planDetachPending {
@@ -159,10 +163,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 						}
 					}
 					// The draft may have opened a wider DNS listener.
-					if d.dns != nil {
-						d.dns.Close()
-						d.dns = nil
-					}
+					d.closeDNSLocked()
 					d.plan = netfilter.Plan{Mode: d.plan.Mode} // retain only what is needed to clean up owned chains
 					d.planPending = false
 					d.cfg = prev
@@ -205,6 +206,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	d.syncSubscriptionSourcesLocked(prev, cfg)
 	d.trackRemovedConnectionsLocked(prev, cfg)
 	d.live.Store(cfg)
+	d.dnsAdmission.Resume()
 	if activation != nil {
 		d.startupBlocked = nil
 		close(activation)
@@ -234,9 +236,23 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	return nil
 }
 
+var errInstallInterception = errors.New("interception rules")
+
+// Both rollback entry points hand over to firewall-only recovery only once
+// the previous core and DNS listener are ready.
+func (d *Daemon) restoreConfigurationLocked(ctx context.Context, cfg *model.Config) error {
+	err := d.applyLocked(ctx, cfg)
+	if errors.Is(err, errInstallInterception) {
+		d.dnsResumeAfterFirewall = true
+	} else if err == nil {
+		d.dnsAdmission.Resume()
+	}
+	return err
+}
+
 // applyLocked reconciles runtime state with cfg while d.mu is held.
 func (d *Daemon) applyLocked(ctx context.Context, cfg *model.Config) error {
-	topology, err := d.prepareTopologyLocked(ctx, cfg.LAN)
+	topology, err := d.prepareTopologyLocked(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -259,6 +275,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	if err != nil {
 		return err
 	}
+	rebindScope := d.scopeDeviceChanged(topology)
 	prepared := false
 	applied := false
 	defer func() {
@@ -272,6 +289,13 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 			return err
 		}
 		prepared = true
+		d.dnsAdmission.Suspend()
+		d.dnsResumeAfterFirewall = false
+		if rebindScope {
+			if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
+				return fmt.Errorf("guard scope before rebinding listeners: %w", err)
+			}
+		}
 		// Publishing can change the old plan's dependencies before iptables.
 		d.planPending = false
 		d.resetDomainGeneration()
@@ -290,6 +314,9 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		return err
 	}
 	coreCtx := engine.WithPostStartHook(ctx, d.reselectWith)
+	if rebindScope {
+		coreCtx = engine.WithForcedRestart(coreCtx)
+	}
 	restarted, err := d.eng.ApplyPrepared(coreCtx, out.SingBox, prepare)
 	if !coreStarted.IsZero() {
 		timing.end("sing-box apply", coreStarted, err == nil)
@@ -309,14 +336,13 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	d.dependenciesPending = false
 	d.filters.Configure(cfg.Filters)
 
-	if d.dns == nil || prev == nil || d.rollbackPending != nil ||
-		(len(prev.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
-		dnsFrontendChanged(prev.DNS, cfg.DNS) || dnsGroupsChanged(prev.Groups, cfg.Groups) ||
-		(cfg.DNS.Route == "connection" && dnsOutboundPrefix(prev, cfg.DNS.Connection) != dnsOutboundPrefix(cfg, cfg.DNS.Connection)) {
-		if d.dns != nil {
-			d.dns.Close()
-			d.dns = nil
-		}
+	if d.dns == nil || d.rollbackPending != nil || rebindScope ||
+		(cfg.OpenWrtScope != nil && d.dnsScoped == nil) ||
+		!reflect.DeepEqual(d.dnsPolicy.OpenWrtScope, cfg.OpenWrtScope) ||
+		(len(d.dnsPolicy.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
+		dnsFrontendChanged(d.dnsPolicy.DNS, cfg.DNS) || dnsGroupsChanged(d.dnsPolicy.Groups, cfg.Groups) ||
+		(cfg.DNS.Route == "connection" && dnsOutboundPrefix(d.dnsPolicy, cfg.DNS.Connection) != dnsOutboundPrefix(cfg, cfg.DNS.Connection)) {
+		d.closeDNSLocked()
 		phase = timing.begin("DNS listener")
 		err := d.startDNS()
 		timing.end("DNS listener", phase, err == nil)
@@ -327,7 +353,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 
 	// Detach the old mode before changing the routing it depends on.
 	if d.plan.Mode != "" && d.plan.Mode != out.Plan.Mode {
-		if err := d.removeFirewall(); err != nil {
+		if err := d.removeLegacyFirewall(); err != nil {
 			return fmt.Errorf("remove previous interception: %w", err)
 		}
 	}
@@ -349,18 +375,19 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 
 	d.plan = out.Plan
 	d.topology = topology
+	d.scopeBoundIfIndex = topology.ScopeIfIndex
 	d.rollbackPending = nil // The plan and dependencies are ready; firewall-only retries are safe.
 	phase = timing.begin("firewall")
 	err = d.installFirewall(ctx)
 	timing.end("firewall", phase, err == nil)
 	if err != nil {
-		if d.startupBlocked == nil {
+		if d.startupBlocked == nil && d.plan.OpenWrtScope == nil && !d.scopeMayExist {
 			if cleanupErr := d.removeFirewall(); cleanupErr != nil {
 				err = errors.Join(err, fmt.Errorf("remove failed interception: %w", cleanupErr))
 			}
-			d.planPending = true
 		}
-		return fmt.Errorf("interception rules: %w", err)
+		d.planPending = true
+		return fmt.Errorf("%w: %w", errInstallInterception, err)
 	}
 	if d.startupBlocked == nil {
 		d.commitMemoryLimit(cfg)

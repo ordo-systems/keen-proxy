@@ -12,3 +12,8 @@ import (
 func ReadTopology(lan model.LAN) (Topology, error) {
 	return Topology{Ingress: IngressSelection{Interfaces: lan.IngressInterfaces()}}, nil
 }
+
+// ReadScopedTopology is a compile-only stand-in on non-Linux platforms.
+func ReadScopedTopology(lan model.LAN, _ *model.OpenWrtScope) (Topology, error) {
+	return ReadTopology(lan)
+}

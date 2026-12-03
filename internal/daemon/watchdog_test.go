@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
+
 	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
@@ -276,6 +278,7 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 			cfg := &model.Config{}
 			cfg.Defaults()
 			cfg.DNS.Listen = "127.0.0.1:0"
+			cfg.DNS.FirefoxCanary = true
 			cfg.DNS.BypassSources = []string{"192.0.2.53"}
 			if trigger == "netfilter_hook" {
 				cfg.Groups = []model.Group{{Name: "Country route", Target: model.TargetDirect, Countries: []string{"RU"}}}
@@ -295,6 +298,16 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 			})
 
 			listening := d.dns
+			assertDNS := func(code int) {
+				t.Helper()
+				for _, network := range []string{"udp", "tcp"} {
+					client := &dns.Client{Net: network, Timeout: time.Second}
+					r, _, err := client.Exchange(new(dns.Msg).SetQuestion("use-application-dns.net.", dns.TypeA), listening.Addr())
+					if err != nil || r.Rcode != code || len(r.Answer) != 0 {
+						t.Errorf("%s DNS: wanted %s, got %v (%v)", network, dns.RcodeToString[code], r, err)
+					}
+				}
+			}
 			next := d.Config()
 			// Match the panel's normalization of omitted groups or entries.
 			if len(next.Groups) == 0 {
@@ -322,6 +335,7 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 			if d.dns != listening {
 				t.Fatal("changing DNS interception exceptions restarted the DNS listener")
 			}
+			assertDNS(dns.RcodeServerFailure)
 			runner.applyErr = nil
 			if trigger == "watchdog" {
 				// Neighbor discovery must continue even while the previous plan is pending.
@@ -341,6 +355,7 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 			if !strings.Contains(runner.restoreInput, "-s 192.0.2.53/32") || strings.Contains(runner.restoreInput, "-s 192.0.2.54/32") {
 				t.Fatalf("recovered firewall did not use previous DNS bypass sources:\n%s", runner.restoreInput)
 			}
+			assertDNS(dns.RcodeNameError)
 			d.shutdown()
 			stopped = true
 			if !runner.missing {

@@ -20,6 +20,23 @@ import (
 // clientKey carries the actual DNS socket peer, not data supplied by the requester.
 type clientKey struct{}
 
+// connectedDatagram preserves datagram framing when a tunnel dialer returns
+// a connected UDP transport wrapped as net.Conn.
+type connectedDatagram struct{ net.Conn }
+
+func (c connectedDatagram) ReadFrom(p []byte) (int, net.Addr, error) {
+	n, err := c.Read(p)
+	return n, c.RemoteAddr(), err
+}
+
+func (c connectedDatagram) WriteTo(p []byte, addr net.Addr) (int, error) {
+	remote := c.RemoteAddr()
+	if addr == nil || remote == nil || addr.Network() != remote.Network() || addr.String() != remote.String() {
+		return 0, fmt.Errorf("cannot change the peer of a connected DNS datagram")
+	}
+	return c.Write(p)
+}
+
 // exchangeTransport uses configured or explicit direct dialing with bootstrap IPs and TLS identity.
 // It bounds response reads and retries truncated UDP answers over TCP.
 func (s *Server) exchangeTransport(ctx context.Context, u model.Upstream, req *dns.Msg, direct bool) (*dns.Msg, error) {
@@ -117,6 +134,13 @@ func (s *Server) exchangeTransport(ctx context.Context, u model.Upstream, req *d
 				return nil, err
 			}
 			conn = tc
+		}
+		if network == "udp" {
+			// miekg/dns checks the interface to distinguish UDP from the
+			// two-byte TCP length prefix; the dialer's network is authoritative.
+			if _, ok := conn.(net.PacketConn); !ok {
+				conn = connectedDatagram{conn}
+			}
 		}
 		c := &dns.Client{Net: network, UDPSize: dns.DefaultMsgSize}
 		resp, _, err := c.ExchangeWithConnContext(ctx, req, &dns.Conn{Conn: conn, UDPSize: dns.DefaultMsgSize})

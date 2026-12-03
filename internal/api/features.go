@@ -76,9 +76,28 @@ type featureDaemon interface {
 	CheckDNS(context.Context, *model.Config) (daemon.DNSCheck, error)
 }
 
+// scopeFeatureDaemon exposes a bounded, read-only OpenWrt capability probe.
+// Older daemons and the demo do not implement it, so the field stays absent.
+type scopeFeatureDaemon interface {
+	OpenWrtScopeCapability(context.Context) (available, retryable bool)
+}
+
 func (s *Server) features(w http.ResponseWriter, r *http.Request) {
 	if d, ok := s.D.(featureDaemon); ok {
-		writeJSON(w, 200, map[string]any{"dns": d.DNSInfo(), "filters": d.FilterStatus()})
+		out := map[string]any{"dns": d.DNSInfo(), "filters": d.FilterStatus()}
+		// Monitor polls DNS/filter status; only the network settings request
+		// needs the external platform probe.
+		if r.URL.Query().Get("openwrt_scope") == "1" {
+			if p, ok := s.D.(scopeFeatureDaemon); ok {
+				available, retryable := p.OpenWrtScopeCapability(r.Context())
+				if available {
+					out["openwrt_scope_available"] = true
+				} else if retryable {
+					out["openwrt_scope_probe_failed"] = true
+				}
+			}
+		}
+		writeJSON(w, 200, out)
 		return
 	}
 	writeJSON(w, 200, map[string]any{"demo": true, "dns": daemon.DNSInfo{}, "filters": []filterlist.State{}})

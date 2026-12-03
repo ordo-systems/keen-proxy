@@ -47,6 +47,7 @@ type Options struct {
 	Log           *slog.Logger
 	Journals      journal.Set                                                          // nil creates in-memory journals
 	SingBoxLog    string                                                               // sing-box log destination (see engine.LogOutput)
+	NativeOpenWrt bool                                                                 // native controller permits probing for an orphaned nft scope on startup
 	DeviceNames   func(context.Context, map[string]netip.Addr) map[string]devices.Name // optional local name source
 	// OnStartupBlocked runs under the daemon lock once management-only startup
 	// is initialized. It must return promptly without calling daemon methods.
@@ -102,20 +103,28 @@ type Daemon struct {
 	unsaved *model.Config
 	// retiredTags lists removed connection IDs whose tracker history and
 	// rule-set files are dropped once their last flow closes.
-	retiredTags  map[string]bool
-	eng          engine.Engine
-	dns          *dnsfront.Server
-	route        netfilter.TProxyRoute
-	routeRelease func() error // non-nil while a TPROXY policy route is acquired
+	retiredTags            map[string]bool
+	eng                    engine.Engine
+	dns                    *dnsfront.Server
+	dnsScoped              *dnsfront.Server
+	dnsScopeResolver       *dnsfront.Server
+	dnsPolicy              *model.Config // bound listener policy, not the last Apply attempt
+	dnsAdmission           dnsfront.Admission
+	dnsResumeAfterFirewall bool // rollback restored the previous dependencies, but not its firewall
+	route                  netfilter.TProxyRoute
+	routeRelease           func() error // non-nil while a TPROXY policy route is acquired
 
-	plan        netfilter.Plan
-	planOn      bool // entry jumps may be installed (also after a partial install)
-	planPending bool // installation failed after the plan and its dependencies were prepared
+	plan           netfilter.Plan
+	planOn         bool           // entry jumps may be installed (also after a partial install)
+	planPending    bool           // installation failed after the plan and its dependencies were prepared
+	installedScope netfilter.Plan // last committed nft scope, independent of legacy plan rollback
+	scopeMayExist  bool           // includes startup orphans and transactions with uncertain completion
 	// dependenciesPending marks rule-set files or engine state that may be
 	// partially updated. Jumps stay detached until a full republish succeeds.
 	dependenciesPending bool
 	// topology is the accepted runtime snapshot used by later recompiles.
-	topology netfilter.Topology
+	topology          netfilter.Topology
+	scopeBoundIfIndex int // device bound by the scoped TCP inlet, including when guarded
 	// ingressNotice deduplicates operator logs about skipped ingress.
 	ingressNotice string
 
@@ -295,12 +304,30 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		return nil, err
 	}
 	catalog.AutoUpdate(cfg)
+	if cfg.OpenWrtScope != nil {
+		if err := cfg.Validate(); err != nil {
+			timing.end("configuration", phase, false)
+			return nil, err
+		}
+	}
 	cfg.Revision = d.nextRevisionLocked()
 	timing.end("configuration", phase, true)
 	d.started = time.Now()
 	phase = timing.begin("interception preflight")
-	tproxyEnrolled, autoloadErr := d.autoloadKernelModulesLocked(ctx, cfg.Intercept.Mode == model.InterceptTProxy)
-	blocked := d.tproxyPreflight(ctx, cfg, autoloadErr)
+	if d.opt.NativeOpenWrt {
+		// Native fw4 startup can clean an orphan idempotently; do not make
+		// cleanup depend on a one-off probe succeeding.
+		d.scopeMayExist = true
+	} else if cfg.OpenWrtScope != nil {
+		d.scopeMayExist = d.opt.Firewall.HasOpenWrtScope(ctx)
+	}
+	blocked := d.openWrtScopePreflight(ctx, cfg)
+	tproxyEnrolled := false
+	if blocked == nil {
+		var autoloadErr error
+		tproxyEnrolled, autoloadErr = d.autoloadKernelModulesLocked(ctx, cfg.Intercept.Mode == model.InterceptTProxy)
+		blocked = d.tproxyPreflight(ctx, cfg, autoloadErr)
+	}
 	timing.end("interception preflight", phase, blocked == nil)
 	if ctx.Err() != nil {
 		return nil, nil
@@ -317,7 +344,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	timing.end("geo databases", phase, len(d.geo.errs) == 0)
 	phase = timing.begin("LAN topology and neighbors")
 	multiLAN := len(cfg.LAN.AdditionalInterfaces) != 0
-	topology, topologyErr := d.readTopology(cfg.LAN)
+	topology, topologyErr := d.readConfigTopology(cfg)
 	if topologyErr != nil {
 		// Never substitute all configured interfaces when the snapshot that
 		// decides eligibility is unavailable.
@@ -336,6 +363,11 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		}
 	}
 	timing.end("LAN topology and neighbors", phase, topologyErr == nil)
+	if blocked == nil && d.opt.NativeOpenWrt && cfg.Intercept.Mode == model.InterceptRedirect {
+		// A previous scoped process used TPROXY. Remove stale entry jumps
+		// before publishing REDIRECT, which would not overwrite mangle.
+		blocked = d.detachFirewallLocked(ctx, firewallStartupDetachTimeout)
+	}
 	if blocked == nil {
 		d.startingInterception = true
 		err := activate(ctx, cfg)
@@ -345,7 +377,9 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 			// management remains available for recovery.
 			if !errors.Is(err, errProtectionPreflight) &&
 				!errors.Is(err, compile.ErrIngressRuleBudget) &&
+				!errors.Is(err, compile.ErrOpenWrtScopeTopology) &&
 				!errors.Is(err, compile.ErrSubscriptionProfile) &&
+				!(cfg.OpenWrtScope != nil && errors.Is(err, errInstallInterception)) &&
 				(!tproxyEnrolled || (!d.planPending && !errors.Is(err, errPolicyRouteAcquisition))) {
 				d.startupTopology = nil
 				return nil, err
@@ -374,6 +408,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		return d.startupBlocked, nil
 	}
 	d.live.Store(cfg)
+	d.dnsAdmission.Resume()
 	d.log.Info("keenProxy started", "mode", cfg.Intercept.Mode, "sources", d.plan.SourceCount(), "dns", d.dns.Addr(), "startup_elapsed_ms", time.Since(started).Milliseconds())
 	d.audit("system", "Start keenProxy", "core", "ok",
 		fmt.Sprintf("interception %s, sources %d, DNS %s", cfg.Intercept.Mode, d.plan.SourceCount(), d.dns.Addr()))
@@ -385,6 +420,21 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 
 // startDNS installs runtime matchers and opens both DNS transports before interception.
 func (d *Daemon) startDNS() error {
+	cfg := d.dnsListenerConfig()
+	s := dnsfront.New(cfg)
+	if err := s.Start(); err != nil {
+		s.Close()
+		return err
+	}
+	if err := d.startScopedDNS(cfg); err != nil {
+		s.Close()
+		return err
+	}
+	d.dns, d.dnsPolicy = s, d.cfg
+	return nil
+}
+
+func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 	var blocks []model.Group
 	for _, g := range d.cfg.Groups {
 		if !g.Disabled && g.Target == model.TargetBlock {
@@ -393,6 +443,7 @@ func (d *Daemon) startDNS() error {
 	}
 	m := lists.New(blocks)
 	cfg := d.dnsConfig(d.cfg.DNS, d.cfg)
+	cfg.Admission = &d.dnsAdmission
 	cfg.IPv4Only = len(d.cfg.LAN.AdditionalInterfaces) != 0
 	cfg.Observe = d.observeDomain
 	cfg.DropAAAA = true
@@ -406,11 +457,5 @@ func (d *Daemon) startDNS() error {
 	}
 	cfg.OnRoute = d.recordDNSRoute
 	cfg.OnBlock = d.recordDNSBlock
-	s := dnsfront.New(cfg)
-	if err := s.Start(); err != nil {
-		s.Close()
-		return err
-	}
-	d.dns = s
-	return nil
+	return cfg
 }

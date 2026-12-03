@@ -3,16 +3,23 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/netip"
 	"slices"
 	"strings"
+	"syscall"
 
+	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"github.com/sagernet/sing-box/common/redir"
+	"github.com/sagernet/sing/common/control"
 )
 
 // prepareTopologyLocked reads one runtime snapshot before replacing the active
 // or pending plan. A failed snapshot must not be papered over with a stale view.
-func (d *Daemon) prepareTopologyLocked(ctx context.Context, lan model.LAN) (netfilter.Topology, error) {
+func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config) (netfilter.Topology, error) {
 	if err := ctx.Err(); err != nil {
 		return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 	}
@@ -26,16 +33,23 @@ func (d *Daemon) prepareTopologyLocked(ctx context.Context, lan model.LAN) (netf
 		d.startupTopology = nil
 		return topology, nil
 	}
-	topology, err := d.readTopology(lan)
+	topology, err := d.readConfigTopology(cfg)
 	if err == nil {
 		err = ctx.Err()
 	}
 	if err != nil {
 		return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 	}
-	d.normalizeTopology(&topology, lan)
+	d.normalizeTopology(&topology, cfg.LAN)
 	d.logIngress(topology.Ingress)
 	return topology, nil
+}
+
+func (d *Daemon) readConfigTopology(cfg *model.Config) (netfilter.Topology, error) {
+	if cfg.OpenWrtScope != nil {
+		return netfilter.ReadScopedTopology(cfg.LAN, cfg.OpenWrtScope)
+	}
+	return d.readTopology(cfg.LAN)
 }
 
 // normalizeTopology keeps compile-only stubs on the configured interface list
@@ -66,6 +80,10 @@ func (d *Daemon) logIngress(selection netfilter.IngressSelection) {
 	}
 }
 
+func (d *Daemon) scopeDeviceChanged(topology netfilter.Topology) bool {
+	return d.scopeBoundIfIndex != 0 && topology.ScopeIfIndex != 0 && d.scopeBoundIfIndex != topology.ScopeIfIndex
+}
+
 // refreshTopologyLocked reads one runtime snapshot and reconciles protected
 // destinations, eligible ingress interfaces, and pending detaches. An ingress
 // change recompiles rules even when no source policy or protected prefix moved,
@@ -80,10 +98,13 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 			return netfilter.Topology{}, false
 		}
 	}
+	if !d.ensureDetachedScopeGuard(ctx) {
+		return netfilter.Topology{}, false
+	}
 	if d.rollbackPending != nil || d.cfg == nil || (!d.planOn && !d.planPending && !d.dependenciesPending) {
 		return netfilter.Topology{}, false
 	}
-	topology, err := d.readTopology(d.cfg.LAN)
+	topology, err := d.readConfigTopology(d.cfg)
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -97,20 +118,34 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 		}
 		return netfilter.Topology{}, false
 	}
+	return d.reconcileTopologyLocked(ctx, topology, probeScopedTCP, func() error {
+		return d.startScopedDNS(d.dnsListenerConfig())
+	})
+}
+
+func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter.Topology, probeTCP scopeTCPProbe, startDNS func() error) (netfilter.Topology, bool) {
 	d.normalizeTopology(&topology, d.cfg.LAN)
-	d.logIngress(topology.Ingress)
 	protectedChanged := !slices.Equal(topology.ProtectedPrefixes, d.plan.ProtectedPrefixes)
-	// Single-ingress keeps its historical behavior and does not depend on the
-	// runtime interface snapshot.
+	scope, err := d.prepareScopeRefreshLocked(ctx, topology, protectedChanged, probeTCP, startDNS)
+	if err != nil {
+		d.log.Warn("guard OpenWrt scope", "err", err)
+		d.discardUnsafePlanLocked(ctx)
+		return netfilter.Topology{}, false
+	}
+	d.logIngress(topology.Ingress)
+	// Legacy single-ingress does not depend on the runtime interface snapshot.
 	multiLAN := len(d.cfg.LAN.AdditionalInterfaces) != 0
-	ingressChanged := multiLAN && !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
-	if !d.dependenciesPending && !protectedChanged && !ingressChanged {
+	ingressChanged := (multiLAN || d.cfg.OpenWrtScope != nil) && !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
+	guardChanged := (scope.guard != compile.ScopeGuardNone) != d.plan.ScopeGuardOnly ||
+		(scope.guard == compile.ScopeGuardDropTCP && d.scopeBoundIfIndex != 0)
+	if !d.dependenciesPending && !protectedChanged && !ingressChanged && !guardChanged && !scope.dnsReopened {
 		d.topology = topology
 		return topology, true
 	}
 	previousNeighbors := d.neighbors
 	d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, multiLAN)
-	out, err := d.compileConfigLocked(d.cfg, topology, d.ndms.acceptedFor(d.cfg))
+	routing := d.ndms.acceptedFor(d.cfg)
+	out, err := d.compileRuntimeConfigLocked(d.cfg, topology, routing, scope.guard)
 	if err != nil {
 		d.neighbors = previousNeighbors
 		d.log.Error("recompile topology change", "err", err)
@@ -124,14 +159,18 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 		d.discardUnsafePlanLocked(ctx)
 		return netfilter.Topology{}, false
 	}
-	if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
+	out, err = d.applyTopologyCoreLocked(ctx, topology, routing, scope, out)
+	if err != nil {
 		d.neighbors = previousNeighbors
 		d.dependenciesPending = true
 		d.log.Error("restart sing-box after topology change", "err", err)
 		d.discardUnsafePlanLocked(ctx)
 		return netfilter.Topology{}, false
-	} else if restarted {
-		d.log.Warn("sing-box configuration changed after topology update, core restarted")
+	}
+	if scope.guard == compile.ScopeGuardDropTCP {
+		d.scopeBoundIfIndex = 0
+	} else if !out.Plan.ScopeGuardOnly {
+		d.scopeBoundIfIndex = topology.ScopeIfIndex
 	}
 	d.dependenciesPending = false
 	d.plan = out.Plan
@@ -143,7 +182,146 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 		d.discardUnsafePlanLocked(ctx)
 		return netfilter.Topology{}, false
 	}
+	if out.Plan.ScopeGuardOnly {
+		// A prior failed publication may have left a candidate DNS socket.
+		// Release it only after confirming the guard.
+		d.closeScopedDNSLocked()
+	}
+	d.resumeDNSAfterFirewallLocked()
 	return topology, true
+}
+
+type scopeTCPProbe func(context.Context, *netfilter.OpenWrtScopePlan, int) error
+
+type scopeRefresh struct {
+	guard       compile.ScopeGuard
+	tcpRebind   bool
+	dnsReopened bool
+}
+
+func (d *Daemon) currentScopeGuard() compile.ScopeGuard {
+	if !d.plan.ScopeGuardOnly {
+		return compile.ScopeGuardNone
+	}
+	return d.guardKeepingBoundTCP()
+}
+
+func (d *Daemon) guardKeepingBoundTCP() compile.ScopeGuard {
+	if d.scopeBoundIfIndex == 0 {
+		return compile.ScopeGuardDropTCP
+	}
+	return compile.ScopeGuardKeepTCP
+}
+
+// prepareScopeRefreshLocked fences only the installed scope before touching
+// its listeners. Socket availability does not change ordinary ingress eligibility.
+func (d *Daemon) prepareScopeRefreshLocked(ctx context.Context, topology netfilter.Topology, protectedChanged bool, probeTCP scopeTCPProbe, startDNS func() error) (scopeRefresh, error) {
+	scope := d.installedScope.OpenWrtScope
+	if d.cfg.OpenWrtScope == nil || scope == nil {
+		return scopeRefresh{}, nil
+	}
+	guard := compile.ScopeGuardNone
+	if topology.ScopeIfIndex == 0 {
+		guard = d.guardKeepingBoundTCP()
+	}
+	if protectedChanged || (d.plan.ScopeGuardOnly && d.scopeBoundIfIndex == 0) {
+		if dst, local := compile.OpenWrtScopeOverlap(scope.Destinations, topology.ProtectedPrefixes); local.IsValid() {
+			guard = compile.ScopeGuardDropTCP
+			if protectedChanged {
+				d.log.Warn("OpenWrt scope overlaps protected destination", "destination", dst, "protected", local)
+			}
+		}
+	}
+	tcpRebind := guard == compile.ScopeGuardNone && d.scopeBoundIfIndex != topology.ScopeIfIndex
+	dnsRebind := guard == compile.ScopeGuardNone && (d.dnsScoped == nil || tcpRebind)
+	if (!d.plan.ScopeGuardOnly && (guard != compile.ScopeGuardNone || dnsRebind)) ||
+		(guard != compile.ScopeGuardNone && d.dnsScoped != nil) {
+		if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.installedScope); err != nil {
+			return scopeRefresh{}, err
+		}
+		d.closeScopedDNSLocked()
+	}
+	if !dnsRebind {
+		return scopeRefresh{guard: guard}, nil
+	}
+	if tcpRebind {
+		// Avoid stopping a healthy ordinary core for a known conflict. A
+		// successful probe is advisory: another listener can still win the bind.
+		if err := probeTCP(ctx, scope, topology.ScopeIfIndex); err != nil {
+			if !d.plan.ScopeGuardOnly || d.scopeBoundIfIndex != 0 || d.topology.ScopeIfIndex != topology.ScopeIfIndex {
+				d.log.Warn("OpenWrt scoped TCP bind preflight", "err", err)
+			}
+			return scopeRefresh{guard: compile.ScopeGuardDropTCP}, nil
+		}
+	}
+	if d.plan.ScopeGuardOnly {
+		// The guarded table could have been removed since the last watchdog
+		// pass. Put the guard back before opening any candidate listener.
+		if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.installedScope); err != nil {
+			return scopeRefresh{}, err
+		}
+		d.closeScopedDNSLocked()
+	}
+	if err := startDNS(); err != nil {
+		if !d.plan.ScopeGuardOnly || d.topology.ScopeIfIndex != topology.ScopeIfIndex {
+			d.log.Warn("rebind OpenWrt scoped DNS", "err", err)
+		}
+		return scopeRefresh{guard: d.guardKeepingBoundTCP()}, nil
+	}
+	return scopeRefresh{tcpRebind: tcpRebind, dnsReopened: true}, nil
+}
+
+func probeScopedTCP(ctx context.Context, scope *netfilter.OpenWrtScopePlan, ifIndex int) error {
+	// Match sing-box's IPv4 wildcard, bound device, mark and TCP TPROXY
+	// options. In particular a wildcard probe without the device could
+	// mistake a listener on another interface for a conflict.
+	socket := net.ListenConfig{Control: control.Append(
+		control.Append(control.BindToInterface(nil, scope.Ingress, ifIndex), control.RoutingMark(scope.ReplyMark)),
+		func(_, _ string, conn syscall.RawConn) error {
+			return control.Raw(conn, func(fd uintptr) error { return redir.TProxy(fd, false, false) })
+		},
+	)}
+	ln, err := socket.Listen(ctx, "tcp4", netip.AddrPortFrom(netip.IPv4Unspecified(), scope.TCPPort).String())
+	if err != nil {
+		return err
+	}
+	return ln.Close()
+}
+
+func (d *Daemon) applyTopologyCoreLocked(ctx context.Context, topology netfilter.Topology, routing ndmsRouting, scope scopeRefresh, out compile.Output) (compile.Output, error) {
+	coreCtx := ctx
+	if scope.tcpRebind {
+		// Keep ordinary entry jumps installed across the brief shared-core
+		// restart rather than allowing a direct path.
+		d.dnsAdmission.Suspend()
+		d.dnsResumeAfterFirewall = true
+		if d.scopeBoundIfIndex != 0 {
+			coreCtx = engine.WithForcedRestart(ctx)
+		}
+	}
+	restarted, err := d.applyCoreLocked(coreCtx, out.SingBox)
+	if err != nil && out.Plan.OpenWrtScope != nil && scope.guard != compile.ScopeGuardDropTCP && ctx.Err() == nil {
+		d.log.Warn("scoped core unavailable, restoring ordinary interception", "err", err)
+		if !d.plan.ScopeGuardOnly && !scope.dnsReopened && scope.guard == compile.ScopeGuardNone {
+			if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.installedScope); err != nil {
+				return out, err
+			}
+		}
+		d.closeScopedDNSLocked()
+		out, err = d.compileRuntimeConfigLocked(d.cfg, topology, routing, compile.ScopeGuardDropTCP)
+		if err == nil {
+			// The guarded variant changes no ordinary rule-set files.
+			// Do not carry the forced restart into the fallback.
+			restarted, err = d.applyCoreLocked(ctx, out.SingBox)
+			if err == nil {
+				d.scopeBoundIfIndex = 0
+			}
+		}
+	}
+	if restarted {
+		d.log.Warn("sing-box configuration changed after topology update, core restarted")
+	}
+	return out, err
 }
 
 func lanIngressChanged(prev, next model.LAN) bool {

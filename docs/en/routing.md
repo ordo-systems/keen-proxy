@@ -88,6 +88,8 @@ If KeenProxy uses a resolver on the LAN and that resolver forwards requests thro
 
 The exception bypasses KeenProxy for all UDP/TCP port 53 queries from those addresses on the configured ingress interfaces, including DNS filtering for those queries. It does not affect other clients, application routing on other ports, or encrypted DNS rules. Only add trusted resolvers that need this exception; the router's own forwarding rules still apply.
 
+The KeenProxy DNS listener may return `SERVFAIL` while **Apply** switches the running configuration or while KeenProxy restores a failed change. Normal replies resume when the configuration and its interception rules are ready.
+
 Use your router's actual network test procedure to evaluate UDP/TCP interception and encrypted-DNS handling. Applications can use their own resolvers. The UI and demo do not establish universal DNS-leak protection.
 
 ### AdGuard Home per-device filters
@@ -97,6 +99,79 @@ To keep DNS interception and apply AdGuard Home rules by client IP, configure a 
 Enable **Forward client IP to trusted DoH** and choose **Apply**. If the resolver is outside your LAN, it will receive the original IP addresses of your devices. Enable this only for a resolver you trust. In YAML, `dns.client_ip_upstream` must exactly match the sole `dns.upstreams` URL. KeenProxy sends `X-Real-IP` only for incoming client DNS queries. Diagnostics and background lookups have no client identity. KeenProxy keeps inspecting the answers for routing as before. If this resolver is unavailable, client DNS fails rather than falling back to another resolver. Do not configure AdGuard Home to use KeenProxy as its own upstream.
 
 To verify, query the same domain from two devices with different AdGuard Home rules. Check each answer and both source addresses in the AdGuard Home query log. To disable forwarding, turn off the setting and apply, or remove `dns.client_ip_upstream` from YAML before restoring it to an older version.
+
+## Experimental OpenWrt scoped inlet
+
+Use `openwrt_scope` when clients on one OpenWrt LAN need corporate DNS and access to selected internal HTTP or HTTPS services through a tunnel. This experimental option reserves one routing group for one IPv4 ingress.
+
+In **Settings → Network and interception → OpenWrt dedicated ingress**, configure the scope and use the panel's shared **Apply** action. The card reports applied status separately from draft changes. Active status does not prove that the tunnel or resolver is reachable. Before applying a removal, use **Undo removal** to restore the previous ingress settings without discarding other draft edits.
+
+### Prepare OpenWrt
+
+1. Use OpenWrt with firewall4 (`nftables`) and TPROXY. An Entware-only router without fw4 is not supported. On OpenWrt 24.10, install `kmod-nft-tproxy` and `kmod-ipt-conntrack` in addition to the ordinary KeenProxy firewall packages.
+2. Bring up the client interface and the separate tunnel (for example, OpenConnect). Use their Linux device names, not OpenWrt logical network names if they differ. Assign an IPv4 address to the client interface. Verify that the router can reach the corporate resolver and service subnet through the tunnel and route replies back to the clients.
+3. Keep the fw4 input policy for the client zone compatible with intercepted DNS and TCP. KeenProxy owns the scoped DNAT, TPROXY, conntrack and guard rules, but does not manage fw4 zones or client return routes. Remove equivalent hand-written interception rules before enabling the scope; do not expose the internal listeners to WAN.
+
+### Configure and apply
+
+In the panel, select the group before adding its corporate names to avoid an ordinary DNS preview. The group can be selected before its rules are complete if it already targets the bound tunnel. Finish adding its domain suffixes and private IPv4 prefixes before choosing **Apply**.
+
+To configure in YAML instead, download the full applied YAML from **Settings → YAML configuration** and keep an unmodified backup. Merge the following example into a copy: reuse your existing `lan` and `intercept` sections and append to the existing `connections` and `groups` lists. This is a fragment, not a replacement for the full configuration.
+
+```yaml
+lan:
+  interface: br-lan
+  additional_interfaces: [br-work]
+intercept:
+  mode: tproxy
+connections:
+  - id: work-tunnel
+    type: singbox
+    outbound: {type: direct, bind_interface: tun-work}
+groups:
+  - name: Work
+    target: work-tunnel
+    entries: [corp.example, "10.77.0.0/24"]
+openwrt_scope:
+  ingress: br-work
+  group: Work
+  dns_listen: "192.168.50.1:15354"
+  dns_upstream: udp://10.77.0.53
+  tcp_port: 18082
+  reply_mark: 12
+```
+
+| Setting | What to use |
+| --- | --- |
+| `ingress` | A device configured as `lan.interface` or in `lan.additional_interfaces`, never WAN or loopback. |
+| `group` | The unique name of an enabled group with at least one active domain suffix and one explicit RFC 1918 IPv4 prefix. Use remote prefixes that do not overlap locally protected networks. Its target must be an enabled standalone raw sing-box profile with exactly `type: direct` and `bind_interface` in `outbound`, no subscription or fallback. Bind it to the tunnel, not to an intercept interface, WAN or loopback. |
+| `dns_listen` | The router's IPv4 address on `ingress` and a free port other than 53. Clients continue to use DNS on port 53; do not point them at this listener. |
+| `dns_upstream` | A private IPv4 resolver reachable through the tunnel, as `udp://address` or `udp://address:port` (default 53). This does not belong in the ordinary DNS upstream list. |
+| `tcp_port` | A free local port other than 53, distinct from the DNS listener and the ordinary DNS, interception and API ports. |
+| `reply_mark` | An unused packet mark. Reserve the conntrack zone given by its low 16 bits, which must be nonzero. The mark must not match the TPROXY mask in `intercept.fwmark`: `reply_mark & fwmark` must differ from `fwmark`. |
+
+Use **Import file** or paste the full edited YAML and choose **Validate import → Load into draft → Apply**. See [the YAML backup and restore workflow](user-guide.md#yaml-backups). Start fresh test connections after changes; existing conntrack mappings can survive Apply.
+
+### Check from a client
+
+| Test | Expected result |
+| --- | --- |
+| On `br-work`, query a known `corp.example` name on the router's IPv4 address over UDP and TCP port 53: `dig -4 @192.168.50.1 host.corp.example A` and `dig -4 +tcp @192.168.50.1 host.corp.example A`. | Both reach the private resolver through the tunnel. Other names still use ordinary DNS. DNS bypass sources are not intercepted, and DNS block policies still apply. |
+| From a client in split mode on `br-work`, open a known HTTPS service by its corporate name over IPv4 TCP, for example `curl -4 --http1.1 https://host.corp.example/`. | The original destination IP must be in `10.77.0.0/24` **and** sing-box must extract a matching name from the TCP stream, such as TLS SNI or an HTTP `Host` header. Global block rules still take precedence. |
+| From the same client, try plain SSH to that name, for example `ssh -4 host.corp.example`. | DNS can succeed, but the captured TCP connection is rejected: resolving the name does not authorize the IP for later flows. RDP, SMB, database protocols and direct-IP requests are also rejected if they do not expose a matching name. There is no IP-only mode. |
+| Repeat the lookups on another ingress using that LAN's router IPv4 address, or use an Off or Full tunnel client for the application test. | The scoped group is not used on other inlets or in the ordinary DNS route cache. Off and Full tunnel clients keep ordinary application routing; those modes do not by themselves exempt a client on `br-work` from scoped DNS. |
+| During an authorized maintenance window, disconnect the tunnel and retry with fresh queries and connections. | Corporate lookups fail without using ordinary DNS as a backup. Matching application flows fail without switching to direct routing. Ordinary DNS for other names is still available if its own upstreams are healthy. |
+
+### Diagnose or disable
+
+- **Corporate DNS fails:** check the actual ingress device and its assigned listener address, the client's DNS bypass setting, fw4 input policy and reachability of `dns_upstream` through the bound tunnel.
+- **DNS works but HTTPS fails:** check the service's original IPv4 address against the configured private prefixes, confirm that the connection exposes the corporate name, and check global blocks. An HTTP success does not prove HTTPS or general DNS-leak protection.
+- **The scoped interface or its IPv4 address is missing at startup:** KeenProxy starts with management access only, without interception on any LAN. Once the interface is ready, retry the saved configuration under **Settings → Network and interception**, or restart KeenProxy. The arrival of the address alone does not activate interception.
+- **The client interface disappears or becomes ineligible at runtime:** KeenProxy guards the scope and keeps interception on other eligible LANs. A replacement interface can require a brief shared-core restart. Tunnel loss alone affects only traffic that needs that tunnel.
+- **A separate Apply fails:** interception can still pause while rollback is pending if the previous configuration cannot be restored without the unavailable ingress.
+- **To disable or roll back:** remove the scope in the card or YAML and Apply, or restore the saved YAML. Also remove the dedicated group and connection if you do not want them to participate in ordinary routing after removing the scope. Reconnect and verify ordinary DNS and routing before downgrading.
+
+This is not a LAN ACL or a general kill switch. It does not cover IPv6, non-DNS UDP or an external flush of all firewall rules.
 
 ## DNS filters { #dns-filters }
 

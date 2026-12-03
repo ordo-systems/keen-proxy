@@ -134,9 +134,11 @@ func main() {
 		onAPIListening = func(ctx context.Context) { listening <- ctx }
 		go publishStartupState(ctx, state, listening, path, log)
 	}
+	nativeOpenWrt := os.Getenv("KEENPROXY_FW4_EVENTS") == "1"
 	d := daemon.New(daemon.Options{
 		ConfigPath: *configPath, ARPPath: *arpPath, RuleSetDir: *ruleSetDir, WatchInterval: *watch,
 		Firewall: fw, Log: log, Journals: journals, SingBoxLog: singBoxLog(journals[journal.System], log),
+		NativeOpenWrt:    nativeOpenWrt,
 		OnStartupActive:  onStartupActive,
 		OnStartupBlocked: onStartupBlocked,
 	})
@@ -148,7 +150,7 @@ func main() {
 	}
 	defer hook.Close()
 	// Only the native OpenWrt controller opts in; do not compete with the NDM hook.
-	if hook == nil && os.Getenv("KEENPROXY_FW4_EVENTS") == "1" {
+	if hook == nil && nativeOpenWrt {
 		closeWatch, err := fw4watch.Start(d.NotifyFW4Change, log)
 		if err != nil {
 			log.Warn("firewall4 events unavailable; polling remains active", "err", err)

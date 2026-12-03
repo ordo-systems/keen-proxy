@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	box "github.com/sagernet/sing-box"
@@ -39,6 +40,14 @@ func restartGate(ctx context.Context) func() bool {
 	return gate
 }
 
+type forceRestartKey struct{}
+
+// WithForcedRestart rebinds listeners whose kernel device changed without
+// changing the generated configuration. The normal restart gate still applies.
+func WithForcedRestart(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forceRestartKey{}, true)
+}
+
 // PostStartHook runs after a replacement instance starts but before it admits
 // traffic, so runtime selections can be seeded ahead of the first connection.
 // The engine mutex is held; switchGroup selects without re-locking it.
@@ -57,6 +66,10 @@ func postStartHook(ctx context.Context) PostStartHook {
 	return hook
 }
 
+// Generation identifies one successfully started engine instance. Its zero
+// value identifies no instance.
+type Generation struct{ state *inboundState }
+
 // Engine owns the embedded sing-box instance and serializes lifecycle operations.
 type Engine struct {
 	// Tracker receives every routed connection for UI statistics.
@@ -70,6 +83,8 @@ type Engine struct {
 	box     *box.Box
 	current []byte
 	inbound *inboundState
+
+	activeGeneration atomic.Pointer[inboundState]
 }
 
 // Apply starts sing-box or restarts it when configuration changes. It reports
@@ -90,7 +105,7 @@ func (e *Engine) ApplyCtx(callCtx context.Context, config []byte) (bool, error) 
 func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare func() error) (_ bool, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.box != nil && bytes.Equal(e.current, config) {
+	if e.box != nil && callCtx.Value(forceRestartKey{}) == nil && bytes.Equal(e.current, config) {
 		if prepare != nil {
 			return false, prepare()
 		}
@@ -167,6 +182,7 @@ func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare f
 			return false, fmt.Errorf("start interception listeners: %w", err)
 		}
 	}
+	e.activeGeneration.Store(state)
 	return true, nil
 }
 
@@ -210,10 +226,27 @@ func (e *Engine) closeLocked() error {
 	if e.box == nil {
 		return nil
 	}
+	e.activeGeneration.Store(nil)
 	err := e.box.Close()
 	e.cancel()
 	e.box, e.current, e.inbound = nil, nil, nil
 	return err
+}
+
+// Generation snapshots the running instance without acquiring the engine lock.
+func (e *Engine) Generation() Generation {
+	return Generation{state: e.activeGeneration.Load()}
+}
+
+// OutboundAt looks up tag only on the captured instance. A later swap cancels
+// the returned context; it never replaces the returned outbound.
+func (e *Engine) OutboundAt(tag string, generation Generation) (adapter.Outbound, context.Context, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if generation.state == nil || generation.state != e.inbound {
+		return nil, nil, false
+	}
+	return e.outboundLocked(tag)
 }
 
 // Outbound returns a running outbound or endpoint by tag, with the engine

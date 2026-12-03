@@ -134,11 +134,12 @@ func TestSupportExportRemovesURLSecrets(t *testing.T) {
 	d.cfg.DNS.ClientIPUpstream = d.cfg.DNS.Upstreams[0]
 	d.cfg.GeoIP.Databases = []model.GeoIPDatabase{{ID: "custom-1", URL: "https://geo.example/geo-token", Enabled: true}}
 	d.cfg.Failover.URL = "https://health.example/health-token"
+	d.cfg.OpenWrtScope = &model.OpenWrtScope{Ingress: "work-test", Group: "Work", DNSUpstream: "udp://10.77.0.53"}
 	w := do(t, s.Handler(), "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
 	if w.Code != 200 {
 		t.Fatal(w.Code)
 	}
-	for _, v := range []string{"private-token", "geo-token", "health-token"} {
+	for _, v := range []string{"private-token", "geo-token", "health-token", "openwrt_scope", "10.77.0.53", "work-test"} {
 		if strings.Contains(w.Body.String(), v) {
 			t.Fatal("secret leaked", v)
 		}

@@ -113,7 +113,7 @@ function accept() {
   if (!shown) return
   const next = stageBundledPreset(shown, store.state.config, applying.value)
   if (!next) return
-  store.setDraft(next)
+  store.setDraft(next, { preserveUndo: true })
   preview.value = undefined
   message.success(t('features.draft'))
 }

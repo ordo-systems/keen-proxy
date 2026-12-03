@@ -1053,6 +1053,8 @@ ip -n wan addr add 192.0.2.2/24 dev carrier-peer
 ip -n wan link set carrier-peer up
 ip route add 198.51.100.2/32 dev veth-w src 198.51.100.1
 ip route add 198.51.100.2/32 via 192.0.2.2 dev kp-carrier src 192.0.2.1 metric 50
+# The WireGuard endpoint pauses when its namespace has no default interface.
+ip -n wan route add default via 198.51.100.1 dev eth0
 # Both paths deliberately terminate at the same address. Reverse path
 # filtering would reject the alternate path's reply before testing binding.
 router_rpf=$(cat /proc/sys/net/ipv4/conf/all/rp_filter)
@@ -1190,6 +1192,7 @@ wait "$KPID"
 iptables -t mangle -D POSTROUTING -o veth-w -d 198.51.100.2 -p tcp --dport 8443
 kill -TERM "$CWGPID"
 wait "$CWGPID"
+ip -n wan route del default via 198.51.100.1 dev eth0
 iptables -t mangle -D POSTROUTING -o veth-w -d 198.51.100.2 -p udp --dport 51820
 iptables -t mangle -D POSTROUTING -o kp-carrier -d 198.51.100.2 -p udp --dport 51820
 ip route del 198.51.100.2/32 dev veth-w

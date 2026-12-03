@@ -163,10 +163,7 @@ func (names *lanInterfaceNames) UnmarshalYAML(node *yaml.Node) error {
 
 // IngressInterfaces returns the configured client interfaces, primary first.
 func (l LAN) IngressInterfaces() []string {
-	names := make([]string, 1+len(l.AdditionalInterfaces))
-	names[0] = l.Interface
-	copy(names[1:], l.AdditionalInterfaces)
-	return names
+	return slices.Concat([]string{l.Interface}, l.AdditionalInterfaces)
 }
 
 func (l LAN) validate(add func(string, ...any)) {
@@ -189,7 +186,7 @@ func (l LAN) validate(add func(string, ...any)) {
 	if len(l.AdditionalInterfaces) == 0 {
 		return
 	}
-	seen := make(map[string]bool, 1+len(l.AdditionalInterfaces))
+	seen := make(map[string]bool, len(l.AdditionalInterfaces))
 	seen[l.Interface] = true
 	for i, name := range l.AdditionalInterfaces {
 		field := fmt.Sprintf("lan.additional_interfaces[%d]", i)

@@ -1,10 +1,12 @@
 package model
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/geoip"
+	"gopkg.in/yaml.v3"
 )
 
 func geoIDs(g GeoIP) string {
@@ -132,5 +134,107 @@ func TestGeoIPKinds(t *testing.T) {
 	c.Groups[len(c.Groups)-1].Categories = []string{"RU BLOCKED"}
 	if err := c.Validate(); err == nil {
 		t.Fatal("want label error")
+	}
+}
+
+func TestGeoIPDownloadRouteRoundTrip(t *testing.T) {
+	for _, route := range []string{"", TargetDirect, "fi"} {
+		t.Run(route, func(t *testing.T) {
+			raw := validYAML
+			if route != "" {
+				raw += "geoip: {download_via: " + route + "}\n"
+			}
+			cfg, err := Parse([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, encode := range []func(any) ([]byte, error){json.Marshal, yaml.Marshal} {
+				b, err := encode(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(b), "download_via") != (route != "") {
+					t.Fatalf("unexpected serialized geoip.download_via for %q", route)
+				}
+			}
+			if got := cfg.Clone().GeoIP.DownloadVia; got != route {
+				t.Fatalf("route = %q, want %q", got, route)
+			}
+		})
+	}
+}
+
+func TestGeoIPDownloadRouteValidation(t *testing.T) {
+	rawTCP := func(typ string) map[string]any {
+		return map[string]any{"type": typ}
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+		err  string
+	}{
+		{"native", func(c *Config) {}, ""},
+		{"disabled", func(c *Config) { c.Connections[0].Disabled, c.Connections[0].Fallback = true, TargetDirect }, ""},
+		{"unknown", func(c *Config) { c.GeoIP.DownloadVia = "missing" }, "unknown connection"},
+		{"block", func(c *Config) { c.GeoIP.DownloadVia = TargetBlock }, "not a download route"},
+		{"feed", func(c *Config) {
+			c.Subscriptions = []Subscription{{ID: "feed", URL: "https://feed.example/list", Mode: SubscriptionAuto}}
+			c.GeoIP.DownloadVia = "feed"
+		}, "is a subscription,"},
+		{"member", func(c *Config) { c.Connections[0].Subscription = "feed" }, "is a subscription member"},
+		{"bound interface", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "nwg0"}}
+		}, ""},
+		{"extra direct options", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "nwg0", "detour": TargetDirect}}
+		}, "not a TCP-capable tunnel"},
+		{"blank binding", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": " "}}
+		}, "not a TCP-capable tunnel"},
+		{"raw proxy", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: rawTCP("http")}
+		}, ""},
+		{"raw WireGuard", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Endpoint: rawTCP("wireguard")}
+		}, ""},
+		{"raw obsolete WireGuard outbound", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: rawTCP("wireguard")}
+		}, "not a TCP-capable tunnel"},
+		{"raw unsupported endpoint", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Endpoint: rawTCP("tailscale")}
+		}, "not a TCP-capable tunnel"},
+		{"raw direct", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: rawTCP("direct")}
+		}, "not a TCP-capable tunnel"},
+		{"raw unknown", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: rawTCP("unknown")}
+		}, "not a TCP-capable tunnel"},
+		{"raw selector", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: rawTCP("selector")}
+		}, "not a TCP-capable tunnel"},
+		{"UDP-only", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: map[string]any{"type": "socks", "network": "udp"}}
+		}, "not a TCP-capable tunnel"},
+		{"UDP-only list", func(c *Config) {
+			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: map[string]any{"type": "masque", "network_list": []any{"udp"}}}
+		}, "not a TCP-capable tunnel"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(validYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.DNS.Upstreams = nil // missing pinned DNS is diagnosed at update time
+			cfg.GeoIP.DownloadVia = "fi"
+			tc.edit(cfg)
+			err = cfg.Validate()
+			if tc.err == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "geoip.download_via:") || !strings.Contains(err.Error(), tc.err) {
+				t.Fatalf("want GeoIP route error %q, got %v", tc.err, err)
+			}
+		})
 	}
 }

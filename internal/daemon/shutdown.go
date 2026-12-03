@@ -1,8 +1,9 @@
 package daemon
 
 import (
-	"reflect"
+	"context"
 	"runtime/debug"
+	"slices"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
@@ -14,6 +15,7 @@ func (d *Daemon) shutdown() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.closed = true
+	d.cancelGeoUpdateLocked(context.Canceled)
 	if g := d.domainGeneration.Load(); g != nil {
 		g.cancel()
 	}
@@ -57,7 +59,7 @@ func (d *Daemon) restoreInactiveLocked(cfg *model.Config) {
 	debug.SetMemoryLimit(d.memoryActive)
 	d.plan = netfilter.Plan{}
 	d.ndms.accepted = ndmsRouting{}
-	if !reflect.DeepEqual(d.cfg.GeoIP, cfg.GeoIP) {
+	if !slices.Equal(d.cfg.GeoIP.Databases, cfg.GeoIP.Databases) {
 		d.reloadGeoLocked(cfg)
 	}
 	d.cfg = cfg

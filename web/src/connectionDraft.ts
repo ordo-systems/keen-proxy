@@ -533,6 +533,7 @@ function putConnection(cfg: Config, index: number, c: Connection, from?: string)
     if (connection.detour === from) connection.detour = c.id
   }
   if (cfg.dns.connection === from) cfg.dns.connection = c.id
+  if (cfg.geoip?.download_via === from) cfg.geoip.download_via = c.id
 }
 
 // Validate a copy and stage the same change only if the form and draft still match.
@@ -551,7 +552,8 @@ export async function stageConnectionEdit(
     throw new Error(DETOUR_CARRIER)
   }
   if (next.type === 'amneziawg' || (previous && boundRouterInterface(previous)) ||
-      next.detour || previous?.detour || (from !== undefined && hasDetourDependents(list, from))) {
+      next.detour || previous?.detour ||
+      (from !== undefined && (config.geoip?.download_via === from || hasDetourDependents(list, from)))) {
     const snapshot = JSON.stringify(config)
     const candidate = JSON.parse(snapshot) as Config
     putConnection(candidate, index, copyConnection(next), from)
@@ -650,5 +652,6 @@ export function connectionErrorKey(cause: unknown, fallback = 'ui.invalid'): str
   const code = cause instanceof Error ? cause.message : ''
   if (code.startsWith('Unsupported WireGuard setting')) return 'ui.unsupportedWG'
   if (code.includes(': detour:')) return 'dialog.errDetourConfig'
+  if (code.includes('geoip.download_via:')) return 'dialog.errGeoIPDownloadVia'
   return connectionErrors[code] ?? fallback
 }

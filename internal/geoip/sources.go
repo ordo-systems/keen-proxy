@@ -86,6 +86,9 @@ func (g GitHubRelease) Resolve(ctx context.Context, c *http.Client, _ time.Time)
 	if err != nil {
 		return nil, err
 	}
+	if req.URL.Scheme != "https" || req.URL.Hostname() == "" {
+		return nil, fmt.Errorf("GitHub release API requires an HTTPS URL")
+	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", userAgent)

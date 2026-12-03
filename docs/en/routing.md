@@ -66,6 +66,14 @@ Category databases are a second kind of IP database. Instead of countries, they 
 
 Use **Check an address** to see which country each database reports. A disabled database can be downloaded and checked on its own without affecting routing. A check covers database contents only; it does not show which routing rule won for a real connection.
 
+### Choose the download connection
+
+In **Rules → Country databases**, choose **Download through**, select a connection, and choose **Apply**. **Direct** is the default. The applied setting covers scheduled checks and manual downloads for all remote country and category databases, including release metadata and HTTPS redirects. It does not change client DNS or routing, and it does not affect local MMDB files.
+
+When a connection is selected, KeenProxy resolves download hostnames through that connection. For downloads from named servers, configure a DNS-over-HTTPS or DNS-over-TLS upstream with a literal IP address or an explicit bootstrap IP. A disabled or unavailable connection fails the update without using its fallback or a direct route. The last installed database stays in use.
+
+The YAML setting is `geoip.download_via`, set to a connection ID. Before downgrading to a release that does not recognize it, remove this field from the YAML or restore a compatible backup.
+
 ## Fallback chains { #fallback-chains }
 
 A connection can point to another connection or Direct as its immediate fallback. The interface displays the resulting chain. Edit the selected profile's immediate fallback; downstream inherited edges belong to their own profiles. Avoid cycles. Choosing Direct as a fallback intentionally allows a direct path when the primary connection fails.

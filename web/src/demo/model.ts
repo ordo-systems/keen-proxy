@@ -4,6 +4,7 @@ import { createTelemetry } from './telemetry.ts'
 import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit } from '../activation.ts'
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
 import { dnsTunnelError, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
+import { isGeoDownloadConnection } from '../geoip.ts'
 import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
 // Only synthetic examples are bundled; the demo never imports runtime configuration.
@@ -134,6 +135,10 @@ function validate(config: Config) {
   const subIds = (config.subscriptions ?? []).map(s => s.id)
   if (new Set(subIds).size !== subIds.length || subIds.some(id => !id || ids.includes(id))) throw new Error('Subscription IDs must be unique and distinct from connections')
   const targets = new Set([...ids, ...subIds, 'direct', 'block'])
+  const via = config.geoip?.download_via
+  if (via != null && via !== '' && via !== 'direct' && !connections.some(c => c.id === via && isGeoDownloadConnection(c))) {
+    throw new Error('geoip.download_via: choose Direct or a standalone connection that supports HTTP downloads')
+  }
   const profiles = config.ndms_profiles ?? []
   if (config.ndms_policy && profiles.length) throw new Error('ndms_policy and ndms_profiles cannot be used together')
   const profileIds = new Set<string>()
@@ -264,8 +269,17 @@ export function createDemo(now: () => number = () => Date.now()) {
   }
   function updateGeo(id = ''): GeoStatus {
     if (id && !saved.geoip.databases.some(db => db.id === id)) throw new Error('Unknown database')
-    for (const db of saved.geoip.databases) if (db.id === id || (!id && db.enabled)) fetched.add(db.id)
-    return geoip()
+    const via = saved.geoip.download_via
+    const connection = via && via !== 'direct' ? saved.connections?.find(c => c.id === via) : undefined
+    let error: string | undefined
+    for (const db of saved.geoip.databases) {
+      if (id ? db.id !== id : !db.enabled) continue
+      if (!db.file && connection?.disabled) error = `GeoIP download connection "${connection.id}" is disabled`
+      else fetched.add(db.id)
+    }
+    const status = geoip()
+    if (error) status.error = error
+    return status
   }
   function lookupGeo(ip: string, id = ''): GeoLookup {
     const n = ipv4(ip)

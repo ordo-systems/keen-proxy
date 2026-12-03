@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"io/fs"
 	"net"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
@@ -218,14 +220,14 @@ func (d *Daemon) wakeGeo() {
 	}
 }
 
-// runGeoUpdates downloads due databases directly (the router's own traffic
-// bypasses interception). Checks run every geoCheckEvery so failed downloads
-// are retried with backoff instead of waiting a day.
+// runGeoUpdates checks due databases on the applied download route.
+// Check more often than the normal interval to honor failure backoff.
 func (d *Daemon) runGeoUpdates(ctx context.Context) {
 	tick := time.NewTicker(geoCheckEvery)
 	defer tick.Stop()
 	for {
-		if err := d.updateGeo(ctx, "", false); err != nil && !errors.Is(err, geoip.ErrBusy) {
+		if err := d.updateGeo(ctx, "", false); err != nil && !errors.Is(err, geoip.ErrBusy) &&
+			!errors.Is(err, errGeoSuperseded) && !errors.Is(err, errGeoEngineClosed) && ctx.Err() == nil {
 			d.log.Warn("IP database update failed", "err", err)
 		}
 		d.refreshConnCountries(ctx)
@@ -249,19 +251,71 @@ func (d *Daemon) updateGeo(ctx context.Context, id string, manual bool) error {
 	if !d.geoStore.TryLock() {
 		return geoip.ErrBusy
 	}
-	defer d.geoStore.Unlock()
+	ctx, cancel := context.WithCancelCause(ctx)
+	a := &geoUpdate{ctx: ctx, cancel: cancel}
 	d.mu.Lock()
-	var dbs []model.GeoIPDatabase
-	if d.cfg != nil {
-		dbs = append(dbs, d.cfg.GeoIP.Databases...)
+	if d.closed || d.runCtx != nil && d.runCtx.Err() != nil {
+		d.mu.Unlock()
+		cancel(nil)
+		d.geoStore.Unlock()
+		return context.Canceled
 	}
-	d.mu.Unlock()
+	d.geoUpdate = a
+	cfg := d.cfg
+	var stopRun func() bool
+	if d.runCtx != nil {
+		stopRun = context.AfterFunc(d.runCtx, func() { cancel(context.Canceled) })
+	}
+	var dbs []model.GeoIPDatabase
+	if cfg != nil {
+		dbs = cfg.GeoIP.Databases
+	}
+	// Pruning uses the same snapshot as the update; an older attempt must
+	// not delete a database just re-enabled or referenced by Apply.
 	d.pruneGeo(dbs)
+	d.mu.Unlock()
+	defer func() {
+		cause := context.Cause(ctx)
+		cancel(nil)
+		if stopRun != nil {
+			stopRun()
+		}
+		if a.close != nil {
+			a.close()
+		}
+		d.mu.Lock()
+		if d.geoUpdate == a {
+			d.geoUpdate = nil
+		}
+		d.geoStore.Unlock()
+		d.mu.Unlock()
+		// If Apply's first wake raced a busy manual update, check again.
+		if errors.Is(cause, errGeoSuperseded) || errors.Is(cause, errGeoEngineClosed) {
+			d.wakeGeo()
+		}
+	}()
+	opt := geoip.UpdateOptions{Publish: func(commit func() error) error {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if err := d.geoUpdateErrorLocked(a); err != nil {
+			cancel(err)
+			return err
+		}
+		return commit()
+	}, OpenClient: sync.OnceValues(func() (*http.Client, error) {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		return d.openGeoClientLocked(a, cfg)
+	})}
 
 	var errs []error
 	var installed []string // downloaded files that may now need loading
 	reload, found := false, id == ""
 	for _, db := range dbs {
+		if err := context.Cause(ctx); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		if id != "" && db.ID != id {
 			continue
 		}
@@ -276,31 +330,34 @@ func (d *Daemon) updateGeo(ctx context.Context, id string, manual bool) error {
 			continue
 		}
 		d.log.Info("checking IP database", "id", db.ID)
-		changed, err := d.geoStore.Update(ctx, db.ID, src)
+		changed, err := d.geoStore.Update(ctx, db.ID, src, opt)
+		// A file can be installed even when saving its state fails.
+		if changed {
+			installed = append(installed, db.ID)
+		}
 		name := db.DisplayName()
-		switch {
-		case err != nil:
+		if err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
+			if ctx.Err() != nil {
+				break // canceled attempts do not affect retry state or audit
+			}
 			d.log.Warn("IP database download failed", "id", db.ID, "err", err)
 			// Automatic retries audit only the first failure of a series.
 			if manual || d.geoStore.State(db.ID).Failures == 1 {
 				d.audit("system", "IP database update failed", "geoip", "warn", name+": "+err.Error())
 			}
-		case changed:
+		} else if changed {
 			d.audit("system", "IP database updated", "geoip", "ok", name)
 		}
-		// A file can be installed even when saving its state fails.
-		if changed {
-			installed = append(installed, db.ID)
-		}
 	}
-	if !found {
+	if !found && len(errs) == 0 {
 		return fmt.Errorf("unknown database %q", id)
 	}
 	d.mu.Lock()
 	// Check enablement in the current configuration: Apply may have enabled a
 	// database while its download was running.
-	if d.cfg != nil && (reload || geoEnabled(d.cfg, installed)) {
+	if !d.closed && (d.runCtx == nil || d.runCtx.Err() == nil) &&
+		d.cfg != nil && (reload || geoEnabled(d.cfg, installed)) {
 		d.reloadGeoLocked(d.cfg)
 		if out, err := d.compileLocked(d.plan.ProtectedPrefixes); err != nil {
 			errs = append(errs, fmt.Errorf("routing rule sets: %w", err))

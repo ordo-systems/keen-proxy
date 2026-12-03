@@ -359,6 +359,12 @@ function remove() {
   const c = conn.value
   if (!c) return
   const config = cfg.value
+  const usedByGeoIP = () => {
+    if (config.geoip?.download_via !== c.id) return false
+    message.warning(t('conn.inUseGeoIP'))
+    return true
+  }
+  if (usedByGeoIP()) return
   if (hasDetourDependents(config.connections ?? [], c.id)) {
     message.warning(t('conn.inUseDetour'))
     return
@@ -391,6 +397,7 @@ function remove() {
         message.warning(t('ui.configChanged'))
         return
       }
+      if (usedByGeoIP()) return
       if (!removeConnection(live, c.id)) message.warning(t('conn.inUseDetour'))
     },
   })

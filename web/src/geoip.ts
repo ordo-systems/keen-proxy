@@ -1,7 +1,32 @@
-import type { GeoBuiltin, GeoIPDatabase, Group } from './types'
+import { boundRouterInterface } from './routerInterface.ts'
+import type { Connection, GeoBuiltin, GeoIPDatabase, Group } from './types'
 
 // Mirrors model.MaxGeoIPDatabases; the backend validation is authoritative.
 export const MAX_GEO_DATABASES = 12
+
+const geoDownloadOutbounds: Record<string, true> = {
+  socks: true, http: true, shadowsocks: true, snell: true, vmess: true, vless: true, trojan: true, tuic: true,
+  hysteria: true, hysteria2: true, ssh: true, anytls: true, trusttunnel: true, masque: true,
+}
+
+// Mirror structural GeoIP eligibility; the daemon also checks build and runtime capabilities.
+export function isGeoDownloadConnection(connection: Connection): boolean {
+  const { id, type, outbound, endpoint, subscription } = connection
+  if (!id || id === 'direct' || id === 'block' || subscription) return false
+  if (type !== 'singbox') return type === 'wireguard' || type === 'amneziawg' || type === 'link'
+  if (endpoint) return !outbound && endpoint.type === 'wireguard'
+  if (boundRouterInterface(connection)) return true
+  const kind = outbound?.type
+  if (typeof kind !== 'string' || !Object.hasOwn(geoDownloadOutbounds, kind)) return false
+  const network = kind === 'masque' ? outbound?.network_list : outbound?.network
+  return Array.isArray(network) ? !network.length || network.includes('tcp')
+    : network == null || network === '' || network === 'tcp'
+}
+
+// Keep a selected disabled connection visible without offering it as a new choice.
+export function geoDownloadConnections(connections: readonly Connection[], selected: string): Connection[] {
+  return connections.filter(c => isGeoDownloadConnection(c) && (!c.disabled || c.id === selected))
+}
 
 // Built-ins show their catalog name; custom databases their name or ID.
 export function geoName(db: GeoIPDatabase, builtins: GeoBuiltin[]): string {

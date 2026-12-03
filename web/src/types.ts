@@ -473,7 +473,8 @@ export interface KernelModuleDiagnostics {
 // kind 'category' marks a custom database of labels used by group categories.
 export interface GeoIPDatabase { id: string; name?: string; url?: string; file?: string; kind?: 'category'; enabled: boolean }
 // Country databases; url and file are legacy single-database fields migrated by the backend.
-export interface GeoIPConfig { databases: GeoIPDatabase[]; url?: string; file?: string }
+// download_via selects a standalone connection; omission and "direct" keep direct downloads.
+export interface GeoIPConfig { databases: GeoIPDatabase[]; download_via?: string; url?: string; file?: string }
 // License credit shown while a database is in use.
 export interface GeoAttribution { text: string; url: string }
 // Bundled country database source with provenance and license metadata.

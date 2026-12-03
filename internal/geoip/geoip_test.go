@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -181,14 +182,14 @@ func TestMonthlyURLFallsBackAndSkipsKnownMonth(t *testing.T) {
 	srv.files["/db-2026-02.mmdb.gz"] = gzipped(raw)
 	store := newStore(t, srv, time.Date(2026, 3, 31, 12, 0, 0, 0, time.UTC))
 	src := URLSource{URL: srv.URL + "/db-{month}.mmdb.gz"}
-	changed, err := store.Update(context.Background(), "dbip", src)
+	changed, err := store.Update(context.Background(), "dbip", src, UpdateOptions{})
 	if err != nil || !changed {
 		t.Fatalf("Update: changed=%v err=%v", changed, err)
 	}
 	if st := store.State("dbip"); st.Version != "month:2026-02" || st.Failures != 0 {
 		t.Errorf("state %+v", st)
 	}
-	changed, err = store.Update(context.Background(), "dbip", src)
+	changed, err = store.Update(context.Background(), "dbip", src, UpdateOptions{})
 	if err != nil || changed || srv.hits["/db-2026-02.mmdb.gz"] != 1 || srv.hits["/db-2026-03.mmdb.gz"] != 2 {
 		t.Errorf("repeat check: changed=%v err=%v hits=%v", changed, err, srv.hits)
 	}
@@ -211,16 +212,16 @@ func TestGitHubReleaseVerifiesDigest(t *testing.T) {
 	srv.files["/repos/o/r/releases/latest"] = releaseJSON("v1", "Country.mmdb", srv.URL+"/dl/Country.mmdb", "sha256:"+hex.EncodeToString(sum[:]))
 	store := newStore(t, srv, time.Now())
 	src := GitHubRelease{Repo: "o/r", Asset: "Country.mmdb", API: srv.URL}
-	if changed, err := store.Update(context.Background(), "gh", src); err != nil || !changed {
+	if changed, err := store.Update(context.Background(), "gh", src, UpdateOptions{}); err != nil || !changed {
 		t.Fatalf("Update: changed=%v err=%v", changed, err)
 	}
 	// The same release digest is not downloaded again.
-	if changed, err := store.Update(context.Background(), "gh", src); err != nil || changed || srv.hits["/dl/Country.mmdb"] != 1 {
+	if changed, err := store.Update(context.Background(), "gh", src, UpdateOptions{}); err != nil || changed || srv.hits["/dl/Country.mmdb"] != 1 {
 		t.Fatalf("repeat: changed=%v err=%v hits=%v", changed, err, srv.hits)
 	}
 	// A tampered asset is rejected and the installed database stays.
 	srv.files["/repos/o/r/releases/latest"] = releaseJSON("v2", "Country.mmdb", srv.URL+"/dl/Country.mmdb", "sha256:"+strings.Repeat("0", 64))
-	if _, err := store.Update(context.Background(), "gh", src); err == nil || !strings.Contains(err.Error(), "checksum") {
+	if _, err := store.Update(context.Background(), "gh", src, UpdateOptions{}); err == nil || !strings.Contains(err.Error(), "checksum") {
 		t.Fatalf("want checksum error, got %v", err)
 	}
 	if st := store.State("gh"); st.Version != "v1/sha256:"+hex.EncodeToString(sum[:]) || st.Failures != 1 || st.Error == "" {
@@ -230,7 +231,7 @@ func TestGitHubReleaseVerifiesDigest(t *testing.T) {
 	db.Close()
 	// A release without the asset is an error, not an empty database.
 	srv.files["/repos/o/r/releases/latest"] = []byte(`{"tag_name":"v3","assets":[]}`)
-	if _, err := store.Update(context.Background(), "gh", src); err == nil {
+	if _, err := store.Update(context.Background(), "gh", src, UpdateOptions{}); err == nil {
 		t.Error("want error: release has no asset")
 	}
 }
@@ -242,10 +243,10 @@ func TestStaticURLUsesConditionalRequests(t *testing.T) {
 	srv.files["/country.mmdb"] = raw
 	store := newStore(t, srv, time.Now())
 	src := URLSource{URL: srv.URL + "/country.mmdb"}
-	if changed, err := store.Update(context.Background(), "c", src); err != nil || !changed {
+	if changed, err := store.Update(context.Background(), "c", src, UpdateOptions{}); err != nil || !changed {
 		t.Fatalf("Update: changed=%v err=%v", changed, err)
 	}
-	if changed, err := store.Update(context.Background(), "c", src); err != nil || changed {
+	if changed, err := store.Update(context.Background(), "c", src, UpdateOptions{}); err != nil || changed {
 		t.Fatalf("304: changed=%v err=%v", changed, err)
 	}
 	if st := store.State("c"); st.ETag != `"v1"` {
@@ -265,7 +266,7 @@ func TestUnpacksTarGz(t *testing.T) {
 	srv := newServer(t)
 	srv.files["/db.tar.gz"] = gzipped(b.Bytes())
 	store := newStore(t, srv, time.Now())
-	if _, err := store.Update(context.Background(), "tar", URLSource{URL: srv.URL + "/db.tar.gz"}); err != nil {
+	if _, err := store.Update(context.Background(), "tar", URLSource{URL: srv.URL + "/db.tar.gz"}, UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	db := openDB(t, store.Path("tar"))
@@ -278,7 +279,7 @@ func TestRejectsGarbageAndPlainHTTP(t *testing.T) {
 	srv.files["/asn.mmdb"], _ = os.ReadFile(writeDB(t, map[string]string{}))
 	store := newStore(t, srv, time.Now())
 	for _, u := range []string{srv.URL + "/x.mmdb", srv.URL + "/asn.mmdb", "http://example.com/country.mmdb"} {
-		if _, err := store.Update(context.Background(), "bad", URLSource{URL: u}); err == nil {
+		if _, err := store.Update(context.Background(), "bad", URLSource{URL: u}, UpdateOptions{}); err == nil {
 			t.Errorf("%s: want error", u)
 		}
 	}
@@ -302,7 +303,7 @@ func TestDueAndBackoff(t *testing.T) {
 	if !store.Due("m", src) {
 		t.Error("a new database is checked immediately")
 	}
-	store.Update(context.Background(), "m", src)
+	store.Update(context.Background(), "m", src, UpdateOptions{})
 	if store.Due("m", src) {
 		t.Error("after a failure, wait for backoff")
 	}
@@ -321,7 +322,7 @@ func TestPruneRemovesOnlyManagedFiles(t *testing.T) {
 	srv.files["/a.mmdb"] = raw
 	store := newStore(t, srv, time.Now())
 	for _, id := range []string{"keep", "gone"} {
-		if _, err := store.Update(context.Background(), id, URLSource{URL: srv.URL + "/a.mmdb"}); err != nil {
+		if _, err := store.Update(context.Background(), id, URLSource{URL: srv.URL + "/a.mmdb"}, UpdateOptions{}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -369,7 +370,7 @@ func TestUnpackBoundsSkippedEntries(t *testing.T) {
 	srv := newServer(t)
 	srv.files["/db.tar.gz"] = gzipped(b.Bytes())
 	store := newStore(t, srv, time.Now())
-	if _, err := store.Update(context.Background(), "big", URLSource{URL: srv.URL + "/db.tar.gz"}); err == nil || !strings.Contains(err.Error(), "size limit") {
+	if _, err := store.Update(context.Background(), "big", URLSource{URL: srv.URL + "/db.tar.gz"}, UpdateOptions{}); err == nil || !strings.Contains(err.Error(), "size limit") {
 		t.Fatalf("want size limit error, got %v", err)
 	}
 }
@@ -382,11 +383,50 @@ func TestStateIsOwnerOnly(t *testing.T) {
 	store := newStore(t, srv, time.Now())
 	os.MkdirAll(store.Dir, 0o755)
 	os.WriteFile(filepath.Join(store.Dir, "a.json.tmp"), nil, 0o644) // left by an interrupted write
-	if _, err := store.Update(context.Background(), "a", URLSource{URL: srv.URL + "/a.mmdb?token=secret"}); err != nil {
+	if _, err := store.Update(context.Background(), "a", URLSource{URL: srv.URL + "/a.mmdb?token=secret"}, UpdateOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(filepath.Join(store.Dir, "a.json"))
 	if err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("state mode %v %v", fi.Mode().Perm(), err)
+	}
+}
+
+func TestUpdatePublicationGuardKeepsLastGood(t *testing.T) {
+	srv := newServer(t)
+	srv.files["/old.mmdb"], _ = os.ReadFile(testDB(t))
+	srv.files["/new.mmdb"], _ = os.ReadFile(writeDB(t, map[string]string{"8.0.0.0/8": "DE"}))
+	store := newStore(t, srv, time.Now())
+	old := URLSource{URL: srv.URL + "/old.mmdb"}
+	if _, err := store.Update(t.Context(), "db", old, UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	before := store.State("db")
+	next := URLSource{URL: srv.URL + "/new.mmdb"}
+	for _, cancelDuringCommit := range []bool{false, true} {
+		stale := errors.New("configuration changed")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		opt := UpdateOptions{Publish: func(commit func() error) error {
+			if cancelDuringCommit {
+				cancel(stale)
+				return commit()
+			}
+			return stale
+		}}
+		changed, err := store.Update(ctx, "db", next, opt)
+		cancel(nil)
+		if changed || !errors.Is(err, stale) {
+			t.Fatalf("changed=%t err=%v, want stale error", changed, err)
+		}
+		got, err := os.ReadFile(store.Path("db"))
+		if err != nil || !bytes.Equal(got, srv.files["/old.mmdb"]) || store.State("db") != before {
+			t.Fatalf("superseded attempt changed the last good database or state: %v", err)
+		}
+		if _, err := os.Stat(store.Path("db") + ".tmp"); !os.IsNotExist(err) {
+			t.Fatalf("staging file was not removed: %v", err)
+		}
+	}
+	if got := srv.hits["/new.mmdb"]; got != 2 {
+		t.Fatalf("stale candidates were not downloaded before publication: %d", got)
 	}
 }

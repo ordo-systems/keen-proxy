@@ -6,8 +6,8 @@ import { ArrowDown, ArrowUp, Download, MapPin, Search, Trash2 } from '@lucide/vu
 import { api } from '../api'
 import { store } from '../store'
 import { countryName, flag } from '../countries'
-import { MAX_GEO_DATABASES, customGeo, geoName, isCategoryDB, move } from '../geoip'
-import type { Config, GeoBuiltin, GeoDatabaseInfo, GeoLookup, GeoStatus } from '../types'
+import { MAX_GEO_DATABASES, customGeo, geoDownloadConnections, geoName, isCategoryDB, isGeoDownloadConnection, move } from '../geoip'
+import type { Connection, GeoBuiltin, GeoDatabaseInfo, GeoLookup, GeoStatus } from '../types'
 
 const { t } = useI18n()
 const message = useMessage()
@@ -24,11 +24,34 @@ const lookup = ref<GeoLookup>()
 const testing = ref(false)
 
 // Edits go to the shared draft; downloads and tests act on the applied configuration.
-const dbs = computed(() => store.state.config!.geoip.databases)
-const applied = computed(() => (store.state.saved ? (JSON.parse(store.state.saved) as Config).geoip.databases : []))
+const config = computed(() => store.state.config!)
+const dbs = computed(() => config.value.geoip.databases)
+const applied = computed(() => store.applied.value?.geoip.databases ?? [])
 const dirty = computed(() => store.dirty.value)
 // Only country databases answer country groups; category databases serve category groups.
 const enabled = computed(() => dbs.value.filter((d) => d.enabled && !isCategoryDB(d, builtins.value)).length)
+
+const downloadVia = computed({
+  get: () => config.value.geoip.download_via || 'direct',
+  set: (id: string) => {
+    const saved = store.applied.value?.geoip.download_via
+    // Reverting a draft to Direct also restores its original wire representation.
+    if (id !== 'direct') config.value.geoip.download_via = id
+    else if (saved === 'direct' || saved === '') config.value.geoip.download_via = saved
+    else delete config.value.geoip.download_via
+  },
+})
+const appliedVia = computed(() => store.applied.value?.geoip.download_via || 'direct')
+const appliedConnection = computed(() => store.applied.value?.connections?.find(c => c.id === appliedVia.value))
+const downloadConnections = computed(() => geoDownloadConnections(config.value.connections ?? [], downloadVia.value))
+const invalidDownloadVia = computed(() => downloadVia.value !== 'direct' && !downloadConnections.value.some(c => c.id === downloadVia.value))
+
+function downloadViaLabel(id: string, connection?: Connection): string {
+  if (id === 'direct') return t('target.direct')
+  const name = connection?.name || id
+  if (!connection || !isGeoDownloadConnection(connection)) return t('geoip.downloadViaUnavailable', { name })
+  return connection.disabled ? t('groups.disabledChoice', { name }) : name
+}
 
 function info(id: string): GeoDatabaseInfo | undefined {
   return status.value?.databases.find((d) => d.id === id)
@@ -156,6 +179,31 @@ onUnmounted(() => {
     <NAlert v-if="!enabled" type="warning" class="gap">{{ t('geoip.noneEnabled') }}</NAlert>
     <NAlert v-if="error" type="error" class="gap"><pre class="err">{{ error }}</pre></NAlert>
 
+    <NCard size="small" class="gap">
+      <template #header><label for="geo-download-via">{{ t('geoip.downloadVia') }}</label></template>
+      <div class="download-route">
+        <select
+          id="geo-download-via"
+          v-model="downloadVia"
+          :aria-invalid="invalidDownloadVia"
+          :aria-describedby="invalidDownloadVia ? 'geo-download-via-hint geo-download-via-error' : 'geo-download-via-hint'"
+        >
+          <option value="direct">{{ t('target.direct') }}</option>
+          <option v-for="c in downloadConnections" :key="c.id" :value="c.id" :disabled="c.disabled">
+            {{ downloadViaLabel(c.id, c) }}
+          </option>
+          <option v-if="invalidDownloadVia" :value="downloadVia" disabled>{{ downloadViaLabel(downloadVia) }}</option>
+        </select>
+        <p v-if="store.applied.value" role="status">{{ t('geoip.appliedDownloadVia', { name: downloadViaLabel(appliedVia, appliedConnection) }) }}</p>
+        <p v-if="invalidDownloadVia" id="geo-download-via-error" class="small bad" role="alert">{{ t('geoip.downloadViaInvalid') }}</p>
+        <p v-if="appliedConnection?.disabled" class="small warn-text">{{ t('geoip.downloadViaDisabled') }}</p>
+        <div id="geo-download-via-hint" class="muted small download-route">
+          <p>{{ t('geoip.downloadViaHint') }}</p>
+          <p v-if="downloadVia !== 'direct' || appliedVia !== 'direct'">{{ t('geoip.downloadViaDNS') }}</p>
+        </div>
+      </div>
+    </NCard>
+
     <NCard size="small" :title="t('geoip.sources')">
       <template #header-extra>
         <span class="muted">{{ t('geoip.active', { n: store.state.status?.geoip.active ?? 0, c: store.state.status?.geoip.categories ?? 0 }) }}</span>
@@ -242,6 +290,29 @@ onUnmounted(() => {
   margin: 0;
   white-space: pre-wrap;
   font: inherit;
+}
+.download-route {
+  display: grid;
+  gap: 8px;
+  max-width: 70ch;
+  overflow-wrap: anywhere;
+}
+.download-route p {
+  margin: 0;
+}
+.download-route select {
+  width: min(100%, 28rem);
+  min-width: 0;
+  min-height: 44px;
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--text);
+}
+.download-route select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 .db {
   display: grid;

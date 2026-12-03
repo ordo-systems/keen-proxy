@@ -5,6 +5,8 @@ import (
 	"net/url"
 	"path/filepath"
 	"regexp"
+	"slices"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/ordo-systems/keen-proxy/internal/geoip"
@@ -24,6 +26,76 @@ var (
 // GeoIPKindCategory marks a custom database whose iso_code values are labels
 // such as RU-BLOCKED; it serves Group.Categories, never country lookups.
 const GeoIPKindCategory = geoip.KindCategory
+
+// GeoIPDownloadConnection resolves the configured route without following fallbacks.
+// A nil connection means direct. Disabled connections retain their references;
+// runtime updates report their unavailability rather than switching routes.
+func (c *Config) GeoIPDownloadConnection() (*Connection, error) {
+	id := c.GeoIP.DownloadVia
+	if id == "" || id == TargetDirect {
+		return nil, nil
+	}
+	if id == TargetBlock {
+		return nil, fmt.Errorf("geoip.download_via: %q is not a download route", id)
+	}
+	if c.SubscriptionByID(id) != nil {
+		return nil, fmt.Errorf("geoip.download_via: %q is a subscription, not a standalone connection", id)
+	}
+	for i := range c.Connections {
+		cn := &c.Connections[i]
+		if cn.ID != id {
+			continue
+		}
+		if cn.Subscription != "" {
+			return nil, fmt.Errorf("geoip.download_via: %q is a subscription member, not a standalone connection", id)
+		}
+		switch cn.Type {
+		case ConnWireGuard, ConnAmneziaWG, ConnLink:
+			return cn, nil
+		case ConnSingBox:
+			if geoIPRawProfile(cn) {
+				return cn, nil
+			}
+		}
+		return nil, fmt.Errorf("geoip.download_via: %q is not a TCP-capable tunnel or bound router interface", id)
+	}
+	return nil, fmt.Errorf("geoip.download_via: unknown connection %q", id)
+}
+
+func geoIPRawProfile(cn *Connection) bool {
+	if cn.Endpoint != nil {
+		return cn.Outbound == nil && cn.Endpoint["type"] == "wireguard"
+	}
+	out := cn.Outbound
+	switch out["type"] {
+	case "direct":
+		// Match the router interface editor's canonical shape. Extra fields could
+		// bypass the binding (detour) or override the requested destination.
+		bind, _ := out["bind_interface"].(string)
+		return len(out) == 2 && strings.TrimSpace(bind) != ""
+	case "socks", "http", "shadowsocks", "snell", "vmess", "vless", "trojan", "tuic",
+		"hysteria", "hysteria2", "ssh", "anytls", "trusttunnel":
+		return geoIPRawTCP(out["network"])
+	case "masque":
+		return geoIPRawTCP(out["network_list"])
+	default:
+		// Raw selectors and downstream helpers are not standalone exits.
+		return false
+	}
+}
+
+func geoIPRawTCP(network any) bool {
+	switch n := network.(type) {
+	case []any:
+		return len(n) == 0 || slices.Contains(n, any("tcp"))
+	case []string:
+		return len(n) == 0 || slices.Contains(n, "tcp")
+	case string:
+		return n == "" || n == "tcp"
+	default:
+		return network == nil
+	}
+}
 
 // IsBuiltin reports whether the entry references a bundled source.
 func (d GeoIPDatabase) IsBuiltin() bool {

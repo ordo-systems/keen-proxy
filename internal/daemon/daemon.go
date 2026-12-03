@@ -135,8 +135,9 @@ type Daemon struct {
 	rollbackPending *model.Config
 
 	// geoStore owns downloaded IP databases; geoWake triggers a check.
-	geoStore *geoip.Store
-	geoWake  chan struct{}
+	geoStore  *geoip.Store
+	geoWake   chan struct{}
+	geoUpdate *geoUpdate // active attempt and cancellation, protected by mu
 	// firewallWake coalesces external checks; the watchdog remains the sole consumer.
 	firewallWake chan string
 	// serverHosts maps connection IDs to server hosts from the latest compilation.

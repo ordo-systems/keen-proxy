@@ -12,7 +12,7 @@ fi
 # Provisioning fetches from external hosts are retried with bounded backoff.
 # A fetch that keeps failing is still fatal, and the controller, firewall and
 # traffic checks after provisioning still run once.
-apt-get -qq -o Acquire::Retries=5 update
+apt-get -qq -o Acquire::Retries=5 --error-on=any update
 apt-get -qq -o Acquire::Retries=5 install -y --no-install-recommends ca-certificates curl wget iproute2 \
     iputils-ping procps >/dev/null
 mkdir -p /opt/bin /opt/etc /opt/tmp /opt/var/lock
@@ -31,25 +31,8 @@ retry_connrefused = on
 tries = 3
 timeout = 20
 WGETRC
-# A feed outage can outlast Wget's retries. Rerun opkg, which skips packages it
-# already installed, only when it reports a failed download; any other opkg
-# error is fatal at once.
-opkg_fetch() {
-    attempt=1
-    while :; do
-        status=0
-        WGETRC=/opt/tmp/entware.wgetrc /opt/bin/opkg "$@" >/opt/tmp/opkg.log 2>&1 || status=$?
-        cat /opt/tmp/opkg.log
-        [ "$status" -eq 0 ] && return 0
-        if [ "$attempt" -ge 4 ] || ! grep -q 'opkg_download: Failed to download' /opt/tmp/opkg.log; then
-            echo "opkg $* failed with status $status" >&2
-            return "$status"
-        fi
-        echo "opkg $* could not download from the feed (attempt $attempt); retrying in $((attempt * 15))s" >&2
-        sleep $((attempt * 15))
-        attempt=$((attempt + 1))
-    done
-}
+# A feed outage can outlast Wget's retries.
+. /work/opkg-retry.sh
 opkg_fetch update
 opkg_fetch install entware-opt iptables
 test -x /opt/bin/sh

@@ -57,6 +57,7 @@ if [ "$arch" = amd64 ]; then
         --mount "type=bind,source=$work/keenproxy,target=/work/keenproxy,readonly" \
         --mount "type=bind,source=$work/keenproxy-detour-test,target=/work/keenproxy-detour-test,readonly" \
         --mount "type=bind,source=$PWD/test/entware/topology.sh,target=/work/topology.sh,readonly" \
+        --mount "type=bind,source=$PWD/test/entware/opkg-retry.sh,target=/work/opkg-retry.sh,readonly" \
         --mount "type=bind,source=$PWD/test/entware/ech.sh,target=/work/ech.sh,readonly" \
         "$image" sh /work/ech.sh
     exit
@@ -70,5 +71,6 @@ docker run --rm --init --privileged --platform "$platform" -e "KP_ENTWARE_FEED=$
     --mount "type=bind,source=$work/releases,target=/work/releases,readonly" \
     --mount "type=bind,source=$PWD/tools,target=/work/tools,readonly" \
     --mount "type=bind,source=$PWD/test/entware/topology.sh,target=/work/topology.sh,readonly" \
+    --mount "type=bind,source=$PWD/test/entware/opkg-retry.sh,target=/work/opkg-retry.sh,readonly" \
     --mount "type=bind,source=$PWD/test/entware/smoke.sh,target=/work/smoke.sh,readonly" \
     "$image" sh /work/smoke.sh

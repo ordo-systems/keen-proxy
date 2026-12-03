@@ -32,6 +32,8 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Release downloads retry transient failures; checksum checks run once.
+. test/entware/download.sh
 fetch_release() {
     tag=$1
     manifest_sha=$2
@@ -39,10 +41,10 @@ fetch_release() {
     release="$work/releases/$tag"
     mkdir -p "$release"
     base="https://github.com/ordo-systems/keen-proxy/releases/download/$tag"
-    curl -fsSL --retry 2 --max-time 120 "$base/SHA256SUMS" -o "$release/SHA256SUMS"
+    download "$base/SHA256SUMS" "$release/SHA256SUMS"
     (cd "$release" && printf '%s  SHA256SUMS\n' "$manifest_sha" | shasum -a 256 -c -)
     for asset in keenproxy-linux-arm64 S99keenproxy install.sh "$@"; do
-        curl -fsSL --retry 2 --max-time 120 "$base/$asset" -o "$release/$asset"
+        download "$base/$asset" "$release/$asset"
         (cd "$release" && awk -v asset="$asset" '$2 == asset' SHA256SUMS | shasum -a 256 -c -)
     done
 }
@@ -62,6 +64,8 @@ if [ "$arch" = amd64 ]; then
         --mount "type=bind,source=$work/keenproxy,target=/work/keenproxy,readonly" \
         --mount "type=bind,source=$work/keenproxy-detour-test,target=/work/keenproxy-detour-test,readonly" \
         --mount "type=bind,source=$PWD/test/entware/topology.sh,target=/work/topology.sh,readonly" \
+        --mount "type=bind,source=$PWD/test/entware/opkg-retry.sh,target=/work/opkg-retry.sh,readonly" \
+        --mount "type=bind,source=$PWD/test/entware/download.sh,target=/work/download.sh,readonly" \
         --mount "type=bind,source=$PWD/test/entware/ech.sh,target=/work/ech.sh,readonly" \
         "$image" sh /work/ech.sh
     exit
@@ -75,5 +79,7 @@ docker run --rm --init --privileged --platform "$platform" -e "KP_ENTWARE_FEED=$
     --mount "type=bind,source=$work/releases,target=/work/releases,readonly" \
     --mount "type=bind,source=$PWD/tools,target=/work/tools,readonly" \
     --mount "type=bind,source=$PWD/test/entware/topology.sh,target=/work/topology.sh,readonly" \
+    --mount "type=bind,source=$PWD/test/entware/opkg-retry.sh,target=/work/opkg-retry.sh,readonly" \
+    --mount "type=bind,source=$PWD/test/entware/download.sh,target=/work/download.sh,readonly" \
     --mount "type=bind,source=$PWD/test/entware/smoke.sh,target=/work/smoke.sh,readonly" \
     "$image" sh /work/smoke.sh

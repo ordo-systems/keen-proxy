@@ -129,6 +129,9 @@ func (d *Daemon) dnsConfig(cfg model.DNS, routes *model.Config) dnsfront.Config 
 	for _, raw := range cfg.Upstreams {
 		u, _ := model.ParseUpstream(raw)
 		c.Upstreams = append(c.Upstreams, u)
+		if raw == cfg.ClientIPUpstream && raw != "" {
+			c.ClientIPUpstream = &u
+		}
 	}
 	if cfg.Route == "" {
 		c.Fallback = cfg.Fallback

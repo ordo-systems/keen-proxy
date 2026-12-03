@@ -42,6 +42,8 @@ type Config struct {
 	Listen           string
 	IPv4Only         bool // Limit wildcard listeners, not upstream transports.
 	Upstreams        []model.Upstream
+	// ClientIPUpstream alone may receive the original peer IP over direct DoH.
+	ClientIPUpstream *model.Upstream
 	Fallback         string // System resolver host:port over UDP.
 	Timeout          time.Duration
 	// Blocked reports whether a domain should receive a local block response.

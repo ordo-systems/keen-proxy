@@ -147,3 +147,8 @@ printf '%s\n' 'PASS: Entware S99keenproxy update and rollback with real IPv4/IPv
 /work/keenproxy-detour-test -test.list '^TestPlatformNativeDetourTraffic$' | grep -qx TestPlatformNativeDetourTraffic
 KP_PLATFORM_IPTABLES=/opt/sbin/iptables KP_PLATFORM_IPTABLES_RESTORE=/opt/sbin/iptables-restore \
     /work/keenproxy-detour-test -test.run '^TestPlatformNativeDetourTraffic$' -test.v
+
+# Reuse the real DoH fixture after releasing the update topology's addresses.
+ip netns del lan
+ip netns del wan
+timeout -k 5s 120s sh /work/adguard.sh entware

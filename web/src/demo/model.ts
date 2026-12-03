@@ -3,7 +3,7 @@ import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
 import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit } from '../activation.ts'
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
-import { dnsTunnelError } from '../dnsSettings.ts'
+import { dnsTunnelError, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
 import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
 // Only synthetic examples are bundled; the demo never imports runtime configuration.
@@ -58,22 +58,17 @@ function isResolverIP(value: unknown): boolean {
   return typeof value === 'string' && !/[\s/#]/.test(value) && canonicalEntry(value).type === 'ip_cidr'
 }
 
-function parseResolverURL(raw: string): { protocol: string; host: string } | undefined {
-  const scheme = /^(https|tls|udp):\/\//i.exec(raw)?.[1]
-  if (!scheme) return undefined
-  try {
-    // Opaque hosts preserve case. The zone is only needed on the real socket.
-    const authority = raw.slice(scheme.length).replace(/^(:\/\/(?:[^/?#]*@)?\[[a-f\d:.]+)%25(?:%[\da-f]{2}|[^\]%/?#])+\]/i, '$1]')
-    const host = new URL(`resolver${authority}`).hostname.replace(/^\[|\]$/g, '')
-    // Go accepts UTF-8 host escapes, but not escaped ASCII except percent.
-    if (host && !/%(?!25)[0-7][\da-f]/i.test(host)) {
-      return { protocol: scheme.toLowerCase(), host: decodeURIComponent(host) }
-    }
-  } catch { /* Invalid upstream URL. */ }
-}
-
 // The router requires encrypted upstreams for tunnel DNS and IP pins for names.
-function validateDNSUpstreams({ upstreams, bootstrap, route }: Config['dns']) {
+function validateDNSUpstreams(dns: Config['dns']) {
+  const { upstreams, bootstrap, route, client_ip_upstream } = dns
+  if (client_ip_upstream != null && client_ip_upstream !== '') {
+    if (route !== 'direct' || upstreams?.length !== 1 || upstreams[0] !== client_ip_upstream) {
+      throw new Error('dns.client_ip_upstream: must match the sole upstream with route=direct')
+    }
+    if (!eligibleDoHResolver(dns)) {
+      throw new Error('dns.client_ip_upstream: requires an HTTPS URL with a unicast IP or bootstrap pin, a plain path, and no credentials, query, or fragment')
+    }
+  }
   for (const [host, address] of Object.entries(bootstrap ?? {})) {
     if (!isResolverIP(address)) throw new Error(`dns.bootstrap[${host}]: invalid IP`)
   }
@@ -234,6 +229,7 @@ export function createDemo(now: () => number = () => Date.now()) {
     saved.dns.listen = listen
     if (!saved.lan.additional_interfaces?.length) delete saved.lan.additional_interfaces
     if (!saved.dns.bypass_sources?.length) delete saved.dns.bypass_sources
+    if (!saved.dns.client_ip_upstream) delete saved.dns.client_ip_upstream
     // Null is inherit. Persist omission, never zero.
     if (saved.system == null || saved.system.memory_limit_mib == null) {
       if (saved.system) delete saved.system.memory_limit_mib

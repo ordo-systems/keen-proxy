@@ -12,11 +12,12 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/miekg/dns"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
-// clientKey carries the requesting client address into DNS block audit callbacks.
+// clientKey carries the actual DNS socket peer, not data supplied by the requester.
 type clientKey struct{}
 
 // exchangeTransport uses configured or explicit direct dialing with bootstrap IPs and TLS identity.
@@ -24,14 +25,15 @@ type clientKey struct{}
 func (s *Server) exchangeTransport(ctx context.Context, u model.Upstream, req *dns.Msg, direct bool) (*dns.Msg, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 	defer cancel()
-	address := u.Addr()
-	if ip := s.cfg.Bootstrap[u.Host]; ip != "" {
-		address = net.JoinHostPort(ip, strconv.Itoa(int(u.Port)))
+	host := u.Host
+	if ip := s.cfg.Bootstrap[host]; ip != "" {
+		host = ip
 	} else if s.cfg.RequireBootstrap {
-		if _, err := netip.ParseAddr(u.Host); err != nil {
-			return nil, fmt.Errorf("no bootstrap IP for %s", u.Host)
+		if _, err := netip.ParseAddr(host); err != nil {
+			return nil, fmt.Errorf("no bootstrap IP for %s", host)
 		}
 	}
+	address := net.JoinHostPort(host, strconv.Itoa(int(u.Port)))
 	dial := s.cfg.DialContext
 	if direct || dial == nil {
 		dial = (&net.Dialer{}).DialContext
@@ -60,6 +62,19 @@ func (s *Server) exchangeTransport(ctx context.Context, u model.Upstream, req *d
 		}
 		r.Header.Set("Content-Type", "application/dns-message")
 		r.Header.Set("Accept", "application/dns-message")
+		if target := s.cfg.ClientIPUpstream; target != nil && *target == u {
+			// Identity must not travel over a tunnel or an implicit fallback path.
+			addr, err := netip.ParseAddr(host)
+			ip := addr.Unmap()
+			if err != nil || addr.Zone() != "" || !(ip.IsLoopback() || ip.IsGlobalUnicast()) || s.cfg.Route != "direct" || direct || s.cfg.DialContext != nil {
+				return nil, fmt.Errorf("DNS client IP forwarding requires direct DoH with a unicast destination")
+			}
+			if peer, _ := ctx.Value(clientKey{}).(string); peer != "" {
+				if addr, err := netip.ParseAddrPort(peer); err == nil {
+					r.Header.Set("X-Real-IP", addr.Addr().Unmap().WithZone("").String())
+				}
+			}
+		}
 		res, err := client.Do(r)
 		if err != nil {
 			return nil, err

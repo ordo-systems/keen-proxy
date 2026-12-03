@@ -90,6 +90,14 @@ The exception bypasses KeenProxy for all UDP/TCP port 53 queries from those addr
 
 Use your router's actual network test procedure to evaluate UDP/TCP interception and encrypted-DNS handling. Applications can use their own resolvers. The UI and demo do not establish universal DNS-leak protection.
 
+### AdGuard Home per-device filters
+
+To keep DNS interception and apply AdGuard Home rules by client IP, configure a trusted AdGuard Home HTTPS DNS endpoint on the router or on a separate server. In **Settings → DNS**, select **Direct** and use that DoH URL as the only resolver. If the URL uses a hostname, pin it to the server's IP under **Advanced settings**. The certificate must match the URL and have a chain trusted by KeenProxy. In AdGuard Home, add only the source IP that KeenProxy's requests arrive from to `trusted_proxies` (often `127.0.0.1` on the same router). Do not trust an entire LAN or an address shared by unrelated clients.
+
+Enable **Forward client IP to trusted DoH** and choose **Apply**. If the resolver is outside your LAN, it will receive the original IP addresses of your devices. Enable this only for a resolver you trust. In YAML, `dns.client_ip_upstream` must exactly match the sole `dns.upstreams` URL. KeenProxy sends `X-Real-IP` only for incoming client DNS queries. Diagnostics and background lookups have no client identity. KeenProxy keeps inspecting the answers for routing as before. If this resolver is unavailable, client DNS fails rather than falling back to another resolver. Do not configure AdGuard Home to use KeenProxy as its own upstream.
+
+To verify, query the same domain from two devices with different AdGuard Home rules. Check each answer and both source addresses in the AdGuard Home query log. To disable forwarding, turn off the setting and apply, or remove `dns.client_ip_upstream` from YAML before restoring it to an older version.
+
 ## DNS filters { #dns-filters }
 
 1. Open **Rules → Filters** and add a catalog list or a custom HTTPS source in domains, hosts, or DNS adblock format. Start with one HaGeZi level if using HaGeZi.

@@ -1,0 +1,95 @@
+package dnsfront
+
+import (
+	"context"
+	"crypto/x509"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/miekg/dns"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
+)
+
+func TestDoHClientIPUsesSocketPeerOnly(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.RequestURI == "/redirect" {
+			http.Redirect(w, r, "/local/dns-query", http.StatusTemporaryRedirect)
+			return
+		}
+		if r.RequestURI != "/local/dns-query" {
+			http.NotFound(w, r)
+			return
+		}
+		b, err := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		if err != nil || q.Unpack(b) != nil || len(q.Question) != 1 {
+			http.Error(w, "bad query", http.StatusBadRequest)
+			return
+		}
+		// Simulate different filtering for the same query when the socket peer is known.
+		ip := net.IPv4(192, 0, 2, 1)
+		switch r.Header.Get("X-Real-IP") {
+		case "127.0.0.1":
+			ip = net.IPv4zero
+		case "":
+		default:
+			http.Error(w, "unexpected client IP", http.StatusBadRequest)
+			return
+		}
+		m := new(dns.Msg).SetReply(q)
+		m.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60}, A: ip}}
+		wire, _ := m.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(wire)
+	}))
+	defer srv.Close()
+	upstream, err := model.ParseUpstream(srv.URL + "/local/dns-query")
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	for _, enabled := range []bool{false, true} {
+		cfg := Config{Upstreams: []model.Upstream{upstream}, TLSRoots: roots, Route: "direct"}
+		if enabled {
+			cfg.ClientIPUpstream = &upstream
+		}
+		s := startServer(t, cfg)
+		q := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
+		q.SetEdns0(1232, false)
+		q.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_SUBNET{Code: dns.EDNS0SUBNET, Family: 1, SourceNetmask: 32, Address: net.IPv4(127, 0, 0, 2).To4()}}
+		for _, network := range []string{"udp", "tcp"} {
+			client := &dns.Client{Net: network, Timeout: time.Second}
+			r, _, err := client.Exchange(q, s.Addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "192.0.2.1"
+			if enabled {
+				want = "0.0.0.0"
+			}
+			if got := firstA(r); got != want {
+				t.Errorf("forwarding=%v transport=%s: %q, want %q", enabled, network, got, want)
+			}
+		}
+		r, _ := s.ResolveRaw(context.Background(), q)
+		if got := firstA(r); got != "192.0.2.1" {
+			t.Errorf("internal query got %q; peer identity leaked", got)
+		}
+	}
+
+	// Even a redirect on the same origin cannot send identity to another handler.
+	redirect, err := model.ParseUpstream(srv.URL + "/redirect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := startServer(t, Config{Upstreams: []model.Upstream{redirect}, TLSRoots: roots, Route: "direct", ClientIPUpstream: &redirect})
+	if got := query(t, s.Addr(), "udp", "example.test", dns.TypeA).Rcode; got != dns.RcodeServerFailure {
+		t.Errorf("redirect returned %s, want SERVFAIL", dns.RcodeToString[got])
+	}
+}

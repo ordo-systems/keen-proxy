@@ -17,10 +17,12 @@ done
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$@" build -tags "$tags" -o "$work/keenproxy" ./cmd/keenproxy
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$@" test -c -tags "$tags" -o "$work/keenproxy-detour-test" ./internal/engine
 
+docker build --platform linux/arm64 -t keenproxy-adguard-test-arm64 \
+    -f test/netns/adguard.Dockerfile test/netns
 docker run --rm --init --privileged --platform linux/arm64 \
     --mount "type=bind,source=$work/keenproxy,target=/work/keenproxy,readonly" \
     --mount "type=bind,source=$work/keenproxy-detour-test,target=/work/keenproxy-detour-test,readonly" \
     --mount "type=bind,source=$work/release,target=/work/release-0.9.2,readonly" \
     --mount "type=bind,source=$PWD/tools,target=/work/tools,readonly" \
     --mount "type=bind,source=$PWD/test/entware/smoke.sh,target=/work/smoke.sh,readonly" \
-    debian:bookworm-slim sh /work/smoke.sh
+    keenproxy-adguard-test-arm64 sh /work/smoke.sh

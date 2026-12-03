@@ -4,11 +4,13 @@ import { useI18n } from 'vue-i18n'
 import { NAlert, NButton, NCheckbox, NDynamicInput, NForm, NFormItem, NInput, NSelect } from 'naive-ui'
 import { api } from '../api'
 import { store, selectableConnections, selectableSubscriptions } from '../store'
-import { dnsTunnelChoices, selectDNSResolver } from '../dnsSettings'
+import { dnsTunnelChoices, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../dnsSettings'
 import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig } from '../types'
 const { t } = useI18n()
 const cfg = computed(() => store.state.config!)
 const dns = computed(() => cfg.value.dns)
+const clientIPResolver = computed(() => eligibleDoHResolver(dns.value))
+const clientIPTarget = computed(() => dns.value.client_ip_upstream || clientIPResolver.value?.url)
 const invalidUpstreams = store.invalidDNSUpstreams
 const profiles = ref<DNSProfile[]>([])
 const result = ref<DNSCheck>()
@@ -28,7 +30,7 @@ const resolverOptions = computed(() => profiles.value.flatMap((profile) => [
 ]))
 const additional = computed({
   get: () => dns.value.upstreams.slice(2),
-  set: (servers: string[]) => { dns.value.upstreams = [...dns.value.upstreams.slice(0, 2), ...servers] },
+  set: (servers: string[]) => editDNSResolver(dns.value, { upstreams: [...dns.value.upstreams.slice(0, 2), ...servers] }),
 })
 const bypassSources = computed({
   get: () => dns.value.bypass_sources ?? [],
@@ -61,7 +63,7 @@ function choose(slot: 0 | 1, value: string | null) {
   }
   customSlots.value.delete(slot)
   if (value === null) {
-    if (slot === 1) dns.value.upstreams.splice(1, 1)
+    if (slot === 1) editDNSResolver(dns.value, { upstreams: dns.value.upstreams.filter((_, index) => index !== slot) })
     return
   }
   selectDNSResolver(dns.value, slot, value, selectedResolversFor(value)?.bootstrapIP)
@@ -93,11 +95,16 @@ const routeHint = computed(() => ({
 const bootstrapHost = ref('')
 const bootstrapIP = ref('')
 
+function changeClientIPForwarding(checked: boolean) {
+  if (checked && clientIPResolver.value) dns.value.client_ip_upstream = clientIPResolver.value.url
+  else delete dns.value.client_ip_upstream
+}
+
 function addBootstrap() {
   const host = bootstrapHost.value.trim()
   const ip = bootstrapIP.value.trim()
   if (!host || !ip) return
-  dns.value.bootstrap = { ...dns.value.bootstrap, [host]: ip }
+  editDNSResolver(dns.value, { bootstrap: { ...dns.value.bootstrap, [host]: ip } })
   bootstrapHost.value = ''
   bootstrapIP.value = ''
 }
@@ -105,12 +112,12 @@ function addBootstrap() {
 function removeBootstrap(host: string) {
   const bootstrap = { ...dns.value.bootstrap }
   delete bootstrap[host]
-  dns.value.bootstrap = bootstrap
+  editDNSResolver(dns.value, { bootstrap })
 }
 
 // Reset route-specific settings when switching policies.
 function changeRoute(route: DNSConfig['route']) {
-  dns.value.route = route
+  editDNSResolver(dns.value, { route })
   if (route === 'connection') {
     const strictChoices = dnsTunnelChoices(conns.value, cfg.value.connections ?? [], 'strict', cfg.value.subscriptions ?? [])
     dns.value.connection = strictChoices.find(({ value }) => value === dns.value.connection)?.value ?? strictChoices[0]?.value
@@ -220,6 +227,16 @@ onMounted(async () => {
           <NInput v-model:value="bootstrapIP" :input-props="{ 'aria-label': t('features.bootstrap') }" placeholder="8.8.8.8" />
           <NButton @click="addBootstrap">{{ t('common.add') }}</NButton>
         </div>
+        <NCheckbox
+          :checked="!!dns.client_ip_upstream"
+          :disabled="!clientIPResolver && !dns.client_ip_upstream"
+          aria-describedby="dns-client-ip-hint"
+          @update:checked="changeClientIPForwarding"
+        >{{ t('settings.dnsClientIP') }}</NCheckbox>
+        <div id="dns-client-ip-hint" class="dns-client-ip-hint">
+          <NAlert v-if="clientIPTarget" type="warning">{{ t('settings.dnsClientIPHint', { url: clientIPTarget }) }}</NAlert>
+          <p v-else class="hint">{{ t('settings.dnsClientIPUnavailable') }}</p>
+        </div>
         <NFormItem :label="t('settings.dnsBypassSources')">
           <NDynamicInput
             v-model:value="bypassSources"
@@ -232,7 +249,7 @@ onMounted(async () => {
           </NDynamicInput>
           <template #feedback>{{ t('settings.dnsBypassSourcesHint') }}</template>
         </NFormItem>
-        <NAlert v-if="status?.demo" type="info">{{ t('settings.dnsBypassDemo') }}</NAlert>
+        <NAlert v-if="status?.demo" type="info">{{ t('settings.dnsDemo') }}</NAlert>
         <NCheckbox v-model:checked="dns.block_encrypted">{{ t('features.block853') }}</NCheckbox>
         <NCheckbox v-model:checked="dns.firefox_canary">{{ t('features.canary') }}</NCheckbox>
         <p class="hint">{{ t('features.leakLimits') }}</p>
@@ -272,8 +289,9 @@ onMounted(async () => {
   font: 12px monospace;
 }
 .hint { margin: 8px 0; color: var(--muted); font-size: 13px; }
+.dns-client-ip-hint { overflow-wrap: anywhere; }
 .advanced-fields { margin-top: 18px; max-width: 760px; }
-.advanced-fields .n-checkbox { display: block; margin: 12px 0; }
+.advanced-fields .n-checkbox { display: flex; margin: 12px 0; }
 summary { cursor: pointer; font-weight: 600; }
 .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .dns-check { margin: 24px 0; }

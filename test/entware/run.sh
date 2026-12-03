@@ -1,28 +1,67 @@
 #!/bin/sh
 # Stage a released ARM64 baseline and a current test build for the Docker router.
+# KP_ENTWARE_ARCH=amd64 instead stages the current build against the real x64
+# Entware feed and runs only the native ECH regression: the released update
+# assets and the AdGuard fixture exist for ARM64 only.
 set -eu
 
 tags=$1
 shift
 
+arch=${KP_ENTWARE_ARCH:-arm64}
+case "$arch" in
+arm64)
+    platform=linux/arm64
+    feed=https://bin.entware.net/aarch64-k3.10
+    goarch=arm64
+    image=keenproxy-adguard-test-arm64
+    ;;
+amd64)
+    platform=linux/amd64
+    feed=https://bin.entware.net/x64-k3.2
+    goarch=amd64
+    image=amd64/debian:bookworm-slim
+    ;;
+*)
+    echo "KP_ENTWARE_ARCH must be arm64 or amd64, got '$arch'" >&2
+    exit 2
+    ;;
+esac
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-mkdir "$work/release"
-base=https://github.com/ordo-systems/keen-proxy/releases/download/v0.9.2
-for asset in SHA256SUMS keenproxy-linux-arm64 S99keenproxy install.sh; do
-    curl -fsSL --retry 2 --max-time 120 "$base/$asset" -o "$work/release/$asset"
-done
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$@" build -tags "$tags" -o "$work/keenproxy" ./cmd/keenproxy
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$@" test -c -tags "$tags" -o "$work/keenproxy-detour-test" ./internal/engine
 
-docker build --platform linux/arm64 -t keenproxy-adguard-test-arm64 \
+if [ "$arch" = arm64 ]; then
+    mkdir "$work/release"
+    base=https://github.com/ordo-systems/keen-proxy/releases/download/v0.9.2
+    for asset in SHA256SUMS keenproxy-linux-arm64 S99keenproxy install.sh; do
+        curl -fsSL --retry 2 --max-time 120 "$base/$asset" -o "$work/release/$asset"
+    done
+fi
+
+CGO_ENABLED=0 GOOS=linux GOARCH=$goarch "$@" build -tags "$tags" -o "$work/keenproxy" ./cmd/keenproxy
+CGO_ENABLED=0 GOOS=linux GOARCH=$goarch "$@" test -c -tags "$tags" -o "$work/keenproxy-detour-test" ./internal/engine
+
+if [ "$arch" = amd64 ]; then
+    docker run --rm --init --privileged --platform "$platform" \
+        -e "KP_ENTWARE_FEED=$feed" -e "KP_ENTWARE_ARCH=$arch" \
+        --mount "type=bind,source=$work/keenproxy,target=/work/keenproxy,readonly" \
+        --mount "type=bind,source=$work/keenproxy-detour-test,target=/work/keenproxy-detour-test,readonly" \
+        --mount "type=bind,source=$PWD/test/entware/topology.sh,target=/work/topology.sh,readonly" \
+        --mount "type=bind,source=$PWD/test/entware/ech.sh,target=/work/ech.sh,readonly" \
+        "$image" sh /work/ech.sh
+    exit
+fi
+
+docker build --platform "$platform" --build-arg DEBIAN_BASE=arm64v8/debian:bookworm-slim -t "$image" \
     -f test/netns/adguard.Dockerfile test/netns
-docker run --rm --init --privileged --platform linux/arm64 \
+docker run --rm --init --privileged --platform "$platform" -e "KP_ENTWARE_FEED=$feed" -e "KP_ENTWARE_ARCH=$arch" \
     --mount "type=bind,source=$work/keenproxy,target=/work/keenproxy,readonly" \
     --mount "type=bind,source=$work/keenproxy-detour-test,target=/work/keenproxy-detour-test,readonly" \
     --mount "type=bind,source=$work/release,target=/work/release-0.9.2,readonly" \
     --mount "type=bind,source=$PWD/tools,target=/work/tools,readonly" \
+    --mount "type=bind,source=$PWD/test/entware/topology.sh,target=/work/topology.sh,readonly" \
     --mount "type=bind,source=$PWD/test/entware/smoke.sh,target=/work/smoke.sh,readonly" \
-    keenproxy-adguard-test-arm64 sh /work/smoke.sh
+    "$image" sh /work/smoke.sh

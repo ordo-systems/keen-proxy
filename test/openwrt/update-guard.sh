@@ -42,6 +42,18 @@ echo 1 >/proc/sys/net/ipv6/conf/all/forwarding
 KP_PLATFORM_IPTABLES="$(command -v iptables)" KP_PLATFORM_IPTABLES_RESTORE="$(command -v iptables-restore)" \
     /work/keenproxy-detour-test -test.run '^TestPlatformNativeDetourTraffic$' -test.v
 
+# The shared ECH scenario binds its own DNS and TLS origin to the idle
+# 198.51.100.2:53 and 198.51.100.2:18085; nothing else in this topology claims
+# them, and the LAN client's 192.0.2.1:53 stays free for the DNS REDIRECT.
+/work/keenproxy-detour-test -test.list '^TestPlatformNativeECHRouting$' | grep -qx TestPlatformNativeECHRouting
+output=$(KP_PLATFORM_IPTABLES="$(command -v iptables)" KP_PLATFORM_IPTABLES_RESTORE="$(command -v iptables-restore)" \
+    /work/keenproxy-detour-test -test.run '^TestPlatformNativeECHRouting$' -test.v 2>&1) || {
+    printf '%s\n' "$output"
+    exit 1
+}
+printf '%s\n' "$output"
+printf '%s\n' "$output" | grep -q '^--- PASS: TestPlatformNativeECHRouting'
+
 mkdir -p /etc/keenproxy
 cat >/etc/keenproxy/config.yaml <<'YAML'
 lan: {interface: kp-lan}

@@ -79,6 +79,39 @@ func geoFixtureTLS(t *testing.T, h http.Handler) *httptest.Server {
 	return srv
 }
 
+// geoConnectProxy forwards CONNECT tunnels to one test origin, standing in for
+// an applied HTTP outbound without exposing the download to the LAN.
+func geoConnectProxy(t *testing.T, target string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect {
+			http.Error(w, "CONNECT only", http.StatusMethodNotAllowed)
+			return
+		}
+		remote, err := net.Dial("tcp", target)
+		if err != nil {
+			http.Error(w, "cannot reach test origin", http.StatusBadGateway)
+			return
+		}
+		defer remote.Close()
+		conn, rw, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		fmt.Fprint(rw, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		rw.Flush()
+		go func() {
+			io.Copy(remote, rw.Reader)
+			remote.Close()
+		}()
+		io.Copy(conn, remote)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
 // A real engine HTTP proxy accepts only synthetic destination IPs, proving the
 // downloader cannot get metadata, DNS, a redirected asset, or TLS via WAN.
 func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
@@ -447,6 +480,97 @@ func TestGeoDownloadApplyCancelsStaleFiles(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGeoDownloadChangedIgnoresConnectionName(t *testing.T) {
+	route := func(name, key string) *model.Config {
+		return &model.Config{
+			GeoIP: model.GeoIP{DownloadVia: "download"},
+			Connections: []model.Connection{{ID: "download", Name: name, Type: model.ConnWireGuard,
+				WireGuard: &model.WireGuard{PrivateKey: key, Address: []string{"10.0.0.2/32"},
+					Peer: model.WGPeer{Endpoint: "192.0.2.1:51820", PublicKey: "peer"}}}},
+		}
+	}
+	prev, next := route("Primary", "secret"), route("Renamed", "secret")
+	if geoDownloadChanged(prev, next) {
+		t.Fatal("display name change canceled the download")
+	}
+	if prev.Connections[0].Name != "Primary" || next.Connections[0].Name != "Renamed" {
+		t.Fatal("route comparison mutated the applied configuration")
+	}
+	if !geoDownloadChanged(route("Primary", "secret"), route("Primary", "rotated")) {
+		t.Fatal("credential rotation kept the old download route")
+	}
+}
+
+// A display-name edit is cosmetic for the download route: Apply must leave the
+// in-flight attempt and its open connection intact.
+func TestGeoDownloadApplyIgnoresConnectionRename(t *testing.T) {
+	if engine.BuildVariant == "lite" {
+		t.Skip("HTTP outbound is only registered in the full build")
+	}
+	mmdb := geoBody(t, "FI")
+	started, release := make(chan struct{}), make(chan struct{})
+	srv := geoFixtureTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/db" {
+			t.Errorf("unexpected download path: %s", r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		close(started)
+		select {
+		case <-release:
+			w.Write(mmdb)
+		case <-r.Context().Done():
+		}
+	}))
+	proxy := geoConnectProxy(t, srv.Listener.Addr().String())
+
+	d, cfg := geoDownloadDaemon(t)
+	d.geoStore.Client = srv.Client()
+	cfg.GeoIP.DownloadVia = "download"
+	cfg.GeoIP.Databases = append(cfg.GeoIP.Databases, model.GeoIPDatabase{ID: "downloaded", URL: srv.URL + "/db"})
+	cfg.Connections = []model.Connection{{ID: "download", Name: "Primary", Type: model.ConnSingBox,
+		Outbound: map[string]any{"type": "http", "server": "127.0.0.1", "server_port": proxy.Listener.Addr().(*net.TCPAddr).Port}}}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- d.UpdateGeo(ctx, "downloaded") }()
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("download never started")
+	}
+	next := d.Config()
+	next.Connections[0].Name = "Renamed"
+	if err := d.Apply(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	if d.coreRestarted {
+		t.Fatal("connection rename restarted the engine")
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("rename canceled the in-flight download: %v", err)
+	default:
+	}
+	close(release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("download failed after rename: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("download did not finish after rename")
+	}
+	if got, err := os.ReadFile(d.geoStore.Path("downloaded")); err != nil || !bytes.Equal(got, mmdb) {
+		t.Fatalf("renamed connection did not publish the download: %v", err)
 	}
 }
 

@@ -53,7 +53,7 @@ func geoDownloadChanged(prev, next *model.Config) bool {
 	if nextID != "" {
 		a, _ := prev.GeoIPDownloadConnection()
 		b, _ := next.GeoIPDownloadConnection()
-		if !reflect.DeepEqual(a, b) || !slices.Equal(prev.DNS.Upstreams, next.DNS.Upstreams) || !maps.Equal(prev.DNS.Bootstrap, next.DNS.Bootstrap) {
+		if !geoDownloadConnectionEqual(a, b) || !slices.Equal(prev.DNS.Upstreams, next.DNS.Upstreams) || !maps.Equal(prev.DNS.Bootstrap, next.DNS.Bootstrap) {
 			return true
 		}
 	}
@@ -73,6 +73,19 @@ func geoDownloadChanged(prev, next *model.Config) bool {
 		}
 	}
 	return false
+}
+
+// geoDownloadConnectionEqual compares the dial a selected connection carries.
+// Name is display-only, so renaming it must not cancel an in-flight download;
+// every other field, including credentials, still identifies the real route.
+// The copies keep the comparison from mutating the applied configuration.
+func geoDownloadConnectionEqual(a, b *model.Connection) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	ac, bc := *a, *b
+	ac.Name, bc.Name = "", ""
+	return reflect.DeepEqual(ac, bc)
 }
 
 func (d *Daemon) cancelGeoUpdateLocked(cause error) {

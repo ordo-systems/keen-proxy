@@ -11,10 +11,12 @@ import (
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/dnsfront"
+	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/filterlist"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/stats"
+	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -93,34 +95,49 @@ func dnsOutboundPrefix(cfg *model.Config, id string) string {
 func (d *Daemon) dnsDial(id, tag string) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		out, engCtx, ok := d.eng.Outbound(tag)
-		if !ok {
-			return nil, fmt.Errorf("DNS connection %s is not running", id)
-		}
-		if stats.Resolve(out).Tag() == model.TargetDirect {
-			return nil, fmt.Errorf("DNS: direct in connection chain, use an explicit fallback")
-		}
-		host, port, err := net.SplitHostPort(address)
-		if err != nil {
-			return nil, err
-		}
-		p, err := strconv.ParseUint(port, 10, 16)
-		if err != nil {
-			return nil, err
-		}
-		dctx, cancel := context.WithCancel(engCtx)
-		if deadline, ok := ctx.Deadline(); ok {
-			cancel()
-			dctx, cancel = context.WithDeadline(engCtx, deadline)
-		}
-		stop := context.AfterFunc(ctx, cancel)
-		conn, err := out.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
-		if err != nil {
-			stop()
-			cancel()
-			return nil, err
-		}
-		return &managedConn{Conn: conn, done: func() { stop(); cancel() }}, nil
+		return dialDNSOutbound(ctx, network, address, id, out, engCtx, ok)
 	}
+}
+
+// scopedDNSDial uses the query's captured generation on every attempt, including
+// a TCP retry after a truncated UDP reply.
+func (d *Daemon) scopedDNSDial(tag string, queryGeneration func(context.Context) engine.Generation) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		out, engCtx, ok := d.eng.OutboundAt(tag, queryGeneration(ctx))
+		return dialDNSOutbound(ctx, network, address, tag, out, engCtx, ok)
+	}
+}
+
+func dialDNSOutbound(ctx context.Context, network, address, id string, out adapter.Outbound, engCtx context.Context, ok bool) (net.Conn, error) {
+	if !ok {
+		return nil, fmt.Errorf("DNS connection %s is not running", id)
+	}
+	if stats.Resolve(out).Tag() == model.TargetDirect {
+		return nil, fmt.Errorf("DNS: direct in connection chain, use an explicit fallback")
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	p, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return nil, err
+	}
+	var dctx context.Context
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		dctx, cancel = context.WithDeadline(engCtx, deadline)
+	} else {
+		dctx, cancel = context.WithCancel(engCtx)
+	}
+	stop := context.AfterFunc(ctx, cancel)
+	conn, err := out.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
+	if err != nil {
+		stop()
+		cancel()
+		return nil, err
+	}
+	return &managedConn{Conn: conn, done: func() { stop(); cancel() }}, nil
 }
 
 // dnsConfig translates validated DNS policy into frontend transports and fallback behavior.

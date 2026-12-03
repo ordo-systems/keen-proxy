@@ -52,7 +52,7 @@ func (d *Daemon) watch(ctx context.Context) {
 		// Compile and publish separately: a rejected compile leaves the
 		// accepted artifacts untouched, while a partial publication must stay
 		// detached until every rule-set is rewritten.
-		out, err := d.compileConfigLocked(d.cfg, topology, routing)
+		out, err := d.compileRuntimeConfigLocked(d.cfg, topology, routing, d.currentScopeGuard())
 		if err != nil {
 			d.neighbors = previous
 			d.neighborUpdatePending = true
@@ -76,7 +76,7 @@ func (d *Daemon) watch(ctx context.Context) {
 		// pick up changes without restarting.
 		if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
 			d.log.Error("restart sing-box", "err", err)
-			if ndmsChanged {
+			if ndmsChanged || out.Plan.OpenWrtScope != nil {
 				d.neighbors = previous
 				d.dependenciesPending = true
 				d.discardUnsafePlanLocked(ctx)

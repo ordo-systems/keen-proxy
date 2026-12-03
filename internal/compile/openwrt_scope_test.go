@@ -71,6 +71,75 @@ func TestOpenWrtScopeSingleIngressRuleBudget(t *testing.T) {
 	}
 }
 
+func TestOpenWrtScopeRuntimeOutageKeepsOrdinaryIngress(t *testing.T) {
+	cfg := scopeCompileConfig(t)
+	cfg.Networks = append(cfg.Networks, model.Network{Name: "Work off", CIDR: "192.168.8.0/24", Mode: model.ModeOff})
+	cfg.Clients = []model.Client{{MAC: "02:00:00:00:00:01", Mode: model.ModeSplit}}
+	in := Input{Config: cfg, RuleSetDir: t.TempDir(), IngressInterfaces: cfg.LAN.IngressInterfaces()}
+	const arp = "IP address HW type Flags HW address Mask Device\n192.168.8.12 0x1 0x2 02:00:00:00:00:01 * br-work\n"
+	in.Neighbors = devices.ParseARP(strings.NewReader(arp), in.IngressInterfaces, true)
+	active, err := Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.IngressInterfaces = []string{cfg.LAN.Interface}
+	if _, err := Compile(in); !errors.Is(err, ErrOpenWrtScopeTopology) {
+		t.Fatalf("new activation should still reject an unavailable ingress: %v", err)
+	}
+	in.Neighbors = devices.Neighbors{} // the work ARP entry disappears with the ingress
+	in.AcceptedScope = active.Plan.OpenWrtScope
+	guarded, err := Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !guarded.Plan.ScopeGuardOnly || !slices.Equal(guarded.Plan.Interfaces, in.IngressInterfaces) ||
+		!reflect.DeepEqual(guarded.Plan.OpenWrtScope, active.Plan.OpenWrtScope) {
+		t.Fatalf("outage did not guard the work ingress while retaining ordinary ingress: %+v", guarded.Plan)
+	}
+	splitIP := netip.MustParseAddr("192.168.8.12")
+	if slices.ContainsFunc(guarded.Plan.OpenWrtScope.ExcludedSources, func(p netip.Prefix) bool { return p.Contains(splitIP) }) {
+		t.Fatal("lost ARP entry let the scoped SPLIT client bypass the guard")
+	}
+	if !bytes.Equal(guarded.SingBox, active.SingBox) {
+		t.Fatal("scope outage alone changed the core configuration")
+	}
+}
+
+func TestOpenWrtScopeRuntimeOverlapGuardsOnlyAcceptedScope(t *testing.T) {
+	cfg := scopeCompileConfig(t)
+	cfg.Clients = []model.Client{{IP: "192.168.8.12", Mode: model.ModeOff}}
+	in := Input{Config: cfg, IngressInterfaces: cfg.LAN.IngressInterfaces()}
+	active, err := Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(active.Plan.OpenWrtScope.ExcludedSources) != 1 {
+		t.Fatalf("missing accepted scope exclusion: %+v", active.Plan.OpenWrtScope)
+	}
+	in.AcceptedScope = active.Plan.OpenWrtScope
+	in.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix("10.50.0.4/32")}
+	// A new runtime source projection must not replace the accepted exclusions
+	// while the scope is guarded.
+	cfg.Clients = nil
+	guarded, err := Compile(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !guarded.Plan.ScopeGuardOnly || !slices.Equal(guarded.Plan.ProtectedPrefixes, in.ProtectedPrefixes) ||
+		!slices.Equal(guarded.Plan.Interfaces, in.IngressInterfaces) ||
+		!reflect.DeepEqual(guarded.Plan.OpenWrtScope, active.Plan.OpenWrtScope) {
+		t.Fatalf("guard disrupted ordinary ingress or changed accepted scope: %+v", guarded.Plan)
+	}
+	if bytes.Contains(guarded.SingBox, []byte(tagScopedTCPIn)) ||
+		!bytes.Contains(guarded.SingBox, []byte(`"tag": "tcp-in"`)) {
+		t.Fatalf("overlap did not keep an ordinary-only core: %s", guarded.SingBox)
+	}
+	in.AcceptedScope = nil
+	if _, err := Compile(in); !errors.Is(err, ErrOpenWrtScopeTopology) {
+		t.Fatalf("new activation should still reject protected overlap: %v", err)
+	}
+}
+
 func TestOpenWrtScopedTCP(t *testing.T) {
 	cfg := scopeCompileConfig(t)
 	dir := t.TempDir()

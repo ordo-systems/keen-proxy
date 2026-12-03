@@ -264,6 +264,7 @@ export interface Status {
   online_devices: number
   dns: string
   firewall: boolean
+  openwrt_scope?: 'active' | 'guarded' | 'unavailable'
   restored: number
   // Primary database build and type; active counts databases answering lookups.
   geoip: { loaded: boolean; built?: string; type?: string; error?: string; active?: number; categories?: number; attributions?: GeoAttribution[] | null }
@@ -443,8 +444,9 @@ export interface FilterCatalog extends FilterSource {category:string;source:stri
 export interface Catalog {presets:Preset[];dns:DNSProfile[];filters:FilterCatalog[];geoip:GeoBuiltin[]}
 // Applied blocklist counts, version, and latest refresh outcome.
 export interface FilterState {id:string;rules:number;skipped:number;bytes:number;updated:string;error?:string;version?:string;enabled:boolean}
-// Runtime DNS and filter observations, optionally marked as synthetic demo data.
-export interface FeatureStatus {demo?:boolean;dns:{route:string;checked:string;fallbacks:number;blocked:number};filters:FilterState[]}
+// Runtime DNS and filter observations and optional native OpenWrt capability.
+// The opt-in capability probe reports a failure separately from unsupported hosts.
+export interface FeatureStatus {demo?:boolean;openwrt_scope_available?:boolean;openwrt_scope_probe_failed?:boolean;dns:{route:string;checked:string;fallbacks:number;blocked:number};filters:FilterState[]}
 // One DNS probe outcome; success alone does not verify the entire DNS path.
 export interface DNSCheck {rcode:number;latency_ms:number;route:string;error?:string;demo?:boolean}
 

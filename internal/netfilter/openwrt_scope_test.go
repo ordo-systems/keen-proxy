@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
@@ -110,15 +111,35 @@ func TestOpenWrtScopeRejectsUnsafePlan(t *testing.T) {
 	for _, mutate := range []func(*Plan){
 		func(p *Plan) { p.OpenWrtScope.ReplyMark = 0x20000 },
 		func(p *Plan) { p.OpenWrtScope.DNSListen = netip.MustParseAddrPort("192.0.2.5:53") },
+		func(p *Plan) { p.OpenWrtScope.TCPPort = 53 },
 		func(p *Plan) { p.OpenWrtScope.Destinations = []netip.Prefix{netip.MustParsePrefix("172.0.0.0/8")} },
-		func(p *Plan) { p.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")} },
 	} {
 		p := testScopePlan()
 		mutate(&p)
 		r := &scopeTestRunner{}
-		if err := (&Firewall{Run: r}).InstallOpenWrtScope(t.Context(), p); err == nil || len(r.calls) != 0 {
-			t.Errorf("unsafe plan did not fail before applying: err=%v, calls=%v", err, r.calls)
+		f := &Firewall{Run: r}
+		for _, apply := range []func(context.Context, Plan) error{f.InstallOpenWrtScope, f.GuardOpenWrtScope} {
+			if err := apply(t.Context(), p); err == nil || len(r.calls) != 0 {
+				t.Errorf("unsafe plan did not fail before applying: err=%v, calls=%v", err, r.calls)
+			}
 		}
+	}
+}
+
+func TestOpenWrtScopeGuardAllowsProtectedOverlap(t *testing.T) {
+	p := testScopePlan()
+	p.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix("10.77.0.0/24")}
+	r := &scopeTestRunner{}
+	f := &Firewall{Run: r}
+	if err := f.InstallOpenWrtScope(t.Context(), p); err == nil || !strings.Contains(err.Error(), "overlaps protected prefix") || len(r.calls) != 0 {
+		t.Fatalf("active scope accepted overlapping prefix: err=%v, calls=%v", err, r.calls)
+	}
+	if err := f.GuardOpenWrtScope(t.Context(), p); err != nil {
+		t.Fatal(err)
+	}
+	const drop = `iifname "work" ip saddr != { 192.0.2.11/32 } ip daddr { 10.77.0.80/32 } tcp dport != 53 fib daddr type unicast drop`
+	if len(r.batches) != 1 || !strings.Contains(r.batches[0], drop) {
+		t.Fatalf("guard did not keep fencing the overlapping destination: %v", r.batches)
 	}
 }
 
@@ -201,7 +222,61 @@ func TestOpenWrtScopeLegacyFallback(t *testing.T) {
 		strings.Index(raw, appBypass) > strings.Index(raw, forwardDrop) {
 		t.Fatalf("legacy TCP fallback missing or out of order:\n%s", raw)
 	}
-	if got := p.InterfaceRuleCount(); got != strings.Count(raw, " -i ") {
-		t.Fatalf("interface rule count = %d, rendered %d", got, strings.Count(raw, " -i "))
+	if got, want := p.InterfaceRuleCount(), strings.Count(raw, " -i ")+2; got != want {
+		t.Fatalf("firewall rule count = %d, want %d", got, want)
+	}
+}
+
+func TestOpenWrtScopeLegacyDNSListenerGuard(t *testing.T) {
+	const originalDNAT = " -m conntrack --ctdir ORIGINAL --ctorigdstport 53 --ctstate DNAT"
+	for _, tc := range []struct {
+		name                 string
+		dnsPort, scopePort   uint16
+		encrypted, guardOnly bool
+	}{
+		{"encrypted DNS allowed", 15353, 15354, false, false},
+		{"scope guard only", 15353, 15354, false, true},
+		{"scoped listener on 853", 15353, 853, true, false},
+		{"ordinary listener on 853", 853, 15354, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testScopePlan()
+			p.DNSPort, p.BlockEncryptedDNS, p.ScopeGuardOnly = tc.dnsPort, tc.encrypted, tc.guardOnly
+			addr := p.OpenWrtScope.DNSListen.Addr()
+			p.OpenWrtScope.DNSListen = netip.AddrPortFrom(addr, tc.scopePort)
+			if !slices.Contains(p.Jumps(), Jump{"filter", "INPUT", ChainDNSGuard}) {
+				t.Fatal("DNS guard must run in INPUT")
+			}
+			raw := p.Render()
+			for _, proto := range []string{"udp", "tcp"} {
+				listener := fmt.Sprintf("-p %s -d %s --dport %d", proto, addr, tc.scopePort)
+				reject := strings.Index(raw, "-A "+ChainDNSGuard+" "+listener+" -j REJECT\n")
+				if reject < 0 {
+					t.Fatalf("missing reject for direct %s to the scoped DNS listener:\n%s", proto, raw)
+				}
+				allow := strings.Index(raw, "-A "+ChainDNSGuard+" -i work "+listener+originalDNAT+" -j RETURN\n")
+				if (allow >= 0) == tc.guardOnly || allow > reject {
+					t.Errorf("scoped DNS DNAT exception is incorrect or out of order:\n%s", raw)
+				}
+				if tc.encrypted && tc.scopePort == 853 {
+					encrypted := strings.Index(raw, "-A "+ChainDNSGuard+" -i work -p "+proto+" --dport 853 -j REJECT\n")
+					if encrypted < reject {
+						t.Errorf("scoped listener must be handled before the general port 853 reject:\n%s", raw)
+					}
+				}
+				if tc.encrypted && tc.dnsPort == 853 {
+					ordinary := " -i family -p " + proto + " --dport 853"
+					legacyAllow := strings.Index(raw, "-A "+ChainDNSGuard+ordinary+originalDNAT+" -j RETURN\n")
+					legacyReject := strings.Index(raw, "-A "+ChainDNSGuard+ordinary+" -j REJECT\n")
+					if legacyAllow < reject || legacyReject < legacyAllow ||
+						!strings.Contains(raw, "-A "+ChainQUIC+ordinary+originalDNAT+" -j REJECT\n") {
+						t.Errorf("ordinary port 853 DNAT exception or forwarding reject changed:\n%s", raw)
+					}
+				}
+			}
+			if got, want := p.InterfaceRuleCount(), strings.Count(raw, " -i ")+2; got != want {
+				t.Fatalf("firewall rule count = %d, want %d", got, want)
+			}
+		})
 	}
 }

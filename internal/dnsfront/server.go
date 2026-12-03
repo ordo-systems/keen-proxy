@@ -30,7 +30,10 @@ const (
 // Config fixes resolver routing, bootstrap data, and observation callbacks for one server.
 type Config struct {
 	// Admission ties listener replies and fallback cache observations to the active policy.
-	Admission        *Admission
+	Admission *Admission
+	// SnapshotQuery captures lock-free policy state while admitting a request.
+	// It must not acquire locks held by callers of Admission.Suspend.
+	SnapshotQuery    func(context.Context) context.Context
 	TLSRoots         *x509.CertPool
 	DialContext      func(context.Context, string, string) (net.Conn, error)
 	Bootstrap        map[string]string
@@ -42,12 +45,12 @@ type Config struct {
 	OnBlock          func(name, client, source string)
 	Observe          func(name string, response *dns.Msg, receivedAt time.Time)
 	Listen           string
-	IPv4Only         bool // Limit wildcard listeners, not upstream transports.
+	IPv4Only         bool   // Limit wildcard listeners, not upstream transports.
 	BindInterface    string // Linux listener device; empty leaves both transports unbound.
 	ReplyMark        uint32 // Socket mark for both transports when BindInterface is set.
 	// SelectResolver receives the DNS question name. A nil result keeps the default resolver.
-	SelectResolver   func(name string) *Server
-	Upstreams        []model.Upstream
+	SelectResolver func(name string) *Server
+	Upstreams      []model.Upstream
 	// ClientIPUpstream alone may receive the original peer IP over direct DoH.
 	ClientIPUpstream *model.Upstream
 	Fallback         string // System resolver host:port over UDP.
@@ -213,16 +216,17 @@ func (s *Server) Close() error {
 
 func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketConn) {
 	admission := s.cfg.Admission
+	ctx := context.Background()
 	var generation uint64
 	if admission != nil {
 		var ok bool
-		generation, ok = admission.begin()
+		ctx, generation, ok = admission.begin(ctx, s.cfg.SnapshotQuery)
 		if !ok {
 			s.writeReply(w, req, reply(req, dns.RcodeServerFailure), time.Time{}, nil, 0, udpConn)
 			return
 		}
 	}
-	ctx := context.WithValue(context.Background(), clientKey{}, w.RemoteAddr().String())
+	ctx = context.WithValue(ctx, clientKey{}, w.RemoteAddr().String())
 	resp, receivedAt := s.resolve(ctx, req)
 	s.writeReply(w, req, resp, receivedAt, admission, generation, udpConn)
 }

@@ -38,6 +38,11 @@ type Input struct {
 	// interfaces. Nil means compile-only preflight; an empty slice means the
 	// live topology has no eligible ingress interfaces.
 	IngressInterfaces []string
+	// AcceptedScope allows a previously installed scope to stay guarded.
+	// Keep its source exceptions without a fresh ARP view.
+	AcceptedScope *netfilter.OpenWrtScopePlan
+	// ScopeGuard can also hold the accepted scope after a listener bind failure.
+	ScopeGuard ScopeGuard
 	// Neighbors is the ARP snapshot for clients without static IPs.
 	Neighbors devices.Neighbors
 	// NDMSMembers is the runtime-only overlay: known MACs mapped to participating
@@ -144,15 +149,22 @@ func Compile(in Input) (Output, error) {
 	}
 	if scope != nil {
 		plan.OpenWrtScope = &scope.plan
+		plan.ScopeGuardOnly = scope.guard != ScopeGuardNone
 	}
 	classes, splitClasses := clientClasses(c)
 	clients, networks := policies(in, &plan, splitClasses)
+	if plan.ScopeGuardOnly {
+		scope.plan.ExcludedSources = in.AcceptedScope.ExcludedSources
+	}
 	if err := checkIngressRuleBudget(c, &plan); err != nil {
 		return Output{}, err
 	}
 
 	chains, tags := failover(c)
 	subChains := subscriptions(c, tags)
+	if scope != nil && scope.guard == ScopeGuardDropTCP {
+		scope = nil
+	}
 	engineConfig, geo := singBox(c, in.RuleSetDir, networks, classes, conns, chains, subChains, tags, scope)
 	sb, err := json.MarshalIndent(engineConfig, "", "  ")
 	if err != nil {

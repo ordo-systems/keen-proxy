@@ -18,10 +18,32 @@ const tagScopedTCPIn = "openwrt-scoped-tcp-in"
 // ErrOpenWrtScopeTopology means the live IPv4 topology cannot safely host the scope.
 var ErrOpenWrtScopeTopology = errors.New("unsafe openwrt_scope topology")
 
+// ScopeGuard controls whether an already accepted scope can admit traffic.
+type ScopeGuard uint8
+
+const (
+	ScopeGuardNone ScopeGuard = iota
+	ScopeGuardKeepTCP // fence traffic without restarting a core with a dormant inlet
+	ScopeGuardDropTCP // keep the ordinary core, without the scoped inlet
+)
+
+// OpenWrtScopeOverlap finds the first overlap with an on-link or local prefix.
+func OpenWrtScopeOverlap(destinations, protected []netip.Prefix) (netip.Prefix, netip.Prefix) {
+	for _, local := range protected {
+		for _, dst := range destinations {
+			if dst.Overlaps(local) {
+				return dst, local
+			}
+		}
+	}
+	return netip.Prefix{}, netip.Prefix{}
+}
+
 type compiledOpenWrtScope struct {
 	plan    netfilter.OpenWrtScopePlan
 	domains []string
 	target  string
+	guard   ScopeGuard
 }
 
 func compileOpenWrtScope(in Input) (*compiledOpenWrtScope, error) {
@@ -33,8 +55,16 @@ func compileOpenWrtScope(in Input) (*compiledOpenWrtScope, error) {
 	if g == nil {
 		return nil, errors.New("openwrt_scope: missing scoped group")
 	}
-	if in.IngressInterfaces != nil && !slices.Contains(in.IngressInterfaces, s.Ingress) {
+	unavailable := in.IngressInterfaces != nil && !slices.Contains(in.IngressInterfaces, s.Ingress)
+	if unavailable && in.AcceptedScope == nil {
 		return nil, fmt.Errorf("%w: ingress %q is not an eligible IPv4 client interface", ErrOpenWrtScopeTopology, s.Ingress)
+	}
+	guard := in.ScopeGuard
+	if unavailable && guard == ScopeGuardNone {
+		guard = ScopeGuardKeepTCP
+	}
+	if guard != ScopeGuardNone && in.AcceptedScope == nil {
+		return nil, fmt.Errorf("%w: cannot guard an unaccepted scope", ErrOpenWrtScopeTopology)
 	}
 
 	var domains []string
@@ -48,24 +78,27 @@ func compileOpenWrtScope(in Input) (*compiledOpenWrtScope, error) {
 			domains = append(domains, e.Domain)
 			continue
 		}
-		for _, protected := range in.ProtectedPrefixes {
-			if e.Prefix.Overlaps(protected) {
-				return nil, fmt.Errorf("%w: destination %s overlaps protected prefix %s", ErrOpenWrtScopeTopology, e.Prefix, protected)
-			}
-		}
 		destinations.AddPrefix(e.Prefix)
 	}
 	set, err := destinations.IPSet()
 	if err != nil {
 		return nil, fmt.Errorf("openwrt_scope.group: %w", err)
 	}
+	prefixes := set.Prefixes()
+	if dst, local := OpenWrtScopeOverlap(prefixes, in.ProtectedPrefixes); local.IsValid() {
+		if in.AcceptedScope == nil {
+			return nil, fmt.Errorf("%w: destination %s overlaps protected prefix %s", ErrOpenWrtScopeTopology, dst, local)
+		}
+		guard = ScopeGuardDropTCP
+	}
 	listen, _ := netip.ParseAddrPort(s.DNSListen) // validated by model
 	return &compiledOpenWrtScope{
 		plan: netfilter.OpenWrtScopePlan{
 			Ingress: s.Ingress, DNSListen: listen, TCPPort: s.TCPPort,
-			ReplyMark: s.ReplyMark, Destinations: set.Prefixes(),
+			ReplyMark: s.ReplyMark, Destinations: prefixes,
 		},
 		domains: domains, target: g.Target,
+		guard: guard,
 	}, nil
 }
 

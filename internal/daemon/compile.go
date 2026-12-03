@@ -17,7 +17,7 @@ import (
 func (d *Daemon) compileLocked(protected []netip.Prefix) (compile.Output, error) {
 	topology := d.topology
 	topology.ProtectedPrefixes = protected
-	out, err := d.compileConfigLocked(d.cfg, topology, d.ndms.acceptedFor(d.cfg))
+	out, err := d.compileRuntimeConfigLocked(d.cfg, topology, d.ndms.acceptedFor(d.cfg), d.currentScopeGuard())
 	if err != nil {
 		return out, err
 	}
@@ -25,10 +25,19 @@ func (d *Daemon) compileLocked(protected []netip.Prefix) (compile.Output, error)
 }
 
 func (d *Daemon) compileConfigLocked(cfg *model.Config, topology netfilter.Topology, routing ndmsRouting) (compile.Output, error) {
+	return d.compileWithTopologyLocked(cfg, topology, routing, nil, compile.ScopeGuardNone)
+}
+
+func (d *Daemon) compileRuntimeConfigLocked(cfg *model.Config, topology netfilter.Topology, routing ndmsRouting, guard compile.ScopeGuard) (compile.Output, error) {
+	return d.compileWithTopologyLocked(cfg, topology, routing, d.installedScope.OpenWrtScope, guard)
+}
+
+func (d *Daemon) compileWithTopologyLocked(cfg *model.Config, topology netfilter.Topology, routing ndmsRouting, acceptedScope *netfilter.OpenWrtScopePlan, guard compile.ScopeGuard) (compile.Output, error) {
 	return compile.Compile(compile.Input{
 		Config: cfg, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir,
 		NDMSMembers:       routing.members,
 		ProtectedPrefixes: topology.ProtectedPrefixes, IngressInterfaces: topology.Ingress.Interfaces,
+		AcceptedScope: acceptedScope, ScopeGuard: guard,
 	})
 }
 

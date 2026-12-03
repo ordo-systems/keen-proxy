@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, h, ref, reactive, watch, onMounted, onUnmounted } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { RouterLink } from 'vue-router'
 import {
   NCheckbox,
   NButton,
@@ -26,6 +27,7 @@ import GroupPriority from '../components/GroupPriority.vue'
 import { api } from '../api'
 import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled } from '../activation'
 import { groupKey, changeGroupTargets } from '../groups'
+const scopeSettings = { name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }
 const domainStatus = ref<DomainStatus | null>(null)
 const domainError = ref('')
 const previews = reactive(new Map<Group, DomainStatus>())
@@ -56,12 +58,13 @@ watch(
 )
 // Compare against the saved group to keep draft resolution isolated from applied state.
 function isPreview(g: Group) {
-  return !JSON.parse(store.state.saved || '{"groups":[]}').groups?.some(
+  return !store.applied.value?.groups?.some(
     (s: Group) => JSON.stringify(s) === JSON.stringify(g),
   )
 }
 // Resolve at most 100 names per request; merge preview batches separately from live data.
 async function refresh(g: Group, names?: string[]) {
+  if (store.scopeGroupState(g.name)) return
   if (g.disabled || (g.preset && isPreview(g))) {
     domainError.value = t('features.presetApplyFirst')
     return
@@ -78,6 +81,7 @@ async function refresh(g: Group, names?: string[]) {
     const preview = isPreview(g)
     for (let i = 0; i < wanted.length; i += 100) {
       const result = await api.resolveDomains(wanted.slice(i, i + 100), preview)
+      if (store.scopeGroupState(g.name)) return
       if (preview) {
         const records = new Map(
           (previews.get(g)?.records ?? []).map((r) => [r.name, r]),
@@ -87,7 +91,7 @@ async function refresh(g: Group, names?: string[]) {
       } else domainStatus.value = result
     }
   } catch (e) {
-    domainError.value = (e as Error).message
+    if (!store.scopeGroupState(g.name)) domainError.value = (e as Error).message
   } finally {
     refreshing.delete(g)
   }
@@ -99,6 +103,15 @@ const tab = ref('all')
 const expanded = ref<string[]>([])
 
 const groups = computed(() => store.state.config!.groups!)
+const missingAppliedScopeGroup = computed(() => {
+  const name = store.applied.value?.openwrt_scope?.group
+  return name && !groups.value.some(group => group.name === name) ? name : undefined
+})
+
+function scopeBadge(group: Group) {
+  const state = store.scopeGroupState(group.name)
+  return state && t(`openwrtScope.groupBadge.${state}`)
+}
 
 // Filter groups by all targets, one connection, direct routing, or blocking.
 const tabs = computed(() => [
@@ -241,11 +254,16 @@ function addCategoryGroup() {
 }
 
 function removeGroup(g: Group) {
+  const scopeState = store.scopeGroupState(g.name)
   dialog.warning({
     title: t('groups.deleteTitle'),
-    content: isCountry(g)
-      ? t('groups.deleteCountry', { name: g.name })
-      : t('groups.deleteText', { name: g.name, n: g.entries.length }),
+    content: scopeState === 'appliedOnly'
+      ? t('openwrtScope.deleteAppliedGroup', { name: g.name })
+      : scopeState
+        ? t('openwrtScope.deleteGroup', { name: g.name })
+        : isCountry(g)
+          ? t('groups.deleteCountry', { name: g.name })
+          : t('groups.deleteText', { name: g.name, n: g.entries.length }),
     positiveText: t('common.delete'),
     negativeText: t('common.cancel'),
     onPositiveClick: () => {
@@ -267,7 +285,7 @@ function renameGroup(g: Group) {
     negativeText: t('common.cancel'),
     onPositiveClick: () => {
       if (!name.value.trim()) return false
-      g.name = name.value.trim()
+      store.renameGroup(g, name.value.trim())
     },
   })
 }
@@ -283,6 +301,9 @@ const nameCell = (g: Group) =>
     }),
     h('div', { class: 'gname-text' }, [
       h(NButton, { text: true, strong: true, onClick: () => renameGroup(g) }, { default: () => g.name }),
+      scopeBadge(g)
+        ? h(RouterLink, { class: 'pill dim', to: scopeSettings }, { default: () => scopeBadge(g) })
+        : null,
       g.disabled ? h('span', { class: 'pill dim' }, t('groups.groupOff')) : null,
       geoInactive(g) ? h('span', { class: 'pill dim' }, t('groups.inactive')) : null,
     ]),
@@ -472,7 +493,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
     width: 92,
     render: ({ g }) =>
       h('div', { style: 'display:flex;gap:4px' }, [
-        h(
+        !store.scopeGroupState(g.name) && h(
           NButton,
           {
             size: 'small',
@@ -503,6 +524,11 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
     </div>
 
     <ResourceExchangePanel kind="groups" />
+
+    <p v-if="missingAppliedScopeGroup" class="muted" role="status">
+      {{ t('openwrtScope.appliedGroupMissing', { group: missingAppliedScopeGroup }) }}
+      <RouterLink :to="scopeSettings">{{ t('openwrtScope.title') }}</RouterLink>
+    </p>
 
     <p v-if="domainStatus?.demo" class="demo-note muted">
       {{ t('domains.demo') }}
@@ -645,6 +671,9 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
                   >{{ g.name }}</NButton
                 ><small class="muted">{{ t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) }) }} · {{ targetLabel(g.target) }}</small>
               </div>
+              <RouterLink v-if="scopeBadge(g)" class="pill dim mobile-scope-link" :to="scopeSettings">
+                {{ scopeBadge(g) }}
+              </RouterLink>
               <div v-if="expanded.includes(key)" class="mobile-group-body">
                 <p v-if="g.disabled" class="muted">{{ t('groups.parentOff') }}</p>
                 <NSelect
@@ -929,6 +958,11 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
   .mobile-group-head small {
     max-width: 100px;
     overflow-wrap: anywhere;
+  }
+  .mobile-scope-link {
+    display: block;
+    width: fit-content;
+    margin-bottom: 12px;
   }
   .mobile-group-body {
     display: grid;

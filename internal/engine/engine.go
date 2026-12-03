@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	box "github.com/sagernet/sing-box"
@@ -65,6 +66,10 @@ func postStartHook(ctx context.Context) PostStartHook {
 	return hook
 }
 
+// Generation identifies one successfully started engine instance. Its zero
+// value identifies no instance.
+type Generation struct{ state *inboundState }
+
 // Engine owns the embedded sing-box instance and serializes lifecycle operations.
 type Engine struct {
 	// Tracker receives every routed connection for UI statistics.
@@ -78,6 +83,8 @@ type Engine struct {
 	box     *box.Box
 	current []byte
 	inbound *inboundState
+
+	activeGeneration atomic.Pointer[inboundState]
 }
 
 // Apply starts sing-box or restarts it when configuration changes. It reports
@@ -175,6 +182,7 @@ func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare f
 			return false, fmt.Errorf("start interception listeners: %w", err)
 		}
 	}
+	e.activeGeneration.Store(state)
 	return true, nil
 }
 
@@ -218,10 +226,27 @@ func (e *Engine) closeLocked() error {
 	if e.box == nil {
 		return nil
 	}
+	e.activeGeneration.Store(nil)
 	err := e.box.Close()
 	e.cancel()
 	e.box, e.current, e.inbound = nil, nil, nil
 	return err
+}
+
+// Generation snapshots the running instance without acquiring the engine lock.
+func (e *Engine) Generation() Generation {
+	return Generation{state: e.activeGeneration.Load()}
+}
+
+// OutboundAt looks up tag only on the captured instance. A later swap cancels
+// the returned context; it never replaces the returned outbound.
+func (e *Engine) OutboundAt(tag string, generation Generation) (adapter.Outbound, context.Context, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if generation.state == nil || generation.state != e.inbound {
+		return nil, nil, false
+	}
+	return e.outboundLocked(tag)
 }
 
 // Outbound returns a running outbound or endpoint by tag, with the engine

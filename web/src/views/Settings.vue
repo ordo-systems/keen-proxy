@@ -4,6 +4,7 @@ import DNSSettings from '../components/DNSSettings.vue'
 import YAMLSettings from '../components/YAMLSettings.vue'
 import UpdateSettings from '../components/UpdateSettings.vue'
 import SystemSettings from '../components/SystemSettings.vue'
+import OpenWrtScopeSettings from '../components/OpenWrtScopeSettings.vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { NButton, NCard, NForm, NFormItem, NInput, NInputNumber, NRadioGroup, NRadio, NDynamicInput, NAlert, NSelect, useMessage } from 'naive-ui'
@@ -13,7 +14,8 @@ import { session, store } from '../store'
 import { LOCALES, locale, setLocale, type Locale } from '../i18n'
 import { themePreference, type ThemePreference } from '../theme'
 import { useTProxyReadiness } from '../useTProxyReadiness'
-import type { RouterInterface } from '../types'
+import { primaryIngress } from '../openwrtScope'
+import { useOpenWrtScopeDiscovery } from '../useOpenWrtScopeDiscovery'
 
 const { t } = useI18n()
 const message = useMessage()
@@ -39,15 +41,25 @@ function selectSection(value: string) {
 const geo = computed(() => store.state.status?.geoip)
 
 const cfg = computed(() => store.state.config!)
-const routerInterfaces = ref<RouterInterface[]>([])
-watch(() => visited.has('network'), async (visible) => {
-  if (!visible) return
-  try {
-    routerInterfaces.value = await api.interfaces()
-  } catch {
-    // Suggestions are optional; entering a literal name does not need discovery.
+const {
+  interfaces: routerInterfaces,
+  capability: scopeCapability,
+  retry: retryScopeDiscovery,
+} = useOpenWrtScopeDiscovery(() => section.value === 'network', api)
+const appliedScope = computed(() => store.applied.value?.openwrt_scope)
+const scopeRuntime = computed(() => {
+  const { status, statusError } = store.state
+  const revision = store.applied.value?.revision
+  return appliedScope.value && !statusError && status?.config_revision === revision ? status?.openwrt_scope : undefined
+})
+watch([section, () => route.hash, scopeCapability], ([value, hash]) => {
+  if (value !== 'network') return
+  if (hash === '#openwrt-scope-settings' || hash === '#interception-settings') {
+    const target = document.getElementById(hash.slice(1)) ??
+      (hash === '#openwrt-scope-settings' ? document.getElementById('openwrt-scope-probe') : null)
+    target?.scrollIntoView()
   }
-}, { immediate: true })
+}, { immediate: true, flush: 'post' })
 
 const enteredInterface = ref('')
 const additionalInterfaces = computed<string[]>({
@@ -59,13 +71,15 @@ const additionalInterfaces = computed<string[]>({
   },
 })
 const additionalInterfaceOptions = computed(() => {
-  const { interface: primary, wan } = cfg.value.lan
+  const { wan } = cfg.value.lan
+  const primary = primaryIngress(cfg.value.lan)
+  const interfaces = routerInterfaces.value ?? []
   // Keep selected names removable, even when missing or recognized as WAN.
   const names = new Set(additionalInterfaces.value)
   const eligible = (name: string) => name !== primary && name !== wan && name !== 'lo'
   const entered = enteredInterface.value
-  if (entered && eligible(entered) && !routerInterfaces.value.some(row => row.name === entered && row.role === 'wan')) names.add(entered)
-  for (const { name, role } of routerInterfaces.value) {
+  if (entered && eligible(entered) && !interfaces.some(row => row.name === entered && row.role === 'wan')) names.add(entered)
+  for (const { name, role } of interfaces) {
     if (eligible(name) && role !== 'wan') names.add(name)
   }
   return Array.from(names, name => ({ value: name, label: name }))
@@ -166,7 +180,7 @@ const themeOptions = computed(() => [
       </section>
       <section v-if="visited.has('network')" v-show="section === 'network'">
         <div class="settings-fields">
-          <NCard size="small">
+          <NCard id="interception-settings" size="small">
             <template #header><span class="hdr"><Shield :size="16" /> {{ t('settings.intercept') }}</span></template>
             <NRadioGroup v-model:value="cfg.intercept.mode" class="modes">
               <NRadio value="redirect">
@@ -234,6 +248,18 @@ const themeOptions = computed(() => [
               <NFormItem :label="t('settings.wan')"><NInput v-model:value="cfg.lan.wan" class="mono" placeholder="eth3" /></NFormItem>
             </NForm>
           </NCard>
+          <NAlert v-if="scopeCapability === 'failed'" id="openwrt-scope-probe" type="warning" role="status">
+            {{ t('openwrtScope.capabilityFailed') }}
+            <div class="row"><NButton size="small" @click="retryScopeDiscovery">{{ t('openwrtScope.retryCapability') }}</NButton></div>
+          </NAlert>
+          <OpenWrtScopeSettings
+            v-if="scopeCapability !== 'demo'"
+            :config="cfg"
+            :interfaces="routerInterfaces"
+            :capability="scopeCapability"
+            :runtime="scopeRuntime"
+            :applied-scope="appliedScope"
+          />
 
         </div>
       </section>

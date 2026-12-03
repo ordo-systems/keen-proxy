@@ -1,10 +1,12 @@
 package dnsfront
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -89,6 +91,73 @@ func TestAdmissionRejectsLateSocketAnswersAndObservations(t *testing.T) {
 	}
 	if got := observations.Load(); got != 2 {
 		t.Fatalf("expected two observations, got %d", got)
+	}
+}
+
+func TestAdmissionSnapshotsScopedQueryBeforeResolverSelection(t *testing.T) {
+	type stampKey struct{}
+	var gate Admission
+	var current atomic.Int32
+	current.Store(1)
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	dialed := make(chan int32, 2)
+	upstream := New(Config{
+		Upstreams: []model.Upstream{fakeUpstream(t, "192.0.2.34")},
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			stamp, _ := ctx.Value(stampKey{}).(int32)
+			dialed <- stamp
+			return (&net.Dialer{}).DialContext(ctx, network, address)
+		},
+	})
+	t.Cleanup(upstream.CloseIdle)
+	var requests atomic.Int32
+	s := startServer(t, Config{
+		Admission: &gate,
+		SnapshotQuery: func(ctx context.Context) context.Context {
+			return context.WithValue(ctx, stampKey{}, current.Load())
+		},
+		Blocked: func(string) bool {
+			if requests.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return false
+		},
+		SelectResolver: func(string) *Server { return upstream },
+	})
+	defer unblock()
+	gate.Resume()
+	late := make(chan int, 1)
+	go func() {
+		c := dns.Client{Net: "udp", Timeout: 2 * time.Second}
+		msg, _, err := c.Exchange(new(dns.Msg).SetQuestion("scope.test.", dns.TypeA), s.Addr())
+		if err != nil {
+			late <- -1
+		} else {
+			late <- msg.Rcode
+		}
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("request did not reach resolver policy")
+	}
+	gate.Suspend()
+	current.Store(2)
+	gate.Resume()
+	unblock()
+	if got := <-late; got != dns.RcodeServerFailure {
+		t.Fatalf("retired response = %d, want SERVFAIL", got)
+	}
+	if got := query(t, s.Addr(), "udp", "scope.test", dns.TypeA); got.Rcode != dns.RcodeSuccess {
+		t.Fatalf("current response: %v", got)
+	}
+	if len(dialed) != 2 {
+		t.Fatalf("expected two dial observations, got %d", len(dialed))
+	}
+	if old, next := <-dialed, <-dialed; old != 1 || next != 2 {
+		t.Fatalf("dial snapshots = %d, %d; want 1, 2", old, next)
 	}
 }
 

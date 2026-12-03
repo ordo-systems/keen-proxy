@@ -1,6 +1,7 @@
 package dnsfront
 
 import (
+	"context"
 	"net"
 	"sync"
 	"time"
@@ -29,10 +30,13 @@ func (a *Admission) Resume() {
 	a.open = true
 }
 
-func (a *Admission) begin() (uint64, bool) {
+func (a *Admission) begin(ctx context.Context, snapshot func(context.Context) context.Context) (context.Context, uint64, bool) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.generation, a.open
+	if a.open && snapshot != nil {
+		ctx = snapshot(ctx)
+	}
+	return ctx, a.generation, a.open
 }
 
 const socketWriteTimeout = time.Second

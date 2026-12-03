@@ -3,9 +3,8 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NButton, NInput, NModal, NAlert, NSwitch, useDialog } from 'naive-ui'
 import { Plus, Pencil, Trash2, RefreshCw, ChevronRight, ChevronDown } from '@lucide/vue'
-import type { Group, DomainStatus, DomainRecord } from '../types'
+import type { Config, Group, DomainStatus, DomainRecord } from '../types'
 import { store } from '../store'
-import { api } from '../api'
 import { domainName } from '../domain'
 import { useDomainRecordDetails } from '../domainAddresses'
 import { canonicalEntry, dropRemoved, entryIdentity, entryOff, groupDisabledEntryKeys, migrateFlag, setEntryEnabled } from '../activation'
@@ -24,6 +23,7 @@ const saving = ref(false)
 const pageSize = 50
 const page = ref(0)
 const applying = computed(() => store.state.applying)
+const scoped = computed(() => !!store.scopeGroupState(props.group.name))
 watch([() => props.group, () => props.query], () => { page.value = 0 })
 
 const matchingIndexes = computed(() => {
@@ -50,6 +50,7 @@ const visibleRows = computed(() => {
   return rows
 })
 const indexedRecords = computed(() => {
+  if (scoped.value) return []
   const records = new Map<string, DomainRecord[]>()
   for (const row of visibleRows.value) if (row.name) records.set(row.name, [])
   if (records.size) {
@@ -109,7 +110,7 @@ async function save() {
   if (!lines.length || (editing.value !== null && lines.length !== 1)) { error.value = t('domains.oneOnly'); return }
   saving.value = true
   try {
-    const cfg = JSON.parse(JSON.stringify(draft))
+    const cfg: Config = JSON.parse(JSON.stringify(draft))
     const next = [...original]
     const previous = editing.value === null ? '' : original[editing.value]!
     if (editing.value === null) {
@@ -130,20 +131,21 @@ async function save() {
       next[editing.value] = suffix ?? line
     }
     const flags = editing.value === null ? props.group.disabled_entries : migrateFlag(props.group.disabled_entries, previous, next[editing.value]!, entryIdentity)
-    cfg.groups[groupIndex].entries = next
-    cfg.groups[groupIndex].disabled_entries = flags
-    await api.validateConfig(cfg)
+    cfg.groups![groupIndex]!.entries = next
+    cfg.groups![groupIndex]!.disabled_entries = flags
+    await store.validateGroupEntryDraft(cfg)
     if (applying.value || store.state.config !== draft || props.group !== group ||
       draft.groups?.[groupIndex] !== group || group.entries !== original || group.disabled_entries !== originalFlags) return
     group.entries = next
     group.disabled_entries = flags
     show.value = false
+    if (scoped.value || group.preset || group.disabled) return
     const off = groupDisabledEntryKeys(group)
     const domains = lines.flatMap(line => {
       const canonical = canonicalEntry(line)
       return canonical.type === 'domain_suffix' && !off.has(entryIdentity(canonical)) ? [canonical.value] : []
     })
-    if (domains.length && !group.preset && !group.disabled) emit('refresh', domains)
+    if (domains.length) emit('refresh', domains)
   } catch (e) { error.value = (e as Error).message || t('domains.saveError') }
   finally { saving.value = false }
 }
@@ -163,29 +165,29 @@ function remove(index: number) {
 <template>
   <div class="domain-entries">
     <div class="entries-toolbar">
-      <span class="hint">{{ t('domains.hint') }}</span>
+      <span class="hint">{{ t(scoped ? 'openwrtScope.groupDNS' : 'domains.hint') }}</span>
       <NButton size="small" :disabled="applying" @click="open(null)"><template #icon><Plus :size="14" /></template>{{ t('domains.add') }}</NButton>
     </div>
-    <div v-if="preview" class="hint preview">{{ t('domains.preview') }}</div>
+    <div v-if="preview && !scoped" class="hint preview">{{ t('domains.preview') }}</div>
     <p v-if="group.disabled" class="hint">{{ t('groups.parentOff') }}</p>
     <p v-if="!rows.length" class="hint">{{ t('domains.emptyGroup') }}</p>
     <div v-for="row in rows" :key="`${row.index}:${row.entry}`" class="entry" :class="{ off: row.off || group.disabled }">
       <div class="entry-line">
         <NSwitch size="small" :disabled="applying" :value="!row.off" :aria-label="t('groups.toggleEntry', { name: row.entry })" @update:value="(v: boolean) => toggleEntry(row.entry, v)" />
-        <button class="entry-label" :aria-label="`${t('domains.details')}: ${row.entry}`" :aria-expanded="expanded.has(row.entry)" @click="toggle(row.entry)">
+        <button class="entry-label" :aria-label="`${t(scoped ? 'openwrtScope.entryDetails' : 'domains.details')}: ${row.entry}`" :aria-expanded="expanded.has(row.entry)" @click="toggle(row.entry)">
           <ChevronDown v-if="expanded.has(row.entry)" :size="14" /><ChevronRight v-else :size="14" />
           <span class="entry-type">{{ t(row.name ? 'domains.domain' : 'domains.address') }}</span>
           <strong>{{ row.entry }}</strong>
-          <span class="ip-count">{{ group.disabled ? t('groups.parentOffShort') : row.off ? t('groups.entryOff') : row.name ? t('domains.ipCount', { n: row.addresses.length }) : t('groups.entryOn') }}</span>
+          <span class="ip-count">{{ group.disabled ? t('groups.parentOffShort') : row.off ? t('groups.entryOff') : row.name && !scoped ? t('domains.ipCount', { n: row.addresses.length }) : t('groups.entryOn') }}</span>
         </button>
         <div class="entry-actions">
-          <NButton v-if="row.name && !group.disabled && !row.off && !(group.preset && preview)" size="tiny" quaternary :loading="refreshing" :title="t('domains.refresh')" :aria-label="`${t('domains.refresh')}: ${row.entry}`" @click="emit('refresh', [row.name!])"><template #icon><RefreshCw :size="14" /></template></NButton>
+          <NButton v-if="!scoped && row.name && !group.disabled && !row.off && !(group.preset && preview)" size="tiny" quaternary :loading="refreshing" :title="t('domains.refresh')" :aria-label="`${t('domains.refresh')}: ${row.entry}`" @click="emit('refresh', [row.name!])"><template #icon><RefreshCw :size="14" /></template></NButton>
           <NButton size="tiny" quaternary :disabled="applying" :title="t('common.edit')" :aria-label="`${t('common.edit')}: ${row.entry}`" @click="open(row.index)"><template #icon><Pencil :size="14" /></template></NButton>
           <NButton size="tiny" quaternary type="error" :disabled="applying" :title="t('common.delete')" :aria-label="`${t('common.delete')}: ${row.entry}`" @click="remove(row.index)"><template #icon><Trash2 :size="14" /></template></NButton>
         </div>
       </div>
       <div v-if="expanded.has(row.entry)" class="entry-detail">
-        <template v-if="row.name">
+        <template v-if="row.name && !scoped">
           <div v-if="!row.details.length" class="hint">{{ t('domains.waiting') }}</div>
           <div v-for="d in row.details" :key="d.record.name">
             <div class="record-meta">{{ d.record.name }} · {{ t('domains.checked') }}: {{ date(d.record.checked_at) }} · {{ t('domains.source') }}: {{ t(d.record.source === 'observed' ? 'domains.observed' : 'domains.resolved') }}</div>
@@ -197,7 +199,7 @@ function remove(index: number) {
             <span v-for="a in row.addresses" :key="`${a.name}:${a.ip}`" class="address" :title="`${a.name} · ${t('domains.expires')}: ${date(a.expires_at)}`">{{ a.ip }} <small>{{ t('domains.expires') }} {{ date(a.expires_at) }}</small><span v-if="status?.conflicts?.[a.ip]" class="dns-error">{{ t('domains.conflict') }}</span></span>
           </div>
         </template>
-        <span v-else class="hint">{{ t('domains.noDNS') }}</span>
+        <span v-else class="hint">{{ t(row.name ? 'openwrtScope.groupDNS' : 'domains.noDNS') }}</span>
       </div>
     </div>
     <div v-if="lastPage > 0" class="entry-pages">

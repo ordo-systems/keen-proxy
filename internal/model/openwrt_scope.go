@@ -56,7 +56,9 @@ func (c *Config) validateOpenWrtScope(add func(string, ...any)) {
 	}
 	legacy, _ := netip.ParseAddrPort(c.DNS.Listen)
 	api, _ := netip.ParseAddrPort(c.API.Listen)
-	if s.TCPPort == 0 || s.TCPPort == listen.Port() {
+	if s.TCPPort == 53 {
+		add("openwrt_scope.tcp_port: port 53 is reserved for intercepted DNS")
+	} else if s.TCPPort == 0 || s.TCPPort == listen.Port() {
 		add("openwrt_scope.tcp_port: expected a nonzero port distinct from scoped DNS")
 	}
 	for _, reserved := range []uint16{legacy.Port(), api.Port(), c.Intercept.TCPPort, c.Intercept.UDPPort} {

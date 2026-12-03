@@ -1,12 +1,15 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/catalog"
+	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/filterlist"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -86,5 +89,69 @@ func TestPresetPreviewIncludesCatalogPrefixes(t *testing.T) {
 	}
 	if d.applied != nil || len(d.cfg.Groups) != 0 {
 		t.Fatal("preview changed live config")
+	}
+}
+
+type scopedFeatureDaemon struct {
+	*fakeDaemon
+	available bool
+	retryable bool
+	probes    int
+}
+
+func (d *scopedFeatureDaemon) DNSInfo() daemon.DNSInfo { return daemon.DNSInfo{} }
+func (d *scopedFeatureDaemon) FilterStatus() []filterlist.State {
+	return nil
+}
+func (d *scopedFeatureDaemon) RefreshFilters(context.Context) error { return nil }
+func (d *scopedFeatureDaemon) CheckDNS(context.Context, *model.Config) (daemon.DNSCheck, error) {
+	return daemon.DNSCheck{}, nil
+}
+func (d *scopedFeatureDaemon) OpenWrtScopeCapability(context.Context) (bool, bool) {
+	d.probes++
+	return d.available, d.retryable
+}
+
+func TestFeaturesOpenWrtScopeAvailability(t *testing.T) {
+	s, fake := newServer()
+	d := &scopedFeatureDaemon{fakeDaemon: fake, available: true}
+	s.D = d
+	h := s.Handler()
+
+	features := func(path string) map[string]any {
+		t.Helper()
+		w := do(t, h, "GET", path, "", "secret", lan)
+		if w.Code != 200 {
+			t.Fatalf("features: %d %s", w.Code, w.Body.String())
+		}
+		var got map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	const scopeFeatures = "/api/features?openwrt_scope=1"
+	if got := features("/api/features"); got["openwrt_scope_available"] != nil || d.probes != 0 {
+		t.Fatalf("ordinary features probed OpenWrt capability: %v, probes = %d", got["openwrt_scope_available"], d.probes)
+	}
+	if got := features(scopeFeatures); got["openwrt_scope_available"] != true || d.probes != 1 {
+		t.Fatalf("available field = %v, probes = %d", got["openwrt_scope_available"], d.probes)
+	}
+	if w := do(t, h, "GET", "/api/status", "", "secret", lan); w.Code != 200 || d.probes != 1 {
+		t.Fatalf("status probed OpenWrt capability: code %d, probes %d", w.Code, d.probes)
+	}
+	d.available = false
+	if got := features(scopeFeatures); got["openwrt_scope_available"] != nil || d.probes != 2 {
+		t.Fatalf("failed probe field = %v, probes = %d", got["openwrt_scope_available"], d.probes)
+	}
+	d.retryable = true
+	if got := features(scopeFeatures); got["openwrt_scope_probe_failed"] != true || got["openwrt_scope_available"] != nil {
+		t.Fatalf("native probe failure did not advertise retry: %v", got)
+	}
+
+	s.D = fake
+	if got := features(scopeFeatures); got["openwrt_scope_available"] != nil {
+		t.Fatalf("old daemon field = %v", got["openwrt_scope_available"])
 	}
 }

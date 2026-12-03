@@ -76,6 +76,9 @@ func (f *Firewall) RemoveOpenWrtScope(ctx context.Context) error {
 
 // VerifyOpenWrtScope checks the required base hooks and ordered rules of the scope table.
 func (f *Firewall) VerifyOpenWrtScope(ctx context.Context, p Plan) error {
+	if p.ScopeGuardOnly {
+		return f.VerifyOpenWrtScopeGuard(ctx, p)
+	}
 	if p.OpenWrtScope != nil {
 		if err := f.CheckOpenWrtScopePlatform(ctx); err != nil {
 			return err
@@ -125,7 +128,7 @@ func scopeChains(p Plan, guardOnly bool) ([]scopeChain, error) {
 	zone := uint16(s.ReplyMark)
 	if len(s.Ingress) == 0 || len(s.Ingress) > 15 || s.Ingress == "lo" || strings.ContainsAny(s.Ingress, "*\\\"") ||
 		!s.DNSListen.Addr().Is4() || !s.DNSListen.Addr().IsGlobalUnicast() || s.DNSListen.Port() == 0 || s.DNSListen.Port() == 53 ||
-		s.TCPPort == 0 || s.TCPPort == s.DNSListen.Port() || zone == 0 || p.FWMark == 0 || s.ReplyMark&p.FWMark == p.FWMark {
+		s.TCPPort == 0 || s.TCPPort == 53 || s.TCPPort == s.DNSListen.Port() || zone == 0 || p.FWMark == 0 || s.ReplyMark&p.FWMark == p.FWMark {
 		return nil, fmt.Errorf("invalid openwrt_scope firewall inputs")
 	}
 	var destinations, excluded netipx.IPSetBuilder
@@ -134,9 +137,12 @@ func scopeChains(p Plan, guardOnly bool) ([]scopeChain, error) {
 			(dst.Addr().As4()[0] == 172 && dst.Bits() < 12) || (dst.Addr().As4()[0] == 192 && dst.Bits() < 16) {
 			return nil, fmt.Errorf("openwrt_scope: destination %s is not a private IPv4 prefix", dst)
 		}
-		for _, protected := range p.ProtectedPrefixes {
-			if dst.Overlaps(protected) {
-				return nil, fmt.Errorf("openwrt_scope: destination %s overlaps protected prefix %s", dst, protected)
+		// A guard must keep fencing the scope after a topology conflict.
+		if !guardOnly {
+			for _, protected := range p.ProtectedPrefixes {
+				if dst.Overlaps(protected) {
+					return nil, fmt.Errorf("openwrt_scope: destination %s overlaps protected prefix %s", dst, protected)
+				}
 			}
 		}
 		destinations.AddPrefix(dst)

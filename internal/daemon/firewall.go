@@ -41,11 +41,24 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 		}
 		d.plan.DNSPort = addr.Port()
 	}
+	if d.plan.ScopeGuardOnly {
+		// Stop admitting scoped traffic before changing the ordinary entry rules.
+		d.scopeMayExist = true
+		if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.plan); err != nil {
+			d.planPending = true
+			return err
+		}
+		d.installedScope = d.plan
+	}
 	// A failed restore can still leave some tables or entry jumps installed.
 	d.planOn = true
 	if err := d.opt.Firewall.Apply(ctx, d.plan); err != nil {
 		d.planPending = true
 		return err
+	}
+	if d.plan.ScopeGuardOnly {
+		d.planPending = false
+		return nil
 	}
 	if d.plan.OpenWrtScope != nil {
 		// Commit the scope only after the legacy app/DNS fallback guards exist.

@@ -123,7 +123,8 @@ type Daemon struct {
 	// partially updated. Jumps stay detached until a full republish succeeds.
 	dependenciesPending bool
 	// topology is the accepted runtime snapshot used by later recompiles.
-	topology netfilter.Topology
+	topology          netfilter.Topology
+	scopeBoundIfIndex int // device bound by the scoped TCP inlet, including when guarded
 	// ingressNotice deduplicates operator logs about skipped ingress.
 	ingressNotice string
 
@@ -419,6 +420,21 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 
 // startDNS installs runtime matchers and opens both DNS transports before interception.
 func (d *Daemon) startDNS() error {
+	cfg := d.dnsListenerConfig()
+	s := dnsfront.New(cfg)
+	if err := s.Start(); err != nil {
+		s.Close()
+		return err
+	}
+	if err := d.startScopedDNS(cfg); err != nil {
+		s.Close()
+		return err
+	}
+	d.dns, d.dnsPolicy = s, d.cfg
+	return nil
+}
+
+func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 	var blocks []model.Group
 	for _, g := range d.cfg.Groups {
 		if !g.Disabled && g.Target == model.TargetBlock {
@@ -441,15 +457,5 @@ func (d *Daemon) startDNS() error {
 	}
 	cfg.OnRoute = d.recordDNSRoute
 	cfg.OnBlock = d.recordDNSBlock
-	s := dnsfront.New(cfg)
-	if err := s.Start(); err != nil {
-		s.Close()
-		return err
-	}
-	if err := d.startScopedDNS(cfg); err != nil {
-		s.Close()
-		return err
-	}
-	d.dns, d.dnsPolicy = s, d.cfg
-	return nil
+	return cfg
 }

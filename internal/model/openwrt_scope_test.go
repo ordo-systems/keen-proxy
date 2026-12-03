@@ -46,6 +46,7 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		{"zero conntrack zone", func(c *Config) { c.OpenWrtScope.ReplyMark = 1 << 16 }, "nonzero low 16 bits"},
 		{"DNS port collision", func(c *Config) { c.DNS.Listen = "0.0.0.0:15354" }, "listener port 15354 is already used"},
 		{"reserved DNS port", func(c *Config) { c.OpenWrtScope.DNSListen = "192.0.2.5:53" }, "port 53 is reserved"},
+		{"reserved TCP port", func(c *Config) { c.OpenWrtScope.TCPPort = 53 }, "openwrt_scope.tcp_port: port 53 is reserved"},
 		{"ambiguous group", func(c *Config) { c.Groups = append(c.Groups, c.Groups[0]) }, "expected one enabled"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

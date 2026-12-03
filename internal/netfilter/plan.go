@@ -48,6 +48,7 @@ type Plan struct {
 	// forwarding policy governs these destinations.
 	ProtectedPrefixes []netip.Prefix
 	OpenWrtScope      *OpenWrtScopePlan
+	ScopeGuardOnly    bool // keep the scope fenced without admitting traffic to its listeners
 }
 
 // OpenWrtScopePlan is the dedicated IPv4 DNS and TCP inlet for one OpenWrt ingress.
@@ -69,9 +70,9 @@ type IngressSource struct {
 // SourceCount counts global and ingress-scoped interception sources.
 func (p Plan) SourceCount() int { return len(p.Sources) + len(p.SourcesIngress) }
 
-// InterfaceRuleCount counts the ingress-interface-scoped rules Render emits,
-// without rendering them. Compile uses it to enforce the multi-interface
-// firewall rule budget after client addresses are resolved.
+// InterfaceRuleCount counts the ingress-interface-scoped rules and the scoped
+// DNS listener's fallback rules without rendering them. Compile uses it to
+// enforce the multi-interface firewall rule budget after address resolution.
 func (p Plan) InterfaceRuleCount() int {
 	interfaces := len(p.Interfaces)
 	n := interfaces * (2 + 2*len(p.DNSBypassSources)) // two DNS redirects and two returns per bypass address and interface
@@ -79,7 +80,10 @@ func (p Plan) InterfaceRuleCount() int {
 		if slices.Contains(p.Interfaces, scope.Ingress) {
 			n -= 2 + 2*len(p.DNSBypassSources) // no ordinary DNS redirect on this ingress
 		}
-		n += 6 + 4*len(p.DNSBypassSources) // original/current DNS guards and the DNAT exception
+		n += 6 + 4*len(p.DNSBypassSources) // two listener rejects and four original/current DNS guards
+		if !p.ScopeGuardOnly {
+			n += 2 // scoped DNAT exception
+		}
 		n += 2*len(scope.Destinations) + len(scope.ExcludedSources)
 	}
 	if p.BlockEncryptedDNS {
@@ -225,11 +229,15 @@ func (p Plan) Render() string {
 	w(":%s - [0:0]", ChainDNSGuard)
 	const originalDNS = "-m conntrack --ctdir ORIGINAL --ctorigdstport 53"
 	if scope := p.OpenWrtScope; scope != nil {
-		// Exempt only the verified DNS DNAT before the encrypted-DNS guard
-		// checks the current port (the private listener may use port 853).
+		// Fence the listener even without the nft scope table. Allow only the
+		// scoped DNS DNAT before the endpoint and general port 853 rejects.
 		for _, proto := range []string{"udp", "tcp"} {
-			w("-A %s -i %s -p %s -d %s --dport %d %s --ctstate DNAT -j RETURN",
-				ChainDNSGuard, scope.Ingress, proto, scope.DNSListen.Addr(), scope.DNSListen.Port(), originalDNS)
+			if !p.ScopeGuardOnly {
+				w("-A %s -i %s -p %s -d %s --dport %d %s --ctstate DNAT -j RETURN",
+					ChainDNSGuard, scope.Ingress, proto, scope.DNSListen.Addr(), scope.DNSListen.Port(), originalDNS)
+			}
+			w("-A %s -p %s -d %s --dport %d -j REJECT",
+				ChainDNSGuard, proto, scope.DNSListen.Addr(), scope.DNSListen.Port())
 		}
 	}
 	if p.BlockEncryptedDNS {

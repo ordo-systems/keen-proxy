@@ -337,6 +337,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	d.filters.Configure(cfg.Filters)
 
 	if d.dns == nil || d.rollbackPending != nil || rebindScope ||
+		(cfg.OpenWrtScope != nil && d.dnsScoped == nil) ||
 		!reflect.DeepEqual(d.dnsPolicy.OpenWrtScope, cfg.OpenWrtScope) ||
 		(len(d.dnsPolicy.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
 		dnsFrontendChanged(d.dnsPolicy.DNS, cfg.DNS) || dnsGroupsChanged(d.dnsPolicy.Groups, cfg.Groups) ||
@@ -374,6 +375,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 
 	d.plan = out.Plan
 	d.topology = topology
+	d.scopeBoundIfIndex = topology.ScopeIfIndex
 	d.rollbackPending = nil // The plan and dependencies are ready; firewall-only retries are safe.
 	phase = timing.begin("firewall")
 	err = d.installFirewall(ctx)

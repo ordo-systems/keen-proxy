@@ -102,7 +102,9 @@ To verify, query the same domain from two devices with different AdGuard Home ru
 
 ## Experimental OpenWrt scoped inlet
 
-Use `openwrt_scope` when clients on one OpenWrt LAN need corporate DNS and access to selected internal HTTP or HTTPS services through a tunnel, while ordinary DNS and routing continue to handle other traffic. This experimental, YAML-only option reserves one routing group for one IPv4 ingress.
+Use `openwrt_scope` when clients on one OpenWrt LAN need corporate DNS and access to selected internal HTTP or HTTPS services through a tunnel. This experimental option reserves one routing group for one IPv4 ingress.
+
+In **Settings → Network and interception → OpenWrt dedicated ingress**, configure the scope and use the panel's shared **Apply** action. The card reports applied status separately from draft changes. Active status does not prove that the tunnel or resolver is reachable. Before applying a removal, use **Undo removal** to restore the previous ingress settings without discarding other draft edits.
 
 ### Prepare OpenWrt
 
@@ -112,7 +114,9 @@ Use `openwrt_scope` when clients on one OpenWrt LAN need corporate DNS and acces
 
 ### Configure and apply
 
-In **Settings → YAML configuration**, download the full applied YAML and keep an unmodified backup. Merge the following example into a copy: reuse your existing `lan` and `intercept` sections and append to the existing `connections` and `groups` lists. This is a fragment, not a replacement for the full configuration.
+In the panel, select the group before adding its corporate names to avoid an ordinary DNS preview. The group can be selected before its rules are complete if it already targets the bound tunnel. Finish adding its domain suffixes and private IPv4 prefixes before choosing **Apply**.
+
+To configure in YAML instead, download the full applied YAML from **Settings → YAML configuration** and keep an unmodified backup. Merge the following example into a copy: reuse your existing `lan` and `intercept` sections and append to the existing `connections` and `groups` lists. This is a fragment, not a replacement for the full configuration.
 
 ```yaml
 lan:
@@ -143,7 +147,7 @@ openwrt_scope:
 | `group` | The unique name of an enabled group with at least one active domain suffix and one explicit RFC 1918 IPv4 prefix. Use remote prefixes that do not overlap locally protected networks. Its target must be an enabled standalone raw sing-box profile with exactly `type: direct` and `bind_interface` in `outbound`, no subscription or fallback. Bind it to the tunnel, not to an intercept interface, WAN or loopback. |
 | `dns_listen` | The router's IPv4 address on `ingress` and a free port other than 53. Clients continue to use DNS on port 53; do not point them at this listener. |
 | `dns_upstream` | A private IPv4 resolver reachable through the tunnel, as `udp://address` or `udp://address:port` (default 53). This does not belong in the ordinary DNS upstream list. |
-| `tcp_port` | A free local port distinct from the DNS listener and the ordinary DNS, interception and API ports. |
+| `tcp_port` | A free local port other than 53, distinct from the DNS listener and the ordinary DNS, interception and API ports. |
 | `reply_mark` | An unused packet mark. Reserve the conntrack zone given by its low 16 bits, which must be nonzero. The mark must not match the TPROXY mask in `intercept.fwmark`: `reply_mark & fwmark` must differ from `fwmark`. |
 
 Use **Import file** or paste the full edited YAML and choose **Validate import → Load into draft → Apply**. See [the YAML backup and restore workflow](user-guide.md#yaml-backups). Start fresh test connections after changes; existing conntrack mappings can survive Apply.
@@ -162,8 +166,10 @@ Use **Import file** or paste the full edited YAML and choose **Validate import �
 
 - **Corporate DNS fails:** check the actual ingress device and its assigned listener address, the client's DNS bypass setting, fw4 input policy and reachability of `dns_upstream` through the bound tunnel.
 - **DNS works but HTTPS fails:** check the service's original IPv4 address against the configured private prefixes, confirm that the connection exposes the corporate name, and check global blocks. An HTTP success does not prove HTTPS or general DNS-leak protection.
-- **The client interface disappears or becomes ineligible:** KeenProxy keeps the scope guarded and pauses ordinary interception until the topology recovers. This is different from losing only the tunnel.
-- **To disable or roll back:** remove `openwrt_scope` from the full YAML and Apply, or restore the saved YAML. Also remove the dedicated group and connection if you do not want them to participate in ordinary routing after removing the scope. Reconnect and verify ordinary DNS and routing before downgrading.
+- **The scoped interface or its IPv4 address is missing at startup:** KeenProxy starts with management access only, without interception on any LAN. Once the interface is ready, retry the saved configuration under **Settings → Network and interception**, or restart KeenProxy. The arrival of the address alone does not activate interception.
+- **The client interface disappears or becomes ineligible at runtime:** KeenProxy guards the scope and keeps interception on other eligible LANs. A replacement interface can require a brief shared-core restart. Tunnel loss alone affects only traffic that needs that tunnel.
+- **A separate Apply fails:** interception can still pause while rollback is pending if the previous configuration cannot be restored without the unavailable ingress.
+- **To disable or roll back:** remove the scope in the card or YAML and Apply, or restore the saved YAML. Also remove the dedicated group and connection if you do not want them to participate in ordinary routing after removing the scope. Reconnect and verify ordinary DNS and routing before downgrading.
 
 This is not a LAN ACL or a general kill switch. It does not cover IPv6, non-DNS UDP or an external flush of all firewall rules.
 

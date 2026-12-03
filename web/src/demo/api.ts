@@ -4,7 +4,7 @@ import { ndmsProfileParticipates, ndmsRoutingProfiles } from '../ndmsPolicy.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
 import { createDemoUpdates, demoRevision } from './updates.ts'
 import type { Config, Connection, Device, JournalKind, LinkPreview, NdmsPolicyStatus, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
-import type { KernelFeature, KernelModuleDiagnostics, RouterInterface } from '../types'
+import type { FeatureStatus, KernelFeature, KernelModuleDiagnostics, RouterInterface } from '../types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from '../resourceExchange'
 
 const demo = createDemo()
@@ -104,7 +104,8 @@ export const api = {
   tproxyReadiness: async (): Promise<TProxyReadiness> => ({ state: 'ready' }),
   retryTProxy: async (): Promise<void> => { throw new Error('TPROXY startup recovery is available on the router only') },
   catalog: async () => structuredClone(catalog),
-  features: async () => ({ demo: true, dns: { route: demo.dnsExit(), checked: new Date().toISOString(), fallbacks: 0, blocked: 18 }, filters: [] }),
+  // The static demo does not simulate native firewall isolation.
+  features: async (_openWrtScope = false): Promise<FeatureStatus> => ({ demo: true, dns: { route: demo.dnsExit(), checked: new Date().toISOString(), fallbacks: 0, blocked: 18 }, filters: [] }),
   previewPreset: async (config: Config, id: string, target: string, index?: number) => demo.preview(config, id, target, index),
   resourceExchangeAvailable: false,
   previewResources: async (_format: ResourceFormat, _file: Blob): Promise<ResourcePreview> => { throw new Error(resourceFileUnavailable) },

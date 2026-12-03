@@ -47,7 +47,10 @@ func (d *Daemon) loadInstallationSecret() (string, error) {
 	defer unix.Close(dir)
 	var st unix.Stat_t
 	uid := uint32(os.Geteuid())
-	if err := unix.Fstat(dir, &st); err != nil || st.Mode&0o022 != 0 || (st.Uid != 0 && st.Uid != uid) {
+	if err := unix.Fstat(dir, &st); err != nil {
+		return "", errors.New("could not inspect installation secret directory")
+	}
+	if st.Mode&0o022 != 0 || (st.Uid != 0 && st.Uid != uid) {
 		return "", errors.New("installation secret directory is not private for writes")
 	}
 
@@ -58,10 +61,15 @@ func (d *Daemon) loadInstallationSecret() (string, error) {
 		if err = saveInstallationSecret(dir, name, &secret); errors.Is(err, os.ErrExist) {
 			// Another process won the first-use race. Use its secret, not ours.
 			secret, err = readInstallationSecret(dir, name, uid)
+		} else if err != nil {
+			return "", errors.New("could not save installation secret")
 		}
 	}
 	if err != nil {
-		return "", errors.New("installation secret could not be loaded or created securely")
+		if errors.Is(err, os.ErrNotExist) {
+			return "", errors.New("installation secret file disappeared during initialization")
+		}
+		return "", err
 	}
 	// Also required when the file is visible but a previous creator did not
 	// finish syncing the directory before it exited.
@@ -76,19 +84,36 @@ func readInstallationSecret(dir int, name string, uid uint32) ([installationSecr
 	var secret [installationSecretSize]byte
 	fd, err := unix.Openat(dir, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
+		if errors.Is(err, unix.ELOOP) {
+			return secret, errors.New("installation secret file must not be a symbolic link")
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return secret, errors.New("could not open installation secret file")
+		}
 		return secret, err
 	}
 	f := os.NewFile(uintptr(fd), name)
 	defer f.Close()
 	var st unix.Stat_t
 	if err := unix.Fstat(fd, &st); err != nil {
-		return secret, err
+		return secret, errors.New("could not inspect installation secret file")
 	}
-	if st.Mode != unix.S_IFREG|0o600 || st.Uid != uid || st.Size != installationSecretSize {
-		return secret, errors.New("invalid installation secret file")
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return secret, errors.New("installation secret file must be a regular file")
 	}
-	_, err = io.ReadFull(f, secret[:])
-	return secret, err
+	if st.Uid != uid {
+		return secret, errors.New("installation secret file must be owned by the daemon user")
+	}
+	if st.Mode != unix.S_IFREG|0o600 {
+		return secret, errors.New("installation secret file permissions must be 0600")
+	}
+	if st.Size != installationSecretSize {
+		return secret, errors.New("installation secret file must contain exactly 32 bytes")
+	}
+	if _, err := io.ReadFull(f, secret[:]); err != nil {
+		return secret, errors.New("could not read installation secret file")
+	}
+	return secret, nil
 }
 
 // saveInstallationSecret installs a synced file without replacing an existing one.

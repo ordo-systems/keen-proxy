@@ -62,8 +62,9 @@ func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	received = "not contacted"
-	if _, _, err := New(options).FetchSubscription(t.Context(), feed.URL, true); err == nil || received != "not contacted" {
-		t.Fatal("fetch must not silently replace or omit a malformed installation secret")
+	if _, _, err := New(options).FetchSubscription(t.Context(), feed.URL, true); err == nil ||
+		err.Error() != "installation secret file must contain exactly 32 bytes" || received != "not contacted" {
+		t.Fatalf("malformed secret did not produce a safe size error without fetching: %v", err)
 	}
 }
 
@@ -112,12 +113,17 @@ func TestSubscriptionHWIDChangeRejectsStaleRefresh(t *testing.T) {
 }
 
 func TestInstallationSecretRejectsUnsafeStorage(t *testing.T) {
-	for _, kind := range []string{"symlink", "insecure mode", "writable directory"} {
-		t.Run(kind, func(t *testing.T) {
+	for _, tc := range []struct{ kind, want string }{
+		{"symlink", "installation secret file must not be a symbolic link"},
+		{"insecure mode", "installation secret file permissions must be 0600"},
+		{"writable directory", "installation secret directory is not private for writes"},
+		{"missing directory", "could not open installation secret directory"},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
 			dir := savedConfigDir(t)
 			config := filepath.Join(dir, "config.yaml")
 			path := config + ".installation-secret"
-			switch kind {
+			switch tc.kind {
 			case "symlink":
 				target := filepath.Join(dir, "target")
 				if err := os.WriteFile(target, make([]byte, 32), 0o600); err != nil {
@@ -137,9 +143,11 @@ func TestInstallationSecretRejectsUnsafeStorage(t *testing.T) {
 				if err := os.Chmod(dir, 0o770); err != nil {
 					t.Fatal(err)
 				}
+			case "missing directory":
+				config = filepath.Join(dir, "missing", "config.yaml")
 			}
-			if _, err := New(Options{ConfigPath: config}).loadInstallationSecret(); err == nil {
-				t.Fatal("accepted unsafe installation secret storage")
+			if _, err := New(Options{ConfigPath: config}).loadInstallationSecret(); err == nil || err.Error() != tc.want {
+				t.Fatalf("got %v, want %q", err, tc.want)
 			}
 		})
 	}

@@ -203,13 +203,15 @@ func protectedLinks(links []netlink.Link, routes []netlink.Route, lan model.LAN)
 // ingressSelection keeps configured order and omits interfaces that cannot
 // receive REDIRECT/TPROXY rules or would expose a provider link to them.
 func ingressSelection(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error, lan model.LAN) IngressSelection {
-	out := IngressSelection{Interfaces: make([]string, 0, len(lan.AdditionalInterfaces)+1)}
+	names := lan.IngressInterfaces()
+	// Keep the eligible names in the same buffer, in configured order.
+	out := IngressSelection{Interfaces: names[:0]}
 	skip := func(name, reason string) {
 		out.Skipped = append(out.Skipped, IngressSkip{Interface: name, Reason: reason})
 	}
 	view, err := classifyUplinks(links, routes, lan, true)
 	if err != nil {
-		for _, name := range lan.IngressInterfaces() {
+		for _, name := range names {
 			skip(name, err.Error())
 		}
 		return out
@@ -218,7 +220,7 @@ func ingressSelection(links []netlink.Link, routes []netlink.Route, addrs map[in
 	for _, link := range links {
 		byName[link.Attrs().Name] = link
 	}
-	for _, name := range lan.IngressInterfaces() {
+	for _, name := range names {
 		link, ok := byName[name]
 		if !ok {
 			skip(name, "interface is missing")

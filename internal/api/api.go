@@ -360,6 +360,10 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 		ctx = daemon.RestrictPanelAccess(ctx)
 	}
 	if err := s.D.Apply(ctx, cfg); err != nil {
+		if errors.Is(err, daemon.ErrConfigStarting) {
+			writeError(w, http.StatusServiceUnavailable, err.Error())
+			return
+		}
 		if errors.Is(err, daemon.ErrStaleConfig) {
 			writeError(w, http.StatusConflict, err.Error())
 			return

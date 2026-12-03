@@ -17,6 +17,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/api"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
@@ -106,13 +107,13 @@ func main() {
 	}()
 	log := slog.New(journal.NewHandler(slog.NewTextHandler(os.Stderr, nil), journals[journal.System]))
 
-	cfg, err := model.Load(*configPath)
+	cfg, err := configstore.Load(*configPath)
 	if err != nil {
 		log.Error("configuration", "err", err)
 		os.Exit(1)
 	}
 	if *uiDemo {
-		if err := serveAPI(ctx, cfg, api.NewDemo(cfg), nil, log, nil); err != nil {
+		if err := serveAPI(ctx, cfg.API, api.NewDemo(cfg), nil, log, nil); err != nil {
 			log.Error("web interface", "err", err)
 			os.Exit(1)
 		}
@@ -135,9 +136,11 @@ func main() {
 		go publishStartupState(ctx, state, listening, path, log)
 	}
 	nativeOpenWrt := os.Getenv("KEENPROXY_FW4_EVENTS") == "1"
+	panelConfig := cfg.API
 	d := daemon.New(daemon.Options{
 		ConfigPath: *configPath, ARPPath: *arpPath, RuleSetDir: *ruleSetDir, WatchInterval: *watch,
-		Firewall: fw, Log: log, Journals: journals, SingBoxLog: singBoxLog(journals[journal.System], log),
+		InitialConfig: cfg,
+		Firewall:      fw, Log: log, Journals: journals, SingBoxLog: singBoxLog(journals[journal.System], log),
 		NativeOpenWrt:    nativeOpenWrt,
 		OnStartupActive:  onStartupActive,
 		OnStartupBlocked: onStartupBlocked,
@@ -162,7 +165,7 @@ func main() {
 	go updates.Run(ctx)
 	// A management API failure must not stop the independent routing daemon.
 	go func() {
-		if err := serveAPI(ctx, cfg, d, updates, log, onAPIListening); err != nil {
+		if err := serveAPI(ctx, panelConfig, d, updates, log, onAPIListening); err != nil {
 			log.Error("web interface failed to start", "err", err)
 		}
 	}()
@@ -235,16 +238,16 @@ func writeStartupState(path, mode string) error {
 
 // serveAPI serves management requests until cancellation, using startup bind
 // and token settings; it does not apply routing changes itself.
-func serveAPI(ctx context.Context, cfg *model.Config, d api.Daemon, updates *update.Manager, log *slog.Logger, onListening func(context.Context)) error {
-	token, created, err := api.LoadToken(cfg.API.TokenFile)
+func serveAPI(ctx context.Context, cfg model.API, d api.Daemon, updates *update.Manager, log *slog.Logger, onListening func(context.Context)) error {
+	token, created, err := api.LoadToken(cfg.TokenFile)
 	if err != nil {
 		return fmt.Errorf("token: %w", err)
 	}
 	if created {
-		log.Info("web interface login token created", "file", cfg.API.TokenFile)
+		log.Info("web interface login token created", "file", cfg.TokenFile)
 	}
 	srv := &http.Server{
-		Addr:              cfg.API.Listen,
+		Addr:              cfg.Listen,
 		Handler:           (&api.Server{D: d, Token: token, UI: web.FS(), Log: log, Updates: updates}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
@@ -260,7 +263,7 @@ func serveAPI(ctx context.Context, cfg *model.Config, d api.Daemon, updates *upd
 		defer cancel()
 		srv.Shutdown(shutdownCtx)
 	}()
-	log.Info("web interface", "addr", "http://"+cfg.API.Listen)
+	log.Info("web interface", "addr", "http://"+cfg.Listen)
 	if onListening != nil {
 		onListening(ctx)
 	}
@@ -299,7 +302,7 @@ func printDryRun(configPath, arpPath, ruleSetDir string) error {
 // destination read failure aborts so dry-run never prints a plan that differs
 // from the one the daemon would install.
 func dryRunOutput(configPath, arpPath, ruleSetDir string, readTopology func(model.LAN) (netfilter.Topology, error)) (compile.Output, error) {
-	cfg, err := model.Load(configPath)
+	cfg, err := configstore.Load(configPath)
 	if err != nil {
 		return compile.Output{}, err
 	}

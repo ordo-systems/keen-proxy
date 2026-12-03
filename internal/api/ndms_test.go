@@ -40,9 +40,9 @@ func TestNDMSPolicyAPIAndDraft(t *testing.T) {
 		t.Fatalf("apply selection: %d %s", applied.Code, applied.Body)
 	}
 	backup := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	cfg, err := model.Parse(backup.Body.Bytes())
-	if backup.Code != http.StatusOK || err != nil || cfg.NDMSPolicy != policy {
-		t.Fatalf("backup selection: %d %s (%v)", backup.Code, backup.Body, err)
+	cfg := previewYAMLBackup(t, h, backup, s.Token)
+	if cfg.NDMSPolicy != policy {
+		t.Fatalf("backup selection: %q", cfg.NDMSPolicy)
 	}
 	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
 	if redacted.Code != http.StatusOK || strings.Contains(redacted.Body.String(), policy) {
@@ -95,10 +95,7 @@ func TestNDMSMappedProfilesAPIRoundTrip(t *testing.T) {
 	}
 	assertMapping(&cfg)
 	backup := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
-	restored, err := model.Parse(backup.Body.Bytes())
-	if backup.Code != http.StatusOK || err != nil {
-		t.Fatalf("backup mapping: %d %s (%v)", backup.Code, backup.Body, err)
-	}
+	restored := previewYAMLBackup(t, h, backup, s.Token)
 	assertMapping(restored)
 
 	support := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)

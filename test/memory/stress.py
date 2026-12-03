@@ -771,6 +771,20 @@ def tcp_snapshots(fixture):
     return snapshots
 
 
+def udp_snapshots(fixture):
+    """Kernel UDP socket tables, including per-socket drop counters."""
+    snapshots = {}
+    for role, namespace in (("router", fixture.router), ("wan", fixture.wan)):
+        for table in ("udp", "udp6"):
+            snapshot = {"started_at": time.monotonic()}
+            try:
+                snapshot["output"] = fixture.execute(namespace, "cat", "/proc/net/" + table, timeout=0.5)
+            except Exception as exc:
+                snapshot["error"] = str(exc)
+            snapshots[role + "/" + table] = snapshot
+    return snapshots
+
+
 def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=time.monotonic,
                    sleep=time.sleep, interval=SAMPLE_INTERVAL):
     """Diagnostic only: tell a transient pause from a stream that never resumes.
@@ -782,8 +796,10 @@ def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=t
     started = monotonic()
     report = {"stalled_verified": before["verified"][index], "recovered": False}
     others = sum(value for position, value in enumerate(before["verified"]) if position != index)
+    last_seq, advanced_at = before.get("seq"), started
     while True:
-        elapsed = monotonic() - started
+        now = monotonic()
+        elapsed = now - started
         try:
             state = read()
         except Exception as exc:
@@ -792,6 +808,14 @@ def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=t
         verified = state.get("verified")
         if type(verified) is not list or len(verified) != len(before["verified"]):
             report["error"] = "invalid traffic publication"
+            break
+        # A frozen publication says nothing about the stream. Report it as an
+        # observation failure, not as a stream that stayed flat.
+        seq = state.get("seq")
+        if type(seq) is int and (type(last_seq) is not int or seq > last_seq):
+            last_seq, advanced_at = seq, now
+        elif now - advanced_at > FRESH_SECONDS:
+            report["error"] = "traffic publication stopped advancing"
             break
         report["stalled_delta"] = verified[index] - report["stalled_verified"]
         report["others_delta"] = sum(value for position, value in enumerate(verified) if position != index) - others
@@ -845,9 +869,14 @@ def capture_live_stall(fixture, stall, run_state=None):
             capture["recovery"] = watch_recovery(lambda: read_state(client[1]), stall.index, stall.publication)
         capture["tcp_after_watch"] = tcp_snapshots(fixture)
         try:
-            capture["api_stats"] = fixture.stats()
+            # Query the endpoint directly: fixture.stats() rejects the run when
+            # any owned process, such as a reset client, has already exited.
+            capture["api_stats"] = fixture.api("stats")
         except Exception as exc:
             capture["api_stats_error"] = str(exc)
+        # SIGQUIT closes the tunnel sockets, so keep their drop counters first.
+        capture["udp"] = udp_snapshots(fixture)
+        scenario.save_json(path, capture)
         capture["goroutines"] = dump_goroutines(fixture)
     scenario.save_json(path, capture)
 

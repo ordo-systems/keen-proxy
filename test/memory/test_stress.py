@@ -496,10 +496,10 @@ class StressTests(unittest.TestCase):
 
     def test_recovery_watch_distinguishes_a_pause_from_a_stuck_stream(self):
         before = live_state(10.0)
-        resumed = [live_state(10.2), live_state(10.4, verified=2048)]
+        resumed = [live_state(10.2, seq=2), live_state(10.4, verified=2048, seq=3)]
         resumed[0]["verified"][3] = 1024
         resumed[1]["verified"][3] = 1024
-        resumed.append(live_state(10.6, verified=4096))
+        resumed.append(live_state(10.6, verified=4096, seq=4))
         monotonic, sleep, _intervals = clock()
         report = stress.watch_recovery(lambda: resumed.pop(0), 3, before, 5, monotonic, sleep)
         self.assertTrue(report["recovered"])
@@ -508,12 +508,24 @@ class StressTests(unittest.TestCase):
 
         stuck = live_state(10.0, verified=8192)
         stuck["verified"][3] = 1024
+        counter = {"seq": 1}
+
+        def fresh():
+            counter["seq"] += 1
+            return dict(stuck, seq=counter["seq"])
         monotonic, sleep, _intervals = clock()
-        report = stress.watch_recovery(lambda: stuck, 3, before, 1, monotonic, sleep)
+        report = stress.watch_recovery(fresh, 3, before, 3, monotonic, sleep)
         self.assertFalse(report["recovered"])
+        self.assertNotIn("error", report)
         self.assertEqual(report["stalled_delta"], 0)
         self.assertEqual(report["others_delta"], (8192 - 1024) * 31)
-        self.assertAlmostEqual(report["watched_seconds"], 1.0)
+        self.assertAlmostEqual(report["watched_seconds"], 3.0)
+
+        monotonic, sleep, _intervals = clock()
+        report = stress.watch_recovery(lambda: stuck, 3, before, 10, monotonic, sleep)
+        self.assertEqual(report["error"], "traffic publication stopped advancing")
+        self.assertFalse(report["recovered"])
+        self.assertLess(report["watched_seconds"], 10)
 
         failed = dict(stuck, errors=["stream 3 (port 1): reset"])
         report = stress.watch_recovery(lambda: failed, 3, before, 5, *clock()[:2])
@@ -807,15 +819,30 @@ class StressTests(unittest.TestCase):
             state["local_ports"] = list(range(40000, 40032))
             calls = []
 
+            signals = []
+
+            class Daemon(Proc):
+                def send_signal(self, number):
+                    signals.append(number)
+                    self.returncode = 2
+
+            daemon = Daemon(pid=45)
+            udp_row = "  1: 00000000:1EDE 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 1 2 0 17"
+
             def execute(_fixture, namespace, *args, timeout):
                 calls.append((namespace, process.poll(), stop.exists(), args, timeout))
+                if args[0] == "cat":
+                    if daemon.poll() is not None:
+                        raise AssertionError("UDP table read after SIGQUIT")
+                    return udp_row
                 if namespace == "router":
                     raise subprocess.TimeoutExpired(args, timeout)
                 return f"{namespace}: socket state"
 
             fixture = type("F", (), {
                 "directory": directory, "client": "client", "router": "router", "wan": "wan",
-                "processes": [("stress", process)], "execute": execute,
+                "processes": [("stress", process), ("keenproxy", daemon)], "execute": execute,
+                "api": lambda self, path: {"outbounds": [{"tag": "wg1", "active": 32}]},
                 "failure_snapshot": lambda self: None,
             })()
             def body(result):
@@ -832,15 +859,50 @@ class StressTests(unittest.TestCase):
             self.assertEqual(capture["tcp"]["client"]["output"], "client: socket state")
             self.assertIn("timed out", capture["tcp"]["router"]["error"])
             self.assertEqual(capture["tcp"]["wan"]["output"], "wan: socket state")
-            self.assertEqual(calls, [(name, None, False, ("ss", "-tinmp"), 0.5)
-                                     for name in ("client", "router", "wan")] * 2)
+            ss = [(name, None, False, ("ss", "-tinmp"), 0.5) for name in ("client", "router", "wan")]
+            udp = [(name, None, False, ("cat", "/proc/net/" + table), 0.5)
+                   for name in ("router", "wan") for table in ("udp", "udp6")]
+            self.assertEqual(calls, ss * 2 + udp)
+            self.assertEqual(signals, [stress.signal.SIGQUIT])
+            self.assertTrue(capture["udp"]["wan/udp"]["output"].endswith(" 17"))
+            self.assertEqual(capture["udp"]["router/udp6"]["output"], udp_row)
+            self.assertEqual(json.loads(output.read_text())["error"], "stream 23 is not progressing")
             self.assertEqual(capture["tcp_after_watch"]["wan"]["output"], "wan: socket state")
             self.assertIn("unreadable traffic publication", capture["recovery"]["error"])
             self.assertFalse(capture["recovery"]["recovered"])
-            self.assertIn("api_stats_error", capture)
-            self.assertEqual(capture["goroutines"], {"keenproxy": "not running", "sbserver": "not running"})
+            self.assertEqual(capture["api_stats"]["outbounds"][0]["active"], 32)
+            self.assertEqual(capture["goroutines"], {"keenproxy": "dumped to keenproxy.log, status 2",
+                                                     "sbserver": "not running"})
             self.assertEqual(process.poll(), 0)
             self.assertTrue(stop.exists())
+
+    def test_exited_client_keeps_its_error_and_the_daemon_stats(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            before = live_state(10.0)
+            final = live_state(10.3, seq=2)
+            final["live"] = 0
+            final["errors"] = ["stream 3 (port 40003): [Errno 104] Connection reset by peer"]
+            state_path = directory / "stress.json"
+            scenario.save_json(state_path, final)
+
+            def unhealthy(_self):
+                raise scenario.ScenarioError("stress exited with status 1")
+
+            fixture = type("F", (), {
+                "directory": directory, "client": "client", "router": "router", "wan": "wan",
+                "processes": [], "execute": lambda self, namespace, *args, timeout: "",
+                "stats": unhealthy,
+                "api": lambda self, path: {"outbounds": [{"tag": "wg1", "active": 31}]},
+            })()
+            stall = stress.StreamStalled(3, before, 10.0)
+            run_state = {"client": (Proc(code=1), state_path, directory / "stop")}
+            stress.capture_live_stall(fixture, stall, run_state)
+            capture = json.loads((directory / "live-stall.json").read_text())
+            self.assertEqual(capture["recovery"]["errors"], final["errors"])
+            self.assertFalse(capture["recovery"]["recovered"])
+            self.assertEqual(capture["api_stats"]["outbounds"][0]["active"], 31)
+            self.assertNotIn("api_stats_error", capture)
 
     def test_rss_ceiling_takes_precedence_over_live_stall_diagnostics(self):
         state = live_state(10.0)

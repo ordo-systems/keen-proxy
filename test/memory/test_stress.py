@@ -980,7 +980,7 @@ class StressTests(unittest.TestCase):
             self.assertEqual(recovery["echo_timeouts_observed"], 1)
             self.assertEqual(capture["echo"]["timeouts"], [{"at": closed, "peer_port": 50000}])
 
-    def test_stop_error_is_marked_only_after_a_confirmed_dump(self):
+    def test_stop_error_reports_dump_and_publication_times_without_attribution(self):
         def run(go, publish=None):
             """`go` builds the Go fakes for a directory; `publish` writes the client state."""
             with tempfile.TemporaryDirectory() as tmp:
@@ -1018,36 +1018,38 @@ class StressTests(unittest.TestCase):
         def dump_resets_client(directory, state_path):
             return [("keenproxy", GoProc(45, directory / "keenproxy.log", lambda: final(state_path, reset)))]
 
-        # The dump ends the tunnel and the client publishes a reset afterwards.
+        # Even a reset published after the confirmed dump is not attributed:
+        # the client catches errors before it stamps the final publication.
         report, capture = run(dump_resets_client, healthy)
-        self.assertTrue(report["stop_after_diagnostic_shutdown"])
-        self.assertIn("diagnostic_signal_at", capture)
+        self.assertNotIn("stop_after_diagnostic_shutdown", report)
+        self.assertEqual(report["diagnostic_signal_at"], capture["diagnostic_signal_at"])
+        self.assertGreater(report["client_final_published_at"], report["diagnostic_signal_at"])
 
-        # The reset was published during the pre-signal save, before the dump.
+        # A reset published before the dump: the times show the order, and
+        # there is still no attribution.
         report, capture = run(lambda d, _s: [("keenproxy", GoProc(45, d / "keenproxy.log"))],
                               lambda path: final(path, reset))
         self.assertNotIn("stop_after_diagnostic_shutdown", report)
-        self.assertIn("diagnostic_signal_at", capture)
+        self.assertLess(report["client_final_published_at"], report["diagnostic_signal_at"])
 
         # Exit 2 from a panic, with no SIGQUIT header, is not a dump.
         def panicked(directory, _state_path):
             return [(label, GoProc(pid, directory / (label + ".log"), header=b"panic: boom\n"))
                     for label, pid in (("keenproxy", 45), ("sbserver", 46))]
         report, capture = run(panicked, healthy)
-        self.assertNotIn("stop_after_diagnostic_shutdown", report)
+        self.assertNotIn("diagnostic_signal_at", report)
         self.assertNotIn("diagnostic_signal_at", capture)
         self.assertEqual(capture["goroutines"], {"keenproxy": "exited without a SIGQUIT dump, status 2",
                                                  "sbserver": "exited without a SIGQUIT dump, status 2"})
 
-        # An unreadable client publication leaves the order unknown.
+        # An unreadable client publication has no publication time.
         report, capture = run(lambda d, _s: [("keenproxy", GoProc(45, d / "keenproxy.log"))])
-        self.assertNotIn("stop_after_diagnostic_shutdown", report)
-        self.assertIn("diagnostic_signal_at", capture)
+        self.assertIsNone(report["client_final_published_at"])
         self.assertIn("publication_error", capture["client_before_signal"])
 
         # No live Go process: no signal at all.
         report, capture = run(lambda d, _s: [("keenproxy", GoProc(45, d / "keenproxy.log", code=2))], healthy)
-        self.assertNotIn("stop_after_diagnostic_shutdown", report)
+        self.assertNotIn("diagnostic_signal_at", report)
         self.assertNotIn("diagnostic_signal_at", capture)
 
     def test_echo_list_and_count_share_the_watch_cutoff(self):

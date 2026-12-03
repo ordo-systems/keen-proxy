@@ -1041,22 +1041,16 @@ def attempt(action, result, key):
     return None
 
 
-def error_after_signal(state_path, signaled_at):
-    """True only when the client's errors were first published after the dump.
+def final_published_at(state_path):
+    """Publication time of the client's last state, or None when unreadable.
 
-    The client publishes errors once, in its final publication, so its
-    `published_at` orders them against the first confirmed signal. Missing,
-    unreadable, error-free or earlier publications leave the order unknown or
-    show a pre-signal error, so no attribution is made.
+    The client stamps its final publication after closing sockets, so this
+    time follows the error it reports and does not order it against SIGQUIT.
     """
-    if signaled_at is None:
-        return False
     try:
-        final = read_state(state_path)
+        return read_state(state_path).get("published_at")
     except Exception:
-        return False
-    published_at = final.get("published_at")
-    return bool(final.get("errors")) and type(published_at) in (int, float) and published_at > signaled_at
+        return None
 
 
 def guarded(directory, output, cleanup, fixture, run_state, body):
@@ -1075,11 +1069,11 @@ def guarded(directory, output, cleanup, fixture, run_state, body):
         # A failed stop retains ownership so cleanup can retry.
         client = run_state.get("client")
         stop_error = attempt(lambda: release_client(fixture, run_state), result, "stop_error")
-        if stop_error is not None and client is not None and \
-                error_after_signal(client[1], run_state.get("diagnostic_signal_at")):
-            # SIGQUIT ended the tunnel while the client still ran; this stop
-            # error can come from the diagnostics, not from the original stall.
-            result["stop_after_diagnostic_shutdown"] = True
+        if stop_error is not None and client is not None and "diagnostic_signal_at" in run_state:
+            # Report times only. A client error cannot be ordered against the
+            # dump reliably, so no attribution is made.
+            result["diagnostic_signal_at"] = run_state["diagnostic_signal_at"]
+            result["client_final_published_at"] = final_published_at(client[1])
         if isinstance(exc, StreamStalled) and exc.sample_error is not None:
             result["stall_sample_error"] = exc.sample_error
             attempt(lambda: capture_live_stall(fixture, exc), result, "live_diagnostic_error")

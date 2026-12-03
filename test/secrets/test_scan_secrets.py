@@ -218,6 +218,17 @@ class SecretScanTest(unittest.TestCase):
         untouched = self.real_scan(repo, 'history')
         self.assertEqual(untouched.returncode, 0, untouched.stdout + untouched.stderr)
 
+    def test_wireguard_fixture_allowlist_does_not_hide_other_keys(self):
+        self.git(self.root, 'init', '-q', '-b', 'main')
+        (self.root / '.gitleaks.toml').write_bytes((ROOT / '.gitleaks.toml').read_bytes())
+        (self.root / 'test/netns').mkdir(parents=True)
+        name = 'test/netns/run.sh'
+        self.commit_file(self.root, name, self.merge_canary(), 'different fixture key')
+        result = self.real_scan(self.root, 'history')
+        report = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 1, report)
+        self.assertIn(name, report)
+
     def test_ci_runs_a_branch_scan_and_a_main_history_scan(self):
         workflow = WORKFLOW.read_text()
         self.assertNotIn('uses: gitleaks/gitleaks-action', workflow)

@@ -157,7 +157,7 @@ integration: integration-netns-binary integration-adguard
 		-v $(CURDIR)/test/install:/work/test/install:ro \
 		-v $(CURDIR)/test/netns:/work/test/netns:ro debian:bookworm-slim sh -c '\
 		apt-get -qq update >/dev/null && apt-get -qq install -y --no-install-recommends \
-		iptables iproute2 iputils-ping dnsmasq-base curl dnsutils python3 >/dev/null 2>&1 && \
+		iptables iproute2 iputils-ping dnsmasq-base curl dnsutils python3 wireguard-tools >/dev/null 2>&1 && \
 		ip netns add policy-route-test && ip -n policy-route-test link set lo up && \
 		ip netns exec policy-route-test /work/keenproxy-daemon-test -test.run "^TestEnrolledTProxyRollbackPreservesExistingPolicyRoute$$" -test.v && \
 		ip netns del policy-route-test && ip netns add firewall-recovery-test && \

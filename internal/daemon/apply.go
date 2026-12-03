@@ -69,8 +69,11 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 			err = engine.Validate(ctx, raw)
 		}
 		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
 			// Constructor errors may contain secrets from connection parameters.
-			err = errors.New("core rejected connection parameters: check profiles using disabled router interfaces")
+			err = errors.New("core rejected connection parameters: check type, required fields, and keys")
 			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 			return err
 		}

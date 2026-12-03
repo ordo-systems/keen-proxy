@@ -1071,17 +1071,22 @@ carrier_packets() {
 curl -sS --noproxy '*' --connect-timeout 2 -o /dev/null telnet://198.51.100.2:8443 --max-time 1 2>/dev/null || :
 wan_packets=$(carrier_packets veth-w 8443)
 [ "$wan_packets" -gt 0 ] || fail "router carrier WAN positive control did not send packets"
-# Disposable keys are paired with the WireGuard client in the fixture below.
-cat >/tmp/carrier-wg-server.json <<'JSON'
+# Generate disposable key pairs instead of committing private keys.
+carrier_wg_server_private=$(wg genkey)
+carrier_wg_server_public=$(printf '%s\n' "$carrier_wg_server_private" | wg pubkey)
+carrier_wg_client_private=$(wg genkey)
+carrier_wg_client_public=$(printf '%s\n' "$carrier_wg_client_private" | wg pubkey)
+cat >/tmp/carrier-wg-server.json <<JSON
 {
+  "log": {"level": "debug"},
   "endpoints": [{
     "type": "wireguard",
     "tag": "wg-server",
     "address": ["10.219.0.1/24"],
     "listen_port": 51820,
-    "private_key": "sIpwOTWz0Gq3PAKdsfoFOIBNxdMBpVXOffxDhR5cSmw=",
+    "private_key": "$carrier_wg_server_private",
     "peers": [{
-      "public_key": "btu7vheU4ah/SEyu6o7ysV9UDOw2w7jGU8F3tHJMjUg=",
+      "public_key": "$carrier_wg_client_public",
       "allowed_ips": ["10.219.0.2/32"]
     }]
   }],
@@ -1090,16 +1095,22 @@ cat >/tmp/carrier-wg-server.json <<'JSON'
 JSON
 ip netns exec wan /work/sbserver /tmp/carrier-wg-server.json >/tmp/carrier-wg.log 2>&1 &
 CWGPID=$!
-for i in $(seq 1 30); do
-    ip netns exec wan ss -Hul 'sport = :51820' | grep -q . && break
+# Listen mode is eager, but the TUN-up event binds its socket asynchronously.
+# Check the IPv4 socket in WAN directly before the client can send a handshake.
+carrier_wg_listening() {
+    ip netns exec wan awk -v port="$(printf '%04X' 51820)" \
+        '$2 ~ (":" port "$") && $4 == "07" { found = 1; exit } END { exit !found }' /proc/net/udp
+}
+for i in $(seq 1 50); do
     kill -0 "$CWGPID" 2>/dev/null || { cat /tmp/carrier-wg.log; fail "WireGuard fixture stopped"; }
-    sleep 0.1
+    carrier_wg_listening && break
+    sleep 0.2
 done
-ip netns exec wan ss -Hul 'sport = :51820' | grep -q . || fail "WireGuard fixture is not listening"
+carrier_wg_listening || { cat /tmp/carrier-wg.log; fail "WireGuard fixture is not listening on IPv4 UDP port 51820"; }
 python3 -c 'import socket; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.sendto(b"counter",("198.51.100.2",51820))'
 wan_udp=$(carrier_packets veth-w 51820)
 [ "$wan_udp" -gt 0 ] || fail "router carrier WAN positive control did not send UDP"
-cat >/tmp/carrier-config.yaml <<'YAML'
+cat >/tmp/carrier-config.yaml <<YAML
 lan: {interface: br0}
 intercept: {mode: redirect}
 connections:
@@ -1115,10 +1126,10 @@ connections:
     detour: carrier
     wireguard:
       address: ["10.219.0.2/32"]
-      private_key: "2KoXkX3nUqxtVaZJap5yzt/M4+hOFTbUaelFmyaBlms="
+      private_key: "$carrier_wg_client_private"
       peer:
         endpoint: "198.51.100.2:51820"
-        public_key: "Zn64nXWBYNDkRjACH1RDF1keaIoCQ9ign1rm1lc/elw="
+        public_key: "$carrier_wg_server_public"
         allowed_ips: ["203.0.113.80/32"]
 groups:
   - {name: Carrier test, target: child, entries: ["hidden.test"]}
@@ -1147,7 +1158,7 @@ PY
 code=$(curl -sS -m 5 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
     -X PUT --data-binary @/tmp/carrier-invalid.json -o /tmp/carrier-rejection.json \
     -w '%{http_code}' http://127.0.0.1:8086/api/config)
-[ "$code" = 422 ] && grep -q 'core rejected connection parameters' /tmp/carrier-rejection.json ||
+[ "$code" = 422 ] && grep -q 'core rejected connection parameters: check type, required fields, and keys' /tmp/carrier-rejection.json ||
     { cat /tmp/carrier-rejection.json; fail "direct PUT accepted an invalid transport behind a disabled carrier"; }
 api /api/config >/tmp/carrier-after.json
 cmp /tmp/carrier-before.json /tmp/carrier-after.json || fail "rejected PUT changed the applied configuration"

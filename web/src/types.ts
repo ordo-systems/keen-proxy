@@ -186,6 +186,14 @@ export interface Config {
   lan: { interface: string; wan: string; additional_interfaces?: string[] }
   dns: DNSConfig
   intercept: { mode: InterceptMode; tcp_port: number; udp_port: number; fwmark: number; route_table: number }
+  openwrt_scope?: {
+    ingress: string
+    group: string
+    dns_listen: string
+    dns_upstream: string
+    tcp_port: number
+    reply_mark: number
+  }
   geoip: GeoIPConfig
   failover?: { url: string; interval: number; down_after: number; up_after: number }
   connections: Connection[] | null

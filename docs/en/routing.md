@@ -88,6 +88,8 @@ If KeenProxy uses a resolver on the LAN and that resolver forwards requests thro
 
 The exception bypasses KeenProxy for all UDP/TCP port 53 queries from those addresses on the configured ingress interfaces, including DNS filtering for those queries. It does not affect other clients, application routing on other ports, or encrypted DNS rules. Only add trusted resolvers that need this exception; the router's own forwarding rules still apply.
 
+The KeenProxy DNS listener may return `SERVFAIL` while **Apply** switches the running configuration or while KeenProxy restores a failed change. Normal replies resume when the configuration and its interception rules are ready.
+
 Use your router's actual network test procedure to evaluate UDP/TCP interception and encrypted-DNS handling. Applications can use their own resolvers. The UI and demo do not establish universal DNS-leak protection.
 
 ### AdGuard Home per-device filters
@@ -97,6 +99,28 @@ To keep DNS interception and apply AdGuard Home rules by client IP, configure a 
 Enable **Forward client IP to trusted DoH** and choose **Apply**. If the resolver is outside your LAN, it will receive the original IP addresses of your devices. Enable this only for a resolver you trust. In YAML, `dns.client_ip_upstream` must exactly match the sole `dns.upstreams` URL. KeenProxy sends `X-Real-IP` only for incoming client DNS queries. Diagnostics and background lookups have no client identity. KeenProxy keeps inspecting the answers for routing as before. If this resolver is unavailable, client DNS fails rather than falling back to another resolver. Do not configure AdGuard Home to use KeenProxy as its own upstream.
 
 To verify, query the same domain from two devices with different AdGuard Home rules. Check each answer and both source addresses in the AdGuard Home query log. To disable forwarding, turn off the setting and apply, or remove `dns.client_ip_upstream` from YAML before restoring it to an older version.
+
+## Experimental OpenWrt scoped inlet
+
+`openwrt_scope` reserves one enabled group for one IPv4 ingress. This YAML-only option requires OpenWrt with firewall4 (`nftables`) and TPROXY support; it is not supported on an Entware-only router. Use `intercept.mode: tproxy`, a configured LAN ingress, a group with domain suffixes and explicit RFC 1918 destination prefixes, and a raw sing-box `direct` target bound to a separate tunnel interface such as an OpenConnect device. Do not configure a fallback on the target.
+
+On OpenWrt 24.10, the scoped rules also require `kmod-nft-tproxy` and `kmod-ipt-conntrack` in addition to the ordinary KeenProxy firewall packages.
+
+```yaml
+openwrt_scope:
+  ingress: work-in
+  group: Work
+  dns_listen: 192.0.2.5:15354
+  dns_upstream: udp://10.77.0.53
+  tcp_port: 18082
+  reply_mark: 12
+```
+
+Set `dns_listen` to an IPv4 address assigned to the scope ingress and a free port other than 53. Reserve `reply_mark` and the conntrack zone given by its nonzero low 16 bits; the mark must not match `intercept.fwmark`. Keep IPv4 return routes through the relevant client interfaces and allow intercepted traffic in the fw4 input policy for those LANs. KeenProxy owns the scoped DNAT, TPROXY, conntrack and guard rules; it does not change your fw4 zones or client return routes. Remove any manually installed equivalent rules before enabling this option.
+
+On the scoped ingress, intercepted UDP/TCP DNS uses `dns_upstream` through the bound tunnel for group suffixes, without ordinary DNS fallback. Other names use the existing resolver. Explicit DNS bypass sources keep their existing behavior. The scoped group is not used by other inlets or the ordinary DNS route cache. For private TCP, OFF and FULL sources follow their ordinary policy; other scoped sources must match both the sniffed domain and a configured private destination. Unmatched traffic on the scoped listener is rejected. Reconnect after changing the scope, since existing conntrack mappings can survive Apply. This is not a LAN ACL or a general kill switch; it does not cover IPv6, non-DNS UDP or an external flush of all firewall rules.
+
+If the scoped ingress becomes ineligible at runtime, KeenProxy keeps the scope guarded and pauses the ordinary interception plan until the topology recovers. This differs from a tunnel outage, which affects only traffic that needs the bound tunnel.
 
 ## DNS filters { #dns-filters }
 

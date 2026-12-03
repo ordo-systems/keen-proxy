@@ -39,6 +39,14 @@ func restartGate(ctx context.Context) func() bool {
 	return gate
 }
 
+type forceRestartKey struct{}
+
+// WithForcedRestart rebinds listeners whose kernel device changed without
+// changing the generated configuration. The normal restart gate still applies.
+func WithForcedRestart(ctx context.Context) context.Context {
+	return context.WithValue(ctx, forceRestartKey{}, true)
+}
+
 // PostStartHook runs after a replacement instance starts but before it admits
 // traffic, so runtime selections can be seeded ahead of the first connection.
 // The engine mutex is held; switchGroup selects without re-locking it.
@@ -90,7 +98,7 @@ func (e *Engine) ApplyCtx(callCtx context.Context, config []byte) (bool, error) 
 func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare func() error) (_ bool, err error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.box != nil && bytes.Equal(e.current, config) {
+	if e.box != nil && callCtx.Value(forceRestartKey{}) == nil && bytes.Equal(e.current, config) {
 		if prepare != nil {
 			return false, prepare()
 		}

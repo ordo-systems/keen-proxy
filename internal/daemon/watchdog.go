@@ -27,7 +27,10 @@ func (d *Daemon) watch(ctx context.Context) {
 		// or firewall-only repair to update the plan.
 		retryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if err := d.applyLocked(retryCtx, prev); err != nil {
+		// Rollback may stay pending while the previous ingress is unavailable.
+		// Keep its detached guard alive without depending on an fw4 event.
+		d.ensureDetachedScopeGuard(retryCtx)
+		if err := d.restoreConfigurationLocked(retryCtx, prev); err != nil {
 			d.log.Error("retry previous configuration", "err", err)
 		}
 		return

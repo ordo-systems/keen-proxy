@@ -29,6 +29,8 @@ const (
 
 // Config fixes resolver routing, bootstrap data, and observation callbacks for one server.
 type Config struct {
+	// Admission ties listener replies and fallback cache observations to the active policy.
+	Admission        *Admission
 	TLSRoots         *x509.CertPool
 	DialContext      func(context.Context, string, string) (net.Conn, error)
 	Bootstrap        map[string]string
@@ -41,6 +43,10 @@ type Config struct {
 	Observe          func(name string, response *dns.Msg, receivedAt time.Time)
 	Listen           string
 	IPv4Only         bool // Limit wildcard listeners, not upstream transports.
+	BindInterface    string // Linux listener device; empty leaves both transports unbound.
+	ReplyMark        uint32 // Socket mark for both transports when BindInterface is set.
+	// SelectResolver receives the DNS question name. A nil result keeps the default resolver.
+	SelectResolver   func(name string) *Server
 	Upstreams        []model.Upstream
 	// ClientIPUpstream alone may receive the original peer IP over direct DoH.
 	ClientIPUpstream *model.Upstream
@@ -56,14 +62,15 @@ type Config struct {
 
 // Server owns UDP/TCP listeners, upstream cooldowns, and reusable resolver transports.
 type Server struct {
-	clientsMu sync.Mutex
-	clients   map[string]*http.Client
-	lifetime  context.Context
-	cancel    context.CancelFunc
-	cfg       Config
-	ups       []*upstream
-	udp       *dns.Server
-	tcp       *dns.Server
+	clientsMu  sync.Mutex
+	clients    map[string]*http.Client
+	lifetime   context.Context
+	cancel     context.CancelFunc
+	cfg        Config
+	ups        []*upstream
+	udp        *dns.Server
+	udpWriteMu sync.Mutex
+	tcp        *dns.Server
 }
 
 // upstream adds a synchronized retry cooldown to one configured resolver.
@@ -107,17 +114,32 @@ func New(cfg Config) *Server {
 // Start returns after both UDP and TCP listeners are open, so firewall DNS
 // redirection can be installed safely afterward.
 func (s *Server) Start() error {
-	h := dns.HandlerFunc(s.serve)
 	udpNetwork, tcpNetwork := "udp", "tcp"
 	if s.cfg.IPv4Only {
 		udpNetwork, tcpNetwork = "udp4", "tcp4"
 	}
-	udpConn, tcpLn, err := listenDNS(udpNetwork, tcpNetwork, s.cfg.Listen, net.ListenPacket, net.Listen)
+	listenPacket, listen := net.ListenPacket, net.Listen
+	if s.cfg.BindInterface != "" {
+		lc, err := boundDNSListenConfig(s.cfg.BindInterface, s.cfg.ReplyMark)
+		if err != nil {
+			return err
+		}
+		listenPacket = func(network, address string) (net.PacketConn, error) {
+			return lc.ListenPacket(s.lifetime, network, address)
+		}
+		listen = func(network, address string) (net.Listener, error) {
+			return lc.Listen(s.lifetime, network, address)
+		}
+	}
+	udpConn, tcpLn, err := listenDNS(udpNetwork, tcpNetwork, s.cfg.Listen, listenPacket, listen)
 	if err != nil {
 		return err
 	}
+	h := dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
+		s.serve(w, req, udpConn)
+	})
 	udp := &dns.Server{PacketConn: udpConn, Handler: h}
-	tcp := &dns.Server{Listener: tcpLn, Handler: h}
+	tcp := &dns.Server{Listener: deadlineListener{tcpLn}, Handler: h}
 	if err := activateDNS(udp); err != nil {
 		udpConn.Close()
 		tcpLn.Close()
@@ -189,9 +211,42 @@ func (s *Server) Close() error {
 	return errors.Join(s.udp.Shutdown(), s.tcp.Shutdown())
 }
 
-func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg) {
+func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketConn) {
+	admission := s.cfg.Admission
+	var generation uint64
+	if admission != nil {
+		var ok bool
+		generation, ok = admission.begin()
+		if !ok {
+			s.writeReply(w, req, reply(req, dns.RcodeServerFailure), time.Time{}, nil, 0, udpConn)
+			return
+		}
+	}
 	ctx := context.WithValue(context.Background(), clientKey{}, w.RemoteAddr().String())
 	resp, receivedAt := s.resolve(ctx, req)
+	s.writeReply(w, req, resp, receivedAt, admission, generation, udpConn)
+}
+
+func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt time.Time, admission *Admission, generation uint64, udpConn net.PacketConn) {
+	_, isUDP := w.RemoteAddr().(*net.UDPAddr)
+	if isUDP {
+		// Wait for the shared socket before acquiring the policy read lock.
+		s.udpWriteMu.Lock()
+		defer s.udpWriteMu.Unlock()
+	}
+	if admission != nil {
+		admission.mu.RLock()
+		if !admission.open || admission.generation != generation {
+			admission.mu.RUnlock()
+			resp, receivedAt = reply(req, dns.RcodeServerFailure), time.Time{}
+		} else {
+			defer admission.mu.RUnlock()
+		}
+	}
+	if s.lifetime.Err() != nil {
+		return
+	}
+	s.observe(req, resp, receivedAt)
 	if !receivedAt.IsZero() {
 		live := finalizeAnswerTTLs(resp, receivedAt, time.Now())
 		if resp.Rcode == dns.RcodeSuccess && !live {
@@ -199,12 +254,16 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg) {
 		}
 	}
 	resp.Id = req.Id
-	if _, isUDP := w.RemoteAddr().(*net.UDPAddr); isUDP {
+	if isUDP {
 		size := uint16(dns.MinMsgSize)
 		if opt := req.IsEdns0(); opt != nil {
 			size = opt.UDPSize()
 		}
 		resp.Truncate(int(size))
+		if err := udpConn.SetWriteDeadline(time.Now().Add(socketWriteTimeout)); err != nil {
+			return
+		}
+		defer udpConn.SetWriteDeadline(time.Time{})
 	}
 	_ = w.WriteMsg(resp)
 }
@@ -214,7 +273,8 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg) {
 // may be observed concurrently with other replies; the message is borrowed read-only,
 // and receivedAt is taken right after the winning exchange, before route journaling.
 func (s *Server) Resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
-	resp, _ := s.resolve(ctx, req)
+	resp, receivedAt := s.resolve(ctx, req)
+	s.observe(req, resp, receivedAt)
 	return resp
 }
 
@@ -247,11 +307,24 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time
 		return reply(req, dns.RcodeSuccess), time.Time{}
 	}
 
-	resp, receivedAt := s.resolveRaw(ctx, req)
-	if s.cfg.Observe != nil && q.Qtype == dns.TypeA && resp.Rcode == dns.RcodeSuccess && !resp.Truncated {
-		s.cfg.Observe(q.Name, resp, receivedAt)
+	if selectResolver := s.cfg.SelectResolver; selectResolver != nil {
+		if resolver := selectResolver(q.Name); resolver != nil {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(s.lifetime, cancel)
+			defer stop()
+			return resolver.ResolveRaw(ctx, req)
+		}
 	}
-	return resp, receivedAt
+
+	return s.resolveRaw(ctx, req)
+}
+
+func (s *Server) observe(req, resp *dns.Msg, receivedAt time.Time) {
+	if s.cfg.Observe != nil && !receivedAt.IsZero() && req.Question[0].Qtype == dns.TypeA &&
+		resp.Rcode == dns.RcodeSuccess && !resp.Truncated {
+		s.cfg.Observe(req.Question[0].Name, resp, receivedAt)
+	}
 }
 
 // ResolveRaw uses configured upstreams without local synthetic block responses.

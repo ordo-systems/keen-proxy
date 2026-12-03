@@ -990,8 +990,9 @@ func domainConflicts(cfg *model.Config, records []domaincache.Record) map[string
 		return out
 	}
 	groups := map[string]map[string]bool{}
-	for _, g := range cfg.Groups {
-		if g.Disabled {
+	scoped := cfg.OpenWrtGroup()
+	for i, g := range cfg.Groups {
+		if g.Disabled || &cfg.Groups[i] == scoped {
 			continue
 		}
 		if g.IsGeo() {
@@ -1033,8 +1034,9 @@ func dnsRouteNote(cfg *model.Config, records []domaincache.Record, raw, ip strin
 		return ""
 	}
 	names := []string{}
-	for _, g := range cfg.Groups {
-		if g.Disabled {
+	scoped := cfg.OpenWrtGroup()
+	for i, g := range cfg.Groups {
+		if g.Disabled || &cfg.Groups[i] == scoped {
 			continue
 		}
 		if !strings.Contains(raw, compile.DomainTag(g)) {

@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -131,6 +132,57 @@ func TestIPv4OnlyWildcardServesBothTransportsWithoutIPv6(t *testing.T) {
 		if _, _, err := client.Exchange(msg, net.JoinHostPort("::1", port)); err == nil {
 			t.Fatalf("%s unexpectedly answered over IPv6", network)
 		}
+	}
+}
+
+func TestSelectResolver(t *testing.T) {
+	ordinary := fakeUpstream(t, "192.0.2.1")
+	scoped := fakeUpstream(t, "192.0.2.2")
+	selected := New(Config{Upstreams: []model.Upstream{scoped}})
+	failing := New(Config{
+		Upstreams: []model.Upstream{scoped},
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, io.ErrUnexpectedEOF
+		},
+	})
+	t.Cleanup(selected.CloseIdle)
+	t.Cleanup(failing.CloseIdle)
+	var ordinaryDials atomic.Int32
+	s := startServer(t, Config{
+		Upstreams: []model.Upstream{ordinary},
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			ordinaryDials.Add(1)
+			return (&net.Dialer{}).DialContext(ctx, network, address)
+		},
+		SelectResolver: func(name string) *Server {
+			switch name {
+			case "scoped.example.":
+				return selected
+			case "unavailable.example.":
+				return failing
+			default:
+				return nil
+			}
+		},
+	})
+	for _, network := range []string{"udp", "tcp"} {
+		if got := firstA(query(t, s.Addr(), network, "scoped.example", dns.TypeA)); got != "192.0.2.2" {
+			t.Errorf("%s scoped answer = %q", network, got)
+		}
+		if got := query(t, s.Addr(), network, "unavailable.example", dns.TypeA); got.Rcode != dns.RcodeServerFailure || len(got.Answer) != 0 {
+			t.Errorf("%s selected failure must not use the ordinary upstream: %v", network, got)
+		}
+		if got := firstA(query(t, s.Addr(), network, "ordinary.example", dns.TypeA)); got != "192.0.2.1" {
+			t.Errorf("%s ordinary answer = %q", network, got)
+		}
+	}
+	req := new(dns.Msg).SetQuestion("scoped.example.", dns.TypeA)
+	resp, _ := s.ResolveRaw(context.Background(), req)
+	if got := firstA(resp); got != "192.0.2.1" {
+		t.Errorf("background raw answer = %q", got)
+	}
+	if got := ordinaryDials.Load(); got != 3 {
+		t.Errorf("ordinary upstream got %d dials, want only two ordinary requests and one raw request", got)
 	}
 }
 

@@ -54,6 +54,7 @@ type Config struct {
 	LAN           LAN            `yaml:"lan" json:"lan"`
 	DNS           DNS            `yaml:"dns" json:"dns"`
 	Intercept     Intercept      `yaml:"intercept" json:"intercept"`
+	OpenWrtScope  *OpenWrtScope  `yaml:"openwrt_scope,omitempty" json:"openwrt_scope,omitempty"`
 	GeoIP         GeoIP          `yaml:"geoip" json:"geoip"`
 	Failover      Failover       `yaml:"failover" json:"failover"`
 	Connections   []Connection   `yaml:"connections" json:"connections"`
@@ -587,6 +588,7 @@ func (c *Config) Validate() error {
 	c.validateLocalPresets(add)
 	c.LAN.validate(add)
 	c.boundMultiLANRules(add)
+	c.validateOpenWrtScope(add)
 	if mib := c.System.MemoryLimitMiB; mib != nil && (*mib < 1 || *mib > maxMemoryLimitMiB) {
 		add("system.memory_limit_mib: must be a positive integer no greater than %d", maxMemoryLimitMiB)
 	}

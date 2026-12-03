@@ -29,6 +29,10 @@ func (f *Firewall) Check(ctx context.Context, p Plan) *CheckFailure {
 			return &CheckFailure{Table: j.Table, Chain: j.From, Target: j.To, ExitCode: exitCode, Reason: reason, Error: err.Error()}
 		}
 	}
+	if err := f.VerifyOpenWrtScope(ctx, p); err != nil {
+		exitCode, reason := jumpCommandStatus(ctx, err)
+		return &CheckFailure{Table: "ip " + scopeTable, Chain: "scope hooks", ExitCode: exitCode, Reason: reason, Error: err.Error()}
+	}
 	return nil
 }
 

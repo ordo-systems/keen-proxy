@@ -35,7 +35,8 @@ type Input struct {
 	// ProtectedPrefixes is the runtime snapshot of on-link and local IPv4 destinations.
 	ProtectedPrefixes []netip.Prefix
 	// IngressInterfaces narrows interface-scoped rules to runtime-eligible
-	// interfaces. Nil keeps every configured ingress for compile-only callers.
+	// interfaces. Nil means compile-only preflight; an empty slice means the
+	// live topology has no eligible ingress interfaces.
 	IngressInterfaces []string
 	// Neighbors is the ARP snapshot for clients without static IPs.
 	Neighbors devices.Neighbors
@@ -100,6 +101,10 @@ type excludedPolicy struct {
 // Compile builds runtime artifacts from a configuration that has passed Validate.
 func Compile(in Input) (Output, error) {
 	c := in.Config
+	scope, err := compileOpenWrtScope(in)
+	if err != nil {
+		return Output{}, err
+	}
 	conns, err := connections(c)
 	if err != nil {
 		return Output{}, err
@@ -137,6 +142,9 @@ func Compile(in Input) (Output, error) {
 		Bypass:            bypass,
 		ProtectedPrefixes: in.ProtectedPrefixes,
 	}
+	if scope != nil {
+		plan.OpenWrtScope = &scope.plan
+	}
 	classes, splitClasses := clientClasses(c)
 	clients, networks := policies(in, &plan, splitClasses)
 	if err := checkIngressRuleBudget(c, &plan); err != nil {
@@ -145,7 +153,7 @@ func Compile(in Input) (Output, error) {
 
 	chains, tags := failover(c)
 	subChains := subscriptions(c, tags)
-	engineConfig, geo := singBox(c, in.RuleSetDir, networks, classes, conns, chains, subChains, tags)
+	engineConfig, geo := singBox(c, in.RuleSetDir, networks, classes, conns, chains, subChains, tags, scope)
 	sb, err := json.MarshalIndent(engineConfig, "", "  ")
 	if err != nil {
 		return Output{}, err
@@ -169,15 +177,18 @@ func Compile(in Input) (Output, error) {
 	}, nil
 }
 
-// checkIngressRuleBudget rejects a resolved multi-interface plan that exceeds
+// checkIngressRuleBudget rejects a resolved multi-interface or scoped plan that exceeds
 // the configuration-time firewall budget. Address resolution can add one
 // exclusion per observed address/interface pair, so the preliminary estimate
 // alone cannot bound the installed rule set; never truncate those exclusions.
 func checkIngressRuleBudget(c *model.Config, plan *netfilter.Plan) error {
-	if len(c.LAN.AdditionalInterfaces) == 0 {
+	if len(c.LAN.AdditionalInterfaces) == 0 && plan.OpenWrtScope == nil {
 		return nil
 	}
 	if n := plan.InterfaceRuleCount(); n > model.MaxFirewallRules {
+		if plan.OpenWrtScope != nil {
+			return fmt.Errorf("openwrt_scope: resolved firewall plan expands to %d interface-scoped rules, limit %d: %w; reduce scoped prefixes or source policies", n, model.MaxFirewallRules, ErrIngressRuleBudget)
+		}
 		return fmt.Errorf("lan.additional_interfaces: resolved firewall plan expands to %d interface-scoped rules, limit %d: %w; reduce interfaces, client addresses, source policies or DNS bypass addresses", n, model.MaxFirewallRules, ErrIngressRuleBudget)
 	}
 	return nil
@@ -204,6 +215,7 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 	// first matching network may be Off while another subnet or client still
 	// intercepts the same address.
 	var excluded []excludedPolicy
+	var scopedClients scopeClientSources
 	for cl, class := range routingClients(in, splitClasses) {
 		var ip netip.Addr
 		var bindings []devices.ARPBinding
@@ -231,6 +243,9 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 					for _, b := range bindings {
 						if allowedIngress[b.Interface] {
 							plan.ExcludedIngress = append(plan.ExcludedIngress, netfilter.IngressSource(b))
+							if plan.OpenWrtScope != nil && b.Interface == plan.OpenWrtScope.Ingress {
+								scopedClients.add(b.IP, model.ModeOff)
+							}
 						}
 					}
 					continue
@@ -261,6 +276,12 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 			target = network.target
 		}
 		pol := policy{netip.PrefixFrom(ip, ip.BitLen()), mode, target, class}
+		if scope := plan.OpenWrtScope; scope != nil &&
+			(cl.IP != "" || !multiLAN || slices.ContainsFunc(bindings, func(b devices.ARPBinding) bool {
+				return b.Interface == scope.Ingress && b.IP == ip
+			})) {
+			scopedClients.add(ip, mode)
+		}
 		if mode == model.ModeOff {
 			excluded = append(excluded, excludedPolicy{pol, cl.IP != ""})
 			continue
@@ -306,6 +327,9 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 		return !allowedIngress[source.Interface] ||
 			!slices.ContainsFunc(plan.Sources, func(p netip.Prefix) bool { return p.Contains(source.IP) })
 	})
+	if plan.OpenWrtScope != nil {
+		plan.OpenWrtScope.ExcludedSources = scopedClients.exclusions(networks)
+	}
 	return clients, networks
 }
 
@@ -467,7 +491,7 @@ func subscriptions(c *model.Config, tags map[string]string) []SubscriptionChain 
 }
 
 // singBox orders global blocks, client policies, and network policies after sniffing.
-func singBox(c *model.Config, ruleSetDir string, networks []policy, classes []clientSourceClass, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string) (obj, geoCodes) {
+func singBox(c *model.Config, ruleSetDir string, networks []policy, classes []clientSourceClass, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string, scope *compiledOpenWrtScope) (obj, geoCodes) {
 	inbounds := []obj{{"type": "redirect", "tag": tagTCPIn, "listen": "0.0.0.0", "listen_port": c.Intercept.TCPPort}}
 	sniffIn := []string{tagTCPIn}
 	if c.Intercept.Mode == model.InterceptTProxy {
@@ -475,11 +499,16 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, classes []cl
 		sniffIn = append(sniffIn, tagUDPIn)
 	}
 
-	ruleSets, blockSets, groupSets, geo := groupRuleSets(c.Groups, ruleSetDir)
-	rules := []obj{
-		{"inbound": sniffIn, "action": "sniff"},
-		{"ip_is_private": true, "outbound": tagDirect},
+	if scope != nil {
+		inbounds = append(inbounds, scopedTCPInbound(&scope.plan))
+		sniffIn = append(sniffIn, tagScopedTCPIn)
 	}
+	ruleSets, blockSets, groupSets, geo := groupRuleSets(c, ruleSetDir)
+	rules := []obj{{"inbound": sniffIn, "action": "sniff"}}
+	if scope != nil {
+		rules = appendScopedTCPRules(rules, scope, blockSets, outboundTag(scope.target, tags))
+	}
+	rules = append(rules, obj{"ip_is_private": true, "outbound": tagDirect})
 	for _, b := range blockSets {
 		r := b.match()
 		r["action"] = "reject"
@@ -595,13 +624,10 @@ type geoCodes struct{ countries, categories []string }
 // groupRuleSets shares inline entry sets across sources and references local
 // geoip-<code> and geocat-<label> sets for IP-database groups. Explicit domain
 // and address groups precede those groups regardless of configuration order.
-func groupRuleSets(groups []model.Group, dir string) (sets []obj, block, routed []groupSet, geo geoCodes) {
+func groupRuleSets(c *model.Config, dir string) (sets []obj, block, routed []groupSet, geo geoCodes) {
 	var countryBlock, countryRouted []groupSet
 	seen := map[string]bool{}
-	for i, g := range groups {
-		if g.Disabled {
-			continue
-		}
+	for i, g := range ordinaryGroups(c) {
 		if g.IsGeo() {
 			gs := groupSet{target: g.Target, group: i, invert: g.Except}
 			add := func(prefix, code string, list *[]string) {
@@ -663,14 +689,11 @@ func groupRuleSets(groups []model.Group, dir string) (sets []obj, block, routed 
 
 	var dnsBlock, dnsRouted []groupSet
 	declaredDNS := map[string]bool{}
-	for i, g := range groups {
-		if g.Disabled {
-			continue
-		}
+	for i, g := range ordinaryGroups(c) {
 		if g.IsGeo() {
 			continue
 		}
-		tag := DomainTag(g)
+		tag := DomainTag(*g)
 		if !declaredDNS[tag] {
 			sets = append(sets, obj{"type": "local", "tag": tag, "format": "source", "path": filepath.Join(dir, tag+".json")})
 			declaredDNS[tag] = true

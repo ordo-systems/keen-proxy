@@ -27,16 +27,15 @@ func (d *Daemon) shutdown() {
 
 // stopInterceptionLocked detaches firewall and routing state before closing listeners.
 func (d *Daemon) stopInterceptionLocked() {
-	if d.planOn || d.planPending || d.planDetachPending || d.rollbackPending != nil {
+	d.dnsAdmission.Suspend()
+	d.dnsResumeAfterFirewall = false
+	if d.planOn || d.planPending || d.planDetachPending || d.rollbackPending != nil || d.scopeMayExist {
 		if err := d.removeFirewall(); err != nil {
 			d.log.Warn("remove rules", "err", err)
 		}
 	}
 	d.removeRouteLocked()
-	if d.dns != nil {
-		d.dns.Close()
-		d.dns = nil
-	}
+	d.closeDNSLocked()
 	d.eng.Close()
 }
 

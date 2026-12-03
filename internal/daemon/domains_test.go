@@ -357,6 +357,14 @@ func TestSameDomainDifferentGroupsIsConflict(t *testing.T) {
 	if !strings.Contains(note, "example.com") || !strings.Contains(note, "ambiguous") {
 		t.Fatal(note)
 	}
+	cfg.OpenWrtScope = &model.OpenWrtScope{Group: "two"}
+	if conflicts := domainConflicts(cfg, records); len(conflicts) != 0 {
+		t.Fatalf("scoped group caused an ordinary DNS conflict: %v", conflicts)
+	}
+	note = dnsRouteNote(cfg, records, compile.DomainTag(cfg.Groups[0]), "203.0.113.1")
+	if !strings.Contains(note, "example.com") || strings.Contains(note, "ambiguous") {
+		t.Fatal(note)
+	}
 }
 
 func TestDomainResolutionInFlightCancellation(t *testing.T) {

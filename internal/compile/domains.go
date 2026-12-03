@@ -17,14 +17,11 @@ func DomainTag(g model.Group) string {
 	return "dns-" + hex.EncodeToString(sum[:8])
 }
 
-// DomainNames returns sorted, unique domain roots from enabled groups.
+// DomainNames returns sorted, unique domain roots from ordinary enabled groups.
 func DomainNames(c *model.Config) []string {
 	seen := map[string]bool{}
 	out := []string{}
-	for _, g := range c.Groups {
-		if g.Disabled {
-			continue
-		}
+	for _, g := range ordinaryGroups(c) {
 		for raw := range g.ActiveEntries() {
 			e, err := model.ParseEntry(raw)
 			if err == nil && e.Kind == model.EntryDomain && !seen[e.Domain] {
@@ -67,13 +64,13 @@ func (m *DomainMatcher) Match(name string) bool {
 // MatchesDomain checks whether a name belongs to an enabled routing group.
 func MatchesDomain(c *model.Config, name string) bool { return NewDomainMatcher(c).Match(name) }
 
-// DNSRuleSets builds deterministic IPv4 fallback sets for enabled entry groups.
+// DNSRuleSets builds deterministic IPv4 fallback sets for ordinary enabled entry groups.
 // Records must contain fresh cache addresses indexed by normalized DNS names.
 // Empty sets match nothing.
 func DNSRuleSets(c *model.Config, records map[string][]string) map[string][]byte {
 	groupIndex := make([]int, 0, len(c.Groups))
-	for gi, g := range c.Groups {
-		if !g.Disabled && !g.IsGeo() {
+	for gi, g := range ordinaryGroups(c) {
+		if !g.IsGeo() {
 			groupIndex = append(groupIndex, gi)
 		}
 	}

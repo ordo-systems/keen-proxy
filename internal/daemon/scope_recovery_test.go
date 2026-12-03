@@ -2,8 +2,10 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"syscall"
@@ -17,14 +19,27 @@ import (
 
 type scopeRecoveryRunner struct {
 	watchdogRunner
-	nft      string
-	detaches int
+	nft            string
+	detaches       int
+	scopePresent   bool
+	removeAttempts int
+	removeFailures int
 }
 
 func (r *scopeRecoveryRunner) Run(ctx context.Context, input, name string, args ...string) error {
 	if name == "nft" {
 		if input != "" {
 			r.nft = input
+			if strings.Contains(input, "table ip keenproxy_scope {") {
+				r.scopePresent = true
+			} else {
+				r.removeAttempts++
+				if r.removeFailures > 0 {
+					r.removeFailures--
+					return errors.New("synthetic nft cleanup failure")
+				}
+				r.scopePresent = false
+			}
 		}
 		return ctx.Err()
 	}
@@ -34,21 +49,28 @@ func (r *scopeRecoveryRunner) Run(ctx context.Context, input, name string, args 
 	return r.watchdogRunner.Run(ctx, input, name, args...)
 }
 
+func scopeRecoveryConfig(t *testing.T, tcpPort uint16) *model.Config {
+	t.Helper()
+	cfg := quietConfig(t)
+	cfg.DNS.Listen = "0.0.0.0:0"
+	cfg.LAN.Interface, cfg.LAN.AdditionalInterfaces = "br-home", []string{"br-work"}
+	cfg.OpenWrtScope = &model.OpenWrtScope{
+		Ingress: "br-work", Group: "Work", DNSListen: "192.168.7.5:15354",
+		DNSUpstream: "udp://10.77.0.53", TCPPort: tcpPort, ReplyMark: 12,
+	}
+	cfg.Groups = []model.Group{{Name: "Work", Target: "work-vpn", Entries: []string{"work.example", "10.77.0.0/24"}}}
+	cfg.Connections = []model.Connection{{ID: "work-vpn", Type: model.ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "work-tunnel"}}}
+	cfg.Networks = []model.Network{{Name: "Ordinary", CIDR: "192.168.7.0/24", Mode: model.ModeSplit}}
+	cfg.Clients = []model.Client{{MAC: "02:00:00:00:00:06", IP: "192.168.7.6", Mode: model.ModeOff}}
+	return cfg
+}
+
 func scopeRecoveryDaemon(t *testing.T, tcpPort uint16, guarded bool) (*Daemon, *scopeRecoveryRunner, netfilter.Topology) {
 	t.Helper()
 	runner := &scopeRecoveryRunner{}
 	d := newMemoryDaemon(t, "", runner)
 	t.Cleanup(d.shutdown)
-	d.cfg = quietConfig(t)
-	d.cfg.LAN.Interface, d.cfg.LAN.AdditionalInterfaces = "br-home", []string{"br-work"}
-	d.cfg.OpenWrtScope = &model.OpenWrtScope{
-		Ingress: "br-work", Group: "Work", DNSListen: "192.168.7.5:15354",
-		DNSUpstream: "udp://10.77.0.53", TCPPort: tcpPort, ReplyMark: 12,
-	}
-	d.cfg.Groups = []model.Group{{Name: "Work", Target: "work-vpn", Entries: []string{"work.example", "10.77.0.0/24"}}}
-	d.cfg.Connections = []model.Connection{{ID: "work-vpn", Type: model.ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "work-tunnel"}}}
-	d.cfg.Networks = []model.Network{{Name: "Ordinary", CIDR: "192.168.7.0/24", Mode: model.ModeSplit}}
-	d.cfg.Clients = []model.Client{{IP: "192.168.7.6", Mode: model.ModeOff}}
+	d.cfg = scopeRecoveryConfig(t, tcpPort)
 	topology := netfilter.Topology{
 		Ingress: netfilter.IngressSelection{Interfaces: d.cfg.LAN.IngressInterfaces()}, ScopeIfIndex: 2,
 	}
@@ -107,6 +129,134 @@ func assertGuardedScopeWithOrdinaryCore(t *testing.T, d *Daemon, runner *scopeRe
 	}
 	if !strings.Contains(runner.nft, " drop") || strings.Contains(runner.nft, " tproxy to ") || strings.Contains(runner.nft, " dnat to ") {
 		t.Fatalf("scope firewall is not guarded:\n%s", runner.nft)
+	}
+}
+
+func TestScopeTopologyDNSAddressLossGuardsWithoutRemovingOrdinaryRules(t *testing.T) {
+	d, runner, topology := scopeRecoveryDaemon(t, freeTCPPort(t), false)
+	// This fixture runs only the ordinary core, independent of host support
+	// for transparent TCP. Keep the synthetic bound-device state consistent.
+	d.scopeBoundIfIndex = 0
+	core, ordinaryDNS := d.eng.Generation(), d.dns
+	topology.ScopeIfIndex = 0
+	topology.ScopeUnavailable = "scoped DNS listen address is not assigned to ingress"
+	noProbe := func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
+		t.Fatal("attempted to rebind scoped TCP while its DNS address was unavailable")
+		return nil
+	}
+	noDNS := func() error {
+		t.Fatal("attempted to bind unavailable scoped DNS")
+		return nil
+	}
+	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, noProbe, noDNS); !ok {
+		t.Fatal("losing only the scoped DNS address interrupted reconciliation")
+	}
+	if !d.plan.ScopeGuardOnly || d.dnsScoped != nil ||
+		!strings.Contains(runner.nft, " drop") || strings.Contains(runner.nft, " dnat to ") {
+		t.Fatalf("scope was not fenced after losing its DNS address:\n%s", runner.nft)
+	}
+	if d.eng.Generation() != core || d.dns != ordinaryDNS || runner.detaches != 0 ||
+		!strings.Contains(runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT") {
+		t.Fatalf("ordinary interception was disrupted by losing only the DNS address:\n%s", runner.restoreInput)
+	}
+}
+
+func TestScopeApplyRebindGuardsBeforePublicationWithoutDetachingJumps(t *testing.T) {
+	d, runner, topology := scopeRecoveryDaemon(t, freeTCPPort(t), false)
+	topology.ScopeIfIndex++
+	// Stop at the publication boundary, before opening new platform-specific sockets.
+	// Incoming traffic at that boundary must still hit the old ordinary entry jumps.
+	d.opt.RuleSetDir = d.opt.ARPPath
+	if err := os.WriteFile(d.opt.RuleSetDir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := d.applyProtectedLocked(t.Context(), d.cfg, topology, ndmsRouting{})
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path != d.opt.RuleSetDir {
+		t.Fatalf("Apply did not reach publication: %v", err)
+	}
+	if runner.detaches != 0 || runner.missing {
+		t.Fatalf("Apply detached ordinary entry jumps before publishing: detaches=%d", runner.detaches)
+	}
+	if !strings.Contains(runner.nft, " drop") || strings.Contains(runner.nft, " dnat to ") {
+		t.Fatalf("Apply did not fence the old scope before rebinding:\n%s", runner.nft)
+	}
+}
+
+func TestScopeColdStartupRejectsMissingDNSAddress(t *testing.T) {
+	cfg := scopeRecoveryConfig(t, 10594)
+	cfg.Intercept.Mode = model.InterceptTProxy
+	cfg.Intercept.TCPPort = 10595
+	runner := &scopeRecoveryRunner{}
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+	t.Cleanup(d.shutdown)
+	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+		return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+	}
+	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{
+			Ingress:          netfilter.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()},
+			ScopeUnavailable: "scoped DNS listen address is not assigned to ingress",
+		}, nil
+	}
+	var activationErr error
+	d.mu.Lock()
+	blocked, err := d.startLocked(t.Context(), func(ctx context.Context, cfg *model.Config) error {
+		activationErr = d.applyLocked(ctx, cfg)
+		return activationErr
+	})
+	d.mu.Unlock()
+	if err != nil || blocked == nil || !errors.Is(activationErr, compile.ErrOpenWrtScopeTopology) ||
+		runner.applyCalls != 0 || d.Status(t.Context()).DNS != "" {
+		t.Fatalf("startup with no scoped DNS address was not rejected before activation: blocked=%t err=%v activation=%v",
+			blocked != nil, err, activationErr)
+	}
+}
+
+func TestScopeStartupRetriesOrphanCleanupBeforeManagementReadiness(t *testing.T) {
+	cfg := quietConfig(t)
+	cfg.Intercept.Mode = model.InterceptTProxy
+	runner := &scopeRecoveryRunner{scopePresent: true, removeFailures: 2}
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+	t.Cleanup(d.shutdown)
+	d.opt.NativeOpenWrt = true
+	d.readNDMS = nil
+	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+		return netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable}
+	}
+	signals := 0
+	d.opt.OnStartupBlocked = func() {
+		if runner.scopePresent {
+			t.Error("signaled management-only startup before the orphan table was removed")
+		}
+		signals++
+	}
+	d.mu.Lock()
+	blocked, err := d.startLocked(t.Context(), d.applyLocked)
+	d.mu.Unlock()
+	if err != nil || blocked == nil || !runner.scopePresent || signals != 0 || runner.removeAttempts != 1 {
+		t.Fatalf("startup did not park without claiming cleanup: blocked=%t orphan=%t signals=%d attempts=%d err=%v",
+			blocked != nil, runner.scopePresent, signals, runner.removeAttempts, err)
+	}
+	if cfg := d.Config(); cfg == nil || cfg.Intercept.Mode != model.InterceptTProxy {
+		t.Fatal("management configuration was unavailable during cleanup")
+	}
+	select {
+	case trigger := <-d.firewallWake:
+		d.checkFirewallEvent(t.Context(), trigger)
+	default:
+		t.Fatal("startup did not schedule prompt cleanup after the transient failure")
+	}
+	if !runner.scopePresent || signals != 0 || runner.removeAttempts != 2 {
+		t.Fatal("an unsuccessful retry reported the orphan table cleared")
+	}
+	d.watch(t.Context())
+	d.watch(t.Context())
+	status := d.Status(t.Context())
+	if runner.scopePresent || signals != 1 || runner.removeAttempts != 3 || status.Firewall || status.DNS != "" ||
+		!d.TProxyReadiness(t.Context()).StartupBlocked || runner.applyCalls != 0 {
+		t.Fatalf("successful cleanup did not report management-only once: orphan=%t signals=%d attempts=%d status=%+v",
+			runner.scopePresent, signals, runner.removeAttempts, status)
 	}
 }
 

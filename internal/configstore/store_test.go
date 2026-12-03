@@ -150,6 +150,32 @@ func objectPath(path, kind, ref string) string {
 	return filepath.Join(path+".store", objectName(kind, ref))
 }
 
+func objectFiles(t *testing.T, path string) map[string][]byte {
+	t.Helper()
+	dir := path + ".store"
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := make(map[string][]byte, len(entries))
+	for _, entry := range entries {
+		files[entry.Name()] = fileBytes(t, filepath.Join(dir, entry.Name()))
+	}
+	return files
+}
+
+func TestPanelTLSPathsSurviveMigration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	putFile(t, path, []byte("api: {tls_cert_file: /etc/panel/cert.pem, tls_key_file: /etc/panel/key.pem}\n"))
+	if err := Migrate(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadCurrent(t, path)
+	if cfg.API.TLSCertFile != "/etc/panel/cert.pem" || cfg.API.TLSKeyFile != "/etc/panel/key.pem" {
+		t.Fatalf("managed settings lost TLS paths: %q, %q", cfg.API.TLSCertFile, cfg.API.TLSKeyFile)
+	}
+}
+
 func TestMigratePreservesRevisionsAndCompilerOutput(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	old := []byte(legacyFixture)
@@ -162,6 +188,10 @@ func TestMigratePreservesRevisionsAndCompilerOutput(t *testing.T) {
 	if legacy, err := Legacy(path); !legacy || err != nil {
 		t.Fatalf("expected legacy root: %v, %v", legacy, err)
 	}
+	if managed, err := ConfirmManaged(path); managed || err != nil {
+		t.Fatalf("legacy root treated as managed: %t, %v", managed, err)
+	}
+	checkFile(t, path, old)
 	if _, err := os.Stat(path + ".store"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("legacy reads created a store: %v", err)
 	}
@@ -261,12 +291,21 @@ func TestLegacyMigrationBeforeAndAfterCommitFailure(t *testing.T) {
 	previous := []byte("# Older settings\ngroups: []\n")
 	putFile(t, path, old)
 	putFile(t, path+".previous", previous)
+	if err := os.Mkdir(path+".store", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A byte-identical archive from an earlier attempt is not owned by this one.
+	putFile(t, objectPath(path, backupPrefix, digest(old)), old)
+	objects := objectFiles(t, path)
 	failure := errors.New("synthetic migration failure")
 	if err := saveAtFault(t, path, nil, renameRoot, failure); !errors.Is(err, failure) || errors.Is(err, ErrDurabilityUncertain) {
 		t.Fatalf("precommit migration failure: %v", err)
 	}
 	checkFile(t, path, old)
 	checkFile(t, path+".previous", previous)
+	if !reflect.DeepEqual(objectFiles(t, path), objects) {
+		t.Fatal("precommit migration changed the existing store objects")
+	}
 	if err := saveAtFault(t, path, nil, syncRoot, failure); !errors.Is(err, ErrDurabilityUncertain) {
 		t.Fatalf("postcommit migration sync failure: %v", err)
 	}
@@ -320,17 +359,42 @@ func TestPrecommitFailuresPreserveCurrentAndPrevious(t *testing.T) {
 			saveConfig(t, path, previous)
 			saveConfig(t, path, current)
 			root := fileBytes(t, path)
+			objects := objectFiles(t, path)
 			err := saveAtFault(t, path, next, at, failure)
 			if !errors.Is(err, failure) || errors.Is(err, ErrDurabilityUncertain) {
 				t.Fatalf("precommit failure: %v", err)
 			}
 			checkFile(t, path, root)
+			if !reflect.DeepEqual(objectFiles(t, path), objects) {
+				t.Fatal("precommit error changed the existing store objects")
+			}
 			checkConfig(t, loadCurrent(t, path), current)
 			checkConfig(t, loadPrevious(t, path), previous)
 			saveConfig(t, path, next)
 			checkConfig(t, loadCurrent(t, path), next)
 			checkConfig(t, loadPrevious(t, path), current)
 		})
+	}
+}
+
+func TestPrecommitFailureKeepsNewlyReachablePreviousRules(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	previous, current := candidate(t, "previous"), candidate(t, "current")
+	saveConfig(t, path, previous)
+	previousRules := objectPath(path, rulesPrefix, rootManifest(t, path).Rules)
+	saveConfig(t, path, current)
+	root, objects := fileBytes(t, path), objectFiles(t, path)
+	if err := os.Remove(previousRules); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("synthetic staged root failure")
+	if err := saveAtFault(t, path, previous, stageRoot, failure); !errors.Is(err, failure) {
+		t.Fatalf("precommit failure: %v", err)
+	}
+	checkFile(t, path, root)
+	checkConfig(t, loadPrevious(t, path), previous)
+	if !reflect.DeepEqual(objectFiles(t, path), objects) {
+		t.Fatal("only the now-reachable rules should survive the failed save")
 	}
 }
 
@@ -369,6 +433,10 @@ func TestUncertainSyncRetryDoesNotRotatePrevious(t *testing.T) {
 	checkFile(t, oldSnapshot, oldBytes)
 	if err := saveAtFault(t, path, next, syncRoot, failure); !errors.Is(err, ErrDurabilityUncertain) {
 		t.Fatalf("retry did not check directory durability: %v", err)
+	}
+	checkFile(t, oldSnapshot, oldBytes)
+	if err := saveAtFault(t, path, before, stageRoot, failure); !errors.Is(err, failure) {
+		t.Fatalf("different candidate failure: %v", err)
 	}
 	checkFile(t, oldSnapshot, oldBytes)
 	saveConfig(t, path, loadCurrent(t, path))
@@ -435,6 +503,33 @@ func TestInterruptedProcessAndSharedReaderLock(t *testing.T) {
 	run(t, path, syncRoot, 29)
 	checkConfig(t, loadCurrent(t, path), next)
 	checkConfig(t, loadPrevious(t, path), current)
+	root = fileBytes(t, path)
+	objects := objectFiles(t, path)
+	func() {
+		s, err := openStore(path, unix.LOCK_EX)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer s.close()
+		syncFailure := errors.New("synthetic restarted process sync failure")
+		s.fault = func(step string) error {
+			if step == syncRoot {
+				return syncFailure
+			}
+			return nil
+		}
+		if managed, err := s.confirmManaged(); !managed || !errors.Is(err, ErrDurabilityUncertain) || !errors.Is(err, syncFailure) {
+			t.Fatalf("confirmation after interrupted commit: %t, %v", managed, err)
+		}
+	}()
+	if !reflect.DeepEqual(objectFiles(t, path), objects) {
+		t.Fatal("failed confirmation deleted objects that could still be referenced")
+	}
+	if managed, err := ConfirmManaged(path); !managed || err != nil {
+		t.Fatalf("retry confirmation: %t, %v", managed, err)
+	}
+	checkFile(t, path, root)
+	checkConfig(t, loadPrevious(t, path), current)
 	saveConfig(t, path, next)
 	entries, err := os.ReadDir(path + ".store")
 	if err != nil || len(entries) != 3 {
@@ -471,7 +566,7 @@ func TestManagedCorruptionNeverUsesReplacementOrFallback(t *testing.T) {
 	if err := os.Remove(snapshotPath); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Previous(path); err == nil || errors.Is(err, os.ErrNotExist) {
+	if _, err := Previous(path); err == nil || errors.Is(err, ErrNoPrevious) {
 		t.Fatalf("missing dependency treated as absent optional previous: %v", err)
 	}
 	putFile(t, snapshotPath, rootBytes)
@@ -601,6 +696,14 @@ func TestStoreNamespacesAndNoCleanupWithoutReadableRoot(t *testing.T) {
 		t.Fatalf("missing legacy root unexpectedly migrated: %v", err)
 	}
 	checkFile(t, retained, snap)
+	objects := objectFiles(t, path)
+	failure := errors.New("synthetic first save failure")
+	if err := saveAtFault(t, path, next, stageRoot, failure); !errors.Is(err, failure) {
+		t.Fatalf("precommit first save failure: %v", err)
+	}
+	if !reflect.DeepEqual(objectFiles(t, path), objects) {
+		t.Fatal("precommit error changed objects without a readable root")
+	}
 	saveConfig(t, path, next)
 	checkFile(t, retained, snap)
 	staged := filepath.Join(path+".store", tempPrefix+strings.Repeat("a", 32))
@@ -610,7 +713,7 @@ func TestStoreNamespacesAndNoCleanupWithoutReadableRoot(t *testing.T) {
 	if _, err := os.Stat(staged); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("commit confirmation left abandoned staging files: %v", err)
 	}
-	if _, err := Previous(path); !errors.Is(err, os.ErrNotExist) {
+	if _, err := Previous(path); !errors.Is(err, ErrNoPrevious) {
 		t.Fatalf("fresh root inherited stale snapshot: %v", err)
 	}
 	checkConfig(t, loadCurrent(t, other), old)

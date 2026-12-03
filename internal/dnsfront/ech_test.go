@@ -31,17 +31,21 @@ func TestDeviceHTTPSResponsePolicy(t *testing.T) {
 		StripECH:  func(name string) bool { return name == "routed.example." },
 	})
 	for _, tc := range []struct {
+		label     string
 		name      string
 		dnssec    bool
+		requestAD bool
 		wantECH   bool
 		transport string
 	}{
-		{"routed.example.", false, false, "udp"},
-		{"other.example.", false, true, "tcp"},
-		{"routed.example.", true, true, "tcp"},
+		{"unsigned routed", "routed.example.", false, false, false, "udp"},
+		{"unrelated", "other.example.", false, false, true, "tcp"},
+		{"DO", "routed.example.", true, false, true, "tcp"},
+		{"AD without DO", "routed.example.", false, true, true, "udp"},
 	} {
-		t.Run(tc.name+tc.transport, func(t *testing.T) {
+		t.Run(tc.label, func(t *testing.T) {
 			q := new(dns.Msg).SetQuestion(tc.name, dns.TypeHTTPS)
+			q.AuthenticatedData = tc.requestAD
 			if tc.dnssec {
 				q.SetEdns0(1232, true)
 			}

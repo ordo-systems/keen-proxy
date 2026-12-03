@@ -11,6 +11,10 @@ on:
         type: boolean
         default: false
         description: The release workflow builds the frontend and router payload on the same commit
+      full_platform_matrix:
+        type: boolean
+        default: true
+        description: Run the expanded platform matrix when the verified revision contains it
   workflow_dispatch:
 
 permissions:
@@ -251,8 +255,52 @@ jobs:
           cache-dependency-path: go.sum
       - run: make integration
 
+  platform:
+    name: Platform matrix scope
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      expanded: ${{ steps.select.outputs.expanded }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: ${{ inputs.source_ref != '' && inputs.full_platform_matrix }}
+        with:
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select the platform matrix from the verified revision
+        id: select
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          FULL_PLATFORM_MATRIX: ${{ inputs.full_platform_matrix }}
+          # Last main commit before KP_OPENWRT_VERSION=24.10.6 and both Entware
+          # architectures. Revisions at or before it keep the old contract.
+          BOUNDARY: 52f71565b311ac7859e06f042f6fec7a81acf6b2
+        run: |
+          if [[ -z "$SOURCE_REF" ]]; then
+            # Direct CI runs the checked revision's own full workflow.
+            echo 'expanded=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$FULL_PLATFORM_MATRIX" == false ]]; then
+            # Published-release repair preserves its original reduced matrix.
+            echo 'expanded=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          test "$(git rev-parse HEAD)" = "$SOURCE_REF"
+          git cat-file -e "$BOUNDARY^{commit}"
+          if git merge-base --is-ancestor HEAD "$BOUNDARY"; then
+            echo 'expanded=false' >> "$GITHUB_OUTPUT"
+          else
+            # Any status but "not an ancestor" is indeterminate and fails closed.
+            status=$?
+            test "$status" -eq 1
+            echo 'expanded=true' >> "$GITHUB_OUTPUT"
+          fi
+
   openwrt:
     name: OpenWrt TPROXY integration
+    needs: platform
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 20
     steps:
@@ -272,16 +320,17 @@ jobs:
       - name: OpenWrt 24.10.5
         run: make integration-openwrt
       - name: OpenWrt 24.10.6
-        # A release call may check out a historical revision without this selector.
-        if: ${{ !inputs.source_ref }}
+        # Selected from the checked revision, so a resumed draft keeps it.
+        if: ${{ needs.platform.outputs.expanded == 'true' }}
         env:
           KP_OPENWRT_VERSION: '24.10.6'
         run: make integration-openwrt
 
   entware:
     name: Entware integration (${{ matrix.arch }})
-    # Keep the new matrix on PR/manual CI; release calls may pin historical scripts.
-    if: ${{ !inputs.source_ref }}
+    needs: platform
+    # Selected from the checked revision, so a resumed draft keeps it.
+    if: ${{ needs.platform.outputs.expanded == 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
@@ -295,6 +344,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ inputs.source_ref || github.sha }}
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:

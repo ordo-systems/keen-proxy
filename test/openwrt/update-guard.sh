@@ -22,7 +22,7 @@ if [ "${1:-}" = legacy-ready ]; then
     exit 0
 fi
 
-opkg install ip-full ip6tables-nft
+opkg install ip-full ip6tables-nft dnsmasq
 ip6tables --version | grep -F '(nf_tables)'
 mkdir -p /var/run/ubus
 ubusd &
@@ -80,7 +80,8 @@ cat >"$config" <<'YAML'
 schema_version: 1
 lan: {interface: kp-lan}
 api: {listen: '127.0.0.1:8086', token_file: /etc/keenproxy/token}
-dns: {listen: '127.0.0.1:5354', upstreams: ['udp://198.51.100.2:53']}
+# LAN DNS REDIRECT targets the ingress address rather than loopback.
+dns: {listen: '192.0.2.1:5354', upstreams: ['udp://198.51.100.2:53']}
 intercept: {mode: redirect}
 groups:
   - {name: Current mixed, target: block, entries: [match.test, 203.0.113.42], disabled_entries: [match.test]}
@@ -188,6 +189,8 @@ if ! probe-forwarding open; then
     exit 1
 fi
 install v0.14.4
+legacy_backup=$(mktemp -d)
+cp -p /usr/share/keenproxy/release /etc/keenproxy/token "$legacy_backup"
 touch /tmp/check-forwarding
 
 if legacy_upgrade fail >/tmp/legacy-upgrade.log 2>&1; then
@@ -202,6 +205,7 @@ test ! -e "$lock"
 unchanged_legacy
 test ! -e /tmp/forwarding-leak
 grep -Fxq 'current v0.14.4' /usr/share/keenproxy/release
+cmp "$legacy_backup/release" /usr/share/keenproxy/release
 cmp "$legacy/keenproxy-linux-arm64" /usr/bin/keenproxy
 cmp "$legacy/keenproxy.openwrt" /etc/init.d/keenproxy
 iptables -t nat -C PREROUTING -j KEENPROXY_DNS
@@ -215,8 +219,10 @@ for attempt in $(seq 1 15); do
 done
 grep -qx 'schema_version: 2' "$config"
 test ! -e "$lock"
-digest=$(sha256sum /tmp/legacy-current.yaml)
-cmp /tmp/legacy-current.yaml "$config.store/pre-upgrade-${digest%% *}.yaml"
+current_digest=$(sha256sum /tmp/legacy-current.yaml)
+previous_digest=$(sha256sum /tmp/legacy-previous.yaml)
+cmp /tmp/legacy-current.yaml "$config.store/pre-upgrade-${current_digest%% *}.yaml"
+cmp /tmp/legacy-previous.yaml "$config.store/pre-upgrade-previous-${previous_digest%% *}.yaml"
 
 # Restart from the v2 root and require previous to load without the legacy sidecar.
 rm -f "$config.previous"
@@ -246,6 +252,7 @@ if install v1.2.4; then
 fi
 test ! -e /tmp/forwarding-leak
 grep -Fxq 'current v1.2.3' /usr/share/keenproxy/release
+grep -Fxq 'previous v0.14.4' /usr/share/keenproxy/release
 iptables -t nat -C PREROUTING -j KEENPROXY_DNS
 probe-forwarding open
 
@@ -256,3 +263,49 @@ iptables -t nat -C PREROUTING -j KEENPROXY_DNS
 probe-forwarding open
 /etc/init.d/keenproxy stop
 echo 'OpenWrt: procd update and rollback block IPv4/IPv6 forwarding and preserve LAN access'
+
+# Exercise the offline procedure after the final guarded update, without an installer.
+test ! -e /var/run/keenproxy/startup-state
+test ! -e "$lock"
+backup=$(mktemp -d)
+mv /etc/keenproxy "$backup/config"
+mv /usr/bin/keenproxy "$backup/keenproxy"
+mv /etc/init.d/keenproxy "$backup/keenproxy.openwrt"
+mv /usr/share/keenproxy/release "$backup/release"
+preferences=/usr/share/keenproxy/updates/preferences.json
+if [ -f "$preferences" ]; then mv "$preferences" "$backup"; fi
+mkdir -m 700 /etc/keenproxy
+cp "$backup/config/config.yaml.store/pre-upgrade-${current_digest%% *}.yaml" "$config"
+cp "$backup/config/config.yaml.store/pre-upgrade-previous-${previous_digest%% *}.yaml" "$config.previous"
+cp -p "$legacy_backup/token" /etc/keenproxy/token
+chmod 600 "$config" "$config.previous" /etc/keenproxy/token
+cp "$legacy/keenproxy-linux-arm64" /usr/bin/keenproxy
+cp "$legacy/keenproxy.openwrt" /etc/init.d/keenproxy
+chmod 755 /usr/bin/keenproxy /etc/init.d/keenproxy
+cp -p "$legacy_backup/release" /usr/share/keenproxy/release
+/usr/bin/keenproxy --dry-run --config "$config" --rule-sets /var/lib/keenproxy/rule-sets >/dev/null
+/etc/init.d/keenproxy start
+snapshot_config downgraded
+cmp /tmp/old-config.routing /tmp/downgraded-config.routing
+cmp /tmp/old-previous.routing /tmp/downgraded-previous.routing
+status=$("$curl_path.original" -fsS --max-time 5 -H "Authorization: Bearer $token" http://127.0.0.1:8086/api/status)
+test "$(printf '%s\n' "$status" | jsonfilter -e '@.build.version')" = v0.14.4
+test "$(printf '%s\n' "$status" | jsonfilter -e '@.firewall')" = true
+probe-forwarding open
+# The answer exists only on the configured WAN resolver; query the LAN address.
+ip netns exec wan dnsmasq --conf-file=/dev/null --no-resolv --no-hosts \
+    --bind-interfaces --listen-address=198.51.100.2 --pid-file=/tmp/downgrade-dns.pid \
+    --host-record=offline-downgrade.test,203.0.113.77
+answer=$(ip netns exec lan nslookup -type=A -timeout=2 -retry=1 offline-downgrade.test. 192.0.2.1)
+printf '%s\n' "$answer" | grep -Eq '^Address:[[:space:]]+203\.0\.113\.77$'
+kill "$(cat /tmp/downgrade-dns.pid)"
+unchanged_legacy
+cmp "$legacy_backup/release" /usr/share/keenproxy/release
+cmp "$backup/config/token" /etc/keenproxy/token
+grep -Fxq 'schema_version: 2' "$backup/config/config.yaml"
+grep -Fxq 'current v1.2.5' "$backup/release"
+grep -Fxq 'previous v1.2.3' "$backup/release"
+cmp /tmp/mirror/v1.2.5/keenproxy-linux-arm64 "$backup/keenproxy"
+cmp /tmp/mirror/v1.2.5/keenproxy.openwrt "$backup/keenproxy.openwrt"
+/etc/init.d/keenproxy stop
+echo 'OpenWrt: offline downgrade restores v0.14.4 with both legacy snapshots and LAN DNS forwarding'

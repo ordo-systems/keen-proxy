@@ -7,10 +7,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
+	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
 
 type cancelAfterLog struct {
@@ -55,6 +58,12 @@ func TestPersistConfigRespectsInstallerLockDuringMigration(t *testing.T) {
 	defer cancel()
 	log := &cancelAfterLog{cancel: cancel}
 	d.log = slog.New(slog.NewTextHandler(log, nil))
+	d.mu.Lock()
+	err = d.confirmConfigStorageLocked()
+	d.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
 	d.runConfigMigration(ctx, nil)
 	if !bytes.Contains(log.Bytes(), []byte("keenproxy-install.lock is already held")) {
 		t.Fatalf("migration warning does not identify the held lock: %s", log.String())
@@ -71,6 +80,69 @@ func TestPersistConfigRespectsInstallerLockDuringMigration(t *testing.T) {
 	}
 	if saved, err := configstore.Load(path); err != nil || saved.LAN.Interface != cfg.LAN.Interface {
 		t.Fatalf("configuration was not saved after lock release: %v (%v)", saved, err)
+	}
+}
+
+func TestManagedStartupRetriesDurabilityWithoutChangingPrevious(t *testing.T) {
+	prefix := t.TempDir()
+	path := filepath.Join(prefix, "etc", "keenproxy", "config.yaml")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := quietConfig(t)
+	cfg.Intercept.Mode = model.InterceptTProxy
+	cfg.LAN.Interface = "lan-before"
+	if err := configstore.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.LAN.Interface = "lan-current"
+	if err := configstore.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Confirming a managed root must not wait for an installer or interception.
+	lock := filepath.Join(prefix, "var", "lock", "keenproxy-install.lock")
+	if err := os.MkdirAll(lock, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d := newMemoryDaemon(t, path, &gateRunner{})
+	t.Cleanup(d.shutdown)
+	d.opt.InitialConfig = cfg
+	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+		return netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable}
+	}
+	confirm := d.confirmManagedConfig
+	d.confirmManagedConfig = func(string) (bool, error) {
+		return true, configstore.ErrDurabilityUncertain
+	}
+	d.mu.Lock()
+	activated, err := d.startLocked(t.Context(), d.applyLocked)
+	d.mu.Unlock()
+	if err != nil || activated == nil {
+		t.Fatalf("expected management-only startup: %v", err)
+	}
+	status := d.Status(t.Context())
+	if !status.SaveDurabilityUncertain || status.SavePending || status.ConfigMigrationPending {
+		t.Fatalf("startup did not distinguish unconfirmed durability: %+v", status)
+	}
+	if err := d.RetrySavedTProxy(t.Context()); err == nil || !strings.Contains(err.Error(), "saved configuration is not confirmed") {
+		t.Fatalf("saved retry did not reject the unconfirmed root: %v", err)
+	}
+	d.confirmManagedConfig = confirm
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	d.runConfigMigration(ctx, activated)
+	if d.Status(t.Context()).SaveDurabilityUncertain {
+		t.Fatal("successful managed confirmation did not clear the warning")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+		t.Fatalf("confirmation replaced the managed root: %v", err)
+	}
+	if previous, err := configstore.Previous(path); err != nil || previous.LAN.Interface != "lan-before" {
+		t.Fatalf("confirmation changed previous: %v, %v", previous, err)
 	}
 }
 

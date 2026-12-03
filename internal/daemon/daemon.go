@@ -52,7 +52,8 @@ type Options struct {
 	NativeOpenWrt bool                                                                 // native controller permits probing for an orphaned nft scope on startup
 	DeviceNames   func(context.Context, map[string]netip.Addr) map[string]devices.Name // optional local name source
 	// OnStartupBlocked runs under the daemon lock once management-only startup
-	// is initialized. It must return promptly without calling daemon methods.
+	// is initialized and residual interception rules are confirmed removed.
+	// It must return promptly without calling daemon methods.
 	OnStartupBlocked func()
 	// OnStartupActive runs under the daemon lock after the initial apply in Run,
 	// not after a later Apply or recovery. It must return promptly without calling daemon methods.
@@ -82,7 +83,7 @@ type Daemon struct {
 	moduleDiagnostics func(context.Context) netfilter.KernelModules
 	moduleAutoload    func(context.Context, string) (bool, error)
 
-	readTopology func(model.LAN) (netfilter.Topology, error)
+	readTopology func(*model.Config) (netfilter.Topology, error)
 	readNDMS     func(context.Context) (ndmsSnapshot, string)
 	// startupTopology is the single snapshot consumed by the first activation.
 	startupTopology *netfilter.Topology
@@ -90,7 +91,8 @@ type Daemon struct {
 	startingInterception bool
 
 	// startupBlocked is protected by mu and closed on first successful activation.
-	startupBlocked chan struct{}
+	startupBlocked             chan struct{}
+	startupScopeCleanupPending bool // delay initial readiness until residual scope rules are gone
 
 	mu     sync.Mutex // serializes apply and protects runtime state below, except atomic live
 	runCtx context.Context
@@ -103,9 +105,15 @@ type Daemon struct {
 	// unsaved keeps an applied configuration whose YAML write failed, for
 	// persistence retries without another engine restart.
 	unsaved *model.Config
-	// A root rename was visible, but its directory sync did not confirm durability.
+	// A managed root is visible, but its directory sync did not confirm durability.
 	saveDurabilityUncertain bool
 	migrationPending        bool
+	confirmManagedConfig    func(string) (bool, error)
+	saveConfig              func(string, *model.Config) error // persistence transaction boundary for fault injection
+	// recoveryConfigStale marks a retained blocked-startup configuration that
+	// an ambiguous recovery save may have superseded on disk. Only an explicit
+	// Apply may re-establish the saved configuration.
+	recoveryConfigStale bool
 	// retiredTags lists removed connection IDs whose tracker history and
 	// rule-set files are dropped once their last flow closes.
 	retiredTags            map[string]bool
@@ -213,10 +221,12 @@ func New(opt Options) *Daemon {
 		subs: map[string]*subState{}, subWake: make(chan struct{}, 1),
 		revisionEpoch: rand.Text(),
 	}
+	d.confirmManagedConfig = configstore.ConfirmManaged
+	d.saveConfig = configstore.Save
 	d.tproxyProbe = opt.Firewall.TProxyReadiness
 	d.moduleDiagnostics = opt.Firewall.KernelModuleDiagnostics
 	d.moduleAutoload = opt.Firewall.AutoloadKernelModule
-	d.readTopology = netfilter.ReadTopology
+	d.readTopology = netfilter.ReadConfigTopology
 	d.readNDMS = newNDMSReader()
 	d.memoryBaseline = baseline
 	d.memoryDefault = memoryDefault
@@ -239,7 +249,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.mu.Lock()
 	if d.runCtx != nil || d.closed {
 		d.mu.Unlock()
-		return errors.New("daemon cannot run more than once")
+		const reason = "daemon cannot run more than once"
+		d.log.Error("keenProxy stopped with an error", "reason", reason)
+		return errors.New(reason)
 	}
 	d.runCtx = ctx
 	d.ndms.observe(snapshot, reason)
@@ -253,7 +265,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		return activated, err
 	}()
 	if err != nil {
-		d.audit("system", "Start keenProxy", "core", "error", err.Error())
+		reason := configFailureReason(err)
+		d.log.Error("keenProxy stopped with an error", "reason", reason)
+		d.audit("system", "Start keenProxy", "core", "error", reason)
 		return err
 	}
 	go d.stats.Run(ctx)
@@ -316,14 +330,15 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		cfg, err = configstore.Load(d.opt.ConfigPath)
 		if err != nil {
 			timing.end("configuration", phase, false)
-			return nil, err
+			return nil, atConfigStage(err, "load configuration: "+configstore.DiagnosticReason(err))
 		}
 	}
+	d.confirmConfigStorageLocked()
 	catalog.AutoUpdate(cfg)
 	if cfg.OpenWrtScope != nil {
 		if err := cfg.Validate(); err != nil {
 			timing.end("configuration", phase, false)
-			return nil, err
+			return nil, atConfigStage(err, "validate configuration")
 		}
 	}
 	cfg.Revision = d.nextRevisionLocked()
@@ -360,7 +375,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	timing.end("geo databases", phase, len(d.geo.errs) == 0)
 	phase = timing.begin("LAN topology and neighbors")
 	multiLAN := len(cfg.LAN.AdditionalInterfaces) != 0
-	topology, topologyErr := d.readConfigTopology(cfg)
+	topology, topologyErr := d.readTopology(cfg)
 	if topologyErr != nil {
 		// Never substitute all configured interfaces when the snapshot that
 		// decides eligibility is unavailable.
@@ -382,7 +397,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	if blocked == nil && d.opt.NativeOpenWrt && cfg.Intercept.Mode == model.InterceptRedirect {
 		// A previous scoped process used TPROXY. Remove stale entry jumps
 		// before publishing REDIRECT, which would not overwrite mangle.
-		blocked = d.detachFirewallLocked(ctx, firewallStartupDetachTimeout)
+		blocked = atConfigStage(d.detachFirewallLocked(ctx, firewallStartupDetachTimeout), "detach residual interception rules")
 	}
 	if blocked == nil {
 		d.startingInterception = true
@@ -395,6 +410,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 				!errors.Is(err, compile.ErrIngressRuleBudget) &&
 				!errors.Is(err, compile.ErrOpenWrtScopeTopology) &&
 				!errors.Is(err, compile.ErrSubscriptionProfile) &&
+				!isScopedBindConflict(err, cfg.OpenWrtScope) &&
 				!(cfg.OpenWrtScope != nil && errors.Is(err, errInstallInterception)) &&
 				(!tproxyEnrolled || (!d.planPending && !errors.Is(err, errPolicyRouteAcquisition))) {
 				d.startupTopology = nil
@@ -407,7 +423,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	if blocked != nil {
 		d.stopInterceptionLocked()
 		if err := d.detachFirewallLocked(context.Background(), firewallStartupDetachTimeout); err != nil {
-			return nil, fmt.Errorf("detach residual interception rules: %w", err)
+			return nil, atConfigStage(fmt.Errorf("detach residual interception rules: %w", err), "detach residual interception rules")
 		}
 		d.planPending = false
 		if ctx.Err() != nil {
@@ -416,10 +432,16 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		d.startupBlocked = make(chan struct{})
 		d.cfg = cfg
 		d.live.Store(cfg)
-		d.log.Warn("keenProxy started without interception", "startup_elapsed_ms", time.Since(started).Milliseconds(), "err", blocked)
-		d.audit("system", "Start keenProxy without interception", "core", "warn", blocked.Error())
-		if d.opt.OnStartupBlocked != nil {
-			d.opt.OnStartupBlocked()
+		reason := configFailureReason(blocked)
+		if d.scopeMayExist {
+			d.startupScopeCleanupPending = true
+			d.log.Warn("management-only startup waiting for residual OpenWrt scope firewall cleanup", "reason", reason)
+			d.audit("system", "Start keenProxy with pending firewall cleanup", "core", "warn", reason)
+			// Retry promptly, then let periodic checks continue if nft is still unavailable.
+			d.notifyFirewallChange("startup_cleanup")
+		} else {
+			d.log.Warn("keenProxy started without interception", "startup_elapsed_ms", time.Since(started).Milliseconds(), "reason", reason)
+			d.reportManagementOnlyLocked(reason)
 		}
 		return d.startupBlocked, nil
 	}

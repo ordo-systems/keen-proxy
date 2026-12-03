@@ -1,15 +1,15 @@
 package daemon
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"golang.org/x/sys/unix"
 )
 
 // compileLocked compiles configuration and writes local rule-sets while d.mu
@@ -46,10 +46,10 @@ func (d *Daemon) publishCompiledLocked(out compile.Output) error {
 		return err
 	}
 	for name, raw := range out.RuleSets {
-		if strings.HasPrefix(name, "dns-") {
+		if compile.IsDNSRuleSetFilename(name) {
 			continue
 		}
-		if err := writeFile(filepath.Join(d.opt.RuleSetDir, name), raw, 0o644); err != nil {
+		if err := writeFile(d.opt.RuleSetDir, name, raw, 0o644); err != nil {
 			return err
 		}
 	}
@@ -68,4 +68,48 @@ func (d *Daemon) publishCompiledLocked(out compile.Output) error {
 	d.subChains = out.Subscriptions
 	d.pruneClientClassFiles(out.RuleSets)
 	return nil
+}
+
+func (d *Daemon) pruneClientClassFiles(ruleSets map[string][]byte) {
+	d.pruneRuleSetFiles(func(dirFD int, name string) bool {
+		if _, active := ruleSets[name]; active {
+			return false
+		}
+		if compile.IsPrunableClientRuleSetFilename(name) {
+			return true
+		}
+		// Old class filenames accepted arbitrary IDs. Only remove a proven
+		// duplicate of a replacement that has already been published.
+		id, legacy := compile.LegacyFullClientRuleSetID(name)
+		if !legacy {
+			return false
+		}
+		raw, replaced := ruleSets[compile.FullClientRuleSetFilename(id)]
+		return replaced && sameFileContentsAt(dirFD, name, raw)
+	})
+}
+
+// pruneRuleSetFiles works relative to a pinned directory and only unlinks
+// regular, recognized children. Unlink cannot delete a directory.
+func (d *Daemon) pruneRuleSetFiles(remove func(dirFD int, name string) bool) {
+	path := d.opt.RuleSetDir
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	dir := os.NewFile(uintptr(fd), path)
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if !entry.Type().IsRegular() || !remove(fd, name) {
+			continue
+		}
+		if err := unix.Unlinkat(fd, name, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+			d.log.Warn("remove stale rule set", "file", name, "err", err)
+		}
+	}
 }

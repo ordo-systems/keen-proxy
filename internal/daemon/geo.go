@@ -174,8 +174,8 @@ func (d *Daemon) writeCountrySetsLocked(codes []string) error {
 		}
 	}
 	for _, c := range codes {
-		path := filepath.Join(d.opt.RuleSetDir, "geoip-"+strings.ToLower(c)+".json")
-		if err := writeFile(path, d.geo.sets[c], 0o644); err != nil {
+		name := compile.CountryTagPrefix + strings.ToLower(c) + ".json"
+		if err := writeFile(d.opt.RuleSetDir, name, d.geo.sets[c], 0o644); err != nil {
 			return err
 		}
 	}
@@ -204,8 +204,8 @@ func (d *Daemon) writeCategorySetsLocked(labels []string) error {
 		}
 	}
 	for _, l := range labels {
-		path := filepath.Join(d.opt.RuleSetDir, compile.CategoryTagPrefix+strings.ToLower(l)+".json")
-		if err := writeFile(path, d.geo.catSets[l], 0o644); err != nil {
+		name := compile.CategoryTagPrefix + strings.ToLower(l) + ".json"
+		if err := writeFile(d.opt.RuleSetDir, name, d.geo.catSets[l], 0o644); err != nil {
 			return err
 		}
 	}

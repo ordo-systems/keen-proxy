@@ -5,8 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -232,7 +230,7 @@ func (d *Daemon) writeDNSLocked() bool {
 		return true
 	}
 	for name, raw := range sets {
-		if err := writeFile(filepath.Join(d.opt.RuleSetDir, name), raw, 0o644); err != nil {
+		if err := writeFile(d.opt.RuleSetDir, name, raw, 0o644); err != nil {
 			d.domainError = err.Error()
 			d.domainMu.Unlock()
 			return false
@@ -1068,18 +1066,8 @@ func dnsRouteNote(cfg *model.Config, records []domaincache.Record, raw, ip strin
 // Called after Apply/rollback is finished, never while the old engine still uses its files.
 func (d *Daemon) cleanDNSFilesLocked() {
 	keep := compile.DNSRuleSets(d.cfg, nil)
-	entries, err := os.ReadDir(d.opt.RuleSetDir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		name := e.Name()
-		if !e.IsDir() && strings.HasPrefix(name, "dns-") && strings.HasSuffix(name, ".json") {
-			if _, ok := keep[name]; !ok {
-				if err := os.Remove(filepath.Join(d.opt.RuleSetDir, name)); err != nil && !os.IsNotExist(err) {
-					d.log.Warn("failed to remove stale DNS rule set", "err", err)
-				}
-			}
-		}
-	}
+	d.pruneRuleSetFiles(func(_ int, name string) bool {
+		_, active := keep[name]
+		return !active && compile.IsDNSRuleSetFilename(name)
+	})
 }

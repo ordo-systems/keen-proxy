@@ -3,6 +3,8 @@
 package compile
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -82,11 +84,65 @@ type Output struct {
 // Client classes depend only on configuration. Address and membership updates
 // change file contents without changing the class set.
 const (
-	classOff     = "clients-off"
-	classSplit   = "clients-split"
-	classFull    = "clients-full-"    // + connection ID
-	classProfile = "clients-profile-" // + configured profile ordinal
+	classOff            = "clients-off"
+	classSplit          = "clients-split"
+	classFull           = "clients-full-"    // logical tag + target ID
+	classFullFilePrefix = "clients-target-"  // filename + digest of target ID
+	classProfile        = "clients-profile-" // + configured profile ordinal
 )
+
+// FullClientRuleSetFilename maps a logical connection or subscription ID to a
+// child filename in a namespace distinct from old tag-derived filenames.
+func FullClientRuleSetFilename(id string) string {
+	sum := sha256.Sum256([]byte(id))
+	return classFullFilePrefix + hex.EncodeToString(sum[:]) + ".json"
+}
+
+// IsPrunableClientRuleSetFilename identifies generated client sets that can
+// stop being referenced, without claiming every similarly named file.
+func IsPrunableClientRuleSetFilename(name string) bool {
+	if isDigestRuleSetFilename(name, classFullFilePrefix, sha256.Size) {
+		return true
+	}
+	stem, ok := strings.CutSuffix(name, ".json")
+	if !ok {
+		return false
+	}
+	ordinal, ok := strings.CutPrefix(stem, classProfile)
+	if !ok {
+		return false
+	}
+	index, err := strconv.Atoi(ordinal)
+	return err == nil && index >= 0 && strconv.Itoa(index) == ordinal
+}
+
+// LegacyFullClientRuleSetID recognizes direct child names from the old layout.
+// The name alone cannot establish that an old file belongs to this daemon.
+func LegacyFullClientRuleSetID(name string) (string, bool) {
+	stem, ok := strings.CutSuffix(name, ".json")
+	if !ok {
+		return "", false
+	}
+	id, ok := strings.CutPrefix(stem, classFull)
+	return id, ok && id != "" && !strings.ContainsAny(id, "/\\\x00")
+}
+
+func isDigestRuleSetFilename(name, prefix string, size int) bool {
+	stem, ok := strings.CutPrefix(name, prefix)
+	if !ok {
+		return false
+	}
+	digest, ok := strings.CutSuffix(stem, ".json")
+	if !ok || len(digest) != 2*size {
+		return false
+	}
+	for i := range len(digest) {
+		if c := digest[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 // noSource keeps empty classes from matching every source.
 const noSource = "255.255.255.255/32"
@@ -777,10 +833,15 @@ func clientClass(p policy) string {
 	}
 }
 
-// clientSourceClass optionally narrows a split source to a configured profile.
+// clientSourceClass pairs an engine tag with a disk name and optional split profile.
 type clientSourceClass struct {
-	tag     string
-	profile model.NDMSProfile
+	tag      string
+	filename string
+	profile  model.NDMSProfile
+}
+
+func fullClientSourceClass(id string) clientSourceClass {
+	return clientSourceClass{tag: classFull + id, filename: FullClientRuleSetFilename(id)}
 }
 
 // clientClasses lists stable class names even when no clients currently occupy
@@ -788,17 +849,17 @@ type clientSourceClass struct {
 // so a per-member class would only accumulate unused rule-set files across
 // credential rotations.
 func clientClasses(c *model.Config) (classes []clientSourceClass, splitClasses map[string]string) {
-	classes = []clientSourceClass{{tag: classOff}}
+	classes = []clientSourceClass{{tag: classOff, filename: classOff + ".json"}}
 	for _, cn := range c.Connections {
 		if cn.Subscription != "" {
 			continue
 		}
-		classes = append(classes, clientSourceClass{tag: classFull + cn.ID})
+		classes = append(classes, fullClientSourceClass(cn.ID))
 	}
 	for _, s := range c.Subscriptions {
-		classes = append(classes, clientSourceClass{tag: classFull + s.ID})
+		classes = append(classes, fullClientSourceClass(s.ID))
 	}
-	classes = append(classes, clientSourceClass{tag: classSplit})
+	classes = append(classes, clientSourceClass{tag: classSplit, filename: classSplit + ".json"})
 	ordinal := 0
 	for p := range c.NDMSRoutingProfiles() {
 		ordinal++
@@ -811,7 +872,7 @@ func clientClasses(c *model.Config) (classes []clientSourceClass, splitClasses m
 		tag := classSplit
 		if !p.AllGroups {
 			tag = classProfile + strconv.Itoa(ordinal-1)
-			classes = append(classes, clientSourceClass{tag: tag, profile: p})
+			classes = append(classes, clientSourceClass{tag: tag, filename: tag + ".json", profile: p})
 		}
 		splitClasses[p.ID] = tag
 	}
@@ -824,7 +885,7 @@ func clientRouting(configuredGroups []model.Group, classes []clientSourceClass, 
 	outbound := func(target string) string { return outboundTag(target, tags) }
 	for _, spec := range classes {
 		class := spec.tag
-		sets = append(sets, obj{"type": "local", "tag": class, "format": "source", "path": filepath.Join(dir, class+".json")})
+		sets = append(sets, obj{"type": "local", "tag": class, "format": "source", "path": filepath.Join(dir, spec.filename)})
 		switch {
 		case class == classOff:
 			rules = append(rules, obj{"rule_set": []string{class}, "outbound": tagDirect})
@@ -857,8 +918,7 @@ func clientRuleSets(classes []clientSourceClass, clients []policy) (map[string][
 	}
 	out := map[string][]byte{}
 	for _, spec := range classes {
-		class := spec.tag
-		src := byClass[class]
+		src := byClass[spec.tag]
 		if len(src) == 0 {
 			src = []string{noSource}
 		}
@@ -867,7 +927,7 @@ func clientRuleSets(classes []clientSourceClass, clients []policy) (map[string][
 		if err != nil {
 			return nil, err
 		}
-		out[class+".json"] = raw
+		out[spec.filename] = raw
 	}
 	return out, nil
 }

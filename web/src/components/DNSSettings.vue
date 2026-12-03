@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { NAlert, NButton, NCheckbox, NDynamicInput, NForm, NFormItem, NInput, NSelect } from 'naive-ui'
+import { NAlert, NButton, NCheckbox, NDynamicInput, NForm, NFormItem, NInput, NModal, NSelect } from 'naive-ui'
 import { api } from '../api'
-import { store, selectableConnections, selectableSubscriptions } from '../store'
+import { panelTokenRefusal, store, selectableConnections, selectableSubscriptions } from '../store'
 import { dnsTunnelChoices, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../dnsSettings'
 import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig } from '../types'
 const { t } = useI18n()
@@ -17,6 +17,8 @@ const result = ref<DNSCheck>()
 const status = ref<FeatureStatus>()
 const busy = ref(false)
 const error = ref('')
+const pendingCheck = ref<string>()
+const token = ref('')
 const slots = [
   { index: 0, label: 'settings.primaryDNS', hint: 'settings.primaryDNSHint' },
   { index: 1, label: 'settings.secondaryDNS', hint: 'settings.secondaryDNSHint' },
@@ -74,7 +76,10 @@ function selectedResolversFor(endpoint: string) {
 }
 
 watch(cfg, () => customSlots.value.clear())
-watch(dns, () => { result.value = undefined }, { deep: true })
+watch(dns, () => {
+  result.value = undefined
+  cancelToken()
+}, { deep: true })
 const conns = computed(() => dnsTunnelChoices(
   [...selectableConnections(dns.value.connection), ...selectableSubscriptions(dns.value.connection)],
   cfg.value.connections ?? [], 'direct', cfg.value.subscriptions ?? []))
@@ -129,17 +134,49 @@ function changeRoute(route: DNSConfig['route']) {
   if (route) dns.value.fallback = ''
 }
 
-// Probe the draft without applying it and ignore results from a superseded draft.
-async function check() {
-  const snapshot = JSON.stringify(cfg.value)
+function cancelToken() {
+  pendingCheck.value = undefined
+  token.value = ''
+  error.value = ''
+}
+
+function check() {
+  if (!busy.value) void runCheck(JSON.stringify(cfg.value))
+}
+
+function checkWithToken() {
+  const snapshot = pendingCheck.value
+  const credential = token.value.trim()
+  if (!snapshot || busy.value || !credential) return
+  token.value = ''
+  if (snapshot !== JSON.stringify(cfg.value)) {
+    cancelToken()
+    return
+  }
+  void runCheck(snapshot, credential)
+}
+
+// Probe the exact draft shown to the user without applying it or signing in.
+async function runCheck(snapshot: string, oneShotToken?: string) {
   busy.value = true
   error.value = ''
   try {
-    const checked = await api.checkDNS(JSON.parse(snapshot))
+    const checked = await api.checkDNS(JSON.parse(snapshot), oneShotToken)
     status.value = await api.features()
+    cancelToken()
     if (snapshot === JSON.stringify(cfg.value)) result.value = checked
   } catch (err) {
-    error.value = (err as Error).message
+    if (snapshot !== JSON.stringify(cfg.value)) {
+      cancelToken()
+      return
+    }
+    if (panelTokenRefusal(err)) {
+      pendingCheck.value = snapshot
+      if (oneShotToken) error.value = t('settings.dnsTokenRejected')
+    } else {
+      cancelToken()
+      error.value = oneShotToken ? t('settings.dnsTokenCheckFailed') : (err as Error).message
+    }
   } finally {
     busy.value = false
   }
@@ -260,7 +297,26 @@ onMounted(async () => {
       <span v-if="status?.dns.route">{{ t('features.lastRoute') }}: {{ status.dns.route }}</span>
     </div>
     <NAlert v-if="result" :type="result.error ? 'warning' : 'success'">{{ result.demo ? t('features.demo') : `${result.route} · ${result.latency_ms} ms · ${result.error || 'NOERROR'}` }}</NAlert>
-    <NAlert v-if="error" type="error">{{ error }}</NAlert>
+    <NAlert v-if="error && !pendingCheck" type="error">{{ error }}</NAlert>
+    <NModal
+      :show="pendingCheck !== undefined"
+      preset="card"
+      :title="t('settings.dnsTokenTitle')"
+      :aria-label="t('settings.dnsTokenTitle')"
+      :mask-closable="!busy"
+      :close-on-esc="!busy"
+      :closable="!busy"
+      style="width: min(420px, 94vw)"
+      @update:show="value => { if (!value) cancelToken() }"
+    >
+      <p class="hint">{{ t('settings.dnsTokenHint') }}</p>
+      <form class="actions" @submit.prevent="checkWithToken">
+        <NInput v-model:value="token" type="password" :placeholder="t('login.token')"
+          :input-props="{ 'aria-label': t('login.token'), autocomplete: 'off' }" :disabled="busy" autofocus />
+        <NAlert v-if="error" type="error" role="alert">{{ error }}</NAlert>
+        <NButton type="primary" attr-type="submit" :loading="busy" :disabled="!token.trim()">{{ t('settings.dnsCheck') }}</NButton>
+      </form>
+    </NModal>
   </NForm>
 </template>
 <style scoped>

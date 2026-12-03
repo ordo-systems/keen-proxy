@@ -12,6 +12,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/catalog"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
@@ -55,18 +56,18 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		return fmt.Errorf("%w: reload the panel and reapply your edits", ErrStaleConfig)
 	}
 	if err := CheckPanelAccess(ctx, d.cfg, cfg); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		d.audit(by, "Configuration rejected", "config", "error", ErrPanelAccess.Error()+from)
 		return err
 	}
 	prepareSubscriptionChanges(d.cfg, cfg)
 	if err := cfg.Validate(); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		d.audit(by, "Configuration rejected", "config", "error", "validate configuration"+from)
 		return err
 	}
 	// Compile first so protocol errors do not disturb the running configuration.
 	plan, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir})
 	if err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(atConfigStage(err, "compile configuration"))+from)
 		return err
 	}
 	if plan.BlockedRouterTransports {
@@ -97,7 +98,7 @@ func applyActor(ctx context.Context) (by, from string) {
 
 func (d *Daemon) applyAdmissionLocked(ctx context.Context) error {
 	if d.closed || (d.runCtx != nil && d.runCtx.Err() != nil) {
-		return errors.New("daemon is stopping")
+		return errDaemonStopping
 	}
 	return ctx.Err()
 }
@@ -107,6 +108,12 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	if err := d.applyAdmissionLocked(ctx); err != nil {
 		return err
 	}
+	if d.startupBlocked != nil {
+		// Do not activate a new plan over residual rules that no longer have listeners.
+		if err := d.retryInactiveScopeCleanupLocked(ctx); err != nil {
+			return err
+		}
+	}
 	if cfg == d.cfg {
 		// Saved recovery can reuse the current config; do not restamp an
 		// already published snapshot in place.
@@ -115,11 +122,11 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	}
 	by, from := applyActor(ctx)
 	if err := d.openWrtScopePreflight(ctx, cfg); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
 		return err
 	}
 	if err := d.tproxyPreflight(ctx, cfg, nil); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
 		return err
 	}
 	if err := d.applyAdmissionLocked(ctx); err != nil {
@@ -127,7 +134,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	}
 	topology, err := d.prepareTopologyLocked(ctx, cfg)
 	if err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
 		return err
 	}
 	prev := d.cfg
@@ -147,22 +154,22 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		// or a second ARP scan.
 		d.neighbors = neighbors
 		if errors.Is(err, compile.ErrIngressRuleBudget) || errors.Is(err, compile.ErrOpenWrtScopeTopology) || errors.Is(err, compile.ErrSubscriptionProfile) {
-			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+			d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
 			return err
 		}
 		if errors.Is(err, engine.ErrRestartDeferred) {
 			// The engine rejected the swap before dependency publication.
 			return err
 		}
-		details := err.Error()
+		details := configFailureReason(err)
 		restore := journalRestoreFailure(err)
 		var rollbackRestore *journal.RestoreDiagnostic
 		if activation != nil {
-			d.log.Error("configuration failed to activate, interception remains inactive", "err", err)
+			d.log.Error("configuration failed to activate, interception remains inactive", "reason", details)
 			d.restoreInactiveLocked(prev)
 			details += "; interception remains inactive"
 		} else if prev != nil {
-			d.log.Error("new configuration failed to apply, restoring previous configuration", "err", err)
+			d.log.Error("new configuration failed to apply, restoring previous configuration", "reason", details)
 			// The request may have been canceled after changing interception.
 			parent := d.runCtx
 			if parent == nil {
@@ -172,16 +179,18 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 			rbErr := d.restoreConfigurationLocked(rollbackCtx, prev)
 			cancel()
 			if rbErr != nil {
-				d.log.Error("rollback also failed", "err", rbErr)
-				details += "; rollback also failed: " + rbErr.Error()
+				reason := configFailureReason(rbErr)
+				d.log.Error("rollback also failed", "reason", reason)
+				details += "; rollback also failed: " + reason
 				rollbackRestore = journalRestoreFailure(rbErr)
 				if !errors.Is(rbErr, errInstallInterception) {
 					// The previous plan is not prepared even if ingress did not
 					// change. Never allow a firewall-only retry of the draft.
 					if d.planOn && !d.planDetachPending {
 						if detachErr := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); detachErr != nil {
-							d.log.Warn("detach unready interception", "err", detachErr)
-							details += "; detach failed: " + detachErr.Error()
+							reason := configFailureReason(atConfigStage(detachErr, "detach interception rules"))
+							d.log.Warn("detach unready interception", "reason", reason)
+							details += "; detach failed: " + reason
 						}
 					}
 					// The draft may have opened a wider DNS listener.
@@ -209,11 +218,14 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		err := d.applyAdmissionLocked(ctx)
 		if err == nil && save {
 			err = d.persistConfig(cfg, true)
+			if err != nil {
+				err = atConfigStage(err, "save configuration: "+configstore.DiagnosticReason(err))
+			}
 		}
 		if err != nil {
 			d.neighbors = neighbors
 			d.restoreInactiveLocked(prev)
-			d.audit(by, "Configuration apply failed", "config", "error", err.Error()+"; interception remains inactive"+from)
+			d.audit(by, "Configuration apply failed", "config", "error", configFailureReason(err)+"; interception remains inactive"+from)
 			return err
 		}
 		d.commitMemoryLimit(cfg)
@@ -229,6 +241,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	d.trackRemovedConnectionsLocked(prev, cfg)
 	d.live.Store(cfg)
 	d.dnsAdmission.Resume()
+	d.recoveryConfigStale = false // The saved root and the retained configuration agree again.
 	if activation != nil {
 		d.startupBlocked = nil
 		close(activation)
@@ -244,7 +257,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	d.wakeSubs()
 	go d.refreshConnCountries(context.Background())
 	if saveErr != nil {
-		d.audit(by, "Configuration applied but not saved", "config", "warn", saveErr.Error()+from)
+		d.audit(by, "Configuration applied but not saved", "config", "warn", configstore.DiagnosticReason(saveErr)+from)
 		return fmt.Errorf("%w: %w", ErrConfigNotSaved, saveErr)
 	}
 	action := "Apply configuration"
@@ -263,6 +276,8 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 }
 
 var errInstallInterception = errors.New("interception rules")
+var errMemoryLimit = &configStageError{reason: "system.memory_limit_mib: value cannot be applied"}
+var errDaemonStopping = &configStageError{reason: "daemon is stopping"}
 
 // Both rollback entry points hand over to firewall-only recovery only once
 // the previous core and DNS listener are ready.
@@ -299,7 +314,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	out, err := d.compileConfigLocked(cfg, topology, routing)
 	timing.end("compile configuration", phase, err == nil)
 	if err != nil {
-		return err
+		return atConfigStage(err, "compile configuration")
 	}
 	rebindScope := d.scopeDeviceChanged(topology)
 	prepared := false
@@ -318,8 +333,13 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.dnsAdmission.Suspend()
 		d.dnsResumeAfterFirewall = false
 		if rebindScope {
-			if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
-				return fmt.Errorf("guard scope before rebinding listeners: %w", err)
+			// Fence only the scope. Leave the ordinary entry jumps in place across
+			// the shared-core restart so other clients cannot fall through to direct.
+			guardCtx, cancel := context.WithTimeout(ctx, firewallDetachTimeout)
+			err := d.opt.Firewall.GuardOpenWrtScope(guardCtx, d.installedScope)
+			cancel()
+			if err != nil {
+				return atConfigStage(fmt.Errorf("guard scope before rebinding listeners: %w", err), "guard scope before rebinding listeners")
 			}
 		}
 		// Publishing can change the old plan's dependencies before iptables.
@@ -337,7 +357,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 			// The engine reads the freshly published rule sets after prepare returns.
 			coreStarted = timing.begin("sing-box apply")
 		}
-		return err
+		return atConfigStage(err, "publish rule sets")
 	}
 	coreCtx := engine.WithPostStartHook(ctx, d.reselectWith)
 	if rebindScope {
@@ -351,7 +371,11 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		if prepared {
 			d.dependenciesPending = true
 		}
-		return err
+		var staged *configStageError
+		if errors.As(err, &staged) {
+			return err
+		}
+		return atConfigStage(err, "sing-box apply")
 	} else if restarted && prev != nil && d.startupBlocked == nil {
 		d.coreRestarted = true
 		d.log.Info("sing-box core restarted with new configuration")
@@ -373,14 +397,14 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		err := d.startDNS()
 		timing.end("DNS listener", phase, err == nil)
 		if err != nil {
-			return fmt.Errorf("DNS: %w", err)
+			return atConfigStage(fmt.Errorf("DNS: %w", err), "DNS listener")
 		}
 	}
 
 	// Detach the old mode before changing the routing it depends on.
 	if d.plan.Mode != "" && d.plan.Mode != out.Plan.Mode {
 		if err := d.removeLegacyFirewall(); err != nil {
-			return fmt.Errorf("remove previous interception: %w", err)
+			return atConfigStage(fmt.Errorf("remove previous interception: %w", err), "remove previous interception")
 		}
 	}
 
@@ -455,7 +479,7 @@ func dnsGroupsChanged(prev, next []model.Group) bool {
 func (d *Daemon) stageMemoryLimit(cfg *model.Config) error {
 	limit, ok := model.MemoryLimitBytes(cfg, d.memoryDefault)
 	if !ok {
-		return fmt.Errorf("system.memory_limit_mib: value cannot be applied")
+		return errMemoryLimit
 	}
 	debug.SetMemoryLimit(limit)
 	return nil

@@ -1,0 +1,83 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"syscall"
+
+	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+)
+
+// configStageError carries an explicit safe stage or reason alongside the
+// original error returned to the caller. Never log the original as a fallback.
+type configStageError struct {
+	reason string
+	cause  error
+}
+
+func (e *configStageError) Error() string {
+	if e.cause == nil {
+		return e.reason
+	}
+	return e.cause.Error()
+}
+
+func (e *configStageError) Unwrap() error { return e.cause }
+
+func atConfigStage(err error, reason string) error {
+	if err == nil {
+		return nil
+	}
+	return &configStageError{reason: reason, cause: err}
+}
+
+func configFailureReason(err error) string {
+	var staged *configStageError
+	reason := "apply interception configuration"
+	switch {
+	case errors.Is(err, compile.ErrIngressRuleBudget):
+		return compile.ErrIngressRuleBudget.Error()
+	case errors.Is(err, compile.ErrOpenWrtScopeTopology):
+		return compile.ErrOpenWrtScopeTopology.Error()
+	case errors.Is(err, compile.ErrSubscriptionProfile):
+		return compile.ErrSubscriptionProfile.Error()
+	case errors.As(err, &staged):
+		reason = staged.reason
+	case errors.Is(err, errProtectionPreflight):
+		reason = errProtectionPreflight.Error()
+	case errors.Is(err, errPolicyRouteAcquisition):
+		reason = errPolicyRouteAcquisition.Error()
+	case errors.Is(err, errInstallInterception):
+		reason = errInstallInterception.Error()
+	}
+	var restore *netfilter.RestoreFailure
+	if errors.As(err, &restore) {
+		if restore.Line > 0 {
+			return fmt.Sprintf("%s: iptables-restore failed at line %d (exit %d)", reason, restore.Line, restore.ExitCode)
+		}
+		if restore.ExitCode >= 0 {
+			return fmt.Sprintf("%s: iptables-restore failed (exit %d)", reason, restore.ExitCode)
+		}
+		return reason + ": iptables-restore failed"
+	}
+	var jump *netfilter.JumpInsertFailure
+	if errors.As(err, &jump) {
+		if jump.ExitCode >= 0 {
+			return fmt.Sprintf("%s: could not insert firewall jump (%s, exit %d)", reason, jump.Reason, jump.ExitCode)
+		}
+		return fmt.Sprintf("%s: could not insert firewall jump (%s)", reason, jump.Reason)
+	}
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return reason + ": timed out"
+	case errors.Is(err, context.Canceled):
+		return reason + ": canceled"
+	case errors.Is(err, syscall.EADDRINUSE):
+		return reason + ": address already in use"
+	case errors.Is(err, syscall.EADDRNOTAVAIL):
+		return reason + ": address not available"
+	}
+	return reason
+}

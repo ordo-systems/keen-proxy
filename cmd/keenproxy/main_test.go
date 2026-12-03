@@ -122,7 +122,7 @@ func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 		t.Fatal(err)
 	}
 	protected := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.7/32")}
-	out, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), func(model.LAN) (netfilter.Topology, error) {
+	out, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), false, func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{ProtectedPrefixes: protected}, nil
 	})
 	if err != nil {
@@ -135,6 +135,20 @@ func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 	for _, prefix := range protected {
 		if !strings.Contains(rules, "-d "+prefix.String()+" -j RETURN") {
 			t.Errorf("dry-run plan lost protected destination %s:\n%s", prefix, rules)
+		}
+	}
+
+	const profile = "synthetic-connection-secret"
+	const ruleSet = "synthetic-private-rule-set"
+	out.SingBox = []byte(profile)
+	out.RuleSets = map[string][]byte{"clients.json": []byte(ruleSet)}
+	for _, sensitive := range []bool{false, true} {
+		var got strings.Builder
+		writeDryRun(&got, out, t.TempDir(), sensitive)
+		text := got.String()
+		if strings.Contains(text, profile) != sensitive || strings.Contains(text, ruleSet) != sensitive ||
+			!strings.Contains(text, "# jumps\niptables") {
+			t.Fatalf("unexpected dry-run output (sensitive=%t): %q", sensitive, text)
 		}
 	}
 }
@@ -157,7 +171,7 @@ groups:
 	}
 	dryRun := func() compile.Output {
 		t.Helper()
-		out, err := dryRunOutput(path, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), func(model.LAN) (netfilter.Topology, error) {
+		out, err := dryRunOutput(path, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), false, func(*model.Config) (netfilter.Topology, error) {
 			return netfilter.Topology{}, nil
 		})
 		if err != nil {
@@ -184,10 +198,17 @@ func TestDryRunReportsProtectedPrefixReadFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	readErr := errors.New("route feed unavailable")
-	_, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), func(model.LAN) (netfilter.Topology, error) {
+	_, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), true, func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{}, readErr
 	})
 	if !errors.Is(err, readErr) {
 		t.Fatalf("dry-run must propagate protected prefix read failures: %v", err)
+	}
+
+	_, err = dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), true, func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{ScopeUnavailable: "configured DNS address is not present"}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "configured DNS address is not present") {
+		t.Fatalf("dry-run did not reject unavailable scope: %v", err)
 	}
 }

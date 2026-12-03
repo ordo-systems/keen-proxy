@@ -133,7 +133,7 @@ async function save() {
     const flags = editing.value === null ? props.group.disabled_entries : migrateFlag(props.group.disabled_entries, previous, next[editing.value]!, entryIdentity)
     cfg.groups![groupIndex]!.entries = next
     cfg.groups![groupIndex]!.disabled_entries = flags
-    await store.validateGroupEntryDraft(cfg)
+    await store.validateDraftEdit(cfg)
     if (applying.value || store.state.config !== draft || props.group !== group ||
       draft.groups?.[groupIndex] !== group || group.entries !== original || group.disabled_entries !== originalFlags) return
     group.entries = next

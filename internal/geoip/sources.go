@@ -83,18 +83,15 @@ func (g GitHubRelease) Resolve(ctx context.Context, c *http.Client, _ time.Time)
 		path = "/repos/" + g.Repo + "/releases/tags/" + url.PathEscape(g.Tag)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	if req.URL.Scheme != "https" || req.URL.Hostname() == "" {
-		return nil, fmt.Errorf("GitHub release API requires an HTTPS URL")
+	if err != nil || req.URL.Scheme != "https" || req.URL.Hostname() == "" {
+		return nil, fmt.Errorf("GitHub release API requires a valid HTTPS URL")
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 	req.Header.Set("User-Agent", userAgent)
 	res, err := c.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("GitHub %s: %w", g.Repo, safeHTTPError(err))
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
@@ -109,7 +106,7 @@ func (g GitHubRelease) Resolve(ctx context.Context, c *http.Client, _ time.Time)
 			Updated string `json:"updated_at"`
 		} `json:"assets"`
 	}
-	if err := json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&rel); err != nil {
+	if err := json.NewDecoder(io.LimitReader(httpBodyReader{res.Body}, 8<<20)).Decode(&rel); err != nil {
 		return nil, fmt.Errorf("GitHub %s: %w", g.Repo, err)
 	}
 	for _, a := range rel.Assets {

@@ -700,7 +700,7 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	if !ok {
 		t.Fatal("old member is not running")
 	}
-	file := filepath.Join(d.opt.RuleSetDir, "clients-full-obsolete.json")
+	file := filepath.Join(d.opt.RuleSetDir, compile.FullClientRuleSetFilename("obsolete"))
 	if err := os.WriteFile(file, []byte("fixture"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -724,12 +724,12 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	defer inbound.Close()
 	var flow net.Conn
 	readTopology := d.readTopology
-	d.readTopology = func(lan model.LAN) (netfilter.Topology, error) {
+	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
 		if flow == nil {
 			meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
 			flow = d.stats.RoutedConnection(ctx, inbound, meta, nil, tagOutbound{tag: member})
 		}
-		return readTopology(lan)
+		return readTopology(cfg)
 	}
 	if err := applyPending(); err != nil {
 		t.Fatal(err)

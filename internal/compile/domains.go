@@ -13,11 +13,21 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
+const (
+	dnsTagPrefix  = "dns-"
+	dnsDigestSize = 8
+)
+
 // DomainTag is stable when unrelated groups move and changes with group content.
 func DomainTag(g model.Group) string {
 	raw, _ := json.Marshal(g)
 	sum := sha256.Sum256(raw)
-	return "dns-" + hex.EncodeToString(sum[:8])
+	return dnsTagPrefix + hex.EncodeToString(sum[:dnsDigestSize])
+}
+
+// IsDNSRuleSetFilename identifies the namespace owned by DNS fallback sets.
+func IsDNSRuleSetFilename(name string) bool {
+	return isDigestRuleSetFilename(name, dnsTagPrefix, dnsDigestSize)
 }
 
 // DomainNames returns sorted, unique domain roots from ordinary enabled groups.

@@ -78,7 +78,7 @@ export const api = {
  previewResources: (format: ResourceFormat, file: Blob) => request<ResourcePreview>('POST', `/api/resources/preview?format=${format}`, file),
  exportResources: (format: ResourceFormat, list: ResourceList) => request<ResourceExport>('POST', `/api/resources/export?format=${format}`, list),
  refreshFilters:()=>request<unknown>('POST','/api/filters/refresh'),
- checkDNS:(cfg:Config)=>request<DNSCheck>('POST','/api/dns/check',cfg),
+ checkDNS:(cfg:Config, oneShotToken?:string)=>request<DNSCheck>('POST','/api/dns/check',cfg,{ oneShotToken }),
  // Country databases of the applied configuration; an id targets one database, even a disabled one.
  geoip:()=>request<GeoStatus>('GET','/api/geoip'),
  updateGeo:(id='')=>request<GeoStatus>('POST','/api/geoip/update',{id}),

@@ -22,6 +22,7 @@ import (
 func TestDomainsObserveAndReconcile(t *testing.T) {
 	d := New(Options{RuleSetDir: t.TempDir()})
 	cfg := &model.Config{Groups: []model.Group{{Name: "test", Target: "direct", Entries: []string{"example.com"}}}}
+	cfg.Defaults()
 	d.live.Store(cfg)
 	d.cfg = cfg
 	m := new(dns.Msg)
@@ -32,14 +33,32 @@ func TestDomainsObserveAndReconcile(t *testing.T) {
 	if len(d.Domains().Records) != 1 {
 		t.Fatal("observation lost")
 	}
-	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json"))
+	oldSet := filepath.Join(d.opt.RuleSetDir, compile.DomainTag(cfg.Groups[0])+".json")
+	// A publish with the same DNS fingerprint must not overwrite live
+	// answers with the empty sets used to compile the engine configuration.
+	if _, err := d.compileLocked(nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(oldSet)
 	if err != nil || !strings.Contains(string(raw), "203.0.113.9") {
 		t.Fatalf("%s %v", raw, err)
+	}
+	notes := filepath.Join(d.opt.RuleSetDir, "dns-backup.json")
+	if err := os.WriteFile(notes, []byte("operator notes"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	changed := &model.Config{Groups: []model.Group{{Name: "other", Target: "direct", Entries: []string{"other.test"}}}}
 	d.live.Store(changed)
 	d.cfg = changed
-	d.flushDomains()
+	if !d.flushDomains() {
+		t.Fatal("could not publish updated DNS rule sets")
+	}
+	if _, err := os.Stat(oldSet); !os.IsNotExist(err) {
+		t.Fatalf("superseded DNS rule set was not removed: %v", err)
+	}
+	if _, err := os.Stat(notes); err != nil {
+		t.Fatalf("unrelated DNS file was not preserved: %v", err)
+	}
 	if len(d.Domains().Records) != 0 {
 		t.Fatal("old group observations exposed")
 	}

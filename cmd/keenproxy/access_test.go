@@ -184,6 +184,7 @@ func TestPanelURL(t *testing.T) {
 	zoned := netip.MustParseAddr("fe80::1").WithZone("br0")
 	cases := []struct {
 		name      string
+		scheme    string
 		listen    string
 		iface     string
 		addrs     []netip.Addr
@@ -223,6 +224,10 @@ func TestPanelURL(t *testing.T) {
 			addrs: []netip.Addr{netip.MustParseAddr("fe80::1")}, lookup: true, want: "http://[fe80::1%25br0]:8086\n",
 		},
 		{
+			name: "HTTPS IPv6 wildcard escapes zone", scheme: "https", listen: "[::]:8086", iface: "br0",
+			addrs: []netip.Addr{zoned}, lookup: true, want: "https://[fe80::1%25br0]:8086\n",
+		},
+		{
 			name: "unavailable interface", listen: "0.0.0.0:8086", iface: "missing0",
 			lookupErr: errors.New("no such network interface"), lookup: true, wantErr: "missing0",
 		},
@@ -247,7 +252,11 @@ func TestPanelURL(t *testing.T) {
 				return tc.addrs, nil
 			}
 			var out bytes.Buffer
-			err := printPanelURL(&out, tc.listen, tc.iface, lookup)
+			scheme := tc.scheme
+			if scheme == "" {
+				scheme = "http"
+			}
+			err := printPanelURL(&out, scheme, tc.listen, tc.iface, lookup)
 			if called != tc.lookup {
 				t.Errorf("lookup called = %v, want %v", called, tc.lookup)
 			}
@@ -270,8 +279,8 @@ func TestPanelURL(t *testing.T) {
 				t.Fatalf("stdout = %q, want %q", out.String(), tc.want)
 			}
 			parsed, err := url.Parse(strings.TrimSpace(out.String()))
-			if err != nil || parsed.Scheme != "http" || parsed.Host == "" {
-				t.Fatalf("stdout is not an http URL: %q (%v)", out.String(), err)
+			if err != nil || parsed.Scheme != scheme || parsed.Host == "" || parsed.User != nil {
+				t.Fatalf("stdout is not a %s URL without credentials: %q (%v)", scheme, out.String(), err)
 			}
 		})
 	}
@@ -333,6 +342,33 @@ func TestCLIAccessFlags(t *testing.T) {
 			t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
 		}
 		assertAbsent(t, filepath.Join(dir, "journal"))
+	})
+	t.Run("https URL", func(t *testing.T) {
+		tlsPath := filepath.Join(dir, "tls.yaml")
+		config := fmt.Sprintf("api: {listen: '192.0.2.9:8086', token_file: %q, tls_cert_file: %q, tls_key_file: %q}\n",
+			tokenPath, filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
+		if err := os.WriteFile(tlsPath, []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := runKeenproxy(t, "-url", "-config", tlsPath)
+		if code != 0 || stderr != "" || stdout != "https://192.0.2.9:8086\n" {
+			t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
+		}
+		assertUntouched(t, tokenPath, raw)
+		assertAbsent(t, filepath.Join(dir, "journal"))
+	})
+	t.Run("incomplete TLS config", func(t *testing.T) {
+		tlsPath := filepath.Join(dir, "incomplete-tls.yaml")
+		const privateValue = "private-fixture-value"
+		config := "api: {listen: '" + privateValue + "', tls_key_file: /tmp/key.pem}\n"
+		if err := os.WriteFile(tlsPath, []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		stdout, stderr, code := runKeenproxy(t, "-url", "-config", tlsPath)
+		if code == 0 || stdout != "" || !strings.Contains(stderr, "api.tls_cert_file and api.tls_key_file must be set together") ||
+			strings.Contains(stderr, privateValue) || strings.Contains(stderr, "/tmp/key.pem") {
+			t.Fatalf("code %d stdout %q stderr %q", code, stdout, stderr)
+		}
 	})
 	t.Run("missing token", func(t *testing.T) {
 		missing := filepath.Join(dir, "absent.token")
@@ -407,7 +443,7 @@ func TestLegacyLoopbackIngressDisclosure(t *testing.T) {
 	assertAbsent(t, ruleSets)
 
 	var out bytes.Buffer
-	if err := printPanelURL(&out, "0.0.0.0:9090", "lo", func(name string) ([]netip.Addr, error) {
+	if err := printPanelURL(&out, "http", "0.0.0.0:9090", "lo", func(name string) ([]netip.Addr, error) {
 		if name != "lo" {
 			t.Errorf("lookup interface = %q", name)
 		}

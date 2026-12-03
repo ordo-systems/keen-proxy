@@ -64,6 +64,8 @@ In **Settings → Network → Interception mode**, KeenProxy reports whether TPR
 
 If the saved TPROXY mode is found unavailable at startup, the panel stays accessible without starting interception. KeenProxy never switches to compatible mode automatically. After correcting the problem, select **Check again**, then **Apply again**. This retry uses the saved settings without rewriting the configuration or its backup. To change modes instead, select **Compatible** and apply the draft. A successful preliminary check is not a traffic test.
 
+If a failed **Apply** may have changed the configuration on disk, **Apply again** cannot retry the retained startup settings safely. Review the draft and use the panel's regular **Apply** to confirm which settings to activate and save.
+
 In the KeeneticOS component list, check **Open Package support (OPKG)** and **Kernel modules for Netfilter**. Entware supplies the `iptables` commands separately. Even with Netfilter and Xtables-addons installed, the TPROXY module may be present on disk but not loaded.
 
 On Keenetic with legacy iptables, **Diagnostics → Kernel modules** checks for the `comment` match (`xt_comment`) for the temporary forwarding block during updates, and for registration of the IPv4 `TPROXY` target (`xt_TPROXY`). It reports IPv4 and IPv6 separately for the forwarding block and checks IPv6 registration only when IPv6 forwarding is enabled. For TPROXY readiness, see **Settings → Network → Interception mode**.

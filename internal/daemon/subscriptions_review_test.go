@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
@@ -189,7 +190,7 @@ func TestRetireRemovedConnections(t *testing.T) {
 	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
 	d.cfg = cfg
 	memberID := cfg.SubscriptionMembers("feed")[0]
-	classFile := filepath.Join(dir, "clients-full-"+memberID+".json")
+	classFile := filepath.Join(dir, compile.FullClientRuleSetFilename(memberID))
 	if err := os.WriteFile(classFile, []byte(`{"version":1,"rules":[]}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -238,6 +239,18 @@ func TestRetireRemovedConnections(t *testing.T) {
 	}
 	if _, err := os.Stat(classFile); err != nil {
 		t.Errorf("retirement removed a reintroduced class: %v", err)
+	}
+
+	if err := os.Remove(classFile); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(classFile, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	d.trackRemovedConnectionsLocked(cfg, next)
+	d.retireRemovedLocked()
+	if info, err := os.Stat(classFile); err != nil || !info.IsDir() {
+		t.Fatalf("retirement did not preserve the directory at the class path: %v", err)
 	}
 }
 
@@ -343,27 +356,6 @@ func TestManualRemapUniqueKeepsBlocked(t *testing.T) {
 	for _, cn := range next.Connections {
 		if cn.ID == s.Selected && !cn.Disabled {
 			t.Error("remapped manual selection must stay disabled (blocked)")
-		}
-	}
-}
-
-func TestPruneClientClassFiles(t *testing.T) {
-	dir := t.TempDir()
-	d := New(Options{RuleSetDir: dir})
-	for _, name := range []string{"clients-full-keep.json", "clients-full-gone.json", "clients-profile-0.json", "clients-profile-1.json", "dns-keep.json"} {
-		if err := os.WriteFile(filepath.Join(dir, name), []byte(`{}`), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	d.pruneClientClassFiles(map[string][]byte{"clients-full-keep.json": {}, "clients-profile-0.json": {}})
-	for _, name := range []string{"clients-full-gone.json", "clients-profile-1.json"} {
-		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
-			t.Errorf("unreferenced class file %q not pruned: %v", name, err)
-		}
-	}
-	for _, name := range []string{"clients-full-keep.json", "clients-profile-0.json", "dns-keep.json"} {
-		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
-			t.Errorf("file %q should be preserved: %v", name, err)
 		}
 	}
 }

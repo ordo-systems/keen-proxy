@@ -39,10 +39,11 @@ const (
 // directory's inode does not change on commit, and readers never create files.
 // Configurations sharing a directory also share its lock, not its object names.
 type store struct {
-	dir     *os.File
-	objects *os.File
-	name    string
-	fault   func(string) error // transaction boundaries for fault injection
+	dir         *os.File
+	objects     *os.File
+	name        string
+	unpublished []string           // immutable objects created by the current write
+	fault       func(string) error // transaction boundaries for fault injection
 }
 
 func openStore(path string, lock int) (*store, error) {
@@ -265,7 +266,30 @@ func (s *store) putObject(name string, raw []byte) error {
 	if err := unix.Linkat(fd, tmp, fd, name, 0); err != nil {
 		return &os.PathError{Op: "publish managed object", Path: filepath.Join(s.objects.Name(), name), Err: err}
 	}
+	s.unpublished = append(s.unpublished, name)
 	return nil
+}
+
+// A failed write can supply a missing dependency of the unchanged root.
+// Retain such objects even when this attempt first published them.
+func (s *store) discardUnpublished(old *manifest) {
+	if len(s.unpublished) == 0 {
+		return
+	}
+	var previousRules string
+	knownRules := true
+	if old.Previous != "" {
+		prev, err := s.readSnapshot(old.Previous)
+		previousRules, knownRules = prev.Rules, err == nil
+	}
+	for _, name := range s.unpublished {
+		if old.Rules != "" && (!unreachable(name, old, previousRules) ||
+			!knownRules && strings.HasPrefix(name, rulesPrefix)) {
+			continue
+		}
+		s.unlinkObject(name)
+	}
+	s.unpublished = nil
 }
 
 func (s *store) unlinkObject(name string) {

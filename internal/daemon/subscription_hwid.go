@@ -14,8 +14,9 @@ import (
 
 const installationSecretSize = 32
 
-// FetchSubscription shares the router's feed policy between preview and refresh.
-func (d *Daemon) FetchSubscription(ctx context.Context, url string, sendHWID bool) ([]byte, *subscription.Userinfo, error) {
+// FetchSubscription downloads with the caller's destination policy and, when
+// opted in, the installation's provider-specific identity.
+func (d *Daemon) FetchSubscription(ctx context.Context, url string, sendHWID bool, policy subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error) {
 	var secret string
 	if sendHWID {
 		var err error
@@ -24,7 +25,7 @@ func (d *Daemon) FetchSubscription(ctx context.Context, url string, sendHWID boo
 			return nil, nil, err
 		}
 	}
-	return subscription.Fetch(ctx, url, secret)
+	return subscription.Fetch(ctx, url, secret, policy)
 }
 
 // loadInstallationSecret only publishes a secret once it is durable. A malformed

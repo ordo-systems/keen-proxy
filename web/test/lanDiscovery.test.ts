@@ -204,6 +204,19 @@ test('VPN creation shows only candidates, while edit retains a legacy or missing
   assert.deepEqual(routerVPNOptions(inventory.filter(device => device.role !== 'vpn-candidate')), [])
 })
 
+test('advanced VPN creation offers every discovered interface but never accepts a missing one', () => {
+  const lan = { interface: 'br0', wan: 'eth3', additional_interfaces: ['br-guest'] }
+  assert.deepEqual(routerVPNOptions(inventory, undefined, lan, true).map(option => option.value), [
+    'br0', 'br-guest', 'br-empty', 'eth3', 'nwg0', 'wg0', 'wg-unknown', 'br-work',
+  ])
+  for (const { name } of inventory) {
+    assert.equal(canUseRouterVPN(inventory, name, undefined, lan, true), true)
+  }
+  assert.equal(canUseRouterVPN(inventory, 'wg-unknown', undefined, lan), false)
+  assert.equal(canUseRouterVPN(inventory, 'missing0', undefined, lan, true), false)
+  assert.equal(canUseRouterVPN(null, 'wg-unknown', undefined, lan, true), false)
+})
+
 test('reload or failed inventory invalidates candidate selections but not the original edit binding', () => {
   assert.equal(canUseRouterVPN(inventory, 'wg0'), true)
   for (const snapshot of [null, [], [{ name: 'wg0', role: 'vpn-server', up: true } satisfies RouterInterface]]) {

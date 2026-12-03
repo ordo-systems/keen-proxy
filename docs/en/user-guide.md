@@ -35,6 +35,8 @@ Open **Connections**. Select a profile to inspect its settings and status. Choos
 
 Choose **VPN on the router** to use a tunnel already configured on the router. The picker offers recognized VPN candidates, not LAN bridges, uplinks, known VPN servers, or interfaces selected for ingress. Some firmware does not report the tunnel's role, so a listed interface is not proof of a working VPN client. KeenProxy uses its kernel name and shows the firmware description when it can match it unambiguously. It does not configure or start the tunnel; apply the profile and test it in **Diagnostics**. When editing, you can keep an existing binding even if the interface is no longer listed.
 
+If your interface is missing, enable **Advanced mode** in the wizard to show all interfaces found on the router, including LAN and WAN. Choose only the interface you intend to send traffic through; appearing in the list does not mean it is a usable exit.
+
 **Version:** The router-interface wizard is available since `v0.11.0`.
 
 Profiles created with **VPN on the router** can route client traffic but are not DNS tunnels. DNS eligibility for other profiles depends on their outbound type and fallback chain, not on whether they bind an interface. See [DNS routing](routing.md#dns).

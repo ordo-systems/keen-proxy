@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run only in the privileged, network-disabled container from make integration-adguard.
+# Run in the disposable integration-adguard or integration-entware container.
 set -eu
 umask 077
 work=$(mktemp -d)
@@ -9,6 +9,13 @@ rule='||policy.test^$client=192.168.77.10'
 answer=203.0.113.9
 egress_ip=198.51.100.1
 remote_ip=203.0.113.53
+platform=${1:-linux}
+case "$platform" in
+	linux) ;;
+	entware) iptables=/opt/sbin/iptables ;;
+	*) echo "Unknown AdGuard fixture platform: $platform" >&2; exit 2 ;;
+esac
+service_script=/opt/etc/init.d/S99keenproxy
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 show_logs_on_failure() {
@@ -74,7 +81,14 @@ ip route add "$remote_ip/32" via 198.51.100.2 dev veth-agh src "$egress_ip"
 	openssl x509 -req -in "$work/adguard.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key" \
 		-CAcreateserial -days 1 -extfile "$work/adguard.ext" -out "$work/adguard.crt"
 } >"$work/openssl.log" 2>&1
-export SSL_CERT_FILE="$work/ca.crt"
+if [ "$platform" = entware ]; then
+	# Only the service controller should select the Entware trust store.
+	unset SSL_CERT_FILE
+	mkdir -p /opt/etc/ssl/certs
+	cp "$work/ca.crt" /opt/etc/ssl/certs/ca-certificates.crt
+else
+	export SSL_CERT_FILE="$work/ca.crt"
+fi
 
 # Keep the synthetic authority reachable as a fallback canary after AGH stops.
 dnsmasq -k --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces \
@@ -82,7 +96,7 @@ dnsmasq -k --conf-file=/dev/null --no-resolv --no-hosts --bind-interfaces \
 	--log-queries --log-facility=- >"$work/dnsmasq.log" 2>&1 &
 
 query_log() {
-	curl -fsS --noproxy '*' --max-time 2 --cacert "$SSL_CERT_FILE" \
+	curl -fsS --noproxy '*' --max-time 2 --cacert "$work/ca.crt" \
 		--resolve "adguard.test:8443:$1" https://adguard.test:8443/control/querylog
 }
 
@@ -156,11 +170,36 @@ YAML
 		if [ "$mode" = on ]; then
 			printf '  client_ip_upstream: "%s"\n' "$upstream" >>"$work/keenproxy.yaml"
 		fi
-		/work/keenproxy -config "$work/keenproxy.yaml" -rule-sets "$work/rule-sets" \
-			-iptables "$iptables" -iptables-restore /usr/sbin/iptables-legacy-restore \
-			>"$work/keenproxy-$topology-$mode.log" 2>&1 &
-		keenproxy_pid=$!
-		wait_for "KeenProxy ($topology/$mode)" "$keenproxy_pid" "$iptables" -w -t nat -C PREROUTING -j KEENPROXY_DNS
+		if [ "$platform" = entware ]; then
+			if [ "$mode" = off ]; then
+				cp "$work/keenproxy.yaml" /opt/etc/keenproxy/config.yaml
+				/opt/bin/sh "$service_script" start
+				grep -Eq '^active [0-9]+$' /var/run/keenproxy/startup-state
+				IFS= read -r token <"$work/keenproxy.token"
+			else
+				config_url=http://127.0.0.1:8086/api/config
+				curl -fsS --max-time 10 -H "Authorization: Bearer $token" "$config_url" >"$work/current.json"
+				python3 - "$work/current.json" "$upstream" >"$work/draft.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as config:
+    draft = json.load(config)
+draft["dns"]["client_ip_upstream"] = sys.argv[2]
+json.dump(draft, sys.stdout)
+PY
+				curl -fsS --max-time 15 -X PUT -H "Authorization: Bearer $token" \
+					-H 'Content-Type: application/json' --data-binary @"$work/draft.json" \
+					"$config_url" >"$work/applied.json"
+			fi
+			/opt/bin/sh "$service_script" status
+		else
+			/work/keenproxy -config "$work/keenproxy.yaml" -rule-sets "$work/rule-sets" \
+				-iptables "$iptables" -iptables-restore /usr/sbin/iptables-legacy-restore \
+				>"$work/keenproxy-$topology-$mode.log" 2>&1 &
+			keenproxy_pid=$!
+			wait_for "KeenProxy ($topology/$mode)" "$keenproxy_pid" "$iptables" -w -t nat -C PREROUTING -j KEENPROXY_DNS
+		fi
 
 		for transport in udp tcp; do
 			q="$mode-$transport.policy.test"
@@ -172,7 +211,7 @@ YAML
 				expect_dns 10 "$transport" "$q" NOERROR "$answer" +subnet=192.168.77.11/32
 			fi
 		done
-		if [ "$mode" = off ]; then
+		if [ "$mode" = off ] && [ "$platform" = linux ]; then
 			kill "$keenproxy_pid"
 			wait "$keenproxy_pid"
 		fi
@@ -211,9 +250,17 @@ PY
 		fail 'the fallback resolver received a query after AdGuard Home stopped'
 	fi
 	echo "ok   $topology: DoH outage returns SERVFAIL over UDP and TCP without contacting the live fallback resolver"
-	kill "$keenproxy_pid"
-	wait "$keenproxy_pid"
+	if [ "$platform" = entware ]; then
+		/opt/bin/sh "$service_script" stop
+	else
+		kill "$keenproxy_pid"
+		wait "$keenproxy_pid"
+	fi
 }
 
-run_topology loopback 127.0.0.1 127.0.0.1
-run_topology remote "$remote_ip" "$egress_ip" ip netns exec adguard
+if [ "$platform" = entware ]; then
+	run_topology entware "$remote_ip" "$egress_ip" ip netns exec adguard
+else
+	run_topology loopback 127.0.0.1 127.0.0.1
+	run_topology remote "$remote_ip" "$egress_ip" ip netns exec adguard
+fi

@@ -849,11 +849,11 @@ def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=t
         try:
             state = read()
         except Exception as exc:
-            report["error"] = str(exc)
+            report["error"], report["ended_by"] = str(exc), "observation_error"
             break
         verified = state.get("verified")
         if type(verified) is not list or len(verified) != len(before["verified"]):
-            report["error"] = "invalid traffic publication"
+            report["error"], report["ended_by"] = "invalid traffic publication", "observation_error"
             break
         # A frozen publication says nothing about the stream. Report it as an
         # observation failure, not as a stream that stayed flat.
@@ -861,26 +861,54 @@ def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=t
         if type(seq) is int and (type(last_seq) is not int or seq > last_seq):
             last_seq, advanced_at = seq, now
         elif now - advanced_at > FRESH_SECONDS:
-            report["error"] = "traffic publication stopped advancing"
+            report["error"], report["ended_by"] = "traffic publication stopped advancing", "observation_error"
             break
         report["stalled_delta"] = verified[index] - report["stalled_verified"]
         report["others_delta"] = sum(value for position, value in enumerate(verified) if position != index) - others
         report["errors"] = state.get("errors")
         if report["stalled_delta"] > 0:
-            report["recovered"] = True
+            report["recovered"], report["ended_by"] = True, "recovered"
             break
-        if state.get("errors") or not state.get("live") or elapsed >= seconds:
+        if state.get("errors"):
+            report["ended_by"] = "client_error"
+            break
+        if not state.get("live"):
+            report["ended_by"] = "client_stopped"
+            break
+        if elapsed >= seconds:
+            report["ended_by"] = "deadline"
             break
         sleep(interval)
-    report["watched_seconds"] = monotonic() - started
+    report["ended_at"] = monotonic()
+    report["watched_seconds"] = report["ended_at"] - started
     return report
 
 
-def dump_goroutines(fixture, labels=("keenproxy", "sbserver"), timeout=KILL_TIMEOUT):
+def mark_interruption(recovery, echo):
+    """Tie an echo timeout to the watch outcome only when it can explain it.
+
+    The echo log covers every connection. A timeout is reported as the cause
+    only when the watch was cut short by a client error or exit after it;
+    otherwise it stays an observation without a causal claim.
+    """
+    ended_at = recovery.get("ended_at")
+    timeouts = [event for event in echo.get("timeouts") or []
+                if ended_at is not None and event["at"] <= ended_at]
+    if not timeouts:
+        return
+    if recovery.get("ended_by") in ("client_error", "client_stopped"):
+        recovery["interrupted"] = "echo server closed a blocked connection before the client failed"
+        recovery["interrupted_at"] = timeouts[0]["at"]
+    else:
+        recovery["echo_timeouts_observed"] = len(timeouts)
+
+
+def dump_goroutines(fixture, labels=("keenproxy", "sbserver"), timeout=KILL_TIMEOUT, sent=None):
     """SIGQUIT makes the Go runtime write every goroutine stack to the owned log.
 
     Run only after a stall is captured: it ends both processes, so it must
-    follow the live socket and recovery evidence.
+    follow the live socket and recovery evidence. `sent` receives the
+    monotonic time of each delivered signal.
     """
     report = {}
     processes = dict(getattr(fixture, "processes", []))
@@ -891,6 +919,8 @@ def dump_goroutines(fixture, labels=("keenproxy", "sbserver"), timeout=KILL_TIME
             continue
         try:
             process.send_signal(signal.SIGQUIT)
+            if sent is not None:
+                sent.append(time.monotonic())
             process.wait(timeout=timeout)
             report[label] = "dumped to " + label + ".log, status " + str(process.returncode)
         except Exception as exc:
@@ -913,14 +943,8 @@ def capture_live_stall(fixture, stall, run_state=None):
             capture["recovery"] = {"error": "stress client is not running"}
         else:
             capture["recovery"] = watch_recovery(lambda: read_state(client[1]), stall.index, stall.publication)
-        recovery = capture["recovery"]
-        echo = echo_interruptions(fixture, time.monotonic())
-        capture["echo"] = echo
-        if echo.get("timeouts"):
-            # The fixture cut the observation short; the stream could not have
-            # recovered after this point regardless of the tunnel.
-            recovery["interrupted"] = "echo server closed a blocked connection"
-            recovery["interrupted_at"] = echo["timeouts"][0]["at"]
+        capture["echo"] = echo_interruptions(fixture, time.monotonic())
+        mark_interruption(capture["recovery"], capture["echo"])
         capture["tcp_after_watch"] = tcp_snapshots(fixture)
         try:
             # Query the endpoint directly: fixture.stats() rejects the run when
@@ -932,13 +956,19 @@ def capture_live_stall(fixture, stall, run_state=None):
         # interfaces, so keep their drop and error counters first.
         capture["udp"] = udp_snapshots(fixture)
         capture["links"] = link_snapshots(fixture)
-        capture["client_before_signal"] = client_snapshot(run_state)
-        # Client errors after this point may be caused by the goroutine dump.
+        client_before = client_snapshot(run_state)
+        capture["client_before_signal"] = client_before
         capture["diagnostic_shutdown_at"] = time.monotonic()
-        if run_state is not None:
-            run_state["diagnostic_shutdown_at"] = capture["diagnostic_shutdown_at"]
         scenario.save_json(path, capture)
-        capture["goroutines"] = dump_goroutines(fixture)
+        sent = []
+        capture["goroutines"] = dump_goroutines(fixture, sent=sent)
+        if sent:
+            capture["diagnostic_signal_at"] = sent[0]
+            # Only a client that was still healthy before the first delivered
+            # signal can have a later error caused by the dump.
+            healthy = client_before["running"] and not (client_before.get("publication") or {}).get("errors")
+            if healthy and run_state is not None:
+                run_state["diagnostic_signal_at"] = sent[0]
     scenario.save_json(path, capture)
 
 
@@ -1018,7 +1048,7 @@ def guarded(directory, output, cleanup, fixture, run_state, body):
         # Stop before the post-mortem snapshot and other expensive diagnostics.
         # A failed stop retains ownership so cleanup can retry.
         stop_error = attempt(lambda: release_client(fixture, run_state), result, "stop_error")
-        if stop_error is not None and "diagnostic_shutdown_at" in run_state:
+        if stop_error is not None and "diagnostic_signal_at" in run_state:
             # SIGQUIT ended the tunnel while the client still ran; this stop
             # error can come from the diagnostics, not from the original stall.
             result["stop_after_diagnostic_shutdown"] = True

@@ -940,37 +940,69 @@ class StressTests(unittest.TestCase):
             stress.capture_live_stall(fixture, stall, {"client": (Proc(code=1), state_path, directory / "stop")})
             capture = json.loads((directory / "live-stall.json").read_text())
             recovery = capture["recovery"]
-            self.assertEqual(recovery["interrupted"], "echo server closed a blocked connection")
+            self.assertEqual(recovery["ended_by"], "client_error")
+            self.assertEqual(recovery["interrupted"], "echo server closed a blocked connection before the client failed")
             self.assertEqual(recovery["interrupted_at"], closed)
             self.assertEqual(recovery["errors"], final["errors"])
             self.assertEqual(capture["echo"]["timeouts"], [{"at": closed, "peer_port": 50000}])
             self.assertFalse(capture["client_before_signal"]["running"])
             self.assertEqual(capture["client_before_signal"]["returncode"], 1)
 
-    def test_stop_error_after_the_goroutine_dump_is_marked(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            directory = Path(tmp)
-            output = directory / "result.json"
-            client = Proc(steps=[1])
-            fixture = type("F", (), {
-                "directory": directory, "client": "client", "router": "router", "wan": "wan",
-                "processes": [("stress", client)], "stats_samples": [],
-                "execute": lambda self, namespace, *args, timeout: "",
-                "api": lambda self, path: {}, "failure_snapshot": lambda self: None,
-            })()
-            run_state = {"client": (client, directory / "state.json", directory / "stop")}
-
-            def stall(_result):
-                raise stress.StreamStalled(3, live_state(10.0), 10.0)
-
-            with self.assertRaisesRegex(stress.StressError, "stream 3 is not progressing"):
-                stress.guarded(directory, output, scenario.Cleanup(), fixture, run_state, stall)
-            report = json.loads(output.read_text())
-            self.assertEqual(report["error"], "stream 3 is not progressing")
-            self.assertEqual(report["stop_error"], "stress client failed: 1")
-            self.assertTrue(report["stop_after_diagnostic_shutdown"])
+            # Another connection timed out, but the stalled stream resumed:
+            # keep the event without claiming that it cut the watch short.
+            resumed = live_state(10.3, verified=2048, seq=2)
+            scenario.save_json(state_path, resumed)
+            stress.capture_live_stall(fixture, stall, {"client": (Proc(), state_path, directory / "stop")})
             capture = json.loads((directory / "live-stall.json").read_text())
-            self.assertTrue(capture["client_before_signal"]["running"])
+            recovery = capture["recovery"]
+            self.assertTrue(recovery["recovered"])
+            self.assertEqual(recovery["ended_by"], "recovered")
+            self.assertNotIn("interrupted", recovery)
+            self.assertEqual(recovery["echo_timeouts_observed"], 1)
+            self.assertEqual(capture["echo"]["timeouts"], [{"at": closed, "peer_port": 50000}])
+
+    def test_stop_error_is_marked_only_after_a_delivered_dump_signal(self):
+        class Go(Proc):
+            def send_signal(self, _number):
+                self.returncode = 2
+
+        def run(go_processes, client_errors=None):
+            with tempfile.TemporaryDirectory() as tmp:
+                directory = Path(tmp)
+                output = directory / "result.json"
+                client = Proc(steps=[1])
+                if client_errors is not None:
+                    scenario.save_json(directory / "state.json", dict(live_state(10.0), errors=client_errors))
+                fixture = type("F", (), {
+                    "directory": directory, "client": "client", "router": "router", "wan": "wan",
+                    "processes": [("stress", client)] + go_processes, "stats_samples": [],
+                    "execute": lambda self, namespace, *args, timeout: "",
+                    "api": lambda self, path: {}, "failure_snapshot": lambda self: None,
+                })()
+                run_state = {"client": (client, directory / "state.json", directory / "stop")}
+
+                def stall(_result):
+                    raise stress.StreamStalled(3, live_state(10.0), 10.0)
+
+                with self.assertRaisesRegex(stress.StressError, "stream 3 is not progressing"):
+                    stress.guarded(directory, output, scenario.Cleanup(), fixture, run_state, stall)
+                report = json.loads(output.read_text())
+                self.assertEqual(report["error"], "stream 3 is not progressing")
+                self.assertEqual(report["stop_error"], "stress client failed: 1")
+                return report, json.loads((directory / "live-stall.json").read_text())
+
+        report, capture = run([("keenproxy", Go(pid=45))])
+        self.assertTrue(report["stop_after_diagnostic_shutdown"])
+        self.assertIn("diagnostic_signal_at", capture)
+        self.assertTrue(capture["client_before_signal"]["running"])
+
+        report, capture = run([("keenproxy", Go(pid=45, code=2))])
+        self.assertNotIn("stop_after_diagnostic_shutdown", report)
+        self.assertNotIn("diagnostic_signal_at", capture)
+
+        report, capture = run([("keenproxy", Go(pid=45))], ["stream 3 (port 40003): reset"])
+        self.assertNotIn("stop_after_diagnostic_shutdown", report)
+        self.assertIn("diagnostic_signal_at", capture)
 
     def test_rss_ceiling_takes_precedence_over_live_stall_diagnostics(self):
         state = live_state(10.0)

@@ -280,7 +280,8 @@ class ScenarioTests(unittest.TestCase):
             before = time.monotonic()
             deadline = before + 5
             state = {}
-            while time.monotonic() < deadline and not state.get("timeout_count"):
+            # The event and the connection release are published separately.
+            while time.monotonic() < deadline and not (state.get("timeout_count") and state.get("tcp_connections") == 0):
                 time.sleep(0.05)
                 try:
                     state = json.loads(active.read_text())

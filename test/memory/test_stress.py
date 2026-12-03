@@ -65,6 +65,22 @@ class Proc:
         self.returncode = -9
 
 
+class GoProc(Proc):
+    """Go process fake: on signal, writes `header` to its log and exits 2."""
+
+    def __init__(self, pid, log, on_signal=None, header=b"SIGQUIT: quit\nPC=0x0 m=0 sigcode=0\n", code=None):
+        super().__init__(pid=pid, code=code)
+        self.log, self.on_signal, self.header, self.signals = log, on_signal, header, []
+
+    def send_signal(self, number):
+        self.signals.append(number)
+        with open(self.log, "ab") as stream:
+            stream.write(self.header)
+        if self.on_signal is not None:
+            self.on_signal()
+        self.returncode = 2
+
+
 class Echo:
     def __init__(self, limit=3, corrupt=False):
         self.limit = limit
@@ -533,19 +549,26 @@ class StressTests(unittest.TestCase):
         self.assertEqual(report["watched_seconds"], 0)
 
     def test_goroutine_dump_signals_only_live_owned_go_processes(self):
-        signals = []
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            (directory / "keenproxy.log").write_bytes(b"SIGQUIT: quit\n")  # an earlier dump does not count
+            daemon = GoProc(1, directory / "keenproxy.log")
+            server = GoProc(2, directory / "sbserver.log", code=0)
+            client = GoProc(3, directory / "stress.log")
+            fixture = type("F", (), {"directory": directory,
+                                     "processes": [("keenproxy", daemon), ("sbserver", server), ("stress", client)]})()
+            sent = []
+            report = stress.dump_goroutines(fixture, sent=sent)
+            self.assertEqual((daemon.signals, server.signals, client.signals), ([stress.signal.SIGQUIT], [], []))
+            self.assertEqual(report["keenproxy"], "dumped to keenproxy.log, status 2")
+            self.assertEqual(report["sbserver"], "not running")
+            self.assertEqual(len(sent), 1)
 
-        class Signalled(Proc):
-            def send_signal(self, number):
-                signals.append((self.pid, number))
-                self.returncode = 2
-
-        daemon, server = Signalled(pid=1), Signalled(pid=2, code=0)
-        fixture = type("F", (), {"processes": [("keenproxy", daemon), ("sbserver", server), ("stress", Signalled(pid=3))]})()
-        report = stress.dump_goroutines(fixture)
-        self.assertEqual(signals, [(1, stress.signal.SIGQUIT)])
-        self.assertEqual(report["keenproxy"], "dumped to keenproxy.log, status 2")
-        self.assertEqual(report["sbserver"], "not running")
+            silent = GoProc(4, directory / "keenproxy.log", header=b"")
+            fixture.processes = [("keenproxy", silent)]
+            report = stress.dump_goroutines(fixture, labels=("keenproxy",), sent=sent)
+            self.assertEqual(report["keenproxy"], "exited without a SIGQUIT dump, status 2")
+            self.assertEqual(len(sent), 1)
 
     def test_same_pid_and_reaped_child_are_required(self):
         live = Proc(pid=7)
@@ -819,14 +842,7 @@ class StressTests(unittest.TestCase):
             state["local_ports"] = list(range(40000, 40032))
             calls = []
 
-            signals = []
-
-            class Daemon(Proc):
-                def send_signal(self, number):
-                    signals.append(number)
-                    self.returncode = 2
-
-            daemon, server = Daemon(pid=45), Daemon(pid=46)
+            daemon, server = GoProc(45, directory / "keenproxy.log"), GoProc(46, directory / "sbserver.log")
             udp_row = "  1: 00000000:1EDE 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 1 2 0 17"
             link_row = "5: memwg1: <POINTOPOINT,UP> mtu 1400\n    RX:  bytes packets errors dropped\n    9000 90 0 23"
 
@@ -870,7 +886,7 @@ class StressTests(unittest.TestCase):
                    for name in ("router", "wan") for table in ("udp", "udp6")]
             links = [(name, None, False, ("ip", "-s", "link", "show"), 0.5) for name in ("router", "wan")]
             self.assertEqual(calls, ss * 2 + udp + links)
-            self.assertEqual(signals, [stress.signal.SIGQUIT] * 2)
+            self.assertEqual(daemon.signals + server.signals, [stress.signal.SIGQUIT] * 2)
             self.assertTrue(capture["links"]["wan"]["output"].endswith(" 23"))
             self.assertTrue(capture["client_before_signal"]["running"])
             self.assertIn("diagnostic_shutdown_at", capture)
@@ -964,25 +980,23 @@ class StressTests(unittest.TestCase):
             self.assertEqual(recovery["echo_timeouts_observed"], 1)
             self.assertEqual(capture["echo"]["timeouts"], [{"at": closed, "peer_port": 50000}])
 
-    def test_stop_error_is_marked_only_after_a_delivered_dump_signal(self):
-        class Go(Proc):
-            def send_signal(self, _number):
-                self.returncode = 2
-
-        def run(go_processes, client_errors=()):
+    def test_stop_error_is_marked_only_after_a_confirmed_dump(self):
+        def run(go, publish=None):
+            """`go` builds the Go fakes for a directory; `publish` writes the client state."""
             with tempfile.TemporaryDirectory() as tmp:
                 directory = Path(tmp)
                 output = directory / "result.json"
+                state_path = directory / "state.json"
                 client = Proc(steps=[1])
-                if client_errors is not None:
-                    scenario.save_json(directory / "state.json", dict(live_state(10.0), live=0, errors=list(client_errors)))
+                if publish is not None:
+                    publish(state_path)
                 fixture = type("F", (), {
                     "directory": directory, "client": "client", "router": "router", "wan": "wan",
-                    "processes": [("stress", client)] + go_processes, "stats_samples": [],
+                    "processes": [("stress", client)] + go(directory, state_path), "stats_samples": [],
                     "execute": lambda self, namespace, *args, timeout: "",
                     "api": lambda self, path: {}, "failure_snapshot": lambda self: None,
                 })()
-                run_state = {"client": (client, directory / "state.json", directory / "stop")}
+                run_state = {"client": (client, state_path, directory / "stop")}
 
                 def stall(_result):
                     raise stress.StreamStalled(3, live_state(10.0), 10.0)
@@ -994,33 +1008,62 @@ class StressTests(unittest.TestCase):
                 self.assertEqual(report["stop_error"], "stress client failed: 1")
                 return report, json.loads((directory / "live-stall.json").read_text())
 
-        class ExitedBeforeSend(Proc):
-            def send_signal(self, _number):
-                pass  # Popen.send_signal is silent when the target already exited.
+        def final(state_path, errors):
+            scenario.save_json(state_path, dict(live_state(10.0), live=0, errors=errors,
+                                                published_at=stress.time.monotonic()))
 
-        report, capture = run([("keenproxy", Go(pid=45))])
+        reset = ["stream 3 (port 40003): reset"]
+        healthy = lambda path: final(path, [])
+
+        def dump_resets_client(directory, state_path):
+            return [("keenproxy", GoProc(45, directory / "keenproxy.log", lambda: final(state_path, reset)))]
+
+        # The dump ends the tunnel and the client publishes a reset afterwards.
+        report, capture = run(dump_resets_client, healthy)
         self.assertTrue(report["stop_after_diagnostic_shutdown"])
         self.assertIn("diagnostic_signal_at", capture)
-        self.assertTrue(capture["client_before_signal"]["running"])
 
-        report, capture = run([("keenproxy", ExitedBeforeSend(pid=45)), ("sbserver", ExitedBeforeSend(pid=46))])
+        # The reset was published during the pre-signal save, before the dump.
+        report, capture = run(lambda d, _s: [("keenproxy", GoProc(45, d / "keenproxy.log"))],
+                              lambda path: final(path, reset))
+        self.assertNotIn("stop_after_diagnostic_shutdown", report)
+        self.assertIn("diagnostic_signal_at", capture)
+
+        # Exit 2 from a panic, with no SIGQUIT header, is not a dump.
+        def panicked(directory, _state_path):
+            return [(label, GoProc(pid, directory / (label + ".log"), header=b"panic: boom\n"))
+                    for label, pid in (("keenproxy", 45), ("sbserver", 46))]
+        report, capture = run(panicked, healthy)
         self.assertNotIn("stop_after_diagnostic_shutdown", report)
         self.assertNotIn("diagnostic_signal_at", capture)
-        self.assertEqual(capture["goroutines"], {"keenproxy": "exited without the dump, status 0",
-                                                 "sbserver": "exited without the dump, status 0"})
+        self.assertEqual(capture["goroutines"], {"keenproxy": "exited without a SIGQUIT dump, status 2",
+                                                 "sbserver": "exited without a SIGQUIT dump, status 2"})
 
-        report, capture = run([("keenproxy", Go(pid=45))], None)
+        # An unreadable client publication leaves the order unknown.
+        report, capture = run(lambda d, _s: [("keenproxy", GoProc(45, d / "keenproxy.log"))])
         self.assertNotIn("stop_after_diagnostic_shutdown", report)
         self.assertIn("diagnostic_signal_at", capture)
         self.assertIn("publication_error", capture["client_before_signal"])
 
-        report, capture = run([("keenproxy", Go(pid=45, code=2))])
+        # No live Go process: no signal at all.
+        report, capture = run(lambda d, _s: [("keenproxy", GoProc(45, d / "keenproxy.log", code=2))], healthy)
         self.assertNotIn("stop_after_diagnostic_shutdown", report)
         self.assertNotIn("diagnostic_signal_at", capture)
 
-        report, capture = run([("keenproxy", Go(pid=45))], ["stream 3 (port 40003): reset"])
-        self.assertNotIn("stop_after_diagnostic_shutdown", report)
-        self.assertIn("diagnostic_signal_at", capture)
+    def test_echo_list_and_count_share_the_watch_cutoff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            scenario.save_json(directory / "server-active.json", {
+                "tcp_connections": 30, "timeout_count": 2,
+                "timeouts": [{"at": 99.0, "peer_port": 50000}, {"at": 101.0, "peer_port": 50001}],
+            })
+            fixture = type("F", (), {"directory": directory})()
+            recovery = {"ended_by": "deadline", "ended_at": 100.0}
+            echo = stress.echo_timeouts(fixture, recovery, monotonic=lambda: 102.0)
+            self.assertEqual(echo["timeouts"], [{"at": 99.0, "peer_port": 50000}])
+            self.assertEqual(echo["timeout_count"], 2)
+            self.assertEqual(recovery["echo_timeouts_observed"], 1)
+            self.assertEqual(recovery["ended_by"], "deadline")
 
     def test_rss_ceiling_takes_precedence_over_live_stall_diagnostics(self):
         state = live_state(10.0)

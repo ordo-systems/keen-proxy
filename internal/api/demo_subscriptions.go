@@ -12,6 +12,14 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
 
+// FetchSubscription preserves ordinary previews but the demo has no installation identity.
+func (d *Demo) FetchSubscription(ctx context.Context, url string, sendHWID bool) ([]byte, *subscription.Userinfo, error) {
+	if sendHWID {
+		return nil, nil, fmt.Errorf("subscription HWID requires the router backend")
+	}
+	return subscription.Fetch(ctx, url, "")
+}
+
 // RefreshSubscription simulates a feed refresh without network access.
 func (d *Demo) RefreshSubscription(_ context.Context, id string) error {
 	d.mu.Lock()

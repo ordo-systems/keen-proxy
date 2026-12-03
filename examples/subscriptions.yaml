@@ -7,6 +7,8 @@ subscriptions:
   - id: provider
     name: My VPN provider
     url: "https://provider.example/sub/REPLACE_WITH_TOKEN"
+    # Enable only if the provider requires the installation ID header.
+    send_hwid: false
     # auto: the member with the best probe latency carries new connections.
     # manual: only the selected member is used.
     mode: auto

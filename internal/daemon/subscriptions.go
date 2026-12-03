@@ -217,10 +217,10 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 		return fmt.Errorf("subscription %q is already refreshing", id)
 	}
 	st.fetching = true
-	url := sub.URL
+	url, sendHWID := sub.URL, sub.SendHWID
 	d.mu.Unlock()
 
-	body, userinfo, err := subscription.Fetch(ctx, url)
+	body, userinfo, err := d.FetchSubscription(ctx, url, sendHWID)
 	var servers []subscription.Server
 	if err == nil {
 		servers, err = subscription.Parse(body)
@@ -756,7 +756,7 @@ func (d *Daemon) syncSubscriptionSourcesLocked(prev, next *model.Config) {
 	}
 	for id := range d.subs {
 		old, s := prev.SubscriptionByID(id), next.SubscriptionByID(id)
-		if old == nil || s == nil || old.URL != s.URL || old.Disabled != s.Disabled {
+		if old == nil || s == nil || old.URL != s.URL || old.Disabled != s.Disabled || old.SendHWID != s.SendHWID {
 			delete(d.subs, id)
 		}
 	}

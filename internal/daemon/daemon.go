@@ -177,6 +177,10 @@ type Daemon struct {
 	subChains []compile.SubscriptionChain
 	subs      map[string]*subState
 	subWake   chan struct{}
+
+	// Loaded once from private persistent storage on the first opted-in fetch.
+	installationSecretMu sync.Mutex
+	installationSecret   string
 }
 
 // New creates a daemon with default paths and in-memory journals when omitted.

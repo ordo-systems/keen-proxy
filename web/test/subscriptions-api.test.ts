@@ -9,9 +9,11 @@ test('subscription commands post JSON to the guarded endpoints', async (t) => {
     calls.push({ url, method: init.method, contentType: headers['Content-Type'], body: init.body && JSON.parse(String(init.body)) })
     return Response.json({ ok: true })
   })
+  await api.subscriptionPreview('https://feed.example/sub', true)
   await api.subscriptionRefresh('feed')
   await api.subscriptionApply('feed', 'config-1', 'pending-1')
   assert.deepEqual(calls, [
+    { url: '/api/subscriptions/preview', method: 'POST', contentType: 'application/json', body: { url: 'https://feed.example/sub', send_hwid: true } },
     // Refresh never bypasses the idle gate; only the revision-checked override does.
     { url: '/api/subscriptions/refresh', method: 'POST', contentType: 'application/json', body: { id: 'feed' } },
     // The override applies exactly the configuration and pending update the operator confirmed.

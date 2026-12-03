@@ -20,19 +20,23 @@ import (
 // another host through Referer, and the chain stays bounded.
 func TestFetchRedirectStripsReferer(t *testing.T) {
 	var sawReferer string
+	var sawHWID string
+	var initialHWID string
 	var hops int
 	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/sub" {
 			hops++
+			initialHWID = r.Header.Get("X-Hwid")
 			http.Redirect(w, r, "/feed", http.StatusFound)
 			return
 		}
 		sawReferer = r.Header.Get("Referer")
+		sawHWID = r.Header.Get("X-Hwid")
 		w.Write([]byte(vlessLink))
 	}))
 	defer feed.Close()
 
-	body, _, err := Fetch(context.Background(), feed.URL+"/sub?token=secret")
+	body, _, err := Fetch(context.Background(), feed.URL+"/sub?token=secret", "test-device")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,6 +45,9 @@ func TestFetchRedirectStripsReferer(t *testing.T) {
 	}
 	if hops != 1 {
 		t.Fatalf("redirect not followed once: %d", hops)
+	}
+	if initialHWID == "" || sawHWID != initialHWID {
+		t.Error("same-origin redirect did not retain the original installation ID")
 	}
 	if sawReferer != "" {
 		t.Errorf("Referer leaked the feed URL to the redirect target: %q", sawReferer)
@@ -56,7 +63,7 @@ func TestFeedRedirectDoesNotReachAnotherLocalService(t *testing.T) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
 	defer feed.Close()
-	if _, _, err := Fetch(t.Context(), feed.URL); !errors.Is(err, errFeedDestination) {
+	if _, _, err := Fetch(t.Context(), feed.URL, ""); !errors.Is(err, errFeedDestination) {
 		t.Fatalf("redirect to a different local service was not denied: %v", err)
 	}
 }
@@ -88,11 +95,63 @@ func TestFeedRedirectNeverRestoresOriginalCredentialsAtAnotherOrigin(t *testing.
 	secondHop := httptest.NewRequest(http.MethodGet, "https://test:secret@cdn.example.org/list", nil)
 	secondHop.Header.Set("Authorization", "Bearer test-token")
 	secondHop.Header.Set("Cookie", "session=test-token")
+	secondHop.Header.Set("X-Hwid", "test-device")
 	if err := checkFeedRedirect(secondHop, []*http.Request{original, firstHop}); err != nil {
 		t.Fatal(err)
 	}
-	if secondHop.Header.Get("Authorization") != "" || secondHop.Header.Get("Cookie") != "" || secondHop.URL.User != nil {
+	if secondHop.Header.Get("Authorization") != "" || secondHop.Header.Get("Cookie") != "" || secondHop.Header.Get("X-Hwid") != "" || secondHop.URL.User != nil {
 		t.Fatal("redirect away from the feed origin retained credentials")
+	}
+}
+
+func TestFeedRedirectHWIDOrigin(t *testing.T) {
+	for _, tc := range []struct {
+		source, target, want string
+	}{
+		{"https://feed.example/sub", "https://FEED.example:443/list", "test-device"},
+		{"https://feed.example/sub", "https://feed.example:0443/list", "test-device"},
+		{"https://b\u00fccher.example/sub", "https://xn--bcher-kva.example/list", "test-device"},
+		{"https://feed.example/sub", "https://feed.example:8443/list", ""},
+		{"https://feed.example/sub", "https://cdn.feed.example/list", ""},
+		{"https://\u03c3.example/sub", "https://\u03c2.example/list", ""},
+	} {
+		original := httptest.NewRequest(http.MethodGet, tc.source, nil)
+		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		req.Header.Set("X-Hwid", "test-device")
+		if err := checkFeedRedirect(req, []*http.Request{original}); err != nil {
+			t.Fatal(err)
+		}
+		if got := req.Header.Get("X-Hwid"); got != tc.want {
+			t.Errorf("redirect to %s: HWID = %q, want %q", tc.target, got, tc.want)
+		}
+	}
+}
+
+func TestFeedHWIDUsesOnlyCanonicalOriginAndSecret(t *testing.T) {
+	const secret = "subscription identity test key"
+	first := httptest.NewRequest(http.MethodGet, "https://feed.example/sub?token=first", nil).URL
+	hwid := feedHWID(secret, first)
+	t.Run("same origin", func(t *testing.T) {
+		rotated := httptest.NewRequest(http.MethodGet, "https://FEED.example:0443/other?token=second", nil).URL
+		if feedHWID(secret, rotated) != hwid {
+			t.Fatal("URL changes on the same origin changed HWID")
+		}
+	})
+	t.Run("internationalized host", func(t *testing.T) {
+		unicode := httptest.NewRequest(http.MethodGet, "https://b\u00fccher.example/sub", nil).URL
+		punycode := httptest.NewRequest(http.MethodGet, "https://xn--bcher-kva.example/sub", nil).URL
+		if feedHWID(secret, unicode) != feedHWID(secret, punycode) {
+			t.Fatal("IDNA spelling changed HWID")
+		}
+	})
+	for _, origin := range []string{"http://feed.example", "https://feed.example:8443", "https://other.example"} {
+		dest := httptest.NewRequest(http.MethodGet, origin, nil).URL
+		if feedHWID(secret, dest) == hwid {
+			t.Errorf("different origin %s has the same HWID", origin)
+		}
+	}
+	if feedHWID("other installation", first) == hwid {
+		t.Fatal("different installation has the same HWID")
 	}
 }
 
@@ -108,7 +167,7 @@ func TestFetchRedirectLimit(t *testing.T) {
 		http.Redirect(w, r, server.URL+"/next", http.StatusFound)
 	}))
 	defer server.Close()
-	_, _, err := Fetch(context.Background(), server.URL+"/sub")
+	_, _, err := Fetch(context.Background(), server.URL+"/sub", "")
 	if err == nil {
 		t.Fatal("endless redirect chain accepted")
 	}
@@ -125,7 +184,7 @@ func TestFetchMalformedRedirectErrorIsSafe(t *testing.T) {
 		w.WriteHeader(http.StatusFound)
 	}))
 	defer feed.Close()
-	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret")
+	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret", "")
 	if err == nil {
 		t.Fatal("malformed redirect accepted")
 	}
@@ -144,7 +203,7 @@ func TestFetchHTTPErrorIsSafe(t *testing.T) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer feed.Close()
-	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret")
+	_, _, err := Fetch(context.Background(), feed.URL+"/sub?token=supersecret", "")
 	if err == nil {
 		t.Fatal("HTTP 403 accepted")
 	}
@@ -170,7 +229,7 @@ func TestFetchResponseSizeLimit(t *testing.T) {
 				}
 			}))
 			defer feed.Close()
-			body, _, err := Fetch(t.Context(), feed.URL)
+			body, _, err := Fetch(t.Context(), feed.URL, "")
 			if size <= MaxBodyBytes {
 				if err != nil || len(body) != size {
 					t.Fatalf("got %d bytes, error %v; want %d bytes", len(body), err, size)

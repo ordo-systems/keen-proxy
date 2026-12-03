@@ -21,6 +21,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/stats"
+	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
 
 type fakeDaemon struct {
@@ -33,6 +34,7 @@ type fakeDaemon struct {
 	limits          []int
 	pendingApply    string
 	pendingRevision string
+	feedDaemon      *daemon.Daemon
 }
 
 func (f *fakeDaemon) Journal(k journal.Kind) *journal.Journal { return f.journals[k] }
@@ -58,6 +60,15 @@ func (f *fakeDaemon) Apply(ctx context.Context, c *model.Config) error {
 	return nil
 }
 func (f *fakeDaemon) Status(context.Context) daemon.Status { return daemon.Status{Mode: "redirect"} }
+func (f *fakeDaemon) FetchSubscription(ctx context.Context, url string, sendHWID bool) ([]byte, *subscription.Userinfo, error) {
+	if f.feedDaemon == nil {
+		if sendHWID {
+			return nil, nil, errors.New("test requires a subscription identity store")
+		}
+		return subscription.Fetch(ctx, url, "")
+	}
+	return f.feedDaemon.FetchSubscription(ctx, url, sendHWID)
+}
 func (f *fakeDaemon) RefreshSubscription(_ context.Context, id string) error {
 	if f.cfg.SubscriptionByID(id) == nil {
 		return errors.New("unknown subscription")

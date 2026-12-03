@@ -449,6 +449,7 @@ const en: Messages = {
     auto: 'Automatic · best ping',
     manual: 'Manual',
     autoUpdate: 'Auto-update',
+    sendHWID: 'Send installation ID (HWID)',
     interval: 'Interval, min',
     servers: 'Servers',
     noServers: 'Servers appear after the configuration is applied and the feed downloads for the first time.',

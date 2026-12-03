@@ -29,7 +29,11 @@ type connOut struct {
 }
 
 // connections assigns stable tags and collects server addresses for interception bypass.
-func connections(c *model.Config, validateTransport bool) (connOut, error) {
+func connections(c *model.Config) (connOut, error) {
+	return connectionGraph(c, false)
+}
+
+func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 	out := connOut{hosts: map[string]string{}}
 	var disabled map[string]bool
 	var routerInterfaces map[string]string

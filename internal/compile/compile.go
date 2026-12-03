@@ -103,7 +103,7 @@ type excludedPolicy struct {
 // Compile builds runtime artifacts from a configuration that has passed Validate.
 func Compile(in Input) (Output, error) {
 	c := in.Config
-	conns, err := connections(c, false)
+	conns, err := connections(c)
 	if err != nil {
 		return Output{}, err
 	}

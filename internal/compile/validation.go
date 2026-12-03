@@ -11,7 +11,7 @@ import (
 func ConnectionValidationConfig(cfg *model.Config) ([]byte, error) {
 	// Validate the transport that will run when a router carrier is enabled,
 	// not the block outbound used while the carrier is disabled.
-	profiles, err := connections(cfg, true)
+	profiles, err := connectionGraph(cfg, true)
 	if err != nil {
 		return nil, err
 	}

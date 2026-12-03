@@ -19,7 +19,7 @@ const compileAWGProfile = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAA
 
 func TestAmneziaWGCompilerPreservesConsumerValues(t *testing.T) {
 	c := &model.Config{Connections: []model.Connection{{ID: "awg-stable", Type: model.ConnAmneziaWG, AmneziaWG: compileAWGProfile}}}
-	out, err := connections(c, false)
+	out, err := connections(c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +79,7 @@ func TestTunnelRuntimeLimitsWireGuardReceiveBatch(t *testing.T) {
 
 func TestAmneziaWGCompilerRejectsInvalidProfile(t *testing.T) {
 	for _, profile := range []string{"", strings.Replace(compileAWGProfile, "Jc = 3", "Jc = -1", 1), compileAWGProfile + "[Peer]\n", strings.Replace(compileAWGProfile, "MTU = 1280", "PostUp = PRIVATE-hook", 1)} {
-		_, err := connections(&model.Config{Connections: []model.Connection{{ID: "bad-awg", Type: model.ConnAmneziaWG, AmneziaWG: profile}}}, false)
+		_, err := connections(&model.Config{Connections: []model.Connection{{ID: "bad-awg", Type: model.ConnAmneziaWG, AmneziaWG: profile}}})
 		if err == nil || !strings.Contains(err.Error(), `connection "bad-awg"`) {
 			t.Fatalf("invalid connection error: %v", err)
 		}
@@ -92,7 +92,7 @@ func TestAmneziaWGCompilerRejectsInvalidProfile(t *testing.T) {
 func TestAmneziaWGCompilerCollectsHostnameAndIPv4(t *testing.T) {
 	for _, host := range []string{"vpn.example", "203.0.113.9"} {
 		profile := strings.Replace(compileAWGProfile, "[2001:db8::1]", host, 1)
-		out, err := connections(&model.Config{Connections: []model.Connection{{ID: "awg", Type: model.ConnAmneziaWG, AmneziaWG: profile}}}, false)
+		out, err := connections(&model.Config{Connections: []model.Connection{{ID: "awg", Type: model.ConnAmneziaWG, AmneziaWG: profile}}})
 		if err != nil {
 			t.Fatal(err)
 		}

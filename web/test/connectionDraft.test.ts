@@ -650,6 +650,16 @@ function wireGuardTunnel(id: string, endpoint = '198.51.100.1:51820'): Connectio
   }
 }
 
+function routerCarrier(id: string): Connection {
+  const [profile] = importConnections('{"type":"direct","bind_interface":"wg0","tag":"Router VPN"}', 'profile.json')
+  return { ...profile!, id }
+}
+
+const trojanLink: Connection = {
+  id: 'trojan', name: 'Trojan', type: 'link',
+  link: 'trojan://secret@192.0.2.8:443?security=tls&sni=proxy.example#Example proxy',
+}
+
 function detourConfig(...connections: Connection[]): Config {
   return {
     api: { listen: ':8080', token_file: 'panel.token' },
@@ -718,6 +728,89 @@ test('carrier choices only offer native IP tunnels and retain the selected disab
   assert.equal(connectionDetourError(list, { ...detouredVLESS, detour: 'hostname' }), 'connection_detour_carrier')
 })
 
+test('router-interface carrier choices depend on both the source and the exact carrier shape', () => {
+  const router = routerCarrier('router')
+  const native = carrier('awg')
+  const retained = { ...routerCarrier('retained'), disabled: true, fallback: 'direct' }
+  const list = [
+    native, router, retained, routerCarrier('direct'), routerCarrier(trojanLink.id),
+    { ...routerCarrier('subscription'), subscription: 'feed' },
+    { ...routerCarrier('chained'), detour: native.id },
+    { ...routerCarrier('endpoint'), endpoint: { type: 'wireguard' } },
+    { ...routerCarrier('extra'), outbound: { ...router.outbound, udp_fragment: true } },
+    { ...routerCarrier('empty'), outbound: { ...router.outbound, bind_interface: ' ' } },
+    { ...routerCarrier('long'), outbound: { ...router.outbound, bind_interface: 'vpn1234567890123' } },
+    { ...routerCarrier('nul'), outbound: { ...router.outbound, bind_interface: 'wg0\0wg1' } },
+  ]
+  const ids = (source: Connection, keep?: string) => detourChoices(list, source.id, keep, source).map(c => c.id)
+  assert.deepEqual(ids(trojanLink), [router.id])
+  assert.deepEqual(ids(trojanLink, retained.id), [router.id, retained.id])
+  assert.deepEqual(ids(detouredVLESS), [native.id, router.id, trojanLink.id])
+  assert.deepEqual(ids({ ...trojanLink, subscription: 'feed' }), [])
+  assert.equal(connectionDetourError(list, { ...trojanLink, detour: native.id }), 'connection_detour_source')
+  assert.equal(connectionDetourError(list, { ...trojanLink, detour: router.id }), undefined)
+  assert.equal(connectionDetourError(list, { ...trojanLink, detour: 'extra' }), 'connection_detour_carrier')
+})
+
+test('router-interface sources support native WG/AWG and recognized client formats without admitting arbitrary raw endpoints', () => {
+  const router = routerCarrier('router')
+  const raw: Connection = {
+    id: 'raw', name: 'Raw Trojan', type: 'singbox',
+    outbound: {
+      type: 'trojan', server: '2001:db8::8', server_port: 443, password: 'secret',
+      tls: { enabled: true, server_name: 'proxy.example' }, connect_timeout: '5s', udp_fragment: true,
+    },
+  }
+  const socks = { ...raw, outbound: { type: 'socks', server: '10.0.0.5', server_port: 1080 } }
+  const vmess = btoa(JSON.stringify({ add: '192.0.2.8', port: 443, id: base.uuid }))
+  const ss = btoa('aes-128-gcm:secret@192.0.2.8:8388')
+  for (const source of [
+    wireGuardTunnel('wg'), carrier('awg'), detouredVLESS, raw, trojanLink,
+    { ...raw, outbound: { ...raw.outbound, server: '0ff0::2' } },
+    ...[{ version: '4a' }, { udp_over_tcp: true }, { udp_over_tcp: { enabled: true } }].map(options => ({
+      ...socks, outbound: { ...socks.outbound, ...options },
+    })),
+    ...[
+      `vmess://${vmess}`, `ss://${ss}`, 'hy2://secret@[2001:db8::8]:443,2000-3000',
+      `tuic://${base.uuid}:secret@192.0.2.8:443`, 'anytls://secret@192.0.2.8:443',
+      'hysteria2://secret@192.0.2.8',
+    ].map(link => ({ ...trojanLink, link })),
+  ]) {
+    assert.deepEqual(detourChoices([router], source.id, undefined, source), [router])
+    assert.equal(connectionDetourError([router], { ...source, detour: router.id }), undefined)
+  }
+  // The real API, not the picker, decodes the opaque TrustTunnel payload.
+  const opaque = { ...trojanLink, link: 'tt://?EXPORTED_TLV' }
+  assert.deepEqual(detourChoices([router], opaque.id, undefined, opaque), [router])
+  for (const source of [
+    wireGuardTunnel('wg', 'vpn.example:51820'),
+    wireGuardTunnel('wg', '[::ffff:127.0.0.1]:51820'),
+    { ...trojanLink, link: 'trojan://secret@proxy.example:443' },
+    { ...trojanLink, link: 'foo://secret@192.0.2.8:443' },
+    { ...trojanLink, link: 'socks5://192.0.2.8:1080' },
+    { ...raw, outbound: { ...raw.outbound, server: 'proxy.example' } },
+    ...['127.0.0.1', '::', '0:0:0:0:0:0:0:1', '::ffff:224.0.0.1', 'ff02::2', 'fe80::1%wg0'].map(server => ({
+      ...raw, outbound: { ...raw.outbound, server },
+    })),
+    { ...raw, outbound: { ...raw.outbound, type: 'ssh' } },
+    { ...raw, outbound: undefined, endpoint: { type: 'wireguard' } },
+  ]) {
+    assert.deepEqual(detourChoices([router], source.id, undefined, source), [])
+    assert.equal(connectionDetourError([router], { ...source, detour: router.id }), 'connection_detour_source')
+  }
+  assert.equal(connectionDetourError([router], { ...raw, detour: router.id, outbound: { ...raw.outbound, dEtOuR: '' } }), 'connection_detour_raw')
+  for (const extra of [{ bind_interface: 'wan' }, { Domain_Resolver: 'wan-dns' }, { tls: { ech: { enabled: true } } }]) {
+    assert.equal(connectionDetourError([router], { ...raw, detour: router.id, outbound: { ...raw.outbound, ...extra } }), 'connection_detour_config')
+  }
+  for (const options of [{}, { network: 'tcp' }, { udp_over_tcp: { enabled: false } }, {
+    udp_over_tcp: { enabled: true, Enabled: false },
+  }]) {
+    assert.equal(connectionDetourError([router], {
+      ...socks, detour: router.id, outbound: { ...socks.outbound, ...options },
+    }), 'connection_detour_config')
+  }
+})
+
 test('all supported source and native tunnel carrier pairs allow one typed edge', () => {
   for (const outer of [carrier('awg'), wireGuardTunnel('wg')]) {
     const sources = [
@@ -734,10 +827,13 @@ test('all supported source and native tunnel carrier pairs allow one typed edge'
   assert.deepEqual(detourChoices([bracketedIPv4], 'other'), [])
   assert.equal(connectionDetourError([bracketedIPv4], { ...detouredVLESS, detour: bracketedIPv4.id }), 'connection_detour_carrier')
   const inner = carrier('inner')
+  const router = routerCarrier('router')
   for (const port of [0, 5000]) {
     const awg = { ...inner, amneziawg: inner.amneziawg!.replace('[Interface]', `[Interface]\r\nListenPort = ${port} # fixed port`) }
     assert.equal(detourSourceError(awg), port ? 'connection_detour_config' : undefined)
     assert.deepEqual(detourChoices([awg], 'other'), [awg])
+    assert.deepEqual(detourChoices([router], awg.id, undefined, awg), [router])
+    assert.equal(connectionDetourError([router], { ...awg, detour: router.id }), undefined)
   }
 })
 
@@ -774,15 +870,21 @@ test('staging retains a configured disabled WireGuard carrier but forbids select
   }, () => true), { message: 'connection_detour_carrier' })
 })
 
-test('reimport preserves the hop and fallback or requires an explicit clear', () => {
+test('reimport preserves the hop and fallback or requires an explicit clear', async () => {
   const previous = { ...detouredVLESS, fallback: 'spare', disabled: true }
+  const outer = carrier(previous.detour!)
+  const config = detourConfig(outer, previous)
   const raw = manualConnection({ ...base, id: previous.id, server: '192.0.2.9' })
   assert.deepEqual(editedConnection(previous, raw), {
     ...raw, disabled: true, fallback: 'spare', detour: 'awg',
   })
   const incompatible = { ...raw, outbound: { ...raw.outbound, dEtOuR: '' } }
-  assert.throws(() => editedConnection(previous, incompatible), { message: 'connection_detour_raw' })
-  assert.throws(() => editedConnection(previous, { ...raw, outbound: { ...raw.outbound, server: 'example.test' } }), {
+  const validate = async () => assert.fail('Invalid reimport reached server validation')
+  await assert.rejects(stageConnectionEdit(config, previous, editedConnection(previous, incompatible), validate, () => true), {
+    message: 'connection_detour_raw',
+  })
+  const hostname = { ...raw, outbound: { ...raw.outbound, server: 'example.test' } }
+  await assert.rejects(stageConnectionEdit(config, previous, editedConnection(previous, hostname), validate, () => true), {
     message: 'connection_detour_source',
   })
   const cleared = editedConnection(previous, incompatible, '')
@@ -877,4 +979,38 @@ test('carrier deletion rechecks typed dependents until the disabled VLESS draft 
   assert.equal(Object.hasOwn(cleared, 'detour'), false)
   assert.equal(removeConnection(list, awg.id), true)
   assert.deepEqual(list, [raw, cleared])
+})
+
+test('router-interface edges use copied validation, retain a disabled carrier, and follow its ID', async () => {
+  const router = routerCarrier('router')
+  const config = detourConfig(router, trojanLink)
+  const source = editedConnection(trojanLink, trojanLink, router.id)
+  const rejected = new Error('connection "trojan": detour: unsupported profile option')
+  await assert.rejects(stageConnectionEdit(config, trojanLink, source, async (candidate) => {
+    assert.deepEqual(candidate.connections, [router, source])
+    assert.equal(config.connections![1], trojanLink)
+    throw rejected
+  }, () => true), rejected)
+  assert.equal(config.connections![1], trojanLink)
+  await stageConnectionEdit(config, trojanLink, source, async (candidate) => {
+    assert.equal(candidate.connections![1]!.detour, router.id)
+    assert.equal(config.connections![1], trojanLink)
+  }, () => true)
+  const renamed = { ...router, id: 'router-vpn', disabled: true }
+  await stageConnectionEdit(config, router, renamed, async (candidate) => {
+    assert.equal(candidate.connections![1]!.detour, renamed.id)
+    assert.equal(source.detour, router.id)
+  }, () => true)
+  assert.equal(source.detour, renamed.id)
+  assert.equal(removeConnection(config.connections!, renamed.id), false)
+  const edit = editedConnection(source, { ...source, name: 'Renamed Trojan' })
+  await stageConnectionEdit(config, source, edit, async (candidate) => {
+    assert.equal(candidate.connections![1]!.detour, renamed.id)
+  }, () => true)
+  await assert.rejects(stageConnectionEdit(config, null, { ...source, id: 'new' }, async () => {
+    assert.fail('New disabled carrier reached server validation')
+  }, () => true), { message: 'connection_detour_carrier' })
+  await stageConnectionEdit(config, edit, editedConnection(edit, edit, ''), async () => {}, () => true)
+  assert.equal(removeConnection(config.connections!, renamed.id), true)
+  assert.equal(config.connections![0]!.detour, undefined)
 })

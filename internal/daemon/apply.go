@@ -58,9 +58,25 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		return err
 	}
 	// Compile first so protocol errors do not disturb the running configuration.
-	if _, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir}); err != nil {
+	plan, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir})
+	if err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
+	}
+	if plan.BlockedRouterTransports {
+		raw, err := compile.ConnectionValidationConfig(cfg)
+		if err == nil {
+			err = engine.Validate(ctx, raw)
+		}
+		if err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			// Constructor errors may contain secrets from connection parameters.
+			err = errors.New("core rejected connection parameters: check type, required fields, and keys")
+			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+			return err
+		}
 	}
 	return d.applyConfigLocked(ctx, cfg, true)
 }

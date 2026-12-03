@@ -390,6 +390,44 @@ test('static demo applies AWG through native WireGuard but rejects a second type
   await assert.rejects(api.saveConfig(draft), /connection_detour_chain/)
 })
 
+test('static demo applies a router-interface carrier without inheriting its backup', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  const router = {
+    ...manualConnection({ protocol: 'router-interface', id: 'router', name: 'Router VPN', routerDevice: 'wg0' }),
+    fallback: 'direct',
+  }
+  const proxy: Connection = {
+    id: 'proxy', name: 'Trojan', type: 'link', detour: router.id,
+    link: 'trojan://demo-pass@192.0.2.44:443?security=tls&sni=proxy.example',
+  }
+  draft.connections!.push(router, proxy)
+  draft.dns.route = 'connection'
+  draft.dns.connection = proxy.id
+  draft.dns.failure = 'strict'
+  const nested = { ...proxy, detour: 'fi' }
+  await assert.rejects(api.validateConfig({
+    ...draft, connections: draft.connections!.map(c => c.id === proxy.id ? nested : c),
+  }), /connection_detour_source/)
+  const incompatible: Connection = {
+    ...proxy, type: 'singbox', link: undefined,
+    outbound: { type: 'trojan', server: '192.0.2.44', server_port: 443, password: 'demo-pass', routing_mark: 42, tls: { enabled: true } },
+  }
+  const invalid = { ...draft, connections: draft.connections!.map(c => c.id === proxy.id ? incompatible : c) }
+  await assert.rejects(api.validateConfig(invalid), /connection_detour_config/)
+  await assert.rejects(api.saveConfig(invalid), /connection_detour_config/)
+  assert.deepEqual(await api.config(), original)
+  await api.validateConfig(draft)
+  assert.equal((await api.checkDNS(await api.saveConfig(draft))).route, 'simulated: proxy')
+
+  const disabled = { ...draft, connections: draft.connections!.map(c => c.id === router.id ? { ...c, disabled: true } : c) }
+  assert.equal((await api.checkDNS(await api.saveConfig(disabled))).route, 'simulated: block')
+  await assert.rejects(api.diagnosticCheck(proxy.id), /detour carrier is unavailable/)
+  proxy.fallback = 'de'
+  assert.equal((await api.checkDNS(await api.saveConfig(disabled))).route, 'simulated: de')
+})
+
 test('demo rejects Apply when an existing DNS tunnel gains an interface fallback', async (t) => {
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })

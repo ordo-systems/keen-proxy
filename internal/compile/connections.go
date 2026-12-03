@@ -24,13 +24,19 @@ type connOut struct {
 	servers   []netip.Addr      // IPv4 server addresses excluded from LAN interception
 	hosts     map[string]string // connection ID to server address or hostname for country lookup
 
-	blockedDetour bool // a typed detour needs the shared block outbound
+	blockedDetour           bool // a typed detour needs the shared block outbound
+	blockedRouterTransports bool
 }
 
 // connections assigns stable tags and collects server addresses for interception bypass.
 func connections(c *model.Config) (connOut, error) {
+	return connectionGraph(c, false)
+}
+
+func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 	out := connOut{hosts: map[string]string{}}
 	var disabled map[string]bool
+	var routerInterfaces map[string]string
 	for i := range c.Connections {
 		cn := &c.Connections[i]
 		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
@@ -38,6 +44,12 @@ func connections(c *model.Config) (connOut, error) {
 				disabled = make(map[string]bool)
 			}
 			disabled[cn.ID] = true
+		}
+		if iface := cn.RouterCarrierInterface(); iface != "" {
+			if routerInterfaces == nil {
+				routerInterfaces = make(map[string]string)
+			}
+			routerInterfaces[cn.ID] = iface
 		}
 	}
 	addServer := func(cn *model.Connection, host string) {
@@ -60,27 +72,41 @@ func connections(c *model.Config) (connOut, error) {
 			}
 		}
 	}
-	// attachDetour binds a source to the exact carrier tag. A disabled carrier
-	// blocks the edge instead of using the carrier's failover selector, so the
-	// carrier's own fallback can never leak the nested dial onto the WAN.
-	attachDetour := func(cn *model.Connection, o obj) {
-		if cn.Detour == "" {
-			return
+	// addConnection takes ownership of o. Native carriers own the dial;
+	// router carriers only pin the source socket. A disabled router carrier
+	// replaces the source transport with a block at its original tag.
+	addConnection := func(cn *model.Connection, o obj, endpoint bool) {
+		if tag := cn.Detour; tag != "" {
+			if iface := routerInterfaces[tag]; iface != "" {
+				if disabled[tag] && !validateTransport {
+					out.blockedRouterTransports = true
+					clear(o)
+					o["type"] = "block"
+					endpoint = false
+				} else {
+					o["bind_interface"] = iface
+				}
+			} else {
+				if disabled[tag] {
+					tag = model.TargetBlock
+					out.blockedDetour = true
+				}
+				o["detour"] = tag
+			}
 		}
-		tag := cn.Detour
-		if disabled[tag] {
-			tag = model.TargetBlock
-			out.blockedDetour = true
+		o["tag"] = cn.ID
+		if endpoint {
+			out.endpoints = append(out.endpoints, o)
+		} else {
+			out.outbounds = append(out.outbounds, o)
 		}
-		o["detour"] = tag
 	}
 	addOutbound := func(cn *model.Connection, o obj) {
-		o["tag"] = cn.ID
-		attachDetour(cn, o)
-		out.outbounds = append(out.outbounds, o)
+		// Collect metadata before a disabled carrier can replace the object.
 		if host, ok := o["server"].(string); ok {
 			addServer(cn, host)
 		}
+		addConnection(cn, o, false)
 	}
 	var usedTags map[string]bool
 	for i := range c.Connections {
@@ -123,21 +149,18 @@ func connections(c *model.Config) (connOut, error) {
 		switch cn.Type {
 		case model.ConnWireGuard:
 			ep := wireGuard(cn)
-			attachDetour(cn, ep)
-			out.endpoints = append(out.endpoints, ep)
 			host, _, _ := net.SplitHostPort(cn.WireGuard.Peer.Endpoint)
 			addServer(cn, host)
+			addConnection(cn, ep, true)
 		case model.ConnAmneziaWG:
 			e, err := awg.Parse(cn.AmneziaWG)
 			if err != nil {
 				return out, fmt.Errorf("connection %q: amneziawg: %w", cn.ID, err)
 			}
-			e["tag"] = cn.ID
-			attachDetour(cn, e)
-			out.endpoints = append(out.endpoints, e)
 			for _, peer := range e["peers"].([]map[string]any) {
 				addServer(cn, peer["address"].(string))
 			}
+			addConnection(cn, e, true)
 		case model.ConnLink:
 			o, err := links.Parse(cn.Link)
 			if err != nil {
@@ -149,8 +172,7 @@ func connections(c *model.Config) (connOut, error) {
 				addOutbound(cn, maps.Clone(cn.Outbound))
 			} else {
 				e := maps.Clone(cn.Endpoint)
-				e["tag"] = cn.ID
-				out.endpoints = append(out.endpoints, e)
+				addConnection(cn, e, true)
 				peers, _ := e["peers"].([]any)
 				for _, p := range peers {
 					if pm, ok := p.(map[string]any); ok {
@@ -207,7 +229,7 @@ func wireGuard(cn *model.Connection) obj {
 	if wg.Peer.Keepalive > 0 {
 		peer["persistent_keepalive_interval"] = wg.Peer.Keepalive
 	}
-	ep := obj{"type": "wireguard", "tag": cn.ID, "address": wg.Address, "private_key": wg.PrivateKey, "peers": []obj{peer}}
+	ep := obj{"type": "wireguard", "address": wg.Address, "private_key": wg.PrivateKey, "peers": []obj{peer}}
 	if wg.MTU > 0 {
 		ep["mtu"] = wg.MTU
 	}

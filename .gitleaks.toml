@@ -1,0 +1,14 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Historical synthetic WireGuard values; the netns fixture now generates its keys"
+condition = "AND"
+paths = ['^test/netns/run\.sh$']
+regexes = [
+    '^sIpwOTWz0Gq3PAKdsfoFOIBNxdMBpVXOffxDhR5cSmw=$',
+    '^2KoXkX3nUqxtVaZJap5yzt/M4[+]hOFTbUaelFmyaBlms=$',
+]

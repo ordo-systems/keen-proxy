@@ -549,6 +549,7 @@ const en: Messages = {
     thHost: 'Host',
     thRequests: 'Requests',
     thSeen: 'Last seen',
+    inUseGeoIP: 'This connection downloads GeoIP databases. Change “Download through” on the country databases page before deleting it.',
   },
   dialog: {
     editTitle: 'Edit connection',
@@ -578,6 +579,7 @@ const en: Messages = {
     fallback: 'Backup connection',
     noFallback: 'None — this connection only',
     fallbackHint: 'If this connection does not respond for {down} s, traffic automatically moves to the backup, and if that one is down too — to its backup. Once this connection works again for {up} s, traffic comes back. With “Direct” as a backup, blocking bypass is lost while it is in use.',
+    errGeoIPDownloadVia: 'This change would make the GeoIP download route invalid. Choose another route on the country databases page first.',
   },
   clients: {
     discoveredName: '{name} · discovered via {source}',
@@ -790,6 +792,13 @@ const en: Messages = {
   },
   geoip: {
     intro: 'Data sources for country and category groups and connection flags. Country databases are ordered by priority: the first enabled one that knows an address decides its country. Category databases (labels such as RU-BLOCKED) serve category groups only and are combined.',
+    downloadVia: 'Download through',
+    appliedDownloadVia: 'Applied route: {name}',
+    downloadViaHint: 'Apply to change the route for all remote database checks and downloads. If the connection is unavailable, the router won’t switch routes. Local files are not affected.',
+    downloadViaDNS: 'For downloads through a connection, configure DNS over HTTPS or TLS with an IP address or a Bootstrap IP in Settings → DNS. GeoIP resolves download names through the same connection.',
+    downloadViaUnavailable: '{name} · unavailable',
+    downloadViaInvalid: 'Choose Direct or a supported standalone connection before applying.',
+    downloadViaDisabled: 'The applied connection is disabled. Remote downloads fail until you enable it or apply another route.',
     sources: 'Order and sources',
     active: 'Country databases in use: {n}, category: {c}',
     builtin: 'built-in',

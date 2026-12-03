@@ -137,8 +137,11 @@ func configChanges(prev, cfg *model.Config) string {
 			parts = append(parts, "tokenless login from "+strings.Join(cfg.API.NoTokenFrom, ", "))
 		}
 	}
-	if !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP) {
+	if !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases) {
 		parts = append(parts, "country database changed")
+	}
+	if geoDownloadID(prev) != geoDownloadID(cfg) {
+		parts = append(parts, "IP database download route changed")
 	}
 	if !reflect.DeepEqual(prev.System.MemoryLimitMiB, cfg.System.MemoryLimitMiB) {
 		parts = append(parts, memoryLimitChange(prev.System.MemoryLimitMiB, cfg.System.MemoryLimitMiB))

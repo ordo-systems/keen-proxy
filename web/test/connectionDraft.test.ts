@@ -798,6 +798,7 @@ test('carrier rename rewrites only typed references in the validated copy and sh
   const raw: Connection = { id: 'raw', name: 'Raw', type: 'singbox', outbound: { type: 'socks', detour: 'awg' } }
   const config = detourConfig(awg, source, raw)
   config.dns.connection = 'awg'
+  config.geoip.download_via = 'awg'
   config.groups!.push({ name: 'Rules', entries: [], target: 'awg' })
   config.networks!.push({ name: 'LAN', cidr: '192.0.2.0/24', mode: 'split', target: 'awg' })
   config.clients!.push({ name: 'Client', mac: '02:00:00:00:00:02', target: 'awg' })
@@ -807,6 +808,7 @@ test('carrier rename rewrites only typed references in the validated copy and sh
     assert.equal(draft.connections![1]!.fallback, 'new-awg')
     assert.equal(draft.connections![2]!.outbound?.detour, 'awg')
     assert.equal(draft.dns.connection, 'new-awg')
+    assert.equal(draft.geoip.download_via, 'new-awg')
     assert.equal(draft.groups![0]!.target, 'new-awg')
     assert.equal(draft.networks![0]!.target, 'new-awg')
     assert.equal(draft.clients![0]!.target, 'new-awg')
@@ -817,6 +819,22 @@ test('carrier rename rewrites only typed references in the validated copy and sh
     assert.equal(source.detour, 'awg')
   }, () => true)
   check(config)
+})
+
+test('editing the GeoIP download connection validates the replacement before changing the draft', async () => {
+  const source: Connection = { id: 'proxy', name: 'Proxy', type: 'link', link: 'socks5://203.0.113.1:1080' }
+  const config = detourConfig(source)
+  config.geoip.download_via = source.id
+  const next: Connection = { id: 'renamed', name: 'Proxy', type: 'singbox', outbound: { type: 'direct' } }
+  const rejected = new Error('geoip.download_via: unsupported connection')
+  await assert.rejects(stageConnectionEdit(config, source, next, async candidate => {
+    assert.equal(candidate.geoip.download_via, next.id)
+    assert.deepEqual(candidate.connections, [next])
+    throw rejected
+  }, () => true), rejected)
+  assert.equal(connectionErrorKey(rejected), 'dialog.errGeoIPDownloadVia')
+  assert.equal(config.geoip.download_via, source.id)
+  assert.deepEqual(config.connections, [source])
 })
 
 test('detour validation cannot stage an edit after its form or in-place draft changes', async () => {

@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { customGeo, geoName, move } from '../src/geoip.ts'
+import { customGeo, geoDownloadConnections, geoName, move } from '../src/geoip.ts'
+import type { Connection } from '../src/types.ts'
 
 test('custom databases accept HTTPS URLs and absolute files only', () => {
   const url = customGeo('', 'https://geo.example/db-{month}.mmdb.gz', [])
@@ -41,4 +42,35 @@ test('category databases and options', async () => {
   assert.equal(hasCategoryDatabase([{ id: 'rf', enabled: true }], builtins), true)
   const opts = categoryOptions(builtins, [{ name: 'g', target: 'direct', entries: [], categories: ['TELEGRAM', 'RU-BLOCKED'] }])
   assert.deepEqual(opts.map((o) => o.value), ['RE-FILTER', 'RU-BLOCKED', 'TELEGRAM'])
+})
+
+test('GeoIP download choices only offer supported standalone connections and retain the selected disabled one', () => {
+  const raw = (id: string, outbound: Record<string, unknown>): Connection => ({ id, name: id, type: 'singbox', outbound })
+  const connections: Connection[] = [
+    { id: 'wg', name: 'WG', type: 'wireguard' },
+    { id: 'awg', name: 'AWG', type: 'amneziawg' },
+    { id: 'link', name: 'Link', type: 'link', fallback: 'direct' },
+    raw('proxy', { type: 'socks' }),
+    raw('masque-tcp', { type: 'masque', network_list: ['tcp', 'udp'] }),
+    raw('interface', { type: 'direct', bind_interface: 'nwg0' }),
+    { id: 'endpoint', name: 'Raw WG', type: 'singbox', endpoint: { type: 'wireguard' } },
+    { id: 'tailscale', name: 'Tailscale', type: 'singbox', endpoint: { type: 'tailscale' } },
+    { ...raw('disabled', { type: 'http' }), disabled: true },
+    { ...raw('other-disabled', { type: 'vless' }), disabled: true },
+    { ...raw('member', { type: 'socks' }), subscription: 'feed' },
+    raw('selector', { type: 'selector' }),
+    raw('udp-string', { type: 'socks', network: 'udp' }),
+    raw('udp-list', { type: 'vless', network: ['udp'] }),
+    raw('masque-udp', { type: 'masque', network_list: ['udp'] }),
+    raw('invalid-network-string', { type: 'socks', network: 'tcp,udp' }),
+    raw('invalid-network-list', { type: 'masque', network_list: ['invalid'] }),
+    raw('raw-direct', { type: 'direct' }),
+    raw('empty-interface', { type: 'direct', bind_interface: ' ' }),
+    raw('custom-direct', { type: 'direct', bind_interface: 'nwg0', detour: 'wg' }),
+    raw('block', { type: 'socks' }),
+  ]
+  const eligible = ['wg', 'awg', 'link', 'proxy', 'masque-tcp', 'interface', 'endpoint']
+  assert.deepEqual(geoDownloadConnections(connections, 'direct').map(c => c.id), eligible)
+  assert.deepEqual(geoDownloadConnections(connections, 'disabled').map(c => c.id), [...eligible, 'disabled'])
+  assert.deepEqual(geoDownloadConnections(connections, 'member').map(c => c.id), eligible)
 })

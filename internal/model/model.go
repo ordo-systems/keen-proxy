@@ -258,6 +258,8 @@ type DNS struct {
 
 // GeoIP configures the country databases used by country groups and connection flags.
 type GeoIP struct {
+	// DownloadVia selects direct downloads or the exact standalone connection ID.
+	DownloadVia string `yaml:"download_via,omitempty" json:"download_via,omitempty"`
 	// Databases lists country databases in lookup priority order: the first
 	// enabled database that knows an address decides its country. Defaults
 	// adds missing built-ins, which can be reordered and disabled but not removed.
@@ -585,6 +587,9 @@ func (c *Config) Validate() error {
 	errs = append(errs, c.normalizeConnections()...)
 	c.validateFeatures(add)
 	c.GeoIP.validate(add)
+	if _, err := c.GeoIPDownloadConnection(); err != nil {
+		add("%v", err)
+	}
 	c.validateLocalPresets(add)
 	c.LAN.validate(add)
 	c.boundMultiLANRules(add)

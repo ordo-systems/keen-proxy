@@ -211,8 +211,12 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		d.startupBlocked = nil
 		close(activation)
 	}
-	if prev == nil || !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP) {
-		// New or re-enabled databases download without waiting for the next check.
+	geoChanged := geoDownloadChanged(prev, cfg)
+	if geoChanged {
+		d.cancelGeoUpdateLocked(errGeoSuperseded)
+	}
+	if geoChanged || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases) {
+		// Check the new download policy and newly enabled databases promptly.
 		d.wakeGeo()
 	}
 	d.wakeSubs()
@@ -299,7 +303,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		// Publishing can change the old plan's dependencies before iptables.
 		d.planPending = false
 		d.resetDomainGeneration()
-		if prev != nil && (d.rollbackPending != nil || !reflect.DeepEqual(prev.GeoIP, cfg.GeoIP)) {
+		if prev != nil && (d.rollbackPending != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
 			d.reloadGeoLocked(cfg)
 		}
 		d.cfg = cfg

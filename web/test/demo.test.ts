@@ -366,3 +366,50 @@ test('simulated journal applies country and category switches without rewriting 
   demo.save(config)
   assert.ok(routes().every(route => route.outbound !== 'block'))
 })
+
+test('GeoIP demo rejects invalid download routes without changing the applied route', () => {
+  const demo = createDemo()
+  const draft = demo.config()
+  draft.connections!.push(
+    { id: 'selector', name: 'Selector', type: 'singbox', outbound: { type: 'selector' } },
+    { id: 'direct-outbound', name: 'Direct', type: 'singbox', outbound: { type: 'direct' } },
+    { id: 'udp-only', name: 'UDP only', type: 'singbox', outbound: { type: 'socks', network: 'udp' } },
+    { id: 'router-vpn', name: 'Router tunnel', type: 'singbox', outbound: { type: 'direct', bind_interface: 'nwg0' } },
+  )
+  draft.geoip.download_via = 'router-vpn'
+  demo.save(draft)
+  for (const id of ['block', 'missing', 'FI', 'failover-fi', 'sub-demo', 'sub-demo-a1', 'selector', 'direct-outbound', 'udp-only']) {
+    draft.geoip.download_via = id
+    assert.throws(() => demo.save(draft), /geoip\.download_via/)
+    assert.equal(demo.config().geoip.download_via, 'router-vpn')
+  }
+  draft.geoip.download_via = 'router-vpn'
+  draft.connections = draft.connections!.filter(c => c.id !== 'router-vpn')
+  assert.throws(() => demo.save(draft), /geoip\.download_via/)
+  draft.geoip.download_via = 'direct'
+  assert.equal(demo.save(draft).geoip.download_via, 'direct')
+  delete draft.geoip.download_via
+  assert.equal(demo.save(draft).geoip.download_via, undefined)
+})
+
+test('GeoIP demo downloads use the applied choice without a disabled connection fallback', () => {
+  const demo = createDemo()
+  const draft = demo.config()
+  const connection = draft.connections!.find(c => c.id === 'fi')!
+  connection.disabled = true
+  assert.ok(connection.fallback)
+  draft.geoip.download_via = connection.id
+  draft.geoip.databases.push({ id: 'local', enabled: true, file: '/opt/etc/demo.mmdb' })
+  assert.equal(demo.updateGeo('dbip').error, undefined)
+  assert.equal(demo.save(draft).geoip.download_via, connection.id)
+  const failed = demo.updateGeo('runetfreedom-ru')
+  assert.match(failed.error ?? '', /"fi" is disabled/)
+  assert.equal(failed.databases.find(db => db.id === 'runetfreedom-ru')?.present, false)
+  assert.equal(demo.updateGeo('local').error, undefined)
+  draft.geoip.download_via = 'direct'
+  assert.match(demo.updateGeo('runetfreedom-ru').error ?? '', /"fi" is disabled/)
+  demo.save(draft)
+  const updated = demo.updateGeo('runetfreedom-ru')
+  assert.equal(updated.error, undefined)
+  assert.equal(updated.databases.find(db => db.id === 'runetfreedom-ru')?.present, true)
+})

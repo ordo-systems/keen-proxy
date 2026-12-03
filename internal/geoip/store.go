@@ -158,10 +158,26 @@ func (s *Store) Due(id string, src Source) bool {
 	return !s.now().Before(st.Next(Interval(src)))
 }
 
+// UpdateOptions selects an attempt-scoped transport and publication guard.
+type UpdateOptions struct {
+	// OpenClient supplies the same client for metadata and assets. A route
+	// setup error is recorded like a failed fetch. Nil uses the Store client.
+	// It must only capture transport state, not perform network I/O.
+	OpenClient func() (*http.Client, error)
+	// Publish runs commit under the caller's configuration lock after checking
+	// that the attempt is still current. Rejecting commit leaves both files alone.
+	Publish func(commit func() error) error
+}
+
 // Update checks a source and installs a newer database when one is available.
-// It reports whether the installed file changed. The previous file stays in
-// place when anything fails, and the failure is recorded for backoff.
-func (s *Store) Update(ctx context.Context, id string, src Source) (bool, error) {
+// It reports whether the installed file changed. Failed attempts retain the
+// previous database and record backoff; superseded attempts publish nothing.
+// If the database was installed but saving its state failed, both changed
+// and an error are returned so the caller still reloads the new file.
+func (s *Store) Update(ctx context.Context, id string, src Source, opt UpdateOptions) (bool, error) {
+	if err := context.Cause(ctx); err != nil {
+		return false, err
+	}
 	if err := os.MkdirAll(s.Dir, 0o755); err != nil {
 		return false, err
 	}
@@ -169,32 +185,70 @@ func (s *Store) Update(ctx context.Context, id string, src Source) (bool, error)
 	if st.Source != src.Key() {
 		st = State{Source: src.Key()}
 	}
-	have := valid(s.Path(id))
-	changed, err := s.update(ctx, id, src, &st, have)
-	st.Checked = s.now()
-	if err != nil {
-		st.Error = err.Error()
-		st.Failures++
-	} else {
-		st.Error, st.Failures = "", 0
+	client := s.Client
+	var attemptErr error
+	if opt.OpenClient != nil {
+		client, attemptErr = opt.OpenClient()
 	}
-	if serr := s.saveState(id, st); err == nil && serr != nil {
-		err = serr
+	if attemptErr == nil && client == nil {
+		attemptErr = errors.New("IP database HTTP client is unavailable")
+	}
+	tmp := s.Path(id) + ".tmp"
+	prior := st
+	var staged bool
+	if attemptErr == nil {
+		staged, attemptErr = s.update(ctx, client, tmp, src, &st, valid(s.Path(id)))
+	}
+	if staged {
+		defer os.Remove(tmp)
+	}
+	var changed bool
+	commit := func() error {
+		if err := context.Cause(ctx); err != nil {
+			return err
+		}
+		if staged {
+			if err := os.Rename(tmp, s.Path(id)); err != nil {
+				st, attemptErr = prior, err
+			} else {
+				changed = true
+			}
+		}
+		st.Checked = s.now()
+		if attemptErr != nil {
+			st.Error = attemptErr.Error()
+			st.Failures++
+		} else {
+			st.Error, st.Failures = "", 0
+		}
+		if err := s.saveState(id, st); attemptErr == nil {
+			return err
+		}
+		return attemptErr
+	}
+	var err error
+	if opt.Publish != nil {
+		err = opt.Publish(commit)
+	} else {
+		err = commit()
 	}
 	return changed, err
 }
 
-func (s *Store) update(ctx context.Context, id string, src Source, st *State, have bool) (bool, error) {
-	arts, err := src.Resolve(ctx, s.Client, s.now())
+func (s *Store) update(ctx context.Context, client *http.Client, tmp string, src Source, st *State, have bool) (bool, error) {
+	arts, err := src.Resolve(ctx, client, s.now())
 	if err != nil {
 		return false, err
 	}
 	var errs []error
 	for _, a := range arts {
+		if err := context.Cause(ctx); err != nil {
+			return false, err
+		}
 		if have && a.Version != "" && a.Version == st.Version {
 			return false, nil
 		}
-		changed, err := s.fetch(ctx, id, a, st, have)
+		changed, err := s.fetch(ctx, client, tmp, a, st, have)
 		if err == nil {
 			return changed, nil
 		}
@@ -203,8 +257,8 @@ func (s *Store) update(ctx context.Context, id string, src Source, st *State, ha
 	return false, errors.Join(errs...)
 }
 
-// fetch downloads one artifact, verifies it, and atomically replaces the database.
-func (s *Store) fetch(ctx context.Context, id string, a Artifact, st *State, have bool) (bool, error) {
+// fetch downloads one artifact to tmp and verifies it before publication.
+func (s *Store) fetch(ctx context.Context, client *http.Client, tmp string, a Artifact, st *State, have bool) (bool, error) {
 	u, err := url.Parse(a.URL)
 	if err != nil || u.Scheme != "https" || u.Host == "" {
 		return false, fmt.Errorf("an HTTPS URL is required, not %q", a.URL)
@@ -223,7 +277,7 @@ func (s *Store) fetch(ctx context.Context, id string, a Artifact, st *State, hav
 			req.Header.Set("If-Modified-Since", st.LastModified)
 		}
 	}
-	res, err := s.Client.Do(req)
+	res, err := client.Do(req)
 	if err != nil {
 		return false, err
 	}
@@ -234,13 +288,9 @@ func (s *Store) fetch(ctx context.Context, id string, a Artifact, st *State, hav
 	if res.StatusCode != http.StatusOK {
 		return false, fmt.Errorf("%s: HTTP %d", shown, res.StatusCode)
 	}
-	tmp := s.Path(id) + ".tmp"
-	defer os.Remove(tmp)
-	if err := s.receive(res.Body, a.SHA256, tmp); err != nil {
+	if err := s.receive(ctx, res.Body, a.SHA256, tmp); err != nil {
+		os.Remove(tmp)
 		return false, fmt.Errorf("%s: %w", shown, err)
-	}
-	if err := os.Rename(tmp, s.Path(id)); err != nil {
-		return false, err
 	}
 	st.URL, st.Version = a.URL, a.Version
 	st.ETag, st.LastModified = res.Header.Get("ETag"), res.Header.Get("Last-Modified")
@@ -250,7 +300,7 @@ func (s *Store) fetch(ctx context.Context, id string, a Artifact, st *State, hav
 
 // receive stores the body as a validated MMDB at path, verifying the digest of
 // the downloaded bytes and unpacking gzip or a tar.gz archive when present.
-func (s *Store) receive(body io.Reader, digest, path string) error {
+func (s *Store) receive(ctx context.Context, body io.Reader, digest, path string) error {
 	raw := path + ".download"
 	defer os.Remove(raw)
 	f, err := os.Create(raw)
@@ -258,7 +308,7 @@ func (s *Store) receive(body io.Reader, digest, path string) error {
 		return err
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(body, maxDownload+1))
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(contextReader{ctx, body}, maxDownload+1))
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -271,7 +321,7 @@ func (s *Store) receive(body io.Reader, digest, path string) error {
 	if got := hex.EncodeToString(h.Sum(nil)); digest != "" && got != digest {
 		return fmt.Errorf("checksum mismatch: got %s, want %s", got, digest)
 	}
-	if err := unpack(raw, path); err != nil {
+	if err := unpack(ctx, raw, path); err != nil {
 		return err
 	}
 	db, err := Open(path)
@@ -287,13 +337,13 @@ func (s *Store) receive(body io.Reader, digest, path string) error {
 
 // unpack copies src to dst, decompressing gzip and extracting the first .mmdb
 // file from a tar archive. Plain files are copied unchanged.
-func unpack(src, dst string) error {
+func unpack(ctx context.Context, src, dst string) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	var r io.Reader = bufio.NewReader(in)
+	var r io.Reader = bufio.NewReader(contextReader{ctx, in})
 	if head, _ := r.(*bufio.Reader).Peek(2); bytes.Equal(head, []byte{0x1f, 0x8b}) {
 		gz, err := gzip.NewReader(r)
 		if err != nil {
@@ -301,7 +351,7 @@ func unpack(src, dst string) error {
 		}
 		defer gz.Close()
 		// Bound all decompressed bytes, including tar entries skipped below.
-		r = bufio.NewReader(&capReader{r: gz, n: maxDatabase})
+		r = bufio.NewReader(&capReader{r: contextReader{ctx, gz}, n: maxDatabase})
 	}
 	if head, _ := r.(*bufio.Reader).Peek(262); len(head) == 262 && string(head[257:262]) == "ustar" {
 		tr := tar.NewReader(r)
@@ -331,6 +381,19 @@ func unpack(src, dst string) error {
 		err = errTooLarge
 	}
 	return err
+}
+
+// contextReader stops copying or decompressing a superseded download.
+type contextReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r contextReader) Read(p []byte) (int, error) {
+	if err := context.Cause(r.ctx); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(p)
 }
 
 // capReader fails with errTooLarge once more than n bytes are requested.

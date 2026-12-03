@@ -271,6 +271,12 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	c.Value, c.Expires = s.sessions.start(r)
 	c.MaxAge = int(panelSessionTTL / time.Second)
 	http.SetCookie(w, c)
+	if c.Secure {
+		if _, err := r.Cookie(httpPanelCookie); err == nil {
+			// Remove the old cookie, which may contain the legacy panel token.
+			expirePanelCookie(w, &http.Cookie{Name: httpPanelCookie, Path: "/", Secure: true, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		}
+	}
 	s.auditLogin(r, "ok", "token login")
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -310,9 +316,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.sessions.revoke(r)
-	c := newPanelCookie(r)
-	c.MaxAge, c.Expires = -1, time.Unix(0, 0)
-	http.SetCookie(w, c)
+	expirePanelCookie(w, newPanelCookie(r))
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

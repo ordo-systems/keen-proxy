@@ -9,7 +9,8 @@ import (
 )
 
 const (
-	cookieName        = "keenproxy_token" // Keep the scope so sign-in replaces the legacy cookie.
+	httpPanelCookie   = "keenproxy_token" // HTTP sign-in replaces the legacy cookie.
+	httpsPanelCookie  = "__Host-keenproxy_session"
 	panelSessionTTL   = 30 * 24 * time.Hour
 	panelSessionLimit = 32
 )
@@ -21,9 +22,18 @@ type panelSessionID struct {
 	tls   bool
 }
 
+// Different names let HTTP sign-in work while a previous Secure cookie remains.
+func panelCookieName(secure bool) string {
+	if secure {
+		return httpsPanelCookie
+	}
+	return httpPanelCookie
+}
+
 func requestSessionID(r *http.Request) panelSessionID {
-	if c, err := r.Cookie(cookieName); err == nil {
-		return panelSessionID{value: c.Value, tls: r.TLS != nil}
+	secure := r.TLS != nil
+	if c, err := r.Cookie(panelCookieName(secure)); err == nil {
+		return panelSessionID{value: c.Value, tls: secure}
 	}
 	return panelSessionID{}
 }
@@ -82,10 +92,16 @@ func (s *panelSessions) revoke(r *http.Request) {
 }
 
 func newPanelCookie(r *http.Request) *http.Cookie {
+	secure := r.TLS != nil
 	return &http.Cookie{
-		Name: cookieName, Path: "/", HttpOnly: true,
-		Secure: r.TLS != nil, SameSite: http.SameSiteStrictMode,
+		Name: panelCookieName(secure), Path: "/", HttpOnly: true,
+		Secure: secure, SameSite: http.SameSiteStrictMode,
 	}
+}
+
+func expirePanelCookie(w http.ResponseWriter, c *http.Cookie) {
+	c.MaxAge, c.Expires = -1, time.Unix(0, 0)
+	http.SetCookie(w, c)
 }
 
 // CrossOriginProtection checks Fetch Metadata, but its Origin fallback

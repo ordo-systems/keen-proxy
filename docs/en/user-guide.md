@@ -395,6 +395,8 @@ The panel uses plaintext HTTP by default. For HTTPS, set both PEM paths under `a
 
 HTTPS serves the same `api.listen` address and port; it does not add a separate HTTP listener, redirect, or fallback. KeenProxy does not infer HTTPS from proxy headers. Use a certificate your browser trusts, with a subject alternative name (SAN) matching the DNS name or IP you open. The installer and `keenproxy --url` report the configured scheme; if the reported address is an IP not covered by the certificate, open the certified DNS name instead.
 
+HTTP and HTTPS use separate sign-in cookies. After switching protocols and restarting, sign in again if the panel requires a token.
+
 Keep the key private and back it up separately. A YAML export includes the paths, not the certificate or key files. If the certificate or key is invalid or unreadable, the panel cannot start. Existing routing does not depend on the panel listener; keep LAN or SSH recovery access so you can fix the files and restart.
 
 ### Back up and restore settings { #yaml-backups }

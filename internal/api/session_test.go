@@ -28,11 +28,15 @@ func servePanelRequest(h http.Handler, r *http.Request) *httptest.ResponseRecord
 func checkPanelCookie(t *testing.T, w *httptest.ResponseRecorder, secure bool) *http.Cookie {
 	t.Helper()
 	cookies := w.Result().Cookies()
-	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || len(cookies) != 1 {
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || len(cookies) == 0 {
 		t.Fatalf("session response: %d, %d cookies, %s", w.Code, len(cookies), w.Body)
 	}
 	c := cookies[0]
-	if c.Name != cookieName || c.Path != "/" || c.Domain != "" || c.Secure != secure ||
+	name := "keenproxy_token"
+	if secure {
+		name = "__Host-keenproxy_session"
+	}
+	if c.Name != name || c.Path != "/" || c.Domain != "" || c.Secure != secure ||
 		!c.HttpOnly || c.SameSite != http.SameSiteStrictMode {
 		t.Fatal("incorrect session cookie scope or security attributes")
 	}
@@ -47,7 +51,25 @@ func loginPanelSession(t *testing.T, h http.Handler, origin string, previous ...
 	for _, c := range previous {
 		r.AddCookie(c)
 	}
-	c := checkPanelCookie(t, servePanelRequest(h, r), origin == routerTLSOrigin)
+	w := servePanelRequest(h, r)
+	c := checkPanelCookie(t, w, origin == routerTLSOrigin)
+	cookies := w.Result().Cookies()
+	want := 1
+	if origin == routerTLSOrigin {
+		if _, err := r.Cookie("keenproxy_token"); err == nil {
+			want = 2
+		}
+	}
+	if len(cookies) != want {
+		t.Fatalf("got %d cookies, want %d", len(cookies), want)
+	}
+	if want == 2 {
+		legacy := cookies[1]
+		if legacy.Name != "keenproxy_token" || legacy.Path != "/" || legacy.Domain != "" ||
+			!legacy.Secure || legacy.Value != "" || legacy.MaxAge >= 0 || !legacy.Expires.Before(time.Now()) {
+			t.Fatal("HTTPS sign-in did not expire the legacy cookie")
+		}
+	}
 	if c.Value == "" || c.Value == "secret" || c.MaxAge != int(panelSessionTTL/time.Second) || !c.Expires.After(time.Now()) {
 		t.Fatal("sign-in did not issue an opaque expiring session")
 	}
@@ -76,7 +98,7 @@ func TestPanelSessionLifecycle(t *testing.T) {
 		t.Run(origin, func(t *testing.T) {
 			s, _ := newServer()
 			h := s.Handler()
-			legacy := &http.Cookie{Name: cookieName, Value: s.Token}
+			legacy := &http.Cookie{Name: "keenproxy_token", Value: s.Token}
 			checkPanelSession(t, h, origin, legacy, http.StatusUnauthorized)
 			first := loginPanelSession(t, h, origin, legacy)
 			other := loginPanelSession(t, h, origin)
@@ -121,9 +143,13 @@ func TestPanelSessionTransport(t *testing.T) {
 
 	r = httptest.NewRequest(http.MethodPost, routerOrigin+"/api/login", strings.NewReader(panelLoginJSON))
 	r.Header.Set("Origin", routerOrigin)
+	// Browsers do not send the remaining Secure cookie over plain HTTP.
 	r.Header.Set("X-Forwarded-Proto", "https")
 	r.Header.Set("Content-Type", "application/json")
 	plainCookie := checkPanelCookie(t, servePanelRequest(h, r), false)
+	if plainCookie.Name == secureCookie.Name {
+		t.Fatal("a browser can reject HTTP sign-in when the Secure cookie has the same name")
+	}
 	checkPanelSession(t, h, routerOrigin, plainCookie, http.StatusOK)
 	checkPanelSession(t, h, routerTLSOrigin, plainCookie, http.StatusUnauthorized)
 }

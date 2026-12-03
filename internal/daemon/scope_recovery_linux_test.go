@@ -91,6 +91,9 @@ func TestScopeColdStartupListenerConflicts(t *testing.T) {
 			})
 			d.mu.Unlock()
 			if tc.occupied == -1 {
+				if errors.Is(err, errPolicyRouteAcquisition) && (errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EACCES)) {
+					t.Skipf("active scope requires permission to install its TPROXY policy route: %v", err)
+				}
 				if err != nil || blocked != nil || managementReady || d.dnsScoped == nil ||
 					d.scopeBoundIfIndex != iface.Index || !d.planOn {
 					t.Fatalf("scope did not start: blocked=%t ready=%t err=%v", blocked != nil, managementReady, err)

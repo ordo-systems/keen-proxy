@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -35,6 +36,10 @@ func decodeJSONRequest(w http.ResponseWriter, r *http.Request, limit int64, v an
 // yamlExport serves a restorable backup or an explicitly non-restorable redacted support file.
 func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 	c := s.D.Config()
+	if c == nil {
+		writeError(w, http.StatusServiceUnavailable, daemon.ErrConfigStarting.Error())
+		return
+	}
 	name := "keenproxy-backup.yaml"
 	redacted := r.URL.Query().Get("redacted") == "1"
 	if redacted {

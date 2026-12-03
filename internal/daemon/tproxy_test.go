@@ -387,6 +387,17 @@ func TestSuccessfulSavedRetryPreservesConfigurationFiles(t *testing.T) {
 	d.live.Store(cfg)
 	activated := make(chan struct{})
 	d.startupBlocked = activated
+	// A reload can activate the live snapshot only while its storage commit is known.
+	d.saveDurabilityUncertain = true
+	if err := d.RetrySavedTProxy(t.Context()); err == nil {
+		t.Fatal("saved retry activated interception against an unconfirmed root")
+	}
+	select {
+	case <-activated:
+		t.Fatal("saved retry released startup before persistence was confirmed")
+	default:
+	}
+	d.saveDurabilityUncertain = false
 	if err := d.RetrySavedTProxy(t.Context()); err != nil {
 		t.Fatal(err)
 	}

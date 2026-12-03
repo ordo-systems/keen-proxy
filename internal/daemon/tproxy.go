@@ -61,6 +61,9 @@ func (d *Daemon) RetrySavedTProxy(ctx context.Context) error {
 	if d.startupBlocked == nil {
 		return ErrStartupNotBlocked
 	}
+	if d.saveDurabilityUncertain {
+		return errors.New("saved configuration is not confirmed; apply the draft again or restart to load the saved configuration")
+	}
 	return d.applyConfigLocked(ctx, d.cfg, false)
 }
 

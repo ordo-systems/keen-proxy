@@ -19,6 +19,16 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+func TestYAMLExportBeforeStartup(t *testing.T) {
+	s := &Server{D: daemon.New(daemon.Options{}), Token: "secret"}
+	for _, path := range []string{"/api/config/yaml", "/api/config/yaml?redacted=1"} {
+		w := do(t, s.Handler(), "GET", path, "", s.Token, lan)
+		if w.Code != http.StatusServiceUnavailable || w.Header().Get("Content-Disposition") != "" {
+			t.Fatalf("%s: expected startup error, got %d %s", path, w.Code, w.Body)
+		}
+	}
+}
+
 func TestYAMLPreviewAndExport(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()

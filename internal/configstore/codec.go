@@ -68,10 +68,14 @@ func yamlMapping(raw []byte) (*yaml.Node, error) {
 // decodeRoot recognizes legacy version 1 (including an omitted version),
 // returning an empty manifest in that case. model.Parse owns the legacy body.
 func decodeRoot(raw []byte) (manifest, error) {
-	root, err := yamlMapping(raw)
-	if err != nil {
+	var doc yaml.Node
+	if err := decodeYAML(raw, &doc); err != nil {
 		return manifest{}, err
 	}
+	if len(doc.Content) != 1 || doc.Content[0].Kind != yaml.MappingNode {
+		return manifest{}, nil // Let model.Parse accept or reject a legacy document.
+	}
+	root := doc.Content[0]
 	var version *yaml.Node
 	for i := 0; i < len(root.Content); i += 2 {
 		if root.Content[i].Value == "schema_version" {
@@ -85,13 +89,16 @@ func decodeRoot(raw []byte) (manifest, error) {
 		return manifest{}, nil
 	}
 	var n int
-	if version.Kind != yaml.ScalarNode || version.ShortTag() != "!!int" || version.Decode(&n) != nil {
-		return manifest{}, errors.New("schema_version must be an integer")
+	if version.Decode(&n) != nil {
+		return manifest{}, nil // model.Parse owns legacy type and value validation.
 	}
 	switch n {
 	case 0, 1: // The logical model treats an explicit legacy zero as unset.
 		return manifest{}, nil
 	case diskSchema:
+		if version.Kind != yaml.ScalarNode || version.ShortTag() != "!!int" || root.ShortTag() != "!!map" {
+			return manifest{}, errors.New("managed schema_version must be an explicit integer")
+		}
 		return parseManifest(root)
 	default:
 		return manifest{}, fmt.Errorf("unsupported configuration schema_version %d", n)

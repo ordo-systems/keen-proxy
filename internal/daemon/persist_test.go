@@ -51,3 +51,26 @@ func TestPersistConfigRespectsInstallerLockDuringMigration(t *testing.T) {
 		t.Fatalf("configuration was not saved after lock release: %v (%v)", saved, err)
 	}
 }
+
+func TestApplyCannotSupersedeUninitializedStartupSnapshot(t *testing.T) {
+	cfg := quietConfig(t)
+	path := writeSavedConfig(t, cfg)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newMemoryDaemon(t, path, &gateRunner{})
+	t.Cleanup(d.shutdown)
+	d.opt.InitialConfig = cfg
+	draft := cfg.Clone()
+	draft.LAN.Interface = "lan-test"
+	if err := d.Apply(t.Context(), draft); !errors.Is(err, ErrConfigStarting) {
+		t.Fatalf("pre-start Apply: %v", err)
+	}
+	if d.Config() != nil {
+		t.Fatal("pre-start Apply published a live configuration")
+	}
+	if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, before) {
+		t.Fatalf("pre-start Apply modified saved config: %v", err)
+	}
+}

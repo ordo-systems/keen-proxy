@@ -227,6 +227,21 @@ func TestFirstLegacySaveArchivesBothFiles(t *testing.T) {
 	}
 }
 
+func TestMigratePreservesLegacyVersionDefaults(t *testing.T) {
+	for _, raw := range []string{"schema_version: null\n", "schema_version: 1.0\n", "null\n"} {
+		t.Run(raw, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.yaml")
+			want := parseFixture(t, []byte(raw))
+			putFile(t, path, []byte(raw))
+			checkConfig(t, loadCurrent(t, path), want)
+			if err := Migrate(path); err != nil {
+				t.Fatal(err)
+			}
+			checkConfig(t, loadCurrent(t, path), want)
+		})
+	}
+}
+
 func TestFirstUnchangedSaveRetainsLegacyPrevious(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	current := []byte(legacyFixture)

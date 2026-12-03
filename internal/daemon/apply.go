@@ -23,6 +23,9 @@ import (
 // rejected instead of restoring old server credentials.
 var ErrStaleConfig = errors.New("configuration revision is stale")
 
+// ErrConfigStarting reports an Apply before the startup snapshot is installed.
+var ErrConfigStarting = errors.New("daemon is still starting")
+
 // ErrConfigNotSaved means the configuration committed and only its disk write failed.
 var ErrConfigNotSaved = errors.New("configuration applied but not saved")
 
@@ -44,6 +47,9 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 	catalog.AutoUpdate(cfg)
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.opt.InitialConfig != nil {
+		return ErrConfigStarting
+	}
 	if cfg.Revision != "" && (d.cfg == nil || cfg.Revision != d.cfg.Revision) {
 		d.audit(by, "Configuration rejected", "config", "error", "stale configuration revision"+from)
 		return fmt.Errorf("%w: reload the panel and reapply your edits", ErrStaleConfig)

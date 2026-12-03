@@ -80,7 +80,8 @@ cat >"$config" <<'YAML'
 schema_version: 1
 lan: {interface: kp-lan}
 api: {listen: '127.0.0.1:8086', token_file: /etc/keenproxy/token}
-dns: {listen: '127.0.0.1:5354', upstreams: ['udp://198.51.100.2:53']}
+# LAN DNS REDIRECT targets the ingress address rather than loopback.
+dns: {listen: '192.0.2.1:5354', upstreams: ['udp://198.51.100.2:53']}
 intercept: {mode: redirect}
 groups:
   - {name: Current mixed, target: block, entries: [match.test, 203.0.113.42], disabled_entries: [match.test]}

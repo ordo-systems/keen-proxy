@@ -43,7 +43,9 @@ type Config struct {
 	BlockReason      func(string) string
 	OnBlock          func(name, client, source string)
 	Observe          func(name string, response *dns.Msg, receivedAt time.Time)
-	// StripECH identifies HTTPS questions whose ordinary TLS name is needed for routing.
+	// StripECH identifies questions whose ordinary TLS name is needed for routing.
+	// Their HTTPS replies lose ECH, and CNAME chains to owners outside the rules
+	// are replaced by records owned by the question for every query type.
 	StripECH      func(name string) bool
 	Listen        string
 	IPv4Only      bool   // Limit wildcard listeners, not upstream transports.
@@ -332,8 +334,8 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time
 	}
 
 	resp, receivedAt := resolver.resolveRaw(ctx, req)
-	if match := s.cfg.StripECH; q.Qtype == dns.TypeHTTPS && match != nil && match(q.Name) {
-		stripECH(req, resp, match)
+	if match := s.cfg.StripECH; match != nil && match(q.Name) {
+		scopeRoutedReply(req, resp, match)
 	}
 	return resp, receivedAt
 }

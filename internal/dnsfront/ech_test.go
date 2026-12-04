@@ -146,7 +146,7 @@ func TestDeviceHTTPSAliasResponsePolicy(t *testing.T) {
 	}
 }
 
-func TestDeviceHTTPSSharedCNAMETarget(t *testing.T) {
+func TestDeviceSharedCNAMETarget(t *testing.T) {
 	const (
 		routed    = "routed.example."
 		unrelated = "unrelated.example."
@@ -156,19 +156,21 @@ func TestDeviceHTTPSSharedCNAMETarget(t *testing.T) {
 		"routed.example. 300 IN CNAME edge.cdn.test.",
 		"unrelated.example. 300 IN CNAME edge.cdn.test.",
 	}
+	https := func(data string) string { return "edge.cdn.test. 120 IN HTTPS " + data }
 	for _, tc := range []struct {
 		name      string
 		question  string
+		qtype     uint16
 		answer    []string
 		dnssec    bool
 		want      []string // nil keeps the upstream answer for the question
 		transport string
 	}{
 		{
-			name:     "routed alias receives its own binding",
+			name:     "routed alias receives its own binding for the same endpoint",
 			question: routed,
-			answer:   []string{chain[0], "edge.cdn.test. 120 IN HTTPS 1 . alpn=h2 ech=AAE= ipv4hint=192.0.2.10"},
-			want:     []string{"routed.example. 120 IN HTTPS 1 . alpn=\"h2\" ipv4hint=\"192.0.2.10\""},
+			answer:   []string{chain[0], https("1 . alpn=h2 port=8443 ech=AAE= ipv4hint=192.0.2.10")},
+			want:     []string{"routed.example. 120 IN HTTPS 1 edge.cdn.test. alpn=\"h2\" port=\"8443\" ipv4hint=\"192.0.2.10\""},
 		},
 		{
 			name:     "shortest chain lifetime",
@@ -176,35 +178,53 @@ func TestDeviceHTTPSSharedCNAMETarget(t *testing.T) {
 			answer: []string{
 				"routed.example. 60 IN CNAME www.routed.example.",
 				"www.routed.example. 300 IN CNAME edge.cdn.test.",
-				"edge.cdn.test. 120 IN HTTPS 1 . ech=AAE=",
-				"edge.cdn.test. 120 IN HTTPS 2 alt.cdn.test. alpn=h3 ech=AAE=",
+				https("1 . ech=AAE="),
+				https("2 alt.cdn.test. alpn=h3 ech=AAE="),
 			},
 			want: []string{
-				"routed.example. 60 IN HTTPS 1 .",
+				"routed.example. 60 IN HTTPS 1 edge.cdn.test.",
 				"routed.example. 60 IN HTTPS 2 alt.cdn.test. alpn=\"h3\"",
 			},
 			transport: "tcp",
 		},
 		{
+			name:     "routed alias address hides the shared owner",
+			question: routed,
+			qtype:    dns.TypeA,
+			answer:   []string{chain[0], "edge.cdn.test. 30 IN A 192.0.2.10"},
+			want:     []string{"routed.example. 30 IN A 192.0.2.10"},
+		},
+		{
 			name:     "mandatory ECH binding omitted",
 			question: routed,
-			answer:   []string{chain[0], "edge.cdn.test. 120 IN HTTPS 1 . mandatory=ech ech=AAE="},
+			answer:   []string{chain[0], https("1 . mandatory=ech ech=AAE=")},
 			want:     []string{},
 		},
-		{name: "unrelated alias", question: unrelated, answer: []string{chain[1], "edge.cdn.test. 120 IN HTTPS 1 . ech=AAE="}},
-		{name: "shared target lookup", question: shared, answer: []string{"edge.cdn.test. 120 IN HTTPS 1 . ech=AAE="}, transport: "tcp"},
-		{name: "DO request", question: routed, answer: []string{chain[0], "edge.cdn.test. 120 IN HTTPS 1 . ech=AAE="}, dnssec: true},
+		{
+			name:     "target without ECH",
+			question: routed,
+			answer:   []string{chain[0], https("1 . alpn=h2")},
+			want:     []string{"routed.example. 120 IN HTTPS 1 edge.cdn.test. alpn=\"h2\""},
+		},
+		{
+			name:     "AliasMode target",
+			question: routed,
+			answer:   []string{chain[0], https("0 svc.cdn.test.")},
+			want:     []string{"routed.example. 120 IN HTTPS 0 svc.cdn.test."},
+		},
+		{name: "unrelated alias", question: unrelated, answer: []string{chain[1], https("1 . ech=AAE=")}},
+		{name: "unrelated alias address", question: unrelated, qtype: dns.TypeA, answer: []string{chain[1], "edge.cdn.test. 30 IN A 192.0.2.10"}},
+		{name: "shared target lookup", question: shared, answer: []string{https("1 . ech=AAE=")}, transport: "tcp"},
+		{name: "DO request", question: routed, answer: []string{chain[0], https("1 . ech=AAE=")}, dnssec: true},
 		{
 			name:     "signed chain",
 			question: routed,
 			answer: []string{
 				chain[0],
 				"routed.example. 300 IN RRSIG CNAME 13 2 300 20301231000000 20200101000000 12345 routed.example. AA==",
-				"edge.cdn.test. 120 IN HTTPS 1 . ech=AAE=",
+				https("1 . ech=AAE="),
 			},
 		},
-		{name: "AliasMode target", question: routed, answer: []string{chain[0], "edge.cdn.test. 120 IN HTTPS 0 svc.cdn.test."}},
-		{name: "target without ECH", question: routed, answer: []string{chain[0], "edge.cdn.test. 120 IN HTTPS 1 . alpn=h2"}},
 		{name: "CNAME cycle", question: routed, answer: []string{chain[0], "edge.cdn.test. 300 IN CNAME routed.example."}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -221,7 +241,11 @@ func TestDeviceHTTPSSharedCNAMETarget(t *testing.T) {
 				Upstreams: []model.Upstream{upstream},
 				StripECH:  func(name string) bool { return dns.IsSubDomain("routed.example.", dns.CanonicalName(name)) },
 			})
-			q := new(dns.Msg).SetQuestion(tc.question, dns.TypeHTTPS)
+			qtype := tc.qtype
+			if qtype == 0 {
+				qtype = dns.TypeHTTPS
+			}
+			q := new(dns.Msg).SetQuestion(tc.question, qtype)
 			if tc.dnssec {
 				q.SetEdns0(1232, true)
 			}

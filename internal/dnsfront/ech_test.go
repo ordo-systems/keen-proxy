@@ -1,6 +1,8 @@
 package dnsfront
 
 import (
+	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -99,14 +101,6 @@ func TestDeviceHTTPSAliasResponsePolicy(t *testing.T) {
 		additional bool
 	}{
 		{
-			name: "external CNAME target",
-			answer: []string{
-				"routed.example. 300 IN CNAME shared.cdn.test.",
-				"shared.cdn.test. 300 IN HTTPS 1 . ech=AAE=",
-			},
-			wantKey: dns.SVCB_ECHCONFIG, wantValue: "AAE=",
-		},
-		{
 			name:    "in-rule HTTPS alias supplied in Additional",
 			answer:  []string{"routed.example. 300 IN HTTPS 0 svc.routed.example."},
 			extra:   []string{"svc.routed.example. 300 IN HTTPS 1 . alpn=h2 ech=AAE="},
@@ -151,5 +145,345 @@ func TestDeviceHTTPSAliasResponsePolicy(t *testing.T) {
 				t.Fatalf("binding parameters: %v, want only %v=%s", binding, tc.wantKey, tc.wantValue)
 			}
 		})
+	}
+}
+
+func TestDeviceSharedCNAMETarget(t *testing.T) {
+	const (
+		routed    = "routed.example."
+		unrelated = "unrelated.example."
+		shared    = "edge.cdn.test."
+	)
+	chain := []string{
+		"routed.example. 300 IN CNAME edge.cdn.test.",
+		"unrelated.example. 300 IN CNAME edge.cdn.test.",
+	}
+	https := func(data string) string { return "edge.cdn.test. 120 IN HTTPS " + data }
+	for _, tc := range []struct {
+		name      string
+		question  string
+		qtype     uint16
+		answer    []string
+		ns        []string
+		dnssec    bool
+		want      []string // nil keeps the upstream reply for the question
+		wantNs    []string
+		transport string
+	}{
+		{
+			name:     "routed alias receives its own binding for the same endpoint",
+			question: routed,
+			answer:   []string{chain[0], https("1 . alpn=h2 port=8443 ech=AAE= ipv4hint=192.0.2.10")},
+			want:     []string{"routed.example. 120 IN HTTPS 1 edge.cdn.test. alpn=\"h2\" port=\"8443\" ipv4hint=\"192.0.2.10\""},
+		},
+		{
+			name:     "shortest chain lifetime",
+			question: routed,
+			answer: []string{
+				"routed.example. 60 IN CNAME www.routed.example.",
+				"www.routed.example. 300 IN CNAME edge.cdn.test.",
+				https("1 . ech=AAE="),
+				https("2 alt.cdn.test. alpn=h3 ech=AAE="),
+			},
+			want: []string{
+				"routed.example. 60 IN HTTPS 1 edge.cdn.test.",
+				"routed.example. 60 IN HTTPS 2 alt.cdn.test. alpn=\"h3\"",
+			},
+			transport: "tcp",
+		},
+		{
+			name:     "routed alias address hides the shared owner",
+			question: routed,
+			qtype:    dns.TypeA,
+			answer:   []string{chain[0], "edge.cdn.test. 30 IN A 192.0.2.10"},
+			want:     []string{"routed.example. 30 IN A 192.0.2.10"},
+		},
+		{
+			name:     "mandatory ECH binding omitted",
+			question: routed,
+			answer:   []string{chain[0], https("1 . mandatory=ech ech=AAE=")},
+			want:     []string{},
+		},
+		{
+			name:     "target without ECH",
+			question: routed,
+			answer:   []string{chain[0], https("1 . alpn=h2")},
+			want:     []string{"routed.example. 120 IN HTTPS 1 edge.cdn.test. alpn=\"h2\""},
+		},
+		{
+			name:     "AliasMode target",
+			question: routed,
+			answer:   []string{chain[0], https("0 svc.cdn.test.")},
+			want:     []string{"routed.example. 120 IN HTTPS 0 svc.cdn.test."},
+		},
+		{
+			name:     "SVCB keeps its endpoint and ECH",
+			question: routed,
+			qtype:    dns.TypeSVCB,
+			answer:   []string{chain[0], "edge.cdn.test. 120 IN SVCB 1 . alpn=h2 port=8443 ech=AAE="},
+			want:     []string{"routed.example. 120 IN SVCB 1 edge.cdn.test. alpn=\"h2\" port=\"8443\" ech=\"AAE=\""},
+		},
+		{
+			name:     "cross-zone NODATA loses foreign authority",
+			question: routed,
+			qtype:    dns.TypeAAAA,
+			answer:   []string{"routed.example. 5 IN CNAME edge.cdn.test."},
+			ns:       []string{"cdn.test. 3600 IN SOA ns.cdn.test. host.cdn.test. 1 7200 3600 1209600 300"},
+			want:     []string{},
+			wantNs:   []string{},
+		},
+		{
+			name:     "same-zone NODATA lifetime capped by the alias",
+			question: routed,
+			qtype:    dns.TypeAAAA,
+			answer:   []string{"routed.example. 5 IN CNAME edge.example."},
+			ns:       []string{"example. 3600 IN SOA ns.example. host.example. 1 7200 3600 1209600 300"},
+			want:     []string{},
+			wantNs:   []string{"example. 5 IN SOA ns.example. host.example. 1 7200 3600 1209600 300"},
+		},
+		{
+			name:     "signed NODATA authority",
+			question: routed,
+			qtype:    dns.TypeAAAA,
+			answer:   []string{"routed.example. 5 IN CNAME edge.example."},
+			ns: []string{
+				"example. 3600 IN SOA ns.example. host.example. 1 7200 3600 1209600 300",
+				"example. 3600 IN RRSIG SOA 13 1 3600 20301231000000 20200101000000 12345 example. AA==",
+			},
+		},
+		{
+			name:     "explicit CNAME question",
+			question: routed,
+			qtype:    dns.TypeCNAME,
+			answer:   []string{chain[0]},
+			ns:       []string{"example. 3600 IN SOA ns.example. host.example. 1 7200 3600 1209600 300"},
+			want:     []string{},
+			wantNs:   []string{},
+		},
+		{
+			name:     "cross-zone NODATA with target name servers",
+			question: routed,
+			qtype:    dns.TypeAAAA,
+			answer:   []string{"routed.example. 5 IN CNAME edge.cdn.test."},
+			ns: []string{
+				"cdn.test. 3600 IN SOA ns.cdn.test. host.cdn.test. 1 7200 3600 1209600 300",
+				"cdn.test. 3600 IN NS ns.cdn.test.",
+			},
+			want:   []string{},
+			wantNs: []string{},
+		},
+		{
+			name:     "same-zone NODATA drops foreign name servers",
+			question: routed,
+			qtype:    dns.TypeAAAA,
+			answer:   []string{"routed.example. 5 IN CNAME edge.example."},
+			ns: []string{
+				"example. 3600 IN SOA ns.example. host.example. 1 7200 3600 1209600 300",
+				"cdn.test. 3600 IN NS ns.cdn.test.",
+			},
+			want:   []string{},
+			wantNs: []string{"example. 5 IN SOA ns.example. host.example. 1 7200 3600 1209600 300"},
+		},
+		{
+			name:     "every binding omitted drops target authority",
+			question: routed,
+			answer:   []string{chain[0], https("1 . mandatory=ech ech=AAE=")},
+			ns:       []string{"cdn.test. 3600 IN NS ns.cdn.test."},
+			want:     []string{},
+			wantNs:   []string{},
+		},
+		{name: "ANY question with a CNAME-only reply", question: routed, qtype: dns.TypeANY, answer: []string{chain[0]}, want: []string{}, wantNs: []string{}},
+		{
+			name:     "ANY question with terminal records",
+			question: routed,
+			qtype:    dns.TypeANY,
+			answer: []string{
+				chain[0],
+				"edge.cdn.test. 0 IN A 192.0.2.10",
+				"edge.cdn.test. 30 IN AAAA 2001:db8::10",
+				"edge.cdn.test. 30 IN DNAME other.test.",
+				https("1 . ech=AAE="),
+			},
+			ns:     []string{"cdn.test. 3600 IN NS ns.cdn.test."},
+			want:   []string{},
+			wantNs: []string{},
+		},
+		{
+			name:     "DNAME question publishes no subtree redirect",
+			question: routed,
+			qtype:    dns.TypeDNAME,
+			answer:   []string{chain[0], "edge.cdn.test. 30 IN DNAME other.test."},
+			ns:       []string{"cdn.test. 3600 IN NS ns.cdn.test."},
+			want:     []string{},
+			wantNs:   []string{},
+		},
+		{name: "target DNAME lookup", question: shared, qtype: dns.TypeDNAME, answer: []string{"edge.cdn.test. 30 IN DNAME other.test."}},
+		{
+			name:     "SOA question publishes no alias zone apex",
+			question: routed,
+			qtype:    dns.TypeSOA,
+			answer:   []string{"routed.example. 5 IN CNAME cdn.test.", "cdn.test. 3600 IN SOA ns.cdn.test. host.cdn.test. 1 7200 3600 1209600 300"},
+			ns:       []string{"cdn.test. 3600 IN NS ns.cdn.test."},
+			want:     []string{},
+			wantNs:   []string{},
+		},
+		{
+			name:     "NS question publishes no alias name servers",
+			question: routed,
+			qtype:    dns.TypeNS,
+			answer:   []string{"routed.example. 5 IN CNAME cdn.test.", "cdn.test. 3600 IN NS ns.cdn.test."},
+			want:     []string{},
+			wantNs:   []string{},
+		},
+		{name: "target apex SOA lookup", question: "cdn.test.", qtype: dns.TypeSOA, answer: []string{"cdn.test. 3600 IN SOA ns.cdn.test. host.cdn.test. 1 7200 3600 1209600 300"}},
+		{name: "target apex NS lookup", question: "cdn.test.", qtype: dns.TypeNS, answer: []string{"cdn.test. 3600 IN NS ns.cdn.test."}},
+		{name: "alias DNSKEY lookup", question: routed, qtype: dns.TypeDNSKEY, answer: []string{chain[0], "edge.cdn.test. 30 IN DNSKEY 257 3 13 AAE="}, want: []string{}},
+		{name: "target DNSKEY lookup", question: shared, qtype: dns.TypeDNSKEY, answer: []string{"edge.cdn.test. 30 IN DNSKEY 257 3 13 AAE="}},
+		{name: "alias DS lookup", question: routed, qtype: dns.TypeDS, answer: []string{chain[0], "edge.cdn.test. 30 IN DS 12345 13 2 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}, want: []string{}},
+		{name: "target DS lookup", question: shared, qtype: dns.TypeDS, answer: []string{"edge.cdn.test. 30 IN DS 12345 13 2 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}},
+		{
+			name:     "alias ZONEMD lookup",
+			question: routed, qtype: dns.TypeZONEMD,
+			answer: []string{chain[0], "edge.cdn.test. 30 IN ZONEMD 1 1 1 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"},
+			ns:     []string{"cdn.test. 3600 IN NS ns.cdn.test."},
+			want:   []string{}, wantNs: []string{},
+		},
+		{name: "target ZONEMD lookup", question: shared, qtype: dns.TypeZONEMD, answer: []string{"edge.cdn.test. 30 IN ZONEMD 1 1 1 00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"}},
+		{
+			name:     "alias CSYNC lookup",
+			question: routed, qtype: dns.TypeCSYNC,
+			answer: []string{chain[0], "edge.cdn.test. 30 IN CSYNC 1 3 A NS AAAA"},
+			ns:     []string{"cdn.test. 3600 IN NS ns.cdn.test."},
+			want:   []string{}, wantNs: []string{},
+		},
+		{name: "target CSYNC lookup", question: shared, qtype: dns.TypeCSYNC, answer: []string{"edge.cdn.test. 30 IN CSYNC 1 3 A NS AAAA"}},
+		{name: "ANY question for an unrelated alias", question: unrelated, qtype: dns.TypeANY, answer: []string{chain[1]}},
+		{name: "unrelated CNAME question", question: unrelated, qtype: dns.TypeCNAME, answer: []string{chain[1]}},
+		{name: "incomplete address chain stays followable", question: routed, qtype: dns.TypeA, answer: []string{chain[0]}},
+		{name: "separate target address lookup", question: shared, qtype: dns.TypeA, answer: []string{"edge.cdn.test. 30 IN A 192.0.2.10"}},
+		{name: "unrelated alias", question: unrelated, answer: []string{chain[1], https("1 . ech=AAE=")}},
+		{name: "unrelated alias address", question: unrelated, qtype: dns.TypeA, answer: []string{chain[1], "edge.cdn.test. 30 IN A 192.0.2.10"}},
+		{name: "shared target lookup", question: shared, answer: []string{https("1 . ech=AAE=")}, transport: "tcp"},
+		{name: "DO request", question: routed, answer: []string{chain[0], https("1 . ech=AAE=")}, dnssec: true},
+		{
+			name:     "signed chain",
+			question: routed,
+			answer: []string{
+				chain[0],
+				"routed.example. 300 IN RRSIG CNAME 13 2 300 20301231000000 20200101000000 12345 routed.example. AA==",
+				https("1 . ech=AAE="),
+			},
+		},
+		{name: "CNAME cycle", question: routed, answer: []string{chain[0], "edge.cdn.test. 300 IN CNAME routed.example."}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer, ns := parseRRs(t, tc.answer), parseRRs(t, tc.ns)
+			upstream := upstreamWithResponse(t, func(req *dns.Msg) *dns.Msg {
+				m := new(dns.Msg).SetReply(req)
+				m.AuthenticatedData = true
+				for _, rr := range answer {
+					m.Answer = append(m.Answer, dns.Copy(rr))
+				}
+				for _, rr := range ns {
+					m.Ns = append(m.Ns, dns.Copy(rr))
+				}
+				return m
+			})
+			s := startServer(t, Config{
+				Upstreams: []model.Upstream{upstream},
+				StripECH:  func(name string) bool { return dns.IsSubDomain("routed.example.", dns.CanonicalName(name)) },
+			})
+			qtype := tc.qtype
+			if qtype == 0 {
+				qtype = dns.TypeHTTPS
+			}
+			q := new(dns.Msg).SetQuestion(tc.question, qtype)
+			if tc.dnssec {
+				q.SetEdns0(1232, true)
+			}
+			transport := tc.transport
+			if transport == "" {
+				transport = "udp"
+			}
+			c := dns.Client{Net: transport, Timeout: time.Second}
+			r, _, err := c.Exchange(q, s.Addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, wantNs, wantAD := answer, ns, true
+			if tc.want != nil {
+				want, wantNs, wantAD = parseRRs(t, tc.want), parseRRs(t, tc.wantNs), false
+			}
+			if r.Rcode != dns.RcodeSuccess || r.AuthenticatedData != wantAD || len(r.Answer) != len(want) || len(r.Ns) != len(wantNs) {
+				t.Fatalf("reply %v, want answer %v and authority %v", r, want, wantNs)
+			}
+			for i, got := range slices.Concat(r.Answer, r.Ns) {
+				expected := slices.Concat(want, wantNs)[i]
+				// Allow one second of TTL aging between upstream receipt and reply.
+				got = dns.Copy(got)
+				if expected.Header().Ttl-got.Header().Ttl <= 1 {
+					got.Header().Ttl = expected.Header().Ttl
+				}
+				if got.String() != expected.String() {
+					t.Fatalf("record %d = %v, want %v", i, got, expected)
+				}
+			}
+		})
+	}
+}
+
+func parseRRs(t *testing.T, lines []string) []dns.RR {
+	t.Helper()
+	records := []dns.RR{}
+	for _, line := range lines {
+		rr, err := dns.NewRR(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, rr)
+	}
+	return records
+}
+
+// A header that announces a question without one decodes to an empty question
+// list. The reply policy must not index it, and the listener must keep serving.
+func TestRoutedPolicyListenerSurvivesMissingQuestion(t *testing.T) {
+	upstream := upstreamWithResponse(t, func(req *dns.Msg) *dns.Msg {
+		m := new(dns.Msg).SetReply(req)
+		rr, err := dns.NewRR(req.Question[0].Name + " 30 IN A 192.0.2.10")
+		if err != nil {
+			panic(err)
+		}
+		m.Answer = []dns.RR{rr}
+		return m
+	})
+	s := startServer(t, Config{
+		Upstreams: []model.Upstream{upstream},
+		StripECH:  func(name string) bool { return dns.IsSubDomain("routed.example.", name) },
+	})
+	conn, err := net.Dial("udp", s.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// ID 0x1234, RD set, QDCOUNT 1, no question section.
+	if _, err := conn.Write([]byte{0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := new(dns.Msg)
+	if err := reply.Unpack(buf[:n]); err != nil || reply.Rcode != dns.RcodeFormatError {
+		t.Fatalf("reply to a missing question: %v, %v", reply, err)
+	}
+	r := query(t, s.Addr(), "udp", "routed.example.", dns.TypeA)
+	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 {
+		t.Fatalf("listener did not answer the next query: %v", r)
 	}
 }

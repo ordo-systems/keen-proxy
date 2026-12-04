@@ -43,7 +43,9 @@ type Config struct {
 	BlockReason      func(string) string
 	OnBlock          func(name, client, source string)
 	Observe          func(name string, response *dns.Msg, receivedAt time.Time)
-	// StripECH identifies HTTPS questions whose ordinary TLS name is needed for routing.
+	// StripECH identifies questions whose ordinary TLS name is needed for routing.
+	// Their HTTPS replies lose ECH, and CNAME chains to owners outside the rules
+	// are replaced by records owned by the question for every query type.
 	StripECH      func(name string) bool
 	Listen        string
 	IPv4Only      bool   // Limit wildcard listeners, not upstream transports.
@@ -265,6 +267,12 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 			resp = reply(req, dns.RcodeServerFailure)
 		}
 	}
+	// Apply the routing reply policy after aging so that it cannot hide the
+	// expiry of the original chain from finalizeAnswerTTLs.
+	// A decoded request can lack its question; resolve already answered FORMERR.
+	if match := s.cfg.StripECH; match != nil && len(req.Question) == 1 && match(req.Question[0].Name) {
+		scopeRoutedReply(req, resp, match)
+	}
 	resp.Id = req.Id
 	if isUDP {
 		size := uint16(dns.MinMsgSize)
@@ -331,11 +339,7 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time
 		}
 	}
 
-	resp, receivedAt := resolver.resolveRaw(ctx, req)
-	if match := s.cfg.StripECH; q.Qtype == dns.TypeHTTPS && match != nil && match(q.Name) {
-		stripECH(req, resp, match)
-	}
-	return resp, receivedAt
+	return resolver.resolveRaw(ctx, req)
 }
 
 func (s *Server) observe(req, resp *dns.Msg, receivedAt time.Time) {

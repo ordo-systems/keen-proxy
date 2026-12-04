@@ -186,7 +186,8 @@ func scopeNegativeAuthority(resp *dns.Msg, question string, ttl uint32) bool {
 func zoneBound(rrtype uint16) bool {
 	switch rrtype {
 	case dns.TypeDNAME, dns.TypeSOA, dns.TypeNS, dns.TypeDS, dns.TypeDNSKEY,
-		dns.TypeCDS, dns.TypeCDNSKEY, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
+		dns.TypeCDS, dns.TypeCDNSKEY, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM,
+		dns.TypeZONEMD, dns.TypeCSYNC:
 		return true
 	}
 	return false

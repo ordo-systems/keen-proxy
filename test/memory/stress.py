@@ -787,20 +787,30 @@ def udp_snapshots(fixture):
     return snapshots
 
 
-def link_snapshots(fixture):
-    """Interface RX/TX error and drop counters.
+# Interface state that the sbserver TUN devices take with them on exit.
+INTERFACE_SNAPSHOTS = (
+    ("links", ("ip", "-s", "link", "show")),
+    ("addresses", ("ip", "-details", "address", "show")),
+    ("routes", ("ip", "route", "show", "table", "all")),
+)
+
+
+def interface_snapshots(fixture):
+    """Interface counters, addresses and routes, keyed by kind and role.
 
     The WAN tunnel interfaces (memwg1, memwg2) are non-persistent TUN devices
-    owned by sbserver, so they disappear once SIGQUIT ends it.
+    owned by sbserver, so they disappear with their addresses and device
+    routes once SIGQUIT ends it. The later failure snapshot cannot see them.
     """
     snapshots = {}
-    for role, namespace in (("router", fixture.router), ("wan", fixture.wan)):
-        snapshot = {"started_at": time.monotonic()}
-        try:
-            snapshot["output"] = fixture.execute(namespace, "ip", "-s", "link", "show", timeout=0.5)
-        except Exception as exc:
-            snapshot["error"] = str(exc)
-        snapshots[role] = snapshot
+    for kind, args in INTERFACE_SNAPSHOTS:
+        for role, namespace in (("router", fixture.router), ("wan", fixture.wan)):
+            snapshot = {"started_at": time.monotonic()}
+            try:
+                snapshot["output"] = fixture.execute(namespace, *args, timeout=0.5)
+            except Exception as exc:
+                snapshot["error"] = str(exc)
+            snapshots.setdefault(kind, {})[role] = snapshot
     return snapshots
 
 
@@ -965,9 +975,9 @@ def capture_live_stall(fixture, stall, run_state=None):
         except Exception as exc:
             capture["api_stats_error"] = str(exc)
         # SIGQUIT closes the tunnel sockets and removes the sbserver TUN
-        # interfaces, so keep their drop and error counters first.
+        # interfaces, so keep their counters, addresses and routes first.
         capture["udp"] = udp_snapshots(fixture)
-        capture["links"] = link_snapshots(fixture)
+        capture.update(interface_snapshots(fixture))
         client_before = client_snapshot(run_state)
         capture["client_before_signal"] = client_before
         capture["diagnostic_shutdown_at"] = time.monotonic()

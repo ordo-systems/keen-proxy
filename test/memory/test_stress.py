@@ -845,6 +845,8 @@ class StressTests(unittest.TestCase):
             daemon, server = GoProc(45, directory / "keenproxy.log"), GoProc(46, directory / "sbserver.log")
             udp_row = "  1: 00000000:1EDE 00000000:0000 07 00000000:00000000 00:00000000 00000000 0 0 1 2 0 17"
             link_row = "5: memwg1: <POINTOPOINT,UP> mtu 1400\n    RX:  bytes packets errors dropped\n    9000 90 0 23"
+            address_row = "5: memwg1: <POINTOPOINT,UP> mtu 1400\n    inet 198.51.100.1/24 scope global memwg1"
+            route_row = "198.51.100.0/24 dev memwg1 proto kernel scope link src 198.51.100.1"
 
             def execute(_fixture, namespace, *args, timeout):
                 calls.append((namespace, process.poll(), stop.exists(), args, timeout))
@@ -856,7 +858,7 @@ class StressTests(unittest.TestCase):
                     # sbserver owns the non-persistent TUN interfaces.
                     if server.poll() is not None:
                         raise AssertionError("memwg1 read after sbserver exited")
-                    return link_row
+                    return {"link": link_row, "address": address_row, "route": route_row}[next(arg for arg in args[1:] if not arg.startswith("-"))]
                 if namespace == "router":
                     raise subprocess.TimeoutExpired(args, timeout)
                 return f"{namespace}: socket state"
@@ -884,10 +886,12 @@ class StressTests(unittest.TestCase):
             ss = [(name, None, False, ("ss", "-tinmp"), 0.5) for name in ("client", "router", "wan")]
             udp = [(name, None, False, ("cat", "/proc/net/" + table), 0.5)
                    for name in ("router", "wan") for table in ("udp", "udp6")]
-            links = [(name, None, False, ("ip", "-s", "link", "show"), 0.5) for name in ("router", "wan")]
+            links = [(name, None, False, args, 0.5) for _kind, args in stress.INTERFACE_SNAPSHOTS for name in ("router", "wan")]
             self.assertEqual(calls, ss * 2 + udp + links)
             self.assertEqual(daemon.signals + server.signals, [stress.signal.SIGQUIT] * 2)
             self.assertTrue(capture["links"]["wan"]["output"].endswith(" 23"))
+            self.assertIn("inet 198.51.100.1/24", capture["addresses"]["wan"]["output"])
+            self.assertEqual(capture["routes"]["wan"]["output"], route_row)
             self.assertTrue(capture["client_before_signal"]["running"])
             self.assertIn("diagnostic_shutdown_at", capture)
             self.assertNotIn("interrupted", capture["recovery"])

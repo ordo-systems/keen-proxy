@@ -1,6 +1,7 @@
 package dnsfront
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -162,8 +163,10 @@ func TestDeviceSharedCNAMETarget(t *testing.T) {
 		question  string
 		qtype     uint16
 		answer    []string
+		ns        []string
 		dnssec    bool
-		want      []string // nil keeps the upstream answer for the question
+		want      []string // nil keeps the upstream reply for the question
+		wantNs    []string
 		transport string
 	}{
 		{
@@ -212,6 +215,24 @@ func TestDeviceSharedCNAMETarget(t *testing.T) {
 			answer:   []string{chain[0], https("0 svc.cdn.test.")},
 			want:     []string{"routed.example. 120 IN HTTPS 0 svc.cdn.test."},
 		},
+		{
+			name:     "SVCB keeps its endpoint and ECH",
+			question: routed,
+			qtype:    dns.TypeSVCB,
+			answer:   []string{chain[0], "edge.cdn.test. 120 IN SVCB 1 . alpn=h2 port=8443 ech=AAE="},
+			want:     []string{"routed.example. 120 IN SVCB 1 edge.cdn.test. alpn=\"h2\" port=\"8443\" ech=\"AAE=\""},
+		},
+		{
+			name:     "NODATA negative lifetime capped by the alias",
+			question: routed,
+			qtype:    dns.TypeAAAA,
+			answer:   []string{"routed.example. 5 IN CNAME edge.cdn.test."},
+			ns:       []string{"cdn.test. 3600 IN SOA ns.cdn.test. host.cdn.test. 1 7200 3600 1209600 300"},
+			want:     []string{},
+			wantNs:   []string{"cdn.test. 5 IN SOA ns.cdn.test. host.cdn.test. 1 7200 3600 1209600 5"},
+		},
+		{name: "incomplete address chain stays followable", question: routed, qtype: dns.TypeA, answer: []string{chain[0]}},
+		{name: "separate target address lookup", question: shared, qtype: dns.TypeA, answer: []string{"edge.cdn.test. 30 IN A 192.0.2.10"}},
 		{name: "unrelated alias", question: unrelated, answer: []string{chain[1], https("1 . ech=AAE=")}},
 		{name: "unrelated alias address", question: unrelated, qtype: dns.TypeA, answer: []string{chain[1], "edge.cdn.test. 30 IN A 192.0.2.10"}},
 		{name: "shared target lookup", question: shared, answer: []string{https("1 . ech=AAE=")}, transport: "tcp"},
@@ -228,12 +249,15 @@ func TestDeviceSharedCNAMETarget(t *testing.T) {
 		{name: "CNAME cycle", question: routed, answer: []string{chain[0], "edge.cdn.test. 300 IN CNAME routed.example."}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			answer := parseRRs(t, tc.answer)
+			answer, ns := parseRRs(t, tc.answer), parseRRs(t, tc.ns)
 			upstream := upstreamWithResponse(t, func(req *dns.Msg) *dns.Msg {
 				m := new(dns.Msg).SetReply(req)
 				m.AuthenticatedData = true
 				for _, rr := range answer {
 					m.Answer = append(m.Answer, dns.Copy(rr))
+				}
+				for _, rr := range ns {
+					m.Ns = append(m.Ns, dns.Copy(rr))
 				}
 				return m
 			})
@@ -258,21 +282,25 @@ func TestDeviceSharedCNAMETarget(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want, wantAD := answer, true
+			want, wantNs, wantAD := answer, ns, true
 			if tc.want != nil {
-				want, wantAD = parseRRs(t, tc.want), false
+				want, wantNs, wantAD = parseRRs(t, tc.want), parseRRs(t, tc.wantNs), false
 			}
-			if r.Rcode != dns.RcodeSuccess || r.AuthenticatedData != wantAD || len(r.Answer) != len(want) {
-				t.Fatalf("reply %v, want answer %v", r, want)
+			if r.Rcode != dns.RcodeSuccess || r.AuthenticatedData != wantAD || len(r.Answer) != len(want) || len(r.Ns) != len(wantNs) {
+				t.Fatalf("reply %v, want answer %v and authority %v", r, want, wantNs)
 			}
-			for i := range want {
+			for i, got := range slices.Concat(r.Answer, r.Ns) {
+				expected := slices.Concat(want, wantNs)[i]
 				// Allow one second of TTL aging between upstream receipt and reply.
-				got := dns.Copy(r.Answer[i])
-				if want[i].Header().Ttl-got.Header().Ttl <= 1 {
-					got.Header().Ttl = want[i].Header().Ttl
+				got = dns.Copy(got)
+				if expected.Header().Ttl-got.Header().Ttl <= 1 {
+					got.Header().Ttl = expected.Header().Ttl
 				}
-				if got.String() != want[i].String() {
-					t.Fatalf("answer %d = %v, want %v", i, r.Answer[i], want[i])
+				if soa, ok := got.(*dns.SOA); ok && expected.(*dns.SOA).Minttl-soa.Minttl <= 1 {
+					soa.Minttl = expected.(*dns.SOA).Minttl
+				}
+				if got.String() != expected.String() {
+					t.Fatalf("record %d = %v, want %v", i, got, expected)
 				}
 			}
 		})

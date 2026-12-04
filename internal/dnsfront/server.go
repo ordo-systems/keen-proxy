@@ -267,6 +267,11 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 			resp = reply(req, dns.RcodeServerFailure)
 		}
 	}
+	// Apply the routing reply policy after aging so that it cannot hide the
+	// expiry of the original chain from finalizeAnswerTTLs.
+	if match := s.cfg.StripECH; match != nil && match(req.Question[0].Name) {
+		scopeRoutedReply(req, resp, match)
+	}
 	resp.Id = req.Id
 	if isUDP {
 		size := uint16(dns.MinMsgSize)
@@ -333,11 +338,7 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time
 		}
 	}
 
-	resp, receivedAt := resolver.resolveRaw(ctx, req)
-	if match := s.cfg.StripECH; match != nil && match(q.Name) {
-		scopeRoutedReply(req, resp, match)
-	}
-	return resp, receivedAt
+	return resolver.resolveRaw(ctx, req)
 }
 
 func (s *Server) observe(req, resp *dns.Msg, receivedAt time.Time) {

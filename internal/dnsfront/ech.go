@@ -56,7 +56,9 @@ func scopeRoutedReply(req, resp *dns.Msg, match func(string) bool) {
 // bypass this policy. The chain and the target records are therefore replaced
 // by copies owned by the question, for every query type, with the shortest
 // lifetime in the chain. Replies for other names, including the target, stay
-// unchanged. Signed answers and CNAME cycles are left as they are.
+// unchanged. It runs on the reply after TTL aging, so the positive expiry of
+// the original chain has already been enforced. Signed answers, CNAME cycles
+// and incomplete chains are left as they are.
 func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 	question := req.Question[0]
 	cnames := make(map[string]*dns.CNAME)
@@ -87,29 +89,58 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 		return
 	}
 	answer := []dns.RR{}
+	found := false
 	for _, rr := range resp.Answer {
 		header := rr.Header()
 		if header.Rrtype != question.Qtype || normalizeName(header.Name) != current {
 			continue
 		}
+		found = true
 		copied := dns.Copy(rr)
-		if binding, ok := copied.(*dns.HTTPS); ok && binding.Priority != 0 {
-			if mandatoryECH(binding) {
+		var binding *dns.SVCB
+		switch record := copied.(type) {
+		case *dns.HTTPS:
+			if record.Priority != 0 && mandatoryECH(record) {
 				continue
 			}
-			removeECH(binding)
-			// In ServiceMode "." names the record owner; keep the endpoint
-			// the client would have reached through the chain.
-			if binding.Target == "." {
-				binding.Target = header.Name
+			if record.Priority != 0 {
+				removeECH(record)
 			}
+			binding = &record.SVCB
+		case *dns.SVCB:
+			binding = record
+		}
+		// In ServiceMode "." names the record owner; keep the endpoint and
+		// parameters the client would have reached through the chain.
+		if binding != nil && binding.Priority != 0 && binding.Target == "." {
+			binding.Target = header.Name
 		}
 		copied.Header().Name = question.Name
 		copied.Header().Ttl = min(header.Ttl, ttl)
 		answer = append(answer, copied)
 	}
+	if !found && !capNegativeLifetime(resp, ttl) {
+		// Without a terminal RRset or an SOA, the upstream returned an
+		// incomplete chain that the client must still be able to follow.
+		return
+	}
 	resp.Answer = answer
 	resp.AuthenticatedData = false
+}
+
+// capNegativeLifetime limits the negative caching time of a NODATA reply to
+// the shortest CNAME lifetime, because the synthesized negative answer now
+// applies to the alias itself. It reports false when no SOA proves NODATA.
+func capNegativeLifetime(resp *dns.Msg, ttl uint32) bool {
+	proven := false
+	for _, rr := range resp.Ns {
+		if soa, ok := rr.(*dns.SOA); ok {
+			soa.Hdr.Ttl = min(soa.Hdr.Ttl, ttl)
+			soa.Minttl = min(soa.Minttl, ttl)
+			proven = true
+		}
+	}
+	return proven
 }
 
 // mandatoryECH reports a binding that clients must not use without ECH.

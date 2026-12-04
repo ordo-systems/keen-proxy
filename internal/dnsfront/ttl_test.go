@@ -337,40 +337,67 @@ func TestLANReplyZeroCNAMEPasses(t *testing.T) {
 	}
 }
 
-// A zero-TTL CNAME must not hide the expiry of the one-second A it leads to.
+// A zero-TTL CNAME must not hide the expiry of the one-second A it leads to,
+// including when a routing rule replaces the chain with an alias-owned address.
 func TestLANReplyExpiredZeroMixedChainFails(t *testing.T) {
-	entered := make(chan struct{}, 1)
-	release := make(chan struct{})
-	s := startServer(t, Config{
-		Upstreams: []model.Upstream{upstreamWithAnswer(t, func(name string) []dns.RR {
-			return []dns.RR{
-				&dns.CNAME{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 0}, Target: "cdn.example.net."},
-				&dns.A{Hdr: dns.RR_Header{Name: "cdn.example.net.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1}, A: net.ParseIP("203.0.113.1")},
+	for _, tc := range []struct {
+		name    string
+		rule    bool
+		wait    time.Duration
+		expired bool
+	}{
+		{name: "plain chain expired", wait: 1050 * time.Millisecond, expired: true},
+		{name: "routed alias before expiry", rule: true},
+		{name: "routed alias expired", rule: true, wait: 1050 * time.Millisecond, expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entered := make(chan struct{}, 1)
+			release := make(chan struct{})
+			cfg := Config{
+				Upstreams: []model.Upstream{upstreamWithAnswer(t, func(name string) []dns.RR {
+					return []dns.RR{
+						&dns.CNAME{Hdr: dns.RR_Header{Name: name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 0}, Target: "cdn.example.net."},
+						&dns.A{Hdr: dns.RR_Header{Name: "cdn.example.net.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1}, A: net.ParseIP("203.0.113.1")},
+					}
+				})},
+				Observe: func(string, *dns.Msg, time.Time) {
+					entered <- struct{}{}
+					<-release
+				},
 			}
-		})},
-		Observe: func(string, *dns.Msg, time.Time) {
-			entered <- struct{}{}
-			<-release
-		},
-	})
-	client := &dns.Client{Net: "udp", Timeout: 5 * time.Second}
-	req := new(dns.Msg)
-	req.SetQuestion("example.com.", dns.TypeA)
-	done := make(chan *dns.Msg, 1)
-	go func() {
-		resp, _, _ := client.Exchange(req, s.Addr())
-		done <- resp
-	}()
-	select {
-	case <-entered:
-	case <-time.After(3 * time.Second):
-		t.Fatal("observer was not reached")
-	}
-	time.Sleep(1050 * time.Millisecond)
-	close(release)
-	resp := <-done
-	if resp == nil || resp.Rcode != dns.RcodeServerFailure || len(resp.Answer) != 0 {
-		t.Fatalf("expired zero-mixed chain reached the client: %v", resp)
+			if tc.rule {
+				cfg.StripECH = func(name string) bool { return name == "example.com." }
+			}
+			s := startServer(t, cfg)
+			client := &dns.Client{Net: "udp", Timeout: 5 * time.Second}
+			req := new(dns.Msg)
+			req.SetQuestion("example.com.", dns.TypeA)
+			done := make(chan *dns.Msg, 1)
+			go func() {
+				resp, _, _ := client.Exchange(req, s.Addr())
+				done <- resp
+			}()
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("observer was not reached")
+			}
+			time.Sleep(tc.wait)
+			close(release)
+			resp := <-done
+			if tc.expired {
+				if resp == nil || resp.Rcode != dns.RcodeServerFailure || len(resp.Answer) != 0 {
+					t.Fatalf("expired zero-mixed chain reached the client: %v", resp)
+				}
+				return
+			}
+			if resp == nil || resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
+				t.Fatalf("live routed chain: %v", resp)
+			}
+			if a, ok := resp.Answer[0].(*dns.A); !ok || a.Hdr.Name != "example.com." || a.Hdr.Ttl != 0 || a.A.String() != "203.0.113.1" {
+				t.Fatalf("live routed address: %v, want example.com. with TTL 0", resp.Answer[0])
+			}
+		})
 	}
 }
 

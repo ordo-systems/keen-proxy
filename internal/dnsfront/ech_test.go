@@ -150,6 +150,53 @@ func TestDeviceHTTPSAliasResponsePolicy(t *testing.T) {
 	}
 }
 
+func TestDeviceOutsideReplyOmitsRoutedECHHints(t *testing.T) {
+	const (
+		question = "plain.example."
+		alias    = "plain.example. 60 IN HTTPS 0 routed.example."
+		hint     = "routed.example. 60 IN HTTPS 1 . mandatory=ech ech=AAE="
+		outside  = "other.example. 60 IN HTTPS 1 . ech=AAE="
+		ordinary = "routed.example. 60 IN HTTPS 2 . alpn=h2"
+		mixed    = "Routed.example. 60 IN HTTPS 0 edge.example."
+		pure     = "alias.routed.example. 60 IN HTTPS 0 edge.example."
+		cname    = "plain.example. 60 IN CNAME routed.example."
+		service  = "plain.example. 60 IN HTTPS 1 routed.example. mandatory=ech ech=AAE="
+		sig      = "routed.example. 60 IN RRSIG HTTPS 13 2 60 20301231000000 20200101000000 12345 example. AA=="
+	)
+	for _, tc := range []struct {
+		name       string
+		answer     []string
+		extra      []string
+		wantAnswer string
+		wantExtra  []string
+	}{
+		{name: "HTTPS alias", answer: []string{alias}, wantAnswer: alias, wantExtra: []string{outside, pure}},
+		{name: "CNAME into rule", answer: []string{cname, hint}, wantAnswer: service, wantExtra: []string{outside, pure}},
+		{name: "signed Additional", answer: []string{alias}, extra: []string{sig}, wantAnswer: alias, wantExtra: []string{hint, outside, ordinary, mixed, pure, sig}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := parseRRs(t, tc.answer)
+			extra := parseRRs(t, append([]string{hint, outside, ordinary, mixed, pure}, tc.extra...))
+			upstream := upstreamWithResponse(t, func(req *dns.Msg) *dns.Msg {
+				resp := new(dns.Msg).SetReply(req)
+				resp.Answer, resp.Extra = answer, extra
+				return resp
+			})
+			s := startServer(t, Config{
+				Upstreams: []model.Upstream{upstream},
+				StripECH:  func(name string) bool { return dns.IsSubDomain("routed.example.", name) },
+			})
+			reply := query(t, s.Addr(), "tcp", question, dns.TypeHTTPS)
+			wantAnswer := parseRRs(t, []string{tc.wantAnswer})
+			wantExtra := parseRRs(t, tc.wantExtra)
+			if reply.Rcode != dns.RcodeSuccess || !slices.EqualFunc(reply.Answer, wantAnswer, dns.IsDuplicate) ||
+				!slices.EqualFunc(reply.Extra, wantExtra, dns.IsDuplicate) {
+				t.Fatalf("reply %v, want answer %v and additional %v", reply, wantAnswer, wantExtra)
+			}
+		})
+	}
+}
+
 func TestDeviceSharedCNAMETarget(t *testing.T) {
 	const (
 		routed    = "routed.example."

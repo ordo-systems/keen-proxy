@@ -31,14 +31,15 @@ func scopeRoutingReply(req, resp *dns.Msg, match func(string) bool) *dns.Msg {
 			hasBinding = hasBinding || record.Priority != 0
 		}
 	}
-	if first == nil && !hasBinding && !slices.ContainsFunc(resp.Extra, func(rr dns.RR) bool {
+	hasExtraBinding := slices.ContainsFunc(resp.Extra, func(rr dns.RR) bool {
 		record, ok := rr.(*dns.HTTPS)
 		return ok && record.Priority != 0
-	}) {
+	})
+	if first == nil && !hasBinding && !hasExtraBinding {
 		return resp
 	}
 	routed := match(question.Name)
-	if !routed && first == nil {
+	if !routed && first == nil && !hasExtraBinding {
 		return resp
 	}
 	for _, section := range [3][]dns.RR{resp.Answer, resp.Ns, resp.Extra} {
@@ -48,6 +49,9 @@ func scopeRoutingReply(req, resp *dns.Msg, match func(string) bool) *dns.Msg {
 				return resp
 			}
 		}
+	}
+	if !routed && hasExtraBinding && resp.Rcode == dns.RcodeSuccess {
+		resp.Extra = omitRoutedHTTPSHints(resp.Extra, match)
 	}
 
 	if first != nil {
@@ -65,6 +69,32 @@ func scopeRoutingReply(req, resp *dns.Msg, match func(string) bool) *dns.Msg {
 		resp.Extra = stripRoutedBindings(resp, resp.Extra, match)
 	}
 	return resp
+}
+
+// omitRoutedHTTPSHints drops entire HTTPS RRsets containing routed service
+// bindings. Rewriting ECH or publishing a partial RRset could change the
+// binding an outside lookup uses via HTTPS AliasMode.
+func omitRoutedHTTPSHints(section []dns.RR, match func(string) bool) []dns.RR {
+	type owner struct {
+		name  string
+		class uint16
+	}
+	omitted := make(map[owner]struct{})
+	for _, rr := range section {
+		if binding, ok := rr.(*dns.HTTPS); ok && binding.Priority != 0 && match(binding.Hdr.Name) {
+			omitted[owner{normalizeName(binding.Hdr.Name), binding.Hdr.Class}] = struct{}{}
+		}
+	}
+	if len(omitted) == 0 {
+		return section
+	}
+	return slices.DeleteFunc(section, func(rr dns.RR) bool {
+		if binding, ok := rr.(*dns.HTTPS); ok {
+			_, drop := omitted[owner{normalizeName(binding.Hdr.Name), binding.Hdr.Class}]
+			return drop
+		}
+		return false
+	})
 }
 
 func stripRoutedBindings(resp *dns.Msg, section []dns.RR, match func(string) bool) []dns.RR {

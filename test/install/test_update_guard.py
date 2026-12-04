@@ -24,11 +24,33 @@ case "$*" in
             echo '-N KEENPROXY_UDP'
             if [ -f "$KEENPROXY_PREFIX/udp-ready" ]; then echo '-A PREROUTING -j KEENPROXY_UDP'; fi
         fi ;;
-    *'-C FORWARD '*'-j DROP') test -f "$blocked" ;;
+    *'-S FORWARD')
+        echo '-P FORWARD ACCEPT'
+        [ ! -f "$KEENPROXY_PREFIX/filter-unreadable-$family" ] || exit 4
+        echo '-A FORWARD -i br-guest -m comment --comment keenproxy-release-guard -j DROP'
+        if [ -f "$blocked" ]; then
+            if [ "$(cat "$KEENPROXY_PREFIX/deletion-failure-$family" 2>/dev/null)" = bad-match ]; then
+                echo '-A FORWARD -j DROP'  # The backend could not render the comment match.
+                exit 0
+            fi
+            echo '-A FORWARD -m comment --comment "keenproxy-release-guard" -j DROP'
+        fi ;;
+    *'-C FORWARD '*'-j DROP')
+        [ ! -f "$KEENPROXY_PREFIX/filter-unreadable-$family" ] || exit 1
+        test -f "$blocked" ;;
     *'-I FORWARD '*'-j DROP')
         [ ! -f "$KEENPROXY_PREFIX/firewall-failure-$family" ] || exit 1
         touch "$blocked" ;;
     *'-D FORWARD '*'-j DROP')
+        case "$(cat "$KEENPROXY_PREFIX/deletion-failure-$family" 2>/dev/null)" in
+            unreadable) touch "$KEENPROXY_PREFIX/filter-unreadable-$family"; exit 4 ;;
+            present) exit 1 ;;
+            bad-match) echo 'unknown option "--comment"' >&2; exit 2 ;;
+        esac
+        if [ ! -f "$blocked" ]; then
+            echo 'Bad rule (does a matching rule exist in that chain?).' >&2
+            exit 1
+        fi
         if [ ! -f "$running" ] ||
             { [ -f "$KEENPROXY_PREFIX/tproxy" ] && [ ! -f "$KEENPROXY_PREFIX/udp-ready" ]; }; then
             case "$family" in
@@ -83,6 +105,45 @@ esac
         self.assertEqual(self.binary.read_bytes(), candidate.read_bytes())
         self.assert_released()
 
+    def test_update_releases_ipv6_when_ipv4_guard_disappears_during_startup(self) -> None:
+        candidate = self.release('v1.2.4')
+        self.blocked[6].touch()  # A previous transaction left IPv6 guarded.
+        (self.prefix / 'tproxy').touch()
+        self.command('sleep', '''
+[ -f "$KEENPROXY_PREFIX/forwarding-blocked-6" ] || exit 1
+rm "$KEENPROXY_PREFIX/forwarding-blocked-4" || exit 1
+touch "$KEENPROXY_PREFIX/udp-ready"''')
+
+        self.assert_panel_access(self.install('--version', 'v1.2.4'))
+
+        self.assertEqual(self.binary.read_bytes(), candidate.read_bytes())
+        self.assertTrue(self.running.exists())
+        self.assertFalse((self.prefix / 'forwarding-exposed-6').exists())
+        self.assert_released()
+
+    def test_unremoved_ipv4_guard_does_not_prevent_ipv6_cleanup(self) -> None:
+        candidate = self.release('v1.2.4')
+        failure = self.prefix / 'deletion-failure-4'
+        for mode, reason in (('present', 'rule is still present'),
+                             ('unreadable', 'could not verify that the rule is absent'),
+                             ('bad-match', 'could not verify that the rule is absent')):
+            with self.subTest(mode=mode):
+                (self.prefix / 'filter-unreadable-4').unlink(missing_ok=True)
+                self.blocked[6].touch()
+                failure.write_text(mode)
+
+                result = self.install('--version', 'v1.2.4')
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(f'could not release IPv4 forwarding guard: {reason}', result.stderr)
+                self.assertIn('forwarding guard remains active', result.stderr)
+                self.assertNotIn('Access URL:', result.stdout)
+                self.assertEqual(self.binary.read_bytes(), candidate.read_bytes())
+                self.assertTrue(self.running.exists())
+                self.assertTrue(self.blocked[4].exists())
+                self.assertFalse(self.blocked[6].exists())
+                self.assertFalse((self.prefix / 'forwarding-exposed-6').exists())
+
     def test_failed_update_blocks_forwarding_until_rollback_starts(self) -> None:
         self.record_starts(self.release('v1.2.4', start=False))
 
@@ -94,6 +155,25 @@ esac
         self.assertEqual((self.prefix / 'starts').read_text().splitlines(),
                          ['v1.2.3', 'v1.2.4', 'v1.2.3'])
         self.assert_released()
+
+    def test_rollback_releases_ipv6_when_ipv4_guard_still_remains(self) -> None:
+        self.record_starts(self.release('v1.2.4', start=False))
+        self.blocked[6].touch()
+        (self.prefix / 'deletion-failure-4').write_text('present')
+
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('new service failed to start with routing', result.stderr)
+        self.assertIn('could not release IPv4 forwarding guard: rule is still present',
+                      result.stderr)
+        self.assertEqual(self.binary.read_bytes(), self.old)
+        self.assertTrue(self.running.exists())
+        self.assertEqual((self.prefix / 'starts').read_text().splitlines(),
+                         ['v1.2.3', 'v1.2.4', 'v1.2.3'])
+        self.assertTrue(self.blocked[4].exists())
+        self.assertFalse(self.blocked[6].exists())
+        self.assertFalse((self.prefix / 'forwarding-exposed-6').exists())
 
     def test_guard_waits_for_legacy_tproxy_jump_after_dns_jump(self) -> None:
         self.release('v1.2.4')

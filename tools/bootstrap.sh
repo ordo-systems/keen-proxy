@@ -428,15 +428,45 @@ hold_forwarding() {
     fi
 }
 
+# A failed deletion does not distinguish an absent rule from an xtables error.
+remove_forwarding_guard() {
+    delete_status=0
+    delete_error=$(LC_ALL=C guard_rule "$1" -D 2>&1) || delete_status=$?
+    if [ "$delete_status" = 0 ]; then return 0; fi
+    reason='could not verify that the rule is absent'
+    if rules=$("$1" -w -t filter -S FORWARD); then
+        if printf '%s\n' "$rules" | grep -Fxq \
+            -e '-A FORWARD -m comment --comment keenproxy-release-guard -j DROP' \
+            -e '-A FORWARD -m comment --comment "keenproxy-release-guard" -j DROP'; then
+            reason='rule is still present'
+        elif [ "$?" = 1 ] && [ "$delete_status" = 1 ]; then
+            # A listing can omit unsupported matches; only recover a missing-rule error.
+            case "$delete_error" in
+                *'Bad rule (does a matching rule exist in that chain?).') return 0 ;;
+            esac
+        fi
+    fi
+    printf 'KeenProxy: could not release IPv%s forwarding guard: %s\n' "$2" "$reason" >&2
+    if [ -n "$delete_error" ]; then printf '%s\n' "$delete_error" >&2; fi
+    return 1
+}
+
 release_forwarding() {
     released4=0
+    release_result=0
     if [ "$held4" = 1 ]; then
-        guard_rule "$guard4" -D || return 1
-        held4=0
-        released4=1
+        if remove_forwarding_guard "$guard4" 4; then
+            held4=0
+            released4=1
+        elif [ "${1:-}" = routed ]; then
+            # Routing is active; release the other family independently.
+            release_result=1
+        else
+            return 1
+        fi
     fi
     if [ "$held6" = 1 ]; then
-        if ! guard_rule "$guard6" -D; then
+        if ! remove_forwarding_guard "$guard6" 6; then
             # A failed uninstall will restart the old service. Reblock the
             # family already released before that unprotected interval.
             if [ "${1:-}" = uninstall ] && [ "$released4" = 1 ]; then
@@ -450,6 +480,7 @@ release_forwarding() {
         fi
         held6=0
     fi
+    return "$release_result"
 }
 
 start_release() {
@@ -619,7 +650,7 @@ finish() {
     fi
     if [ "$restart_previous" = 1 ] && [ "$keep_work" = 0 ]; then
         if start_release; then
-            release_forwarding || result=1
+            release_forwarding routed || result=1
         else
             echo 'KeenProxy: previous service did not restore routing; check its status' >&2
         fi
@@ -890,7 +921,7 @@ elif [ "$was_running" = 0 ]; then
 else
     wait_for_interception running || fail 'running service does not have active routing'
 fi
-release_forwarding || fail 'could not release forwarding guard'
+release_forwarding routed || fail 'could not release forwarding guard'
 printf 'KeenProxy %s (%s) installed. Configuration: %s\n' "$tag" "$asset" "$config"
 print_panel_access
 )

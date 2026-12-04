@@ -47,6 +47,20 @@ const (
 // platformECHNames covers direct owners, both aliases and the shared target.
 var platformECHNames = []string{platformECHName, platformECHOther, platformECHAlias, platformECHAliasNo, platformECHShared}
 
+// platformECHOrders warms an independent cache per entry: the two lookup orders
+// from #139, and explicit CNAME questions for both aliases before any lookup.
+var platformECHOrders = []struct {
+	cnames []string
+	names  []string
+}{
+	{names: []string{platformECHAliasNo, platformECHShared, platformECHAlias, platformECHName, platformECHOther}},
+	{names: []string{platformECHAlias, platformECHAliasNo, platformECHShared, platformECHOther, platformECHName}},
+	{
+		cnames: []string{platformECHAliasNo, platformECHAlias},
+		names:  []string{platformECHAlias, platformECHAliasNo, platformECHShared, platformECHName, platformECHOther},
+	},
+}
+
 // TestPlatformNativeECHRouting runs the DNS client and TLS origin in separate
 // namespaces, using the platform's actual firewall binaries for interception.
 func TestPlatformNativeECHRouting(t *testing.T) {
@@ -189,8 +203,8 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 				probes = append(probes, [3]string(fields[1:]))
 			}
 		}
-		if len(probes) != 2*len(platformECHNames) {
-			t.Fatalf("got %d TLS probes, want %d", len(probes), 2*len(platformECHNames))
+		if want := len(platformECHOrders) * len(platformECHNames); len(probes) != want {
+			t.Fatalf("got %d TLS probes, want %d", len(probes), want)
 		}
 		waitPlatformECH(t, ctx, "a route for each TLS probe", func() error {
 			var page struct{ Entries []journal.Entry }
@@ -339,7 +353,7 @@ func platformECHConfig(publicKey []byte) []byte {
 
 // checkPlatformECHClient first checks the replies KeenProxy sends for each
 // name over UDP and TCP. It then warms an independent, initially empty caching
-// stub resolver in each lookup order from #139 and makes a real TLS 1.3
+// stub resolver for each entry in platformECHOrders and makes a real TLS 1.3
 // connection for every name with the cached ECH configuration. Each connection
 // prints its client socket and expected outbound for the route check.
 func checkPlatformECHClient(t *testing.T, certPath string, ruleEnabled bool) {
@@ -356,12 +370,15 @@ func checkPlatformECHClient(t *testing.T, certPath string, ruleEnabled bool) {
 	for _, name := range platformECHNames {
 		checkPlatformECHReplies(t, name, ruleEnabled)
 	}
-	for _, order := range [][]string{
-		{platformECHAliasNo, platformECHShared, platformECHAlias, platformECHName, platformECHOther},
-		{platformECHAlias, platformECHAliasNo, platformECHShared, platformECHOther, platformECHName},
-	} {
+	for _, order := range platformECHOrders {
 		cache := &platformDNSCache{records: map[platformCacheKey][]dns.RR{}}
-		for _, name := range order {
+		for _, name := range order.cnames {
+			_, flattened := platformECHExpectation(name, ruleEnabled)
+			if answer := cache.lookup(t, name, dns.TypeCNAME); (len(answer) == 0) != flattened {
+				t.Fatalf("CNAME question for %s: %v, want empty = %t", name, answer, flattened)
+			}
+		}
+		for _, name := range order.names {
 			checkPlatformECHConnection(t, roots, cache, name, ruleEnabled)
 		}
 		t.Logf("questions forwarded by one cache: %s", strings.Join(cache.forwarded, ", "))

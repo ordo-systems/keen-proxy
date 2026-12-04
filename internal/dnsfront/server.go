@@ -269,7 +269,8 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 	}
 	// Apply the routing reply policy after aging so that it cannot hide the
 	// expiry of the original chain from finalizeAnswerTTLs.
-	if match := s.cfg.StripECH; match != nil && match(req.Question[0].Name) {
+	// A decoded request can lack its question; resolve already answered FORMERR.
+	if match := s.cfg.StripECH; match != nil && len(req.Question) == 1 && match(req.Question[0].Name) {
 		scopeRoutedReply(req, resp, match)
 	}
 	resp.Id = req.Id

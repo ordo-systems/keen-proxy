@@ -1,6 +1,7 @@
 package dnsfront
 
 import (
+	"net"
 	"slices"
 	"testing"
 	"time"
@@ -223,14 +224,43 @@ func TestDeviceSharedCNAMETarget(t *testing.T) {
 			want:     []string{"routed.example. 120 IN SVCB 1 edge.cdn.test. alpn=\"h2\" port=\"8443\" ech=\"AAE=\""},
 		},
 		{
-			name:     "NODATA negative lifetime capped by the alias",
+			name:     "cross-zone NODATA loses foreign authority",
 			question: routed,
 			qtype:    dns.TypeAAAA,
 			answer:   []string{"routed.example. 5 IN CNAME edge.cdn.test."},
 			ns:       []string{"cdn.test. 3600 IN SOA ns.cdn.test. host.cdn.test. 1 7200 3600 1209600 300"},
 			want:     []string{},
-			wantNs:   []string{"cdn.test. 5 IN SOA ns.cdn.test. host.cdn.test. 1 7200 3600 1209600 5"},
+			wantNs:   []string{},
 		},
+		{
+			name:     "same-zone NODATA lifetime capped by the alias",
+			question: routed,
+			qtype:    dns.TypeAAAA,
+			answer:   []string{"routed.example. 5 IN CNAME edge.example."},
+			ns:       []string{"example. 3600 IN SOA ns.example. host.example. 1 7200 3600 1209600 300"},
+			want:     []string{},
+			wantNs:   []string{"example. 5 IN SOA ns.example. host.example. 1 7200 3600 1209600 300"},
+		},
+		{
+			name:     "signed NODATA authority",
+			question: routed,
+			qtype:    dns.TypeAAAA,
+			answer:   []string{"routed.example. 5 IN CNAME edge.example."},
+			ns: []string{
+				"example. 3600 IN SOA ns.example. host.example. 1 7200 3600 1209600 300",
+				"example. 3600 IN RRSIG SOA 13 1 3600 20301231000000 20200101000000 12345 example. AA==",
+			},
+		},
+		{
+			name:     "explicit CNAME question",
+			question: routed,
+			qtype:    dns.TypeCNAME,
+			answer:   []string{chain[0]},
+			ns:       []string{"example. 3600 IN SOA ns.example. host.example. 1 7200 3600 1209600 300"},
+			want:     []string{},
+			wantNs:   []string{},
+		},
+		{name: "unrelated CNAME question", question: unrelated, qtype: dns.TypeCNAME, answer: []string{chain[1]}},
 		{name: "incomplete address chain stays followable", question: routed, qtype: dns.TypeA, answer: []string{chain[0]}},
 		{name: "separate target address lookup", question: shared, qtype: dns.TypeA, answer: []string{"edge.cdn.test. 30 IN A 192.0.2.10"}},
 		{name: "unrelated alias", question: unrelated, answer: []string{chain[1], https("1 . ech=AAE=")}},
@@ -296,9 +326,6 @@ func TestDeviceSharedCNAMETarget(t *testing.T) {
 				if expected.Header().Ttl-got.Header().Ttl <= 1 {
 					got.Header().Ttl = expected.Header().Ttl
 				}
-				if soa, ok := got.(*dns.SOA); ok && expected.(*dns.SOA).Minttl-soa.Minttl <= 1 {
-					soa.Minttl = expected.(*dns.SOA).Minttl
-				}
 				if got.String() != expected.String() {
 					t.Fatalf("record %d = %v, want %v", i, got, expected)
 				}
@@ -318,4 +345,47 @@ func parseRRs(t *testing.T, lines []string) []dns.RR {
 		records = append(records, rr)
 	}
 	return records
+}
+
+// A header that announces a question without one decodes to an empty question
+// list. The reply policy must not index it, and the listener must keep serving.
+func TestRoutedPolicyListenerSurvivesMissingQuestion(t *testing.T) {
+	upstream := upstreamWithResponse(t, func(req *dns.Msg) *dns.Msg {
+		m := new(dns.Msg).SetReply(req)
+		rr, err := dns.NewRR(req.Question[0].Name + " 30 IN A 192.0.2.10")
+		if err != nil {
+			panic(err)
+		}
+		m.Answer = []dns.RR{rr}
+		return m
+	})
+	s := startServer(t, Config{
+		Upstreams: []model.Upstream{upstream},
+		StripECH:  func(name string) bool { return dns.IsSubDomain("routed.example.", name) },
+	})
+	conn, err := net.Dial("udp", s.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// ID 0x1234, RD set, QDCOUNT 1, no question section.
+	if _, err := conn.Write([]byte{0x12, 0x34, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0}); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 512)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := new(dns.Msg)
+	if err := reply.Unpack(buf[:n]); err != nil || reply.Rcode != dns.RcodeFormatError {
+		t.Fatalf("reply to a missing question: %v, %v", reply, err)
+	}
+	r := query(t, s.Addr(), "udp", "routed.example.", dns.TypeA)
+	if r.Rcode != dns.RcodeSuccess || len(r.Answer) != 1 {
+		t.Fatalf("listener did not answer the next query: %v", r)
+	}
 }

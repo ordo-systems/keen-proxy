@@ -55,7 +55,8 @@ func scopeRoutedReply(req, resp *dns.Msg, match func(string) bool) {
 // would let a caching resolver ask the shared owner directly for HTTPS and
 // bypass this policy. The chain and the target records are therefore replaced
 // by copies owned by the question, for every query type, with the shortest
-// lifetime in the chain. Replies for other names, including the target, stay
+// lifetime in the chain; an explicit CNAME question receives an empty answer.
+// Replies for other names, including the target, stay
 // unchanged. It runs on the reply after TTL aging, so the positive expiry of
 // the original chain has already been enforced. Signed answers, CNAME cycles
 // and incomplete chains are left as they are.
@@ -69,6 +70,12 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 				cnames[owner] = record
 			}
 		case *dns.RRSIG:
+			return
+		}
+	}
+	for _, rr := range resp.Ns {
+		// A signed authority section cannot be retained for a new owner.
+		if _, ok := rr.(*dns.RRSIG); ok {
 			return
 		}
 	}
@@ -119,7 +126,13 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 		copied.Header().Ttl = min(header.Ttl, ttl)
 		answer = append(answer, copied)
 	}
-	if !found && !capNegativeLifetime(resp, ttl) {
+	switch {
+	case question.Qtype == dns.TypeCNAME:
+		// The synthesized view of the alias has no CNAME. Answer without
+		// negative authority, which belongs to the target's zone, so that a
+		// cache cannot keep this answer either.
+		resp.Ns = nil
+	case !found && !scopeNegativeAuthority(resp, question.Name, ttl):
 		// Without a terminal RRset or an SOA, the upstream returned an
 		// incomplete chain that the client must still be able to follow.
 		return
@@ -128,18 +141,26 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 	resp.AuthenticatedData = false
 }
 
-// capNegativeLifetime limits the negative caching time of a NODATA reply to
-// the shortest CNAME lifetime, because the synthesized negative answer now
-// applies to the alias itself. It reports false when no SOA proves NODATA.
-func capNegativeLifetime(resp *dns.Msg, ttl uint32) bool {
+// scopeNegativeAuthority adapts a NODATA reply whose negative answer now
+// applies to the alias itself. An SOA whose zone contains the question keeps
+// its RDATA, and only its TTL is capped at the shortest CNAME lifetime: the
+// negative lifetime is the lesser of that TTL and MINIMUM. An SOA of another
+// zone gives no negative authority for the question, so it is removed and the
+// reply cannot be cached. It reports false when no SOA proves NODATA.
+func scopeNegativeAuthority(resp *dns.Msg, question string, ttl uint32) bool {
 	proven := false
-	for _, rr := range resp.Ns {
-		if soa, ok := rr.(*dns.SOA); ok {
-			soa.Hdr.Ttl = min(soa.Hdr.Ttl, ttl)
-			soa.Minttl = min(soa.Minttl, ttl)
-			proven = true
+	resp.Ns = slices.DeleteFunc(resp.Ns, func(rr dns.RR) bool {
+		soa, ok := rr.(*dns.SOA)
+		if !ok {
+			return false
 		}
-	}
+		proven = true
+		if !dns.IsSubDomain(soa.Hdr.Name, question) {
+			return true
+		}
+		soa.Hdr.Ttl = min(soa.Hdr.Ttl, ttl)
+		return false
+	})
 	return proven
 }
 

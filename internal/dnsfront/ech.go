@@ -132,7 +132,7 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 	switch {
 	case question.Qtype == dns.TypeCNAME, question.Qtype == dns.TypeANY:
 		// The synthesized view of the alias has no CNAME. ANY gets a minimal
-		// empty answer (RFC 8482), so it publishes neither the CNAME nor
+		// empty answer, so it publishes neither the CNAME nor
 		// records that bypass the address checks of their own questions.
 		// Without authority, which belongs to the target's zone, a cache
 		// cannot keep these answers either.

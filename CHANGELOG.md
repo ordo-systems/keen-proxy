@@ -10,6 +10,39 @@
 
 For upgrade instructions and known limits, see the [English documentation](docs/en/getting-started.md) or the [Russian documentation](docs/ru/getting-started.md).
 
+## [1.0.0](https://github.com/ordo-systems/keen-proxy/compare/v0.14.4...v1.0.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* Panel token cookies from 0.x must be replaced by a new login. After split storage migration, downgrade to 0.x requires the documented offline restore.
+* **config:** KeenProxy 1.0 uses split configuration storage. There is no reverse migration; downgrading to 0.x requires the pre-upgrade backup. Release-As: 1.0.0
+
+### Features
+
+* carry tunnel connections through router interfaces ([#132](https://github.com/ordo-systems/keen-proxy/issues/132)) ([dba1b40](https://github.com/ordo-systems/keen-proxy/commit/dba1b40c21ea54352f17b1a737c606c09dc9c824))
+* **config:** store routing groups separately ([#135](https://github.com/ordo-systems/keen-proxy/issues/135)) ([f08b3bb](https://github.com/ordo-systems/keen-proxy/commit/f08b3bb5221d0aee3ee2610a31df9411b3385780))
+* **dns:** forward client IP to trusted DoH ([#129](https://github.com/ordo-systems/keen-proxy/issues/129)) ([2034f9b](https://github.com/ordo-systems/keen-proxy/commit/2034f9b2d34c83de30d07e571994ac2939817bc5))
+* **openwrt:** manage scoped ingress and DNS ([#130](https://github.com/ordo-systems/keen-proxy/issues/130)) ([912597f](https://github.com/ordo-systems/keen-proxy/commit/912597f0b63d6de801458189c2a0ad163e4c9fdf))
+* route IP database downloads through selected connections ([#134](https://github.com/ordo-systems/keen-proxy/issues/134)) ([1dcdfbd](https://github.com/ordo-systems/keen-proxy/commit/1dcdfbd7bea2a3ab329b37223c2a6a367f59034f))
+* **subscriptions:** support an opt-in installation HWID ([#137](https://github.com/ordo-systems/keen-proxy/issues/137)) ([52f7156](https://github.com/ordo-systems/keen-proxy/commit/52f71565b311ac7859e06f042f6fec7a81acf6b2))
+
+
+### Bug Fixes
+
+* address post-146 DNS and AWG regressions ([#150](https://github.com/ordo-systems/keen-proxy/issues/150)) ([c4ce712](https://github.com/ordo-systems/keen-proxy/commit/c4ce71243c91a6f7cf818706abb91e2f7dc4cc65))
+* **deps:** bump insomniacslk/dhcp to the patched revision ([#140](https://github.com/ordo-systems/keen-proxy/issues/140)) ([ee0a183](https://github.com/ordo-systems/keen-proxy/commit/ee0a18350c2ef93c2db1caddd9949c6702b673ce))
+* **dns:** keep domain routing for aliases behind a shared ECH CDN ([#148](https://github.com/ordo-systems/keen-proxy/issues/148)) ([24d2916](https://github.com/ordo-systems/keen-proxy/commit/24d2916e63f3111038b869a841bf61ea690aff51))
+* **dns:** preserve domain routing when clients use ECH ([#138](https://github.com/ordo-systems/keen-proxy/issues/138)) ([bc30bbf](https://github.com/ordo-systems/keen-proxy/commit/bc30bbff8aa5e74bbcf33d8602648f35843934f2))
+* harden KeenProxy for the 1.0 release ([#146](https://github.com/ordo-systems/keen-proxy/issues/146)) ([50681b7](https://github.com/ordo-systems/keen-proxy/commit/50681b78a4869f5c134fadfd1c2179aefbbed4cf))
+* **installer:** clean up forwarding guards independently ([#151](https://github.com/ordo-systems/keen-proxy/issues/151)) ([32cedb5](https://github.com/ordo-systems/keen-proxy/commit/32cedb564d333e9282bda0bd2beb113cae837f63))
+* **ui:** restore advanced router interface selection ([#127](https://github.com/ordo-systems/keen-proxy/issues/127)) ([6ab61cb](https://github.com/ordo-systems/keen-proxy/commit/6ab61cb11580e81ea6d83cb2e345cfe1d7c07d59))
+
+
+### Miscellaneous Chores
+
+* **release:** target 1.0.0 ([#149](https://github.com/ordo-systems/keen-proxy/issues/149)) ([fa84bce](https://github.com/ordo-systems/keen-proxy/commit/fa84bce0b59fe3b894ef1d33c5717a7199ba02ba))
+
 ## [0.14.4](https://github.com/ordo-systems/keen-proxy/compare/v0.14.3...v0.14.4) (2026-12-02)
 
 

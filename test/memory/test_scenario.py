@@ -268,6 +268,9 @@ class ScenarioTests(unittest.TestCase):
             server = subprocess.Popen([sys.executable, "-B", "-c", launcher,
                                        str(Path(__file__).with_name("scenario.py")), str(port), str(active)])
             self.addCleanup(lambda: server.poll() is None and (server.kill(), server.wait()))
+            # The server's idle timer starts on accept, so the lower bound
+            # must precede the connection attempt.
+            before = time.monotonic()
             client = None
             for _ in range(100):
                 try:
@@ -277,8 +280,10 @@ class ScenarioTests(unittest.TestCase):
                     time.sleep(0.05)
             self.assertIsNotNone(client, "echo server did not start listening")
             self.addCleanup(client.close)
-            before = time.monotonic()
-            deadline = before + 5
+            # Let the 0.2 s timeout fire before polling starts, as a
+            # descheduled test process would.
+            time.sleep(0.3)
+            deadline = time.monotonic() + 5
             state = {}
             # The event and the connection release are published separately.
             while time.monotonic() < deadline and not (state.get("timeout_count") and state.get("tcp_connections") == 0):

@@ -296,6 +296,11 @@ exec /bin/rm "$@"''')
         self.executable(self.prefix / 'usr/sbin/ip6tables', '''
 case "$*" in
     *'-C FORWARD '*'-j DROP') test -f "$KEENPROXY_PREFIX/forwarding-blocked6" ;;
+    *'-S FORWARD')
+        echo '-P FORWARD ACCEPT'
+        if [ -f "$KEENPROXY_PREFIX/forwarding-blocked6" ]; then
+            echo '-A FORWARD -m comment --comment keenproxy-release-guard -j DROP'
+        fi ;;
     *'-D FORWARD '*'-j DROP')
         [ "$(cat "$KEENPROXY_PREFIX/guard-deletion-fails" 2>/dev/null)" != 6 ] || exit 1
         rm -f "$KEENPROXY_PREFIX/forwarding-blocked6" ;;
@@ -304,6 +309,11 @@ esac''')
         self.executable(self.prefix / 'usr/sbin/iptables', '''
 case "$*" in
     *'-C FORWARD '*'-j DROP') test -f "$KEENPROXY_PREFIX/forwarding-blocked" ;;
+    *'-S FORWARD')
+        echo '-P FORWARD ACCEPT'
+        if [ -f "$KEENPROXY_PREFIX/forwarding-blocked" ]; then
+            echo '-A FORWARD -m comment --comment keenproxy-release-guard -j DROP'
+        fi ;;
     *'-D FORWARD '*'-j DROP')
         [ "$(cat "$KEENPROXY_PREFIX/guard-deletion-fails" 2>/dev/null)" != 4 ] || exit 1
         rm -f "$KEENPROXY_PREFIX/forwarding-blocked" ;;
@@ -327,7 +337,8 @@ esac''')
             before = len(actions.read_text())
             result = self.bootstrap('--uninstall')
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn('could not release forwarding guard', result.stderr)
+            self.assertIn(f'could not release IPv{family} forwarding guard: rule is still present',
+                          result.stderr)
             self.assertIn('forwarding guard remains active', result.stderr)
             self.assertNotIn('uninstalled', result.stdout)
             self.assertEqual(blocked.exists(), family == '4')

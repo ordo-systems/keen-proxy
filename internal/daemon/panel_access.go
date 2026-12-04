@@ -35,7 +35,8 @@ func CheckPanelAccess(ctx context.Context, current, next *model.Config) error {
 	if ctx.Value(restrictedKey{}) == nil {
 		return nil
 	}
-	if current == nil || !reflect.DeepEqual(current.API, next.API) || !dnsDestinationsApproved(current, next) {
+	if current == nil || !reflect.DeepEqual(current.API, next.API) ||
+		dnsClientIPNeedsToken(current.DNS, next.DNS) || !dnsDestinationsApproved(current, next) {
 		return ErrPanelAccess
 	}
 	for _, feed := range next.Subscriptions {
@@ -87,6 +88,20 @@ func dnsTarget(policy model.DNS, u model.Upstream) dnsDestination {
 	}
 	ip, _ := netip.ParseAddr(host)
 	return dnsDestination{Upstream: u, dialIP: ip}
+}
+
+// Permission to use a resolver does not let a token-exempt editor disclose
+// client addresses to it. An existing opt-in covers only the same recipient.
+func dnsClientIPNeedsToken(before, after model.DNS) bool {
+	if after.ClientIPUpstream == "" {
+		return false
+	}
+	if before.ClientIPUpstream == "" {
+		return true
+	}
+	previous, previousErr := model.ParseUpstream(before.ClientIPUpstream)
+	next, nextErr := model.ParseUpstream(after.ClientIPUpstream)
+	return previousErr != nil || nextErr != nil || dnsTarget(before, previous) != dnsTarget(after, next)
 }
 
 func dnsDestinationsApproved(current, next *model.Config) bool {

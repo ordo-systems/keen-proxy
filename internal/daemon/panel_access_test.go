@@ -78,6 +78,46 @@ func TestRestrictedApplyKeepsCommittedDNSTargets(t *testing.T) {
 	}
 }
 
+func TestRestrictedApplyProtectsDNSClientIP(t *testing.T) {
+	holdMemoryLimit(t)
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), &gateRunner{})
+	t.Cleanup(d.shutdown)
+	const recipient = "https://resolver.example"
+	base := quietConfig(t)
+	base.DNS.Route = "direct"
+	base.DNS.Upstreams = []string{recipient}
+	base.DNS.Bootstrap = map[string]string{"resolver.example": "127.0.0.1"}
+	if err := d.Apply(t.Context(), base); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := RestrictPanelAccess(t.Context())
+	draft := d.Config()
+	draft.Revision = ""
+	draft.DNS.ClientIPUpstream = recipient
+	if err := d.Apply(ctx, draft); !errors.Is(err, ErrPanelAccess) {
+		t.Fatalf("tokenless Apply enabling client IP forwarding: %v", err)
+	}
+	if got := d.Config().DNS.ClientIPUpstream; got != "" {
+		t.Fatalf("refused Apply enabled forwarding to %q", got)
+	}
+	if err := d.Apply(t.Context(), draft); err != nil {
+		t.Fatalf("Apply with management credentials denied: %v", err)
+	}
+	if got := d.Config().DNS.ClientIPUpstream; got != recipient {
+		t.Fatalf("Apply with management credentials committed recipient %q, want %q", got, recipient)
+	}
+
+	disable := d.Config()
+	disable.DNS.ClientIPUpstream = ""
+	if err := d.Apply(ctx, disable); err != nil {
+		t.Fatalf("tokenless Apply disabling client IP forwarding: %v", err)
+	}
+	if got := d.Config().DNS.ClientIPUpstream; got != "" {
+		t.Fatalf("Apply did not disable forwarding to %q", got)
+	}
+}
+
 func TestRestrictedApplyProtectsFeedDestinationAndHWID(t *testing.T) {
 	const local = "http://100.64.0.5:8080/feed"
 	const public = "https://provider.invalid/feed"

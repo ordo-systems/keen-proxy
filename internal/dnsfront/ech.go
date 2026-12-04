@@ -116,9 +116,8 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 			binding = &record.SVCB
 		case *dns.SVCB:
 			binding = record
-		case *dns.DNAME:
-			// A DNAME redirects the owner's descendants; renamed, it would
-			// establish a subtree redirect the original answer did not.
+		}
+		if zoneBound(header.Rrtype) {
 			continue
 		}
 		// In ServiceMode "." names the record owner; keep the endpoint and
@@ -178,6 +177,19 @@ func scopeNegativeAuthority(resp *dns.Msg, question string, ttl uint32) bool {
 		resp.Ns = nil
 	}
 	return true
+}
+
+// zoneBound reports record types that describe the terminal owner's zone or
+// subtree rather than the endpoint: renamed, they would make the alias a zone
+// apex, a delegation or a subtree redirect that the upstream answer did not
+// establish.
+func zoneBound(rrtype uint16) bool {
+	switch rrtype {
+	case dns.TypeDNAME, dns.TypeSOA, dns.TypeNS, dns.TypeDS, dns.TypeDNSKEY,
+		dns.TypeCDS, dns.TypeCDNSKEY, dns.TypeNSEC, dns.TypeNSEC3, dns.TypeNSEC3PARAM:
+		return true
+	}
+	return false
 }
 
 // mandatoryECH reports a binding that clients must not use without ECH.

@@ -36,6 +36,9 @@ FRESH_SECONDS = 2.0
 READY_TIMEOUT = 20
 DRAIN_WAIT = 20
 STOP_TIMEOUT = 10
+STALL_WATCH_SECONDS = 10
+# The Go runtime starts a SIGQUIT goroutine dump with this line.
+GO_SIGQUIT_HEADER = b"SIGQUIT: quit"
 KILL_TIMEOUT = 5
 CLIENT_DEADLINE = 90
 PAGE_BYTES = 65536
@@ -136,6 +139,10 @@ def read_ready(state, sock, now):
     if not chunk:
         raise StressError("echo closed during transfer")
     count = verify_span(PAGES[state["index"]], state["verified"], chunk)
+    if state["verified"]:
+        # Longest pause between verified echoes. Green runs record the same
+        # distribution that the live freshness check rejects at FRESH_SECONDS.
+        state["max_gap"] = max(state.get("max_gap", 0.0), now - state["last"])
     state["verified"] += count
     state["last"] = now
     return count
@@ -149,9 +156,17 @@ def pump_all(sockets, lookup, now, select_fn):
     if exceptional:
         raise StressError("socket exception during transfer")
     for sock in writable:
-        write_ready(lookup[sock], sock)
+        pump_one(write_ready, lookup[sock], sock)
     for sock in readable:
-        read_ready(lookup[sock], sock, now)
+        pump_one(read_ready, lookup[sock], sock, now)
+
+
+def pump_one(action, state, sock, *args):
+    """Name the failing stream so a reset can be matched to its socket snapshots."""
+    try:
+        return action(state, sock, *args)
+    except (OSError, StressError) as exc:
+        raise StressError("stream %s (port %s): %s" % (state.get("index"), state.get("local_port"), exc)) from exc
 
 
 def publication(states, errors, now, seq):
@@ -160,6 +175,7 @@ def publication(states, errors, now, seq):
         "live": sum(1 for state in states if state["live"]),
         "verified": [state["verified"] for state in states],
         "last": [state["last"] for state in states],
+        "max_gap": [state.get("max_gap", 0.0) for state in states],
         "local_ports": [state["local_port"] for state in states],
         "published_at": now,
         "seq": seq,
@@ -247,6 +263,7 @@ def traffic_report(verified_bytes, elapsed, state):
         "verified_bytes": verified_bytes,
         "verified_bps": int(verified_bps(verified_bytes, elapsed)),
         "per_stream_verified": list(verified_list(state)),
+        "per_stream_max_gap_seconds": state.get("max_gap"),
         "progressing": STREAMS,
     }
 
@@ -419,11 +436,12 @@ def require_heavy_tunnel(stats):
     return True
 
 
-def require_live(process, pid):
+def require_live(process, pid, label="measured daemon"):
+    """Name the owner: a stress client exit must not read as a daemon crash."""
     if process is None or process.pid != pid:
-        raise FatalStress("measured daemon pid changed")
+        raise FatalStress(label + " pid changed")
     if process.poll() is not None:
-        raise FatalStress("measured daemon exited")
+        raise FatalStress(label + " exited")
     return True
 
 
@@ -743,21 +761,234 @@ def launch_client(fixture):
     return process, state_path, stop_path
 
 
-def capture_live_stall(fixture, stall):
-    """Save the rejected publication and, when safe, bounded live TCP snapshots."""
+def tcp_snapshots(fixture):
     snapshots = {}
-    if stall.sample_error is None:
-        for role, namespace in (("client", fixture.client), ("router", fixture.router), ("wan", fixture.wan)):
+    for role, namespace in (("client", fixture.client), ("router", fixture.router), ("wan", fixture.wan)):
+        snapshot = {"started_at": time.monotonic()}
+        try:
+            snapshot["output"] = fixture.execute(namespace, "ss", "-tinmp", timeout=0.5)
+        except Exception as exc:
+            snapshot["error"] = str(exc)
+        snapshots[role] = snapshot
+    return snapshots
+
+
+def udp_snapshots(fixture):
+    """Kernel UDP socket tables, including per-socket drop counters."""
+    snapshots = {}
+    for role, namespace in (("router", fixture.router), ("wan", fixture.wan)):
+        for table in ("udp", "udp6"):
             snapshot = {"started_at": time.monotonic()}
             try:
-                snapshot["output"] = fixture.execute(namespace, "ss", "-tinmp", timeout=0.5)
+                snapshot["output"] = fixture.execute(namespace, "cat", "/proc/net/" + table, timeout=0.5)
             except Exception as exc:
                 snapshot["error"] = str(exc)
-            snapshots[role] = snapshot
-    scenario.save_json(fixture.directory / "live-stall.json", {
+            snapshots[role + "/" + table] = snapshot
+    return snapshots
+
+
+# Interface state that the sbserver TUN devices take with them on exit.
+INTERFACE_SNAPSHOTS = (
+    ("links", ("ip", "-s", "link", "show")),
+    ("addresses", ("ip", "-details", "address", "show")),
+    ("routes", ("ip", "route", "show", "table", "all")),
+)
+
+
+def interface_snapshots(fixture):
+    """Interface counters, addresses and routes, keyed by kind and role.
+
+    The WAN tunnel interfaces (memwg1, memwg2) are non-persistent TUN devices
+    owned by sbserver, so they disappear with their addresses and device
+    routes once SIGQUIT ends it. The later failure snapshot cannot see them.
+    """
+    snapshots = {}
+    for kind, args in INTERFACE_SNAPSHOTS:
+        for role, namespace in (("router", fixture.router), ("wan", fixture.wan)):
+            snapshot = {"started_at": time.monotonic()}
+            try:
+                snapshot["output"] = fixture.execute(namespace, *args, timeout=0.5)
+            except Exception as exc:
+                snapshot["error"] = str(exc)
+            snapshots.setdefault(kind, {})[role] = snapshot
+    return snapshots
+
+
+def echo_timeouts(fixture, recovery, monotonic=time.monotonic):
+    """Echo closures up to the end of the recovery watch, as observations.
+
+    The echo server drops a connection after scenario.ECHO_IDLE_TIMEOUT
+    seconds of blocked I/O. It sees sbserver's outbound connections, so a
+    closure cannot be matched to a client stream through the tunnel and is
+    never reported as a cause; compare its time with `errors_published_at`.
+    The list and `recovery.echo_timeouts_observed` share one cutoff.
+    """
+    until = recovery.get("ended_at", monotonic())
+    try:
+        state = json.loads((fixture.directory / "server-active.json").read_text())
+    except Exception as exc:
+        return {"error": "echo server state unreadable: " + str(exc)}
+    timeouts = [event for event in state.get("timeouts") or [] if event.get("at", until + 1) <= until]
+    if timeouts:
+        recovery["echo_timeouts_observed"] = len(timeouts)
+    return {"timeouts": timeouts, "timeout_count": state.get("timeout_count", 0), "until": until}
+
+
+def client_snapshot(run_state):
+    """Client state just before diagnostics start ending processes."""
+    client = (run_state or {}).get("client")
+    if client is None:
+        return {"running": False, "error": "stress client is not owned"}
+    process, state_path, _stop_path = client
+    returncode = process.poll()  # one sample, so both fields agree
+    snapshot = {"running": returncode is None, "returncode": returncode}
+    try:
+        snapshot["publication"] = read_state(state_path)
+    except Exception as exc:
+        snapshot["publication_error"] = str(exc)
+    return snapshot
+
+
+def watch_recovery(read, index, before, seconds=STALL_WATCH_SECONDS, monotonic=time.monotonic,
+                   sleep=time.sleep, interval=SAMPLE_INTERVAL):
+    """Diagnostic only: tell a transient pause from a stream that never resumes.
+
+    The run has already failed. The stalled stream's verified counter is
+    followed for a bounded time so the next failure shows whether the path
+    recovers on its own (TCP backoff) or stays stuck (a lost wakeup or deadlock).
+    """
+    started = monotonic()
+    report = {"stalled_verified": before["verified"][index], "recovered": False, "started_at": started}
+    others = sum(value for position, value in enumerate(before["verified"]) if position != index)
+    last_seq, advanced_at = before.get("seq"), started
+    while True:
+        now = monotonic()
+        elapsed = now - started
+        try:
+            state = read()
+        except Exception as exc:
+            report["error"], report["ended_by"] = str(exc), "observation_error"
+            break
+        verified = state.get("verified")
+        if type(verified) is not list or len(verified) != len(before["verified"]):
+            report["error"], report["ended_by"] = "invalid traffic publication", "observation_error"
+            break
+        # A frozen publication says nothing about the stream. Report it as an
+        # observation failure, not as a stream that stayed flat.
+        seq = state.get("seq")
+        if type(seq) is int and (type(last_seq) is not int or seq > last_seq):
+            last_seq, advanced_at = seq, now
+        elif now - advanced_at > FRESH_SECONDS:
+            report["error"], report["ended_by"] = "traffic publication stopped advancing", "observation_error"
+            break
+        report["stalled_delta"] = verified[index] - report["stalled_verified"]
+        report["others_delta"] = sum(value for position, value in enumerate(verified) if position != index) - others
+        report["errors"] = state.get("errors")
+        if state.get("errors") and "errors_published_at" not in report:
+            # When the client published the failure, for comparison with
+            # echo timeouts. Polling time is not the failure time.
+            report["errors_published_at"] = state.get("published_at")
+        if report["stalled_delta"] > 0:
+            report["recovered"], report["ended_by"] = True, "recovered"
+            break
+        if state.get("errors"):
+            report["ended_by"] = "client_error"
+            break
+        if not state.get("live"):
+            report["ended_by"] = "client_stopped"
+            break
+        if elapsed >= seconds:
+            report["ended_by"] = "deadline"
+            break
+        sleep(interval)
+    report["ended_at"] = monotonic()
+    report["watched_seconds"] = report["ended_at"] - started
+    return report
+
+
+def dump_goroutines(fixture, labels=("keenproxy", "sbserver"), timeout=KILL_TIMEOUT, sent=None):
+    """SIGQUIT makes the Go runtime write every goroutine stack to the owned log.
+
+    Run only after a stall is captured: it ends both processes, so it must
+    follow the live socket and recovery evidence. `sent` receives the
+    monotonic time of each confirmed dump. A process that exits between the
+    liveness check and the send does not receive the signal, Popen.send_signal
+    does not report that, and a Go panic also exits with status 2. A dump is
+    therefore confirmed only by a SIGQUIT header written to the process log
+    after the send.
+    """
+    report = {}
+    processes = dict(getattr(fixture, "processes", []))
+    directory = getattr(fixture, "directory", None)
+    for label in labels:
+        process = processes.get(label)
+        if process is None or process.poll() is not None:
+            report[label] = "not running"
+            continue
+        log = None if directory is None else directory / (label + ".log")
+        try:
+            offset = log.stat().st_size if log is not None and log.exists() else 0
+            signaled_at = time.monotonic()
+            process.send_signal(signal.SIGQUIT)
+            process.wait(timeout=timeout)
+            if not sigquit_logged(log, offset):
+                report[label] = "exited without a SIGQUIT dump, status " + str(process.returncode)
+                continue
+            if sent is not None:
+                sent.append(signaled_at)
+            report[label] = "dumped to " + label + ".log, status " + str(process.returncode)
+        except Exception as exc:
+            report[label] = "dump failed: " + str(exc)
+    return report
+
+
+def sigquit_logged(log, offset):
+    """True when the Go runtime's SIGQUIT header appears after `offset`."""
+    if log is None or not log.exists():
+        return False
+    with open(log, "rb") as stream:
+        stream.seek(offset)
+        return GO_SIGQUIT_HEADER in stream.read()
+
+
+def capture_live_stall(fixture, stall, run_state=None):
+    """Save the rejected publication and, when safe, bounded live diagnostics."""
+    capture = {
         "stream_index": stall.index, "observed_at": stall.observed_at,
-        "publication": stall.publication, "tcp": snapshots,
-    })
+        "publication": stall.publication, "tcp": {},
+    }
+    path = fixture.directory / "live-stall.json"
+    if stall.sample_error is None:
+        capture["tcp"] = tcp_snapshots(fixture)
+        scenario.save_json(path, capture)
+        client = (run_state or {}).get("client")
+        if client is None:
+            capture["recovery"] = {"error": "stress client is not running"}
+        else:
+            capture["recovery"] = watch_recovery(lambda: read_state(client[1]), stall.index, stall.publication)
+        capture["echo"] = echo_timeouts(fixture, capture["recovery"])
+        capture["tcp_after_watch"] = tcp_snapshots(fixture)
+        try:
+            # Query the endpoint directly: fixture.stats() rejects the run when
+            # any owned process, such as a reset client, has already exited.
+            capture["api_stats"] = fixture.api("stats")
+        except Exception as exc:
+            capture["api_stats_error"] = str(exc)
+        # SIGQUIT closes the tunnel sockets and removes the sbserver TUN
+        # interfaces, so keep their counters, addresses and routes first.
+        capture["udp"] = udp_snapshots(fixture)
+        capture.update(interface_snapshots(fixture))
+        client_before = client_snapshot(run_state)
+        capture["client_before_signal"] = client_before
+        capture["diagnostic_shutdown_at"] = time.monotonic()
+        scenario.save_json(path, capture)
+        sent = []
+        capture["goroutines"] = dump_goroutines(fixture, sent=sent)
+        if sent:
+            capture["diagnostic_signal_at"] = sent[0]
+            if run_state is not None:
+                run_state["diagnostic_signal_at"] = sent[0]
+    scenario.save_json(path, capture)
 
 
 def execute(fixture, result, run_state, monotonic=time.monotonic, sleep=time.sleep):
@@ -780,7 +1011,7 @@ def execute(fixture, result, run_state, monotonic=time.monotonic, sleep=time.sle
     def loaded():
         nonlocal previous
         require_live(fixture.daemon, pid)
-        require_live(run_state["client"][0], run_state["client"][0].pid)
+        require_live(run_state["client"][0], run_state["client"][0].pid, "stress client")
         previous = load_observation(read_state(run_state["client"][1]), monotonic(), previous)
 
     run_timed(result, "loaded", LOAD_SECONDS, memory, loaded, cpu, ticks, monotonic, sleep)
@@ -821,6 +1052,21 @@ def attempt(action, result, key):
     return None
 
 
+def last_publication(state_path):
+    """Time and live count of the last client state written, if readable.
+
+    A killed client or a failed final write can leave a heartbeat (`live` > 0)
+    instead of the terminal publication (`live` == 0). Neither time orders a
+    client error against SIGQUIT: the terminal one is stamped after the
+    sockets close.
+    """
+    try:
+        state = read_state(state_path)
+    except Exception as exc:
+        return {"error": str(exc)}
+    return {"published_at": state.get("published_at"), "live": state.get("live")}
+
+
 def guarded(directory, output, cleanup, fixture, run_state, body):
     result, error = new_result(), None
     try:
@@ -832,10 +1078,16 @@ def guarded(directory, output, cleanup, fixture, run_state, body):
         failure_trace = traceback.format_exc()
         # Only an individual stream stall needs the bounded live snapshot.
         if isinstance(exc, StreamStalled) and exc.sample_error is None:
-            attempt(lambda: capture_live_stall(fixture, exc), result, "live_diagnostic_error")
+            attempt(lambda: capture_live_stall(fixture, exc, run_state), result, "live_diagnostic_error")
         # Stop before the post-mortem snapshot and other expensive diagnostics.
         # A failed stop retains ownership so cleanup can retry.
-        attempt(lambda: release_client(fixture, run_state), result, "stop_error")
+        client = run_state.get("client")
+        stop_error = attempt(lambda: release_client(fixture, run_state), result, "stop_error")
+        if stop_error is not None and client is not None and "diagnostic_signal_at" in run_state:
+            # Report times only. A client error cannot be ordered against the
+            # dump reliably, so no attribution is made.
+            result["diagnostic_signal_at"] = run_state["diagnostic_signal_at"]
+            result["client_last_publication"] = last_publication(client[1])
         if isinstance(exc, StreamStalled) and exc.sample_error is not None:
             result["stall_sample_error"] = exc.sample_error
             attempt(lambda: capture_live_stall(fixture, exc), result, "live_diagnostic_error")

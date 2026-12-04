@@ -2,6 +2,10 @@
 import importlib.util
 from pathlib import Path
 import json
+import socket
+import subprocess
+import sys
+import time
 from types import SimpleNamespace
 import tempfile
 import unittest
@@ -249,6 +253,57 @@ class ScenarioTests(unittest.TestCase):
             cleanup.close()
         self.assertEqual(calls, ["failed", "first"])
         cleanup.close()
+
+    def test_echo_server_records_the_connection_it_closes_on_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            active = Path(tmp) / "server-active.json"
+            port_path = Path(tmp) / "port"
+            # PORT 0 gives the TCP and UDP servers their own ephemeral ports.
+            # The child reports the TCP port only once it is listening.
+            launcher = ("import importlib.util, os, socketserver, sys\n"
+                        "spec = importlib.util.spec_from_file_location('s', sys.argv[1])\n"
+                        "s = importlib.util.module_from_spec(spec); spec.loader.exec_module(s)\n"
+                        "s.TARGETS, s.PORT, s.ECHO_IDLE_TIMEOUT = ('127.0.0.1',), 0, 0.2\n"
+                        "activate = socketserver.TCPServer.server_activate\n"
+                        "def report(self):\n"
+                        "    activate(self)\n"
+                        "    with open(sys.argv[2] + '.tmp', 'w') as out: out.write(str(self.server_address[1]))\n"
+                        "    os.replace(sys.argv[2] + '.tmp', sys.argv[2])\n"
+                        "socketserver.TCPServer.server_activate = report\n"
+                        "s.echo_server(sys.argv[3])\n")
+            server = subprocess.Popen([sys.executable, "-B", "-c", launcher,
+                                       str(Path(__file__).with_name("scenario.py")), str(port_path), str(active)])
+            self.addCleanup(lambda: server.poll() is None and (server.kill(), server.wait()))
+            listening = time.monotonic() + 5
+            while not port_path.exists() and time.monotonic() < listening and server.poll() is None:
+                time.sleep(0.05)
+            self.assertTrue(port_path.exists(), "echo server did not start listening")
+            port = int(port_path.read_text())
+            # The server's idle timer starts on accept, so the lower bound
+            # must precede the connection attempt.
+            before = time.monotonic()
+            client = socket.create_connection(("127.0.0.1", port), timeout=5)
+            self.addCleanup(client.close)
+            # Let the 0.2 s timeout fire before polling starts, as a
+            # descheduled test process would.
+            time.sleep(0.3)
+            deadline = time.monotonic() + 5
+            state = {}
+            # The event and the connection release are published separately.
+            while time.monotonic() < deadline and not (state.get("timeout_count") and state.get("tcp_connections") == 0):
+                time.sleep(0.05)
+                try:
+                    state = json.loads(active.read_text())
+                except (OSError, ValueError):
+                    state = {}
+            server.terminate()
+            server.wait(timeout=5)
+            self.assertEqual(state["timeout_count"], 1)
+            self.assertEqual(state["tcp_connections"], 0)
+            event = state["timeouts"][0]
+            self.assertEqual(event["peer_port"], client.getsockname()[1])
+            self.assertLessEqual(before, event["at"])
+            self.assertLessEqual(event["at"], time.monotonic())
 
 
 if __name__ == "__main__":

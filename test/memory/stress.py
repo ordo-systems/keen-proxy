@@ -131,7 +131,7 @@ def write_ready(state, sock):
     return sent
 
 
-def read_ready(state, sock, now):
+def read_ready(state, sock, now, monotonic):
     try:
         chunk = sock.recv(65536)
     except BlockingIOError:
@@ -139,16 +139,16 @@ def read_ready(state, sock, now):
     if not chunk:
         raise StressError("echo closed during transfer")
     count = verify_span(PAGES[state["index"]], state["verified"], chunk)
-    if state["verified"]:
-        # Longest pause between verified echoes. Green runs record the same
-        # distribution that the live freshness check rejects at FRESH_SECONDS.
-        state["max_gap"] = max(state.get("max_gap", 0.0), now - state["last"])
+    verified_at = monotonic()
+    if "last_verified_at" in state:
+        state["max_gap"] = max(state.get("max_gap", 0.0), verified_at - state["last_verified_at"])
+    state["last_verified_at"] = verified_at
     state["verified"] += count
     state["last"] = now
     return count
 
 
-def pump_all(sockets, lookup, now, select_fn):
+def pump_all(sockets, lookup, now, select_fn, monotonic):
     """Write and read whichever sockets are ready. Do not stop-and-wait."""
     if not sockets:
         raise StressError("no stress streams")
@@ -158,7 +158,7 @@ def pump_all(sockets, lookup, now, select_fn):
     for sock in writable:
         pump_one(write_ready, lookup[sock], sock)
     for sock in readable:
-        pump_one(read_ready, lookup[sock], sock, now)
+        pump_one(read_ready, lookup[sock], sock, now, monotonic)
 
 
 def pump_one(action, state, sock, *args):
@@ -646,7 +646,7 @@ def run_client(sockets, lookup, ordered, stop, stop_path, publish, monotonic, se
                 seq += 1
                 publish(publication(ordered, errors, now, seq))
                 next_publish = now + interval
-            pump_all(sockets, lookup, now, select_fn)
+            pump_all(sockets, lookup, now, select_fn, monotonic)
     except Exception as exc:
         errors.append(str(exc))
     finally:
@@ -787,23 +787,24 @@ def udp_snapshots(fixture):
     return snapshots
 
 
-# Interface state that the sbserver TUN devices take with them on exit.
-INTERFACE_SNAPSHOTS = (
+# State that changes or disappears when SIGQUIT ends the Go processes.
+LIVE_TOPOLOGY_SNAPSHOTS = (
     ("links", ("ip", "-s", "link", "show")),
     ("addresses", ("ip", "-details", "address", "show")),
     ("routes", ("ip", "route", "show", "table", "all")),
+    ("socket_owners", ("ss", "-tunap")),
 )
 
 
-def interface_snapshots(fixture):
-    """Interface counters, addresses and routes, keyed by kind and role.
+def live_topology_snapshots(fixture):
+    """Keep live interface state and socket owners, keyed by kind and role.
 
     The WAN tunnel interfaces (memwg1, memwg2) are non-persistent TUN devices
     owned by sbserver, so they disappear with their addresses and device
     routes once SIGQUIT ends it. The later failure snapshot cannot see them.
     """
     snapshots = {}
-    for kind, args in INTERFACE_SNAPSHOTS:
+    for kind, args in LIVE_TOPOLOGY_SNAPSHOTS:
         for role, namespace in (("router", fixture.router), ("wan", fixture.wan)):
             snapshot = {"started_at": time.monotonic()}
             try:
@@ -974,10 +975,10 @@ def capture_live_stall(fixture, stall, run_state=None):
             capture["api_stats"] = fixture.api("stats")
         except Exception as exc:
             capture["api_stats_error"] = str(exc)
-        # SIGQUIT closes the tunnel sockets and removes the sbserver TUN
-        # interfaces, so keep their counters, addresses and routes first.
+        # SIGQUIT closes sockets and removes sbserver's TUN interfaces.
+        # Keep owners, counters, addresses and routes while both are alive.
         capture["udp"] = udp_snapshots(fixture)
-        capture.update(interface_snapshots(fixture))
+        capture.update(live_topology_snapshots(fixture))
         client_before = client_snapshot(run_state)
         capture["client_before_signal"] = client_before
         capture["diagnostic_shutdown_at"] = time.monotonic()

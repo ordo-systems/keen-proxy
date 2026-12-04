@@ -108,6 +108,8 @@ To keep DNS interception and apply AdGuard Home rules by client IP, configure a 
 
 Enable **Forward client IP to trusted DoH** and choose **Apply**. If the resolver is outside your LAN, it will receive the original IP addresses of your devices. Enable this only for a resolver you trust. In YAML, `dns.client_ip_upstream` must exactly match the sole `dns.upstreams` URL. KeenProxy sends `X-Real-IP` only for incoming client DNS queries. Diagnostics and background lookups have no client identity. KeenProxy keeps inspecting the answers for routing as before. If this resolver is unavailable, client DNS fails rather than falling back to another resolver. Do not configure AdGuard Home to use KeenProxy as its own upstream.
 
+Enabling forwarding or changing its recipient, including the DoH URL or its bootstrap address, requires the panel token or a session already signed in with it. You can keep the same recipient or turn forwarding off without a token on a network configured for tokenless sign-in. **Check** does not send client IP addresses and still follows the DNS destination rules above.
+
 To verify, query the same domain from two devices with different AdGuard Home rules. Check each answer and both source addresses in the AdGuard Home query log. To disable forwarding, turn off the setting and apply, or remove `dns.client_ip_upstream` from YAML before restoring it to an older version.
 
 ## Experimental OpenWrt scoped inlet

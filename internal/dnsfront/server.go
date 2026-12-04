@@ -43,9 +43,9 @@ type Config struct {
 	BlockReason      func(string) string
 	OnBlock          func(name, client, source string)
 	Observe          func(name string, response *dns.Msg, receivedAt time.Time)
-	// StripECH identifies questions whose ordinary TLS name is needed for routing.
-	// Their HTTPS replies lose ECH, and CNAME chains to owners outside the rules
-	// are replaced by records owned by the question for every query type.
+	// StripECH identifies names whose ordinary TLS name is needed for routing.
+	// Their HTTPS replies lose ECH. Complete CNAME chains crossing the policy
+	// boundary are replaced by records owned by the question on either side.
 	StripECH      func(name string) bool
 	Listen        string
 	IPv4Only      bool   // Limit wildcard listeners, not upstream transports.
@@ -270,8 +270,8 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 	// Apply the routing reply policy after aging so that it cannot hide the
 	// expiry of the original chain from finalizeAnswerTTLs.
 	// A decoded request can lack its question; resolve already answered FORMERR.
-	if match := s.cfg.StripECH; match != nil && len(req.Question) == 1 && match(req.Question[0].Name) {
-		scopeRoutedReply(req, resp, match)
+	if match := s.cfg.StripECH; match != nil && len(req.Question) == 1 {
+		resp = scopeRoutingReply(req, resp, match)
 	}
 	resp.Id = req.Id
 	if isUDP {
@@ -284,6 +284,13 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 			return
 		}
 		defer udpConn.SetWriteDeadline(time.Time{})
+	} else if resp.Len() > dns.MaxMsgSize {
+		// A rewritten binding can be larger than the upstream response.
+		// Try compression before deciding it cannot fit a TCP length prefix.
+		resp.Compress = true
+		if resp.Len() > dns.MaxMsgSize {
+			resp = reply(req, dns.RcodeServerFailure)
+		}
 	}
 	_ = w.WriteMsg(resp)
 }

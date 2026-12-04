@@ -150,11 +150,11 @@ class StressTests(unittest.TestCase):
         sock = Echo(limit=3)
         self.assertEqual(stress.write_ready(state, sock), 3)
         self.assertEqual(state["pending"], stress.PAGES[0][3:])
-        self.assertEqual(stress.read_ready(state, sock, 9), 3)
+        self.assertEqual(stress.read_ready(state, sock, 9, lambda: 9), 3)
         self.assertEqual(state["verified"], 3)
         self.assertEqual(state["last"], 9)
         stress.write_ready(state, sock)
-        stress.read_ready(state, sock, 10)
+        stress.read_ready(state, sock, 10, lambda: 10)
         self.assertEqual(state["verified"], 6)
         self.assertEqual(sock.sent, 6)
         self.assertEqual(state["pending"], stress.PAGES[0][6:])
@@ -164,7 +164,7 @@ class StressTests(unittest.TestCase):
         sock = Echo(limit=5, corrupt=True)
         stress.write_ready(state, sock)
         with self.assertRaisesRegex(stress.StressError, "payload mismatch"):
-            stress.read_ready(state, sock, 4)
+            stress.read_ready(state, sock, 4, lambda: 4)
         self.assertEqual(state["pending"], stress.PAGES[1][5:])
         self.assertEqual(state["verified"], 0)
         self.assertEqual(state["last"], 0.0)
@@ -173,7 +173,7 @@ class StressTests(unittest.TestCase):
         state = {"index": 0, "pending": b"abc", "verified": 8, "last": 2.0, "live": True}
         sock = Echo(limit=0)
         self.assertEqual(stress.write_ready(state, sock), 0)
-        self.assertEqual(stress.read_ready(state, sock, 99), 0)
+        self.assertEqual(stress.read_ready(state, sock, 99, lambda: 99), 0)
         self.assertEqual(state["pending"], b"abc")
         self.assertEqual(state["last"], 2.0)
 
@@ -199,7 +199,7 @@ class StressTests(unittest.TestCase):
         sock.recv = lambda _size: b""
         state = {"index": 0, "verified": 0}
         with self.assertRaisesRegex(stress.StressError, "echo closed"):
-            stress.read_ready(state, sock, 1)
+            stress.read_ready(state, sock, 1, lambda: 1)
 
     def test_ready_sockets_transfer_independently(self):
         socks, lookup = [], {}
@@ -207,7 +207,7 @@ class StressTests(unittest.TestCase):
             sock = Echo(limit=4)
             lookup[sock] = {"index": index, "pending": b"", "verified": 0, "last": 0.0, "live": True}
             socks.append(sock)
-        stress.pump_all(socks, lookup, 3, lambda r, w, e, timeout: (list(r), list(w), []))
+        stress.pump_all(socks, lookup, 3, lambda r, w, e, timeout: (list(r), list(w), []), lambda: 3)
         self.assertEqual([lookup[sock]["verified"] for sock in socks], [4, 4])
         self.assertEqual(lookup[socks[0]]["pending"], stress.PAGES[0][4:])
         self.assertEqual(lookup[socks[1]]["pending"], stress.PAGES[1][4:])
@@ -216,10 +216,10 @@ class StressTests(unittest.TestCase):
         sock = Echo()
         state = {"index": 0, "pending": b"", "verified": 0, "last": 0.0, "live": True}
         with self.assertRaisesRegex(stress.StressError, "socket exception"):
-            stress.pump_all([sock], {sock: state}, 1, lambda r, w, e, timeout: ([], [], [sock]))
+            stress.pump_all([sock], {sock: state}, 1, lambda r, w, e, timeout: ([], [], [sock]), lambda: 1)
         self.assertEqual(sock.sent, 0)
         with self.assertRaises(stress.StressError):
-            stress.pump_all([], {}, 1, lambda r, w, e, timeout: ([], [], []))
+            stress.pump_all([], {}, 1, lambda r, w, e, timeout: ([], [], []), lambda: 1)
 
     def test_historical_readiness_and_stale_publication_are_not_progress(self):
         now = 20.0
@@ -495,17 +495,24 @@ class StressTests(unittest.TestCase):
         sock.recv = lambda _size: (_ for _ in ()).throw(ConnectionResetError(104, "Connection reset by peer"))
         lookup, _ordered = stress.bind_states([sock])
         with self.assertRaisesRegex(stress.StressError, r"^stream 0 \(port 12345\): .*reset by peer"):
-            stress.pump_all([sock], lookup, 1.0, lambda r, w, e, timeout: (list(r), [], []))
+            stress.pump_all([sock], lookup, 1.0, lambda r, w, e, timeout: (list(r), [], []), lambda: 1)
 
     def test_longest_pause_between_verified_echoes_is_published(self):
         sock = Echo(limit=4)
         lookup, ordered = stress.bind_states([sock])
-        state = ordered[0]
-        for now in (1.0, 1.5, 3.25, 3.5):
-            stress.write_ready(state, sock)
-            stress.read_ready(state, sock, now)
-        self.assertEqual(state["max_gap"], 1.75)
-        published = stress.publication(ordered, [], 4.0, 1)
+        monotonic, sleep, _intervals = clock()
+        sleep(100.0)
+
+        def verify_after(wait):
+            def ready(readable, writable, _exceptional, _timeout):
+                sleep(wait)
+                return readable, writable, []
+            stress.pump_all([sock], lookup, monotonic(), ready, monotonic)
+
+        verify_after(0.0)
+        verify_after(1.75)
+        self.assertEqual(stress.publication(ordered, [], monotonic(), 1)["last"], [100.0])
+        published = stress.publication(ordered, [], 104.0, 1)
         self.assertEqual(published["max_gap"], [1.75])
         idle = stress.bind_states([Echo()])[1]
         self.assertEqual(stress.publication(idle, [], 4.0, 1)["max_gap"], [0.0])
@@ -847,6 +854,7 @@ class StressTests(unittest.TestCase):
             link_row = "5: memwg1: <POINTOPOINT,UP> mtu 1400\n    RX:  bytes packets errors dropped\n    9000 90 0 23"
             address_row = "5: memwg1: <POINTOPOINT,UP> mtu 1400\n    inet 198.51.100.1/24 scope global memwg1"
             route_row = "198.51.100.0/24 dev memwg1 proto kernel scope link src 198.51.100.1"
+            socket_row = 'udp UNCONN 0 0 198.51.100.1:7902 0.0.0.0:* users:(("sbserver",pid=46,fd=8))'
 
             def execute(_fixture, namespace, *args, timeout):
                 calls.append((namespace, process.poll(), stop.exists(), args, timeout))
@@ -859,6 +867,12 @@ class StressTests(unittest.TestCase):
                     if server.poll() is not None:
                         raise AssertionError("memwg1 read after sbserver exited")
                     return {"link": link_row, "address": address_row, "route": route_row}[next(arg for arg in args[1:] if not arg.startswith("-"))]
+                if args == ("ss", "-tunap"):
+                    if server.poll() is not None or daemon.poll() is not None:
+                        raise AssertionError("socket owners read after SIGQUIT")
+                    if namespace == "router":
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    return socket_row
                 if namespace == "router":
                     raise subprocess.TimeoutExpired(args, timeout)
                 return f"{namespace}: socket state"
@@ -886,12 +900,14 @@ class StressTests(unittest.TestCase):
             ss = [(name, None, False, ("ss", "-tinmp"), 0.5) for name in ("client", "router", "wan")]
             udp = [(name, None, False, ("cat", "/proc/net/" + table), 0.5)
                    for name in ("router", "wan") for table in ("udp", "udp6")]
-            links = [(name, None, False, args, 0.5) for _kind, args in stress.INTERFACE_SNAPSHOTS for name in ("router", "wan")]
-            self.assertEqual(calls, ss * 2 + udp + links)
+            topology = [(name, None, False, args, 0.5) for _kind, args in stress.LIVE_TOPOLOGY_SNAPSHOTS for name in ("router", "wan")]
+            self.assertEqual(calls, ss * 2 + udp + topology)
             self.assertEqual(daemon.signals + server.signals, [stress.signal.SIGQUIT] * 2)
             self.assertTrue(capture["links"]["wan"]["output"].endswith(" 23"))
             self.assertIn("inet 198.51.100.1/24", capture["addresses"]["wan"]["output"])
             self.assertEqual(capture["routes"]["wan"]["output"], route_row)
+            self.assertIn("timed out", capture["socket_owners"]["router"]["error"])
+            self.assertEqual(capture["socket_owners"]["wan"]["output"], socket_row)
             self.assertTrue(capture["client_before_signal"]["running"])
             self.assertIn("diagnostic_shutdown_at", capture)
             self.assertNotIn("interrupted", capture["recovery"])

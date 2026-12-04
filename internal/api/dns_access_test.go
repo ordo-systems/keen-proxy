@@ -43,16 +43,47 @@ func TestDNSDestinationAuthorization(t *testing.T) {
 			Outbound: map[string]any{"type": "socks", "server": "203.0.113.5", "server_port": 1080},
 		})
 	}
+	forwardTo := func(c *model.Config, raw string) {
+		c.DNS.Upstreams = []string{raw}
+		c.DNS.ClientIPUpstream = raw
+	}
+	forwardPrivate := func(c *model.Config) { forwardTo(c, privateDoH) }
+	forwardPublic := func(c *model.Config) {
+		forwardPrivate(c)
+		c.DNS.Bootstrap[resolver] = "9.9.9.9"
+	}
 	for _, tc := range []struct {
-		name        string
-		setup, edit func(*model.Config)
-		needsToken  bool
-		needsApply  bool
+		name           string
+		setup, edit    func(*model.Config)
+		needsToken     bool
+		applyOnlyToken bool
+		needsApply     bool
 	}{
 		{name: "unchanged private target with interception edits", edit: func(c *model.Config) {
 			c.DNS.FirefoxCanary = true
 			c.DNS.Bootstrap["unused.invalid"] = "10.20.0.44"
 			c.DNS.Upstreams[0] = "https://" + resolver + ":443/dns-query"
+		}},
+		{name: "enable client IP for an approved private resolver", applyOnlyToken: true, edit: forwardPrivate},
+		{name: "retain client IP on the same effective private target", setup: forwardPrivate, edit: func(c *model.Config) {
+			forwardTo(c, "https://"+resolver+":443")
+			c.DNS.Bootstrap["unused.example"] = "10.20.0.44"
+		}},
+		{name: "disable client IP for an approved private resolver", setup: forwardPrivate, edit: func(c *model.Config) {
+			c.DNS.ClientIPUpstream = ""
+		}},
+		{name: "change client IP recipient bootstrap", setup: forwardPublic, applyOnlyToken: true, edit: func(c *model.Config) {
+			c.DNS.Bootstrap[resolver] = "1.1.1.1"
+		}},
+		{name: "change client IP recipient host with the same bootstrap", setup: forwardPublic, applyOnlyToken: true, edit: func(c *model.Config) {
+			forwardTo(c, "https://other.example/dns-query")
+			c.DNS.Bootstrap["other.example"] = c.DNS.Bootstrap[resolver]
+		}},
+		{name: "change client IP recipient port", setup: forwardPublic, applyOnlyToken: true, edit: func(c *model.Config) {
+			forwardTo(c, "https://"+resolver+":8443/dns-query")
+		}},
+		{name: "change client IP recipient path", setup: forwardPublic, applyOnlyToken: true, edit: func(c *model.Config) {
+			forwardTo(c, "https://"+resolver+"/other")
 		}},
 		{name: "new public literal with existing private target", edit: func(c *model.Config) {
 			c.DNS.Upstreams = []string{"9.9.9.9", privateDoH}
@@ -144,6 +175,9 @@ func TestDNSDestinationAuthorization(t *testing.T) {
 					} else if tc.needsApply {
 						wantProbe = http.StatusBadRequest
 					}
+					if tc.applyOnlyToken && credential.token != s.Token {
+						wantApply = http.StatusForbidden
+					}
 					w := do(t, h, http.MethodPost, "/api/dns/check", string(body), credential.token, lan)
 					assertDNSAccessStatus(t, w, wantProbe)
 					wantCalls := 0
@@ -203,5 +237,18 @@ func TestDNSAccessAcceptsPanelSession(t *testing.T) {
 	assertDNSAccessStatus(t, w, http.StatusOK)
 	if probe.calls != 1 || d.applied != nil {
 		t.Fatal("authenticated request did not perform only the draft probe")
+	}
+
+	const apply = `{"dns":{"route":"direct","upstreams":["https://127.0.0.1"],"client_ip_upstream":"https://127.0.0.1"}}`
+	r = httptest.NewRequest(http.MethodPut, "/api/config", strings.NewReader(apply))
+	r.Host, r.RemoteAddr = routerHost, lan
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Origin", routerOrigin)
+	r.AddCookie(cookies[0])
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	assertDNSAccessStatus(t, w, http.StatusOK)
+	if d.applied == nil || d.applied.DNS.ClientIPUpstream != "https://127.0.0.1" {
+		t.Fatal("authenticated session did not apply client IP forwarding")
 	}
 }

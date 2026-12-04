@@ -5,6 +5,7 @@
 - The panel uses revocable sessions and supports optional HTTPS. After upgrading, sign in again with the existing panel token if prompted.
 - Scoped OpenWrt recovery preserves ordinary LAN interception when only the scoped DNS address is lost. Configuration recovery distinguishes a failed save from an unconfirmed durable write.
 - DNS diagnostics and subscription previews enforce destination and token policy before accessing the network. Text journal exports keep each event on one line.
+- Enabling client IP forwarding to a DNS-over-HTTPS resolver or changing its recipient requires the panel token or a session established with it.
 - `--dry-run` prints the firewall plan. Add `--show-sensitive` to include generated engine settings and rule sets.
 
 For upgrade instructions and known limits, see the [English documentation](docs/en/getting-started.md) or the [Russian documentation](docs/ru/getting-started.md).

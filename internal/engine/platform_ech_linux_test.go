@@ -37,6 +37,10 @@ const (
 	platformECHName    = "media.routed.test."
 	platformECHOther   = "unrelated.test."
 	platformECHPublic  = "public.ech.test"
+	// Two aliases share one ECH-capable CDN owner; only the first is in the rule.
+	platformECHAlias   = "alias.routed.test."
+	platformECHAliasNo = "alias.unrelated.test."
+	platformECHShared  = "edge.cdn.test."
 )
 
 // TestPlatformNativeECHRouting runs the DNS client and TLS origin in separate
@@ -183,12 +187,13 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 			}
 			return ""
 		}
-		if selected, other := route("media.routed.test"), route(platformECHPublic); selected != "selected" || other != "direct" {
-			return fmt.Errorf("selected name route = %q, ECH public name route = %q", selected, other)
+		selected, alias, other := route("media.routed.test"), route("alias.routed.test"), route(platformECHPublic)
+		if selected != "selected" || alias != "selected" || other != "direct" {
+			return fmt.Errorf("selected name route = %q, routed alias route = %q, ECH public name route = %q", selected, alias, other)
 		}
 		return nil
 	})
-	t.Log("same IPv4: the rule-matched origin used its explicit route; the unrelated origin kept real TLS ECH and used Direct")
+	t.Log("same IPv4: the rule-matched origin and CNAME alias used their explicit route; unrelated names kept real TLS ECH and used Direct")
 
 	var applied model.Config
 	if err := apiRequest(http.MethodGet, "config", nil, &applied); err != nil {
@@ -232,7 +237,7 @@ func servePlatformECHOrigin(t *testing.T, certPath string) {
 	now := time.Now()
 	cert := &x509.Certificate{
 		SerialNumber: big.NewInt(1), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
-		DNSNames: []string{"media.routed.test", "unrelated.test", platformECHPublic},
+		DNSNames: []string{"media.routed.test", "unrelated.test", "alias.routed.test", "alias.unrelated.test", "edge.cdn.test", platformECHPublic},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, cert, key.Public(), key)
 	if err != nil {
@@ -263,16 +268,22 @@ func servePlatformECHOrigin(t *testing.T, certPath string) {
 	resolver := dns.Server{PacketConn: packetConn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
 		m := new(dns.Msg).SetReply(req)
 		q := req.Question[0]
-		h := dns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: dns.ClassINET, Ttl: 30}
-		if q.Name == platformECHName || q.Name == platformECHOther {
+		owner := q.Name
+		if q.Name == platformECHAlias || q.Name == platformECHAliasNo {
+			// The in-answer chain carries the shared owner's terminal record.
+			owner = platformECHShared
+			m.Answer = []dns.RR{&dns.CNAME{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeCNAME, Class: dns.ClassINET, Ttl: 30}, Target: owner}}
+		}
+		h := dns.RR_Header{Name: owner, Rrtype: q.Qtype, Class: dns.ClassINET, Ttl: 30}
+		if owner == platformECHName || owner == platformECHOther || owner == platformECHShared {
 			switch q.Qtype {
 			case dns.TypeA:
-				m.Answer = []dns.RR{&dns.A{Hdr: h, A: net.ParseIP(platformECHService)}}
+				m.Answer = append(m.Answer, &dns.A{Hdr: h, A: net.ParseIP(platformECHService)})
 			case dns.TypeHTTPS:
-				m.Answer = []dns.RR{&dns.HTTPS{SVCB: dns.SVCB{
+				m.Answer = append(m.Answer, &dns.HTTPS{SVCB: dns.SVCB{
 					Hdr: h, Priority: 1, Target: ".",
 					Value: []dns.SVCBKeyValue{&dns.SVCBECHConfig{ECH: ech}},
-				}}}
+				}})
 			}
 		}
 		_ = w.WriteMsg(m)
@@ -303,6 +314,10 @@ func platformECHConfig(publicKey []byte) []byte {
 	return append(list, body...)
 }
 
+// checkPlatformECHClient queries the router like a stub without a cache, so
+// each lookup shows the reply KeenProxy actually sends. The second pass reverses
+// the order to show that a lookup of one alias or the shared target does not
+// change replies for the others.
 func checkPlatformECHClient(t *testing.T, certPath string, ruleEnabled bool) {
 	der, err := os.ReadFile(certPath)
 	if err != nil {
@@ -314,55 +329,78 @@ func checkPlatformECHClient(t *testing.T, certPath string, ruleEnabled bool) {
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(cert)
-	for _, name := range []string{platformECHName, platformECHOther} {
-		wantECH := !ruleEnabled || name == platformECHOther
-		query := func(network string, rrType uint16) dns.RR {
-			t.Helper()
-			c := dns.Client{Net: network, Timeout: 2 * time.Second}
-			reply, _, err := c.Exchange(new(dns.Msg).SetQuestion(name, rrType), platformECHRouter)
-			if err != nil || reply.Rcode != dns.RcodeSuccess || len(reply.Answer) != 1 {
-				t.Fatalf("DNS %s %s type %d: %v, %v", network, name, rrType, reply, err)
-			}
-			return reply.Answer[0]
-		}
-		address, ok := query("udp", dns.TypeA).(*dns.A)
-		if !ok || address.A.String() != platformECHService {
-			t.Fatalf("%s did not resolve to the shared address: %v", name, address)
-		}
-		var ech []byte
-		for _, network := range []string{"udp", "tcp"} {
-			rr := query(network, dns.TypeHTTPS)
-			binding, ok := rr.(*dns.HTTPS)
-			if !ok || binding.Priority != 1 || binding.Target != "." {
-				t.Fatalf("%s HTTPS via %s: %v", name, network, rr)
-			}
-			i := slices.IndexFunc(binding.Value, func(p dns.SVCBKeyValue) bool { return p.Key() == dns.SVCB_ECHCONFIG })
-			if (i >= 0) != wantECH {
-				t.Fatalf("%s HTTPS via %s: ECH present = %t, want %t", name, network, i >= 0, wantECH)
-			}
-			if i >= 0 {
-				config := binding.Value[i].(*dns.SVCBECHConfig).ECH
-				if len(config) == 0 || ech != nil && !bytes.Equal(ech, config) {
-					t.Fatalf("%s: inconsistent UDP/TCP ECH configs", name)
-				}
-				ech = config
-			}
-		}
-		name = name[:len(name)-1]
-		transport := &http.Transport{TLSClientConfig: &tls.Config{
-			ServerName: name, RootCAs: roots, MinVersion: tls.VersionTLS13, EncryptedClientHelloConfigList: ech,
-		}}
-		client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
-		resp, err := client.Get("https://" + net.JoinHostPort(address.A.String(), platformECHPort))
-		if err != nil {
-			t.Fatalf("TLS to %s: %v", name, err)
-		}
-		body, err := io.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		transport.CloseIdleConnections()
-		if err != nil || string(body) != name || resp.TLS.ECHAccepted != wantECH {
-			t.Fatalf("%s TLS: origin saw %q, accepted ECH = %t, error: %v", name, body, resp.TLS.ECHAccepted, err)
-		}
-		t.Logf("%s: matching UDP/TCP HTTPS answers, origin confirmed real name, TLS ECH accepted = %t", name, wantECH)
+	names := []string{platformECHName, platformECHOther, platformECHAlias, platformECHAliasNo, platformECHShared}
+	reversed := slices.Clone(names)
+	slices.Reverse(reversed)
+	for _, name := range slices.Concat(names, reversed) {
+		checkPlatformECHName(t, roots, name, ruleEnabled)
 	}
+}
+
+// checkPlatformECHName verifies one name's UDP and TCP HTTPS replies and a real
+// TLS 1.3 handshake that uses whatever ECH configuration the reply carries.
+func checkPlatformECHName(t *testing.T, roots *x509.CertPool, name string, ruleEnabled bool) {
+	t.Helper()
+	wantECH := !ruleEnabled || !dns.IsSubDomain("routed.test.", name)
+	alias := name == platformECHAlias || name == platformECHAliasNo
+	// Only an enabled rule replaces the routed alias chain with its own binding.
+	wantOwner := name
+	if alias && wantECH {
+		wantOwner = platformECHShared
+	}
+	query := func(network string, rrType uint16) dns.RR {
+		t.Helper()
+		c := dns.Client{Net: network, Timeout: 2 * time.Second}
+		reply, _, err := c.Exchange(new(dns.Msg).SetQuestion(name, rrType), platformECHRouter)
+		if err != nil || reply.Rcode != dns.RcodeSuccess || len(reply.Answer) == 0 {
+			t.Fatalf("DNS %s %s type %d: %v, %v", network, name, rrType, reply, err)
+		}
+		wantLen := 1
+		if alias && (rrType == dns.TypeA || wantOwner != name) {
+			wantLen = 2
+		}
+		if len(reply.Answer) != wantLen {
+			t.Fatalf("DNS %s %s type %d: %d answers, want %d: %v", network, name, rrType, len(reply.Answer), wantLen, reply)
+		}
+		return reply.Answer[len(reply.Answer)-1]
+	}
+	address, ok := query("udp", dns.TypeA).(*dns.A)
+	if !ok || address.A.String() != platformECHService {
+		t.Fatalf("%s did not resolve to the shared address: %v", name, address)
+	}
+	var ech []byte
+	for _, network := range []string{"udp", "tcp"} {
+		rr := query(network, dns.TypeHTTPS)
+		binding, ok := rr.(*dns.HTTPS)
+		if !ok || binding.Priority != 1 || binding.Target != "." || binding.Hdr.Name != wantOwner {
+			t.Fatalf("%s HTTPS via %s: %v, want a binding owned by %s", name, network, rr, wantOwner)
+		}
+		i := slices.IndexFunc(binding.Value, func(p dns.SVCBKeyValue) bool { return p.Key() == dns.SVCB_ECHCONFIG })
+		if (i >= 0) != wantECH {
+			t.Fatalf("%s HTTPS via %s: ECH present = %t, want %t", name, network, i >= 0, wantECH)
+		}
+		if i >= 0 {
+			config := binding.Value[i].(*dns.SVCBECHConfig).ECH
+			if len(config) == 0 || ech != nil && !bytes.Equal(ech, config) {
+				t.Fatalf("%s: inconsistent UDP/TCP ECH configs", name)
+			}
+			ech = config
+		}
+	}
+	host := name[:len(name)-1]
+	transport := &http.Transport{TLSClientConfig: &tls.Config{
+		ServerName: host, RootCAs: roots, MinVersion: tls.VersionTLS13, EncryptedClientHelloConfigList: ech,
+	}}
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	resp, err := client.Get("https://" + net.JoinHostPort(address.A.String(), platformECHPort))
+	if err != nil {
+		t.Fatalf("TLS to %s: %v", host, err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	transport.CloseIdleConnections()
+	if err != nil || string(body) != host || resp.TLS.ECHAccepted != wantECH {
+		t.Fatalf("%s TLS: origin saw %q, accepted ECH = %t, error: %v", host, body, resp.TLS.ECHAccepted, err)
+	}
+	t.Logf("%s: matching UDP/TCP HTTPS answers owned by %s, origin confirmed real name, TLS ECH accepted = %t", host, wantOwner, wantECH)
 }

@@ -99,14 +99,6 @@ func TestDeviceHTTPSAliasResponsePolicy(t *testing.T) {
 		additional bool
 	}{
 		{
-			name: "external CNAME target",
-			answer: []string{
-				"routed.example. 300 IN CNAME shared.cdn.test.",
-				"shared.cdn.test. 300 IN HTTPS 1 . ech=AAE=",
-			},
-			wantKey: dns.SVCB_ECHCONFIG, wantValue: "AAE=",
-		},
-		{
 			name:    "in-rule HTTPS alias supplied in Additional",
 			answer:  []string{"routed.example. 300 IN HTTPS 0 svc.routed.example."},
 			extra:   []string{"svc.routed.example. 300 IN HTTPS 1 . alpn=h2 ech=AAE="},
@@ -152,4 +144,126 @@ func TestDeviceHTTPSAliasResponsePolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeviceHTTPSSharedCNAMETarget(t *testing.T) {
+	const (
+		routed    = "routed.example."
+		unrelated = "unrelated.example."
+		shared    = "edge.cdn.test."
+	)
+	chain := []string{
+		"routed.example. 300 IN CNAME edge.cdn.test.",
+		"unrelated.example. 300 IN CNAME edge.cdn.test.",
+	}
+	for _, tc := range []struct {
+		name      string
+		question  string
+		answer    []string
+		dnssec    bool
+		want      []string // nil keeps the upstream answer for the question
+		transport string
+	}{
+		{
+			name:     "routed alias receives its own binding",
+			question: routed,
+			answer:   []string{chain[0], "edge.cdn.test. 120 IN HTTPS 1 . alpn=h2 ech=AAE= ipv4hint=192.0.2.10"},
+			want:     []string{"routed.example. 120 IN HTTPS 1 . alpn=\"h2\" ipv4hint=\"192.0.2.10\""},
+		},
+		{
+			name:     "shortest chain lifetime",
+			question: routed,
+			answer: []string{
+				"routed.example. 60 IN CNAME www.routed.example.",
+				"www.routed.example. 300 IN CNAME edge.cdn.test.",
+				"edge.cdn.test. 120 IN HTTPS 1 . ech=AAE=",
+				"edge.cdn.test. 120 IN HTTPS 2 alt.cdn.test. alpn=h3 ech=AAE=",
+			},
+			want: []string{
+				"routed.example. 60 IN HTTPS 1 .",
+				"routed.example. 60 IN HTTPS 2 alt.cdn.test. alpn=\"h3\"",
+			},
+			transport: "tcp",
+		},
+		{
+			name:     "mandatory ECH binding omitted",
+			question: routed,
+			answer:   []string{chain[0], "edge.cdn.test. 120 IN HTTPS 1 . mandatory=ech ech=AAE="},
+			want:     []string{},
+		},
+		{name: "unrelated alias", question: unrelated, answer: []string{chain[1], "edge.cdn.test. 120 IN HTTPS 1 . ech=AAE="}},
+		{name: "shared target lookup", question: shared, answer: []string{"edge.cdn.test. 120 IN HTTPS 1 . ech=AAE="}, transport: "tcp"},
+		{name: "DO request", question: routed, answer: []string{chain[0], "edge.cdn.test. 120 IN HTTPS 1 . ech=AAE="}, dnssec: true},
+		{
+			name:     "signed chain",
+			question: routed,
+			answer: []string{
+				chain[0],
+				"routed.example. 300 IN RRSIG CNAME 13 2 300 20301231000000 20200101000000 12345 routed.example. AA==",
+				"edge.cdn.test. 120 IN HTTPS 1 . ech=AAE=",
+			},
+		},
+		{name: "AliasMode target", question: routed, answer: []string{chain[0], "edge.cdn.test. 120 IN HTTPS 0 svc.cdn.test."}},
+		{name: "target without ECH", question: routed, answer: []string{chain[0], "edge.cdn.test. 120 IN HTTPS 1 . alpn=h2"}},
+		{name: "CNAME cycle", question: routed, answer: []string{chain[0], "edge.cdn.test. 300 IN CNAME routed.example."}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			answer := parseRRs(t, tc.answer)
+			upstream := upstreamWithResponse(t, func(req *dns.Msg) *dns.Msg {
+				m := new(dns.Msg).SetReply(req)
+				m.AuthenticatedData = true
+				for _, rr := range answer {
+					m.Answer = append(m.Answer, dns.Copy(rr))
+				}
+				return m
+			})
+			s := startServer(t, Config{
+				Upstreams: []model.Upstream{upstream},
+				StripECH:  func(name string) bool { return dns.IsSubDomain("routed.example.", dns.CanonicalName(name)) },
+			})
+			q := new(dns.Msg).SetQuestion(tc.question, dns.TypeHTTPS)
+			if tc.dnssec {
+				q.SetEdns0(1232, true)
+			}
+			transport := tc.transport
+			if transport == "" {
+				transport = "udp"
+			}
+			c := dns.Client{Net: transport, Timeout: time.Second}
+			r, _, err := c.Exchange(q, s.Addr())
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, wantAD := answer, true
+			if tc.want != nil {
+				want, wantAD = parseRRs(t, tc.want), false
+			}
+			if r.Rcode != dns.RcodeSuccess || r.AuthenticatedData != wantAD || len(r.Answer) != len(want) {
+				t.Fatalf("reply %v, want answer %v", r, want)
+			}
+			for i := range want {
+				// Allow one second of TTL aging between upstream receipt and reply.
+				got := dns.Copy(r.Answer[i])
+				if want[i].Header().Ttl-got.Header().Ttl <= 1 {
+					got.Header().Ttl = want[i].Header().Ttl
+				}
+				if got.String() != want[i].String() {
+					t.Fatalf("answer %d = %v, want %v", i, r.Answer[i], want[i])
+				}
+			}
+		})
+	}
+}
+
+func parseRRs(t *testing.T, lines []string) []dns.RR {
+	t.Helper()
+	records := []dns.RR{}
+	for _, line := range lines {
+		rr, err := dns.NewRR(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records = append(records, rr)
+	}
+	return records
 }

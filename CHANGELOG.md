@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## [1.0.0](https://github.com/ordo-systems/keen-proxy/compare/v0.14.4...v1.0.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* Panel token cookies from 0.x must be replaced by a new login. After split storage migration, downgrade to 0.x requires the documented offline restore.
+* **config:** KeenProxy 1.0 uses split configuration storage. There is no reverse migration; downgrading to 0.x requires the pre-upgrade backup. Release-As: 1.0.0
+
+### Upgrade notes
 
 - The panel uses revocable sessions and supports optional HTTPS. After upgrading, sign in again with the existing panel token if prompted.
 - Scoped OpenWrt recovery preserves ordinary LAN interception when only the scoped DNS address is lost. Configuration recovery distinguishes a failed save from an unconfirmed durable write.
@@ -9,14 +17,6 @@
 - `--dry-run` prints the firewall plan. Add `--show-sensitive` to include generated engine settings and rule sets.
 
 For upgrade instructions and known limits, see the [English documentation](docs/en/getting-started.md) or the [Russian documentation](docs/ru/getting-started.md).
-
-## [1.0.0](https://github.com/ordo-systems/keen-proxy/compare/v0.14.4...v1.0.0) (2026-12-04)
-
-
-### ⚠ BREAKING CHANGES
-
-* Panel token cookies from 0.x must be replaced by a new login. After split storage migration, downgrade to 0.x requires the documented offline restore.
-* **config:** KeenProxy 1.0 uses split configuration storage. There is no reverse migration; downgrading to 0.x requires the pre-upgrade backup. Release-As: 1.0.0
 
 ### Features
 

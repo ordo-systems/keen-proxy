@@ -289,10 +289,8 @@ exec /bin/rm "$@"''')
         first = self.release('v1.2.3')
         self.assert_panel_access(self.install())
         blocked = self.prefix / 'forwarding-blocked'
-        blocked.touch()
         failure = self.prefix / 'guard-deletion-fails'
         blocked6 = self.prefix / 'forwarding-blocked6'
-        blocked6.touch()
         self.executable(self.prefix / 'usr/sbin/ip6tables', '''
 case "$*" in
     *'-C FORWARD '*'-j DROP') test -f "$KEENPROXY_PREFIX/forwarding-blocked6" ;;
@@ -332,6 +330,8 @@ esac''')
         requests = self.requests.read_bytes()
 
         for family in ('4', '6'):
+            blocked.touch()
+            blocked6.touch()
             failure.write_text(family)
             actions = self.prefix / 'actions'
             before = len(actions.read_text())
@@ -342,7 +342,7 @@ esac''')
             self.assertIn('forwarding guard remains active', result.stderr)
             self.assertNotIn('uninstalled', result.stdout)
             self.assertEqual(blocked.exists(), family == '4')
-            self.assertTrue(blocked6.exists())
+            self.assertEqual(blocked6.exists(), family == '6')
             if family == '6':
                 rollback = actions.read_text()[before:].splitlines()
                 self.assertLess(rollback.index('reblocked IPv4'),

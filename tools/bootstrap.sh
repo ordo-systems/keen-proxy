@@ -458,8 +458,8 @@ release_forwarding() {
         if remove_forwarding_guard "$guard4" 4; then
             held4=0
             released4=1
-        elif [ "${1:-}" = update ]; then
-            # The replacement has restored routing; release the other family independently.
+        elif [ "${1:-}" = routed ]; then
+            # Routing is active; release the other family independently.
             release_result=1
         else
             return 1
@@ -650,7 +650,7 @@ finish() {
     fi
     if [ "$restart_previous" = 1 ] && [ "$keep_work" = 0 ]; then
         if start_release; then
-            release_forwarding || result=1
+            release_forwarding routed || result=1
         else
             echo 'KeenProxy: previous service did not restore routing; check its status' >&2
         fi
@@ -921,7 +921,7 @@ elif [ "$was_running" = 0 ]; then
 else
     wait_for_interception running || fail 'running service does not have active routing'
 fi
-release_forwarding update || fail 'could not release forwarding guard'
+release_forwarding routed || fail 'could not release forwarding guard'
 printf 'KeenProxy %s (%s) installed. Configuration: %s\n' "$tag" "$asset" "$config"
 print_panel_access
 )

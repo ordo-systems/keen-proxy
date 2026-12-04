@@ -156,6 +156,25 @@ touch "$KEENPROXY_PREFIX/udp-ready"''')
                          ['v1.2.3', 'v1.2.4', 'v1.2.3'])
         self.assert_released()
 
+    def test_rollback_releases_ipv6_when_ipv4_guard_still_remains(self) -> None:
+        self.record_starts(self.release('v1.2.4', start=False))
+        self.blocked[6].touch()
+        (self.prefix / 'deletion-failure-4').write_text('present')
+
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('new service failed to start with routing', result.stderr)
+        self.assertIn('could not release IPv4 forwarding guard: rule is still present',
+                      result.stderr)
+        self.assertEqual(self.binary.read_bytes(), self.old)
+        self.assertTrue(self.running.exists())
+        self.assertEqual((self.prefix / 'starts').read_text().splitlines(),
+                         ['v1.2.3', 'v1.2.4', 'v1.2.3'])
+        self.assertTrue(self.blocked[4].exists())
+        self.assertFalse(self.blocked[6].exists())
+        self.assertFalse((self.prefix / 'forwarding-exposed-6').exists())
+
     def test_guard_waits_for_legacy_tproxy_jump_after_dns_jump(self) -> None:
         self.release('v1.2.4')
         (self.prefix / 'tproxy').touch()

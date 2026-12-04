@@ -99,7 +99,7 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 	found := false
 	for _, rr := range resp.Answer {
 		header := rr.Header()
-		if header.Rrtype != question.Qtype && question.Qtype != dns.TypeANY || normalizeName(header.Name) != current {
+		if header.Rrtype != question.Qtype || normalizeName(header.Name) != current {
 			continue
 		}
 		found = true
@@ -116,6 +116,10 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 			binding = &record.SVCB
 		case *dns.SVCB:
 			binding = record
+		case *dns.DNAME:
+			// A DNAME redirects the owner's descendants; renamed, it would
+			// establish a subtree redirect the original answer did not.
+			continue
 		}
 		// In ServiceMode "." names the record owner; keep the endpoint and
 		// parameters the client would have reached through the chain.
@@ -127,11 +131,16 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 		answer = append(answer, copied)
 	}
 	switch {
-	case question.Qtype == dns.TypeCNAME, question.Qtype == dns.TypeANY && !found:
-		// The synthesized view of the alias has no CNAME, and a CNAME-only
-		// ANY reply is complete. Answer without negative authority, which
-		// belongs to the target's zone, so that a cache cannot keep this
-		// answer either.
+	case question.Qtype == dns.TypeCNAME, question.Qtype == dns.TypeANY:
+		// The synthesized view of the alias has no CNAME. ANY gets a minimal
+		// empty answer (RFC 8482), so it publishes neither the CNAME nor
+		// records that bypass the address checks of their own questions.
+		// Without authority, which belongs to the target's zone, a cache
+		// cannot keep these answers either.
+		resp.Ns = nil
+	case found && len(answer) == 0:
+		// Every terminal record was omitted. The target zone's authority
+		// would make the empty answer look like a referral.
 		resp.Ns = nil
 	case !found && !scopeNegativeAuthority(resp, question.Name, ttl):
 		// Without a terminal RRset or an SOA, the upstream returned an

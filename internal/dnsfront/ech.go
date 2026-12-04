@@ -99,7 +99,7 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 	found := false
 	for _, rr := range resp.Answer {
 		header := rr.Header()
-		if header.Rrtype != question.Qtype || normalizeName(header.Name) != current {
+		if header.Rrtype != question.Qtype && question.Qtype != dns.TypeANY || normalizeName(header.Name) != current {
 			continue
 		}
 		found = true
@@ -127,10 +127,11 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 		answer = append(answer, copied)
 	}
 	switch {
-	case question.Qtype == dns.TypeCNAME:
-		// The synthesized view of the alias has no CNAME. Answer without
-		// negative authority, which belongs to the target's zone, so that a
-		// cache cannot keep this answer either.
+	case question.Qtype == dns.TypeCNAME, question.Qtype == dns.TypeANY && !found:
+		// The synthesized view of the alias has no CNAME, and a CNAME-only
+		// ANY reply is complete. Answer without negative authority, which
+		// belongs to the target's zone, so that a cache cannot keep this
+		// answer either.
 		resp.Ns = nil
 	case !found && !scopeNegativeAuthority(resp, question.Name, ttl):
 		// Without a terminal RRset or an SOA, the upstream returned an
@@ -145,23 +146,29 @@ func flattenSharedTarget(req, resp *dns.Msg, match func(string) bool) {
 // applies to the alias itself. An SOA whose zone contains the question keeps
 // its RDATA, and only its TTL is capped at the shortest CNAME lifetime: the
 // negative lifetime is the lesser of that TTL and MINIMUM. An SOA of another
-// zone gives no negative authority for the question, so it is removed and the
-// reply cannot be cached. It reports false when no SOA proves NODATA.
+// zone gives no negative authority for the question, so the authority section
+// keeps only records of zones that contain the question, and it is emptied
+// when no such SOA remains: the reply is then neither cached nor mistaken for
+// a referral. It reports false, leaving the reply unchanged, when no SOA proves
+// NODATA.
 func scopeNegativeAuthority(resp *dns.Msg, question string, ttl uint32) bool {
-	proven := false
+	if !slices.ContainsFunc(resp.Ns, func(rr dns.RR) bool { return rr.Header().Rrtype == dns.TypeSOA }) {
+		return false
+	}
+	applicable := false
 	resp.Ns = slices.DeleteFunc(resp.Ns, func(rr dns.RR) bool {
-		soa, ok := rr.(*dns.SOA)
-		if !ok {
-			return false
-		}
-		proven = true
-		if !dns.IsSubDomain(soa.Hdr.Name, question) {
+		header := rr.Header()
+		if !dns.IsSubDomain(header.Name, question) {
 			return true
 		}
-		soa.Hdr.Ttl = min(soa.Hdr.Ttl, ttl)
+		applicable = applicable || header.Rrtype == dns.TypeSOA
+		header.Ttl = min(header.Ttl, ttl)
 		return false
 	})
-	return proven
+	if !applicable {
+		resp.Ns = nil
+	}
+	return true
 }
 
 // mandatoryECH reports a binding that clients must not use without ECH.

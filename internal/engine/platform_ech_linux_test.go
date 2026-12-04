@@ -48,16 +48,24 @@ const (
 var platformECHNames = []string{platformECHName, platformECHOther, platformECHAlias, platformECHAliasNo, platformECHShared}
 
 // platformECHOrders warms an independent cache per entry: the two lookup orders
-// from #139, and explicit CNAME questions for both aliases before any lookup.
+// from #139, and explicit CNAME or ANY questions for both aliases before any
+// lookup.
 var platformECHOrders = []struct {
-	cnames []string
-	names  []string
+	warm     []string
+	warmType uint16
+	names    []string
 }{
 	{names: []string{platformECHAliasNo, platformECHShared, platformECHAlias, platformECHName, platformECHOther}},
 	{names: []string{platformECHAlias, platformECHAliasNo, platformECHShared, platformECHOther, platformECHName}},
 	{
-		cnames: []string{platformECHAliasNo, platformECHAlias},
-		names:  []string{platformECHAlias, platformECHAliasNo, platformECHShared, platformECHName, platformECHOther},
+		warm:     []string{platformECHAliasNo, platformECHAlias},
+		warmType: dns.TypeCNAME,
+		names:    []string{platformECHAlias, platformECHAliasNo, platformECHShared, platformECHName, platformECHOther},
+	},
+	{
+		warm:     []string{platformECHAliasNo, platformECHAlias},
+		warmType: dns.TypeANY,
+		names:    []string{platformECHAlias, platformECHAliasNo, platformECHShared, platformECHName, platformECHOther},
 	},
 }
 
@@ -208,7 +216,7 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 		}
 		waitPlatformECH(t, ctx, "a route for each TLS probe", func() error {
 			var page struct{ Entries []journal.Entry }
-			if err := apiRequest(http.MethodGet, "journal/routes?limit=200", nil, &page); err != nil {
+			if err := apiRequest(http.MethodGet, "journal/routes?limit=1000", nil, &page); err != nil {
 				return err
 			}
 			for _, probe := range probes {
@@ -372,10 +380,10 @@ func checkPlatformECHClient(t *testing.T, certPath string, ruleEnabled bool) {
 	}
 	for _, order := range platformECHOrders {
 		cache := &platformDNSCache{records: map[platformCacheKey][]dns.RR{}}
-		for _, name := range order.cnames {
+		for _, name := range order.warm {
 			_, flattened := platformECHExpectation(name, ruleEnabled)
-			if answer := cache.lookup(t, name, dns.TypeCNAME); (len(answer) == 0) != flattened {
-				t.Fatalf("CNAME question for %s: %v, want empty = %t", name, answer, flattened)
+			if answer := cache.lookup(t, name, order.warmType); (len(answer) == 0) != flattened {
+				t.Fatalf("%s question for %s: %v, want empty = %t", dns.TypeToString[order.warmType], name, answer, flattened)
 			}
 		}
 		for _, name := range order.names {

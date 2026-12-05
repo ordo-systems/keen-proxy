@@ -452,7 +452,7 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	sub := next.SubscriptionByID(subID)
 	old := map[string]model.Connection{}
 	oldByProfile := make(map[[32]byte]string)
-	used := make(map[string]bool, len(next.Connections)+len(servers))
+	used := make(map[string]bool, len(next.Connections))
 	var hasIntent bool
 	var kept []model.Connection
 	for _, cn := range next.Connections {

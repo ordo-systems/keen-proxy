@@ -52,7 +52,7 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 			routerInterfaces[cn.ID] = iface
 		}
 	}
-	addServer := func(cn *model.Connection, host string) {
+	addServer := func(cn *model.Connection, host string, exemptLAN bool) {
 		if _, seen := out.hosts[cn.ID]; !seen && host != "" {
 			out.hosts[cn.ID] = host
 		}
@@ -62,7 +62,7 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 		// carrier's public address: the carrier's own exemption already covers
 		// that literal, so sharing adds no new exposure. An unrelated standalone
 		// profile can still justify its independent exemption for the same IP.
-		if cn.Detour != "" {
+		if !exemptLAN || cn.Detour != "" {
 			return
 		}
 		if a, err := netip.ParseAddr(host); err == nil {
@@ -104,7 +104,9 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 	addOutbound := func(cn *model.Connection, o obj) {
 		// Collect metadata before a disabled carrier can replace the object.
 		if host, ok := o["server"].(string); ok {
-			addServer(cn, host)
+			// A LAN application may connect to the same SOCKS server using
+			// its own routing rule. The router's dial does not enter via LAN.
+			addServer(cn, host, o["type"] != "socks")
 		}
 		addConnection(cn, o, false)
 	}
@@ -150,7 +152,7 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 		case model.ConnWireGuard:
 			ep := wireGuard(cn)
 			host, _, _ := net.SplitHostPort(cn.WireGuard.Peer.Endpoint)
-			addServer(cn, host)
+			addServer(cn, host, true)
 			addConnection(cn, ep, true)
 		case model.ConnAmneziaWG:
 			e, err := awg.Parse(cn.AmneziaWG)
@@ -158,7 +160,7 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 				return out, fmt.Errorf("connection %q: amneziawg: %w", cn.ID, err)
 			}
 			for _, peer := range e["peers"].([]map[string]any) {
-				addServer(cn, peer["address"].(string))
+				addServer(cn, peer["address"].(string), true)
 			}
 			addConnection(cn, e, true)
 		case model.ConnLink:
@@ -177,7 +179,7 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 				for _, p := range peers {
 					if pm, ok := p.(map[string]any); ok {
 						if host, ok := pm["address"].(string); ok {
-							addServer(cn, host)
+						addServer(cn, host, true)
 						}
 					}
 				}

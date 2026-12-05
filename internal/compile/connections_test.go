@@ -53,6 +53,9 @@ connections:
   - {id: tuic, type: link, link: "tuic://%[1]s:pw@203.0.113.7:443?congestion_control=bbr&sni=tu.example.com"}
   - {id: anytls, type: link, link: "anytls://pw@203.0.113.8:443?sni=any.example.com"}
   - {id: socks, type: link, link: "socks5://u:p@203.0.113.9:1080"}
+  - id: raw-socks
+    type: singbox
+    outbound: {type: socks, server: 203.0.113.13, server_port: 1080, version: "5"}
   - id: raw-http
     type: singbox
     outbound: {type: http, server: 203.0.113.10, server_port: 3128}
@@ -111,7 +114,8 @@ func TestAllConnectionTypesAccepted(t *testing.T) {
 	}
 	for tag, want := range map[string]string{
 		"reality": "vless", "vmess": "vmess", "trojan": "trojan", "ss": "shadowsocks", "hy2": "hysteria2",
-		"tuic": "tuic", "anytls": "anytls", "socks": "socks", "raw-http": "http", "raw-wg": "wireguard", "tt": "trusttunnel", "xhttp": "vless",
+		"tuic": "tuic", "anytls": "anytls", "socks": "socks", "raw-socks": "socks", "raw-http": "http",
+		"raw-wg": "wireguard", "tt": "trusttunnel", "xhttp": "vless",
 	} {
 		if types[tag] != want {
 			t.Errorf("%s: type %q, expected %q", tag, types[tag], want)
@@ -140,9 +144,15 @@ func TestAllConnectionTypesAccepted(t *testing.T) {
 	for _, b := range out.Plan.Bypass {
 		bypass[b.String()] = true
 	}
-	for _, ip := range []string{"203.0.113.1/32", "203.0.113.11/32", "203.0.113.50/32"} {
+	for _, ip := range []string{"203.0.113.1/32", "203.0.113.11/32", "203.0.113.12/32", "203.0.113.50/32"} {
 		if !bypass[ip] {
 			t.Errorf("server address %s must be in Bypass", ip)
+		}
+	}
+	for id, ip := range map[string]string{"socks": "203.0.113.9", "raw-socks": "203.0.113.13"} {
+		if bypass[ip+"/32"] || out.ServerHosts[id] != ip {
+			t.Errorf("%s: expected a routable LAN destination and preserved server metadata; bypass=%t, host=%q",
+				id, bypass[ip+"/32"], out.ServerHosts[id])
 		}
 	}
 }

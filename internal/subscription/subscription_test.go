@@ -124,12 +124,12 @@ func TestParseBareArray(t *testing.T) {
 	}
 }
 
-func TestParseRejectsEmptyAndClash(t *testing.T) {
+func TestParseRejectsUnusableFeeds(t *testing.T) {
 	if _, err := Parse([]byte("   ")); err == nil {
 		t.Error("empty body accepted")
 	}
 	if _, err := Parse([]byte("proxies:\n  - name: x")); err == nil {
-		t.Error("Clash YAML accepted")
+		t.Error("Clash YAML without a usable server accepted")
 	}
 	if _, err := Parse([]byte("no links here")); err == nil {
 		t.Error("body without links accepted")

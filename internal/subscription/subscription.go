@@ -1,6 +1,6 @@
 // Package subscription fetches VPN subscription payloads and parses them into
-// connection profiles. Supported formats are base64-encoded link lists, plain
-// link lists, and sing-box JSON outbound collections.
+// connection profiles. It accepts plain or base64 link lists and Clash YAML,
+// as well as sing-box JSON outbound collections.
 package subscription
 
 import (
@@ -41,13 +41,20 @@ func Parse(body []byte) ([]Server, error) {
 		return nil, fmt.Errorf("provider returned a web page instead of a subscription; check the URL or try again")
 	}
 	if strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
-		return parseJSON(text)
+		servers, err := parseJSON(text)
+		if err == nil || text[0] == '[' || !looksLikeClash(text) {
+			return servers, err
+		}
+		return parseClash(text)
+	}
+	if looksLikeClash(text) {
+		return parseClash(text)
 	}
 	if decoded, ok := decodeBase64(text); ok {
 		text = decoded
-	}
-	if strings.Contains(text, "proxies:") {
-		return nil, fmt.Errorf("Clash YAML subscriptions are not supported; use a link list or sing-box JSON")
+		if looksLikeClash(text) {
+			return parseClash(text)
+		}
 	}
 	var out []Server
 	seen := map[string]bool{}
@@ -87,8 +94,8 @@ func Parse(body []byte) ([]Server, error) {
 }
 
 // decodeBase64 accepts standard and URL alphabets with or without padding,
-// ignoring the whitespace some providers insert. It only accepts a decoding
-// that looks like a link list.
+// ignoring the whitespace some providers insert. Only recognize decoded
+// content that looks like a link list or a Clash subscription.
 func decodeBase64(text string) (string, bool) {
 	stripped := strings.Map(func(r rune) rune {
 		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
@@ -101,8 +108,8 @@ func decodeBase64(text string) (string, bool) {
 		if err != nil || !utf8.Valid(raw) {
 			continue
 		}
-		decoded := string(raw)
-		if strings.Contains(decoded, "://") {
+		decoded := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
+		if strings.Contains(decoded, "://") || looksLikeClash(decoded) {
 			return decoded, true
 		}
 	}

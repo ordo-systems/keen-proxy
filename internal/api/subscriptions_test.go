@@ -50,6 +50,48 @@ func TestSubscriptionPreview(t *testing.T) {
 	}
 }
 
+func TestSubscriptionPreviewClashYAML(t *testing.T) {
+	const feedBody = `proxies:
+  - name: Loopback Shadowsocks
+    type: ss
+    server: 127.0.0.1
+    port: 8388
+    cipher: aes-128-gcm
+    password: sample-preview-password
+`
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/yaml")
+		_, _ = w.Write([]byte(feedBody))
+	}))
+	t.Cleanup(feed.Close)
+
+	s, _ := newServer()
+	w := do(t, s.Handler(), "POST", "/api/subscriptions/preview", `{"url":"`+feed.URL+`"}`, "secret", lan)
+	if w.Code != http.StatusOK {
+		t.Fatalf("preview: %d %s", w.Code, w.Body.String())
+	}
+	type server struct {
+		Name     string `json:"name"`
+		Type     string `json:"type"`
+		Protocol string `json:"protocol"`
+		Server   string `json:"server"`
+		Port     int    `json:"port"`
+	}
+	var out struct {
+		Servers []server `json:"servers"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	want := server{Name: "Loopback Shadowsocks", Type: model.ConnSingBox, Protocol: "shadowsocks", Server: "127.0.0.1", Port: 8388}
+	if len(out.Servers) != 1 || out.Servers[0] != want {
+		t.Fatalf("preview servers = %+v, want [%+v]", out.Servers, want)
+	}
+	if strings.Contains(w.Body.String(), "sample-preview-password") {
+		t.Fatal("preview exposed the provider password")
+	}
+}
+
 func TestSubscriptionPreviewLocalDestinationPolicy(t *testing.T) {
 	var calls atomic.Int32
 	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

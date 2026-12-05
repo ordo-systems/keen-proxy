@@ -101,17 +101,10 @@ func TestWatchdogVerifiesAndRecordsRecovery(t *testing.T) {
 		{name: "apply failed", missing: true, applyErr: errors.New("synthetic apply failure"), wantOutcome: "apply_failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			arp := filepath.Join(t.TempDir(), "arp")
-			if err := os.WriteFile(arp, []byte("IP address HW type Flags HW address Mask Device\n"), 0600); err != nil {
-				t.Fatal(err)
-			}
-			runner := &watchdogRunner{missing: tc.missing, sticky: tc.sticky, applyErr: tc.applyErr}
+			d, runner := eventDaemon(t, time.Hour)
+			runner.missing, runner.sticky, runner.applyErr = tc.missing, tc.sticky, tc.applyErr
 			var logs bytes.Buffer
-			d := New(Options{Log: slog.New(slog.NewTextHandler(&logs, nil)), ARPPath: arp, Firewall: &netfilter.Firewall{Run: runner, IPTables: "iptables", Restore: "iptables-restore"}})
-			d.cfg = &model.Config{}
-			d.cfg.Defaults()
-			d.plan = netfilter.Plan{Mode: model.InterceptTProxy}
-			d.planOn = true
+			d.log = slog.New(slog.NewTextHandler(&logs, nil))
 			d.watch(context.Background())
 			if d.restored != tc.wantCount {
 				t.Fatalf("restorations = %d, want %d", d.restored, tc.wantCount)
@@ -819,8 +812,10 @@ func TestWatchdogRetriesFailedNeighborUpdate(t *testing.T) {
 func TestWatchdogRetriesClientRuleSetWrite(t *testing.T) {
 	ctx := context.Background()
 	d, runner := eventDaemon(t, time.Hour)
+	t.Cleanup(d.shutdown)
 	d.opt.RuleSetDir = t.TempDir()
 	d.cfg.LAN.Interface = "lan0"
+	d.cfg.Intercept.TCPPort = freeTCPPort(t)
 	d.cfg.Clients = []model.Client{{MAC: "02:00:00:00:00:01", Mode: model.ModeSplit}}
 	if _, err := d.compileLocked(nil); err != nil {
 		t.Fatal(err)

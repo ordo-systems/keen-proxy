@@ -293,14 +293,14 @@ func TestStartupIssuesDistinctRevisions(t *testing.T) {
 	}
 }
 
-// A credential rotation changes the fingerprint ID; the operator's disabled
+// A credential rotation changes the member ID; the operator's disabled
 // intent must follow a unique endpoint match instead of re-enabling the server.
 func TestRotationCarriesDisabledIntent(t *testing.T) {
 	cfg := stageConfig()
 	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
 	var disabledID string
 	for i := range cfg.Connections {
-		if cfg.Connections[i].Subscription == "feed" {
+		if cfg.Connections[i].Subscription == "feed" && cfg.Connections[i].Link == linkA {
 			cfg.Connections[i].Disabled = true
 			disabledID = cfg.Connections[i].ID
 			break

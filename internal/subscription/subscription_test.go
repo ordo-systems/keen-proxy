@@ -82,12 +82,13 @@ func TestParseBase64(t *testing.T) {
 
 func TestParseDeduplicates(t *testing.T) {
 	renamed := strings.Replace(vlessLink, "#Server%20One", "#Renamed", 1)
-	servers, err := Parse([]byte(vlessLink + "\n" + renamed + "\n" + trojanLink))
+	otherPassword := strings.Replace(trojanLink, "trojan://password@", "trojan://different@", 1)
+	servers, err := Parse([]byte(strings.Join([]string{vlessLink, renamed, trojanLink, otherPassword}, "\n")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(servers) != 2 {
-		t.Fatalf("rename must not create a second server, got %d", len(servers))
+	if len(servers) != 3 {
+		t.Fatalf("expected one server per unique profile, got %d", len(servers))
 	}
 }
 
@@ -140,15 +141,32 @@ func TestParseRejectsUnusableFeeds(t *testing.T) {
 	}
 }
 
-func TestFingerprintStableAcrossRenames(t *testing.T) {
+func TestProfileKeyStableAcrossRenames(t *testing.T) {
 	a := Server{Link: vlessLink}
 	b := Server{Link: strings.Replace(vlessLink, "#Server%20One", "#Other", 1)}
-	if a.Fingerprint() != b.Fingerprint() {
-		t.Error("fragment rename changed the fingerprint")
+	if a.ProfileKey() != b.ProfileKey() {
+		t.Error("fragment rename changed the profile key")
 	}
 	c := Server{Link: strings.Replace(vlessLink, "example.com:443", "example.com:8443", 1)}
-	if a.Fingerprint() == c.Fingerprint() {
-		t.Error("port change kept the fingerprint")
+	if a.ProfileKey() == c.ProfileKey() {
+		t.Error("port change kept the profile key")
+	}
+	d := Server{Link: trojanLink}
+	e := Server{Link: strings.Replace(trojanLink, "trojan://password@", "trojan://different@", 1)}
+	if d.ProfileKey() == e.ProfileKey() {
+		t.Error("password change kept the profile key")
+	}
+}
+
+func TestProfileKeyFallsBackToRawUnparsedLink(t *testing.T) {
+	a := Server{Link: "bogus://broken"}
+	b := Server{Link: "bogus://broken"}
+	c := Server{Link: "bogus://other"}
+	if a.ProfileKey() != b.ProfileKey() {
+		t.Error("identical unparsed links have different profile keys")
+	}
+	if a.ProfileKey() == c.ProfileKey() {
+		t.Error("different unparsed links share a profile key")
 	}
 }
 

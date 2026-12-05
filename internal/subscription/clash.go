@@ -95,17 +95,17 @@ func parseClash(text string) ([]Server, error) {
 	}
 
 	var servers []Server
-	seen := map[string]bool{}
+	seen := map[[32]byte]bool{}
 	for _, node := range proxies.Content[:min(len(proxies.Content), maxClashEntries)] {
 		server, ok := clashServer(node)
 		if !ok {
 			continue
 		}
-		fp := server.Fingerprint()
-		if seen[fp] {
+		key := server.ProfileKey()
+		if seen[key] {
 			continue
 		}
-		seen[fp] = true
+		seen[key] = true
 		servers = append(servers, server)
 		if len(servers) == MaxServers {
 			break

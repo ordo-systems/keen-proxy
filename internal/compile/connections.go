@@ -179,7 +179,7 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 				for _, p := range peers {
 					if pm, ok := p.(map[string]any); ok {
 						if host, ok := pm["address"].(string); ok {
-						addServer(cn, host, true)
+							addServer(cn, host, true)
 						}
 					}
 				}

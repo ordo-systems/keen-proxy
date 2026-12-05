@@ -129,6 +129,8 @@ Replace the placeholders and obfuscation values with those exported by your serv
 
 Both builds support XHTTP and native TrustTunnel alongside existing VLESS, REALITY and AWG. Import server-exported links through the connection wizard or paste a raw sing-box outbound in **sing-box JSON**. Saving a connection only updates the shared draft; use the global **Apply** action to validate and activate it.
 
+In a single-line connection link, the display name after `#` may contain spaces and Unicode characters. Spaces in the URL before `#` must still be encoded.
+
 VLESS links retain their `encryption` setting instead of silently discarding it. REALITY's hybrid key exchange and VLESS encryption are different mechanisms; neither adds support for Xray's `pqv` signatures or `spiderX`. Use parameters matching the server rather than enabling encryption arbitrarily.
 
 Supported link parameters include:

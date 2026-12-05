@@ -326,7 +326,9 @@ function jsonProfiles(raw: string): Connection[] {
 const connectionLinkPattern = /^(vless|vmess|trojan|ss|hysteria2|hy2|tuic|anytls|socks5?|tt):\/\/(\S+)$/i
 
 function linkProfile(raw: string): Connection {
-  if (!connectionLinkPattern.test(raw)) throw new Error('Invalid connection link')
+  // The fragment is a display name, not part of the server address or options.
+  if (/[\r\n\v\f\u0085\u2028\u2029]/.test(raw) || !connectionLinkPattern.test(raw.split('#', 1)[0]!))
+    throw new Error('Invalid connection link')
   return { id: '', name: '', type: 'link', link: raw }
 }
 

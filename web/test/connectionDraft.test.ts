@@ -467,6 +467,25 @@ test('manual WireGuard entry defaults bare host prefixes and keeps explicit ones
   assert.equal(wg.peer.endpoint, 'vpn.example.test:51820')
   assert.throws(() => manualConnection({ ...fields, address: '  ' }), /address/)
 })
+test('imports single-line link names with Unicode and unescaped spaces or tabs', () => {
+  const uri = 'vless://11111111-2222-4333-8444-555555555555@example.test:443?security=tls'
+  for (const fragment of ['#\u{1F1E9}\u{1F1EA}', '#\u{1F1E9}\u{1F1EA} \u0413\u0435\u0440\u043C\u0430\u043D\u0438\u044F', '#Berlin\tDE', '#Berlin%20DE']) {
+    const link = uri + fragment
+    assert.equal(importConnections(link, 'profile.txt')[0]!.link, link)
+  }
+  for (const link of [
+    'vless://user@exam ple.test:443#Berlin',
+    uri + ' &sni=example.test#Berlin',
+    uri + '\n#Berlin',
+    ...['\v', '\f', '\u0085', '\u2028', '\u2029'].map(separator =>
+      uri + '#Berlin' + separator + uri + '#Second link'),
+    uri + '#Berlin\n' + uri + '#Second link',
+    'vless://#Berlin',
+  ]) {
+    assert.throws(() => importConnections(link, 'profile.txt'), /Invalid connection link/)
+  }
+})
+
 test('imports links and endpoint wrappers while rejecting malformed containers', () => {
   assert.equal(importConnections('vless://example', 'x.txt')[0]!.type, 'link')
   assert.deepEqual(

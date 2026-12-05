@@ -13,6 +13,31 @@ export function groupKey(group: Group): string {
   return key
 }
 
+export function isUdpPortGroup(group: Group): group is Group & { udp_ports: [string, ...string[]] } {
+  return !!group.udp_ports?.length
+}
+
+// Match the backend's ASCII decimal bounds and Unicode whitespace handling.
+export function validUdpPort(value: unknown): boolean {
+  if (typeof value !== 'string') return false
+  const match = /^\p{White_Space}*([0-9]+)(?:\p{White_Space}*-\p{White_Space}*([0-9]+))?\p{White_Space}*$/u.exec(value)
+  if (!match) return false
+  const first = Number(match[1])
+  const last = Number(match[2] ?? match[1])
+  return first >= 1 && first <= last && last <= 65535 &&
+    !(first <= 53 && last >= 53) && !(first <= 443 && last >= 443)
+}
+
+// Blank lines separate values, but saving an empty list would change the group type.
+export function udpPortsFromText(text: string): string[] | null {
+  const ports = text.split(/\r\n?|\n/).map(line => line.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '')).filter(Boolean)
+  return ports.length && ports.every(validUdpPort) ? ports : null
+}
+
+export function groupAllowsTarget(group: Group, target: string): boolean {
+  return target !== 'block' || !isUdpPortGroup(group)
+}
+
 // Validate the destination once, then update selected groups including hidden ones.
 export function changeGroupTargets(
   groups: Group[],
@@ -20,13 +45,16 @@ export function changeGroupTargets(
   target: string,
   allowed: string[],
 ): void {
-  if (!allowed.includes(target)) throw new Error('Unknown target')
-  for (const group of groups)
-    if (selected.has(groupKey(group))) group.target = target
+  const changed = groups.filter(group => selected.has(groupKey(group)))
+  if (!allowed.includes(target) || changed.some(group => !groupAllowsTarget(group, target))) {
+    throw new Error('Invalid target for selected groups')
+  }
+  for (const group of changed) group.target = target
 }
 
 // Match the compiler's tiers, including its length-based GeoIP check.
 export function groupPriority(group: Group): number {
+  if (isUdpPortGroup(group)) return 2
   return (group.target === 'block' ? 0 : 2) + Number(!!(group.countries?.length || group.categories?.length))
 }
 

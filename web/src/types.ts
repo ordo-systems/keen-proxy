@@ -103,7 +103,7 @@ export interface SubscriptionPreview {
   userinfo?: SubscriptionUserinfo | null
 }
 
-// Route group containing explicit domain/address entries or country selectors.
+// Route group with one selector family: domain/address entries, GeoIP, or UDP ports.
 export interface Group {
  disabled?: boolean
  preset?: { id:string; version:string; base:string[]; auto_update:boolean }
@@ -111,6 +111,7 @@ export interface Group {
   target: string
   ndms_profiles?: string[]
   entries: string[]
+  udp_ports?: string[]
   countries?: string[]
   // Labels from category databases, such as RU-BLOCKED; combined with countries.
   categories?: string[]

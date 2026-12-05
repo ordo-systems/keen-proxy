@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { groupKey, changeGroupTargets, groupPriority, moveGroup } from '../src/groups.ts'
+import { groupKey, changeGroupTargets, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/groups.ts'
+import { ruleActive, ruleTotal } from '../src/activation.ts'
 import type { Group } from '../src/types.ts'
 test('selection follows identity after deletion, including hidden and disabled groups', () => {
   const first: Group = { name: 'first', target: 'old', entries: [] }
@@ -66,4 +67,54 @@ test('moving a group changes only the order within its routing tier', () => {
 test('an empty GeoIP selector does not put a draft group into the GeoIP tier', () => {
   assert.equal(groupPriority({ name: 'Empty', target: 'direct', entries: [], countries: [] }), 2)
   assert.equal(groupPriority({ name: 'Geo block', target: 'block', entries: [], categories: ['LIST'] }), 1)
+})
+
+test('UDP groups can trade priority with explicit split groups without crossing tiers', () => {
+  const domain: Group = { name: 'Domain', target: 'vpn', entries: ['example.test'] }
+  const blocked: Group = { name: 'Block', target: 'block', entries: ['blocked.test'] }
+  const geo: Group = { name: 'Geo', target: 'direct', entries: [], countries: ['US'] }
+  const udp: Group = { name: 'Voice', target: 'direct', entries: [], udp_ports: ['3478', '50000-50100'] }
+  const groups = [domain, blocked, geo, udp]
+  const key = groupKey(udp)
+  assert.equal(moveGroup(groups, udp, blocked), false)
+  assert.equal(moveGroup(groups, udp, geo), false)
+  assert.equal(moveGroup(groups, udp, domain), true)
+  assert.deepEqual(groups, [udp, blocked, geo, domain])
+  assert.equal(groupKey(groups[0]!), key)
+  assert.equal(ruleTotal(udp), 2)
+  assert.equal(ruleActive(udp), 2)
+  udp.disabled = true
+  assert.equal(ruleActive(udp), 0)
+  assert.equal(ruleTotal(udp), 2)
+  assert.equal(isUdpPortGroup({ ...domain, udp_ports: [] }), false)
+})
+
+test('mixed bulk selection cannot assign Block but still accepts a valid route', () => {
+  const domain: Group = { name: 'Domain', target: 'direct', entries: ['example.test'] }
+  const udp: Group = { name: 'Hidden voice', target: 'direct', entries: [], udp_ports: ['3478'], disabled: true }
+  const groups = [domain, udp]
+  const selection = new Set([groupKey(domain), groupKey(udp)])
+  assert.throws(() => changeGroupTargets(groups, selection, 'block', ['block', 'vpn']), /Invalid target/)
+  assert.deepEqual(groups.map(group => group.target), ['direct', 'direct'])
+  changeGroupTargets(groups, selection, 'vpn', ['block', 'vpn'])
+  assert.deepEqual(groups.map(group => group.target), ['vpn', 'vpn'])
+})
+
+test('UDP port editor requires a nonempty wholly valid list without changing input order', () => {
+  assert.deepEqual(udpPortsFromText(' 3478 \r\n\r\n50000 - 50100\n 65535 \n01-1\n'), [
+    '3478', '50000 - 50100', '65535', '01-1',
+  ])
+  for (const text of ['', '\n\t \r\n', '3478\n+8000', '3478\n54-53', '3478\n442-444', '3478\n52-54', '53', '443']) {
+    assert.equal(udpPortsFromText(text), null, JSON.stringify(text))
+  }
+})
+
+test('UDP port tokens use ASCII decimal bounds and reserve both endpoints as well as range interiors', () => {
+  for (const raw of ['1', '65535', '0003478', '\u0085 52 \t- \u200352', '54-442', '444-65535', '50000\n-\t50100']) {
+    assert.equal(validUdpPort(raw), true, JSON.stringify(raw))
+  }
+  for (const raw of [3478, null, '', '0', '65536', '52-53', '53-54', '442-443', '443-444', '-3478', '3.0', '3e3',
+    '3 478', '0x10', '3478,3479', '3478-3479-3480', '50000\u201350100', '\uff13\uff14\uff17\uff18', '\ufeff3478']) {
+    assert.equal(validUdpPort(raw), false, JSON.stringify(raw))
+  }
 })

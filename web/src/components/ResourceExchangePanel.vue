@@ -5,7 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { isGeo } from '../activation'
 import { api } from '../api'
 import { saveDownload } from '../download'
-import { groupKey } from '../groups'
+import { groupKey, isUdpPortGroup } from '../groups'
 import {
   localPresetFits, localPresetID, maxLocalPresets, planResourceImport, resourceDraftMatches,
   resourceList, snapshotResourceDraft, stageResourceImport, validLocalPresetName,
@@ -48,7 +48,7 @@ const presets = computed(() => store.state.config?.local_presets ?? [])
 const routes = computed(() => selectableTargets())
 const options = computed<{ key: string; label: string; item: Group | LocalPreset | Preset }[]>(() => {
   if (props.kind === 'groups') {
-    return (store.state.config?.groups ?? []).flatMap((group, index) => isGeo(group) ? [] : [{
+    return (store.state.config?.groups ?? []).flatMap((group, index) => isGeo(group) || isUdpPortGroup(group) ? [] : [{
       key: groupKey(group), label: `${index + 1}. ${group.name} — ${targetLabel(group.target)}`, item: group,
     }])
   }

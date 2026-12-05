@@ -164,6 +164,27 @@ func objectFiles(t *testing.T, path string) map[string][]byte {
 	return files
 }
 
+func TestUDPPortGroupsSurviveManagedSaveAndLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := parseFixture(t, []byte(`
+intercept: {mode: tproxy}
+groups:
+  - {name: Domain, target: direct, entries: [work.example]}
+  - {name: Media, target: direct, udp_ports: ["3478", "50000-50100"]}
+  - {name: Off, target: direct, udp_ports: ["3479"], disabled: true}
+`))
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	stored, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(stored.Groups, cfg.Groups) {
+		t.Fatalf("loaded groups = %+v, want %+v", stored.Groups, cfg.Groups)
+	}
+}
+
 func TestPanelTLSPathsSurviveMigration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	putFile(t, path, []byte("api: {tls_cert_file: /etc/panel/cert.pem, tls_key_file: /etc/panel/key.pem}\n"))

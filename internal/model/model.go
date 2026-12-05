@@ -464,6 +464,7 @@ type Group struct {
 	Name       string   `yaml:"name" json:"name"`
 	Target     string   `yaml:"target" json:"target"` // connection ID, direct, or block
 	Entries    []string `yaml:"entries,omitempty" json:"entries"`
+	UDPPorts   []string `yaml:"udp_ports,omitempty" json:"udp_ports,omitempty"`   // Exclusive destination-port selector.
 	Countries  []string `yaml:"countries,omitempty" json:"countries,omitempty"`   // uppercase ISO country codes
 	Categories []string `yaml:"categories,omitempty" json:"categories,omitempty"` // uppercase category labels
 	Except     bool     `yaml:"except,omitempty" json:"except,omitempty"`
@@ -774,6 +775,22 @@ func (c *Config) Validate() error {
 				add("%s ndms_profiles[%d]: unknown policy ID", where, j)
 			} else if slices.Contains(g.NDMSProfiles[:j], id) {
 				add("%s ndms_profiles[%d]: duplicate policy ID", where, j)
+			}
+		}
+		if len(g.UDPPorts) != 0 {
+			if g.IsGeo() || len(g.Entries) != 0 || g.Preset != nil {
+				add("%s: udp_ports must be in a separate group without entries, countries, categories, or a preset", where)
+			}
+			if g.Target == TargetBlock {
+				add("%s: udp_ports cannot be used in a global blocking group", where)
+			}
+			if !g.Disabled && c.Intercept.Mode != InterceptTProxy {
+				add("%s: udp_ports requires TPROXY interception", where)
+			}
+			for j, raw := range g.UDPPorts {
+				if _, _, err := ParseUDPPortRange(raw); err != nil {
+					add("%s udp_ports[%d]: %v", where, j, err)
+				}
 			}
 		}
 		if g.IsGeo() && len(g.Entries) > 0 {

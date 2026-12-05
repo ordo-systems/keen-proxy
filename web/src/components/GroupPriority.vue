@@ -3,7 +3,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NButton, NModal } from 'naive-ui'
 import { ArrowDown, ArrowUp, GripVertical, ListOrdered } from '@lucide/vue'
-import { groupKey, groupPriority, moveGroup } from '../groups'
+import { groupKey, groupPriority, isUdpPortGroup, moveGroup } from '../groups'
 import { targetLabel } from '../store'
 import type { Group } from '../types'
 
@@ -92,7 +92,7 @@ watch(show, () => {
             <span class="priority-rank" aria-hidden="true">{{ i + 1 }}</span>
             <span class="priority-label">
               <strong>{{ group.name }}</strong>
-              <small class="muted">{{ targetLabel(group.target) }}<template v-if="group.disabled"> · {{ t('groups.groupOff') }}</template></small>
+              <small class="muted">{{ targetLabel(group.target) }}<template v-if="isUdpPortGroup(group)"> · {{ t('groups.udpPorts') }}</template><template v-if="group.disabled"> · {{ t('groups.groupOff') }}</template></small>
             </span>
             <span class="priority-buttons">
               <NButton quaternary size="small" :aria-disabled="i === 0" :title="t('groups.priorityUp', { name: group.name })"

@@ -363,6 +363,7 @@ output=$(KP_PLATFORM_IPTABLES=/opt/sbin/iptables KP_PLATFORM_IPTABLES_RESTORE=/o
 }
 printf '%s\n' "$output"
 printf '%s\n' "$output" | grep -q '^--- PASS: TestPlatformNativeECHRouting'
+sh /work/udp-ports.sh Entware /opt/sbin/iptables /opt/sbin/iptables-restore
 
 # Reuse the real DoH fixture after releasing the update topology's addresses.
 ip netns del lan

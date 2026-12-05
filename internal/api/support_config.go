@@ -155,6 +155,9 @@ func (p supportProjection) group(g model.Group) supportFields {
 		"disabled_entry_count":   len(g.DisabledEntries),
 		"disabled_country_count": len(g.DisabledCountries), "disabled_category_count": len(g.DisabledCategories),
 	}
+	if len(g.UDPPorts) != 0 {
+		out["udp_port_selector_count"] = len(g.UDPPorts)
+	}
 	if len(g.NDMSProfiles) != 0 {
 		out["ndms_profiles"] = supportList(g.NDMSProfiles, func(id string) string { return p("ndms-policy", id) })
 	}

@@ -18,8 +18,10 @@ const (
 	dnsDigestSize = 8
 )
 
-// DomainTag is stable when unrelated groups move and changes with group content.
+// DomainTag changes with group content relevant to the legacy fallback, not
+// with binary route attachments or the group's position.
 func DomainTag(g model.Group) string {
+	g.NativeRuleSets = nil
 	raw, _ := json.Marshal(g)
 	sum := sha256.Sum256(raw)
 	return dnsTagPrefix + hex.EncodeToString(sum[:dnsDigestSize])

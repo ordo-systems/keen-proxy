@@ -50,6 +50,12 @@ test('absent and valid scoped inlets do not block Apply', () => {
   assert.deepEqual(openWrtScopeIssueDetails(config), [])
 })
 
+test('a group with native rule sets cannot be reserved for scoped ingress', () => {
+  const config = withGroup({ native_rule_sets: ['list-1'] })
+  assert.equal(scopeGroupChoice(config, config.groups![0]!), undefined)
+  assert.deepEqual(openWrtScopeIssues(config), ['openwrtScope.issues.groupNativeRuleSets'])
+})
+
 test('group eligibility follows the daemon group and target requirements', () => {
   const config = base()
   assert.equal(scopeGroupEligible(config, config.groups![0]!), true)

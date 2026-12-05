@@ -39,7 +39,7 @@ Open the country selector to search by country name or ISO code. Selected countr
 
 ### Understand which rule wins
 
-Global block groups are evaluated first. For a routed device/network policy, explicit domain and address groups precede country groups. The [group priority editor](user-guide.md#group-priority) changes order within a phase, not which phase runs first. Device overrides take precedence over network defaults. **Full tunnel** uses its selected default connection and is a different policy from this split-routing recipe.
+Global block groups are evaluated first. Within a Split policy, explicit domain and address rules and their DNS-derived IP fallback precede [Native SRS](user-guide.md#native-srs), then country and category rules. The [group priority editor](user-guide.md#group-priority) changes order within a phase, not which phase runs first. Device overrides take precedence over network defaults. **Full tunnel** uses its selected default connection and is a different policy from this split-routing recipe.
 
 | Example with the demo configuration | Result |
 | --- | --- |

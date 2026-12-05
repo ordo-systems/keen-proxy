@@ -34,6 +34,19 @@ test('invalid target cannot partially change selected groups', () => {
   )
   assert.equal(g.target, 'old')
 })
+
+test('changing selected groups to Block leaves all targets unchanged until SRS references are detached', () => {
+  const plain: Group = { name: 'Ordinary', target: 'direct', entries: ['example.test'] }
+  const attached: Group = { name: 'Mixed', target: 'direct', entries: [], native_rule_sets: ['list-1'] }
+  const groups = [plain, attached]
+  const selected = new Set(groups.map(groupKey))
+  assert.throws(() => changeGroupTargets(groups, selected, 'block', ['direct', 'block']), /Detach native rule sets/)
+  assert.deepEqual(groups.map(group => group.target), ['direct', 'direct'])
+  delete attached.native_rule_sets
+  changeGroupTargets(groups, selected, 'block', ['direct', 'block'])
+  assert.deepEqual(groups.map(group => group.target), ['block', 'block'])
+})
+
 test('identical groups have distinct stable selection identities', () => {
   const a: Group = { name: 'same', target: 'old', entries: [] },
     b: Group = { ...a }

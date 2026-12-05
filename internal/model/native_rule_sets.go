@@ -1,0 +1,90 @@
+package model
+
+import (
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
+	"unicode/utf8"
+)
+
+// MaxNativeRuleSets bounds the number of sources configurable on one router.
+const MaxNativeRuleSets = 16
+
+var nativeRuleSetDigest = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// NativeRuleSet identifies an immutable binary SRS revision. A URL is absent
+// for uploads. Groups can attach the same source by ID.
+type NativeRuleSet struct {
+	ID     string `yaml:"id" json:"id"`
+	Name   string `yaml:"name" json:"name"`
+	Digest string `yaml:"digest" json:"digest"`
+	URL    string `yaml:"url,omitempty" json:"url,omitempty"`
+}
+
+// NativeRuleSetDir keeps original SRS assets alongside persistent configuration,
+// independently of the rebuildable rule-set directory.
+func NativeRuleSetDir(configPath string) string {
+	return configPath + ".native-srs"
+}
+
+// NativeRuleSetPath locates the local binary for a validated content digest.
+func NativeRuleSetPath(dir, digest string) string {
+	return filepath.Join(dir, digest+".srs")
+}
+
+func (c *Config) validateNativeRuleSets(add func(string, ...any)) {
+	if len(c.NativeRuleSets) > MaxNativeRuleSets {
+		add("native_rule_sets: at most %d sources", MaxNativeRuleSets)
+		return
+	}
+	ids := make(map[string]bool, len(c.NativeRuleSets))
+	for i, s := range c.NativeRuleSets {
+		where := fmt.Sprintf("native_rule_sets[%d]", i)
+		switch {
+		case !resourceID.MatchString(s.ID):
+			add("%s.id: use up to 40 lowercase Latin letters, digits and hyphens, starting with a letter or digit", where)
+		case ids[s.ID]:
+			add("%s.id: duplicate ID %q", where, s.ID)
+		default:
+			ids[s.ID] = true
+		}
+		if len(s.Name) > 64*utf8.UTFMax || !utf8.ValidString(s.Name) || utf8.RuneCountInString(s.Name) > 64 || strings.TrimSpace(s.Name) == "" {
+			add("%s.name: use a nonempty UTF-8 name up to 64 characters", where)
+		}
+		if !nativeRuleSetDigest.MatchString(s.Digest) {
+			add("%s.digest: expected a lowercase SHA-256 digest", where)
+		}
+		if s.URL != "" {
+			// Check URL syntax only. The fetch transport checks the destination
+			// on every dial and redirect. Do not expose URL details in errors.
+			u, _, err := ParseProbeURL(s.URL)
+			if err != nil || u.Scheme != "https" || u.User != nil {
+				add("%s.url: expected an HTTPS URL with a host and valid port, without credentials", where)
+			}
+		}
+	}
+	for i := range c.Groups {
+		g := &c.Groups[i]
+		if len(g.NativeRuleSets) == 0 {
+			continue
+		}
+		where := fmt.Sprintf("groups[%d].native_rule_sets", i)
+		if g.Target == TargetBlock || g.IsGeo() || (c.OpenWrtScope != nil && c.OpenWrtScope.Group == g.Name) {
+			add("%s: only supported in ordinary Split routing groups", where)
+			continue
+		}
+		if len(g.NativeRuleSets) > MaxNativeRuleSets {
+			add("%s: at most %d references", where, MaxNativeRuleSets)
+			continue
+		}
+		for j, id := range g.NativeRuleSets {
+			if !ids[id] {
+				add("%s[%d]: unknown native rule set ID", where, j)
+			} else if slices.Contains(g.NativeRuleSets[:j], id) {
+				add("%s[%d]: duplicate native rule set ID %q", where, j, id)
+			}
+		}
+	}
+}

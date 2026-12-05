@@ -68,24 +68,24 @@ function cancelToken() {
         <template v-if="settings">{{ t('common.discard') }}</template>
       </NButton>
     </div>
-    <NModal
-      :show="store.state.tokenRequired"
-      preset="card"
-      :title="t('shell.applyTokenTitle')"
-      :mask-closable="!signingIn"
-      :close-on-esc="!signingIn"
-      :closable="!signingIn"
-      style="width: min(420px, 94vw)"
-      @update:show="value => { if (!value) cancelToken() }"
-    >
-      <form class="token-form" @submit.prevent="applyWithToken">
-        <p class="token-hint">{{ t('shell.applyTokenHint') }}</p>
-        <NInput v-model:value="token" type="password" :placeholder="t('login.token')" :aria-label="t('login.token')" :disabled="signingIn" autofocus />
-        <NAlert v-if="tokenError" type="error">{{ tokenError }}</NAlert>
-        <NButton type="primary" attr-type="submit" :loading="signingIn" :disabled="!token.trim()">{{ t('shell.applyTokenSubmit') }}</NButton>
-      </form>
-    </NModal>
   </div>
+  <NModal
+    :show="store.state.tokenRequired"
+    preset="card"
+    :title="t('shell.applyTokenTitle')"
+    :mask-closable="!signingIn"
+    :close-on-esc="!signingIn"
+    :closable="!signingIn"
+    style="width: min(420px, 94vw)"
+    @update:show="value => { if (!value) cancelToken() }"
+  >
+    <form class="token-form" @submit.prevent="applyWithToken">
+      <p class="token-hint">{{ t('shell.applyTokenHint') }}</p>
+      <NInput v-model:value="token" type="password" :placeholder="t('login.token')" :aria-label="t('login.token')" :disabled="signingIn" autofocus />
+      <NAlert v-if="tokenError" type="error">{{ tokenError }}</NAlert>
+      <NButton type="primary" attr-type="submit" :loading="signingIn" :disabled="!token.trim()">{{ t('shell.applyTokenSubmit') }}</NButton>
+    </form>
+  </NModal>
 </template>
 
 <style scoped>

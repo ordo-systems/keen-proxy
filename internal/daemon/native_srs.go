@@ -1,0 +1,253 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"time"
+
+	"github.com/ordo-systems/keen-proxy/internal/engine"
+	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/resourceexchange"
+	"github.com/ordo-systems/keen-proxy/internal/subscription"
+)
+
+var ErrNativeSRSUnknown = errors.New("native SRS URL source no longer exists")
+
+// ErrNativeSRSActivationBlocked keeps a different version from replacing the
+// live policy while startup recovery or a pending rollback owns activation.
+// Fetching and staging remain available; only activation is refused.
+var ErrNativeSRSActivationBlocked = errors.New("native SRS activation requires completed startup recovery")
+
+// NativeSRSDiagnostic contains a safe validation or fetch message for the panel.
+type NativeSRSDiagnostic string
+
+func (e NativeSRSDiagnostic) Error() string { return string(e) }
+
+// NativeSRSStatus reports what is active independently of download progress.
+type NativeSRSStatus struct {
+	ID               string `json:"id"`
+	ActiveDigest     string `json:"active_digest,omitempty"`
+	PendingDigest    string `json:"pending_digest,omitempty"`
+	CheckedAt        int64  `json:"checked_at,omitempty"`
+	ActiveAt         int64  `json:"active_at,omitempty"`
+	Error            string `json:"error,omitempty"`
+	RecoveryRequired bool   `json:"recovery_required,omitempty"`
+
+	// Only reuse status when it belongs to the applied source generation.
+	source   model.NativeRuleSet
+	failures int
+}
+
+// FetchNativeSRS stages public HTTPS data for the draft, without applying it.
+func (d *Daemon) FetchNativeSRS(ctx context.Context, url string) (string, error) {
+	if !d.nativeSRSWork.TryLock() {
+		return "", ErrNativeSRSBusy
+	}
+	defer d.nativeSRSWork.Unlock()
+	return d.fetchNativeSRS(ctx, url)
+}
+
+func (d *Daemon) fetchNativeSRS(ctx context.Context, url string) (string, error) {
+	data, err := subscription.FetchNativeSRS(ctx, url, resourceexchange.MaxNativeSRSBytes)
+	if err != nil {
+		return "", NativeSRSDiagnostic(err.Error())
+	}
+	return d.stageNativeSRS(ctx, data)
+}
+
+func nativeSRSSource(cfg *model.Config, id string) (model.NativeRuleSet, bool) {
+	if cfg != nil {
+		for _, source := range cfg.NativeRuleSets {
+			if source.ID == id {
+				return source, true
+			}
+		}
+	}
+	return model.NativeRuleSet{}, false
+}
+
+func (d *Daemon) NativeSRSStatuses() []NativeSRSStatus {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	result := []NativeSRSStatus{}
+	if d.cfg == nil {
+		return result
+	}
+	for _, source := range d.cfg.NativeRuleSets {
+		state := d.nativeSRSState[source.ID]
+		if state.source != source {
+			state = NativeSRSStatus{ID: source.ID}
+		}
+		state.RecoveryRequired = d.startupNativeSRSRecovery
+		if d.startupBlocked == nil && d.rollbackPending == nil && d.planOn {
+			state.ActiveDigest = source.Digest
+			if state.Error == "" && d.unsaved == d.cfg {
+				state.Error = "native SRS active but configuration save is pending"
+			}
+		}
+		result = append(result, state)
+	}
+	return result
+}
+
+func (d *Daemon) syncNativeSRSLocked(cfg *model.Config) {
+	if len(cfg.NativeRuleSets) != 0 && d.nativeSRSState == nil {
+		d.nativeSRSState = make(map[string]NativeSRSStatus, len(cfg.NativeRuleSets))
+	}
+	for id, state := range d.nativeSRSState {
+		if current, ok := nativeSRSSource(cfg, id); !ok || state.source != current {
+			delete(d.nativeSRSState, id)
+		}
+	}
+	for _, source := range cfg.NativeRuleSets {
+		if _, ok := d.nativeSRSState[source.ID]; !ok {
+			d.nativeSRSState[source.ID] = NativeSRSStatus{ID: source.ID, ActiveAt: time.Now().Unix(), source: source}
+		}
+	}
+}
+
+// RefreshNativeSRS refreshes an applied URL source without disturbing a live
+// policy if fetching, validating, or activating the candidate fails.
+func (d *Daemon) RefreshNativeSRS(ctx context.Context, id string) error {
+	return d.refreshNativeSRS(ctx, id, true)
+}
+
+func (d *Daemon) refreshNativeSRS(ctx context.Context, id string, fetch bool) error {
+	if !d.nativeSRSWork.TryLock() {
+		return ErrNativeSRSBusy
+	}
+	defer d.nativeSRSWork.Unlock()
+	d.mu.Lock()
+	source, ok := nativeSRSSource(d.cfg, id)
+	if !ok || source.URL == "" {
+		d.mu.Unlock()
+		return ErrNativeSRSUnknown
+	}
+	state := d.nativeSRSState[id]
+	if state.source != source {
+		state = NativeSRSStatus{ID: id, source: source}
+	}
+	revision := d.cfg.Revision
+	blocked := d.startupBlocked != nil || d.rollbackPending != nil
+	d.mu.Unlock()
+	if blocked {
+		return ErrNativeSRSActivationBlocked
+	}
+
+	digest := state.PendingDigest
+	var err error
+	if fetch || digest == "" {
+		state.CheckedAt = time.Now().Unix()
+		digest, err = d.fetchNativeSRS(ctx, source.URL)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if current, ok := nativeSRSSource(d.cfg, id); !ok || current != source || d.cfg.Revision != revision {
+		return ErrNativeSRSUnknown
+	}
+	if d.nativeSRSState == nil {
+		d.nativeSRSState = make(map[string]NativeSRSStatus)
+	}
+	defer func() { d.nativeSRSState[id] = state }()
+	if err != nil {
+		state.Error = err.Error()
+		state.failures++
+		return err
+	}
+	if digest == source.Digest {
+		state.PendingDigest, state.Error = "", ""
+		state.failures = 0
+		return nil
+	}
+	// Recovery may have begun while the candidate was fetched. Keep the staged
+	// digest pending so the next unblocked refresh does not download it again.
+	if d.startupBlocked != nil || d.rollbackPending != nil {
+		state.PendingDigest, state.Error = digest, ""
+		return ErrNativeSRSActivationBlocked
+	}
+	cfg := *d.cfg
+	cfg.NativeRuleSets = slices.Clone(cfg.NativeRuleSets)
+	for i := range cfg.NativeRuleSets {
+		if cfg.NativeRuleSets[i].ID == id {
+			cfg.NativeRuleSets[i].Digest = digest
+			break
+		}
+	}
+	// The same activation path as subscriptions protects established traffic.
+	actx := WithActor(engine.WithRestartGate(ctx, d.stats.Idle), Actor{Who: "native SRS", From: id})
+	err = d.applyConfigLocked(actx, &cfg, true)
+	if errors.Is(err, engine.ErrRestartDeferred) {
+		state.PendingDigest, state.Error = digest, ""
+		return nil
+	}
+	state.PendingDigest = ""
+	if err != nil && !errors.Is(err, ErrConfigNotSaved) {
+		state.Error = "native SRS activation failed; previous version retained"
+		state.failures++
+		return NativeSRSDiagnostic(state.Error)
+	}
+	state.source, _ = nativeSRSSource(d.cfg, id)
+	state.ActiveAt, state.Error = time.Now().Unix(), ""
+	state.failures = 0
+	if err != nil {
+		return fmt.Errorf("%w: native SRS active version was not saved", ErrConfigNotSaved)
+	}
+	return nil
+}
+
+func (d *Daemon) runNativeSRSUpdates(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		d.mu.Lock()
+		var due []string
+		if d.cfg != nil && d.startupBlocked == nil && d.rollbackPending == nil {
+			now := time.Now()
+			for _, source := range d.cfg.NativeRuleSets {
+				if source.URL == "" {
+					continue
+				}
+				state := d.nativeSRSState[source.ID]
+				if state.source != source {
+					state = NativeSRSStatus{}
+				}
+				if state.CheckedAt == 0 {
+					if info, err := os.Stat(model.NativeRuleSetPath(d.nativeSRSDir, source.Digest)); err == nil {
+						state.CheckedAt = info.ModTime().Unix()
+					}
+				}
+				if nativeSRSRefreshDue(now, state) {
+					due = append(due, source.ID)
+				}
+			}
+		}
+		d.mu.Unlock()
+		for _, id := range due {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := d.refreshNativeSRS(ctx, id, false); err != nil && !errors.Is(err, ErrNativeSRSBusy) && !errors.Is(err, ErrNativeSRSUnknown) && !errors.Is(err, ErrNativeSRSActivationBlocked) && ctx.Err() == nil {
+				d.log.Warn("refresh native SRS", "id", id, "err", err)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+func nativeSRSRefreshDue(now time.Time, state NativeSRSStatus) bool {
+	if state.PendingDigest != "" {
+		return true
+	}
+	interval := 24 * time.Hour
+	if state.failures > 0 {
+		interval = fetchBackoff(state.failures)
+	}
+	return now.Sub(time.Unix(state.CheckedAt, 0)) >= interval
+}

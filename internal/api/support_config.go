@@ -50,6 +50,15 @@ func supportConfig(c *model.Config, alias func(kind, value string) string) any {
 			return supportFields{"id": p("ndms-policy", profile.ID), "all_groups": profile.AllGroups}
 		})
 	}
+	if len(c.NativeRuleSets) != 0 {
+		out["native_rule_sets"] = supportList(c.NativeRuleSets, func(source model.NativeRuleSet) supportFields {
+			kind := "file"
+			if source.URL != "" {
+				kind = "https"
+			}
+			return supportFields{"id": p("native-rule-set", source.ID), "kind": kind}
+		})
+	}
 	return out
 }
 
@@ -157,6 +166,9 @@ func (p supportProjection) group(g model.Group) supportFields {
 	}
 	if len(g.NDMSProfiles) != 0 {
 		out["ndms_profiles"] = supportList(g.NDMSProfiles, func(id string) string { return p("ndms-policy", id) })
+	}
+	if len(g.NativeRuleSets) != 0 {
+		out["native_rule_sets"] = supportList(g.NativeRuleSets, func(id string) string { return p("native-rule-set", id) })
 	}
 	if g.Preset != nil {
 		out["preset"] = supportFields{"id": p("preset", g.Preset.ID), "auto_update": g.Preset.AutoUpdate}

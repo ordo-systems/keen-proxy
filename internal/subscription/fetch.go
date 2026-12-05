@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -38,8 +40,11 @@ const (
 // maxFeedRedirects bounds the redirect chain one feed download may follow.
 const maxFeedRedirects = 5
 
+const feedTimeout = 30 * time.Second
+
 var (
 	errFeedDestination = errors.New("subscription destination is not allowed")
+	errNativeSRSHTML   = errors.New("native SRS download returned HTML; use a raw HTTPS URL for the .srs file")
 	sharedIPv4         = netip.MustParsePrefix("100.64.0.0/10")
 )
 
@@ -106,7 +111,7 @@ func newFeedTransport(local netip.AddrPort) *http.Transport {
 	return &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 			// The transport can outlive the request deadline while dialing.
-			ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, feedTimeout)
 			defer cancel()
 			return dialFeed(ctx, network, address, local, net.DefaultResolver.LookupNetIP, dialer.DialContext)
 		},
@@ -240,7 +245,7 @@ func Fetch(ctx context.Context, rawURL, installationSecret string, policy Destin
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, nil, fmt.Errorf("subscription URL must be http:// or https://")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, feedTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -271,45 +276,115 @@ func Fetch(ctx context.Context, rawURL, installationSecret string, policy Destin
 	return body, ParseUserinfo(resp.Header.Get("subscription-userinfo")), nil
 }
 
-// fetchError maps transport failures to categories that keep timeout and
-// cancellation distinguishable without echoing URLs, tokens or redirect
-// targets. Matching runs on internal error text only; nothing is returned.
+// FetchNativeSRS downloads raw rule-set bytes from public HTTPS endpoints only.
+// The same policy applies to redirects, and failures never return URLs or bytes.
+func FetchNativeSRS(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
+	client := newFeedClient(nil, PublicOnly)
+	defer client.CloseIdleConnections()
+	return fetchNativeSRS(ctx, rawURL, maxBytes, client)
+}
+
+func fetchNativeSRS(ctx context.Context, rawURL string, maxBytes int64, client *http.Client) ([]byte, error) {
+	if maxBytes <= 0 {
+		return nil, errors.New("native SRS download requires a positive byte limit")
+	}
+	ctx, cancel := context.WithTimeout(ctx, feedTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil || !validNativeSRSURL(req.URL) {
+		return nil, errors.New("native SRS URL must be an absolute HTTPS URL without credentials")
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !validNativeSRSURL(req.URL) {
+			return errors.New("native SRS redirect requires HTTPS without credentials")
+		}
+		return checkFeedRedirect(req, via)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, downloadError(err, "native SRS")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("native SRS download: HTTP %d", resp.StatusCode)
+	}
+	media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if media == "text/html" || media == "application/xhtml+xml" {
+		return nil, errNativeSRSHTML
+	}
+	if resp.ContentLength > maxBytes {
+		return nil, fmt.Errorf("native SRS response exceeds %d bytes", maxBytes)
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: maxBytes}
+	body, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, downloadError(err, "native SRS")
+	}
+	if limited.N == 0 {
+		// Probe one byte without allocating space for an oversized response or
+		// incrementing the caller's limit (which may be MaxInt64).
+		var extra [1]byte
+		if _, err := io.ReadFull(resp.Body, extra[:]); err == nil {
+			return nil, fmt.Errorf("native SRS response exceeds %d bytes", maxBytes)
+		} else if err != io.EOF {
+			return nil, downloadError(err, "native SRS")
+		}
+	}
+	if http.DetectContentType(bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf})) == "text/html; charset=utf-8" {
+		return nil, errNativeSRSHTML
+	}
+	return body, nil
+}
+
+func validNativeSRSURL(u *url.URL) bool {
+	return u.Scheme == "https" && u.Hostname() != "" && u.User == nil
+}
+
 func fetchError(err error) error {
+	return downloadError(err, "subscription")
+}
+
+// downloadError keeps timeout and cancellation distinguishable without
+// echoing URLs, tokens or redirect targets. Raw error text is never returned.
+func downloadError(err error, source string) error {
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
-		return errors.New("subscription download timed out")
+		return errors.New(source + " download timed out")
 	case errors.Is(err, context.Canceled):
-		return errors.New("subscription download canceled")
+		return errors.New(source + " download canceled")
 	case errors.Is(err, errFeedDestination):
-		return errFeedDestination
+		if source == "subscription" {
+			return errFeedDestination
+		}
+		return errors.New(source + " destination is not allowed")
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
 		inner := ue.Err
 		var dnsErr *net.DNSError
 		if errors.As(inner, &dnsErr) {
-			return errors.New("subscription host could not be resolved")
+			return errors.New(source + " host could not be resolved")
 		}
 		var certErr *tls.CertificateVerificationError
 		if errors.As(inner, &certErr) {
-			return errors.New("subscription TLS certificate is not trusted")
+			return errors.New(source + " TLS certificate is not trusted")
 		}
 		var opErr *net.OpError
 		if errors.As(inner, &opErr) {
 			if opErr.Timeout() {
-				return errors.New("subscription download timed out")
+				return errors.New(source + " download timed out")
 			}
-			return errors.New("subscription connection failed")
+			return errors.New(source + " connection failed")
 		}
 		text := inner.Error()
 		switch {
 		case strings.Contains(text, "failed to parse Location header"):
-			return errors.New("subscription redirect was invalid")
+			return errors.New(source + " redirect was invalid")
 		case strings.Contains(text, "stopped after"), strings.Contains(text, "redirect"):
-			return errors.New("subscription redirect failed")
+			return errors.New(source + " redirect failed")
 		case strings.Contains(text, "x509"), strings.Contains(text, "tls:"), strings.Contains(text, "certificate"):
-			return errors.New("subscription TLS handshake failed")
+			return errors.New(source + " TLS handshake failed")
 		}
 	}
-	return errors.New("subscription download failed")
+	return errors.New(source + " download failed")
 }

@@ -103,7 +103,7 @@ export interface SubscriptionPreview {
   userinfo?: SubscriptionUserinfo | null
 }
 
-// Route group containing explicit domain/address entries or country selectors.
+// Route group containing editable entries, native rule-set references or GeoIP selectors.
 export interface Group {
  disabled?: boolean
  preset?: { id:string; version:string; base:string[]; auto_update:boolean }
@@ -111,6 +111,7 @@ export interface Group {
   target: string
   ndms_profiles?: string[]
   entries: string[]
+  native_rule_sets?: string[]
   countries?: string[]
   // Labels from category databases, such as RU-BLOCKED; combined with countries.
   categories?: string[]
@@ -119,6 +120,25 @@ export interface Group {
   disabled_entries?: string[]
   disabled_countries?: string[]
   disabled_categories?: string[]
+}
+
+// Binary rule-set metadata in the shared configuration. File sources omit url.
+export interface NativeRuleSet {
+  id: string
+  name: string
+  digest: string
+  url?: string
+}
+
+// Applied runtime evidence, separate from the metadata in the draft.
+export interface NativeRuleSetStatus {
+  id: string
+  active_digest?: string
+  pending_digest?: string
+  recovery_required?: boolean
+  checked_at?: number
+  active_at?: number
+  error?: string
 }
 
 // A user-owned list that has no routing effect until copied into a group.
@@ -206,6 +226,7 @@ export interface Config {
   connections: Connection[] | null
   subscriptions?: Subscription[] | null
   groups: Group[] | null
+  native_rule_sets?: NativeRuleSet[]
   local_presets?: LocalPreset[]
   networks: Network[] | null
   clients: Client[] | null

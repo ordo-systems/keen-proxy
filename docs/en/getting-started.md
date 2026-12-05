@@ -47,6 +47,8 @@ Use the same bootstrap command to update. Append `-s -- --version vX.Y.Z --lite`
 
 Native release transactions require the checksummed `keenproxy.openwrt` asset. Older releases without it are not valid native installation or rollback targets; rejection leaves the running version unchanged. Release records and update preferences live persistently under `/usr/share/keenproxy/`; rule sets, logs, and derived state under `/var/lib/keenproxy/` are normally volatile on OpenWrt.
 
+Original [Native SRS files](user-guide.md#native-srs) are kept next to the persistent configuration, not under `/var`. They survive an ordinary reboot. Keep a separate copy of the exact binaries with your YAML backup.
+
 Automatic detection preserves an existing managed Entware installation rather than migrating it on an OpenWrt host. `KEENPROXY_PLATFORM=openwrt` explicitly selects native installation; do not run native and Entware instances simultaneously. The remaining router-preparation and Entware shell commands below describe the Entware path only.
 
 ## Prepare the router

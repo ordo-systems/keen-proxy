@@ -143,7 +143,16 @@ func TestOpenWrtScopeRuntimeOverlapGuardsOnlyAcceptedScope(t *testing.T) {
 func TestOpenWrtScopedTCP(t *testing.T) {
 	cfg := scopeCompileConfig(t)
 	dir := t.TempDir()
-	out, err := Compile(Input{Config: cfg, RuleSetDir: dir})
+	native := writeNativeRuleSet(t, dir, "shared", option.HeadlessRule{
+		Type:           "default",
+		DefaultOptions: option.DefaultHeadlessRule{DomainSuffix: []string{"corp.example"}},
+	})
+	cfg.NativeRuleSets = []model.NativeRuleSet{native}
+	cfg.Groups[2].NativeRuleSets = []string{native.ID}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := Compile(Input{Config: cfg, RuleSetDir: dir, NativeRuleSetDir: dir})
 	if err != nil {
 		t.Fatal(err)
 	}

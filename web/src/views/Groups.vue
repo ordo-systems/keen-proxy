@@ -21,6 +21,7 @@ import type { Group, DomainStatus, GeoBuiltin } from '../types'
 import { countries, flag } from '../countries'
 import { categoryOptions, hasCategoryDatabase } from '../geoip'
 import DomainEntries from '../components/DomainEntries.vue'
+import NativeRuleSetsPanel from '../components/NativeRuleSetsPanel.vue'
 import ResourceExchangePanel from '../components/ResourceExchangePanel.vue'
 import SelectorEntries from '../components/SelectorEntries.vue'
 import GroupPriority from '../components/GroupPriority.vue'
@@ -150,6 +151,8 @@ const newTarget = ref<string | null>(null)
 const selectedGroups = computed(() =>
   groups.value.filter((g) => selected.value.has(groupKey(g))),
 )
+const bulkTargets = computed(() => selectableTargets(undefined, !selectedGroups.value.some(group => group.native_rule_sets?.length)))
+const allowedBulkTargets = computed(() => bulkTargets.value.filter(choice => !choice.disabled).map(choice => choice.value))
 const hiddenSelected = computed(
   () =>
     selectedGroups.value.filter((g) => !filtered.value.some((r) => r.g === g))
@@ -179,12 +182,12 @@ function selectVisible(checked: boolean) {
 }
 // Change all selected draft groups, including selections hidden by the current filter.
 function saveBulk() {
-  if (!newTarget.value || !selectedGroups.value.length) return
+  if (!newTarget.value || !selectedGroups.value.length || !allowedBulkTargets.value.includes(newTarget.value)) return
   changeGroupTargets(
     groups.value,
     selected.value,
     newTarget.value,
-    selectableTargets().map((choice) => choice.value),
+    allowedBulkTargets.value,
   )
   selected.value = new Set()
   newTarget.value = null
@@ -307,12 +310,13 @@ const nameCell = (g: Group) =>
         : null,
       g.disabled ? h('span', { class: 'pill dim' }, t('groups.groupOff')) : null,
       geoInactive(g) ? h('span', { class: 'pill dim' }, t('groups.inactive')) : null,
+      g.native_rule_sets?.length ? h('span', { class: 'pill dim' }, t('nativeSRS.groupCount', { n: g.native_rule_sets.length })) : null,
     ]),
   ])
 const targetCell = (g: Group) =>
   h(NSelect, {
     value: g.target,
-    options: selectableTargets(g.target),
+    options: selectableTargets(g.target, !g.native_rule_sets?.length),
     size: 'small',
     'onUpdate:value': (v: string) => (g.target = v),
   })
@@ -524,7 +528,9 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
       </div>
     </div>
 
-    <ResourceExchangePanel kind="groups" />
+    <ResourceExchangePanel kind="groups">
+      <template #actions><NativeRuleSetsPanel :demo="domainStatus?.demo" /></template>
+    </ResourceExchangePanel>
 
     <p v-if="missingAppliedScopeGroup" class="muted" role="status">
       {{ t('openwrtScope.appliedGroupMissing', { group: missingAppliedScopeGroup }) }}
@@ -533,6 +539,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
 
     <p v-if="domainStatus?.demo" class="demo-note muted">
       {{ t('domains.demo') }}
+      {{ t('nativeSRS.unavailable') }}
     </p>
     <NAlert
       v-if="domainError || domainStatus?.error"
@@ -670,7 +677,10 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
                       : [...expanded, key]
                   "
                   >{{ g.name }}</NButton
-                ><small class="muted">{{ t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) }) }} · {{ targetLabel(g.target) }}</small>
+                ><small class="muted">
+                  {{ t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) }) }} · {{ targetLabel(g.target) }}
+                  <template v-if="g.native_rule_sets?.length"> · {{ t('nativeSRS.groupCount', { n: g.native_rule_sets.length }) }}</template>
+                </small>
               </div>
               <RouterLink v-if="scopeBadge(g)" class="pill dim mobile-scope-link" :to="scopeSettings">
                 {{ scopeBadge(g) }}
@@ -679,7 +689,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
                 <p v-if="g.disabled" class="muted">{{ t('groups.parentOff') }}</p>
                 <NSelect
                   :value="g.target"
-                  :options="selectableTargets(g.target)"
+                  :options="selectableTargets(g.target, !g.native_rule_sets?.length)"
                   :aria-label="t('groups.colTarget')"
                   @update:value="(v: string) => (g.target = v)"
                 />
@@ -731,7 +741,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
         <p>{{ t('ui.selected', { n: selectedGroups.length }) }}</p>
         <NSelect
           v-model:value="newTarget"
-          :options="selectableTargets()"
+          :options="bulkTargets"
           :placeholder="t('groups.colTarget')"
           :aria-label="t('groups.colTarget')"
         />
@@ -750,7 +760,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
         <NButton
           type="primary"
           block
-          :disabled="!newTarget || !selectableTargets().some((choice) => choice.value === newTarget)"
+          :disabled="!newTarget || !allowedBulkTargets.includes(newTarget)"
           @click="saveBulk"
           >{{ t('ui.saveDraft') }}</NButton
         >

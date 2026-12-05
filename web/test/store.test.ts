@@ -4,6 +4,7 @@ import { beforeEach, test } from 'node:test'
 import 'naive-ui'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
+import { addNativeRuleSet, removeNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
 import type { Client, Config, Device, Session, Status } from '../src/types.ts'
 
 register('./local-ts-resolver.mjs', import.meta.url)
@@ -69,6 +70,105 @@ test('the shared draft treats empty and omitted additional ingress interfaces al
   assert.equal(store.dirty.value, true)
   assert.deepEqual(store.state.config!.lan.additional_interfaces, ['br-guest', 'wg0'])
   store.discard()
+  assert.equal(store.dirty.value, false)
+})
+
+test('one validated rule set is shared by ordinary draft groups and takes effect only on Apply', async (t) => {
+  const initial = config()
+  initial.connections = [{ id: 'vpn', name: 'VPN', type: 'singbox', outbound: { type: 'direct', bind_interface: 'tun0' } }]
+  initial.groups = [
+    { name: 'Direct', target: 'direct', entries: ['example.test'] },
+    { name: 'Via VPN', target: 'vpn', entries: [] },
+    { name: 'Blocked', target: 'block', entries: ['blocked.test'] },
+    { name: 'GeoIP', target: 'direct', entries: [], categories: ['CATEGORY'] },
+    { name: 'No geo selectors', target: 'direct', entries: [], countries: [], categories: [] },
+  ]
+  store.setDraft(initial)
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  const [direct, vpn] = draft.groups!
+  const save = t.mock.method(api, 'saveConfig', async (snapshot: Config) => snapshot)
+  t.mock.method(api, 'status', async () => status('applied'))
+  const source = addNativeRuleSet(draft, {
+    name: 'Shared', digest: 'c'.repeat(64), url: 'https://downloads.example/rules.srs',
+  }, new Set(draft.groups))
+
+  assert.match(source.id, /^[a-z0-9][a-z0-9-]{0,39}$/)
+  assert.equal(store.dirty.value, true)
+  assert.equal(store.applied.value?.native_rule_sets, undefined)
+  assert.equal(save.mock.callCount(), 0)
+  assert.deepEqual(draft.groups!.map(group => group.native_rule_sets), [[source.id], [source.id], undefined, undefined, [source.id]])
+  assert.deepEqual(direct!.entries, ['example.test'])
+
+  setNativeRuleSetGroups(draft, source.id, new Set([vpn!]))
+  await store.apply()
+  const sent = save.mock.calls[0]!.arguments[0]
+  assert.deepEqual(sent.native_rule_sets, [source])
+  assert.deepEqual(sent.groups!.map(group => group.native_rule_sets), [undefined, [source.id], undefined, undefined, undefined])
+  assert.equal(store.dirty.value, false)
+
+  removeNativeRuleSet(store.state.config!, source.id)
+  assert.equal(store.state.config!.native_rule_sets, undefined)
+  assert.equal(store.state.config!.groups![1]!.native_rule_sets, undefined)
+  assert.equal(store.applied.value?.groups?.[1]?.native_rule_sets?.[0], source.id)
+  store.discard()
+  assert.deepEqual(store.state.config!.native_rule_sets, [source])
+  assert.deepEqual(store.state.config!.groups![1]!.native_rule_sets, [source.id])
+})
+
+test('a scope reservation excludes the named group from native references before Apply', () => {
+  store.setDraft(scopedConfig())
+  const draft = store.state.config!
+  const source = addNativeRuleSet(draft, { name: 'Standalone file', digest: 'd'.repeat(64) }, new Set(draft.groups))
+  assert.equal(draft.groups![0]!.native_rule_sets, undefined)
+  assert.equal(Object.hasOwn(source, 'url'), false)
+})
+
+test('a manual SRS URL check never writes while edits are pending, even on a token retry', async (t) => {
+  const saved = config()
+  saved.revision = 'applied:a'
+  saved.native_rule_sets = [{ id: 'remote', name: 'Remote', digest: 'c'.repeat(64), url: 'https://downloads.example/rules.srs' }]
+  store.setDraft(saved)
+  store.state.saved = JSON.stringify(saved)
+  const refresh = t.mock.method(api, 'refreshNativeRuleSet', async () => {
+    throw new ApiError(403, 'Panel token required', 'panel_token_required')
+  })
+
+  await assert.rejects(store.refreshNativeRuleSet('remote'), { code: 'panel_token_required' })
+  store.state.config!.groups!.push({ name: 'Work', target: 'direct', entries: ['example.test'] })
+  assert.equal(await store.refreshNativeRuleSet('remote', 'secret'), false)
+  assert.equal(await store.refreshNativeRuleSet('remote'), false)
+  assert.equal(refresh.mock.callCount(), 1)
+
+  const apply = t.mock.method(api, 'saveConfig', async (snapshot: Config) => snapshot)
+  t.mock.method(api, 'status', async () => status('applied'))
+  await store.apply()
+  const sent = apply.mock.calls[0]!.arguments[0]
+  assert.equal(sent.revision, 'applied:a')
+  assert.deepEqual(sent.groups, [{ name: 'Work', target: 'direct', entries: ['example.test'] }])
+})
+
+test('a successful manual SRS URL check adopts its new revision after an overlapping poll', async (t) => {
+  const base = config()
+  base.revision = 'applied:a'
+  const source = { id: 'remote', name: 'Remote', digest: 'c'.repeat(64), url: 'https://downloads.example/rules.srs' }
+  base.native_rule_sets = [source]
+  store.setDraft(base)
+  store.state.saved = JSON.stringify(base)
+  const updated = { ...base, revision: 'refreshed:b', native_rule_sets: [{ ...source, digest: 'd'.repeat(64) }] }
+  const old = Promise.withResolvers<Config>()
+  let reading = 0
+  t.mock.method(api, 'config', async () => reading++ === 0 ? old.promise : updated)
+  t.mock.method(api, 'refreshNativeRuleSet', async () => {})
+
+  const poll = store.syncConfig()
+  const refresh = store.refreshNativeRuleSet(source.id)
+  await Promise.resolve()
+  old.resolve(base)
+  await poll
+  assert.equal(await refresh, true)
+  assert.equal(store.state.config?.revision, updated.revision)
+  assert.deepEqual(store.state.config?.native_rule_sets, updated.native_rule_sets)
   assert.equal(store.dirty.value, false)
 })
 
@@ -955,6 +1055,35 @@ test('the token authorizes one retry of the same draft and is not remembered', a
   await assert.rejects(store.apply(), { status: 403 })
   assert.equal(sent[2].authorization, undefined)
   assert.equal(store.state.tokenRequired, true)
+})
+
+test('a clean SRS recovery Apply can be confirmed without sending later edits', async (t) => {
+  const base = config()
+  base.revision = 'saved:a'
+  base.native_rule_sets = [{ id: 'backup', name: 'Backup', digest: 'b'.repeat(64) }]
+  store.setDraft(base)
+  store.state.saved = JSON.stringify(base)
+  const sent: Sent[] = []
+  t.mock.method(api, 'status', async () => status('applied'))
+  t.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    record(sent, url, init)
+    if (sent.length === 1) return tokenRefusal()
+    return Response.json({ ...JSON.parse(init!.body as string), revision: 'recovered:b' })
+  })
+
+  assert.equal(store.dirty.value, false)
+  await assert.rejects(store.apply(), { code: 'panel_token_required' })
+  assert.equal(store.state.tokenRequired, true)
+  assert.equal(store.dirty.value, false)
+
+  store.state.config!.lan.wan = 'eth1'
+  await store.applyWithToken('secret')
+  assert.equal(sent[1]!.body, sent[0]!.body)
+  assert.equal(sent[1]!.authorization, 'Bearer secret')
+  assert.equal(store.state.tokenRequired, false)
+  assert.equal(store.applied.value?.lan.wan, 'eth0')
+  assert.equal(store.state.config!.lan.wan, 'eth1')
+  assert.equal(store.state.config!.revision, 'recovered:b')
 })
 
 test('a rejected token keeps the prompt and the draft, and the next Apply asks again', async (t) => {

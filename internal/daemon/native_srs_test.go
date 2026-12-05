@@ -1,0 +1,153 @@
+package daemon
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/sagernet/sing-box/common/srs"
+	"github.com/sagernet/sing-box/option"
+)
+
+func nativeSRSFixture(t *testing.T, domain string) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	set := option.PlainRuleSet{Rules: []option.HeadlessRule{{Type: "default", DefaultOptions: option.DefaultHeadlessRule{
+		Domain: []string{domain},
+	}}}}
+	if err := srs.Write(&out, set, 2); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+func TestNativeSRSStagingAndMissingApply(t *testing.T) {
+	cfg := quietConfig(t)
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{})
+	t.Cleanup(d.shutdown)
+	ctx := t.Context()
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	draft := d.Config()
+	draft.NativeRuleSets = []model.NativeRuleSet{{ID: "test-set", Name: "Test set", Digest: strings.Repeat("a", 64)}}
+	draft.Groups = []model.Group{{Name: "Test group", Target: model.TargetDirect, NativeRuleSets: []string{"test-set"}}}
+	if err := d.Apply(ctx, draft); !errors.Is(err, ErrNativeSRSMissing) {
+		t.Fatalf("apply without file: %v", err)
+	}
+	if _, err := d.StageNativeSRS(ctx, []byte("not SRS")); err == nil {
+		t.Fatal("malformed upload was accepted")
+	}
+	want := nativeSRSFixture(t, "fixture.example")
+	digest, err := d.StageNativeSRS(ctx, want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active := d.Config(); len(active.NativeRuleSets) != 0 || active.Revision != cfg.Revision {
+		t.Fatal("staging changed the active configuration")
+	}
+	draft.NativeRuleSets[0].Digest = digest
+	if err := d.Apply(ctx, draft); err != nil {
+		t.Fatal(err)
+	}
+	file, err := d.OpenNativeSRS(digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(file)
+	file.Close()
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("export changed bytes: %v", err)
+	}
+	if err := os.WriteFile(model.NativeRuleSetPath(d.nativeSRSDir, digest), []byte("damaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if file, err := d.OpenNativeSRS(digest); !errors.Is(err, ErrNativeSRSMissing) {
+		if file != nil {
+			file.Close()
+		}
+		t.Fatalf("damaged cache read: %v", err)
+	}
+}
+
+func TestNativeSRSRefreshKeepsPreviousVersionForRollback(t *testing.T) {
+	cfg := quietConfig(t)
+	path := writeSavedConfig(t, cfg)
+	d := newMemoryDaemon(t, path, &gateRunner{})
+	t.Cleanup(d.shutdown)
+	ctx := t.Context()
+	old, err := d.StageNativeSRS(ctx, nativeSRSFixture(t, "old.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err := d.StageNativeSRS(ctx, nativeSRSFixture(t, "new.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.NativeRuleSets = []model.NativeRuleSet{{ID: "feed", Name: "Feed", URL: "https://example.com/feed.srs", Digest: old}}
+	cfg.Groups = []model.Group{{Name: "Feed group", Target: model.TargetDirect, NativeRuleSets: []string{"feed"}}}
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Resume application of already validated bytes without reaching an HTTP host.
+	state := d.nativeSRSState["feed"]
+	state.PendingDigest = strings.Repeat("b", 64)
+	d.nativeSRSState["feed"] = state
+	if err := d.refreshNativeSRS(ctx, "feed", false); err == nil {
+		t.Fatal("missing candidate was accepted")
+	}
+	if got := d.Config().NativeRuleSets[0].Digest; got != old {
+		t.Fatalf("rejected activation changed active digest to %s", got)
+	}
+	state = d.nativeSRSState["feed"]
+	state.PendingDigest = candidate
+	d.nativeSRSState["feed"] = state
+	d.opt.ConfigPath = t.TempDir()
+	if err := d.refreshNativeSRS(ctx, "feed", false); !errors.Is(err, ErrConfigNotSaved) {
+		t.Fatalf("refresh with blocked persistence: %v", err)
+	}
+	if status := d.NativeSRSStatuses()[0]; status.ActiveDigest != candidate || !strings.Contains(status.Error, "save is pending") {
+		t.Fatalf("live unsaved version: %+v", status)
+	}
+	d.mu.Lock()
+	d.opt.ConfigPath = path
+	d.retryPersistLocked()
+	d.mu.Unlock()
+	if status := d.NativeSRSStatuses()[0]; status.ActiveDigest != candidate || status.Error != "" {
+		t.Fatalf("live version after retry: %+v", status)
+	}
+	if got := d.Config().NativeRuleSets[0].Digest; got != candidate {
+		t.Fatalf("active digest = %s, want %s", got, candidate)
+	}
+	previous, err := d.PreviousConfig()
+	if err != nil || len(previous.NativeRuleSets) != 1 || previous.NativeRuleSets[0].Digest != old {
+		t.Fatalf("previous configuration not retained: %v", err)
+	}
+	expired := time.Now().Add(-2 * nativeSRSStageLifetime)
+	if err := os.Chtimes(model.NativeRuleSetPath(d.nativeSRSDir, old), expired, expired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.StageNativeSRS(ctx, nativeSRSFixture(t, "another.example")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Apply(ctx, previous); err != nil {
+		t.Fatalf("rollback to prior asset: %v", err)
+	}
+}
+
+func TestNativeSRSDailyScheduleAndPendingActivation(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	state := NativeSRSStatus{CheckedAt: now.Unix()}
+	if nativeSRSRefreshDue(now.Add(23*time.Hour), state) || !nativeSRSRefreshDue(now.Add(24*time.Hour), state) {
+		t.Fatal("daily refresh was not scheduled at 24 hours")
+	}
+	state.PendingDigest = strings.Repeat("a", 64)
+	if !nativeSRSRefreshDue(now, state) {
+		t.Fatal("pending validated data should retry activation without waiting for another download")
+	}
+}

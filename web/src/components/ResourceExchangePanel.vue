@@ -174,6 +174,7 @@ function download() {
       <NButton :disabled="!api.resourceExchangeAvailable" data-testid="resource-export" @click="open('export')">
         {{ t('resources.export') }}
       </NButton>
+      <slot name="actions" />
     </div>
     <p v-if="!api.resourceExchangeAvailable" class="muted">{{ t('resources.demoFileLimit') }}</p>
     <NModal :show="action !== null" preset="card" :title="t(action === 'export' ? 'resources.export' : 'resources.import')"
@@ -225,7 +226,12 @@ function download() {
               @change="file = ($event.target as HTMLInputElement).files?.[0]">
           </label>
         </template>
-        <p v-else>{{ t('resources.exportScope') }}</p>
+        <template v-else>
+          <p>{{ t('resources.exportScope') }}</p>
+          <p v-if="source && 'native_rule_sets' in source && source.native_rule_sets?.length" class="muted">
+            {{ t('nativeSRS.editableExport') }}
+          </p>
+        </template>
         <div>
           <NButton attr-type="submit" :disabled="!canPrepare" :loading="busy" data-testid="resource-prepare">
             {{ t(action === 'import' ? 'features.preview' : 'resources.prepareExport') }}

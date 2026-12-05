@@ -53,6 +53,8 @@ type Input struct {
 	NDMSMembers map[string]string
 	// RuleSetDir holds local rule-set files referenced by the generated configuration.
 	RuleSetDir string
+	// NativeRuleSetDir holds durable binary input assets, not derived files.
+	NativeRuleSetDir string
 }
 
 // Output contains the engine configuration and runtime artifacts to apply.
@@ -224,7 +226,7 @@ func Compile(in Input) (Output, error) {
 	if scope != nil && scope.guard == ScopeGuardDropTCP {
 		scope = nil
 	}
-	engineConfig, geo := singBox(c, in.RuleSetDir, networks, classes, conns, chains, subChains, tags, scope)
+	engineConfig, geo := singBox(c, in.RuleSetDir, in.NativeRuleSetDir, networks, classes, conns, chains, subChains, tags, scope)
 	sb, err := json.MarshalIndent(engineConfig, "", "  ")
 	if err != nil {
 		return Output{}, err
@@ -563,7 +565,7 @@ func subscriptions(c *model.Config, tags map[string]string) []SubscriptionChain 
 }
 
 // singBox orders global blocks, client policies, and network policies after sniffing.
-func singBox(c *model.Config, ruleSetDir string, networks []policy, classes []clientSourceClass, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string, scope *compiledOpenWrtScope) (obj, geoCodes) {
+func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []policy, classes []clientSourceClass, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string, scope *compiledOpenWrtScope) (obj, geoCodes) {
 	inbounds := []obj{{"type": "redirect", "tag": tagTCPIn, "listen": "0.0.0.0", "listen_port": c.Intercept.TCPPort}}
 	sniffIn := []string{tagTCPIn}
 	if c.Intercept.Mode == model.InterceptTProxy {
@@ -575,7 +577,7 @@ func singBox(c *model.Config, ruleSetDir string, networks []policy, classes []cl
 		inbounds = append(inbounds, scopedTCPInbound(&scope.plan))
 		sniffIn = append(sniffIn, tagScopedTCPIn)
 	}
-	ruleSets, blockSets, groupSets, geo := groupRuleSets(c, ruleSetDir)
+	ruleSets, blockSets, groupSets, geo := groupRuleSets(c, ruleSetDir, nativeRuleSetDir)
 	rules := []obj{{"inbound": sniffIn, "action": "sniff"}}
 	if scope != nil {
 		rules = appendScopedTCPRules(rules, scope, blockSets, outboundTag(scope.target, tags))
@@ -660,12 +662,13 @@ func blockOutbound() obj {
 
 // groupSet associates shared match sets with a target and optional country exclusion.
 type groupSet struct {
-	tags   []string // one set per country for country groups
+	tags   []string
 	target string
 	group  int // index of the originating configured group
 	// invert matches addresses outside the union of country sets.
 	invert bool
 	dns    bool
+	native bool
 }
 
 // match combines group sets with OR and optionally inverts their entire union.
@@ -686,15 +689,17 @@ const (
 	CategoryTagPrefix = "geocat-"
 )
 
+// NativeRuleSetTagPrefix identifies binary rule sets by content digest.
+const NativeRuleSetTagPrefix = "native-srs-"
+
 // geoCodes lists the country codes and category labels whose local rule-set
 // files the daemon must populate.
 type geoCodes struct{ countries, categories []string }
 
-// groupRuleSets shares inline entry sets across sources and references local
-// geoip-<code> and geocat-<label> sets for IP-database groups. Explicit domain
-// and address groups precede those groups regardless of configuration order.
-func groupRuleSets(c *model.Config, dir string) (sets []obj, block, routed []groupSet, geo geoCodes) {
-	var countryBlock, countryRouted []groupSet
+// groupRuleSets shares match sets across sources. Routed tiers are explicit
+// entries, DNS-to-IP fallback, native binaries, then IP-database groups.
+func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, routed []groupSet, geo geoCodes) {
+	var countryBlock, countryRouted, nativeRouted []groupSet
 	seen := map[string]bool{}
 	for i, g := range ordinaryGroups(c) {
 		if g.IsGeo() {
@@ -758,6 +763,10 @@ func groupRuleSets(c *model.Config, dir string) (sets []obj, block, routed []gro
 
 	var dnsBlock, dnsRouted []groupSet
 	declaredDNS := map[string]bool{}
+	nativeDigests := make(map[string]string, len(c.NativeRuleSets))
+	for _, s := range c.NativeRuleSets {
+		nativeDigests[s.ID] = s.Digest
+	}
 	for i, g := range ordinaryGroups(c) {
 		if g.IsGeo() {
 			continue
@@ -773,10 +782,26 @@ func groupRuleSets(c *model.Config, dir string) (sets []obj, block, routed []gro
 		} else {
 			dnsRouted = append(dnsRouted, gs)
 		}
+		if len(g.NativeRuleSets) != 0 {
+			gs := groupSet{target: g.Target, group: i, native: true, tags: make([]string, 0, len(g.NativeRuleSets))}
+			for _, id := range g.NativeRuleSets {
+				digest := nativeDigests[id] // references were validated by model
+				tag := NativeRuleSetTagPrefix + digest
+				if !seen[tag] {
+					sets = append(sets, obj{"type": "local", "tag": tag, "format": "binary", "path": model.NativeRuleSetPath(nativeDir, digest)})
+					seen[tag] = true
+				}
+				if !slices.Contains(gs.tags, tag) {
+					gs.tags = append(gs.tags, tag)
+				}
+			}
+			nativeRouted = append(nativeRouted, gs)
+		}
 	}
 	sort.Strings(geo.countries)
 	sort.Strings(geo.categories)
-	return sets, append(append(block, countryBlock...), dnsBlock...), append(append(routed, dnsRouted...), countryRouted...), geo
+	routed = append(append(append(routed, dnsRouted...), nativeRouted...), countryRouted...)
+	return sets, append(append(block, countryBlock...), dnsBlock...), routed, geo
 }
 
 // sourceRules preserves policy order while merging adjacent policies with
@@ -801,8 +826,8 @@ func sourceRules(pols []policy, groups []groupSet, tags map[string]string) []obj
 			rules = append(rules, obj{"source_ip_cidr": src, "outbound": outbound(pols[i].target)})
 		case model.ModeSplit:
 			for _, g := range groups {
-				if g.invert || g.dns {
-					// A top-level invert would also negate the source condition.
+				if g.invert || g.dns || g.native {
+					// Keep destination matching and inversion separate from the source.
 					rules = append(rules, obj{
 						"type": "logical", "mode": "and",
 						"rules":    []obj{{"source_ip_cidr": src}, g.match()},

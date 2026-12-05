@@ -85,6 +85,15 @@ const preview = (valid = true): ResourcePreview => ({
   duplicates: 0, issues: [], omitted_issues: 0,
 })
 
+test('replacing editable entries does not detach binary rule sets or add them to the editable export', () => {
+  const group = { name: 'Mixed', target: 'direct', entries: ['old.test'], native_rule_sets: ['list-1'] }
+  const draft = { groups: [group] }
+  const plan = planResourceImport(snapshotResourceDraft(draft, group), preview(), 'replace')
+  assert.equal(stageResourceImport(plan, draft, group), group)
+  assert.deepEqual(group.native_rule_sets, ['list-1'])
+  assert.deepEqual(resourceList(group.name, group).entries, [domain('new.test', true)])
+})
+
 test('staging preserves unrelated live edits, selector fields and catalog provenance', () => {
   const group = {
     name: 'Original', target: 'direct', entries: ['old.test'], categories: [] as string[],

@@ -44,8 +44,8 @@ func (h *backupHeader) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
-// parseYAMLBackup accepts only self-contained YAML and returns an assembled
-// config for the JSON draft, never resolving references through disk storage.
+// parseYAMLBackup returns a draft with inline groups. Native SRS files are
+// restored separately; preview does not inspect local blobs.
 func parseYAMLBackup(raw []byte) (*model.Config, error) {
 	var input struct {
 		model.Config `yaml:",inline"`

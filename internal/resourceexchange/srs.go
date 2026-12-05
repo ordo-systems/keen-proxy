@@ -24,16 +24,18 @@ const (
 	// for suffixes that share few trie edges.
 	maxSRSMatcherKeyBytes = 128 << 10
 
-	srsDomainItem = 2
-	srsIPItem     = 6
-	srsFinalItem  = 0xFF
+	srsDomainItem  = 2
+	srsKeywordItem = 3
+	srsRegexItem   = 4
+	srsIPItem      = 6
+	srsFinalItem   = 0xFF
 
 	srsPrefixLabel = '\r'
 	srsRootLabel   = '\n'
 )
 
 func decodeSRS(data []byte, collector *decoder) {
-	if issue := preflightSRS(data); issue != nil {
+	if issue := preflightSRS(data, false); issue != nil {
 		issue.report(collector)
 		return
 	}
@@ -137,10 +139,9 @@ func (b *srsExportBuffer) Write(p []byte) (int, error) {
 }
 
 // The pinned codec does not require stream EOF or validate trie topology or
-// IP-set invariants before recovery. Walk only the accepted wire subset first,
-// bounding both the inflater and everything recovery can expand. This guard
-// does not recover matcher keys or interpret rule semantics.
-func preflightSRS(data []byte) *ruleSetInputError {
+// IP-set invariants before recovery. Walk only the subset for the requested
+// mode before it sees the data, bounding the inflater and decoder work.
+func preflightSRS(data []byte, native bool) *ruleSetInputError {
 	if len(data) < 4 || !bytes.Equal(data[:3], srs.MagicBytes[:]) {
 		return invalidRuleSet("file", "invalid SRS header")
 	}
@@ -153,14 +154,18 @@ func preflightSRS(data []byte) *ruleSetInputError {
 		return invalidRuleSet("file", "invalid zlib stream")
 	}
 	defer inflater.Close()
-	body, err := io.ReadAll(io.LimitReader(inflater, maxSRSBodyBytes+1))
-	if len(body) > maxSRSBodyBytes {
+	limit := maxSRSBodyBytes
+	if native {
+		limit = maxNativeSRSBodyBytes
+	}
+	body, err := io.ReadAll(io.LimitReader(inflater, int64(limit)+1))
+	if len(body) > limit {
 		return invalidRuleSet("file", "SRS decompression limit exceeded")
 	}
 	if err != nil || compressed.Len() != 0 {
 		return invalidRuleSet("file", "invalid zlib stream or trailing compressed data")
 	}
-	guard := srsGuard{body: body}
+	guard := srsGuard{body: body, native: native}
 	return guard.read()
 }
 
@@ -168,6 +173,11 @@ type srsGuard struct {
 	body       []byte
 	keys       int
 	ipPrefixes int
+	native     bool
+	ruleCount  int
+	keywords   int
+	regexes    int
+	regexCost  int
 }
 
 func (g *srsGuard) take(n int) ([]byte, bool) {
@@ -197,14 +207,8 @@ func (g *srsGuard) readCount(max int) (int, bool) {
 }
 
 func (g *srsGuard) read() *ruleSetInputError {
-	count, ok := g.readCount(MaxEntries)
-	if !ok {
-		return invalidRuleSet("rules", "invalid or excessive SRS rule count")
-	}
-	for index := range count {
-		if issue := g.readRule(ruleSetLocation(index)); issue != nil {
-			return issue
-		}
+	if issue := g.readRules("rules", 0); issue != nil {
+		return issue
 	}
 	if len(g.body) != 0 {
 		return invalidRuleSet("file", "unexpected data after the SRS rule array")
@@ -212,22 +216,53 @@ func (g *srsGuard) read() *ruleSetInputError {
 	return nil
 }
 
-func (g *srsGuard) readRule(location string) *ruleSetInputError {
+func (g *srsGuard) readRules(location string, depth int) *ruleSetInputError {
+	maxCount := MaxEntries
+	if g.native {
+		maxCount = maxNativeSRSRules - g.ruleCount
+	}
+	count, ok := g.readCount(maxCount)
+	if !ok || (g.native && count == 0) {
+		return invalidRuleSet(location, "invalid or excessive SRS rule count")
+	}
+	for index := range count {
+		if g.native {
+			// Earlier siblings may have consumed the budget in their subtrees.
+			if g.ruleCount == maxNativeSRSRules {
+				return invalidRuleSet(location, "excessive SRS rule count")
+			}
+			g.ruleCount++
+		}
+		if issue := g.readRule(fmt.Sprintf("%s[%d]", location, index), depth); issue != nil {
+			return issue
+		}
+	}
+	return nil
+}
+
+func (g *srsGuard) readRule(location string, depth int) *ruleSetInputError {
 	ruleType, ok := g.readByte()
 	if !ok {
 		return invalidRuleSet(location, "missing SRS rule type")
 	}
+	if g.native && ruleType == 1 {
+		return g.readLogicalRule(location, depth)
+	}
 	if ruleType != 0 {
+		if g.native {
+			return unsupportedRuleSet(location+".type", fmt.Sprintf("unsupported SRS rule type %d", ruleType))
+		}
 		return unsupportedRuleSet(location+".type", "only default SRS rules are supported")
 	}
 	var haveDomain, haveIP bool
+	var seenStrings uint8
 	for index := 0; ; index++ {
 		item, ok := g.readByte()
 		if !ok {
 			return invalidRuleSet(location, "missing SRS rule terminator")
 		}
-		switch item {
-		case srsDomainItem:
+		switch {
+		case item == srsDomainItem:
 			path := location + ".domain"
 			if haveDomain {
 				return invalidRuleSet(path, "duplicate SRS domain matcher")
@@ -236,7 +271,7 @@ func (g *srsGuard) readRule(location string) *ruleSetInputError {
 			if err := g.checkTrie(); err != nil {
 				return invalidRuleSet(path, err.Error())
 			}
-		case srsIPItem:
+		case item == srsIPItem:
 			path := location + ".ip_cidr"
 			if haveIP {
 				return invalidRuleSet(path, "duplicate SRS IP set")
@@ -245,14 +280,22 @@ func (g *srsGuard) readRule(location string) *ruleSetInputError {
 			if err := g.checkIPSet(); err != nil {
 				return invalidRuleSet(path, err.Error())
 			}
-		case srsFinalItem:
-			invert, ok := g.readByte()
-			switch {
-			case !ok || invert > 1:
-				return invalidRuleSet(location+".invert", "invalid SRS inversion flag")
-			case invert == 1:
-				return unsupportedRuleSet(location+".invert", "inverted SRS rules are not supported")
-			case !haveDomain && !haveIP:
+		case g.native && (item == srsKeywordItem || item == srsRegexItem):
+			field := srsItemNames[item]
+			path := location + "." + field
+			bit := uint8(1) << item
+			if seenStrings&bit != 0 {
+				return invalidRuleSet(path, "duplicate SRS "+field)
+			}
+			seenStrings |= bit
+			if err := g.checkNativeStrings(item); err != nil {
+				return invalidRuleSet(path, err.Error())
+			}
+		case item == srsFinalItem:
+			if issue := g.readInvert(location); issue != nil {
+				return issue
+			}
+			if !haveDomain && !haveIP && seenStrings == 0 {
 				return invalidRuleSet(location, "rule must contain at least one predicate")
 			}
 			return nil
@@ -264,6 +307,17 @@ func (g *srsGuard) readRule(location string) *ruleSetInputError {
 			return unsupportedRuleSet(path, fmt.Sprintf("unsupported SRS rule item %d", item))
 		}
 	}
+}
+
+func (g *srsGuard) readInvert(location string) *ruleSetInputError {
+	invert, ok := g.readByte()
+	if !ok || invert > 1 {
+		return invalidRuleSet(location+".invert", "invalid SRS inversion flag")
+	}
+	if invert == 1 && !g.native {
+		return unsupportedRuleSet(location+".invert", "inverted SRS rules are not supported")
+	}
+	return nil
 }
 
 // Item numbers in pinned sing-box/common/srs/binary.go. Unknown item payloads
@@ -337,6 +391,9 @@ func (g *srsGuard) checkTrie() error {
 			// sees an invalid UTF-8 key during recovery.
 			if label >= 0x80 || (edges > start && label <= labels[edges-1]) {
 				return errors.New("invalid or unordered SRS domain trie labels")
+			}
+			if g.native && (label <= ' ' || label == 0x7f) && label != srsPrefixLabel && label != srsRootLabel {
+				return errors.New("invalid SRS domain trie label")
 			}
 			if (label == srsPrefixLabel && parent != '.') || (label == srsRootLabel && (node == 0 || parent == '.')) {
 				return errors.New("invalid SRS suffix marker position")

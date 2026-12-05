@@ -121,6 +121,10 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/presets/preview", s.auth(s.presetPreview))
 	mux.Handle("POST /api/resources/preview", s.resourceExchange("application/octet-stream", resourceexchange.MaxFileBytes, previewResources))
 	mux.Handle("POST /api/resources/export", s.resourceExchange("application/json", maxResourceExportBytes, exportResources))
+	mux.Handle("GET /api/native-rule-sets", s.auth(s.nativeSRSStatuses))
+	mux.HandleFunc("POST /api/native-rule-sets/stage", s.nativeSRSManagement(s.stageNativeSRS))
+	mux.HandleFunc("POST /api/native-rule-sets/{id}/refresh", s.nativeSRSManagement(refreshNativeSRS))
+	mux.HandleFunc("GET /api/native-rule-sets/blob/{digest}", s.nativeSRSManagement(downloadNativeSRS))
 	mux.Handle("POST /api/filters/refresh", s.auth(s.refreshFilters))
 	mux.Handle("POST /api/dns/check", s.auth(s.checkDNS))
 	mux.Handle("GET /api/geoip", s.auth(s.geoDatabases))
@@ -393,6 +397,10 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 			// The code lets the panel ask for the token only when it can help;
 			// other 403 responses, such as the address guard, cannot be fixed by it.
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error(), "code": "panel_token_required"})
+			return
+		}
+		if errors.Is(err, daemon.ErrNativeSRSMissing) {
+			writeError(w, http.StatusUnprocessableEntity, daemon.ErrNativeSRSMissing.Error())
 			return
 		}
 		if !errors.Is(err, daemon.ErrConfigNotSaved) {

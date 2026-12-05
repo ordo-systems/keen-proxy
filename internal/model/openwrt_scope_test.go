@@ -37,6 +37,10 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		{"IPv6 private prefix", func(c *Config) { c.Groups[0].Entries[1] = "fd00::/64" }, "wholly within a private IPv4 range"},
 		{"local DNS address", func(c *Config) { c.OpenWrtScope.DNSListen = "10.77.0.5:15354" }, "overlaps the scoped DNS listener"},
 		{"WAN interface", func(c *Config) { c.Connections[0].Outbound["bind_interface"] = c.LAN.WAN }, "bound to a separate tunnel interface"},
+		{"native rules reserved for Split", func(c *Config) {
+			c.NativeRuleSets = []NativeRuleSet{{ID: "work", Name: "Work", Digest: nativeTestDigest}}
+			c.Groups[0].NativeRuleSets = []string{"work"}
+		}, "ordinary Split"},
 		{"subscription member", func(c *Config) {
 			c.Connections[0].Subscription = "feed"
 			c.Subscriptions = []Subscription{{ID: "feed", URL: "https://feed.example", Disabled: true}}

@@ -21,6 +21,9 @@ export function changeGroupTargets(
   allowed: string[],
 ): void {
   if (!allowed.includes(target)) throw new Error('Unknown target')
+  if (target === 'block' && groups.some(group => group.native_rule_sets?.length && selected.has(groupKey(group)))) {
+    throw new Error('Detach native rule sets before changing a group to Block')
+  }
   for (const group of groups)
     if (selected.has(groupKey(group))) group.target = target
 }

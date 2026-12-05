@@ -35,6 +35,7 @@ func (d *Daemon) compileRuntimeConfigLocked(cfg *model.Config, topology netfilte
 func (d *Daemon) compileWithTopologyLocked(cfg *model.Config, topology netfilter.Topology, routing ndmsRouting, acceptedScope *netfilter.OpenWrtScopePlan, guard compile.ScopeGuard) (compile.Output, error) {
 	return compile.Compile(compile.Input{
 		Config: cfg, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir,
+		NativeRuleSetDir:  d.nativeSRSDir,
 		NDMSMembers:       routing.members,
 		ProtectedPrefixes: topology.ProtectedPrefixes, IngressInterfaces: topology.Ingress.Interfaces,
 		AcceptedScope: acceptedScope, ScopeGuard: guard,

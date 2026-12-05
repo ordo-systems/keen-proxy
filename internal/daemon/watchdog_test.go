@@ -40,6 +40,9 @@ type watchdogRunner struct {
 
 func (r *watchdogRunner) Run(ctx context.Context, input string, name string, args ...string) error {
 	if name == "iptables-restore" {
+		if slices.Contains(args, "--test") {
+			return ctx.Err()
+		}
 		r.applyCalls++
 		r.restoreInput = input
 		if r.onRestore != nil {

@@ -100,6 +100,7 @@ test('profile refs follow groups through rename, reorder, disable and scope chan
   const profile = { id: 'policy-vpn' }
   setNdmsProfileScope(config, profile.id, false)
   setNdmsProfileScope(config, 'policy-direct', false)
+  config.ndms_inherit_unassigned = true
   assert.equal(ndmsProfileParticipates(config, profile), false)
   setNdmsProfileGroups(config, profile.id, new Set([tunnel, block]))
   setNdmsProfileGroups(config, 'policy-direct', new Set([direct, tunnel]))
@@ -119,9 +120,13 @@ test('profile refs follow groups through rename, reorder, disable and scope chan
   removeNdmsProfile(config, profile.id)
   assert.deepEqual(tunnel.ndms_profiles, ['policy-direct'])
   assert.deepEqual(ndmsRoutingProfiles(config), [{ id: 'policy-direct' }])
+  assert.equal(config.ndms_inherit_unassigned, true)
   removeNdmsProfile(config, 'policy-direct')
   assert.equal(tunnel.ndms_profiles, undefined)
   assert.equal(direct.ndms_profiles, undefined)
   assert.equal(config.ndms_profiles, undefined)
   assert.deepEqual(ndmsRoutingProfiles(config), [])
+  assert.equal(config.ndms_inherit_unassigned, undefined)
+  setNdmsProfileScope(config, profile.id, false)
+  assert.equal(config.ndms_inherit_unassigned, undefined)
 })

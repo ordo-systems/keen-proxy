@@ -324,6 +324,8 @@ On Keenetic routers with NDMS, open **Clients → NDMS profile sync**. Add a pro
 
 For example, add **With VPN**, select the groups you want, and leave **Without VPN** unmapped. A device in **With VPN** uses **Split**: matching traffic follows those groups and other traffic goes directly. When you move the device to **Without VPN**, KeenProxy turns off its participation, even if its subnet participates. A mapped policy with no selected groups also turns off participation. A previously configured single policy continues to use all groups. Removing every mapping turns off NDMS sync.
 
+Removing the last mapping in the panel also clears the subnet inheritance option in the draft. Adding a mapping again does not turn the option back on.
+
 Devices unknown to NDMS keep their network or device settings. An explicit device mode or connection overrides NDMS; a name or pinned address alone does not. Resetting the device override retains the name and pinned address and returns the device to its current NDMS or network settings.
 
 If NDMS becomes temporarily unreadable, the panel shows the retained policy list and the last accepted membership continues to apply to the existing mappings. Device addresses still come from local discovery or explicit pins. If no membership was accepted, including after a restart, devices keep their normal network and device settings until a successful NDMS read. The panel reports missing policies without deleting their mappings. NDMS participation does not turn off DNS interception and is not a kill switch.

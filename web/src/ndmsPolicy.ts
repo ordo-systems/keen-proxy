@@ -48,7 +48,9 @@ export function setNdmsProfileGroups(config: Config, id: string, selected: Reado
 
 export function removeNdmsProfile(config: Config, id: string) {
   for (const group of config.groups ?? []) setGroupProfile(group, id, false)
-  writeProfiles(config, ndmsRoutingProfiles(config).filter(profile => profile.id !== id))
+  const remaining = ndmsRoutingProfiles(config).filter(profile => profile.id !== id)
+  writeProfiles(config, remaining)
+  if (!remaining.length) delete config.ndms_inherit_unassigned
 }
 
 // A catalog that was never read cannot prove a policy is missing.

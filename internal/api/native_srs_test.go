@@ -202,7 +202,10 @@ func TestNativeSRSURLRefreshAndStatus(t *testing.T) {
 		t.Fatalf("URL staging response = %+v, apply count = %d", got, d.applyCalls)
 	}
 
-	d.statuses = []daemon.NativeSRSStatus{{ID: "remote", ActiveDigest: got["digest"], PendingDigest: strings.Repeat("a", 64), CheckedAt: 1710000000, ActiveAt: 1709999999}}
+	d.statuses = []daemon.NativeSRSStatus{
+		{ID: "remote", ActiveDigest: got["digest"], ActiveRuleCount: 7, PendingDigest: strings.Repeat("a", 64), CheckedAt: 1710000000, ActiveAt: 1709999999},
+		{ID: "inactive"},
+	}
 	const refresh = nativeSRSPath + "/remote/refresh"
 	d.err = fmt.Errorf("%w: /private/storage/config.yaml", daemon.ErrConfigNotSaved)
 	if w := do(t, h, "POST", refresh, "", s.Token, lan); w.Code != http.StatusNoContent || w.Body.Len() != 0 {
@@ -218,8 +221,10 @@ func TestNativeSRSURLRefreshAndStatus(t *testing.T) {
 	}
 	d.err = nil
 	status := decodeResourceResponse[[]map[string]any](t, do(t, h, "GET", nativeSRSPath, "", s.Token, lan), http.StatusOK)
-	if len(status) != 1 || len(status[0]) != 5 || status[0]["id"] != "remote" || status[0]["active_digest"] != got["digest"] ||
-		status[0]["pending_digest"] != strings.Repeat("a", 64) || status[0]["checked_at"] != float64(1710000000) || status[0]["active_at"] != float64(1709999999) {
+	if len(status) != 2 || len(status[0]) != 6 || status[0]["id"] != "remote" || status[0]["active_digest"] != got["digest"] ||
+		status[0]["active_rule_count"] != float64(7) || status[0]["pending_digest"] != strings.Repeat("a", 64) ||
+		status[0]["checked_at"] != float64(1710000000) || status[0]["active_at"] != float64(1709999999) ||
+		len(status[1]) != 1 || status[1]["id"] != "inactive" {
 		t.Fatalf("status wire shape = %+v", status)
 	}
 	decodeResourceResponse[map[string]string](t, do(t, h, "POST", refresh, `{}`, s.Token, lan), http.StatusBadRequest)

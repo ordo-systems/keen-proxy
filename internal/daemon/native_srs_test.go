@@ -15,12 +15,15 @@ import (
 	"github.com/sagernet/sing-box/option"
 )
 
-func nativeSRSFixture(t *testing.T, domain string) []byte {
+func nativeSRSFixture(t *testing.T, domains ...string) []byte {
 	t.Helper()
 	var out bytes.Buffer
-	set := option.PlainRuleSet{Rules: []option.HeadlessRule{{Type: "default", DefaultOptions: option.DefaultHeadlessRule{
-		Domain: []string{domain},
-	}}}}
+	set := option.PlainRuleSet{Rules: make([]option.HeadlessRule, 0, len(domains))}
+	for _, domain := range domains {
+		set.Rules = append(set.Rules, option.HeadlessRule{Type: "default", DefaultOptions: option.DefaultHeadlessRule{
+			Domain: []string{domain},
+		}})
+	}
 	if err := srs.Write(&out, set, 2); err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +114,7 @@ func TestNativeSRSRefreshKeepsPreviousVersionForRollback(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidate, err := d.StageNativeSRS(ctx, nativeSRSFixture(t, "new.example"))
+	candidate, err := d.StageNativeSRS(ctx, nativeSRSFixture(t, "new.example", "second.example"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,11 +136,14 @@ func TestNativeSRSRefreshKeepsPreviousVersionForRollback(t *testing.T) {
 	state = d.nativeSRSState["feed"]
 	state.PendingDigest = candidate
 	d.nativeSRSState["feed"] = state
+	if status := d.NativeSRSStatuses()[0]; status.ActiveDigest != old || status.ActiveRuleCount != 1 || status.PendingDigest != candidate {
+		t.Fatalf("pending digest must not change active rule count: %+v", status)
+	}
 	d.opt.ConfigPath = t.TempDir()
 	if err := d.refreshNativeSRS(ctx, "feed", false); !errors.Is(err, ErrConfigNotSaved) {
 		t.Fatalf("refresh with blocked persistence: %v", err)
 	}
-	if status := d.NativeSRSStatuses()[0]; status.ActiveDigest != candidate || !strings.Contains(status.Error, "save is pending") {
+	if status := d.NativeSRSStatuses()[0]; status.ActiveDigest != candidate || status.ActiveRuleCount != 2 || !strings.Contains(status.Error, "save is pending") {
 		t.Fatalf("live unsaved version: %+v", status)
 	}
 	d.mu.Lock()
@@ -161,8 +167,15 @@ func TestNativeSRSRefreshKeepsPreviousVersionForRollback(t *testing.T) {
 	if _, err := d.StageNativeSRS(ctx, nativeSRSFixture(t, "another.example")); err != nil {
 		t.Fatal(err)
 	}
+	// Reopen the prior blob with a cold metadata cache, as after restart.
+	d.mu.Lock()
+	clear(d.nativeSRSRuleCounts)
+	d.mu.Unlock()
 	if err := d.Apply(ctx, previous); err != nil {
 		t.Fatalf("rollback to prior asset: %v", err)
+	}
+	if status := d.NativeSRSStatuses()[0]; status.ActiveDigest != old || status.ActiveRuleCount != 1 {
+		t.Fatalf("rollback did not restore the matching count: %+v", status)
 	}
 }
 

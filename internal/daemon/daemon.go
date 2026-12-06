@@ -100,9 +100,10 @@ type Daemon struct {
 	closed bool
 	cfg    *model.Config
 	// Serialize native SRS downloads/validation separately from Apply.
-	nativeSRSWork  sync.Mutex
-	nativeSRSState map[string]NativeSRSStatus // protected by mu
-	nativeSRSDir   string                     // stable for the configuration's lifetime, even during persistence retries
+	nativeSRSWork       sync.Mutex
+	nativeSRSState      map[string]NativeSRSStatus // protected by mu
+	nativeSRSDir        string                     // stable for the configuration's lifetime, even during persistence retries
+	nativeSRSRuleCounts map[string]int             // validated rule counts keyed by digest, protected by mu
 	// Revisions for config snapshots and staged feed updates are unique across
 	// the daemon lifetime and must not repeat on restart.
 	revisionEpoch string

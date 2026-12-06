@@ -276,6 +276,8 @@ In **Open rule**, enable **Update with new app versions** to adopt changed bundl
 
 In the whitelist, **Import resources** offers two paths: **Import as KeenProxy rules** converts supported conditions to editable entries; **Attach a sing-box rule set (.srs)** [keeps a binary set intact](#native-srs). A file already selected as SRS is carried over when you switch to the second path.
 
+![Import dialog with choices for editable KeenProxy rules and an attached sing-box SRS set](../assets/screenshots/en-srs-import.png)
+
 Use **Import resources** or **Export resources** on **Rules → Whitelist** or **Rules → Presets**. A file can be imported into a new or existing domain/IP group or local preset. Choose append to keep existing entries or replace to remove entries absent from the file. Review duplicates, additions, removals, and diagnostics before staging. Invalid or unsupported rules block the whole import. **Apply** saves the draft; **Discard** restores the applied configuration. File conversion requires the Go backend and is unavailable in the static demo.
 
 **Save a local copy** copies a bundled preset's entries into **Local presets**. Local presets are independent of the bundled catalog and have no live effect until you choose **Copy to group** and apply that group.
@@ -299,6 +301,10 @@ Native SRS keeps exact domains, suffixes, keywords, regular expressions, destina
 UDP port groups also cannot attach Native SRS sets.
 
 The router can configure up to 16 sets. Each file is limited to 1 MiB compressed and 2 MiB after decompression, with at most 1,024 rules including nested rules. Separate limits apply to matcher size and complexity.
+
+The Native SRS card counts sing-box rules in the active revision, including nested rules. One rule can match many domains or prefixes. In the whitelist, the **Entries** column counts only editable entries and shows a dash for groups that use only SRS.
+
+![Native SRS card showing one sing-box rule in the active revision and its group attachment](../assets/screenshots/en-srs-card.png)
 
 Use a raw file URL, not a GitHub file page or a URL that requires credentials. The router fetches it directly using its own network route, not a client's routing policy or a KeenProxy tunnel. Each hop must use HTTPS and a public IP; the selected route must not target the router itself, a directly attached network, or a configured LAN interface. KeenProxy does not send its panel credentials. Use only a publisher you trust: at the same URL, later versions can change which destinations match. A commit-pinned raw URL keeps the source on that revision.
 

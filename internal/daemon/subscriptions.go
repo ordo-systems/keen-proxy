@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
@@ -441,55 +443,72 @@ func (d *Daemon) checkRefreshedConfigSizeLocked(cfg *model.Config) error {
 	}
 }
 
-// stageRefreshedConfig materializes parsed servers as member connections,
-// preserving disabled flags and remapping a manual pin only on a safe rotation.
-// changed reports any persisted difference; whether the engine restarts is
-// decided later from the compiled input bytes.
+// stageRefreshedConfig materializes parsed servers as member connections.
+// Exact profiles retain user intent, even when migrating legacy member IDs.
+// A credential rotation can carry intent only when unambiguous. Engine restarts
+// are decided later from the compiled input and the live-flow checks.
 func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscription.Server) (next *model.Config, changed bool) {
 	next = cfg.Clone()
 	sub := next.SubscriptionByID(subID)
 	old := map[string]model.Connection{}
+	oldByProfile := make(map[[32]byte]string)
+	used := make(map[string]bool, len(next.Connections))
 	var hasIntent bool
 	var kept []model.Connection
 	for _, cn := range next.Connections {
+		used[cn.ID] = true
 		if cn.Subscription == subID {
 			old[cn.ID] = cn
+			key := (subscription.Server{Link: cn.Link, Outbound: cn.Outbound}).ProfileKey()
+			if _, duplicate := oldByProfile[key]; duplicate {
+				oldByProfile[key] = ""
+			} else {
+				oldByProfile[key] = cn.ID
+			}
 			hasIntent = hasIntent || cn.Disabled || cn.ID == sub.Selected
 			continue
 		}
 		kept = append(kept, cn)
 	}
-	used := map[string]bool{}
-	for _, cn := range kept {
-		used[cn.ID] = true
-	}
 	var rotated bool
 	fresh := make([]model.Connection, 0, len(servers))
+	exact := make([]bool, 0, len(servers))
+	prefix := subID + "-m-"
 	for _, s := range servers {
-		fp := s.Fingerprint()
-		id := subID + "-" + fp
-		for n := 2; used[id]; n++ {
-			id = fmt.Sprintf("%s-%s-%d", subID, fp, n)
+		previousID := oldByProfile[s.ProfileKey()]
+		id := previousID
+		if !strings.HasPrefix(id, prefix) {
+			// A persisted ID must not reveal a fingerprint of credentials.
+			for {
+				id = prefix + strings.ToLower(rand.Text())
+				if !used[id] {
+					break
+				}
+			}
+			used[id] = true
 		}
-		used[id] = true
 		cn := model.Connection{ID: id, Name: s.Name, Subscription: subID}
 		if s.Link != "" {
 			cn.Type, cn.Link = model.ConnLink, s.Link
 		} else {
 			cn.Type, cn.Outbound = model.ConnSingBox, s.Outbound
 		}
-		if prev, ok := old[id]; ok {
+		if prev, matched := old[previousID]; matched {
 			cn.Disabled = prev.Disabled
+			if sub.Selected == previousID {
+				sub.Selected = id
+			}
 		} else {
 			rotated = true
 		}
 		if cn.Name == "" {
 			cn.Name = subscriptionServerName(s, id)
 		}
+		exact = append(exact, previousID != "")
 		fresh = append(fresh, cn)
 	}
 	if rotated && hasIntent {
-		carryRotationIntent(old, fresh, sub)
+		carryRotationIntent(old, fresh, exact, sub)
 	}
 	// Stable order keeps provider reshuffles from restarting the engine.
 	sort.Slice(fresh, func(i, j int) bool { return fresh[i].ID < fresh[j].ID })
@@ -539,9 +558,9 @@ func subscriptionServerName(s subscription.Server, fallback string) string {
 }
 
 // carryRotationIntent matches credentials changed on an otherwise identical
-// profile, and only when that profile is unique on both sides. Exact ID
-// matches already retain their own intent and take precedence.
-func carryRotationIntent(old map[string]model.Connection, fresh []model.Connection, sub *model.Subscription) {
+// profile, and only when that profile is unique on both sides. Exact profile
+// matches, including migrated IDs, retain their own intent and take precedence.
+func carryRotationIntent(old map[string]model.Connection, fresh []model.Connection, exact []bool, sub *model.Subscription) {
 	oldIDs := make(map[string]string, len(old))
 	for id, cn := range old {
 		if key := connectionRotationKey(cn); key != "" {
@@ -563,13 +582,10 @@ func carryRotationIntent(old map[string]model.Connection, fresh []model.Connecti
 		}
 	}
 	for key, i := range newIndices {
-		if i < 0 {
+		if i < 0 || exact[i] {
 			continue
 		}
 		cn := &fresh[i]
-		if _, exact := old[cn.ID]; exact {
-			continue
-		}
 		prev := old[oldIDs[key]]
 		cn.Disabled = prev.Disabled
 		if sub.Selected == prev.ID {

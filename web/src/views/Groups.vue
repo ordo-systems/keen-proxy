@@ -27,7 +27,7 @@ import ResourceExchangePanel from '../components/ResourceExchangePanel.vue'
 import SelectorEntries from '../components/SelectorEntries.vue'
 import GroupPriority from '../components/GroupPriority.vue'
 import { api } from '../api'
-import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled } from '../activation'
+import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled, showGroupRuleCount } from '../activation'
 import { groupKey, changeGroupTargets, groupAllowsTarget, isUdpPortGroup, udpPortsFromText } from '../groups'
 const scopeSettings = { name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }
 const interceptionSettings = { name: 'settings', query: { section: 'network' }, hash: '#interception-settings' }
@@ -554,7 +554,9 @@ const explicitColumns = (udp: boolean): DataTableColumns<{ g: Group; key: string
     ...(udp ? { minWidth: 170 } : { width: 120 }),
     render: ({ g }) => udp
       ? h('span', { class: 'udp-summary' }, portsSummary(g))
-      : h('span', { class: 'pill dim' }, t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) })),
+      : showGroupRuleCount(g)
+        ? h('span', { class: 'pill dim' }, t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) }))
+        : h('span', { class: 'muted' }, '—'),
   },
   {
     title: t('groups.colTarget'),
@@ -791,7 +793,7 @@ const udpColumns = computed(() => explicitColumns(true))
                   "
                   >{{ g.name }}</NButton
                 ><small class="muted">
-                  {{ t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) }) }} · {{ targetLabel(g.target) }}
+                  <template v-if="showGroupRuleCount(g)">{{ t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) }) }} · </template>{{ targetLabel(g.target) }}
                   <template v-if="g.native_rule_sets?.length"> · {{ t('nativeSRS.groupCount', { n: g.native_rule_sets.length }) }}</template>
                 </small>
               </div>

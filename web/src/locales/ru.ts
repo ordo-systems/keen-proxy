@@ -415,6 +415,7 @@ const ru = {
     remove: 'Удалить набор?',
     removeNote: 'Набор «{name}» будет удалён из конфигурации и из групп после «Применить».',
     active: 'Активная версия:',
+    activeRuleCount: 'Правил sing-box: {n}',
     activeAt: 'Активна с {time}',
     checkedAt: 'Последняя проверка: {time}',
     readingStatus: 'Читаем состояние набора…',

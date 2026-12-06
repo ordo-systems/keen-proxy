@@ -416,6 +416,7 @@ const en: Messages = {
     remove: 'Remove rule set?',
     removeNote: '“{name}” and its group attachments will be removed after Apply.',
     active: 'Active revision:',
+    activeRuleCount: 'sing-box rules: {n}',
     activeAt: 'Active since {time}',
     checkedAt: 'Last checked: {time}',
     readingStatus: 'Reading rule-set status…',

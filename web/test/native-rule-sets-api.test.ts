@@ -30,7 +30,11 @@ test('native staging sends exact file bytes or a remote URL to the router', asyn
 })
 
 test('refresh sends an empty POST and status keeps the active and pending revisions distinct', async (t) => {
-  const rows = [{ id: 'list-1', active_digest: active, pending_digest: digest, checked_at: 1700000200, active_at: 1700000000 }]
+  const rows = [
+    { id: 'list-1', active_digest: active, active_rule_count: 7, pending_digest: digest, checked_at: 1700000200, active_at: 1700000000 },
+    { id: 'list-2', active_digest: active, active_rule_count: 0 },
+    { id: 'list-3', active_digest: active },
+  ]
   const fetch = t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     if (path === `${root}/list-1/refresh`) {
       assert.equal(init.method, 'POST')

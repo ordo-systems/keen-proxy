@@ -25,21 +25,31 @@ const (
 	maxNativeSRSRegexTotal   = 8192
 )
 
-// ValidateNativeSRS accepts only the bounded destination predicates supported by
-// native routing. It validates the original bytes without recovering editable entries.
-func ValidateNativeSRS(data []byte) error {
+// NativeSRSRuleCount counts nested and top-level rule nodes during bounded wire
+// validation. One node can contain many domains, prefixes or other predicates.
+func NativeSRSRuleCount(data []byte) (int, error) {
 	if len(data) > MaxNativeSRSBytes {
-		return fmt.Errorf("SRS file exceeds %d bytes", MaxNativeSRSBytes)
+		return 0, fmt.Errorf("SRS file exceeds %d bytes", MaxNativeSRSBytes)
 	}
-	if issue := preflightSRS(data, true); issue != nil {
-		return fmt.Errorf("%s: %s", issue.location, issue.message)
+	count, issue := preflightSRS(data, true)
+	if issue != nil {
+		return 0, fmt.Errorf("%s: %s", issue.location, issue.message)
+	}
+	return count, nil
+}
+
+// ValidateNativeSRS checks the engine's raw matcher and returns the wire rule count.
+func ValidateNativeSRS(data []byte) (int, error) {
+	count, err := NativeSRSRuleCount(data)
+	if err != nil {
+		return 0, err
 	}
 	// Use the engine's raw matcher path only after the wire guard has checked
 	// every length, predicate and recursion bound.
 	if _, err := srs.Read(bytes.NewReader(data), false); err != nil {
-		return fmt.Errorf("cannot read native SRS rules: %w", err)
+		return 0, fmt.Errorf("cannot read native SRS rules: %w", err)
 	}
-	return nil
+	return count, nil
 }
 
 func (g *srsGuard) readLogicalRule(location string, depth int) *ruleSetInputError {

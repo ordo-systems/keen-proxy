@@ -135,6 +135,7 @@ export interface NativeRuleSet {
 export interface NativeRuleSetStatus {
   id: string
   active_digest?: string
+  active_rule_count?: number
   pending_digest?: string
   recovery_required?: boolean
   checked_at?: number

@@ -363,6 +363,9 @@ function localTime(seconds: number) {
                 <template v-if="row.status">
                   <p v-if="row.status.active_digest">{{ t('nativeSRS.active') }} <code class="mono">{{ row.status.active_digest }}</code></p>
                   <p v-else class="muted">{{ t('nativeSRS.inactive') }}</p>
+                  <p v-if="row.status.active_digest && row.status.active_rule_count !== undefined" class="muted">
+                    {{ t('nativeSRS.activeRuleCount', { n: row.status.active_rule_count }) }}
+                  </p>
                   <p v-if="row.status.active_at" class="muted native-time">{{ t('nativeSRS.activeAt', { time: localTime(row.status.active_at) }) }}</p>
                   <p v-if="row.status.checked_at" class="muted native-time">{{ t('nativeSRS.checkedAt', { time: localTime(row.status.checked_at) }) }}</p>
                   <NAlert v-if="row.status.pending_digest" type="warning" role="status">

@@ -35,7 +35,7 @@ const (
 )
 
 func decodeSRS(data []byte, collector *decoder) {
-	if issue := preflightSRS(data, false); issue != nil {
+	if _, issue := preflightSRS(data, false); issue != nil {
 		issue.report(collector)
 		return
 	}
@@ -141,17 +141,17 @@ func (b *srsExportBuffer) Write(p []byte) (int, error) {
 // The pinned codec does not require stream EOF or validate trie topology or
 // IP-set invariants before recovery. Walk only the subset for the requested
 // mode before it sees the data, bounding the inflater and decoder work.
-func preflightSRS(data []byte, native bool) *ruleSetInputError {
+func preflightSRS(data []byte, native bool) (int, *ruleSetInputError) {
 	if len(data) < 4 || !bytes.Equal(data[:3], srs.MagicBytes[:]) {
-		return invalidRuleSet("file", "invalid SRS header")
+		return 0, invalidRuleSet("file", "invalid SRS header")
 	}
 	if !supportedRuleSetVersion(int64(data[3])) {
-		return unsupportedRuleSet("version", "supported rule-set versions are 1–5")
+		return 0, unsupportedRuleSet("version", "supported rule-set versions are 1–5")
 	}
 	compressed := bytes.NewReader(data[4:])
 	inflater, err := zlib.NewReader(compressed)
 	if err != nil {
-		return invalidRuleSet("file", "invalid zlib stream")
+		return 0, invalidRuleSet("file", "invalid zlib stream")
 	}
 	defer inflater.Close()
 	limit := maxSRSBodyBytes
@@ -160,13 +160,16 @@ func preflightSRS(data []byte, native bool) *ruleSetInputError {
 	}
 	body, err := io.ReadAll(io.LimitReader(inflater, int64(limit)+1))
 	if len(body) > limit {
-		return invalidRuleSet("file", "SRS decompression limit exceeded")
+		return 0, invalidRuleSet("file", "SRS decompression limit exceeded")
 	}
 	if err != nil || compressed.Len() != 0 {
-		return invalidRuleSet("file", "invalid zlib stream or trailing compressed data")
+		return 0, invalidRuleSet("file", "invalid zlib stream or trailing compressed data")
 	}
 	guard := srsGuard{body: body, native: native}
-	return guard.read()
+	if issue := guard.read(); issue != nil {
+		return 0, issue
+	}
+	return guard.ruleCount, nil
 }
 
 type srsGuard struct {

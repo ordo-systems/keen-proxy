@@ -293,7 +293,7 @@ The router can configure up to 16 sets. Each file is limited to 1 MiB compressed
 
 Use a raw file URL, not a GitHub file page or a URL that requires credentials. The router fetches it directly using its own network route, not a client's routing policy or a KeenProxy tunnel. Each hop must use HTTPS and a public IP; the selected route must not target the router itself, a directly attached network, or a configured LAN interface. KeenProxy does not send its panel credentials. Use only a publisher you trust: at the same URL, later versions can change which destinations match. A commit-pinned raw URL keeps the source on that revision.
 
-If the kernel cannot identify an external route (for example, on older kernels with some gatewayless uplinks), URL downloads are rejected. You can still upload the exact SRS file.
+The download socket is bound to the checked external interface before connecting. If the kernel cannot identify or use a suitable interface (for example, on older kernels with some gatewayless uplinks), upload the exact SRS file instead.
 
 Applied URL sources are checked automatically about every 24 hours, with backoff after failures; you can also request a refresh manually. Check the active revision and activation time separately from the last check or a pending revision. If active connections delay activation, the previous revision stays in use. A failed download, validation, or activation does not replace the last working revision. Unchanged bytes do not trigger a restart. Start a new connection to test a replacement once it is active.
 

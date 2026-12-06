@@ -280,8 +280,8 @@ func Fetch(ctx context.Context, rawURL, installationSecret string, policy Destin
 // The same policy applies to redirects, including the route check for each dial.
 func FetchNativeSRS(ctx context.Context, rawURL string, maxBytes int64, lan []string) ([]byte, error) {
 	client := &http.Client{Transport: newFeedTransport(netip.AddrPort{}, net.Dialer{
-		ControlContext: func(ctx context.Context, _, address string, _ syscall.RawConn) error {
-			return checkNativeSRSEgress(ctx, address, lan)
+		ControlContext: func(ctx context.Context, _, address string, raw syscall.RawConn) error {
+			return bindNativeSRSEgress(ctx, address, lan, raw)
 		},
 	})}
 	defer client.CloseIdleConnections()

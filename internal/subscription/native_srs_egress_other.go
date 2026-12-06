@@ -2,8 +2,11 @@
 
 package subscription
 
-import "context"
+import (
+	"context"
+	"syscall"
+)
 
-func checkNativeSRSEgress(context.Context, string, []string) error {
+func bindNativeSRSEgress(context.Context, string, []string, syscall.RawConn) error {
 	return errFeedDestination
 }

@@ -33,6 +33,15 @@ export function addNativeRuleSet(draft: Config, source: Omit<NativeRuleSet, 'id'
   return item
 }
 
+// Replace the source payload without changing its ID or group attachments.
+export function replaceNativeRuleSet(draft: Config, previous: NativeRuleSet, source: Omit<NativeRuleSet, 'id'>): boolean {
+  const sets = draft.native_rule_sets
+  const index = sets?.indexOf(previous) ?? -1
+  if (!sets || index < 0) return false
+  sets[index] = { id: previous.id, ...source }
+  return true
+}
+
 export function removeNativeRuleSet(draft: Config, id: string) {
   setNativeRuleSetGroups(draft, id)
   const remaining = draft.native_rule_sets?.filter(source => source.id !== id)

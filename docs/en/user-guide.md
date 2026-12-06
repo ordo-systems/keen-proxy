@@ -274,6 +274,8 @@ In **Open rule**, enable **Update with new app versions** to adopt changed bundl
 
 ### Exchange resource lists { #resource-lists }
 
+In the whitelist, **Import resources** offers two paths: **Import as KeenProxy rules** converts supported conditions to editable entries; **Attach a sing-box rule set (.srs)** [keeps a binary set intact](#native-srs). A file already selected as SRS is carried over when you switch to the second path.
+
 Use **Import resources** or **Export resources** on **Rules → Whitelist** or **Rules → Presets**. A file can be imported into a new or existing domain/IP group or local preset. Choose append to keep existing entries or replace to remove entries absent from the file. Review duplicates, additions, removals, and diagnostics before staging. Invalid or unsupported rules block the whole import. **Apply** saves the draft; **Discard** restores the applied configuration. File conversion requires the Go backend and is unavailable in the static demo.
 
 **Save a local copy** copies a bundled preset's entries into **Local presets**. Local presets are independent of the bundled catalog and have no live effect until you choose **Copy to group** and apply that group.
@@ -291,7 +293,7 @@ Files are limited to 2 MiB and 20,000 input entries; binary validation also boun
 
 ### Use a binary rule set without converting it { #native-srs }
 
-Use the **Native SRS** area to select a binary sing-box `.srs` file or enter a public HTTPS URL that returns the file itself. KeenProxy validates the bytes before they can be used. Attach the set to an ordinary Split routing group and use the group's existing route target. One set can be reused by several groups. Staging a file or testing a URL does not change traffic; adding, replacing, attaching, or detaching a set uses the shared draft and takes effect on **Apply**.
+Choose **Import resources → Attach a sing-box rule set (.srs)**, or open **Native SRS rule sets** directly. Select a binary `.srs` file or enter a public HTTPS URL that returns the file itself. KeenProxy validates the bytes before use. Attach the set to one or more ordinary Split groups; each uses its existing route target. The set's individual rules are not editable in KeenProxy. Use **Replace rule set** to validate a new file or URL while keeping the existing group attachments. Adding, replacing, attaching, or detaching a set uses the shared draft and takes effect on **Apply**.
 
 Native SRS keeps exact domains, suffixes, keywords, regular expressions, destination CIDRs, and bounded combinations with AND, OR, or inversion. An exact domain does not include its subdomains. Domain conditions need a name visible at routing time; Native SRS does not generate DNS-derived IP fallback or feed DNS blocking. Empty, invalid, oversized, or unsupported sets are rejected, including sets with process, device, source, or port filters. Sets cannot be attached to Block, country/category, or scoped-only groups. Use [resource import](#resource-lists) instead if you need editable entries and the source can be converted without changing what it matches.
 UDP port groups also cannot attach Native SRS sets.

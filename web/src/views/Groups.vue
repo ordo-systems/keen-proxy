@@ -32,6 +32,7 @@ import { groupKey, changeGroupTargets, groupAllowsTarget, isUdpPortGroup, udpPor
 const scopeSettings = { name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }
 const interceptionSettings = { name: 'settings', query: { section: 'network' }, hash: '#interception-settings' }
 const domainStatus = ref<DomainStatus | null>(null)
+const nativeRuleSetsPanel = ref<InstanceType<typeof NativeRuleSetsPanel>>()
 const domainError = ref('')
 const previews = reactive(new Map<Group, DomainStatus>())
 const refreshing = reactive(new Set<Group>())
@@ -599,8 +600,9 @@ const udpColumns = computed(() => explicitColumns(true))
       </div>
     </div>
 
-    <ResourceExchangePanel kind="groups">
-      <template #actions><NativeRuleSetsPanel :demo="domainStatus?.demo" /></template>
+    <ResourceExchangePanel kind="groups" :native-import-available="nativeRuleSetsPanel?.available"
+      @native-import="nativeRuleSetsPanel?.openImport($event)">
+      <template #actions><NativeRuleSetsPanel ref="nativeRuleSetsPanel" :demo="domainStatus?.demo" /></template>
     </ResourceExchangePanel>
 
     <NModal v-model:show="udpEditor" preset="card" class="udp-editor"

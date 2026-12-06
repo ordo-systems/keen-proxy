@@ -5,7 +5,7 @@ import 'naive-ui'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
 import { moveGroup, udpPortsFromText } from '../src/groups.ts'
-import { addNativeRuleSet, removeNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
+import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
 import type { Client, Config, Device, Session, Status } from '../src/types.ts'
 
 register('./local-ts-resolver.mjs', import.meta.url)
@@ -125,6 +125,32 @@ test('a scope reservation excludes the named group from native references before
   const source = addNativeRuleSet(draft, { name: 'Standalone file', digest: 'd'.repeat(64) }, new Set(draft.groups))
   assert.equal(draft.groups![0]!.native_rule_sets, undefined)
   assert.equal(Object.hasOwn(source, 'url'), false)
+})
+
+test('replacing a native SRS file keeps its ID and group routing until Apply', async (t) => {
+  const saved = config()
+  const original = { id: 'media', name: 'Media', digest: 'c'.repeat(64), url: 'https://downloads.example/rules.srs' }
+  const replacement = { name: 'Media', digest: 'd'.repeat(64) }
+  saved.native_rule_sets = [original]
+  saved.groups = [{ name: 'Media group', target: 'direct', entries: ['example.test'], native_rule_sets: [original.id] }]
+  store.setDraft(saved)
+  store.state.saved = JSON.stringify(saved)
+  const save = t.mock.method(api, 'saveConfig', async (snapshot: Config) => snapshot)
+  t.mock.method(api, 'status', async () => status('applied'))
+  const draft = store.state.config!
+  const source = draft.native_rule_sets![0]!
+  assert.equal(replaceNativeRuleSet(draft, source, replacement), true)
+  assert.deepEqual(store.applied.value?.native_rule_sets, [original])
+  assert.equal(save.mock.callCount(), 0)
+  store.discard()
+  const restored = store.state.config!
+  assert.equal(replaceNativeRuleSet(restored, source, replacement), false)
+  assert.deepEqual(restored.native_rule_sets, [original])
+  assert.equal(replaceNativeRuleSet(restored, restored.native_rule_sets![0]!, replacement), true)
+  await store.apply()
+  const sent = save.mock.calls[0]!.arguments[0]
+  assert.deepEqual(sent.native_rule_sets, [{ id: original.id, ...replacement }])
+  assert.deepEqual(sent.groups, saved.groups)
 })
 
 test('a manual SRS URL check never writes while edits are pending, even on a token retry', async (t) => {

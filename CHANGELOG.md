@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.1.0](https://github.com/ordo-systems/keen-proxy/compare/v1.0.0...v1.1.0) (2026-12-06)
+
+
+### Features
+
+* **routing:** route UDP by destination port ([#165](https://github.com/ordo-systems/keen-proxy/issues/165)) ([b853d45](https://github.com/ordo-systems/keen-proxy/commit/b853d45d542a0587a961459c4e729a07eb17cc5d))
+* **routing:** show active SRS rule counts ([#172](https://github.com/ordo-systems/keen-proxy/issues/172)) ([d30b814](https://github.com/ordo-systems/keen-proxy/commit/d30b814803b2877e65b514a0a06e86a4f917fb6c))
+* **subscription:** import Clash and Mihomo proxy feeds ([#166](https://github.com/ordo-systems/keen-proxy/issues/166)) ([e4cd4e6](https://github.com/ordo-systems/keen-proxy/commit/e4cd4e66edab36ecaf3aad66fe5f7ce17c34b93a))
+* **web:** offer native SRS in resource import ([#170](https://github.com/ordo-systems/keen-proxy/issues/170)) ([b7ff990](https://github.com/ordo-systems/keen-proxy/commit/b7ff990b613d417ac796b0505acfe0491b530328)), closes [#155](https://github.com/ordo-systems/keen-proxy/issues/155)
+
+
+### Bug Fixes
+
+* **ndms:** allow subnet inheritance without an explicit policy ([#171](https://github.com/ordo-systems/keen-proxy/issues/171)) ([e5f932a](https://github.com/ordo-systems/keen-proxy/commit/e5f932ab706a5706669742b60768d26e6e67fdea))
+* **netfilter:** preserve IPv4 port forwards and hairpin NAT ([#164](https://github.com/ordo-systems/keen-proxy/issues/164)) ([c148e78](https://github.com/ordo-systems/keen-proxy/commit/c148e78510353bc7a221885ebdfa08978b904cd3))
+* **routing:** honor LAN rules for SOCKS server addresses ([#162](https://github.com/ordo-systems/keen-proxy/issues/162)) ([2532b0f](https://github.com/ordo-systems/keen-proxy/commit/2532b0fdebde693c0a8bcf75c5a97df195b55f41))
+* **web:** accept spaces in connection link names ([#160](https://github.com/ordo-systems/keen-proxy/issues/160)) ([9e66f02](https://github.com/ordo-systems/keen-proxy/commit/9e66f02f6a4ed18d977196d037520ebd19172d1c))
+
 ## [1.0.0](https://github.com/ordo-systems/keen-proxy/compare/v0.14.4...v1.0.0) (2026-12-04)
 
 

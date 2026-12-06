@@ -30,6 +30,7 @@ func (e NativeSRSDiagnostic) Error() string { return string(e) }
 type NativeSRSStatus struct {
 	ID               string `json:"id"`
 	ActiveDigest     string `json:"active_digest,omitempty"`
+	ActiveRuleCount  int    `json:"active_rule_count,omitempty"` // Rule nodes in ActiveDigest, including nested rules.
 	PendingDigest    string `json:"pending_digest,omitempty"`
 	CheckedAt        int64  `json:"checked_at,omitempty"`
 	ActiveAt         int64  `json:"active_at,omitempty"`
@@ -95,6 +96,7 @@ func (d *Daemon) NativeSRSStatuses() []NativeSRSStatus {
 		state.RecoveryRequired = d.startupNativeSRSRecovery
 		if d.startupBlocked == nil && d.rollbackPending == nil && d.planOn {
 			state.ActiveDigest = source.Digest
+			state.ActiveRuleCount = d.nativeSRSRuleCounts[source.Digest]
 			if state.Error == "" && d.unsaved == d.cfg {
 				state.Error = "native SRS active but configuration save is pending"
 			}

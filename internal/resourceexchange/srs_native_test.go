@@ -25,8 +25,8 @@ func TestValidateNativeSRSFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := ValidateNativeSRS(data); err != nil {
-				t.Fatal(err)
+			if count, err := ValidateNativeSRS(data); err != nil || count == 0 {
+				t.Fatalf("native rule count = %d, err = %v", count, err)
 			}
 			if fixture.nativeOnly {
 				if editable := Decode(SRS, data); editable.Valid || len(editable.List.Entries) != 0 {
@@ -61,8 +61,8 @@ func TestValidateNativeSRSLogicalPredicates(t *testing.T) {
 			}},
 		},
 	}}}
-	if err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules...)); err != nil {
-		t.Fatal(err)
+	if count, err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules...)); err != nil || count != 5 {
+		t.Fatalf("native rule count = %d, err = %v; want 5 rule nodes", count, err)
 	}
 }
 
@@ -112,7 +112,7 @@ func TestValidateNativeSRSRejectsMalformedAndUnsupported(t *testing.T) {
 		{"truncated string", "string value", packSRSTestBody(t, 2, []byte{1, 0, 3, 1, 1})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := ValidateNativeSRS(tc.data); err == nil || !strings.Contains(err.Error(), tc.reason) {
+			if _, err := ValidateNativeSRS(tc.data); err == nil || !strings.Contains(err.Error(), tc.reason) {
 				t.Fatalf("expected %q rejection, got %v", tc.reason, err)
 			}
 		})
@@ -138,7 +138,7 @@ func TestValidateNativeSRSRuleTreeLimits(t *testing.T) {
 		{"too deep", "logical rule nested too deep", deep},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := ValidateNativeSRS(packSRSTestBody(t, 2, tc.body)); err == nil || !strings.Contains(err.Error(), tc.reason) {
+			if _, err := ValidateNativeSRS(packSRSTestBody(t, 2, tc.body)); err == nil || !strings.Contains(err.Error(), tc.reason) {
 				t.Fatalf("expected %q rejection, got %v", tc.reason, err)
 			}
 		})
@@ -161,7 +161,7 @@ func TestValidateNativeSRSStringAndRegexLimits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data := writeNativeSRSTestRules(t, option.HeadlessRule{Type: "default", DefaultOptions: tc.fields})
-			if err := ValidateNativeSRS(data); err == nil || !strings.Contains(err.Error(), tc.reason) {
+			if _, err := ValidateNativeSRS(data); err == nil || !strings.Contains(err.Error(), tc.reason) {
 				t.Fatalf("expected %q rejection, got %v", tc.reason, err)
 			}
 		})
@@ -172,10 +172,10 @@ func TestValidateNativeSRSRegexBudgetAcrossRules(t *testing.T) {
 	rules := slices.Repeat([]option.HeadlessRule{{Type: "default", DefaultOptions: option.DefaultHeadlessRule{
 		DomainRegex: []string{`(?:abcdefghijklmnopqrstuvwxyz){64}`},
 	}}}, 5)
-	if err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules[:4]...)); err != nil {
+	if _, err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules[:4]...)); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules...)); err == nil || !strings.Contains(err.Error(), "total regular expression program limit") {
+	if _, err := ValidateNativeSRS(writeNativeSRSTestRules(t, rules...)); err == nil || !strings.Contains(err.Error(), "total regular expression program limit") {
 		t.Fatalf("expected aggregate program rejection, got %v", err)
 	}
 }

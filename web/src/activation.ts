@@ -203,6 +203,11 @@ export function ruleActive(group: Group): number {
   return reactiveEntryActivation(group)?.active.value ?? countActiveEntries(group, disabledEntryKeys(group))
 }
 
+// An SRS-only group has no editable rule count to display.
+export function showGroupRuleCount(group: Group): boolean {
+  return !group.native_rule_sets?.length || ruleTotal(group) > 0
+}
+
 function countActiveEntries(group: Group, off: ReadonlySet<string>): number {
   if (!off.size) return group.entries.length
   let count = 0

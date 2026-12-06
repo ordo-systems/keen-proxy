@@ -40,7 +40,8 @@ func (d *Daemon) StageNativeSRS(ctx context.Context, data []byte) (string, error
 }
 
 func (d *Daemon) stageNativeSRS(ctx context.Context, data []byte) (string, error) {
-	if err := resourceexchange.ValidateNativeSRS(data); err != nil {
+	count, err := resourceexchange.ValidateNativeSRS(data)
+	if err != nil {
 		return "", NativeSRSDiagnostic(err.Error())
 	}
 	if err := ctx.Err(); err != nil {
@@ -61,6 +62,7 @@ func (d *Daemon) stageNativeSRS(ctx context.Context, data []byte) (string, error
 		if err := os.Chtimes(path, now, now); err != nil {
 			return "", errors.New("cannot retain staged native SRS file")
 		}
+		d.rememberNativeSRSRuleCountLocked(digest, count)
 		return digest, nil
 	}
 	dir := filepath.Dir(path)
@@ -77,6 +79,7 @@ func (d *Daemon) stageNativeSRS(ctx context.Context, data []byte) (string, error
 	if err := putNativeSRS(path, data); err != nil {
 		return "", errors.New("cannot store native SRS file")
 	}
+	d.rememberNativeSRSRuleCountLocked(digest, count)
 	return digest, nil
 }
 
@@ -137,11 +140,59 @@ func putNativeSRS(path string, data []byte) error {
 	return errors.Join(root.Sync(), root.Close())
 }
 
+func (d *Daemon) rememberNativeSRSRuleCountLocked(digest string, count int) {
+	d.setNativeSRSRuleCountLocked(digest, count)
+	d.pruneNativeSRSRuleCountsLocked(nil, digest)
+}
+
+func (d *Daemon) setNativeSRSRuleCountLocked(digest string, count int) {
+	if d.nativeSRSRuleCounts == nil {
+		d.nativeSRSRuleCounts = make(map[string]int)
+	}
+	d.nativeSRSRuleCounts[digest] = count
+}
+
+// Bound metadata for uploads never applied; preserve the current and candidate
+// snapshots so a failed Apply cannot make an active count disappear.
+func (d *Daemon) pruneNativeSRSRuleCountsLocked(candidate *model.Config, staged string) {
+	if len(d.nativeSRSRuleCounts) <= 2*model.MaxNativeRuleSets {
+		return
+	}
+	keep := make(map[string]int)
+	for _, cfg := range [2]*model.Config{d.cfg, candidate} {
+		if cfg != nil {
+			for _, source := range cfg.NativeRuleSets {
+				if count := d.nativeSRSRuleCounts[source.Digest]; count != 0 {
+					keep[source.Digest] = count
+				}
+			}
+		}
+	}
+	if count := d.nativeSRSRuleCounts[staged]; count != 0 {
+		keep[staged] = count
+	}
+	d.nativeSRSRuleCounts = keep
+}
+
 func (d *Daemon) checkNativeSRS(cfg *model.Config) error {
+	if len(cfg.NativeRuleSets) == 0 {
+		return nil
+	}
+	defer d.pruneNativeSRSRuleCountsLocked(cfg, "")
 	for _, source := range cfg.NativeRuleSets {
 		file, err := d.OpenNativeSRS(source.Digest)
 		if err != nil {
 			return fmt.Errorf("native SRS %q: %w", source.ID, err)
+		}
+		if d.nativeSRSRuleCounts[source.Digest] == 0 {
+			// Applied blobs can predate this process or have been evicted while
+			// staged. Count once after integrity checking, not on status polls.
+			data, err := io.ReadAll(io.LimitReader(file, resourceexchange.MaxNativeSRSBytes+1))
+			if err == nil {
+				if count, err := resourceexchange.NativeSRSRuleCount(data); err == nil {
+					d.setNativeSRSRuleCountLocked(source.Digest, count)
+				}
+			}
 		}
 		file.Close()
 	}

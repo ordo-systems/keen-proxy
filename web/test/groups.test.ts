@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { groupKey, changeGroupTargets, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/groups.ts'
-import { ruleActive, ruleTotal } from '../src/activation.ts'
+import { ruleActive, ruleTotal, showGroupRuleCount } from '../src/activation.ts'
 import type { Group } from '../src/types.ts'
 test('selection follows identity after deletion, including hidden and disabled groups', () => {
   const first: Group = { name: 'first', target: 'old', entries: [] }
@@ -130,4 +130,12 @@ test('UDP port tokens use ASCII decimal bounds and reserve both endpoints as wel
     '3 478', '0x10', '3478,3479', '3478-3479-3480', '50000\u201350100', '\uff13\uff14\uff17\uff18', '\ufeff3478']) {
     assert.equal(validUdpPort(raw), false, JSON.stringify(raw))
   }
+})
+
+test('only groups with SRS attachments and no editable rules omit the editable rule count', () => {
+  const empty: Group = { name: 'empty', target: 'direct', entries: [] }
+  const srs = { ...empty, native_rule_sets: ['list-1'] }
+  assert.equal(showGroupRuleCount(empty), true)
+  assert.equal(showGroupRuleCount(srs), false)
+  assert.equal(showGroupRuleCount({ ...srs, entries: ['example.com'], disabled: true }), true)
 })

@@ -364,6 +364,7 @@ func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, re
 	neighbors, _ := devices.ReadARP(arpPath, topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
 	out, err := compile.Compile(compile.Input{
 		Config: cfg, Neighbors: neighbors, RuleSetDir: ruleSetDir,
+		NativeRuleSetDir:  model.NativeRuleSetDir(configPath),
 		ProtectedPrefixes: topology.ProtectedPrefixes, IngressInterfaces: topology.Ingress.Interfaces,
 	})
 	switch {

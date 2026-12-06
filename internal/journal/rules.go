@@ -4,6 +4,7 @@ import (
 	"iter"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -45,6 +46,9 @@ func DescribeRule(cfg *model.Config, rule string) string {
 	for _, m := range reRuleSet.FindAllStringSubmatch(rule, -1) {
 		tags := list(m[2])
 		invert := m[1] != ""
+		if len(tags) == 0 {
+			continue
+		}
 		switch t := tags[0]; {
 		case t == tagClientOff:
 			who = "device excluded"
@@ -69,6 +73,8 @@ func DescribeRule(cfg *model.Config, rule string) string {
 					}
 				}
 			}
+		case strings.HasPrefix(t, compile.NativeRuleSetTagPrefix):
+			what = nativeSRSGroup(cfg, profile, tags)
 		case strings.HasPrefix(t, tagGeoIP), strings.HasPrefix(t, tagGeoCat):
 			what = countryGroup(cfg, profile, tags, invert)
 		}
@@ -97,6 +103,44 @@ func groupByIndex(cfg *model.Config, tag string) string {
 		return "group " + tag
 	}
 	return "group «" + cfg.Groups[i].Name + "»"
+}
+
+// Native assets are shared by content, so consider the complete tag list and
+// the same profile that was eligible to choose the route.
+func nativeSRSGroup(cfg *model.Config, profile *model.NDMSProfile, tags []string) string {
+	if cfg != nil {
+		for _, g := range cfg.Groups {
+			if g.Disabled || g.IsGeo() || g.Target == model.TargetBlock ||
+				profile != nil && !g.MatchesNDMSProfile(*profile) {
+				continue
+			}
+			n := 0
+			for _, id := range g.NativeRuleSets {
+				for _, source := range cfg.NativeRuleSets {
+					if source.ID != id {
+						continue
+					}
+					tag := compile.NativeRuleSetTagPrefix + source.Digest
+					if slices.Contains(tags[:n], tag) {
+						break
+					}
+					if n == len(tags) || tags[n] != tag {
+						n = -1
+					} else {
+						n++
+					}
+					break
+				}
+				if n < 0 {
+					break
+				}
+			}
+			if n == len(tags) {
+				return "native SRS: group «" + g.Name + "»"
+			}
+		}
+	}
+	return "native SRS rule set"
 }
 
 // countryGroup labels country and category tags and inversion, using a

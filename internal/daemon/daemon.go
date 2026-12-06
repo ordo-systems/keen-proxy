@@ -93,11 +93,16 @@ type Daemon struct {
 	// startupBlocked is protected by mu and closed on first successful activation.
 	startupBlocked             chan struct{}
 	startupScopeCleanupPending bool // delay initial readiness until residual scope rules are gone
+	startupNativeSRSRecovery   bool // the saved plan needs missing or damaged native SRS bytes
 
 	mu     sync.Mutex // serializes apply and protects runtime state below, except atomic live
 	runCtx context.Context
 	closed bool
 	cfg    *model.Config
+	// Serialize native SRS downloads/validation separately from Apply.
+	nativeSRSWork  sync.Mutex
+	nativeSRSState map[string]NativeSRSStatus // protected by mu
+	nativeSRSDir   string                     // stable for the configuration's lifetime, even during persistence retries
 	// Revisions for config snapshots and staged feed updates are unique across
 	// the daemon lifetime and must not repeat on restart.
 	revisionEpoch string
@@ -215,11 +220,16 @@ func New(opt Options) *Daemon {
 	if opt.Journals == nil {
 		opt.Journals = journal.NewSet("")
 	}
+	nativeSRSDir := model.NativeRuleSetDir(opt.ConfigPath)
+	if opt.ConfigPath == "" {
+		nativeSRSDir = filepath.Join(opt.RuleSetDir, "native")
+	}
 	d := &Daemon{
 		domains: domaincache.New(time.Now), domainSlots: make(chan struct{}, 4), domainWake: make(chan struct{}, 1), domainUrgent: make(chan struct{}, 1), opt: opt, log: opt.Log, stats: stats.NewTracker(), journals: opt.Journals,
 		active: map[string]string{}, health: map[string]*health{}, allDown: map[string]bool{},
 		subs: map[string]*subState{}, subWake: make(chan struct{}, 1),
 		revisionEpoch: rand.Text(),
+		nativeSRSDir:  nativeSRSDir,
 	}
 	d.confirmManagedConfig = configstore.ConfirmManaged
 	d.saveConfig = configstore.Save
@@ -290,6 +300,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		go d.runSubscriptions(ctx)
 		go d.runDomains(ctx)
 		go d.runFilterUpdates(ctx)
+		go d.runNativeSRSUpdates(ctx)
 		go d.runDeviceNames(ctx)
 	}
 	<-watchDone
@@ -394,6 +405,12 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		}
 	}
 	timing.end("LAN topology and neighbors", phase, topologyErr == nil)
+	if blocked == nil {
+		if err := d.checkNativeSRS(cfg); err != nil {
+			blocked = atConfigStage(err, "native SRS recovery")
+			d.startupNativeSRSRecovery = true
+		}
+	}
 	if blocked == nil && d.opt.NativeOpenWrt && cfg.Intercept.Mode == model.InterceptRedirect {
 		// A previous scoped process used TPROXY. Remove stale entry jumps
 		// before publishing REDIRECT, which would not overwrite mangle.
@@ -445,6 +462,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		}
 		return d.startupBlocked, nil
 	}
+	d.syncNativeSRSLocked(cfg)
 	d.live.Store(cfg)
 	d.dnsAdmission.Resume()
 	d.log.Info("keenProxy started", "mode", cfg.Intercept.Mode, "sources", d.plan.SourceCount(), "dns", d.dns.Addr(), "startup_elapsed_ms", time.Since(started).Milliseconds())

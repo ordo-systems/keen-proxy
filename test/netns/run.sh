@@ -114,9 +114,12 @@ networks:
   - {name: LAN, cidr: 192.168.77.0/24, mode: split}
 YAML
 
-$KEENPROXY -config /tmp/config.yaml -rule-sets /tmp/rule-sets -watch 1s \
-	-iptables /usr/sbin/iptables -iptables-restore /usr/sbin/iptables-restore >/tmp/keenproxy.log 2>&1 &
-KPID=$!
+start_main() {
+	$KEENPROXY -config /tmp/config.yaml -rule-sets /tmp/rule-sets -watch 1s \
+		-iptables /usr/sbin/iptables -iptables-restore /usr/sbin/iptables-restore >>/tmp/keenproxy.log 2>&1 &
+	KPID=$!
+}
+start_main
 for i in $(seq 1 50); do
 	iptables -t nat -C PREROUTING -j KEENPROXY_TCP 2>/dev/null && break
 	kill -0 $KPID 2>/dev/null || { cat /tmp/keenproxy.log; fail "keenProxy exited"; }
@@ -534,6 +537,129 @@ ip netns exec client curl -fsS -m 3 http://198.51.100.3/ >/dev/null || fail "all
 apply_snapshot <"$ACTIVATION_TMP/baseline.json" || fail "rule activation restore"
 route_is main "group «With fallback»"
 ok "activation rules: off domain/IP and group release DNS/traffic; parent preserves child state; all-off country inversion stays inactive"
+
+# --- Native SRS uses the same Apply and Previous flow as the panel.
+native_srs_http() { # phase, host, expected WAN peer
+	uri="/?native-srs=$1-$2"
+	ip netns exec client curl -fsS -m 3 --noproxy '*' -H "Host: $2" "http://198.51.100.3$uri" >/dev/null ||
+		fail "SRS $1: $2 is unavailable"
+	got=$(awk -v uri="$uri" '$7 == uri { print $1; exit }' /tmp/http.log)
+	[ "$got" = "$3" ] || fail "SRS $1: $2 reached WAN from '$got', want $3"
+}
+srs_match=job42.native-srs.test
+srs_manual=job17.native-srs.test
+srs_other=jobx.native-srs.test
+native_srs_http baseline "$srs_match" 198.51.100.1
+native_stage=$(
+	python3 - <<'PY' | curl -fsS -m 10 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/octet-stream' \
+		--data-binary @- http://127.0.0.1:8086/api/native-rule-sets/stage
+import sys, zlib
+
+# Pinned sing-box common/srs/binary.go: one default rule, one domain_regex
+# item (4), a short length-prefixed pattern, then final (255), not inverted.
+pattern = rb"^job[0-9]+\.native-srs\.test$"
+sys.stdout.buffer.write(b"SRS\x01" + zlib.compress(bytes([1, 0, 4, 1, len(pattern)]) + pattern + b"\xff\x00"))
+PY
+) || fail "stage native SRS"
+native_srs_http staged "$srs_match" 198.51.100.1
+python3 - "$ACTIVATION_TMP/baseline.json" "$native_stage" "$srs_manual" >"$ACTIVATION_TMP/native.json" <<'PY'
+import json, sys
+
+with open(sys.argv[1]) as f:
+    config = json.load(f)
+config["native_rule_sets"] = [{
+    "id": "test-regex", "name": "Native fixture", "digest": json.loads(sys.argv[2])["digest"],
+    "url": "https://example.test/fixture.srs",
+}]
+config["groups"][:0] = [
+    {"name": "SRS fixture", "target": "ss", "native_rule_sets": ["test-regex"]},
+    {"name": "Manual SRS override", "target": "direct", "entries": [sys.argv[3]]},
+]
+print(json.dumps(config))
+PY
+apply_snapshot <"$ACTIVATION_TMP/native.json" || fail "native SRS Apply"
+native_srs_http applied "$srs_match" 198.51.100.2
+native_srs_http applied "$srs_other" 198.51.100.1
+native_srs_http applied "$srs_manual" 198.51.100.1
+api_get 'journal/routes?limit=20' | python3 -c '
+import json, sys
+entries = json.load(sys.stdin)["entries"]
+for host, outbound, group in (
+    (sys.argv[1], "ss", "native SRS: group \u00abSRS fixture\u00bb"),
+    (sys.argv[2], "direct", "group \u00abManual SRS override\u00bb"),
+):
+    entry = next((e for e in entries if e["host"] == host), None)
+    assert entry and entry["outbound"] == outbound and entry["rule"].endswith(group), entry
+' "$srs_match" "$srs_manual" || fail "native SRS routing journal"
+ok "staged SRS is inert; Apply routes only the regex match through Shadowsocks; the later manual entry wins"
+
+# Lose all derived rules as on reboot with volatile OpenWrt /var, and
+# allow only fixture IPv4 egress. The durable SRS bytes must still load.
+kill -TERM "$KPID"
+wait "$KPID"
+rm -rf /tmp/rule-sets
+iptables -N NATIVE_SRS_OFFLINE
+iptables -A NATIVE_SRS_OFFLINE -o lo -j RETURN
+iptables -A NATIVE_SRS_OFFLINE -d 192.168.77.0/24 -j RETURN
+iptables -A NATIVE_SRS_OFFLINE -d 198.51.100.0/24 -j RETURN
+iptables -A NATIVE_SRS_OFFLINE -j REJECT
+iptables -I OUTPUT -j NATIVE_SRS_OFFLINE
+start_main
+waitfor '/api/status' '"firewall":true' 10 || fail "restart with applied native SRS"
+native_srs_http restarted "$srs_match" 198.51.100.2
+srs_digest=$(printf '%s\n' "$native_stage" | python3 -c 'import json,sys; print(json.load(sys.stdin)["digest"])')
+api_get native-rule-sets | python3 -c '
+import json, sys
+status, = json.load(sys.stdin)
+assert not status.get("recovery_required") and status["active_digest"] == sys.argv[1] and status["active_at"] > 0, status
+' "$srs_digest" || fail "healthy SRS restart reported unavailable"
+
+# A missing applied file keeps management up without claiming a live plan.
+kill -TERM "$KPID"
+wait "$KPID"
+mv "/tmp/config.yaml.native-srs/$srs_digest.srs" "$ACTIVATION_TMP/native-backup.srs"
+start_main
+waitfor '/api/native-rule-sets' '"recovery_required":true' 10 || fail "report missing native SRS at startup"
+api_get native-rule-sets | python3 -c '
+import json, sys
+status, = json.load(sys.stdin)
+assert status["recovery_required"] and not status.get("active_digest"), status
+' || fail "missing native SRS was reported active"
+waitfor '/api/status' '"firewall":false' 10 || fail "management-only startup with missing SRS"
+api_get config >"$ACTIVATION_TMP/native-recovery.json"
+refresh_status=$(curl -sS -m 5 -X POST -H "Authorization: Bearer $TOKEN" \
+	-o /dev/null -w '%{http_code}' http://127.0.0.1:8086/api/native-rule-sets/test-regex/refresh) || fail "read SRS refresh response"
+[ "$refresh_status" = "409" ] || fail "native SRS refresh must reject recovery state, got HTTP $refresh_status"
+api_get config | cmp -s "$ACTIVATION_TMP/native-recovery.json" - || fail "refresh changed recovery configuration"
+restaged=$(curl -fsS -m 10 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/octet-stream' \
+	--data-binary @"$ACTIVATION_TMP/native-backup.srs" http://127.0.0.1:8086/api/native-rule-sets/stage) || fail "stage exact SRS backup"
+[ "$restaged" = "$native_stage" ] || fail "restore digest changed"
+waitfor '/api/status' '"firewall":false' 2 || fail "SRS restore must wait for Apply"
+api_get config | apply_snapshot || fail "reapply saved policy after restoring SRS"
+waitfor '/api/status' '"firewall":true' 10 || fail "reapply restored SRS with management reachable"
+api_get native-rule-sets | python3 -c '
+import json, sys
+status, = json.load(sys.stdin)
+assert not status.get("recovery_required") and status["active_digest"] == sys.argv[1], status
+' "$srs_digest" || fail "SRS recovery did not clear"
+native_srs_http recovered "$srs_match" 198.51.100.2
+ok "missing SRS at startup keeps management available; exact file restore and ordinary Apply recover routing"
+iptables -D OUTPUT -j NATIVE_SRS_OFFLINE
+iptables -F NATIVE_SRS_OFFLINE
+iptables -X NATIVE_SRS_OFFLINE
+
+apply_snapshot <"$ACTIVATION_TMP/baseline.json" || fail "remove native SRS"
+native_srs_http removed "$srs_match" 198.51.100.1
+api_get config/previous >"$ACTIVATION_TMP/native-previous.json"
+native_srs_http previous-preview "$srs_match" 198.51.100.1
+apply_snapshot <"$ACTIVATION_TMP/native-previous.json" || fail "restore Previous with native SRS"
+native_srs_http previous-applied "$srs_match" 198.51.100.2
+native_srs_http previous-applied "$srs_other" 198.51.100.1
+apply_snapshot <"$ACTIVATION_TMP/baseline.json" || fail "restore baseline after native SRS"
+native_srs_http restored "$srs_match" 198.51.100.1
+native_srs_http restored "$srs_other" 198.51.100.1
+ok "native SRS survives restart and Previous Apply without re-upload; removing it restores baseline routing"
+
 activation_cleanup
 ACTIVATION_TMP=""
 trap - 0 1 2 15

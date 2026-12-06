@@ -69,6 +69,10 @@ function accept() {
 <template>
  <NAlert type="warning">{{t('features.yamlSecrets')}}</NAlert><p>{{t('features.yamlHint')}}</p>
  <div class="actions"><a :href="api.configExportURL()" download="keenproxy-backup.yaml">{{t('features.exportYAML')}}</a><a :href="api.configExportURL(true)" download="keenproxy-support-redacted.yaml">{{t('features.exportSupport')}}</a><NButton :disabled="loading" @click="previous">{{t('features.previous')}}</NButton><NButton @click="file?.click()">{{t('features.importFile')}}</NButton><input ref="file" type="file" accept=".yaml,.yml" style="display:none" @change="read"/></div>
+ <p v-if="store.applied.value?.native_rule_sets?.length || store.state.config?.native_rule_sets?.length || preview?.native_rule_sets?.length">
+   {{ t('nativeSRS.backupNote') }}
+   <RouterLink :to="{ name: 'groups' }">{{ t('nav.whitelist') }}</RouterLink>
+ </p>
  <p v-if="selected">{{ selected.name }} <NButton size="tiny" @click="edit('')">{{ t('common.cancel') }}</NButton></p>
  <NInput :value="text" type="textarea" :placeholder="t('features.pasteYAML')" :rows="5" @update:value="edit"/>
  <div class="actions"><NButton :disabled="loading || (!selected && !text.trim())" @click="validate">{{t('features.validate')}}</NButton><NButton v-if="preview" type="primary" :disabled="store.state.applying" @click="accept">{{t('features.toDraft')}}</NButton></div>

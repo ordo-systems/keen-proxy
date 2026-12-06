@@ -22,6 +22,7 @@ import type { Group, DomainStatus, GeoBuiltin } from '../types'
 import { countries, flag } from '../countries'
 import { categoryOptions, hasCategoryDatabase } from '../geoip'
 import DomainEntries from '../components/DomainEntries.vue'
+import NativeRuleSetsPanel from '../components/NativeRuleSetsPanel.vue'
 import ResourceExchangePanel from '../components/ResourceExchangePanel.vue'
 import SelectorEntries from '../components/SelectorEntries.vue'
 import GroupPriority from '../components/GroupPriority.vue'
@@ -155,10 +156,12 @@ const newTarget = ref<string | null>(null)
 const selectedGroups = computed(() =>
   groups.value.filter((g) => selected.value.has(groupKey(g))),
 )
-const bulkTargets = computed(() => selectableTargets().filter(({ value }) =>
-  selectedGroups.value.every(group => groupAllowsTarget(group, value)),
-))
-const canSaveBulk = computed(() => bulkTargets.value.some(({ value }) => value === newTarget.value))
+const bulkTargets = computed(() =>
+  selectableTargets(undefined, !selectedGroups.value.some(group => group.native_rule_sets?.length))
+    .filter(({ value, disabled }) => disabled || selectedGroups.value.every(group => groupAllowsTarget(group, value))),
+)
+const allowedBulkTargets = computed(() => bulkTargets.value.filter(choice => !choice.disabled).map(choice => choice.value))
+const canSaveBulk = computed(() => newTarget.value !== null && allowedBulkTargets.value.includes(newTarget.value))
 watch(canSaveBulk, canSave => {
   if (!canSave) newTarget.value = null
 })
@@ -196,7 +199,7 @@ function saveBulk() {
     groups.value,
     selected.value,
     newTarget.value,
-    bulkTargets.value.map((choice) => choice.value),
+    allowedBulkTargets.value,
   )
   selected.value = new Set()
   newTarget.value = null
@@ -256,11 +259,11 @@ const udpTargetOptions = computed(() =>
   selectableTargets(udpGroup.value?.target).filter(({ value }) => value !== 'block'),
 )
 
-function editUdpGroup(group?: Group) {
+function editUdpGroup(group?: Group & { udp_ports: [string, ...string[]] }) {
   udpGroup.value = group
   udpName.value = group?.name ?? t('groups.udpNew')
   udpTarget.value = group?.target ?? (udpTargetOptions.value.some(choice => choice.value === tab.value) ? tab.value : 'direct')
-  udpText.value = group?.udp_ports?.map(port => port.replace(/\p{White_Space}+/gu, '')).join('\n') ?? ''
+  udpText.value = group?.udp_ports.map(port => port.replace(/\p{White_Space}+/gu, '')).join('\n') ?? ''
   udpSubmitted.value = false
   udpEditor.value = true
 }
@@ -371,6 +374,7 @@ const nameCell = (g: Group) =>
         : null,
       g.disabled ? h('span', { class: 'pill dim' }, t('groups.groupOff')) : null,
       geoInactive(g) ? h('span', { class: 'pill dim' }, t('groups.inactive')) : null,
+      g.native_rule_sets?.length ? h('span', { class: 'pill dim' }, t('nativeSRS.groupCount', { n: g.native_rule_sets.length })) : null,
     ]),
   ])
 const targetCell = (g: Group) =>
@@ -380,7 +384,8 @@ const targetCell = (g: Group) =>
     size: 'small',
     'onUpdate:value': (v: string) => (g.target = v),
   })
-const groupTargetOptions = (g: Group) => selectableTargets(g.target).filter(({ value }) => groupAllowsTarget(g, value))
+const groupTargetOptions = (g: Group) => selectableTargets(g.target, !g.native_rule_sets?.length)
+  .filter(({ value, disabled }) => disabled || groupAllowsTarget(g, value))
 const removeCell = (g: Group) =>
   h(
     NButton,
@@ -594,7 +599,9 @@ const udpColumns = computed(() => explicitColumns(true))
       </div>
     </div>
 
-    <ResourceExchangePanel kind="groups" />
+    <ResourceExchangePanel kind="groups">
+      <template #actions><NativeRuleSetsPanel :demo="domainStatus?.demo" /></template>
+    </ResourceExchangePanel>
 
     <NModal v-model:show="udpEditor" preset="card" class="udp-editor"
       :title="t(udpGroup ? 'groups.udpEdit' : 'groups.udpAdd')" :aria-label="t(udpGroup ? 'groups.udpEdit' : 'groups.udpAdd')">
@@ -631,6 +638,7 @@ const udpColumns = computed(() => explicitColumns(true))
 
     <p v-if="domainStatus?.demo" class="demo-note muted">
       {{ t('domains.demo') }}
+      {{ t('nativeSRS.unavailable') }}
     </p>
     <NAlert
       v-if="domainError || domainStatus?.error"
@@ -780,7 +788,10 @@ const udpColumns = computed(() => explicitColumns(true))
                       : [...expanded, key]
                   "
                   >{{ g.name }}</NButton
-                ><small class="muted">{{ t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) }) }} · {{ targetLabel(g.target) }}</small>
+                ><small class="muted">
+                  {{ t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) }) }} · {{ targetLabel(g.target) }}
+                  <template v-if="g.native_rule_sets?.length"> · {{ t('nativeSRS.groupCount', { n: g.native_rule_sets.length }) }}</template>
+                </small>
               </div>
               <RouterLink v-if="scopeBadge(g)" class="pill dim mobile-scope-link" :to="scopeSettings">
                 {{ scopeBadge(g) }}

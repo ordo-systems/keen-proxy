@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -166,6 +167,22 @@ func TestDescribeNDMSProfileRule(t *testing.T) {
 		if got := DescribeRule(cfg, raw); got != want {
 			t.Errorf("%q: got %q; want %q", raw, got, want)
 		}
+	}
+}
+
+func TestDescribeNativeSRSRule(t *testing.T) {
+	digest := strings.Repeat("a", 64)
+	cfg := &model.Config{
+		NDMSProfiles:   []model.NDMSProfile{{ID: "region"}},
+		NativeRuleSets: []model.NativeRuleSet{{ID: "feed", Digest: digest}},
+		Groups: []model.Group{
+			{Name: "Unassigned", NativeRuleSets: []string{"feed"}},
+			{Name: "Assigned", NativeRuleSets: []string{"feed"}, NDMSProfiles: []string{"region"}},
+		},
+	}
+	rule := "rule_set=clients-profile-0 && rule_set=" + compile.NativeRuleSetTagPrefix + digest
+	if got, want := DescribeRule(cfg, rule), "device: native SRS: group «Assigned»"; got != want {
+		t.Fatalf("route description = %q, want %q", got, want)
 	}
 }
 

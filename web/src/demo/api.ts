@@ -5,11 +5,13 @@ import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
 import { createDemoUpdates, demoRevision } from './updates.ts'
 import type { Config, Connection, Device, JournalKind, LinkPreview, NdmsPolicyStatus, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
 import type { FeatureStatus, KernelFeature, KernelModuleDiagnostics, RouterInterface } from '../types'
+import type { NativeRuleSetStatus } from '../types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from '../resourceExchange'
 
 const demo = createDemo()
 const updates = createDemoUpdates()
 const resourceFileUnavailable = 'Resource file conversion requires the Go backend.'
+const nativeRuleSetsUnavailable = 'Native SRS rule sets require a router.'
 
 // Synthetic NDMS catalog. The NAS and printer are discovered-only devices in
 // distinct profiles, so both can show the overlay taking effect after Apply.
@@ -110,6 +112,11 @@ export const api = {
   resourceExchangeAvailable: false,
   previewResources: async (_format: ResourceFormat, _file: Blob): Promise<ResourcePreview> => { throw new Error(resourceFileUnavailable) },
   exportResources: async (_format: ResourceFormat, _list: ResourceList): Promise<ResourceExport> => { throw new Error(resourceFileUnavailable) },
+  nativeRuleSetsAvailable: false,
+  stageNativeRuleSet: async (_source: Blob | { url: string }, _oneShotToken?: string): Promise<{ digest: string }> => { throw new Error(nativeRuleSetsUnavailable) },
+  nativeRuleSetStatuses: async (): Promise<NativeRuleSetStatus[]> => [],
+  refreshNativeRuleSet: async (_id: string, _oneShotToken?: string): Promise<void> => { throw new Error(nativeRuleSetsUnavailable) },
+  nativeRuleSetBlob: async (_digest: string, _oneShotToken?: string): Promise<Blob> => { throw new Error(nativeRuleSetsUnavailable) },
   refreshFilters: async () => ({ demo: true }),
   checkDNS: async (config: Config, _oneShotToken?: string) => {
     const route = demo.checkDNS(config)

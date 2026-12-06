@@ -36,8 +36,11 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 			{ID: "PRIVATE-unknown", Type: "PRIVATE-unknown-type", Endpoint: map[string]any{"type": "PRIVATE-raw-type"}},
 		},
 		Groups: []model.Group{
-			{Name: "PRIVATE-group", Target: "PRIVATE-main", Entries: []string{"*.Private-store.example. # PRIVATE-comment", "203.0.113.12", "203.0.113.0/24", "PRIVATE-invalid-entry"}, Preset: &model.Preset{ID: "PRIVATE-preset", Version: "PRIVATE-revision", Base: []string{"PRIVATE-base"}, AutoUpdate: true}},
+			{Name: "PRIVATE-group", Target: "PRIVATE-main", Entries: []string{"*.Private-store.example. # PRIVATE-comment", "203.0.113.12", "203.0.113.0/24", "PRIVATE-invalid-entry"}, Preset: &model.Preset{ID: "PRIVATE-preset", Version: "PRIVATE-revision", Base: []string{"PRIVATE-base"}, AutoUpdate: true}, NativeRuleSets: []string{"PRIVATE-remote"}},
 			{Name: "PRIVATE-geo-group", Target: model.TargetBlock, Countries: []string{"US"}, Categories: []string{"PRIVATE-category"}, Except: true},
+		},
+		NativeRuleSets: []model.NativeRuleSet{
+			{ID: "PRIVATE-remote", Name: "PRIVATE-resource", Digest: strings.Repeat("a", 64), URL: "https://PRIVATE-source.example/rules.srs?secret=PRIVATE-token"},
 		},
 		Networks: []model.Network{
 			{Name: "PRIVATE-network", CIDR: "192.0.2.0/24", Mode: model.ModeFull, Target: "PRIVATE-spare"},
@@ -73,6 +76,8 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 			return "ip-address"
 		case "group:PRIVATE-group":
 			return "group-store"
+		case "native-rule-set:PRIVATE-remote":
+			return "asset-one"
 		case "network:PRIVATE-network":
 			return "network-one"
 		case "client:02:00:00:00:00:01":
@@ -86,7 +91,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 		t.Fatal(err)
 	}
 	output := string(raw)
-	for _, private := range []string{"PRIVATE", "private-store.example", "192.0.2.", "198.51.100.", "203.0.113.", "02:00:00:00:00:"} {
+	for _, private := range []string{"PRIVATE", "private-store.example", "192.0.2.", "198.51.100.", "203.0.113.", "02:00:00:00:00:", strings.Repeat("a", 64)} {
 		if strings.Contains(output, private) {
 			t.Errorf("projection exposed private value %q: %s", private, output)
 		}
@@ -102,6 +107,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 		`"fallback":"direct"`, `"target":"block"`, `"protocol":"vless"`, `"protocol":"trojan"`,
 		`"type":"amneziawg"`, `"protocol":"amneziawg"`, `"protocol":"trusttunnel"`,
 		`"id":"group-store"`, `"host":"host-store"`, `"ip":"ip-address"`, `"id":"network-one"`, `"id":"client-one"`,
+		`"native_rule_sets":[{"id":"asset-one","kind":"https"}]`, `"native_rule_sets":["asset-one"]`,
 		`"auto_update":true`, `"except":true`, `"interval":20`,
 	} {
 		if !strings.Contains(output, want) {

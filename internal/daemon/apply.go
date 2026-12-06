@@ -65,7 +65,7 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		return err
 	}
 	// Compile first so protocol errors do not disturb the running configuration.
-	plan, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir})
+	plan, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir, NativeRuleSetDir: d.nativeSRSDir})
 	if err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(atConfigStage(err, "compile configuration"))+from)
 		return err
@@ -121,6 +121,10 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		cfg = &candidate
 	}
 	by, from := applyActor(ctx)
+	if err := d.checkNativeSRS(cfg); err != nil {
+		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		return atConfigStage(err, "native SRS preflight")
+	}
 	if err := d.openWrtScopePreflight(ctx, cfg); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
 		return err
@@ -238,12 +242,14 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	}
 	cfg.Revision = d.nextRevisionLocked()
 	d.syncSubscriptionSourcesLocked(prev, cfg)
+	d.syncNativeSRSLocked(cfg)
 	d.trackRemovedConnectionsLocked(prev, cfg)
 	d.live.Store(cfg)
 	d.dnsAdmission.Resume()
 	d.recoveryConfigStale = false // The saved root and the retained configuration agree again.
 	if activation != nil {
 		d.startupBlocked = nil
+		d.startupNativeSRSRecovery = false
 		close(activation)
 	}
 	geoChanged := geoDownloadChanged(prev, cfg)

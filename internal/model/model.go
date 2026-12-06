@@ -72,6 +72,8 @@ type Config struct {
 
 	LocalPresets []LocalPreset `yaml:"local_presets,omitempty" json:"local_presets,omitempty"`
 
+	NativeRuleSets []NativeRuleSet `yaml:"native_rule_sets,omitempty" json:"native_rule_sets,omitempty"`
+
 	// Revision is an opaque runtime token, never persisted. A PUT may omit
 	// it for an unconditional write; panel drafts carry the token from GET.
 	Revision string `yaml:"-" json:"revision,omitempty"`
@@ -455,9 +457,9 @@ func (c *Config) NDMSProfileParticipates(p NDMSProfile) bool {
 	})
 }
 
-// Group routes either domain/address entries or IP-database selectors to one
-// target. Countries come from country databases and Categories from category
-// databases (labels such as RU-BLOCKED); Except negates their union.
+// Group routes domain/address entries and native rule sets, or IP-database
+// selectors, to one target. Countries come from country databases and
+// Categories from category databases; Except negates their union.
 type Group struct {
 	Disabled   bool     `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	Preset     *Preset  `yaml:"preset,omitempty" json:"preset,omitempty"`
@@ -471,6 +473,9 @@ type Group struct {
 	// NDMSProfiles limits which scoped profiles use this group. It has no
 	// effect on global blocks or on ordinary client and network split routing.
 	NDMSProfiles []string `yaml:"ndms_profiles,omitempty" json:"ndms_profiles,omitempty"`
+
+	// NativeRuleSets references reusable binary sources by ID for Split routing.
+	NativeRuleSets []string `yaml:"native_rule_sets,omitempty" json:"native_rule_sets,omitempty"`
 
 	// Disabled selectors retain their configured values and preset membership.
 	// Sets are value-based, so reordering rules cannot change activation state.
@@ -632,6 +637,7 @@ func (c *Config) Validate() error {
 		add("%v", err)
 	}
 	c.validateLocalPresets(add)
+	c.validateNativeRuleSets(add)
 	c.LAN.validate(add)
 	c.boundMultiLANRules(add)
 	c.validateOpenWrtScope(add)

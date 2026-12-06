@@ -239,14 +239,15 @@ class Fixture:
         if name in [line.split()[0] for line in command(["ip", "netns", "list"]).splitlines()]:
             raise ScenarioError("owned namespace remains: " + name)
 
-    def launch(self, namespace, label, *args):
+    def launch(self, namespace, label, *args, check_health=True):
         log = open(self.directory / (label + ".log"), "w")
         self.cleanup.add(log.close)
         owned = []
         self.cleanup.add(lambda: [stop_process(process) for process in owned])
         process = subprocess.Popen(["ip", "netns", "exec", namespace, *map(str, args)], stdout=log, stderr=subprocess.STDOUT)
         owned.append(process)
-        self.processes.append((label, process))
+        if check_health:
+            self.processes.append((label, process))
         return process
 
     def healthy(self):

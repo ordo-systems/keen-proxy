@@ -4,6 +4,7 @@ import { beforeEach, test } from 'node:test'
 import 'naive-ui'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
+import { moveGroup, udpPortsFromText } from '../src/groups.ts'
 import type { Client, Config, Device, Session, Status } from '../src/types.ts'
 
 register('./local-ts-resolver.mjs', import.meta.url)
@@ -301,6 +302,40 @@ test('Apply sends one snapshot and preserves edits made before the canonical rep
   assert.equal(store.state.applying, false)
   store.discard()
   assert.deepEqual(store.state.config, canonical)
+  assert.equal(store.dirty.value, false)
+})
+
+test('UDP ports and explicit rule order travel together only through the shared Apply', async (t) => {
+  const put = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, init?: RequestInit) =>
+    Response.json(JSON.parse(String(init?.body))),
+  )
+  t.mock.method(api, 'status', async () => status('2026-11-27T09:00:00Z'))
+  const draft = store.state.config!
+  draft.intercept.mode = 'tproxy'
+  draft.groups!.push(
+    { name: 'Web', target: 'direct', entries: ['example.test'] },
+    { name: 'Voice', target: 'direct', entries: [], udp_ports: udpPortsFromText('3478\n50000-50100')! },
+  )
+  assert.equal(moveGroup(draft.groups!, draft.groups![1]!, draft.groups![0]!), true)
+  assert.equal(store.dirty.value, true)
+  assert.deepEqual(store.applied.value?.groups, [])
+  assert.equal(put.mock.callCount(), 0)
+
+  await store.apply()
+  assert.equal(put.mock.callCount(), 1)
+  const [path, init] = put.mock.calls[0]!.arguments
+  assert.equal(path, '/api/config')
+  assert.equal(init?.method, 'PUT')
+  const sent = JSON.parse(String(init?.body)) as Config
+  assert.equal(sent.intercept.mode, 'tproxy')
+  assert.deepEqual(sent.groups, [
+    { name: 'Voice', target: 'direct', entries: [], udp_ports: ['3478', '50000-50100'] },
+    { name: 'Web', target: 'direct', entries: ['example.test'] },
+  ])
+
+  store.state.config!.groups![0]!.udp_ports = ['5355']
+  store.discard()
+  assert.deepEqual(store.state.config?.groups, sent.groups)
   assert.equal(store.dirty.value, false)
 })
 

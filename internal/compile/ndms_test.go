@@ -154,6 +154,7 @@ func TestNDMSOffExcludedFromOverlappingSources(t *testing.T) {
 
 func TestNDMSScopedProfilesRouteOnlyAssignedGroups(t *testing.T) {
 	cfg, err := model.Parse([]byte(`
+intercept: {mode: tproxy}
 connections:
   - {id: first, type: link, link: "socks5://203.0.113.1:1080"}
   - {id: second, type: link, link: "socks5://203.0.113.2:1080"}
@@ -166,6 +167,7 @@ groups:
   - {name: Country, target: second, countries: [RU], ndms_profiles: [media]}
   - {name: First, target: first, entries: [example.com], ndms_profiles: ["../web"]}
   - {name: Second, target: second, entries: [video.example.com], ndms_profiles: ["../web", media]}
+  - {name: Media ports, target: second, udp_ports: ["3478", "50000-50100"], ndms_profiles: [media]}
   - {name: TLD, target: first, entries: ["*.ru"], ndms_profiles: ["../web"]}
   - {name: Global block, target: block, entries: [ads.test]}
 networks:
@@ -271,6 +273,25 @@ clients:
 			t.Fatal(err)
 		}
 	}
+	checkRoute := func(name string, md adapter.InboundContext, want string) {
+		t.Run(name, func(t *testing.T) {
+			got := opts.Route.Final
+			for _, r := range rules {
+				md.ResetRuleCache()
+				if !adapter.IsFinalAction(r.Action()) || !r.Match(&md) {
+					continue
+				}
+				got = r.Action().Type()
+				if action, ok := r.Action().(*rule.RuleActionRoute); ok {
+					got = action.Outbound
+				}
+				break
+			}
+			if got != want {
+				t.Fatalf("route = %q, want %q", got, want)
+			}
+		})
+	}
 	for _, tc := range []struct {
 		name, src, dest, host, want string
 	}{
@@ -292,27 +313,37 @@ clients:
 		{"known off bypasses network split", offIP, otherDest, "www.example.com", "direct"},
 		{"unassigned profile bypasses network split", emptyIP, otherDest, "www.example.com", "direct"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			md := adapter.InboundContext{
-				Source:      M.Socksaddr{Addr: netip.MustParseAddr(tc.src)},
-				Destination: M.Socksaddr{Addr: netip.MustParseAddr(tc.dest)},
-				Domain:      tc.host,
-			}
-			got := opts.Route.Final
-			for _, r := range rules {
-				md.ResetRuleCache()
-				if !adapter.IsFinalAction(r.Action()) || !r.Match(&md) {
-					continue
-				}
-				got = r.Action().Type()
-				if action, ok := r.Action().(*rule.RuleActionRoute); ok {
-					got = action.Outbound
-				}
-				break
-			}
-			if got != tc.want {
-				t.Fatalf("route = %q, want %q", got, tc.want)
-			}
-		})
+		checkRoute(tc.name, adapter.InboundContext{
+			Source:      M.Socksaddr{Addr: netip.MustParseAddr(tc.src)},
+			Destination: M.Socksaddr{Addr: netip.MustParseAddr(tc.dest)},
+			Domain:      tc.host,
+		}, tc.want)
+	}
+	for _, tc := range []struct {
+		name, src, dest, host, network, want string
+		port                                 uint16
+	}{
+		{"assigned profile matches UDP", mediaIP, otherDest, "", "udp", "second", 3478},
+		{"other scoped profile does not match UDP", webIP, otherDest, "", "udp", "direct", 3478},
+		{"all-groups profile matches UDP", allIP, otherDest, "", "udp", "second", 3478},
+		{"manual split matches UDP", manualIP, otherDest, "", "udp", "second", 3478},
+		{"unknown device follows network UDP rule", otherIP, otherDest, "", "udp", "second", 3478},
+		{"off client skips UDP group", offIP, otherDest, "", "udp", "direct", 3478},
+		{"adjacent port and matching source port miss", mediaIP, otherDest, "", "udp", "direct", 3477},
+		{"lower endpoint matches", mediaIP, otherDest, "", "udp", "second", 50000},
+		{"upper endpoint matches", mediaIP, otherDest, "", "udp", "second", 50100},
+		{"TCP does not match", mediaIP, otherDest, "", "tcp", "direct", 3478},
+		{"explicit domain before UDP wins", allIP, otherDest, "example.com", "udp", "first", 3478},
+		{"UDP before explicit domain wins", allIP, otherDest, "example.ru", "udp", "second", 3478},
+		{"global block still wins", mediaIP, otherDest, "ads.test", "udp", "reject", 3478},
+		{"global DNS block still wins", mediaIP, blockIP, "", "udp", "reject", 3478},
+		{"private destination still bypasses", mediaIP, "10.1.2.3", "", "udp", "direct", 3478},
+	} {
+		checkRoute(tc.name, adapter.InboundContext{
+			Source:      M.Socksaddr{Addr: netip.MustParseAddr(tc.src), Port: 3478},
+			Destination: M.Socksaddr{Addr: netip.MustParseAddr(tc.dest), Port: tc.port},
+			Domain:      tc.host,
+			Network:     tc.network,
+		}, tc.want)
 	}
 }

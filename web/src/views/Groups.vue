@@ -12,6 +12,7 @@ import {
   NTab,
   NAlert,
   NSwitch,
+  NModal,
   useDialog,
   type DataTableColumns,
 } from 'naive-ui'
@@ -26,8 +27,9 @@ import SelectorEntries from '../components/SelectorEntries.vue'
 import GroupPriority from '../components/GroupPriority.vue'
 import { api } from '../api'
 import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled } from '../activation'
-import { groupKey, changeGroupTargets } from '../groups'
+import { groupKey, changeGroupTargets, groupAllowsTarget, isUdpPortGroup, udpPortsFromText } from '../groups'
 const scopeSettings = { name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }
+const interceptionSettings = { name: 'settings', query: { section: 'network' }, hash: '#interception-settings' }
 const domainStatus = ref<DomainStatus | null>(null)
 const domainError = ref('')
 const previews = reactive(new Map<Group, DomainStatus>())
@@ -64,7 +66,7 @@ function isPreview(g: Group) {
 }
 // Resolve at most 100 names per request; merge preview batches separately from live data.
 async function refresh(g: Group, names?: string[]) {
-  if (store.scopeGroupState(g.name)) return
+  if (isUdpPortGroup(g) || store.scopeGroupState(g.name)) return
   if (g.disabled || (g.preset && isPreview(g))) {
     domainError.value = t('features.presetApplyFirst')
     return
@@ -112,6 +114,7 @@ function scopeBadge(group: Group) {
   const state = store.scopeGroupState(group.name)
   return state && t(`openwrtScope.groupBadge.${state}`)
 }
+const tproxy = computed(() => store.state.config?.intercept.mode === 'tproxy')
 
 // Filter groups by all targets, one connection, direct routing, or blocking.
 const tabs = computed(() => [
@@ -136,13 +139,15 @@ const filtered = computed(() => {
         !q ||
         g.name.toLowerCase().includes(q) ||
         g.entries.some((e) => e.toLowerCase().includes(q)) ||
+        g.udp_ports?.some((port) => port.includes(q)) ||
         (g.countries ?? []).some((c) => c.toLowerCase() === q) ||
         (g.categories ?? []).some((c) => c.toLowerCase().includes(q)),
     )
 })
-const rows = computed(() => filtered.value.filter(({ g }) => !isCountry(g)))
+const rows = computed(() => filtered.value.filter(({ g }) => !isCountry(g) && !isUdpPortGroup(g)))
+const udpRows = computed(() => filtered.value.filter(({ g }) => isUdpPortGroup(g)))
 const countryRows = computed(() =>
-  filtered.value.filter(({ g }) => isCountry(g)),
+  filtered.value.filter(({ g }) => isCountry(g) && !isUdpPortGroup(g)),
 )
 
 const selected = ref(new Set<string>())
@@ -150,6 +155,13 @@ const newTarget = ref<string | null>(null)
 const selectedGroups = computed(() =>
   groups.value.filter((g) => selected.value.has(groupKey(g))),
 )
+const bulkTargets = computed(() => selectableTargets().filter(({ value }) =>
+  selectedGroups.value.every(group => groupAllowsTarget(group, value)),
+))
+const canSaveBulk = computed(() => bulkTargets.value.some(({ value }) => value === newTarget.value))
+watch(canSaveBulk, canSave => {
+  if (!canSave) newTarget.value = null
+})
 const hiddenSelected = computed(
   () =>
     selectedGroups.value.filter((g) => !filtered.value.some((r) => r.g === g))
@@ -179,12 +191,12 @@ function selectVisible(checked: boolean) {
 }
 // Change all selected draft groups, including selections hidden by the current filter.
 function saveBulk() {
-  if (!newTarget.value || !selectedGroups.value.length) return
+  if (!newTarget.value || !selectedGroups.value.length || !canSaveBulk.value) return
   changeGroupTargets(
     groups.value,
     selected.value,
     newTarget.value,
-    selectableTargets().map((choice) => choice.value),
+    bulkTargets.value.map((choice) => choice.value),
   )
   selected.value = new Set()
   newTarget.value = null
@@ -206,7 +218,7 @@ const entryTotals = computed(() => {
   let active = 0
   for (const group of groups.value) {
     if (isGeo(group)) continue
-    total += group.entries.length
+    total += ruleTotal(group)
     active += ruleActive(group)
   }
   return { total, active }
@@ -232,6 +244,55 @@ function addGroup() {
   expanded.value = [groupKey(groups.value.at(-1)!)]
 }
 
+const udpEditor = ref(false)
+const udpGroup = ref<Group>()
+const udpName = ref('')
+const udpTarget = ref('direct')
+const udpText = ref('')
+const udpSubmitted = ref(false)
+const udpPorts = computed(() => udpPortsFromText(udpText.value))
+const udpPortError = computed(() => udpSubmitted.value && !udpPorts.value)
+const udpTargetOptions = computed(() =>
+  selectableTargets(udpGroup.value?.target).filter(({ value }) => value !== 'block'),
+)
+
+function editUdpGroup(group?: Group) {
+  udpGroup.value = group
+  udpName.value = group?.name ?? t('groups.udpNew')
+  udpTarget.value = group?.target ?? (udpTargetOptions.value.some(choice => choice.value === tab.value) ? tab.value : 'direct')
+  udpText.value = group?.udp_ports?.map(port => port.replace(/\p{White_Space}+/gu, '')).join('\n') ?? ''
+  udpSubmitted.value = false
+  udpEditor.value = true
+}
+
+function saveUdpGroup() {
+  udpSubmitted.value = true
+  const name = udpName.value.trim()
+  const ports = udpPorts.value
+  const group = udpGroup.value
+  if (!name || !ports || !udpTargetOptions.value.some(choice => choice.value === udpTarget.value) || store.groupRenameLocked.value) return
+  if (group) {
+    if (!groups.value.includes(group) || store.renameGroup(group, name) === false) return
+    group.udp_ports = ports
+    group.target = udpTarget.value
+  } else {
+    appendGroup({
+      name, target: udpTarget.value, entries: [], udp_ports: ports,
+      ...(!tproxy.value && { disabled: true }),
+    })
+  }
+  udpEditor.value = false
+}
+
+function groupSwitchLocked(group: Group) {
+  return !!group.disabled && isUdpPortGroup(group) && !tproxy.value
+}
+
+function portsSummary(group: Group) {
+  const ports = group.udp_ports!
+  const shown = ports.slice(0, 3).join(', ')
+  return ports.length > 3 ? t('groups.udpMore', { shown, n: ports.length - 3 }) : shown
+}
 // Default country routing sends everything except Russia to the first connection.
 function addCountryGroup() {
   appendGroup({
@@ -261,7 +322,7 @@ function removeGroup(g: Group) {
       ? t('openwrtScope.deleteAppliedGroup', { name: g.name })
       : scopeState
         ? t('openwrtScope.deleteGroup', { name: g.name })
-        : isCountry(g)
+        : isCountry(g) || isUdpPortGroup(g)
           ? t('groups.deleteCountry', { name: g.name })
           : t('groups.deleteText', { name: g.name, n: g.entries.length }),
     positiveText: t('common.delete'),
@@ -301,7 +362,10 @@ const nameCell = (g: Group) =>
       title: targetLabel(g.target),
     }),
     h('div', { class: 'gname-text' }, [
-      h(NButton, { text: true, strong: true, disabled: store.groupRenameLocked.value, onClick: () => renameGroup(g) }, { default: () => g.name }),
+      h(NButton, {
+        text: true, strong: true, disabled: store.groupRenameLocked.value,
+        onClick: () => isUdpPortGroup(g) ? editUdpGroup(g) : renameGroup(g),
+      }, { default: () => g.name }),
       scopeBadge(g)
         ? h(RouterLink, { class: 'pill dim', to: scopeSettings }, { default: () => scopeBadge(g) })
         : null,
@@ -312,10 +376,11 @@ const nameCell = (g: Group) =>
 const targetCell = (g: Group) =>
   h(NSelect, {
     value: g.target,
-    options: selectableTargets(g.target),
+    options: groupTargetOptions(g),
     size: 'small',
     'onUpdate:value': (v: string) => (g.target = v),
   })
+const groupTargetOptions = (g: Group) => selectableTargets(g.target).filter(({ value }) => groupAllowsTarget(g, value))
 const removeCell = (g: Group) =>
   h(
     NButton,
@@ -358,6 +423,7 @@ const switchColumn = () => ({
   render: ({ g }: { g: Group }) => h(NSwitch, {
     size: 'small',
     value: !g.disabled,
+    disabled: groupSwitchLocked(g),
     'aria-label': t('groups.toggleGroup', { name: g.name }),
     'onUpdate:value': (enabled: boolean) => setGroupEnabled(g, enabled),
     onClick: (event: Event) => event.stopPropagation(),
@@ -453,12 +519,12 @@ const countryColumns = computed<DataTableColumns<{ g: Group; key: string }>>(
   ],
 )
 
-const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
+const explicitColumns = (udp: boolean): DataTableColumns<{ g: Group; key: string }> => [
   selectionColumn(),
   switchColumn(),
-  {
-    type: 'expand',
-    renderExpand: ({ g }) =>
+  ...(udp ? [] : [{
+    type: 'expand' as const,
+    renderExpand: ({ g }: { g: Group }) =>
       h(DomainEntries, {
         group: g,
         status: isPreview(g) ? (previews.get(g) ?? null) : domainStatus.value,
@@ -469,7 +535,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
           void refresh(g, names)
         },
       }),
-  },
+  }]),
   {
     title: t('groups.colGroup'),
     key: 'name',
@@ -477,10 +543,12 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
     render: ({ g }) => nameCell(g),
   },
   {
-    title: t('groups.colEntries'),
+    title: t(udp ? 'groups.udpPorts' : 'groups.colEntries'),
     key: 'count',
-    width: 120,
-    render: ({ g }) => h('span', { class: 'pill dim' }, t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) })),
+    ...(udp ? { minWidth: 170 } : { width: 120 }),
+    render: ({ g }) => udp
+      ? h('span', { class: 'udp-summary' }, portsSummary(g))
+      : h('span', { class: 'pill dim' }, t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) })),
   },
   {
     title: t('groups.colTarget'),
@@ -491,10 +559,10 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
   {
     title: '',
     key: 'actions',
-    width: 92,
+    width: udp ? 56 : 92,
     render: ({ g }) =>
       h('div', { style: 'display:flex;gap:4px' }, [
-        !store.scopeGroupState(g.name) && h(
+        !udp && !store.scopeGroupState(g.name) && h(
           NButton,
           {
             size: 'small',
@@ -509,7 +577,9 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
         removeCell(g),
       ]),
   },
-])
+]
+const columns = computed(() => explicitColumns(false))
+const udpColumns = computed(() => explicitColumns(true))
 </script>
 
 <template>
@@ -525,6 +595,34 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
     </div>
 
     <ResourceExchangePanel kind="groups" />
+
+    <NModal v-model:show="udpEditor" preset="card" class="udp-editor"
+      :title="t(udpGroup ? 'groups.udpEdit' : 'groups.udpAdd')" :aria-label="t(udpGroup ? 'groups.udpEdit' : 'groups.udpAdd')">
+      <form class="udp-form" @submit.prevent="saveUdpGroup">
+        <div>
+          <label for="udp-group-name">{{ t('groups.colGroup') }}</label>
+          <NInput v-model:value="udpName" :input-props="{ id: 'udp-group-name', required: true }" />
+        </div>
+        <div>
+          <label for="udp-group-ports">{{ t('groups.udpPorts') }}</label>
+          <NInput v-model:value="udpText" type="textarea" :status="udpPortError ? 'error' : undefined"
+            :input-props="{ id: 'udp-group-ports', spellcheck: false, 'aria-required': true, 'aria-invalid': udpPortError, 'aria-describedby': udpPortError ? 'udp-ports-hint udp-ports-error' : 'udp-ports-hint' }" />
+          <p id="udp-ports-hint" class="muted">{{ t('groups.udpInputHint') }}</p>
+          <NAlert v-if="udpPortError" id="udp-ports-error" type="error" role="alert">{{ t('groups.udpInvalid') }}</NAlert>
+        </div>
+        <div>
+          <label for="udp-group-target">{{ t('groups.colTarget') }}</label>
+          <NSelect v-model:value="udpTarget" :options="udpTargetOptions" :input-props="{ id: 'udp-group-target' }" />
+        </div>
+        <p v-if="!tproxy && !udpGroup" class="muted">{{ t('groups.udpCreatedOff') }}</p>
+        <div class="udp-actions">
+          <NButton @click="udpEditor = false">{{ t('common.cancel') }}</NButton>
+          <NButton type="primary" attr-type="submit" :disabled="!udpName.trim() || store.groupRenameLocked.value">
+            {{ t('ui.saveDraft') }}
+          </NButton>
+        </div>
+      </form>
+    </NModal>
 
     <p v-if="missingAppliedScopeGroup" class="muted" role="status">
       {{ t('openwrtScope.appliedGroupMissing', { group: missingAppliedScopeGroup }) }}
@@ -604,6 +702,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
         <section
           v-for="section in [
             { id: 'domain', label: t('ui.domainGroups'), items: rows, columns },
+            { id: 'udp', label: t('groups.udpPorts'), items: udpRows, columns: udpColumns },
             { id: 'geo', label: t('groups.byGeo'), items: countryRows, columns: countryColumns },
           ]"
           :key="section.id"
@@ -623,6 +722,10 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
                   {{ t('groups.byCategory') }}
                 </NButton>
               </template>
+              <NButton v-else-if="section.id === 'udp'" type="primary" :disabled="store.groupRenameLocked.value" @click="editUdpGroup()">
+                <template #icon><Plus :size="16" /></template>
+                {{ t('groups.udpAdd') }}
+              </NButton>
               <NButton v-else type="primary" @click="addGroup">
                 <template #icon><Plus :size="16" /></template>
                 {{ t('groups.group') }}
@@ -636,8 +739,15 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
               <router-link to="/lists/geoip">{{ t('nav.geoip') }}</router-link>
             </NAlert>
           </template>
+          <template v-else-if="section.id === 'udp'">
+            <p class="section-note muted">{{ t('groups.udpIntro') }}</p>
+            <p v-if="!tproxy" class="section-note muted">
+              {{ t('groups.udpRequiresTProxy') }}
+              <RouterLink :to="interceptionSettings">{{ t('settings.intercept') }}</RouterLink>
+            </p>
+          </template>
           <p v-if="!section.items.length" class="section-empty muted">
-            {{ t(search.trim() || tab !== 'all' ? 'groups.noMatchingRules' : section.id === 'geo' ? 'groups.noGeoRules' : 'groups.noDomainGroups') }}
+            {{ t(search.trim() || tab !== 'all' ? 'groups.noMatchingRules' : section.id === 'geo' ? 'groups.noGeoRules' : section.id === 'udp' ? 'groups.noUdpGroups' : 'groups.noDomainGroups') }}
           </p>
           <div v-if="section.items.length" class="desktop-groups">
             <NDataTable
@@ -657,7 +767,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
               class="mobile-group"
             >
               <div class="mobile-group-head">
-                <NSwitch size="small" :value="!g.disabled" :aria-label="t('groups.toggleGroup', { name: g.name })" @update:value="(v: boolean) => setGroupEnabled(g, v)" />
+                <NSwitch size="small" :value="!g.disabled" :disabled="groupSwitchLocked(g)" :aria-label="t('groups.toggleGroup', { name: g.name })" @update:value="(v: boolean) => setGroupEnabled(g, v)" />
                 <NCheckbox
                   :checked="selected.has(key)"
                   :aria-label="g.name"
@@ -676,14 +786,15 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
                 {{ scopeBadge(g) }}
               </RouterLink>
               <div v-if="expanded.includes(key)" class="mobile-group-body">
-                <p v-if="g.disabled" class="muted">{{ t('groups.parentOff') }}</p>
+                <p v-if="g.disabled" class="muted">{{ t(isUdpPortGroup(g) ? 'groups.parentOffShort' : 'groups.parentOff') }}</p>
                 <NSelect
                   :value="g.target"
-                  :options="selectableTargets(g.target)"
+                  :options="groupTargetOptions(g)"
                   :aria-label="t('groups.colTarget')"
                   @update:value="(v: string) => (g.target = v)"
                 />
-                <template v-if="isCountry(g)"
+                <p v-if="isUdpPortGroup(g)" class="udp-summary">{{ portsSummary(g) }}</p>
+                <template v-else-if="isCountry(g)"
                   ><NSelect
                     :value="g.except ? 'except' : 'only'"
                     :options="modeOptions"
@@ -714,7 +825,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
                   :refreshing="refreshing.has(g)"
                   @refresh="(names) => refresh(g, names)"
                 />
-                <NButton size="small" :disabled="store.groupRenameLocked.value" @click="renameGroup(g)">{{
+                <NButton size="small" :disabled="store.groupRenameLocked.value" @click="isUdpPortGroup(g) ? editUdpGroup(g) : renameGroup(g)">{{
                   t('common.edit')
                 }}</NButton>
                 <NButton size="small" type="error" @click="removeGroup(g)">{{
@@ -731,7 +842,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
         <p>{{ t('ui.selected', { n: selectedGroups.length }) }}</p>
         <NSelect
           v-model:value="newTarget"
-          :options="selectableTargets()"
+          :options="bulkTargets"
           :placeholder="t('groups.colTarget')"
           :aria-label="t('groups.colTarget')"
         />
@@ -750,7 +861,7 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
         <NButton
           type="primary"
           block
-          :disabled="!newTarget || !selectableTargets().some((choice) => choice.value === newTarget)"
+          :disabled="!canSaveBulk"
           @click="saveBulk"
           >{{ t('ui.saveDraft') }}</NButton
         >
@@ -763,6 +874,12 @@ const columns = computed<DataTableColumns<{ g: Group; key: string }>>(() => [
 </template>
 
 <style scoped>
+.udp-editor { width: min(520px, calc(100vw - 24px)); }
+.udp-form { display: grid; gap: 16px; }
+.udp-form label { display: block; margin-bottom: 4px; }
+.udp-form p { margin: 4px 0 0; }
+.udp-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.udp-summary { overflow-wrap: anywhere; }
 .count {
   margin-left: 6px;
   font-size: 11px;

@@ -993,7 +993,7 @@ func domainConflicts(cfg *model.Config, records []domaincache.Record) map[string
 		if g.Disabled || &cfg.Groups[i] == scoped {
 			continue
 		}
-		if g.IsGeo() {
+		if g.IsGeo() || len(g.UDPPorts) != 0 {
 			continue
 		}
 		m := compile.NewDomainMatcher(&model.Config{Groups: []model.Group{g}})

@@ -1,4 +1,5 @@
 import { canonicalEntry, entryIdentity } from './activation.ts'
+import { isUdpPortGroup } from './groups.ts'
 import type { Config, Connection, Group, RouterInterface } from './types.ts'
 
 // Mirrors internal/model/openwrt_scope.go for the panel's Apply guard.
@@ -209,7 +210,7 @@ function scopeConnectionEligible(config: Config, connection: Connection | undefi
 // Select a suitable group before entering private rules. That draft reservation
 // disables ordinary DNS refresh while the operator finishes the group.
 export function scopeGroupChoice(config: Config, group: Group): 'eligible' | 'needsRules' | undefined {
-  if (!group.name || group.disabled || groupIsGeo(group) || group.target === 'block') return
+  if (!group.name || group.disabled || groupIsGeo(group) || isUdpPortGroup(group) || group.target === 'block') return
   if ((config.groups ?? []).filter((item) => item.name === group.name).length !== 1) return
   if (!scopeConnectionEligible(config, (config.connections ?? []).find((item) => item.id === group.target))) return
   const entries = scopeEntries(group)
@@ -300,6 +301,8 @@ export function openWrtScopeIssueDetails(config: Config): OpenWrtScopeIssue[] {
     const group = matches[0]!
     if (group.disabled) {
       issues.push(issue('group', 'openwrtScope.issues.groupDisabled'))
+    } else if (isUdpPortGroup(group)) {
+      issues.push(issue('group', 'openwrtScope.issues.groupUDP'))
     } else if (groupIsGeo(group)) {
       issues.push(issue('group', 'openwrtScope.issues.groupGeo'))
     } else if (group.target === 'block') {

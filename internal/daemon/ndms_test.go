@@ -14,6 +14,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/devices"
+	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -255,7 +256,7 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	catalog := []NDMSPolicy{{ID: "Policy0"}, {ID: "Policy1"}, {ID: "Policy2"}}
+	catalog := []NDMSPolicy{{ID: "Policy0"}, {ID: "Policy1"}, {ID: "Policy2"}, {ID: "Unmapped"}}
 	snapshot := ndmsSnapshot{policies: catalog, hosts: map[string]string{firstMAC: "Policy0", nextMAC: "Policy1", emptyMAC: ""}}
 	reason := ""
 	polls := 0
@@ -312,6 +313,50 @@ func TestNDMSProfilesReconcileMovesAndReuseRawHosts(t *testing.T) {
 	assertClass(firstSet, firstIP, nextIP)
 	assertClass(nextSet, nextIP, firstIP)
 	assertExcluded(emptyIP)
+
+	assertInheritanceAudit := func(state string) {
+		t.Helper()
+		if page := d.Journal(journal.Audit).Find(journal.Query{Text: "NDMS subnet inheritance " + state}, nil); len(page.Entries) == 0 {
+			t.Fatalf("audit journal did not report NDMS subnet inheritance %s", state)
+		}
+	}
+
+	// Applying the preference must reproject the retained raw assignments
+	// even when NDMS cannot currently be read.
+	reason = ndmsRead
+	watch()
+	inherit := d.Config()
+	inherit.NDMSInheritUnassigned = true
+	apply(inherit)
+	assertInheritanceAudit("enabled")
+	assertExcluded()
+	assertClass(firstSet, firstIP, nextIP)
+	assertClass(nextSet, nextIP, firstIP)
+	if devices := d.Devices(); !slices.ContainsFunc(devices, func(dev Device) bool {
+		return dev.MAC == emptyMAC && dev.RoutingSource == "network"
+	}) {
+		t.Fatalf("unassigned device did not inherit its network: %+v", devices)
+	}
+
+	reason = ""
+	snapshot.hosts = map[string]string{firstMAC: "Policy0", nextMAC: "Policy1", emptyMAC: "Policy2"}
+	watch()
+	assertExcluded(emptyIP) // Explicit profile without groups is still Off.
+	snapshot.hosts = map[string]string{firstMAC: "Policy0", nextMAC: "Policy1", emptyMAC: "Unmapped"}
+	watch()
+	assertExcluded(emptyIP) // A policy outside KeenProxy's mappings is also Off.
+	snapshot.hosts = map[string]string{firstMAC: "Policy0", nextMAC: "Policy1", emptyMAC: ""}
+	watch()
+	assertExcluded()
+	if status := d.NDMSPolicy(); status.State != "ready" {
+		t.Fatalf("unassigned host left NDMS stale: %+v", status)
+	}
+	inherit = d.Config()
+	inherit.NDMSInheritUnassigned = false
+	apply(inherit)
+	assertInheritanceAudit("disabled")
+	assertExcluded(emptyIP)
+
 	beforeMove := coreConfig()
 	snapshot.hosts = map[string]string{firstMAC: "Policy1", nextMAC: "Policy0", emptyMAC: ""}
 	watch() // Both devices stay Split, but must pick up the other profile's groups.

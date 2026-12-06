@@ -759,6 +759,7 @@ const en: Messages = {
     ndms: {
       title: 'NDMS profile sync',
       intro: 'Choose which rule groups each router profile uses. KeenProxy reads NDMS without changing it. Edits take effect when you apply the shared draft.',
+      inheritUnassigned: 'Use KeenProxy subnet settings for devices on the router’s default segment policy',
       add: 'Add NDMS profile',
       pickProfile: 'Choose a router profile',
       unnamed: 'Unnamed NDMS profile',
@@ -775,7 +776,7 @@ const en: Messages = {
       removeFor: 'Remove NDMS profile {name}',
       refresh: 'Refresh NDMS',
       help: 'How NDMS sync works',
-      helpText: 'On Keenetic with NDMS, devices in a mapped profile use Split with all or selected rule groups. Each group keeps its own target. Global block rules are unaffected. While sync is active, devices known to NDMS without a matching mapping or with no selected groups are Off. Devices unknown to NDMS keep their usual settings. An explicit device mode or connection takes priority; a name or pinned address does not. If NDMS cannot be read, the last accepted membership stays while addresses come from local discovery. After a restart, usual settings apply until the first successful read. Off and Split do not themselves block traffic or turn off DNS interception.',
+      helpText: 'On Keenetic with NDMS, devices in a mapped profile use Split with all or selected rule groups. Each group keeps its own target. Global block rules are unaffected. While sync is active, devices known to NDMS without a matching mapping or with no selected groups are Off. Enable the subnet option to exempt devices without an explicit router policy from NDMS routing. Devices unknown to NDMS keep their usual settings. An explicit device mode or connection takes priority; a name or pinned address does not. If NDMS cannot be read, the last accepted membership stays while addresses come from local discovery. After a restart, usual settings apply until the first successful read. Off and Split do not themselves block traffic or turn off DNS interception.',
       notices: {
         checking: 'Checking NDMS policy support…',
         stale: 'Showing the last successful NDMS read. The catalog may be out of date and is not fully applied: devices without an accepted membership use their generic settings, and membership is not guaranteed to remain.',

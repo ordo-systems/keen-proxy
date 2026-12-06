@@ -24,9 +24,10 @@ type NDMSPolicyStatus struct {
 // The raw host IDs let Apply reproject the same selection when group assignments
 // change during a failed poll. A nonempty selection can have an empty host table.
 type ndmsRouting struct {
-	profiles map[string]bool   // configured ID -> participates in routing
-	hosts    map[string]string // last accepted, unfiltered host table
-	members  map[string]string // known MAC -> participating ID, or empty for Off
+	profiles          map[string]bool   // configured ID -> participates in routing
+	hosts             map[string]string // last accepted, unfiltered host table
+	members           map[string]string // MACs controlled by NDMS -> participating ID, or empty for Off
+	inheritUnassigned bool
 }
 
 type ndmsState struct {
@@ -88,7 +89,7 @@ func (s *ndmsState) candidate(cfg *model.Config) (ndmsRouting, bool) {
 		return ndmsRouting{}, false
 	}
 	accepted := s.acceptedFor(cfg)
-	projectionChanged := accepted.profiles == nil
+	projectionChanged := accepted.profiles == nil || accepted.inheritUnassigned != cfg.NDMSInheritUnassigned
 	if !projectionChanged {
 		for p := range cfg.NDMSRoutingProfiles() {
 			if accepted.profiles[p.ID] != cfg.NDMSProfileParticipates(p) {
@@ -109,7 +110,10 @@ func (s *ndmsState) candidate(cfg *model.Config) (ndmsRouting, bool) {
 		accepted.hosts = hosts
 		return accepted, false
 	}
-	routing := ndmsRouting{profiles: accepted.profiles, hosts: hosts, members: make(map[string]string, len(hosts))}
+	routing := ndmsRouting{
+		profiles: accepted.profiles, hosts: hosts, members: make(map[string]string, len(hosts)),
+		inheritUnassigned: cfg.NDMSInheritUnassigned,
+	}
 	if projectionChanged {
 		routing.profiles = make(map[string]bool)
 		for p := range cfg.NDMSRoutingProfiles() {
@@ -117,9 +121,17 @@ func (s *ndmsState) candidate(cfg *model.Config) (ndmsRouting, bool) {
 		}
 	}
 	for mac, id := range hosts {
+		if !routing.controls(id) {
+			continue
+		}
 		routing.members[mac] = routing.participatingID(id)
 	}
 	return routing, true
+}
+
+// controls distinguishes a missing explicit router policy from an unmapped one.
+func (r ndmsRouting) controls(id string) bool {
+	return id != "" || !r.inheritUnassigned
 }
 
 func (r ndmsRouting) participatingID(id string) string {
@@ -130,15 +142,20 @@ func (r ndmsRouting) participatingID(id string) string {
 }
 
 func (s *ndmsState) matches(routing ndmsRouting) bool {
-	if len(routing.profiles) == 0 || len(routing.members) != len(s.latest.hosts) {
+	if len(routing.profiles) == 0 || len(routing.members) > len(s.latest.hosts) {
 		return false
 	}
+	remaining := len(routing.members)
 	for mac, id := range s.latest.hosts {
+		if !routing.controls(id) {
+			continue
+		}
 		if member, known := routing.members[mac]; !known || member != routing.participatingID(id) {
 			return false
 		}
+		remaining--
 	}
-	return true
+	return remaining == 0
 }
 
 func (d *Daemon) pollNDMS(ctx context.Context) (ndmsSnapshot, string) {

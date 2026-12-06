@@ -19,7 +19,7 @@ const MaxGeoIPDatabases = 12
 const LegacyGeoIPID = "custom"
 
 var (
-	geoIPID     = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
+	resourceID  = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,39}$`)
 	geoCategory = regexp.MustCompile(`^[A-Z0-9][A-Z0-9-]{0,39}$`)
 )
 
@@ -171,7 +171,7 @@ func (g GeoIP) validate(add func(string, ...any)) {
 	for i, d := range g.Databases {
 		where := fmt.Sprintf("geoip.databases[%d] %q", i, d.ID)
 		switch {
-		case !geoIPID.MatchString(d.ID):
+		case !resourceID.MatchString(d.ID):
 			add("%s: id requires lowercase Latin letters, digits and hyphens, up to 40 characters", where)
 		case seen[d.ID]:
 			add("%s: duplicate id", where)

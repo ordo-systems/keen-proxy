@@ -1,10 +1,13 @@
 import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, LinkPreview, NdmsPolicyStatus, StatsSnapshot, Status, SubscriptionPreview } from './types'
 import type { TProxyReadiness, UpdatePreferences, UpdateSelection, UpdateStatus } from './types'
 import type { KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
+import type { NativeRuleSetStatus } from './types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from './resourceExchange'
 import { ApiError } from './apiError.ts'
 
 export { ApiError } from './apiError.ts'
+
+const nativeRuleSetsPath = '/api/native-rule-sets'
 
 // The shell uses this callback to show login after an unauthorized request.
 let onUnauthorized: () => void = () => {}
@@ -77,6 +80,20 @@ export const api = {
  resourceExchangeAvailable: true,
  previewResources: (format: ResourceFormat, file: Blob) => request<ResourcePreview>('POST', `/api/resources/preview?format=${format}`, file),
  exportResources: (format: ResourceFormat, list: ResourceList) => request<ResourceExport>('POST', `/api/resources/export?format=${format}`, list),
+ nativeRuleSetsAvailable: true,
+ stageNativeRuleSet: (source: Blob | { url: string }, oneShotToken?: string) =>
+   request<{ digest: string }>('POST', `${nativeRuleSetsPath}/stage`, source, { oneShotToken }),
+ nativeRuleSetStatuses: () => request<NativeRuleSetStatus[]>('GET', nativeRuleSetsPath),
+ refreshNativeRuleSet: async (id: string, oneShotToken?: string): Promise<void> => {
+   await send('POST', `${nativeRuleSetsPath}/${encodeURIComponent(id)}/refresh`, undefined, { oneShotToken })
+ },
+ nativeRuleSetBlob: async (digest: string, oneShotToken?: string): Promise<Blob> => {
+   const res = await send('GET', `${nativeRuleSetsPath}/blob/${encodeURIComponent(digest)}`, undefined, { oneShotToken })
+   if (res.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase() !== 'application/octet-stream') {
+     throw new ApiError(res.status, 'Expected a binary SRS file')
+   }
+   return res.blob()
+ },
  refreshFilters:()=>request<unknown>('POST','/api/filters/refresh'),
  checkDNS:(cfg:Config, oneShotToken?:string)=>request<DNSCheck>('POST','/api/dns/check',cfg,{ oneShotToken }),
  // Country databases of the applied configuration; an id targets one database, even a disabled one.

@@ -29,6 +29,10 @@ func decodeJSONRequest(w http.ResponseWriter, r *http.Request, limit int64, v an
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
+		var limitError *http.MaxBytesError
+		if errors.As(err, &limitError) {
+			return err
+		}
 		return io.ErrUnexpectedEOF
 	}
 	return nil
@@ -49,6 +53,7 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		cp := c.Clone()
 		cp.API.TLSCertFile, cp.API.TLSKeyFile = "", ""
 		cp.LocalPresets = nil
+		cp.NativeRuleSets = nil
 		aliases := make(map[string]string)
 		alias := func(kind, name string) string {
 			if name == "" {
@@ -104,6 +109,7 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		}
 		for i := range cp.Groups {
 			cp.Groups[i].DisabledEntries = nil
+			cp.Groups[i].NativeRuleSets = nil
 			for j, id := range cp.Groups[i].NDMSProfiles {
 				cp.Groups[i].NDMSProfiles[j] = alias("ndms-policy", id)
 			}

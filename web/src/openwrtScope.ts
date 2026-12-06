@@ -210,7 +210,8 @@ function scopeConnectionEligible(config: Config, connection: Connection | undefi
 // Select a suitable group before entering private rules. That draft reservation
 // disables ordinary DNS refresh while the operator finishes the group.
 export function scopeGroupChoice(config: Config, group: Group): 'eligible' | 'needsRules' | undefined {
-  if (!group.name || group.disabled || groupIsGeo(group) || isUdpPortGroup(group) || group.target === 'block') return
+  if (!group.name || group.disabled || groupIsGeo(group) || isUdpPortGroup(group) ||
+      group.target === 'block' || group.native_rule_sets?.length) return
   if ((config.groups ?? []).filter((item) => item.name === group.name).length !== 1) return
   if (!scopeConnectionEligible(config, (config.connections ?? []).find((item) => item.id === group.target))) return
   const entries = scopeEntries(group)
@@ -307,6 +308,8 @@ export function openWrtScopeIssueDetails(config: Config): OpenWrtScopeIssue[] {
       issues.push(issue('group', 'openwrtScope.issues.groupGeo'))
     } else if (group.target === 'block') {
       issues.push(issue('group', 'openwrtScope.issues.groupTargetBlock'))
+    } else if (group.native_rule_sets?.length) {
+      issues.push(issue('group', 'openwrtScope.issues.groupNativeRuleSets'))
     } else {
       const entries = scopeEntries(group)
       if (!entries.hasDomain) issues.push(issue('group', 'openwrtScope.issues.groupDomain'))

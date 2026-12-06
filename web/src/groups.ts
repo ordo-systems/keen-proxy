@@ -35,7 +35,7 @@ export function udpPortsFromText(text: string): string[] | null {
 }
 
 export function groupAllowsTarget(group: Group, target: string): boolean {
-  return target !== 'block' || !isUdpPortGroup(group)
+  return target !== 'block' || (!isUdpPortGroup(group) && !group.native_rule_sets?.length)
 }
 
 // Validate the destination once, then update selected groups including hidden ones.
@@ -46,7 +46,11 @@ export function changeGroupTargets(
   allowed: string[],
 ): void {
   const changed = groups.filter(group => selected.has(groupKey(group)))
-  if (!allowed.includes(target) || changed.some(group => !groupAllowsTarget(group, target))) {
+  if (!allowed.includes(target)) throw new Error('Invalid target for selected groups')
+  if (target === 'block' && changed.some(group => group.native_rule_sets?.length)) {
+    throw new Error('Detach native rule sets before changing a group to Block')
+  }
+  if (changed.some(group => !groupAllowsTarget(group, target))) {
     throw new Error('Invalid target for selected groups')
   }
   for (const group of changed) group.target = target

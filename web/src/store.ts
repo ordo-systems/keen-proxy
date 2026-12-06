@@ -101,6 +101,7 @@ function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> 
   const previousLAN = state.saved ? (JSON.parse(state.saved) as Config).lan : undefined
   const sessionAtApply = draftSession
   const cleanAtSend = cleanGeneration
+  const applyingSaved = sent === state.saved
   // A read started before this write cannot establish a post-Apply baseline.
   configGeneration++
   pendingConfig = undefined
@@ -131,8 +132,9 @@ function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> 
     if (sessionAtApply === draftSession) {
       state.error = e instanceof ApiError && e.status === 409 ? t('settings.staleConfig') : (e as Error).message
       // A token retry keeps the prompt and the refused snapshot whatever the outcome.
-      // A draft restored to its saved state during this Apply has nothing left to confirm.
-      const confirmable = panelTokenRefusal(e) && cleanGeneration === cleanAtSend && store.dirty.value
+      // Reverting a dirty draft leaves nothing to confirm; an explicit Apply of an
+      // unchanged configuration still needs confirmation if the daemon requests it.
+      const confirmable = panelTokenRefusal(e) && cleanGeneration === cleanAtSend && (applyingSaved || store.dirty.value)
       if (oneShotToken === undefined) setRefused(confirmable ? request : undefined)
     }
     throw e
@@ -405,6 +407,16 @@ export const store = {
     return readConfig(false)
   },
 
+  // A URL refresh may commit a new revision. Never start one on top of unsaved edits.
+  async refreshNativeRuleSet(id: string, token?: string): Promise<boolean> {
+    if (store.dirty.value || state.applying || state.tokenRequired) return false
+    await api.refreshNativeRuleSet(id, token)
+    // Let any pre-commit read finish before pulling the new baseline.
+    await pendingConfig?.catch(() => {})
+    await readConfig(false).catch(() => {})
+    return true
+  },
+
   // Advance the saved baseline on success, without overwriting edits made after send.
   apply(): Promise<void> {
     if (pendingApply) return pendingApply
@@ -493,12 +505,14 @@ export function selectableSubscriptions(current?: string | null) {
     .map((sub) => connectionChoice(sub.id, sub.name || sub.id, !!sub.disabled))
 }
 
-export function selectableTargets(current?: string | null) {
+export function selectableTargets(current?: string | null, allowBlock = true): { label: string; value: string; disabled?: boolean }[] {
   return [
     ...selectableConnections(current),
     ...selectableSubscriptions(current),
     { label: t('target.direct'), value: 'direct' },
-    { label: t('target.block'), value: 'block' },
+    allowBlock
+      ? { label: t('target.block'), value: 'block' }
+      : { label: t('nativeSRS.blockUnavailable'), value: 'block', disabled: true },
   ]
 }
 

@@ -159,6 +159,7 @@ function validate(config: Config) {
       if (group.entries?.length || group.countries?.length || group.categories?.length || group.except || group.preset) {
         throw new Error('udp_ports cannot be combined with entries, GeoIP, or presets')
       }
+      if (group.native_rule_sets?.length) throw new Error('udp_ports cannot be combined with native SRS rule sets')
       if (!groupAllowsTarget(group, group.target)) throw new Error('udp_ports cannot target Block')
       if (!group.disabled && config.intercept.mode !== 'tproxy') throw new Error('udp_ports requires TPROXY for enabled groups')
     }

@@ -214,7 +214,7 @@ onMounted(async () => {
          <div v-if="group" class="preset-options">
           <NCheckbox :disabled="applying" :checked="!group.disabled" @update:checked="value => setGroupEnabled(group, value)">{{ t('features.enabled') }}</NCheckbox>
           <NCheckbox :disabled="applying" :checked="group.preset?.auto_update" @update:checked="value => { if (group.preset) group.preset.auto_update = value }">{{ t('features.presetAuto') }}</NCheckbox>
-          <NSelect :disabled="applying" :value="group.target" :options="selectableTargets(group.target)" :aria-label="t('features.target')" @update:value="value => { group.target = value }" />
+          <NSelect :disabled="applying" :value="group.target" :options="selectableTargets(group.target, !group.native_rule_sets?.length)" :aria-label="t('features.target')" @update:value="value => { group.target = value }" />
          </div>
          <h3>{{ t('features.composition') }}</h3>
          <pre>{{ preset.domains.join('\n') }}</pre>

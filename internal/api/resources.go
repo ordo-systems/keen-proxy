@@ -74,11 +74,15 @@ func setFileConversionDeadlines(w http.ResponseWriter) {
 }
 
 func rejectResourceRequest(w http.ResponseWriter, r *http.Request, status int, message string) {
+	closeUnreadResourceRequest(w, r)
+	writeError(w, status, message)
+}
+
+func closeUnreadResourceRequest(w http.ResponseWriter, r *http.Request) {
 	// Avoid draining an unread HTTP/1 body just to keep a connection reusable.
 	if r.ProtoMajor == 1 && r.ContentLength != 0 {
 		w.Header().Set("Connection", "close")
 	}
-	writeError(w, status, message)
 }
 
 func resourceBodyError(w http.ResponseWriter, err error, message string) {

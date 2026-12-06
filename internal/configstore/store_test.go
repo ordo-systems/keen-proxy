@@ -371,6 +371,32 @@ func TestSettingsChangeRetainsRulesAndChecksExistingRoot(t *testing.T) {
 	checkConfig(t, loadPrevious(t, path), current)
 }
 
+func TestNativeRuleSetRefreshPreservesRulesRefAndPrevious(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := candidate(t, "routing")
+	saveConfig(t, path, cfg)
+	before := cfg.Clone()
+
+	cfg.NativeRuleSets = []model.NativeRuleSet{{
+		ID: "remote", Name: "Remote list", Digest: strings.Repeat("a", 64),
+		URL: "https://files.example/list.srs",
+	}}
+	cfg.Groups[0].NativeRuleSets = []string{"remote"}
+	saveConfig(t, path, cfg)
+	checkConfig(t, loadCurrent(t, path), cfg)
+	checkConfig(t, loadPrevious(t, path), before)
+	rules := rootManifest(t, path).Rules
+
+	refreshed := cfg.Clone()
+	refreshed.NativeRuleSets[0].Digest = strings.Repeat("b", 64)
+	saveConfig(t, path, refreshed)
+	if got := rootManifest(t, path).Rules; got != rules {
+		t.Fatalf("digest-only refresh changed the group rules ref from %s to %s", rules, got)
+	}
+	checkConfig(t, loadCurrent(t, path), refreshed)
+	checkConfig(t, loadPrevious(t, path), cfg)
+}
+
 func TestPrecommitFailuresPreserveCurrentAndPrevious(t *testing.T) {
 	failure := errors.New("synthetic write failure")
 	for _, at := range []string{writeObject, syncObject, stageRoot, syncRootFile, syncObjects, prepareRoot, renameRoot} {

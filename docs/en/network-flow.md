@@ -22,6 +22,8 @@ Rules that match DNAT connections require the IPv4 `conntrack` match and an `ipt
 
 A network policy matches the source subnet. A device override is configured by MAC address and matched using its current IPv4 address learned through the router's neighbor table, or a configured static address. **Not included** excludes the device from application interception. It does not exempt it from the interface-wide DNS rule. Locally originated router traffic does not arrive through the LAN interception rules.
 
+Previously, a standalone SOCKS profile with a literal IPv4 server address automatically excluded that address from LAN interception. Now a participating device that connects to that address follows its normal routing policy. An explicit IP rule can choose a different exit, country groups can match in Split mode, and a Full tunnel policy uses its selected exit. This does not change how KeenProxy itself connects to the SOCKS server. Destinations excluded by another bypass rule still bypass interception.
+
 On startup, KeenProxy brings up the engine and DNS listeners before installing interception. On a normal shutdown it removes interception first. While running, it checks whether the router has removed its firewall rules and attempts to restore them. An intentional shutdown returns traffic to the router's usual forwarding rules, so it is distinct from a tunnel failing while KeenProxy is still running.
 
 ## How firewall rules recover after a firmware change

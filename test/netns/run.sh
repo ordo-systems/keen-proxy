@@ -4,8 +4,8 @@
 #
 #   client (192.168.77.10) --br0-- router (this namespace) --veth-- wan (198.51.100.2)
 #
-# There is no router NAT. WAN has a return route only for the DNS bypass source;
-# successful client HTTP still requires the embedded engine to carry the connection.
+# There is no router NAT. WAN return routes allow direct traffic only from
+# the DNS bypass source and the PC used to test explicit SOCKS sessions.
 set -eu
 
 KEENPROXY=/work/keenproxy
@@ -29,6 +29,7 @@ ip link add veth-c type veth peer name eth0 netns client
 ip link set veth-c master br0 up
 ip -n client addr add 192.168.77.10/24 dev eth0
 ip -n client addr add 192.168.77.11/24 dev eth0 # DNS forwarder source
+ip -n client addr add 192.168.77.12/24 dev eth0 # application that opens its own SOCKS session
 ip -n client link set eth0 up && ip -n client link set lo up
 ip -n client route add default via 192.168.77.1
 ip link add veth-w type veth peer name eth0 netns wan
@@ -37,8 +38,10 @@ ip -n wan addr add 198.51.100.2/24 dev eth0
 ip -n wan addr add 198.51.100.3/24 dev eth0 # ordinary site; .2 hosts DNS and tunnel servers
 ip -n wan addr add 198.51.100.4/24 dev eth0 # Steam: reachable directly, but mapped to Finland by GeoIP
 ip -n wan addr add 198.51.100.5/24 dev eth0 # DNS fallback: RU, direct without a rule
+ip -n wan addr add 198.51.100.6/24 dev eth0 # SOCKS endpoint shared by the router profile and the application
 ip -n wan link set eth0 up && ip -n wan link set lo up
 ip -n wan route add 192.168.77.11/32 via 198.51.100.1
+ip -n wan route add 192.168.77.12/32 via 198.51.100.1
 
 # --- Synthetic internet: controlled DNS and HTTP targets
 ECH_RDATA=$(python3 /work/test/netns/ech-client.py rr)
@@ -53,14 +56,17 @@ ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.5 >/tmp/fallbac
 # Reaching them proves use of the configured tunnel server.
 ip -n wan addr add 203.0.113.80/32 dev lo
 ip -n wan addr add 203.0.113.81/32 dev lo
+ip -n wan addr add 203.0.113.82/32 dev lo
 ip netns exec wan python3 -u -m http.server 80 --bind 203.0.113.80 >/tmp/hidden.log 2>&1 &
 ip netns exec wan python3 -u -m http.server 80 --bind 203.0.113.81 >/tmp/hidden2.log 2>&1 &
+ip netns exec wan python3 -u -m http.server 80 --bind 203.0.113.82 >/tmp/socks-http.log 2>&1 &
 cat >/tmp/server.json <<'JSON'
 {
   "log": {"level": "info"},
   "inbounds": [
     {"type": "shadowsocks", "listen": "198.51.100.2", "listen_port": 8388, "method": "aes-128-gcm", "password": "test-pass"},
-    {"type": "vless", "listen": "198.51.100.2", "listen_port": 8443, "users": [{"uuid": "11111111-2222-3333-4444-555555555555"}]}
+    {"type": "vless", "listen": "198.51.100.2", "listen_port": 8443, "users": [{"uuid": "11111111-2222-3333-4444-555555555555"}]},
+    {"type": "socks", "listen": "198.51.100.6", "listen_port": 1080}
   ],
   "outbounds": [{"type": "direct"}]
 }
@@ -94,11 +100,14 @@ connections:
   - {id: ss, type: link, link: "$SS"}
   - {id: vless, type: link, link: "vless://11111111-2222-3333-4444-555555555555@198.51.100.2:8443?type=tcp"}
   - {id: main, name: Main, type: link, link: "$SS_MAIN", fallback: vless}
+  - {id: socks, type: link, link: "socks5://198.51.100.6:1080"}
 failover: {url: "http://203.0.113.80/", interval: 1, down_after: 2, up_after: 3}
 groups:
   - {name: Advertising, target: block, entries: ["ads.test"]}
   - {name: All except Russia, target: ss, countries: [RU], except: true}
   - {name: Via VLESS, target: vless, entries: ["hidden.test"]}
+  - {name: SOCKS endpoint via VPN, target: vless, entries: ["198.51.100.6/32"]}
+  - {name: Console traffic via SOCKS, target: socks, entries: ["203.0.113.82/32"]}
   - {name: Steam direct, target: direct, entries: ["steam.test"]}
   - {name: With fallback, target: main, entries: ["backup.test"]}
 networks:
@@ -147,6 +156,21 @@ ok "DNS bypass source still uses TCP application interception"
 ip netns exec client curl -s -m 5 -o /dev/null http://198.51.100.3/ || { cat /tmp/keenproxy.log; fail "HTTP through keenProxy"; }
 grep -q '^198.51.100.1 ' /tmp/http.log || fail "server must see the router address: $(cat /tmp/http.log)"
 ok "client HTTP passed through sing-box (server sees 198.51.100.1)"
+
+# An explicit SOCKS session from the PC must use the VPN group, while the
+# router's separate dial to that same SOCKS server still carries the console.
+ip netns exec client curl -fsS -m 5 -o /dev/null http://203.0.113.82/ || fail "console route through SOCKS"
+grep -q 'inbound/socks.*203.0.113.82:80' /tmp/sbserver.log || fail "console did not use the SOCKS profile"
+if grep -q 'inbound/vless.*198.51.100.6:1080' /tmp/sbserver.log; then
+	fail "the console's router-originated SOCKS dial unexpectedly used VLESS"
+fi
+ip netns exec client curl --interface 192.168.77.12 --socks5 198.51.100.6:1080 -fsS -m 5 -o /dev/null \
+	http://203.0.113.80/ || fail "PC could not use SOCKS"
+grep -q 'inbound/vless.*198.51.100.6:1080' /tmp/sbserver.log || {
+	cat /tmp/sbserver.log
+	fail "PC reached the SOCKS endpoint without its configured VPN"
+}
+ok "PC reaches the configured SOCKS endpoint via VPN; console still uses the SOCKS profile"
 
 # --- Hidden targets require the tunnel server in the WAN namespace
 ip netns exec client curl -s -m 5 -o /dev/null http://203.0.113.80/ || { cat /tmp/keenproxy.log /tmp/sbserver.log; fail "Shadowsocks: restricted site is unavailable"; }

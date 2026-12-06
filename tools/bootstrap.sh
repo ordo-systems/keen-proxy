@@ -302,6 +302,23 @@ verify_openwrt_tproxy_tools() {
     fi
 }
 
+# Retry only lock contention. Reopen stdin for each try, including restore.
+firewall_probe() {
+    probe_input=$1
+    shift
+    probe_attempts=4
+    while ! firewall_error=$(LC_ALL=C "$@" < "$probe_input" 2>&1 >/dev/null); do
+        case "$firewall_error" in
+            *'Another app is currently holding the xtables lock.'*)
+                probe_attempts=$((probe_attempts - 1))
+                [ "$probe_attempts" -gt 0 ] || return 2
+                sleep 1
+                ;;
+            *) return 1 ;;
+        esac
+    done
+}
+
 ensure_firewall_tools() {
     if [ "$platform" = openwrt ]; then
         ensure_openwrt_firewall_tools
@@ -310,22 +327,13 @@ ensure_firewall_tools() {
         "$prefix/bin/opkg" update && "$prefix/bin/opkg" install iptables || fail 'cannot install Entware iptables'
     fi
     [ -x "$prefix/$firewall_path/iptables" ] && [ -x "$prefix/$firewall_path/iptables-restore" ] || fail 'iptables tools are missing'
-    # Retry only lock contention. Older iptables may not accept a timeout for -w.
-    nat_attempts=4
-    while ! nat_error=$(LC_ALL=C "$prefix/$firewall_path/iptables" -t nat -S 2>&1 >/dev/null); do
-        case "$nat_error" in
-            *'Another app is currently holding the xtables lock.'*)
-                nat_attempts=$((nat_attempts - 1))
-                [ "$nat_attempts" -gt 0 ] || fail 'xtables lock remained busy during the IPv4 NAT check; retry the update'
-                sleep 1
-                ;;
-            *)
-                if [ -n "$nat_error" ]; then printf '%s\n' "$nat_error" >&2; fi
-                fail 'IPv4 NAT unavailable; check the firmware Netfilter component'
-                ;;
-        esac
-    done
-    if [ -n "$nat_error" ]; then printf '%s\n' "$nat_error" >&2; fi
+    if firewall_probe /dev/null "$prefix/$firewall_path/iptables" -t nat -S; then
+        if [ -n "$firewall_error" ]; then printf '%s\n' "$firewall_error" >&2; fi
+    else
+        [ "$?" -ne 2 ] || fail 'xtables lock remained busy during the IPv4 NAT check; retry the update'
+        if [ -n "$firewall_error" ]; then printf '%s\n' "$firewall_error" >&2; fi
+        fail 'IPv4 NAT unavailable; check the firmware Netfilter component'
+    fi
 }
 
 lock_service() {
@@ -816,16 +824,34 @@ if [ ! -f "$config" ]; then
 fi
 chmod 755 "$work/$asset"
 candidate_plan() {
-    # Dry-run can print credentials. Only retain whether UDP is planned.
+    # Older dry-runs can print credentials. Retain only the firewall section
+    # for candidates that require the DNAT conntrack match.
     { "$1" -dry-run -config "$2" 2>/dev/null && printf '\n# KeenProxy validation complete\n'; } |
-        awk '
-            $0 == "# jumps" { jumps = 1 }
+        awk -v file="$work/candidate-firewall" '
+            BEGIN { printf "%s", "" > file }
+            $0 == "# iptables-restore --noflush" { firewall = 1; next }
+            $0 == "# jumps" { firewall = 0; jumps = 1 }
+            firewall && /^(\*(nat|mangle|filter)$|:|-A |COMMIT$)/ {
+                print > file
+                if ($0 ~ / --ctstate DNAT /) dnat = 1
+            }
             jumps && /^iptables[[:space:]].*[[:space:]]-j[[:space:]]+KEENPROXY_UDP[[:space:]]*$/ { udp = 1 }
             END {
                 if ($0 != "# KeenProxy validation complete") exit 1
+                if (!dnat) {
+                    close(file)
+                    printf "%s", "" > file
+                }
                 if (jumps) print udp + 0
                 else print "unknown"
             }'
+}
+
+verify_candidate_firewall() {
+    [ -s "$work/candidate-firewall" ] || return 0
+    firewall_probe "$work/candidate-firewall" "$prefix/$firewall_path/iptables-restore" --noflush --test && return 0
+    [ "$?" -ne 2 ] || fail 'xtables lock remained busy during candidate firewall preflight; retry the update'
+    fail 'candidate firewall preflight failed; check the IPv4 conntrack match and iptables-restore --test support'
 }
 
 refresh_candidate_plan() {
@@ -866,10 +892,11 @@ cp -p "$work/$controller" "$work/payload/$service_path"
 
 ensure_firewall_tools
 lock_service
-if [ "$platform" = openwrt ] && [ "$config_source" = "$config" ]; then
+if [ "$config_source" = "$config" ]; then
     refresh_candidate_plan || fail 'configuration changed and failed candidate validation'
-    verify_openwrt_tproxy_tools
+    if [ "$platform" = openwrt ]; then verify_openwrt_tproxy_tools; fi
 fi
+verify_candidate_firewall
 if [ -f "$service" ]; then save_autostart; fi
 if [ -f "$service" ] && service_action check; then was_running=1; fi
 if [ "$was_running" = 0 ] && pidof keenproxy >/dev/null 2>&1; then
@@ -902,10 +929,12 @@ if [ "$changed" = 1 ] && [ "$was_running" = 1 ]; then
     restart_previous=1
     service_action stop || fail 'previous service did not stop cleanly'
 fi
+validated_sha=$config_sha
 refresh_candidate_plan || fail 'configuration changed and failed candidate validation'
 # Apply can still race the shutdown. Recheck without running a package manager
 # while the old service is stopped; failure restarts it without replacing files.
 if [ "$platform" = openwrt ]; then verify_openwrt_tproxy_tools; fi
+if [ "$validated_sha" != "$config_sha" ]; then verify_candidate_firewall; fi
 if [ "$changed" = 1 ]; then
     replacing=1
     install_payload || fail 'could not install staged files'

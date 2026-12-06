@@ -145,7 +145,7 @@ docs-preview: docs
 integration-netns-binary:
 	CGO_ENABLED=0 GOOS=linux $(GO) build -tags $(TAGS) -o dist/keenproxy-test ./cmd/keenproxy
 
-# The required Network integration job exercises both fixtures.
+# The required Network integration job exercises the disposable network fixtures.
 integration: integration-netns-binary integration-adguard
 	CGO_ENABLED=0 GOOS=linux $(GO) build -tags $(TAGS) -o dist/sbserver-test ./test/netns/sbserver
 	CGO_ENABLED=0 GOOS=linux $(GO) build -o dist/mkgeo-test ./test/netns/mkgeo
@@ -163,7 +163,12 @@ integration: integration-netns-binary integration-adguard
 		ip netns exec policy-route-test /work/keenproxy-daemon-test -test.run "^TestEnrolledTProxyRollbackPreservesExistingPolicyRoute$$" -test.v && \
 		ip netns del policy-route-test && ip netns add firewall-recovery-test && \
 		ip netns exec firewall-recovery-test /work/keenproxy-daemon-test -test.run "^TestFirewallRecoversWhenChainDisappearsBeforeInsert$$" -test.v && \
-		ip netns del firewall-recovery-test && sh /work/test/netns/run.sh'
+		ip netns del firewall-recovery-test && \
+		for backend in legacy nft; do \
+			ip netns add dnat-router && \
+			ip netns exec dnat-router sh /work/test/netns/dnat.sh $$backend && \
+			for ns in dnat-client dnat-server dnat-wan dnat-router; do ip netns del $$ns || exit; done || exit; \
+		done && sh /work/test/netns/run.sh'
 
 integration-adguard: integration-netns-binary
 	docker build -t keenproxy-adguard-test -f test/netns/adguard.Dockerfile test/netns

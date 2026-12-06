@@ -401,6 +401,90 @@ func TestRefreshRejectedByValidationKeepsConfig(t *testing.T) {
 	}
 }
 
+func TestRefreshClashYAMLPreservesLastGoodAndMemberID(t *testing.T) {
+	holdMemoryLimit(t)
+	initial := `proxies:
+  - name: Original
+    type: trojan
+    server: 127.0.0.1
+    port: 8443
+    password: sample-refresh-password
+`
+	renamed := strings.Replace(initial, "name: Original", "name: Renamed", 1)
+	var body atomic.Pointer[string]
+	body.Store(&initial)
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/yaml")
+		_, _ = w.Write([]byte(*body.Load()))
+	}))
+	t.Cleanup(feed.Close)
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	d := newMemoryDaemon(t, path, &gateRunner{})
+	t.Cleanup(d.shutdown)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: feed.URL, Mode: model.SubscriptionManual}}
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
+		t.Fatalf("initial YAML refresh: %v", err)
+	}
+	good := d.Config()
+	if len(good.Connections) != 1 || good.Connections[0].Name != "Original" || good.Connections[0].Type != model.ConnSingBox {
+		t.Fatalf("initial YAML refresh did not materialize the expected member: %+v", good.Connections)
+	}
+	id := good.Connections[0].ID
+	tag := compile.SubscriptionTagPrefix + "feed"
+	if got := selectorNow(t, d, tag); got != id {
+		t.Fatalf("live selector = %q, want %q", got, id)
+	}
+	saved, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, invalid := range []struct {
+		name string
+		body string
+	}{
+		{name: "invalid-list", body: "proxies: {name: not-a-list}\n"},
+		{name: "truncated-after-valid-proxy", body: renamed + "  - {name: Backup, server:"},
+	} {
+		t.Run(invalid.name, func(t *testing.T) {
+			body.Store(&invalid.body)
+			if err := d.RefreshSubscription(t.Context(), "feed"); err == nil {
+				t.Fatal("invalid provider YAML was accepted")
+			}
+			if st := d.Status(t.Context()).Subscriptions["feed"]; st.Error == "" || st.Pending {
+				t.Fatalf("invalid refresh did not report a failure without staging: %+v", st)
+			}
+			if current := d.Config(); !reflect.DeepEqual(current.Connections, good.Connections) || selectorNow(t, d, tag) != id {
+				t.Fatal("invalid refresh replaced the working list or live selection")
+			}
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after, saved) {
+				t.Fatal("invalid refresh changed the saved configuration")
+			}
+		})
+	}
+
+	body.Store(&renamed)
+	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
+		t.Fatalf("valid YAML refresh after failure: %v", err)
+	}
+	updated := d.Config()
+	if len(updated.Connections) != 1 || updated.Connections[0].Name != "Renamed" || updated.Connections[0].ID != id {
+		t.Fatalf("rename did not update the name and preserve ID %q: %+v", id, updated.Connections)
+	}
+	if st := d.Status(t.Context()).Subscriptions["feed"]; st.Error != "" || st.Pending || selectorNow(t, d, tag) != id {
+		t.Fatalf("rename did not clear the error and keep the live selection: %+v", st)
+	}
+}
+
 func TestOversizedRefreshKeepsWorkingConfigAndRetries(t *testing.T) {
 	holdMemoryLimit(t)
 	var body atomic.Pointer[string]

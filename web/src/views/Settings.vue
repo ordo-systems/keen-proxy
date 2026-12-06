@@ -16,6 +16,7 @@ import { themePreference, type ThemePreference } from '../theme'
 import { useTProxyReadiness } from '../useTProxyReadiness'
 import { primaryIngress } from '../openwrtScope'
 import { useOpenWrtScopeDiscovery } from '../useOpenWrtScopeDiscovery'
+import { isUdpPortGroup } from '../groups'
 
 const { t } = useI18n()
 const message = useMessage()
@@ -41,6 +42,7 @@ function selectSection(value: string) {
 const geo = computed(() => store.state.status?.geoip)
 
 const cfg = computed(() => store.state.config!)
+const hasEnabledUdpGroups = computed(() => cfg.value.groups?.some(group => !group.disabled && isUdpPortGroup(group)))
 const {
   interfaces: routerInterfaces,
   capability: scopeCapability,
@@ -183,7 +185,7 @@ const themeOptions = computed(() => [
           <NCard id="interception-settings" size="small">
             <template #header><span class="hdr"><Shield :size="16" /> {{ t('settings.intercept') }}</span></template>
             <NRadioGroup v-model:value="cfg.intercept.mode" class="modes">
-              <NRadio value="redirect">
+              <NRadio value="redirect" :disabled="hasEnabledUdpGroups">
                 <b>{{ t('monitor.redirect') }}</b>
                 <div class="hint">{{ t('settings.redirectHint') }}</div>
               </NRadio>
@@ -192,6 +194,7 @@ const themeOptions = computed(() => [
                 <div class="hint">{{ t('settings.tproxyHint') }}</div>
               </NRadio>
             </NRadioGroup>
+            <p v-if="hasEnabledUdpGroups" class="muted">{{ t('groups.udpDisableForRedirect') }}</p>
             <div class="tproxy-readiness">
               <div role="status">
                 <NAlert :type="tproxyNotice.type" :title="t(`settings.tproxyReadiness.${tproxyNotice.title}`)">

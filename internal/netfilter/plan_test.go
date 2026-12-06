@@ -34,12 +34,14 @@ COMMIT
 -A KEENPROXY_UDP -p udp -m udp --dport 53 -j RETURN
 -A KEENPROXY_UDP -p udp -m udp --dport 443 -j RETURN
 -A KEENPROXY_UDP -s 192.168.7.88/32 -j RETURN
+-A KEENPROXY_UDP -p udp -m conntrack --ctstate DNAT --ctdir REPLY -j RETURN
 -A KEENPROXY_UDP -i br0 -s 192.168.7.104/32 -p udp -j TPROXY --on-port 7902 --on-ip 127.0.0.1 --tproxy-mark 0x2000/0x2000
 COMMIT
 *filter
 :KEENPROXY_QUIC - [0:0]
 :KEENPROXY_DNS_GUARD - [0:0]
 -A KEENPROXY_QUIC -s 192.168.7.88/32 -j RETURN
+-A KEENPROXY_QUIC -p udp --dport 443 -m conntrack --ctstate DNAT -j RETURN
 -A KEENPROXY_QUIC -i br0 -s 192.168.7.104/32 -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable
 COMMIT
 `

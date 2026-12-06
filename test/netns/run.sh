@@ -571,9 +571,14 @@ ip -n wan addr add 192.0.2.130/32 dev eth0
 ip netns exec wan python3 -u - <<'PY' >/tmp/multi-lan-udp.log 2>&1 &
 import select, socket
 
-sockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
-for s, host in zip(sockets, ("198.51.100.3", "198.51.100.4")):
-    s.bind((host, 3978))
+sockets = []
+for host, ports in (("198.51.100.3", (3978,)),
+                    ("198.51.100.4", (80, 3977, 3978, 3980, 3981)),
+                    ("198.51.100.5", (3978,))):
+    for port in ports:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.bind((host, port))
+        sockets.append(s)
 print("ready")
 while True:
     readable, _, _ = select.select(sockets, [], [])
@@ -766,6 +771,59 @@ for dst, peer in (("198.51.100.3", "198.51.100.2"), ("198.51.100.4", "198.51.100
         assert reply == b"media-prefix " + peer.encode(), (dst, reply)
 PY
 ok "TPROXY sends raw UDP for exactly the selected /32 through the tunnel without DNS"
+
+# The WAN echo returns the observed source: tunnel server (.2), router
+# direct (.1), or the original LAN source when interception is bypassed.
+api_get config | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+c["lan"]["additional_interfaces"] = ["lan78"]
+c["groups"] = [
+    {"name": "Earlier IP", "target": "direct", "entries": ["198.51.100.3/32"]},
+    {"name": "Ordinary UDP", "target": "ss", "udp_ports": ["80", "3978-3980"]},
+    {"name": "Later IP", "target": "direct", "entries": ["198.51.100.5/32"]},
+]
+c["clients"] = [
+    {"name": "Off client", "mac": "02:00:00:00:77:11", "ip": "192.168.77.11", "mode": "off"},
+    {"name": "Full direct client", "mac": "02:00:00:00:78:10", "ip": "192.168.78.10", "mode": "full", "target": "direct"},
+    {"name": "Split client", "mac": "02:00:00:00:78:11", "ip": "192.168.78.11", "mode": "split"},
+]
+print(json.dumps(c))
+' | multi_lan_apply 'apply wildcard UDP ports'
+
+probe_udp_ports() ( # namespace, source IPv4, then destination:port:expected WAN peer
+	ns=$1 source=$2
+	shift 2
+	ip netns exec "$ns" python3 - "$source" "$@" <<'PY' || fail "UDP port routing from $source"
+import socket, sys
+
+source, *probes = sys.argv[1:]
+for probe in probes:
+    host, port, peer = probe.split(":")
+    payload = b"ordinary UDP port probe"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind((source, 0))
+        s.settimeout(3)
+        s.connect((host, int(port)))
+        s.sendall(payload)
+        reply = s.recv(1024)
+        assert reply == payload + b" " + peer.encode(), (probe, reply)
+PY
+)
+probe_udp_ports client 192.168.77.10 \
+	198.51.100.4:80:198.51.100.2 \
+	198.51.100.4:3977:198.51.100.1 198.51.100.4:3978:198.51.100.2 \
+	198.51.100.4:3980:198.51.100.2 198.51.100.4:3981:198.51.100.1 \
+	198.51.100.3:3978:198.51.100.1 198.51.100.5:3978:198.51.100.2
+probe_udp_ports client 192.168.77.11 198.51.100.4:80:192.168.77.11
+probe_udp_ports client78 192.168.78.10 198.51.100.4:80:198.51.100.1
+probe_udp_ports client78 192.168.78.11 198.51.100.4:80:198.51.100.2
+probe_udp_ports client79 192.168.79.10 198.51.100.4:80:192.168.79.10
+ip netns exec client curl -fsS -m 3 --noproxy '*' 'http://198.51.100.4/?udp-port-tcp-control' >/dev/null ||
+	fail "TCP on a selected UDP port failed"
+awk '$1 == "198.51.100.1" && $7 == "/?udp-port-tcp-control" {found=1} END {exit !found}' /tmp/steam.log ||
+	fail "TCP on a selected UDP port did not stay direct"
+ok "wildcard UDP ports match ordinary datagrams and inclusive ranges in split mode, honor group order, and leave TCP, full, off and unselected ingress alone"
 
 multi_lan_apply 'restore baseline' </tmp/multi-lan-baseline.json
 kill "$UDP_PID"

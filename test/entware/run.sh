@@ -71,11 +71,14 @@ if [ "$arch" = amd64 ]; then
     exit
 fi
 
+CGO_ENABLED=0 GOOS=linux GOARCH=$goarch "$@" build -o "$work/udp-probe" ./test/netns/udp-probe
 docker build --platform "$platform" --build-arg DEBIAN_BASE=arm64v8/debian:bookworm-slim -t "$image" \
     -f test/netns/adguard.Dockerfile test/netns
 docker run --rm --init --privileged --platform "$platform" -e "KP_ENTWARE_FEED=$feed" -e "KP_ENTWARE_ARCH=$arch" \
     --mount "type=bind,source=$work/keenproxy,target=/work/keenproxy,readonly" \
     --mount "type=bind,source=$work/keenproxy-detour-test,target=/work/keenproxy-detour-test,readonly" \
+    --mount "type=bind,source=$work/udp-probe,target=/work/udp-probe,readonly" \
+    --mount "type=bind,source=$PWD/test/netns/udp-ports.sh,target=/work/udp-ports.sh,readonly" \
     --mount "type=bind,source=$work/releases,target=/work/releases,readonly" \
     --mount "type=bind,source=$PWD/tools,target=/work/tools,readonly" \
     --mount "type=bind,source=$PWD/test/entware/topology.sh,target=/work/topology.sh,readonly" \

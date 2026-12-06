@@ -5,6 +5,7 @@ import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, group
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
 import { dnsTunnelError, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
 import { isGeoDownloadConnection } from '../geoip.ts'
+import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../groups.ts'
 import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
 // Only synthetic examples are bundled; the demo never imports runtime configuration.
@@ -151,6 +152,16 @@ function validate(config: Config) {
   }
   for (const group of config.groups ?? []) {
     if (!targets.has(group.target)) throw new Error('Unknown group target')
+    const ports = group.udp_ports
+    if (ports != null && !Array.isArray(ports)) throw new Error('udp_ports must be a list of strings')
+    if (isUdpPortGroup(group)) {
+      if (!group.udp_ports.every(validUdpPort)) throw new Error('udp_ports must be ports or ordered ranges in 1–65535 excluding 53 and 443')
+      if (group.entries?.length || group.countries?.length || group.categories?.length || group.except || group.preset) {
+        throw new Error('udp_ports cannot be combined with entries, GeoIP, or presets')
+      }
+      if (!groupAllowsTarget(group, group.target)) throw new Error('udp_ports cannot target Block')
+      if (!group.disabled && config.intercept.mode !== 'tproxy') throw new Error('udp_ports requires TPROXY for enabled groups')
+    }
     if (group.ndms_profiles?.some((id, i, refs) => !profileIds.has(id) || refs.indexOf(id) !== i)) {
       throw new Error('Group must reference existing NDMS profiles without duplicates')
     }
@@ -245,6 +256,7 @@ export function createDemo(now: () => number = () => Date.now()) {
     saved.lan.interface = primary
     saved.dns.listen = listen
     if (!saved.lan.additional_interfaces?.length) delete saved.lan.additional_interfaces
+    for (const group of saved.groups ?? []) if (!group.udp_ports?.length) delete group.udp_ports
     if (!saved.dns.bypass_sources?.length) delete saved.dns.bypass_sources
     if (!saved.dns.client_ip_upstream) delete saved.dns.client_ip_upstream
     // Null is inherit. Persist omission, never zero.
@@ -354,6 +366,7 @@ function preview(config: Config, id: string, target: string, index?: number) {
   const draft = copy(config)
   draft.groups ??= []
   const previous = index === undefined ? undefined : draft.groups[index]
+  if (previous && isUdpPortGroup(previous)) throw new Error('Presets cannot replace a UDP ports group')
   const old = previous?.entries ?? []
   const managed = previous?.preset?.id === id ? previous.preset : undefined
   const base = new Map((managed?.base ?? []).map(entry => [entryIdentity(entry), entry]))

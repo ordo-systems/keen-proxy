@@ -22,6 +22,7 @@ func TestApplyReportsLegacyRestoreFailureLocation(t *testing.T) {
 			restore := filepath.Join(t.TempDir(), "iptables-restore")
 			script := `#!/bin/sh
 case "$*" in
+  '-w --noflush --test') cat >/dev/null ;;
   '-w --noflush') printf "%s: invalid option -- 'w'\n" "$0" >&2; exit 1 ;;
   '--noflush') awk '/^\*/ { table = $0 } ` + tc.pattern + ` { print ` + tc.stderr + `; exit }' >&2; exit 1 ;;
   *) exit 99 ;;

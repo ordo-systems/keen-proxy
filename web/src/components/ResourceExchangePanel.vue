@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
-import { NAlert, NButton, NModal, useMessage } from 'naive-ui'
+import { NAlert, NButton, NModal, NRadio, NRadioGroup, useMessage } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { isGeo } from '../activation'
 import { api } from '../api'
@@ -14,7 +14,8 @@ import type { ResourceExport, ResourceFormat, ResourceImportPlan, ResourceMode, 
 import { selectableTargets, store, targetLabel } from '../store'
 import type { Group, LocalPreset, Preset } from '../types'
 
-const props = defineProps<{ kind: 'groups' | 'presets'; bundled?: Preset[] }>()
+const props = defineProps<{ kind: 'groups' | 'presets'; bundled?: Preset[]; nativeImportAvailable?: boolean }>()
+const emit = defineEmits<{ nativeImport: [file?: File] }>()
 const { t } = useI18n()
 const message = useMessage()
 const formats: Record<ResourceFormat, { extension: string; mime: string }> = {
@@ -27,6 +28,10 @@ const formats: Record<ResourceFormat, { extension: string; mime: string }> = {
 const rowLimit = 25
 const issueLimit = 10
 const action = ref<'import' | 'export' | null>(null)
+const importKind = ref<'editable' | 'native'>('editable')
+const choosingImport = computed(() => props.kind === 'groups' && action.value === 'import')
+const nativeImport = computed(() => choosingImport.value && importKind.value === 'native')
+let nativeHandoff: { file?: File } | undefined
 const selected = ref('')
 const format = ref<ResourceFormat | ''>('')
 const mode = ref<ResourceMode | ''>('')
@@ -67,7 +72,7 @@ const canCreate = computed(() => props.kind === 'groups' || presets.value.length
 const canImport = computed(() => !!file.value && !!mode.value && (creating.value
   ? canCreate.value && validLocalPresetName(name.value) && (props.kind === 'presets' || routes.value.some(target => target.value === route.value))
   : !!destination.value))
-const canPrepare = computed(() => !busy.value && !!store.state.config && !!format.value &&
+const canPrepare = computed(() => !nativeImport.value && !busy.value && !!store.state.config && !!format.value &&
   (action.value === 'import' ? !store.state.applying && canImport.value : !!source.value))
 const importStale = computed(() => !!plan.value &&
   !resourceDraftMatches(plan.value.snapshot, store.state.config, destination.value))
@@ -87,7 +92,7 @@ const exportStale = computed(() => {
 
 // A late response cannot restore a result after changing the form, closing or navigating away.
 let request = 0
-watch([action, selected, format, mode, name, route, file], () => {
+watch([action, importKind, selected, format, mode, name, route, file], () => {
   request++
   busy.value = false
   plan.value = undefined
@@ -97,13 +102,28 @@ watch([action, selected, format, mode, name, route, file], () => {
 onBeforeUnmount(() => { request++ })
 
 function open(next: 'import' | 'export') {
+  importKind.value = 'editable'
   selected.value = ''
   format.value = ''
   mode.value = ''
   name.value = ''
   route.value = ''
   file.value = undefined
+  nativeHandoff = undefined
   action.value = next
+}
+
+function continueNativeImport() {
+  if (!nativeImport.value || !props.nativeImportAvailable || store.state.applying) return
+  nativeHandoff = { file: format.value === 'srs' ? file.value : undefined }
+  action.value = null
+}
+
+function completeNativeHandoff() {
+  if (!nativeHandoff) return
+  const { file } = nativeHandoff
+  nativeHandoff = undefined
+  emit('nativeImport', file)
 }
 
 async function prepare() {
@@ -178,8 +198,20 @@ function download() {
     </div>
     <p v-if="!api.resourceExchangeAvailable" class="muted">{{ t('resources.demoFileLimit') }}</p>
     <NModal :show="action !== null" preset="card" :title="t(action === 'export' ? 'resources.export' : 'resources.import')"
-      style="width: min(660px, 94vw)" @update:show="shown => { if (!shown) action = null }">
-      <form v-if="action" class="exchange-form" @submit.prevent="prepare">
+      style="width: min(660px, 94vw)" @update:show="shown => { if (!shown) action = null }" @after-leave="completeNativeHandoff">
+      <fieldset v-if="choosingImport" class="import-choice">
+        <legend>{{ t('resources.importKind') }}</legend>
+        <NRadioGroup v-model:value="importKind" :aria-label="t('resources.importKind')" class="import-options">
+          <NRadio value="editable">{{ t('resources.importEditable') }}</NRadio>
+          <NRadio value="native" :disabled="!props.nativeImportAvailable">{{ t('resources.importNative') }}</NRadio>
+        </NRadioGroup>
+        <p v-if="importKind === 'editable'" class="muted">{{ t('resources.importEditableNote') }}</p>
+        <p v-else class="muted">{{ t('resources.importNativeNote') }}</p>
+        <p v-if="!props.nativeImportAvailable" class="muted">{{ t('nativeSRS.unavailable') }}</p>
+      </fieldset>
+      <NButton v-if="nativeImport" type="primary" :disabled="!props.nativeImportAvailable || store.state.applying"
+        data-testid="resource-native-continue" @click="continueNativeImport">{{ t('resources.importNative') }}</NButton>
+      <form v-if="action" v-show="!nativeImport" class="exchange-form" @submit.prevent="prepare">
         <label>
           {{ t(action === 'import' ? 'resources.target' : 'resources.source') }}
           <select v-model="selected" :disabled="busy" data-testid="resource-selection">
@@ -312,6 +344,9 @@ function download() {
 .exchange { margin-bottom: 16px; }
 .exchange-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .exchange p { margin: 8px 0 0; }
+.import-choice { min-width: 0; border: 0; padding: 0; margin: 0 0 14px; }
+.import-choice legend { margin-bottom: 6px; padding: 0; }
+.import-options { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .exchange-form, .result { display: grid; gap: 10px; }
 .exchange-form label { display: grid; gap: 4px; }
 .exchange-form input, .exchange-form select {

@@ -55,7 +55,7 @@ func (d *Daemon) stageNativeSRS(ctx context.Context, data []byte) (string, error
 	if err := d.applyAdmissionLocked(ctx); err != nil {
 		return "", err
 	}
-	if current, err := readNativeSRS(path, digest); err == nil {
+	if current, err := readNativeSRS(d.nativeSRSDir, digest); err == nil {
 		current.Close()
 		now := time.Now()
 		if err := os.Chtimes(path, now, now); err != nil {
@@ -85,15 +85,21 @@ func (d *Daemon) OpenNativeSRS(digest string) (*os.File, error) {
 	if !validNativeDigest(digest) {
 		return nil, ErrNativeSRSMissing
 	}
-	return readNativeSRS(model.NativeRuleSetPath(d.nativeSRSDir, digest), digest)
+	return readNativeSRS(d.nativeSRSDir, digest)
 }
 
-func readNativeSRS(path, digest string) (*os.File, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+func readNativeSRS(dir, digest string) (*os.File, error) {
+	root, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, ErrNativeSRSMissing
 	}
-	file := os.NewFile(uintptr(fd), path)
+	defer unix.Close(root)
+	// A validated digest selects a direct child; do not follow a blob symlink.
+	fd, err := unix.Openat(root, digest+".srs", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, ErrNativeSRSMissing
+	}
+	file := os.NewFile(uintptr(fd), "native-srs")
 	info, err := file.Stat()
 	if err == nil && info.Mode().IsRegular() && info.Size() > 0 && info.Size() <= resourceexchange.MaxNativeSRSBytes {
 		h := sha256.New()

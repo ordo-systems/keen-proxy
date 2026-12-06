@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -72,6 +73,31 @@ func TestNativeSRSStagingAndMissingApply(t *testing.T) {
 			file.Close()
 		}
 		t.Fatalf("damaged cache read: %v", err)
+	}
+}
+
+func TestNativeSRSBackupRejectsBlobSymlink(t *testing.T) {
+	cfg := quietConfig(t)
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{})
+	t.Cleanup(d.shutdown)
+	digest, err := d.StageNativeSRS(t.Context(), nativeSRSFixture(t, "fixture.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := model.NativeRuleSetPath(d.nativeSRSDir, digest)
+	outside := filepath.Join(t.TempDir(), "backup.srs")
+	if err := os.Rename(blob, outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, blob); err != nil {
+		t.Fatal(err)
+	}
+	file, err := d.OpenNativeSRS(digest)
+	if file != nil {
+		file.Close()
+	}
+	if file != nil || !errors.Is(err, ErrNativeSRSMissing) {
+		t.Fatalf("backup followed blob symlink: %v", err)
 	}
 }
 

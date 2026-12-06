@@ -51,7 +51,18 @@ func (d *Daemon) FetchNativeSRS(ctx context.Context, url string) (string, error)
 }
 
 func (d *Daemon) fetchNativeSRS(ctx context.Context, url string) (string, error) {
-	data, err := subscription.FetchNativeSRS(ctx, url, resourceexchange.MaxNativeSRSBytes)
+	d.mu.Lock()
+	if err := d.applyAdmissionLocked(ctx); err != nil {
+		d.mu.Unlock()
+		return "", err
+	}
+	if d.cfg == nil {
+		d.mu.Unlock()
+		return "", ErrConfigStarting
+	}
+	lan := d.cfg.LAN.IngressInterfaces()
+	d.mu.Unlock()
+	data, err := subscription.FetchNativeSRS(ctx, url, resourceexchange.MaxNativeSRSBytes, lan)
 	if err != nil {
 		return "", NativeSRSDiagnostic(err.Error())
 	}

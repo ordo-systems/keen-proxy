@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/idna"
@@ -49,11 +50,11 @@ var (
 )
 
 func newFeedClient(origin *url.URL, policy DestinationPolicy) *http.Client {
-	public := newFeedTransport(netip.AddrPort{})
+	public := newFeedTransport(netip.AddrPort{}, net.Dialer{})
 	var transport http.RoundTripper = public
 	if policy == AllowLocalLiteral {
 		if endpoint := LocalLiteralEndpoint(origin); endpoint.IsValid() {
-			transport = &localFeedTransport{origin: origin, local: newFeedTransport(endpoint), public: public}
+			transport = &localFeedTransport{origin: origin, local: newFeedTransport(endpoint, net.Dialer{}), public: public}
 		}
 	}
 	return &http.Client{Transport: transport, CheckRedirect: checkFeedRedirect}
@@ -105,8 +106,7 @@ func localFeedIP(ip netip.Addr) bool {
 	return ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || sharedIPv4.Contains(ip)
 }
 
-func newFeedTransport(local netip.AddrPort) *http.Transport {
-	var dialer net.Dialer
+func newFeedTransport(local netip.AddrPort, dialer net.Dialer) *http.Transport {
 	// Never use an environment proxy or share connections across fetch policies.
 	return &http.Transport{
 		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -277,9 +277,13 @@ func Fetch(ctx context.Context, rawURL, installationSecret string, policy Destin
 }
 
 // FetchNativeSRS downloads raw rule-set bytes from public HTTPS endpoints only.
-// The same policy applies to redirects, and failures never return URLs or bytes.
-func FetchNativeSRS(ctx context.Context, rawURL string, maxBytes int64) ([]byte, error) {
-	client := newFeedClient(nil, PublicOnly)
+// The same policy applies to redirects, including the route check for each dial.
+func FetchNativeSRS(ctx context.Context, rawURL string, maxBytes int64, lan []string) ([]byte, error) {
+	client := &http.Client{Transport: newFeedTransport(netip.AddrPort{}, net.Dialer{
+		ControlContext: func(ctx context.Context, _, address string, _ syscall.RawConn) error {
+			return checkNativeSRSEgress(ctx, address, lan)
+		},
+	})}
 	defer client.CloseIdleConnections()
 	return fetchNativeSRS(ctx, rawURL, maxBytes, client)
 }

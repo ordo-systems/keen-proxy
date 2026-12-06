@@ -16,7 +16,7 @@ func TestFetchNativeSRSRejectsUnsafeURL(t *testing.T) {
 		{"https://127.0.0.1/private-token", "destination is not allowed"},
 		{"https://[::1]/private-token", "destination is not allowed"},
 	} {
-		body, err := FetchNativeSRS(t.Context(), tc.url, 1024)
+		body, err := FetchNativeSRS(t.Context(), tc.url, 1024, nil)
 		assertNativeSRSFailure(t, body, err, tc.want)
 	}
 }

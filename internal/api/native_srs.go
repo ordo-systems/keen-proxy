@@ -185,6 +185,8 @@ func writeNativeSRSError(w http.ResponseWriter, err error, fallback string) {
 		writeError(w, http.StatusConflict, daemon.ErrNativeSRSBusy.Error())
 	case errors.Is(err, daemon.ErrNativeSRSActivationBlocked):
 		writeError(w, http.StatusConflict, daemon.ErrNativeSRSActivationBlocked.Error())
+	case errors.Is(err, daemon.ErrConfigStarting):
+		writeError(w, http.StatusServiceUnavailable, daemon.ErrConfigStarting.Error())
 	case errors.Is(err, context.DeadlineExceeded):
 		writeError(w, http.StatusGatewayTimeout, "native SRS operation timed out")
 	case errors.As(err, &diagnostic):

@@ -332,6 +332,31 @@ Availability depends on the platform and read access to NDMS, not on a specific 
 
 Keep a YAML backup from before upgrading and before editing mappings if you may downgrade to a release that only supports a single NDMS policy. Such releases cannot read the new mappings.
 
+#### Let Wi-Fi clients inherit their subnet while NDMS sync stays on { #ndms-subnet-inheritance }
+
+Use this setup if joining a particular Wi-Fi network should be enough to pick up its KeenProxy routing, without configuring every phone, TV, or laptop. You can keep NDMS profile mappings for devices that need a policy regardless of which Wi-Fi network they join. If you only need routing by subnet, leave NDMS sync off or remove all its mappings; the option below is not needed.
+
+**Why an included subnet can show a device as “Not included”.** In Keenetic, **Default segment policy** means the device has no policy assigned to it individually. It still uses the router's policy for that segment. NDMS profile sync reads individual assignments; it does not import the segment's router policy. By default, when sync is active, KeenProxy marks known devices with no matching profile as **NDMS policy / Not included**, even inside an included subnet.
+
+**Example: a guest network in Split mode**
+
+1. In Keenetic, attach the guest Wi-Fi network to its own segment. Leave the guest devices on **Default segment policy**. Keep a working internet uplink in the router's policy for that segment. You do not need to add the VPN connections configured inside KeenProxy to the router's policy.
+2. In KeenProxy, open **Connections → Clients**, find the guest IPv4 subnet, turn on its participation, and choose **Split**. If you add the subnet manually, also check that the segment's LAN interface is selected for interception. In **Whitelist**, point the domains you want to tunnel to the desired connection. The subnet uses the regular Split rules, not the group selection for a mapped NDMS profile.
+3. In **NDMS profile sync**, keep the mappings you need and enable **Use KeenProxy subnet settings for devices on the router’s default segment policy**. If a guest device has a **Device override**, choose **Reset to NDMS or network**. Click **Apply**.
+
+The option applies to **all** devices without an individual router assignment that NDMS knows about, not just to the guest subnet. Each device uses the KeenProxy policy for its own subnet, which can still be **Not included**. The option is off by default so existing configurations do not change on upgrade. In YAML, set `ndms_inherit_unassigned: true`; omit the key or set it to `false` to restore the previous behavior.
+
+| What the device has | What KeenProxy uses with the option enabled |
+| --- | --- |
+| A manual KeenProxy mode or connection | The device override, before NDMS or subnet settings |
+| An explicit Keenetic policy mapped to rule groups | Split, using that profile's groups |
+| An explicit Keenetic policy that is unmapped or has no groups | Not included, even on an included subnet |
+| No individual Keenetic policy, or the device is unknown to NDMS | The KeenProxy subnet settings, unless the device has a manual override |
+
+**Check the result.** Refresh the client list after applying. The joined device should be under the expected subnet and show **Uses network settings**. The subnet counter counts devices that inherit settings, not devices that use a VPN. In Split mode, test one domain from a rule that uses the tunnel and one domain that matches no rule; an arbitrary IP-check site can legitimately go direct.
+
+If the device still shows **NDMS policy**, check for an individual policy in Keenetic and refresh NDMS in KeenProxy. If it shows **Device override**, reset that override and apply again. If it is missing from the subnet, check its current IPv4 address and the segment's selected ingress. The inheritance option does not change how KeenProxy discovers devices or assigns them to subnets.
+
 ### Discover local networks
 
 **Clients** suggests IPv4 subnets on recognized LAN interfaces without changing settings. Turn on a safe suggestion to add its interface to ingress if needed and create a split-routing policy in the draft. You can change the routing mode before Apply. Turning the subnet off again does not remove its interface or disable DNS interception there. An interface disappearing does not delete its saved policy.

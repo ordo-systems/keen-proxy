@@ -69,6 +69,8 @@ type Config struct {
 	NDMSPolicy string `yaml:"ndms_policy,omitempty" json:"ndms_policy,omitempty"`
 	// NDMSProfiles opts into routing by router policy, including profiles with no assigned groups.
 	NDMSProfiles []NDMSProfile `yaml:"ndms_profiles,omitempty" json:"ndms_profiles,omitempty"`
+	// NDMSInheritUnassigned leaves hosts without an explicit router policy to normal subnet routing.
+	NDMSInheritUnassigned bool `yaml:"ndms_inherit_unassigned,omitempty" json:"ndms_inherit_unassigned,omitempty"`
 
 	LocalPresets []LocalPreset `yaml:"local_presets,omitempty" json:"local_presets,omitempty"`
 

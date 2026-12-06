@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { NButton, NSelect } from 'naive-ui'
+import { NButton, NCheckbox, NSelect } from 'naive-ui'
 import { groupKey } from '../groups'
 import { store, targetLabel } from '../store'
 import {
@@ -79,6 +79,14 @@ function remove(id: string) {
         {{ t('clients.ndms.refresh') }}
       </NButton>
     </header>
+    <NCheckbox
+      v-if="cfg && profiles.length"
+      :checked="!!cfg.ndms_inherit_unassigned"
+      :disabled="loading"
+      @update:checked="cfg.ndms_inherit_unassigned = $event || undefined"
+    >
+      {{ t('clients.ndms.inheritUnassigned') }}
+    </NCheckbox>
     <div v-for="(row, index) in rows" :key="row.profile.id" class="ndms-row">
       <div class="ndms-profile">
         <strong>{{ row.name }}</strong>

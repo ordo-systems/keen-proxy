@@ -57,7 +57,7 @@ func TestNDMSPolicyAPIAndDraft(t *testing.T) {
 func TestNDMSMappedProfilesAPIRoundTrip(t *testing.T) {
 	s, fake := newServer()
 	h := s.Handler()
-	preview := do(t, h, "POST", "/api/config/import", `{"yaml":"ndms_profiles: [{id: private-scope}, {id: private-all, all_groups: true}]\ngroups: [{name: scoped, target: direct, entries: [example.org], ndms_profiles: [private-scope]}]"}`, "secret", lan)
+	preview := do(t, h, "POST", "/api/config/import", `{"yaml":"ndms_inherit_unassigned: true\nndms_profiles: [{id: private-scope}, {id: private-all, all_groups: true}]\ngroups: [{name: scoped, target: direct, entries: [example.org], ndms_profiles: [private-scope]}]"}`, "secret", lan)
 	if preview.Code != http.StatusOK || fake.applyCalls != 0 {
 		t.Fatalf("mapping preview: %d %s, apply calls=%d", preview.Code, preview.Body, fake.applyCalls)
 	}
@@ -79,6 +79,9 @@ func TestNDMSMappedProfilesAPIRoundTrip(t *testing.T) {
 	want := []model.NDMSProfile{{ID: "private-scope"}, {ID: "private-all", AllGroups: true}}
 	assertMapping := func(cfg *model.Config) {
 		t.Helper()
+		if !cfg.NDMSInheritUnassigned {
+			t.Fatal("NDMS subnet inheritance preference did not round-trip")
+		}
 		if cfg.NDMSPolicy != "" || !slices.Equal(cfg.NDMSProfiles, want) ||
 			len(cfg.Groups) != 1 || cfg.Groups[0].Target != model.TargetDirect || !slices.Equal(cfg.Groups[0].NDMSProfiles, []string{want[0].ID}) {
 			t.Fatalf("mapping did not round-trip: profiles=%+v groups=%+v", cfg.NDMSProfiles, cfg.Groups)

@@ -1,13 +1,14 @@
 // Package subscription fetches VPN subscription payloads and parses them into
-// connection profiles. Supported formats are base64-encoded link lists, plain
-// link lists, and sing-box JSON outbound collections.
+// connection profiles. It accepts plain or base64 link lists and Clash YAML,
+// as well as sing-box JSON outbound collections.
 package subscription
 
 import (
 	"bufio"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,16 +42,23 @@ func Parse(body []byte) ([]Server, error) {
 		return nil, fmt.Errorf("provider returned a web page instead of a subscription; check the URL or try again")
 	}
 	if strings.HasPrefix(text, "{") || strings.HasPrefix(text, "[") {
-		return parseJSON(text)
+		servers, err := parseJSON(text)
+		if err == nil || text[0] == '[' || !looksLikeClash(text) {
+			return servers, err
+		}
+		return parseClash(text)
+	}
+	if looksLikeClash(text) {
+		return parseClash(text)
 	}
 	if decoded, ok := decodeBase64(text); ok {
 		text = decoded
-	}
-	if strings.Contains(text, "proxies:") {
-		return nil, fmt.Errorf("Clash YAML subscriptions are not supported; use a link list or sing-box JSON")
+		if looksLikeClash(text) {
+			return parseClash(text)
+		}
 	}
 	var out []Server
-	seen := map[string]bool{}
+	seen := map[[32]byte]bool{}
 	// Scan line by line so the server cap bounds work on hostile feeds too;
 	// splitting the whole body first would allocate one entry per line.
 	sc := bufio.NewScanner(strings.NewReader(text))
@@ -67,11 +75,11 @@ func Parse(body []byte) ([]Server, error) {
 		if err != nil || !ValidLinkOutbound(o) {
 			continue
 		}
-		fp := outboundFingerprint(o)
-		if seen[fp] {
+		key := outboundProfileKey(o)
+		if seen[key] {
 			continue
 		}
-		seen[fp] = true
+		seen[key] = true
 		out = append(out, Server{Name: links.Name(line), Link: line})
 		if len(out) >= MaxServers {
 			break
@@ -87,8 +95,8 @@ func Parse(body []byte) ([]Server, error) {
 }
 
 // decodeBase64 accepts standard and URL alphabets with or without padding,
-// ignoring the whitespace some providers insert. It only accepts a decoding
-// that looks like a link list.
+// ignoring the whitespace some providers insert. Only recognize decoded
+// content that looks like a link list or a Clash subscription.
 func decodeBase64(text string) (string, bool) {
 	stripped := strings.Map(func(r rune) rune {
 		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
@@ -101,8 +109,8 @@ func decodeBase64(text string) (string, bool) {
 		if err != nil || !utf8.Valid(raw) {
 			continue
 		}
-		decoded := string(raw)
-		if strings.Contains(decoded, "://") {
+		decoded := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
+		if strings.Contains(decoded, "://") || looksLikeClash(decoded) {
 			return decoded, true
 		}
 	}
@@ -191,7 +199,7 @@ func parseJSON(text string) ([]Server, error) {
 
 func parseJSONEntries(dec *json.Decoder) ([]Server, error) {
 	var out []Server
-	seen := map[string]bool{}
+	seen := map[[32]byte]bool{}
 	scanned := 0
 	capped := false
 	var item json.RawMessage
@@ -224,11 +232,11 @@ func parseJSONEntries(dec *json.Decoder) ([]Server, error) {
 		if !ok {
 			continue
 		}
-		fp := outboundFingerprint(clean)
-		if seen[fp] {
+		key := outboundProfileKey(clean)
+		if seen[key] {
 			continue
 		}
-		seen[fp] = true
+		seen[key] = true
 		out = append(out, Server{Name: name, Outbound: clean})
 	}
 	// Consume any remaining entries past the cap, then require the closing
@@ -300,25 +308,45 @@ func (s Server) ParseOutbound() (links.Outbound, error) {
 	return s.Outbound, nil
 }
 
-// Fingerprint identifies compiled server content for stable IDs and change
-// detection. Link fragments and parameter order do not affect it, so provider
-// renames do not churn connection IDs.
-func (s Server) Fingerprint() string {
+// profileKey is the process-local HMAC key for matching profiles. It is never
+// persisted, and profile digests are never used as external identifiers.
+var profileKey = newProfileKey()
+
+func newProfileKey() [sha256.Size]byte {
+	var key [sha256.Size]byte
+	rand.Read(key[:]) // documented to always fill the buffer
+	return key
+}
+
+// ProfileKey compares compiled server content within this process. Link
+// fragments and query parameter order do not affect the key.
+func (s Server) ProfileKey() [32]byte {
 	if s.Link != "" {
 		if o, err := links.Parse(s.Link); err == nil {
-			return outboundFingerprint(o)
+			return outboundProfileKey(o)
 		}
-		return fingerprint(s.Link)
+		return keyedProfileKey([]byte(s.Link))
 	}
-	return outboundFingerprint(s.Outbound)
+	return outboundProfileKey(s.Outbound)
 }
 
-func outboundFingerprint(o map[string]any) string {
-	raw, _ := json.Marshal(o)
-	return fingerprint(string(raw))
+// outboundProfileKey hashes the canonical JSON form of a compiled outbound
+// straight into the HMAC, without an intermediate string. encoding/json sorts
+// map keys, so parameter order does not affect the key.
+func outboundProfileKey(o map[string]any) [32]byte {
+	raw, err := json.Marshal(o)
+	if err != nil {
+		// Parsed outbounds are always serializable; only a caller-built Server
+		// can reach this. Keep even the fallback keyed, never raw content.
+		return keyedProfileKey(nil)
+	}
+	return keyedProfileKey(raw)
 }
 
-func fingerprint(s string) string {
-	sum := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(sum[:8])
+func keyedProfileKey(raw []byte) [32]byte {
+	mac := hmac.New(sha256.New, profileKey[:])
+	_, _ = mac.Write(raw)
+	var key [32]byte
+	mac.Sum(key[:0])
+	return key
 }

@@ -3,6 +3,7 @@ package subscription
 import (
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Remote feeds are untrusted input: the parser decodes them into proxy
@@ -17,27 +18,28 @@ import (
 // sanitizeOutbound. Anything outside these lists is dropped, so a feed cannot
 // smuggle engine options through a supported protocol.
 var proxyFields = map[string][]string{
-	"shadowsocks": {"method", "password", "udp_over_tcp", "udp_over_tcp_version"},
-	"vmess":       {"uuid", "security", "alter_id", "global_padding", "authenticated_length", "packet_encoding"},
-	"vless":       {"uuid", "flow", "packet_encoding", "encryption"},
-	"trojan":      {"password"},
+	"shadowsocks": {"method", "password", "udp_over_tcp", "udp_over_tcp_version", "network"},
+	"vmess":       {"uuid", "security", "alter_id", "global_padding", "authenticated_length", "packet_encoding", "network"},
+	"vless":       {"uuid", "flow", "packet_encoding", "encryption", "network"},
+	"trojan":      {"password", "network"},
 	"hysteria": {
 		"up", "down", "up_mbps", "down_mbps", "obfs", "obfs_password", "auth", "auth_str",
 		"recv_window_conn", "recv_window", "disable_mtu_discovery", "server_ports", "hop_interval",
 	},
 	"hysteria2": {
 		"up_mbps", "down_mbps", "obfs", "obfs_password", "password", "brutal_debug",
-		"server_ports", "hop_interval",
+		"server_ports", "hop_interval", "hop_interval_max", "bbr_profile",
 	},
 	"tuic": {
 		"uuid", "password", "congestion_control", "udp_relay_mode", "udp_over_stream",
 		"zero_rtt_handshake",
 	},
-	"anytls":    {"password", "idle_session_check_interval", "idle_session_timeout", "min_idle_session"},
-	"shadowtls": {"password", "version"},
-	"naive":     {"username", "password", "quic", "insecure_concurrency"},
-	"socks":     {"version", "username", "password", "udp_over_tcp", "udp_over_tcp_version"},
-	"http":      {"username", "password", "path", "headers"},
+	"anytls":      {"password", "idle_session_check_interval", "idle_session_timeout", "min_idle_session"},
+	"shadowtls":   {"password", "version"},
+	"naive":       {"username", "password", "quic", "insecure_concurrency"},
+	"socks":       {"version", "username", "password", "udp_over_tcp", "udp_over_tcp_version", "network"},
+	"http":        {"username", "password", "path", "headers"},
+	"trusttunnel": {"username", "password", "network", "quic", "quic_congestion_control", "health_check"},
 }
 
 // sharedProxyFields are dial options every accepted proxy profile may carry.
@@ -144,6 +146,23 @@ func SanitizeOutbound(o map[string]any) (map[string]any, bool) {
 			continue
 		}
 		switch name {
+		case "network":
+			if validProfileNetwork(val) {
+				out[name] = val
+			}
+		case "hop_interval_max":
+			maximum, ok := val.(string)
+			maxDelay, err := time.ParseDuration(maximum)
+			minimum, _ := o["hop_interval"].(string)
+			minDelay, minErr := time.ParseDuration(minimum)
+			if ok && err == nil && minErr == nil && minDelay >= 5*time.Second && maxDelay >= minDelay {
+				out[name] = maximum
+			}
+		case "bbr_profile":
+			switch val {
+			case "standard", "conservative", "aggressive":
+				out[name] = val
+			}
 		case "tls":
 			t, ok := sanitizeNested(val, tlsFields)
 			if !ok {
@@ -187,6 +206,24 @@ func SanitizeOutbound(o map[string]any) (map[string]any, bool) {
 		}
 	}
 	return out, true
+}
+
+// Keep valid sing-box NetworkList options in either JSON representation.
+func validProfileNetwork(v any) bool {
+	switch n := v.(type) {
+	case string:
+		return n == "tcp" || n == "udp"
+	case []any:
+		for _, item := range n {
+			network, ok := item.(string)
+			if !ok || (network != "tcp" && network != "udp") {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 // sanitizeNested keeps allowlisted fields of an optional object option.

@@ -234,6 +234,7 @@ export interface Config {
   // Legacy single NDMS profile using all rule groups.
   ndms_policy?: string
   ndms_profiles?: NdmsProfile[]
+  ndms_inherit_unassigned?: boolean
   // Omitted or null uses the startup Go limit, or the daemon's 768 MiB default.
   system?: { memory_limit_mib?: number | null } | null
   // Opaque token stamped by the daemon; PUT carries the draft's base token.

@@ -326,6 +326,8 @@ For example, add **With VPN**, select the groups you want, and leave **Without V
 
 Devices unknown to NDMS keep their network or device settings. An explicit device mode or connection overrides NDMS; a name or pinned address alone does not. Resetting the device override retains the name and pinned address and returns the device to its current NDMS or network settings.
 
+If devices use **Default segment policy** in Keenetic, enable **Use KeenProxy subnet settings for devices on the router’s default segment policy** and click **Apply**. This option is off by default (`ndms_inherit_unassigned` in YAML). It uses the device’s KeenProxy subnet settings, not the NDMS policy assigned to the router segment. Devices with an explicit router policy still follow their profile mapping, even if it is unmapped or has no groups.
+
 If NDMS becomes temporarily unreadable, the panel shows the retained policy list and the last accepted membership continues to apply to the existing mappings. Device addresses still come from local discovery or explicit pins. If no membership was accepted, including after a restart, devices keep their normal network and device settings until a successful NDMS read. The panel reports missing policies without deleting their mappings. NDMS participation does not turn off DNS interception and is not a kill switch.
 
 Availability depends on the platform and read access to NDMS, not on a specific firmware version. On other platforms, the section is hidden unless saved mappings need to remain visible and removable. A working NDMS without policies is reported separately from an unreachable NDMS endpoint.

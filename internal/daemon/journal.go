@@ -122,6 +122,13 @@ func configChanges(prev, cfg *model.Config) string {
 	if prev.NDMSPolicy != cfg.NDMSPolicy || !slices.Equal(prev.NDMSProfiles, cfg.NDMSProfiles) {
 		parts = append(parts, "NDMS policy selection changed")
 	}
+	if prev.NDMSInheritUnassigned != cfg.NDMSInheritUnassigned {
+		if cfg.NDMSInheritUnassigned {
+			parts = append(parts, "NDMS subnet inheritance enabled")
+		} else {
+			parts = append(parts, "NDMS subnet inheritance disabled")
+		}
+	}
 	if lanIngressChanged(prev.LAN, cfg.LAN) {
 		parts = append(parts, "LAN interfaces changed")
 	}

@@ -712,13 +712,11 @@ class StressTests(unittest.TestCase):
         bad = Echo(limit=3, corrupt=True)
         lookup, ordered = stress.bind_states([bad])
         published = []
-        with patch.object(stress.time, "time", side_effect=lambda: 52.0 if bad.closed else 51.0):
-            code = stress.run_client(
-                [bad], lookup, ordered, threading.Event(), Absent(), published.append,
-                lambda: 1.0, lambda r, w, e, timeout: (list(r), list(w), []), 10)
+        code = stress.run_client(
+            [bad], lookup, ordered, threading.Event(), Absent(), published.append,
+            lambda: 1.0, lambda r, w, e, timeout: (list(r), list(w), []), 10)
         self.assertEqual(code, 1)
         self.assertIn("payload mismatch", published[-1]["errors"][0])
-        self.assertEqual(published[-1]["client_close_unix_seconds"], 51.0)
 
     def test_stop_beats_the_deadline_and_a_hung_client_fails(self):
         stop = threading.Event()
@@ -743,7 +741,6 @@ class StressTests(unittest.TestCase):
 
     def test_open_streams_configures_sockets_and_closes_them_on_failure(self):
         created = []
-        cutoffs = []
 
         def connect(_address, _timeout):
             if created:
@@ -752,10 +749,8 @@ class StressTests(unittest.TestCase):
             created.append(sock)
             return sock
 
-        with patch.object(stress.time, "time", side_effect=lambda: 52.0 if created[0].closed else 51.0):
-            with self.assertRaises(OSError):
-                stress.open_streams("127.0.0.1", 9, 2, 1, connect=connect, record_close=cutoffs.append)
-        self.assertEqual(cutoffs, [51.0])
+        with self.assertRaises(OSError):
+            stress.open_streams("127.0.0.1", 9, 2, 1, connect=connect)
         self.assertTrue(created[0].closed)
         created.clear()
 
@@ -804,15 +799,13 @@ class StressTests(unittest.TestCase):
             fixture = type("F", (), {"processes": [("stress", process)]})()
             state = {"client": (process, root / "state", root / "missing" / "stop")}
             # Simulate a kill syscall failure: the client must remain owned.
-            with patch.object(stress.time, "time", side_effect=[100.0, 105.0]):
-                with patch.object(process, "kill", side_effect=OSError("kill denied")):
-                    with self.assertRaisesRegex(OSError, "kill denied"):
-                        stress.release_client(fixture, state)
-                self.assertIs(state["client"][0], process)
-                self.assertEqual(fixture.processes, [("stress", process)])
-                with self.assertRaises(FileNotFoundError):
+            with patch.object(process, "kill", side_effect=OSError("kill denied")):
+                with self.assertRaisesRegex(OSError, "kill denied"):
                     stress.release_client(fixture, state)
-            self.assertEqual(state["client_stop_unix_seconds"], 100.0)
+            self.assertIs(state["client"][0], process)
+            self.assertEqual(fixture.processes, [("stress", process)])
+            with self.assertRaises(FileNotFoundError):
+                stress.release_client(fixture, state)
             self.assertIsNone(state["client"])
             self.assertEqual(process.poll(), -9)
             self.assertEqual(fixture.processes, [])
@@ -1036,10 +1029,8 @@ class StressTests(unittest.TestCase):
                 return report, json.loads((directory / "live-stall.json").read_text())
 
         def final(state_path, errors):
-            state = dict(live_state(10.0), live=0, errors=errors, published_at=stress.time.monotonic())
-            if errors:
-                state["client_close_unix_seconds"] = 100.0
-            scenario.save_json(state_path, state)
+            scenario.save_json(state_path, dict(live_state(10.0), live=0, errors=errors,
+                                                published_at=stress.time.monotonic()))
 
         reset = ["stream 3 (port 40003): reset"]
         healthy = lambda path: final(path, [])
@@ -1054,7 +1045,6 @@ class StressTests(unittest.TestCase):
         self.assertEqual(report["diagnostic_signal_at"], capture["diagnostic_signal_at"])
         self.assertGreater(report["client_last_publication"]["published_at"], report["diagnostic_signal_at"])
         self.assertEqual(report["client_last_publication"]["live"], 0)
-        self.assertEqual(report["client_close_unix_seconds"], 100.0)
 
         # A reset published before the dump: the times show the order, and
         # there is still no attribution.

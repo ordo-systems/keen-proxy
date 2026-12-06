@@ -42,7 +42,6 @@ GO_SIGQUIT_HEADER = b"SIGQUIT: quit"
 KILL_TIMEOUT = 5
 CLIENT_DEADLINE = 90
 PAGE_BYTES = 65536
-TCP_TRACE_PACKETS = 2048
 HARD_RSS_BYTES = 384 * 1024 * 1024
 MIN_BPS = 50 * 1_000_000
 HEAVY = scenario.TAGS[0]
@@ -75,10 +74,6 @@ LIMITS = {
 
 class StressError(scenario.ScenarioError):
     pass
-
-
-class TCPTraceError(Exception):
-    """Optional trace collection did not start."""
 
 
 class StreamStalled(StressError):
@@ -543,9 +538,7 @@ def release_client(fixture, run_state):
     client = run_state.get("client")
     if client is None:
         return None
-    process, state_path, stop_path = client
-    run_state.setdefault("client_stop_unix_seconds", time.time())
-    run_state["client_state_path"] = state_path
+    process, _state_path, stop_path = client
     try:
         stop_owned(process, stop_path)
     finally:
@@ -590,35 +583,14 @@ def apply_transport(config, server):
 
 
 class StressFixture(scenario.Fixture):
-    """Use the shared fixture with stress transport and daemon limits."""
+    """Same namespaces and cleanup. Transport and the daemon limit are the only overrides."""
 
-    def launch(self, namespace, label, *args, check_health=True):
-        return super().launch(namespace, label, *prefix_daemon(label, args), check_health=check_health)
+    def launch(self, namespace, label, *args):
+        return super().launch(namespace, label, *prefix_daemon(label, args))
 
     def configuration(self):
         config, server = super().configuration()
         return apply_transport(config, server)
-
-
-def start_tcp_trace(fixture, role, namespace):
-    """Record only synthetic TCP control headers with interface and direction."""
-    label = "tcp-control-" + role
-    process = fixture.launch(
-        namespace, label, "tcpdump", "-i", "any", "-y", "LINUX_SLL2",
-        "-e", "-tt", "-nn", "-S", "-l", "-s", "96", "-c", TCP_TRACE_PACKETS,
-        f"ip and host {scenario.TARGETS[0]} and tcp port {scenario.PORT} "
-        "and tcp[tcpflags] & (tcp-syn|tcp-fin|tcp-rst) != 0",
-        check_health=False,
-    )
-    log = fixture.directory / (label + ".log")
-    deadline = time.monotonic() + 5
-    while process.poll() is None:
-        if "listening on any," in log.read_text():
-            return
-        if time.monotonic() >= deadline:
-            raise TCPTraceError(label + " capture was not ready; see " + log.name)
-        time.sleep(0.05)
-    raise TCPTraceError(label + " exited before traffic; see " + log.name)
 
 
 def bind_states(sockets):
@@ -632,16 +604,14 @@ def bind_states(sockets):
 
 
 def close_all(sockets, errors):
-    close_at = time.time()
     for sock in sockets:
         try:
             sock.close()
         except OSError as exc:
             errors.append("socket close failed: " + str(exc))
-    return close_at
 
 
-def open_streams(target, port, count, timeout, connect=socket.create_connection, record_close=None):
+def open_streams(target, port, count, timeout, connect=socket.create_connection):
     sockets = []
     try:
         for _index in range(count):
@@ -651,22 +621,18 @@ def open_streams(target, port, count, timeout, connect=socket.create_connection,
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         return sockets
     except Exception:
-        close_at = close_all(sockets, [])
-        if record_close is not None:
-            record_close(close_at)
+        close_all(sockets, [])
         raise
 
 
 def finish_client(sockets, ordered, errors, seq, publish, monotonic, stop, stop_path, deadline):
-    close_at = close_all(sockets, errors)
+    close_all(sockets, errors)
     for state in ordered:
         state["live"] = False
     if monotonic() >= deadline and not (stop.is_set() or stop_path.exists()):
         errors.append("client safety deadline")
     try:
-        final = publication(ordered, errors, monotonic(), seq + 1)
-        final["client_close_unix_seconds"] = close_at
-        publish(final)
+        publish(publication(ordered, errors, monotonic(), seq + 1))
     except Exception as exc:
         errors.append(str(exc))
 
@@ -698,12 +664,10 @@ def install_stop(stop):
 def client_main(target, state_path, stop_path):
     stop = threading.Event()
     install_stop(stop)
-    cutoff = {}
     try:
-        sockets = open_streams(target, scenario.PORT, STREAMS, 8,
-                               record_close=lambda stamp: cutoff.update(client_close_unix_seconds=stamp))
+        sockets = open_streams(target, scenario.PORT, STREAMS, 8)
     except Exception as exc:
-        scenario.save_json(state_path, {**publication([], [str(exc)], time.monotonic(), 1), **cutoff})
+        scenario.save_json(state_path, publication([], [str(exc)], time.monotonic(), 1))
         return 1
     lookup, ordered = bind_states(sockets)
     return run_client(
@@ -1018,7 +982,6 @@ def capture_live_stall(fixture, stall, run_state=None):
         client_before = client_snapshot(run_state)
         capture["client_before_signal"] = client_before
         capture["diagnostic_shutdown_at"] = time.monotonic()
-        capture["diagnostic_shutdown_unix_seconds"] = time.time()
         scenario.save_json(path, capture)
         sent = []
         capture["goroutines"] = dump_goroutines(fixture, sent=sent)
@@ -1041,11 +1004,6 @@ def execute(fixture, result, run_state, monotonic=time.monotonic, sleep=time.sle
         idle_observation(fixture.daemon, pid, *session_counts(fixture))
 
     run_timed(result, "idle", IDLE_SECONDS, memory, idle, cpu, ticks, monotonic, sleep)
-    for role, namespace in (("router", fixture.router), ("wan", fixture.wan)):
-        try:
-            start_tcp_trace(fixture, role, namespace)
-        except (OSError, TCPTraceError) as exc:
-            result.setdefault("tcp_trace_errors", {})[role] = str(exc)
     run_state["client"] = launch_client(fixture)
     wait_ready(fixture, run_state["client"], monotonic)
     before = read_state(run_state["client"][1])
@@ -1107,10 +1065,7 @@ def last_publication(state_path):
         state = read_state(state_path)
     except Exception as exc:
         return {"error": str(exc)}
-    result = {"published_at": state.get("published_at"), "live": state.get("live")}
-    if "client_close_unix_seconds" in state:
-        result["client_close_unix_seconds"] = state["client_close_unix_seconds"]
-    return result
+    return {"published_at": state.get("published_at"), "live": state.get("live")}
 
 
 def guarded(directory, output, cleanup, fixture, run_state, body):
@@ -1121,7 +1076,6 @@ def guarded(directory, output, cleanup, fixture, run_state, body):
     except BaseException as exc:
         error = exc
         result["error"] = str(exc)
-        result["failure_observed_unix_seconds"] = time.time()
         failure_trace = traceback.format_exc()
         # Only an individual stream stall needs the bounded live snapshot.
         if isinstance(exc, StreamStalled) and exc.sample_error is None:
@@ -1130,15 +1084,11 @@ def guarded(directory, output, cleanup, fixture, run_state, body):
         # A failed stop retains ownership so cleanup can retry.
         client = run_state.get("client")
         stop_error = attempt(lambda: release_client(fixture, run_state), result, "stop_error")
-        state_path = run_state.get("client_state_path")
-        published = last_publication(state_path) if state_path is not None else {}
-        if "client_close_unix_seconds" in published:
-            result["client_close_unix_seconds"] = published["client_close_unix_seconds"]
         if stop_error is not None and client is not None and "diagnostic_signal_at" in run_state:
             # Report times only. A client error cannot be ordered against the
             # dump reliably, so no attribution is made.
             result["diagnostic_signal_at"] = run_state["diagnostic_signal_at"]
-            result["client_last_publication"] = published
+            result["client_last_publication"] = last_publication(client[1])
         if isinstance(exc, StreamStalled) and exc.sample_error is not None:
             result["stall_sample_error"] = exc.sample_error
             attempt(lambda: capture_live_stall(fixture, exc), result, "live_diagnostic_error")
@@ -1146,8 +1096,6 @@ def guarded(directory, output, cleanup, fixture, run_state, body):
             attempt(fixture.failure_snapshot, result, "diagnostic_error")
         attempt(lambda: (directory / "failure.log").write_text(failure_trace) if directory.exists() else None, result, "failure_log_error")
     finally:
-        if "client_stop_unix_seconds" in run_state:
-            result["client_stop_unix_seconds"] = run_state["client_stop_unix_seconds"]
         # Keep persistence independent of teardown. In particular, full disks
         # must not strand clients, daemons, or namespaces.
         attempt(lambda: scenario.save_json(directory / "stats.json", getattr(fixture, "stats_samples", [])) if directory.exists() else None, result, "stats_error")

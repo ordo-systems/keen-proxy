@@ -179,7 +179,7 @@ const en: Messages = {
     "checked": "Checked",
     "expires": "Valid until",
     "preview": "Preview — routing starts after Apply",
-    "demo": "Demo: addresses and DNS answers are synthetic",
+    "demo": "Demo: addresses and DNS answers are synthetic.",
     "hint": "SNI / Host is primary. DNS IPs are used only when the connection has no domain.",
     "placeholder": "One domain, IP or CIDR per line",
     "validation": "Check entries",

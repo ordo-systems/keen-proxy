@@ -74,6 +74,8 @@ output=$(KP_PLATFORM_IPTABLES="$(command -v iptables)" KP_PLATFORM_IPTABLES_REST
 printf '%s\n' "$output"
 printf '%s\n' "$output" | grep -q '^--- PASS: TestPlatformNativeECHRouting'
 
+sh /work/udp-ports.sh OpenWrt "$(command -v iptables)" "$(command -v iptables-restore)"
+
 mkdir -p /etc/keenproxy
 cat >"$config" <<'YAML'
 # Keep the exact legacy bytes for a manual downgrade.

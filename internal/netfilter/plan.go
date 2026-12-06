@@ -216,6 +216,8 @@ func (p Plan) Render() string {
 			w("-A %s -p udp -m udp --dport 53 -j RETURN", ChainUDP)
 			w("-A %s -p udp -m udp --dport 443 -j RETURN", ChainUDP) // QUIC is rejected in the filter table
 			writeSourceReturns(ChainUDP)
+			// A reply to a port forward must reach native reverse NAT.
+			w("-A %s -p udp -m conntrack --ctstate DNAT --ctdir REPLY -j RETURN", ChainUDP)
 			forEachSource(func(in, source string) {
 				w("-A %s -i %s -s %s -p udp -j TPROXY --on-port %d --on-ip 127.0.0.1 --tproxy-mark %s",
 					ChainUDP, in, source, p.UDPPort, mark)
@@ -279,6 +281,11 @@ func (p Plan) Render() string {
 		writeDestinationReturns(ChainQUIC, nil)
 	}
 	writeSourceReturns(ChainQUIC)
+	if hasSources {
+		// FORWARD sees the translated destination. Leave both directions of
+		// native port forwards (including hairpin) to the router firewall.
+		w("-A %s -p udp --dport 443 -m conntrack --ctstate DNAT -j RETURN", ChainQUIC)
+	}
 	forEachSource(func(in, source string) {
 		w("-A %s -i %s -s %s -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable", ChainQUIC, in, source)
 	})

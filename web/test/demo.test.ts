@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createDemo } from '../src/demo/model.ts'
+import type { Group } from '../src/types.ts'
 
 test('demo Apply owns copies, retains previous state and resets per instance', () => {
   const demo = createDemo()
@@ -29,6 +30,53 @@ test('demo rejects invalid configurations without changing saved state', () => {
   const duplicate = demo.config()
   duplicate.connections!.push(duplicate.connections![0]!)
   assert.throws(() => demo.validate(duplicate), /unique/i)
+})
+
+test('demo validates dedicated UDP groups, preserving saved state on invalid Apply', () => {
+  const demo = createDemo()
+  const before = demo.config()
+  const udp: Group = { name: 'Voice', target: 'direct', entries: [], udp_ports: ['3478', '50000-50100'] }
+  const invalidCases: [Partial<Group>, RegExp][] = [
+    [{ udp_ports: ['3478', '52-54'] }, /udp_ports/],
+    [{ udp_ports: [3478 as unknown as string] }, /udp_ports/],
+    [{ entries: ['voice.example'] }, /cannot be combined/],
+    [{ countries: ['US'] }, /cannot be combined/],
+    [{ categories: ['GOOGLE'] }, /cannot be combined/],
+    [{ except: true }, /cannot be combined/],
+    [{ preset: { id: 'sample-work', version: 'demo', base: [], auto_update: false } }, /cannot be combined/],
+    [{ target: 'block' }, /cannot target Block/],
+    [{ target: 'missing' }, /Unknown group target/],
+    [{ udp_ports: '3478' as unknown as string[] }, /list of strings/],
+    [{ udp_ports: ['+3478'], disabled: true }, /udp_ports/],
+  ]
+  for (const [patch, error] of invalidCases) {
+    const config = { ...before, groups: [...before.groups!, { ...udp, ...patch }] }
+    assert.throws(() => demo.validate(config), error)
+    assert.throws(() => demo.save(config), error)
+    assert.deepEqual(demo.config(), before)
+  }
+
+  const config = { ...before, groups: [...before.groups!, udp] }
+  const index = config.groups.length - 1
+  assert.throws(() => demo.preview(config, 'sample-work', 'direct', index), /cannot replace/)
+  const redirect = { ...config, intercept: { ...config.intercept, mode: 'redirect' as const } }
+  assert.throws(() => demo.save(redirect), /requires TPROXY/)
+  assert.deepEqual(demo.config(), before)
+
+  const subscription = before.subscriptions![0]!.id
+  config.groups[index] = { ...udp, target: subscription }
+  demo.validate(config)
+  assert.deepEqual(demo.config(), before)
+  demo.save(config)
+  assert.deepEqual(demo.config().groups?.[index], { ...udp, target: subscription })
+  assert.deepEqual(demo.previous(), before)
+  assert.deepEqual(demo.domains().records.map(record => record.name), createDemo().domains().records.map(record => record.name))
+
+  const disabled = { ...udp, disabled: true }
+  redirect.groups = [...before.groups!, disabled, { name: 'Plain', target: 'direct', entries: ['plain.test'], udp_ports: [] }]
+  demo.save(redirect)
+  assert.deepEqual(demo.config().groups?.[index], disabled)
+  assert.deepEqual(demo.config().groups?.[index + 1], { name: 'Plain', target: 'direct', entries: ['plain.test'] })
 })
 
 test('demo memory limit survives Apply, omits a clear, and rejects invalid values', () => {

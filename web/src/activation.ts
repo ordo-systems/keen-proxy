@@ -1,6 +1,6 @@
 import type { Config, Connection, Group } from './types'
 import { connectionChain } from './connectionDraft.ts'
-import { groupPriority } from './groups.ts'
+import { groupPriority, isUdpPortGroup } from './groups.ts'
 import { computed, isReactive, type ComputedRef } from 'vue'
 
 export type CanonicalEntry = { type: 'domain_suffix' | 'ip_cidr' | 'invalid'; value: string }
@@ -186,6 +186,7 @@ export function retainPresetActivation(previous: Group | undefined, next: Group)
 }
 
 export function ruleTotal(group: Group): number {
+  if (isUdpPortGroup(group)) return group.udp_ports.length
   return isGeo(group)
     ? (group.countries?.length ?? 0) + (group.categories?.length ?? 0)
     : group.entries.length
@@ -193,6 +194,7 @@ export function ruleTotal(group: Group): number {
 
 export function ruleActive(group: Group): number {
   if (group.disabled) return 0
+  if (isUdpPortGroup(group)) return group.udp_ports.length
   if (isGeo(group)) {
     const countries = (group.countries ?? []).filter((code) => !selectorOff(group, 'countries', code)).length
     const categories = (group.categories ?? []).filter((label) => !selectorOff(group, 'categories', label)).length
@@ -267,7 +269,7 @@ function geoHit(group: Group, country: string, categories: string[]): boolean {
 }
 
 function groupMatches(group: Group, host: string, country: string, categories: string[], address: string): boolean {
-  if (group.disabled) return false
+  if (group.disabled || isUdpPortGroup(group)) return false
   if (groupPriority(group) % 2 === 0) {
     const off = groupDisabledEntryKeys(group)
     const name = canonicalEntry(host)

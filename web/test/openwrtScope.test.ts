@@ -89,6 +89,12 @@ test('a group with a compatible target can be selected before entering private r
   assert.equal(scopeGroupChoice(config, group), undefined)
 })
 
+test('UDP ports groups cannot be reserved for OpenWrt dedicated ingress', () => {
+  const config = withGroup({ entries: [], udp_ports: ['3478'] })
+  assert.equal(scopeGroupChoice(config, config.groups![0]!), undefined)
+  assert.ok(openWrtScopeIssueDetails(config).some(issue => issue.key === 'openwrtScope.issues.groupUDP'))
+})
+
 test('group eligibility ignores disabled entries and requires unique names', () => {
   const disabled = withGroup({ disabled_entries: ['10.20.0.0/16'] })
   assert.equal(scopeGroupEligible(disabled, disabled.groups![0]!), false)

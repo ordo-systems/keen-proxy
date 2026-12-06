@@ -71,7 +71,7 @@ func (c *Config) validateNativeRuleSets(add func(string, ...any)) {
 			continue
 		}
 		where := fmt.Sprintf("groups[%d].native_rule_sets", i)
-		if g.Target == TargetBlock || g.IsGeo() || (c.OpenWrtScope != nil && c.OpenWrtScope.Group == g.Name) {
+		if g.Target == TargetBlock || g.IsGeo() || len(g.UDPPorts) != 0 || (c.OpenWrtScope != nil && c.OpenWrtScope.Group == g.Name) {
 			add("%s: only supported in ordinary Split routing groups", where)
 			continue
 		}

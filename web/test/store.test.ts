@@ -4,6 +4,7 @@ import { beforeEach, test } from 'node:test'
 import 'naive-ui'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
+import { moveGroup, udpPortsFromText } from '../src/groups.ts'
 import { addNativeRuleSet, removeNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
 import type { Client, Config, Device, Session, Status } from '../src/types.ts'
 
@@ -75,6 +76,7 @@ test('the shared draft treats empty and omitted additional ingress interfaces al
 
 test('one validated rule set is shared by ordinary draft groups and takes effect only on Apply', async (t) => {
   const initial = config()
+  initial.intercept.mode = 'tproxy'
   initial.connections = [{ id: 'vpn', name: 'VPN', type: 'singbox', outbound: { type: 'direct', bind_interface: 'tun0' } }]
   initial.groups = [
     { name: 'Direct', target: 'direct', entries: ['example.test'] },
@@ -82,6 +84,7 @@ test('one validated rule set is shared by ordinary draft groups and takes effect
     { name: 'Blocked', target: 'block', entries: ['blocked.test'] },
     { name: 'GeoIP', target: 'direct', entries: [], categories: ['CATEGORY'] },
     { name: 'No geo selectors', target: 'direct', entries: [], countries: [], categories: [] },
+    { name: 'Voice', target: 'direct', entries: [], udp_ports: ['3478'] },
   ]
   store.setDraft(initial)
   store.state.saved = JSON.stringify(store.state.config)
@@ -97,14 +100,14 @@ test('one validated rule set is shared by ordinary draft groups and takes effect
   assert.equal(store.dirty.value, true)
   assert.equal(store.applied.value?.native_rule_sets, undefined)
   assert.equal(save.mock.callCount(), 0)
-  assert.deepEqual(draft.groups!.map(group => group.native_rule_sets), [[source.id], [source.id], undefined, undefined, [source.id]])
+  assert.deepEqual(draft.groups!.map(group => group.native_rule_sets), [[source.id], [source.id], undefined, undefined, [source.id], undefined])
   assert.deepEqual(direct!.entries, ['example.test'])
 
   setNativeRuleSetGroups(draft, source.id, new Set([vpn!]))
   await store.apply()
   const sent = save.mock.calls[0]!.arguments[0]
   assert.deepEqual(sent.native_rule_sets, [source])
-  assert.deepEqual(sent.groups!.map(group => group.native_rule_sets), [undefined, [source.id], undefined, undefined, undefined])
+  assert.deepEqual(sent.groups!.map(group => group.native_rule_sets), [undefined, [source.id], undefined, undefined, undefined, undefined])
   assert.equal(store.dirty.value, false)
 
   removeNativeRuleSet(store.state.config!, source.id)
@@ -401,6 +404,40 @@ test('Apply sends one snapshot and preserves edits made before the canonical rep
   assert.equal(store.state.applying, false)
   store.discard()
   assert.deepEqual(store.state.config, canonical)
+  assert.equal(store.dirty.value, false)
+})
+
+test('UDP ports and explicit rule order travel together only through the shared Apply', async (t) => {
+  const put = t.mock.method(globalThis, 'fetch', async (_url: RequestInfo | URL, init?: RequestInit) =>
+    Response.json(JSON.parse(String(init?.body))),
+  )
+  t.mock.method(api, 'status', async () => status('2026-11-27T09:00:00Z'))
+  const draft = store.state.config!
+  draft.intercept.mode = 'tproxy'
+  draft.groups!.push(
+    { name: 'Web', target: 'direct', entries: ['example.test'] },
+    { name: 'Voice', target: 'direct', entries: [], udp_ports: udpPortsFromText('3478\n50000-50100')! },
+  )
+  assert.equal(moveGroup(draft.groups!, draft.groups![1]!, draft.groups![0]!), true)
+  assert.equal(store.dirty.value, true)
+  assert.deepEqual(store.applied.value?.groups, [])
+  assert.equal(put.mock.callCount(), 0)
+
+  await store.apply()
+  assert.equal(put.mock.callCount(), 1)
+  const [path, init] = put.mock.calls[0]!.arguments
+  assert.equal(path, '/api/config')
+  assert.equal(init?.method, 'PUT')
+  const sent = JSON.parse(String(init?.body)) as Config
+  assert.equal(sent.intercept.mode, 'tproxy')
+  assert.deepEqual(sent.groups, [
+    { name: 'Voice', target: 'direct', entries: [], udp_ports: ['3478', '50000-50100'] },
+    { name: 'Web', target: 'direct', entries: ['example.test'] },
+  ])
+
+  store.state.config!.groups![0]!.udp_ports = ['5355']
+  store.discard()
+  assert.deepEqual(store.state.config?.groups, sent.groups)
   assert.equal(store.dirty.value, false)
 })
 

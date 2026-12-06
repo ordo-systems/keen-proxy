@@ -19,11 +19,8 @@ import (
 // eligible configured ingress interfaces from the same link/route dump.
 // Policy-table defaults identify uplinks, but other policy-table routes don't
 // establish a destination exception shared by all sources. Single-ingress
-// configurations keep their historical behavior and do not inspect the kernel.
+// configurations protect only router-owned host addresses for native DNAT.
 func ReadTopology(lan model.LAN) (Topology, error) {
-	if len(lan.AdditionalInterfaces) == 0 {
-		return Topology{Ingress: IngressSelection{Interfaces: lan.IngressInterfaces()}}, nil
-	}
 	return readTopology(lan, nil)
 }
 
@@ -41,6 +38,27 @@ func readTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
 	defer h.Close()
 	if err := h.SetSocketTimeout(time.Second); err != nil {
 		return Topology{}, err
+	}
+	if scope == nil && len(lan.AdditionalInterfaces) == 0 {
+		filter := netlink.Route{Table: unix.RT_TABLE_LOCAL}
+		var local netipx.IPSetBuilder
+		err := h.RouteListFilteredIter(netlink.FAMILY_V4, &filter, netlink.RT_FILTER_TABLE, func(route netlink.Route) bool {
+			if p := ipv4RoutePrefix(route); route.Type == unix.RTN_LOCAL && p.Bits() == 32 {
+				local.AddPrefix(p)
+			}
+			return true
+		})
+		if err != nil {
+			return Topology{}, err
+		}
+		set, err := local.IPSet()
+		if err != nil {
+			return Topology{}, err
+		}
+		return Topology{
+			ProtectedPrefixes: set.Prefixes(),
+			Ingress:           IngressSelection{Interfaces: lan.IngressInterfaces()},
+		}, nil
 	}
 	links, err := h.LinkList()
 	if err != nil {

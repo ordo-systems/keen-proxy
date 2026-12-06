@@ -1,9 +1,10 @@
+import { isUdpPortGroup } from './groups.ts'
 import type { Config, Group, NativeRuleSet } from './types'
 
 export const maxNativeRuleSets = 16
 
 export function acceptsNativeRuleSets(group: Group, scopeGroup?: string): boolean {
-  return group.name !== scopeGroup && group.target !== 'block' && !group.countries?.length && !group.categories?.length
+  return group.name !== scopeGroup && group.target !== 'block' && !group.countries?.length && !group.categories?.length && !isUdpPortGroup(group)
 }
 
 // Change membership without rewriting any editable entries or other attachments.

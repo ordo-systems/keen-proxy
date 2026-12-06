@@ -103,7 +103,7 @@ export interface SubscriptionPreview {
   userinfo?: SubscriptionUserinfo | null
 }
 
-// Route group containing editable entries, native rule-set references or GeoIP selectors.
+// Route group with one selector family: domain/address rules (including native rule sets), GeoIP, or UDP ports.
 export interface Group {
  disabled?: boolean
  preset?: { id:string; version:string; base:string[]; auto_update:boolean }
@@ -112,6 +112,7 @@ export interface Group {
   ndms_profiles?: string[]
   entries: string[]
   native_rule_sets?: string[]
+  udp_ports?: string[]
   countries?: string[]
   // Labels from category databases, such as RU-BLOCKED; combined with countries.
   categories?: string[]

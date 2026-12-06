@@ -25,7 +25,7 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 ## What works today
 
 - Device and network policies across multiple IPv4 ingress interfaces: split routing, full tunneling, direct access, and per-device overrides identified by MAC address.
-- Domain, IP/CIDR, and country groups with configurable priority within each routing phase. Split routing also supports [binary sing-box rule sets](docs/en/user-guide.md#native-srs) from files or public HTTPS URLs.
+- Domain, IP/CIDR, UDP destination port (TPROXY), and IP database groups with configurable priority within each routing phase. Global block groups run first. Split routing also supports [binary sing-box rule sets](docs/en/user-guide.md#native-srs) from files or public HTTPS URLs.
 - Domain detection from TLS SNI or HTTP Host, with a bounded IPv4 DNS-answer cache as a fallback when the connection has no readable hostname.
 - WireGuard, AmneziaWG 2/3 single-peer `.conf` profiles, supported sing-box connection links, raw sing-box outbounds/endpoints, and embedded TrustTunnel.
 - Connections through a configured router interface, provider-feed subscriptions, and standalone VLESS profiles that connect through AmneziaWG.
@@ -41,7 +41,7 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 
 The compiler combines configuration and discovered LAN addresses into sing-box rule sets and a firewall plan. The daemon starts the required services before enabling interception and removes interception first during shutdown.
 
-TCP uses REDIRECT. The `tproxy` mode also enables UDP TPROXY. Client-specific policies take precedence over network policies. Split routing checks explicit rules and their DNS-derived IP fallback before Native SRS, then checks countries and categories. Global blocking rules, including country blocks, still run before those policies.
+TCP uses REDIRECT. The `tproxy` mode also enables UDP TPROXY. Client-specific policies take precedence over network policies. In split mode, explicit domain, address, and UDP port rules run in group order, followed by DNS-derived IP fallback, Native SRS, and then country and category rules. Global blocking rules, including country blocks, are evaluated before those policies.
 
 Readable hostnames remain the primary routing signal. DNS-derived IP rules are used only when no hostname is available. This fallback depends on observed/resolved answers and TTLs; it cannot reliably recover hidden names from ECH or a device's independent encrypted DNS cache.
 

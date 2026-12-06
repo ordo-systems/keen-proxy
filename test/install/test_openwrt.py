@@ -830,6 +830,48 @@ fi
         self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
         self.assert_installed(first)
 
+    def test_dnat_preflight_keeps_running_release_and_retries_only_lock_contention(self):
+        first = self.release('v1.2.3')
+        self.assertEqual(self.install().returncode, 0)
+        actions = (self.prefix / 'actions').read_bytes()
+        candidate = self.release('v1.2.4', dry_run='''
+printf '%s\\n' 'synthetic-password' '# iptables-restore --noflush' '*filter' \\
+    ':KEENPROXY_DNS_GUARD - [0:0]' \\
+    '-A KEENPROXY_DNS_GUARD -p udp --dport 853 -m conntrack --ctdir ORIGINAL --ctorigdstport 53 --ctstate DNAT -j RETURN' \\
+    COMMIT '# jumps'
+''')
+        probe = self.prefix / 'restore-probe'
+        self.executable(self.prefix / 'usr/sbin/iptables-restore', '''
+[ "$*" = '--noflush --test' ] || exit 99
+cat > "$KEENPROXY_PREFIX/restore-probe"
+exit 1
+''')
+
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('candidate firewall preflight failed', result.stderr)
+        self.assertIn('--ctstate DNAT', probe.read_text())
+        self.assertNotIn('synthetic-password', probe.read_text())
+        self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+        self.assert_installed(first)
+
+        self.command('sleep', 'exit 0')
+        self.executable(self.prefix / 'usr/sbin/iptables-restore', '''
+[ "$*" = '--noflush --test' ] || exit 99
+if [ ! -f "$KEENPROXY_PREFIX/lock-seen" ]; then
+    read -r first
+    touch "$KEENPROXY_PREFIX/lock-seen"
+    printf '%s\\n' 'Another app is currently holding the xtables lock.' >&2
+    exit 1
+fi
+[ "$(head -n 1)" = '*filter' ]
+''')
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_installed(candidate, current='v1.2.4', previous='v1.2.3')
+
     def planned_tproxy_release(self, tag='v1.2.3'):
         return self.release(tag, dry_run='''
 echo '# jumps'

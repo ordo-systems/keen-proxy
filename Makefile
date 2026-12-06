@@ -145,7 +145,7 @@ docs-preview: docs
 integration-netns-binary:
 	CGO_ENABLED=0 GOOS=linux $(GO) build -tags $(TAGS) -o dist/keenproxy-test ./cmd/keenproxy
 
-# The required Network integration job exercises both fixtures.
+# The required Network integration job exercises the disposable network fixtures.
 integration: integration-netns-binary integration-adguard
 	CGO_ENABLED=0 GOOS=linux $(GO) build -tags $(TAGS) -o dist/sbserver-test ./test/netns/sbserver
 	CGO_ENABLED=0 GOOS=linux $(GO) build -o dist/mkgeo-test ./test/netns/mkgeo
@@ -172,7 +172,12 @@ integration: integration-netns-binary integration-adguard
 		ip -n srs-egress-test -6 addr add 2001:db8:1::2/64 dev srswan nodad && \
 		ip -n srs-egress-test -6 route add default via 2001:db8:1::1 dev srswan && \
 		ip netns exec srs-egress-test /work/keenproxy-subscription-test -test.run "^TestNativeSRSEgressRoutes$$" -test.v && \
-		ip netns del srs-egress-test && sh /work/test/netns/run.sh'
+		ip netns del srs-egress-test && \
+		for backend in legacy nft; do \
+			ip netns add dnat-router && \
+			ip netns exec dnat-router sh /work/test/netns/dnat.sh $$backend && \
+			for ns in dnat-client dnat-server dnat-wan dnat-router; do ip netns del $$ns || exit; done || exit; \
+		done && sh /work/test/netns/run.sh'
 
 integration-adguard: integration-netns-binary
 	docker build -t keenproxy-adguard-test -f test/netns/adguard.Dockerfile test/netns

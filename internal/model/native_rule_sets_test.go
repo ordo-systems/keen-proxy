@@ -98,6 +98,7 @@ func TestNativeRuleSetValidation(t *testing.T) {
 		{"disabled orphan", func(c *Config) { c.Groups[0].Disabled, c.NativeRuleSets = true, nil }, "unknown native rule set ID"},
 		{"global block", func(c *Config) { c.Groups[0].Target = TargetBlock }, "ordinary Split"},
 		{"Geo group", func(c *Config) { c.Groups[0].Countries = []string{"RU"} }, "ordinary Split"},
+		{"UDP port group", func(c *Config) { c.Groups[0].UDPPorts = []string{"3478"} }, "ordinary Split"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base.Clone()

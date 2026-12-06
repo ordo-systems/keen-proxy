@@ -729,6 +729,28 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 			}
 			continue
 		}
+		if len(g.UDPPorts) != 0 {
+			// Share the match across source policies without changing interception
+			// or involving the address sets populated by DNS.
+			if c.Intercept.Mode != model.InterceptTProxy || g.Target == model.TargetBlock {
+				continue
+			}
+			ranges := make([]string, 0, len(g.UDPPorts))
+			for _, raw := range g.UDPPorts {
+				start, end, err := model.ParseUDPPortRange(raw)
+				if err != nil {
+					break
+				}
+				ranges = append(ranges, strconv.Itoa(int(start))+":"+strconv.Itoa(int(end)))
+			}
+			if len(ranges) != len(g.UDPPorts) {
+				continue
+			}
+			tag := "group-" + strconv.Itoa(i)
+			sets = append(sets, obj{"type": "inline", "tag": tag, "rules": []obj{{"network": "udp", "port_range": ranges}}})
+			routed = append(routed, groupSet{tags: []string{tag}, target: g.Target, group: i})
+			continue
+		}
 		var domains, cidrs []string
 		for raw := range g.ActiveEntries() {
 			e, err := model.ParseEntry(raw)
@@ -768,7 +790,7 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 		nativeDigests[s.ID] = s.Digest
 	}
 	for i, g := range ordinaryGroups(c) {
-		if g.IsGeo() {
+		if g.IsGeo() || len(g.UDPPorts) != 0 {
 			continue
 		}
 		tag := DomainTag(*g)

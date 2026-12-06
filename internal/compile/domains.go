@@ -85,7 +85,7 @@ func MatchesDomain(c *model.Config, name string) bool { return NewDomainMatcher(
 func DNSRuleSets(c *model.Config, records map[string][]string) map[string][]byte {
 	groupIndex := make([]int, 0, len(c.Groups))
 	for gi, g := range ordinaryGroups(c) {
-		if !g.IsGeo() {
+		if !g.IsGeo() && len(g.UDPPorts) == 0 {
 			groupIndex = append(groupIndex, gi)
 		}
 	}

@@ -228,6 +228,8 @@ The entry editor shows which entire zones will match before you save the draft. 
 
 In **UDP destination ports**, choose **Add UDP group**, then select a connection that supports UDP, a subscription, or **Direct**. Enter one destination port or inclusive range per line, such as `3478` and `50000-50100`. Selectors must fit within `1–65535` and must not include `53` or `443`. Enabled groups require **TPROXY** in **Settings → Network**; turn the groups off before applying **REDIRECT**. The rule matches any intercepted IPv4 UDP flow using that destination port, regardless of the application. It does not change TCP, IPv6, DNS, or QUIC handling.
 
+![Enabled UDP group routing port 3478 and range 50000–50100 through Finland WG](../assets/screenshots/en-udp-groups.png)
+
 In YAML backups, `udp_ports` is a list of strings, for example `udp_ports: ["3478", "50000-50100"]` on a group without domains, IPs, countries, or categories. If two enabled groups cover the same port, the first applicable group wins.
 
 ### Group priority { #group-priority }

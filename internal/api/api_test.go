@@ -39,7 +39,13 @@ type fakeDaemon struct {
 
 func (f *fakeDaemon) Journal(k journal.Kind) *journal.Journal { return f.journals[k] }
 func (f *fakeDaemon) Mask() func(string) string               { return journal.Masker(f.cfg) }
-func (f *fakeDaemon) NoTokenFrom() []netip.Prefix             { return f.cfg.API.NoTokenPrefixes() }
+func (f *fakeDaemon) NoTokenFrom() []netip.Prefix {
+	// Mirror Daemon.NoTokenFrom, which tolerates a missing startup snapshot.
+	if f.cfg == nil {
+		return nil
+	}
+	return f.cfg.API.NoTokenPrefixes()
+}
 
 func (f *fakeDaemon) Config() *model.Config { return f.cfg }
 func (f *fakeDaemon) Apply(ctx context.Context, c *model.Config) error {

@@ -26,8 +26,13 @@ func (s *Server) diagnosticCheck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid diagnostic request")
 		return
 	}
+	cfg := s.D.Config()
+	if cfg == nil {
+		writeError(w, http.StatusServiceUnavailable, daemon.ErrConfigStarting.Error())
+		return
+	}
 	found := false
-	for _, c := range s.D.Config().Connections {
+	for _, c := range cfg.Connections {
 		if c.ID == input.Connection {
 			found = true
 			break

@@ -23,6 +23,15 @@ func TestDiagnosticEndpointAuthAndUnknownConnection(t *testing.T) {
 	}
 }
 
+func TestDiagnosticEndpointWhileStarting(t *testing.T) {
+	s, fake := newServer()
+	fake.cfg = nil
+	w := do(t, s.Handler(), "POST", "/api/diagnostics/check", `{"connection":"one"}`, "secret", lan)
+	if w.Code != 503 || !strings.Contains(w.Body.String(), daemon.ErrConfigStarting.Error()) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+}
+
 func TestDiagnosticEndpointDemoSuccessAndUnavailableCapability(t *testing.T) {
 	s, fake := newServer()
 	fake.cfg.Connections = []model.Connection{{ID: "one", Name: "One", Type: model.ConnLink}}

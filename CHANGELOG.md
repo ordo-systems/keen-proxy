@@ -5,8 +5,8 @@
 
 ### Upgrade notes
 
-- **Rollback to 1.0.0:** Save a full YAML backup before upgrading. KeenProxy 1.0.0 cannot read `native_rule_sets`, `udp_ports` (even in disabled groups), or `ndms_inherit_unassigned`. If you used these options, restore and apply a 1.0.0-compatible configuration before rolling back.
-- **Native SRS backups ([#167](https://github.com/ordo-systems/keen-proxy/pull/167)):** Keep the exact `.srs` binaries with your YAML backup, including sets imported from URLs. YAML records the SHA-256 digest, not the binary, and an unpinned URL can return different bytes later. When restoring on a clean router, stage the matching files before Apply. See the [backup and recovery instructions](https://github.com/ordo-systems/keen-proxy/blob/79cd6cf29286f3a8631ae441123c5339c1f7e8c9/docs/en/user-guide.md#L472-L480).
+- **Rollback to 1.0.0:** Save a full YAML backup before upgrading. KeenProxy 1.0.0 cannot read `native_rule_sets`, `udp_ports` (even in disabled groups), or `ndms_inherit_unassigned`. If you used these options, restore and apply a 1.0.0-compatible configuration before rolling back. If a subscription refresh migrated member IDs, restore the pre-upgrade backup before starting 1.0.0, even without those fields. For unchanged feed URLs, turn off the affected subscriptions in the restored draft before Apply to prevent another migration. Wait for the save, roll back, then restore their original switches in 1.0.0. If a feed URL changed, Apply in 1.1.0 clears its members and manual selection even if the subscription is off.
+- **Native SRS backups ([#167](https://github.com/ordo-systems/keen-proxy/pull/167)):** Keep the exact `.srs` binaries with your YAML backup, including sets imported from URLs. YAML records the SHA-256 digest, not the binary, and an unpinned URL can return different bytes later. When restoring on a clean router, stage the matching files before Apply. See the [backup and recovery instructions](https://github.com/ordo-systems/keen-proxy/blob/9166b8e6caa3933044f6d7320e83b8f535036b82/docs/en/user-guide.md#L472-L484).
 
 ### Features
 

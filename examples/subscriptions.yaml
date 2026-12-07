@@ -1,16 +1,16 @@
 # Subscription templates for the subscriptions section of config.yaml.
-# A subscription downloads a server feed (base64 link list, plain link list,
-# or sing-box JSON outbounds) and materializes its servers as connections
-# carrying the subscription marker. Groups, networks, clients, and DNS route
-# through the subscription ID; the daemon picks the active server at runtime.
+# A subscription accepts plain or base64 link lists, sing-box JSON outbounds,
+# and plain or base64 Clash/Mihomo YAML with a root proxies list. It creates
+# member connections; groups, networks, clients, and DNS use the subscription
+# ID as a target. The daemon picks the active server at runtime.
 subscriptions:
   - id: provider
     name: My VPN provider
     url: "https://provider.example/sub/REPLACE_WITH_TOKEN"
     # Enable only if the provider requires the installation ID header.
     send_hwid: false
-    # auto: the member with the best probe latency carries new connections.
-    # manual: only the selected member is used.
+    # auto: the daemon selects a healthy member using probe results.
+    # manual: uses the selected member; the first server is the initial choice.
     mode: auto
     # Periodic refresh; the feed also refreshes when its tunnel fails and
     # from the panel button. Changed lists apply once no live connection
@@ -26,10 +26,12 @@ subscriptions:
     selected: backup-feed-3f2a1b9c8d7e4f01
     auto_update: false
 
-# Materialized members are ordinary connections owned by the feed. Refresh
-# replaces only connections with the matching subscription marker; disabled
-# flags survive. Do not edit member links by hand: the next refresh overwrites
-# them. Members cannot carry their own fallback.
+# The daemon creates and replaces members using the subscription marker.
+# It preserves selected and disabled states when members match unambiguously.
+# Legacy IDs shown here are accepted; the daemon uses <subscription>-m-...
+# for new IDs. Refer to IDs in your own export rather than inventing them.
+# Do not edit member links by hand; refresh overwrites them. Members cannot
+# carry their own fallback.
 connections:
   - id: backup-feed-3f2a1b9c8d7e4f01
     name: Amsterdam · VLESS

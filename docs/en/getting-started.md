@@ -175,6 +175,8 @@ Rerunning the bootstrap with the same release and build variant does not restart
 
 **Roll back** reinstalls the previous published tag and build variant and switches off automatic installation. Older installation records that lack the previous variant use the current variant. Rollback needs access to GitHub and keeps the existing configuration and token when the target release can read them. The installer rejects an incompatible configuration before restarting the service. Rolling back to a version released before panel updates also restores that version's earlier panel. Use the command-line installer to upgrade again.
 
+Before rolling back, check the notes for the version you are leaving. For example, when returning from [1.1.0 to 1.0.0](releases/1.1.0.md#upgrade-and-rollback), a configuration can pass validation but still lose subscription selections on the first refresh if you did not restore the pre-upgrade backup.
+
 Switch builds within the same tag from the command line with or without `--lite`. This does not create a separate panel rollback target.
 
 For a scripted update that must start from a particular installation, use `--version` for the destination tag and `--expect-current` for the installed tag. Optionally add `--expect-variant full` or `--expect-variant lite` to check the installed build, independently of `--lite` for the new build. A missing or mismatched installation record aborts the update.
@@ -187,7 +189,9 @@ Before starting a manually configured installation, run `keenproxy --dry-run --c
 
 ## Updates and recovery { #updates-and-recovery }
 
-Before updating, download a [full YAML backup](user-guide.md#yaml-backups) from **Settings → YAML configuration** and read the target release's compatibility notes. Upgrading from 0.x to `v1.0.0` changes the on-disk format in one direction only. An automatic installer rollback before migration leaves the original configuration untouched; an intentional downgrade after migration requires restoring legacy files with the service stopped.
+Before updating, download a [full YAML backup](user-guide.md#yaml-backups) from **Settings → YAML configuration** and read the target release's compatibility notes. If you use Native SRS, keep the exact binary for each SHA-256 digest listed in the YAML with the backup, including sets imported from URLs.
+
+Upgrading from 0.x to `v1.0.0` changes the on-disk format in one direction only. An automatic installer rollback before migration leaves the original configuration untouched; an intentional downgrade after migration requires restoring legacy files with the service stopped.
 
 Automatic recovery covers errors the installer can handle; it is not a crash-safe transaction. After power loss or a forced kill during replacement, do not assume the files all belong to the same release or that the forwarding guard survived. From the LAN, confirm that no installer or service action is still running, keep any staged recovery files, and reinstall a known-good tag and build variant before relying on client routing. A stale `keenproxy-install.lock` or service `action.lock` can block a retry.
 

@@ -95,7 +95,7 @@ Compressed and uncompressed standalone exports with supported format versions (m
 
 To bound router memory use, junk bursts are limited to 256 packets and 1 MiB of worst-case payload per handshake. The same budget applies to native AWG profiles and raw WireGuard endpoints checked by the engine.
 
-The profile's `DNS` setting does not replace KeenProxy DNS settings. Existing routing rules and failover still select the connection; `AllowedIPs` does not install system routes. Application UDP requires **TPROXY** interception. The existing participant **UDP/443 rejection remains enabled**, so importing AWG does not enable client QUIC traffic. Amnezia subscription activation, server provisioning and service API integration are not supported.
+The profile's `DNS` setting does not replace KeenProxy DNS settings. Existing routing rules and failover still select the connection; `AllowedIPs` does not install system routes. Application UDP requires **TPROXY** interception. Importing AWG does not change the [UDP/443 policy](network-flow.md): forwarded UDP/443 from participating devices is rejected except for IPv4 port forwards handled by the router. Amnezia subscription activation, server provisioning and service API integration are not supported.
 
 For YAML configuration, store the profile as a block scalar:
 
@@ -199,7 +199,7 @@ If activating a new list would restart the core, the update waits until there ar
 
 The first successful refresh after upgrading from older builds can replace legacy server IDs. KeenProxy carries over the manual selection and disabled switches for matching profiles. This one-time update follows the normal idle and **Apply now** rules; subsequent unchanged refreshes keep the new IDs.
 
-Back up the configuration before upgrading. If you roll back to an older build after the ID migration, restore that backup before starting it. Refreshing against the migrated configuration on an older build can clear a manual selection or lose disabled switches on profiles it cannot match. Restoring the backup also reverts configuration changes made since the backup.
+Back up the configuration before upgrading. If you roll back to an older build after the ID migration, restore that backup before starting it. Refreshing against the migrated configuration on an older build can clear a manual selection or lose disabled switches on profiles it cannot match. Restoring the backup also reverts configuration changes made since the backup. See [how to roll back from 1.1.0 to 1.0.0](releases/1.1.0.md#upgrade-and-rollback).
 
 Feed downloads follow at most five redirects, never forward the feed URL as a Referer, refuse redirects from HTTPS to HTTP, and report failures without echoing URLs or tokens. An applied server list stays live if saving is pending or the disk write cannot be confirmed. KeenProxy retries without restarting the core. A pending write can leave the old list on disk; a visible but unconfirmed write can leave either complete revision after a reboot. See [configuration save warnings](#configuration-save-warnings).
 
@@ -238,7 +238,7 @@ In **UDP destination ports**, choose **Add UDP group**, then select a connection
 
 ![Enabled UDP group routing port 3478 and range 50000–50100 through Finland WG](../assets/screenshots/en-udp-groups.png)
 
-In YAML backups, `udp_ports` is a list of strings, for example `udp_ports: ["3478", "50000-50100"]` on a group without domains, IPs, countries, or categories. If two enabled groups cover the same port, the first applicable group wins.
+In YAML backups, `udp_ports` is a list of strings, for example `udp_ports: ["3478", "50000-50100"]` on a group without domains, IPs, countries, categories, a `preset`, or `native_rule_sets`. If two enabled groups cover the same port, the first applicable group wins.
 
 ### Group priority { #group-priority }
 

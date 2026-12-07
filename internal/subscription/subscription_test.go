@@ -3,6 +3,7 @@ package subscription
 import (
 	"context"
 	"encoding/base64"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -239,5 +240,88 @@ func TestFetchErrorDoesNotLeakURL(t *testing.T) {
 	// The error outlives the URL in the status API, journal, and exports.
 	if strings.Contains(err.Error(), "TOKEN-SECRET-123") {
 		t.Errorf("fetch error leaks the provider token: %v", err)
+	}
+}
+
+// TestLegacyJSONProfileKey checks that the 1.0 projection matches the key of
+// the same raw outbound without the fields added by the 1.1 allowlist.
+func TestLegacyJSONProfileKey(t *testing.T) {
+	tests := []struct {
+		name     string
+		server   Server
+		dropped  []string
+		wantSame bool
+	}{
+		{
+			name:   "link profile has no legacy projection",
+			server: Server{Link: vlessLink},
+		},
+		{
+			name: "link profile ignores outbound fields",
+			server: Server{
+				Link:     vlessLink,
+				Outbound: map[string]any{"type": "vless", "server": "example.com", "network": "tcp"},
+			},
+		},
+		{
+			name:   "outbound without new fields keeps its key",
+			server: Server{Outbound: map[string]any{"type": "vless", "server": "example.com", "server_port": 443}},
+		},
+		{
+			name:   "unlisted type keeps a network field",
+			server: Server{Outbound: map[string]any{"type": "wireguard", "network": "udp"}},
+		},
+		{
+			name:    "vless drops network",
+			server:  Server{Outbound: map[string]any{"type": "vless", "server": "example.com", "network": "tcp"}},
+			dropped: []string{"network"},
+		},
+		{
+			name:    "socks drops network",
+			server:  Server{Outbound: map[string]any{"type": "socks", "server": "example.com", "network": "udp"}},
+			dropped: []string{"network"},
+		},
+		{
+			name: "hysteria2 drops both new fields",
+			server: Server{Outbound: map[string]any{
+				"type": "hysteria2", "server": "example.com",
+				"hop_interval_max": "30s", "bbr_profile": "standard",
+			}},
+			dropped: []string{"hop_interval_max", "bbr_profile"},
+		},
+		{
+			name: "hysteria2 drops only the present field",
+			server: Server{Outbound: map[string]any{
+				"type": "hysteria2", "server": "example.com", "bbr_profile": "standard",
+			}},
+			dropped: []string{"bbr_profile"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := tt.server.LegacyJSONProfileKey()
+			if len(tt.dropped) == 0 {
+				if ok || got != ([32]byte{}) {
+					t.Fatalf("LegacyJSONProfileKey() = %x, %v; want zero key, false", got, ok)
+				}
+				return
+			}
+			if !ok {
+				t.Fatal("LegacyJSONProfileKey() reported no legacy projection")
+			}
+			legacy := maps.Clone(tt.server.Outbound)
+			for _, field := range tt.dropped {
+				if _, present := tt.server.Outbound[field]; !present {
+					t.Fatalf("LegacyJSONProfileKey() removed %q from the caller's outbound", field)
+				}
+				delete(legacy, field)
+			}
+			if want := (Server{Outbound: legacy}).ProfileKey(); got != want {
+				t.Errorf("LegacyJSONProfileKey() = %x, want 1.0 key %x", got, want)
+			}
+			if got == tt.server.ProfileKey() {
+				t.Error("legacy key equals the current profile key")
+			}
+		})
 	}
 }

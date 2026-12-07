@@ -3,6 +3,10 @@
 ## [1.1.0](https://github.com/ordo-systems/keen-proxy/compare/v1.0.0...v1.1.0) (2026-12-06)
 
 
+### Upgrade notes
+
+- **Native SRS backups ([#167](https://github.com/ordo-systems/keen-proxy/pull/167)):** Keep the exact `.srs` binaries with your YAML backup, including sets imported from URLs. YAML records the SHA-256 digest, not the binary, and an unpinned URL can return different bytes later. When restoring on a clean router, stage the matching files before Apply. See the [backup and recovery instructions](https://github.com/ordo-systems/keen-proxy/blob/79cd6cf29286f3a8631ae441123c5339c1f7e8c9/docs/en/user-guide.md#L472-L480).
+
 ### Features
 
 * **routing:** route UDP by destination port ([#165](https://github.com/ordo-systems/keen-proxy/issues/165)) ([b853d45](https://github.com/ordo-systems/keen-proxy/commit/b853d45d542a0587a961459c4e729a07eb17cc5d))

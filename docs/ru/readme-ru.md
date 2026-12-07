@@ -1,5 +1,7 @@
 # KeenProxy
 
+<a href="https://boosty.to/ordosystems/donate"><img src="https://img.shields.io/badge/Boosty-%D0%9F%D0%BE%D0%B4%D0%B4%D0%B5%D1%80%D0%B6%D0%B0%D1%82%D1%8C%20KeenProxy-A63D14?style=for-the-badge&amp;logo=boosty&amp;logoColor=white&amp;labelColor=272B30" alt="Поддержать KeenProxy на Boosty" width="320"></a>
+
 [English](https://github.com/ordo-systems/keen-proxy/blob/main/README.md)
 
 [![CI](https://github.com/ordo-systems/keen-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/ordo-systems/keen-proxy/actions/workflows/ci.yml)
@@ -8,8 +10,6 @@
 Выборочная маршрутизация и резервирование соединений на Keenetic и Netcraze с Entware, а также на OpenWrt. KeenProxy использует встроенный движок [sing-box-lx](https://github.com/Leadaxe/sing-box-lx) и веб-панель на Vue.
 
 В KeenProxy можно выбрать, какие устройства, домены, диапазоны IP и страны идут через туннель, напрямую или блокируются. Веб-панель показывает нагрузку роутера. В установках под управлением Entware или нативного OpenWrt из неё можно обновиться, запланировать обновление или вернуться к предыдущей версии. Проект экспериментальный; совместимость с роутером и набор протоколов зависят от прошивки, модулей ядра и варианта сборки.
-
-Если KeenProxy вам пригодился, можете [поддержать проект на Boosty](https://boosty.to/ordosystems/donate).
 
 KeenProxy требует **не менее 256 МиБ общей оперативной памяти роутера**. Оставьте запас для прошивки и других служб: минимум не гарантирует работу при любой нагрузке. Сборки OpenWrt доступны для x86-64, 32-битного x86 с SSE2, ARM32, ARM64 и MIPS с обоими порядками байтов. [Требования к роутеру](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#experimental-openwrt-support)
 

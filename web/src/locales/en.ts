@@ -427,6 +427,7 @@ const en: Messages = {
     refreshDirty: 'Apply or discard your draft before checking an applied URL. A check can update the applied configuration.',
     refreshRequested: 'Check requested. See the active and pending revisions for the result.',
     download: 'Download SRS backup',
+    downloadDraft: 'Download draft SRS backup',
     restore: 'Restore exact SRS',
     restoreNote: 'Restore the original SRS file for “{name}”. Its SHA-256 must match the value below.',
     restoreFile: 'Stage backup file',

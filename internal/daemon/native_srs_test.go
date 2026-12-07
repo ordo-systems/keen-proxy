@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 	"github.com/sagernet/sing-box/common/srs"
 	"github.com/sagernet/sing-box/option"
 )
@@ -76,6 +79,66 @@ func TestNativeSRSStagingAndMissingApply(t *testing.T) {
 			file.Close()
 		}
 		t.Fatalf("damaged cache read: %v", err)
+	}
+}
+
+func TestNativeSRSRestartRecoveryWithUnavailableTopology(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	cfg := quietConfig(t)
+	cfg.Intercept.Mode = model.InterceptRedirect
+	data := nativeSRSFixture(t, "restart.example")
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	cfg.NativeRuleSets = []model.NativeRuleSet{{ID: "test-set", Name: "Test set", Digest: digest}}
+	cfg.Groups = []model.Group{{Name: "Test group", Target: model.TargetDirect, NativeRuleSets: []string{"test-set"}}}
+	path := writeSavedConfig(t, cfg)
+	dir := model.NativeRuleSetDir(path)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	blob := model.NativeRuleSetPath(dir, digest)
+	if err := os.WriteFile(blob, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := func(d *Daemon) (<-chan struct{}, error) { return d.startLocked(ctx, d.applyLocked) }
+	newDaemon := func() *Daemon { return newMemoryDaemon(t, path, &gateRunner{}) }
+	t.Run("intact", func(t *testing.T) {
+		d := newDaemon()
+		t.Cleanup(d.shutdown)
+		if blocked, err := start(d); err != nil || blocked != nil {
+			t.Fatalf("cold start with intact SRS: blocked=%v err=%v", blocked != nil, err)
+		}
+		if got := d.NativeSRSStatuses()[0]; got.ActiveDigest != digest || got.RecoveryRequired {
+			t.Fatalf("intact SRS not active: %+v", got)
+		}
+	})
+	if err := os.Remove(blob); err != nil {
+		t.Fatal(err)
+	}
+	d := newDaemon()
+	t.Cleanup(d.shutdown)
+	probe := d.readTopology
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{}, errors.New("topology unavailable")
+	}
+	if blocked, err := start(d); err != nil || blocked == nil {
+		t.Fatalf("cold start with two failures: blocked=%v err=%v", blocked != nil, err)
+	}
+	if got := d.NativeSRSStatuses()[0]; !got.RecoveryRequired || got.ActiveDigest != "" {
+		t.Fatalf("missing SRS not reported in inactive state: %+v", got)
+	}
+	d.readTopology = probe
+	if err := d.RetrySavedTProxy(ctx); !errors.Is(err, ErrNativeSRSMissing) {
+		t.Fatalf("retry without binary: %v", err)
+	}
+	if staged, err := d.StageNativeSRS(ctx, data); staged != digest || err != nil {
+		t.Fatalf("stage recovery SRS: digest=%q err=%v", staged, err)
+	}
+	if err := d.Apply(ctx, d.Config()); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.NativeSRSStatuses()[0]; got.ActiveDigest != digest || got.RecoveryRequired {
+		t.Fatalf("restored SRS not active: %+v", got)
 	}
 }
 

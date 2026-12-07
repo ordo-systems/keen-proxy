@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -233,20 +234,34 @@ func TestStageRefreshedConfigRemapsManualSelection(t *testing.T) {
 func TestStageRefreshedConfigManualInitialSelection(t *testing.T) {
 	cfg := stageConfig()
 	cfg.Subscriptions[0].Mode = model.SubscriptionManual
-	cfg.Subscriptions[0].Selected = ""
-	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	servers := parseServers(t, linkA, linkB)
+	reversed := parseServers(t, linkB, linkA)
+	next, changed := stageRefreshedConfig(cfg, "feed", servers)
 	if !changed {
 		t.Fatal("first materialization must report a change")
 	}
-	s := next.Subscriptions[0]
-	if s.Mode != model.SubscriptionManual || s.Selected == "" {
-		t.Fatalf("manual feed must auto-select the first server: %+v", s)
-	}
-	if s.Selected != next.SubscriptionMembers("feed")[0] {
-		t.Errorf("selected %q is not the first member", s.Selected)
-	}
 	if err := next.Validate(); err != nil {
 		t.Fatalf("materialized manual config invalid: %v", err)
+	}
+	assertSelected := func(cfg *model.Config, want string) {
+		t.Helper()
+		if selected := cfg.SubscriptionByID("feed").Selected; selected != membersByLink(t, cfg)[want].ID || selected == "" {
+			t.Fatalf("manual selection is %q, want first provider endpoint %q", selected, want)
+		}
+	}
+	assertSelected(next, linkA)
+	again, changed := stageRefreshedConfig(next, "feed", reversed)
+	if changed {
+		t.Fatal("reordering the feed changed the existing manual selection or order")
+	}
+	assertSelected(again, linkA)
+
+	// Reuse fixed IDs for both orderings so one assertion always catches an
+	// implementation that selects by opaque ID rather than provider order.
+	next.SubscriptionByID("feed").Selected = ""
+	for _, order := range [][]subscription.Server{servers, reversed} {
+		materialized, _ := stageRefreshedConfig(next, "feed", order)
+		assertSelected(materialized, order[0].Link)
 	}
 }
 
@@ -398,6 +413,168 @@ func TestRefreshRejectedByValidationKeepsConfig(t *testing.T) {
 	}
 	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
 		t.Error("rejected refresh persisted a config")
+	}
+}
+
+func TestSubscriptionRefreshLegacyJSONOptionsOverLoopback(t *testing.T) {
+	holdMemoryLimit(t)
+	body := `[
+		{"type":"socks","tag":"First","server":"127.0.0.1","server_port":1080,"network":["tcp","udp"]},
+		{"type":"socks","tag":"Second","server":"127.0.0.1","server_port":1081,"network":["tcp","udp"]}
+	]`
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(feed.Close)
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	d := newMemoryDaemon(t, path, &gateRunner{})
+	t.Cleanup(d.shutdown)
+	cfg := quietConfig(t)
+	cfg.Subscriptions = []model.Subscription{{
+		ID: "feed", Name: "Feed", URL: feed.URL, Mode: model.SubscriptionManual, Selected: legacyFeedIDOne,
+	}}
+	cfg.Connections = []model.Connection{
+		{
+			ID: legacyFeedIDOne, Name: "First", Subscription: "feed", Type: model.ConnSingBox,
+			Outbound: map[string]any{"type": "socks", "server": "127.0.0.1", "server_port": 1080},
+		},
+		{
+			ID: legacyFeedIDTwo, Name: "Second", Subscription: "feed", Type: model.ConnSingBox, Disabled: true,
+			Outbound: map[string]any{"type": "socks", "server": "127.0.0.1", "server_port": 1081},
+		},
+	}
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatalf("apply 1.0 profile shape: %v", err)
+	}
+
+	assertIntent := func(cfg *model.Config) (selected, disabled string) {
+		t.Helper()
+		for _, cn := range cfg.Connections {
+			if cn.Subscription != "feed" {
+				continue
+			}
+			if cn.Outbound["network"] == nil {
+				t.Fatal("refresh did not apply the provider's network option")
+			}
+			switch fmt.Sprint(cn.Outbound["server_port"]) {
+			case "1080":
+				requireOpaqueFeedMemberID(t, cn.ID, legacyFeedIDOne)
+				if cn.Disabled {
+					t.Fatal("selected SOCKS endpoint became disabled")
+				}
+				selected = cn.ID
+			case "1081":
+				requireOpaqueFeedMemberID(t, cn.ID, legacyFeedIDTwo)
+				if !cn.Disabled {
+					t.Fatal("disabled SOCKS endpoint became enabled")
+				}
+				disabled = cn.ID
+			default:
+				t.Fatalf("unexpected SOCKS endpoint: %+v", cn.Outbound)
+			}
+		}
+		if sub := cfg.SubscriptionByID("feed"); selected == "" || disabled == "" || sub.Selected != selected || sub.SelectionRequired {
+			t.Fatalf("refresh lost legacy intent: %+v", sub)
+		}
+		return selected, disabled
+	}
+	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
+		t.Fatalf("refresh unchanged provider JSON: %v", err)
+	}
+	first := d.Config()
+	selected, disabled := assertIntent(first)
+	if got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed"); got != selected {
+		t.Fatalf("live selector = %q, want %q", got, selected)
+	}
+	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
+		t.Fatalf("repeat refresh: %v", err)
+	}
+	again := d.Config()
+	if a, b := assertIntent(again); a != selected || b != disabled || again.Revision != first.Revision {
+		t.Fatal("repeat refresh changed the migrated config")
+	}
+	reloaded, err := configstore.Load(path)
+	if err != nil {
+		t.Fatalf("reload migrated configuration: %v", err)
+	}
+	if a, b := assertIntent(reloaded); a != selected || b != disabled {
+		t.Fatal("reload changed the migrated member IDs")
+	}
+}
+
+func TestStageRefreshedConfigLegacyJSONHysteriaOptions(t *testing.T) {
+	const profile = `{"type":"hysteria2","server":"edge.example","server_port":443,"server_ports":["443:444"],"hop_interval":"5s","password":"one"`
+	for key, value := range map[string]string{"hop_interval_max": "10s", "bbr_profile": "standard"} {
+		t.Run(key, func(t *testing.T) {
+			old, err := subscription.Parse([]byte(`[` + profile + `}]`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := legacyFeedConfig(t, legacyFeedIDOne, model.Connection{
+				ID: legacyFeedIDOne, Name: "Edge", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[0].Outbound,
+			})
+			servers, err := subscription.Parse(fmt.Appendf(nil, `[%s,%q:%q}]`, profile, key, value))
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, _ := stageRefreshedConfig(cfg, "feed", servers)
+			sub := next.SubscriptionByID("feed")
+			if sub.SelectionRequired || sub.Selected != next.Connections[0].ID {
+				t.Fatalf("newly retained option lost the legacy selection: %+v", sub)
+			}
+			if got := next.Connections[0].Outbound[key]; got != value {
+				t.Fatalf("newly retained option %q = %v, want %q", key, got, value)
+			}
+		})
+	}
+}
+
+func TestStageRefreshedConfigLegacyJSONRejectsAmbiguousIntent(t *testing.T) {
+	const profile = `{"type":"socks","server":"edge.example","server_port":1080,"password":"one"`
+	const tcp = profile + `,"network":"tcp"}`
+	const udp = profile + `,"network":"udp"}`
+	for _, tc := range []struct {
+		name        string
+		oldID       string
+		oldSiblings string
+		newProfiles string
+	}{
+		{"two newly distinct variants", legacyFeedIDOne, "", tcp + `,` + udp},
+		{"variant alongside old shape", legacyFeedIDOne, "", tcp + `,` + profile + `}`},
+		{"already materialized sibling", legacyFeedIDOne, `,` + tcp, udp},
+		{"ordinary opaque profile update", feedMemberPrefix + "base", "", tcp},
+		{"ambiguous upgrade and credential rotation", legacyFeedIDOne, "", tcp + `,` + udp + `,` + strings.Replace(profile, `"one"`, `"two"`, 1) + `}`},
+		{"unverified credential change", legacyFeedIDOne, "", strings.Replace(tcp, `"one"`, `"two"`, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			old, err := subscription.Parse([]byte(`[` + profile + `}` + tc.oldSiblings + `]`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			members := []model.Connection{{
+				ID: tc.oldID, Name: "Selected", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[0].Outbound, Disabled: true,
+			}}
+			if len(old) == 2 {
+				members = append(members, model.Connection{
+					ID: feedMemberPrefix + "tcp", Name: "TCP", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[1].Outbound,
+				})
+			}
+			cfg := legacyFeedConfig(t, tc.oldID, members...)
+			servers, err := subscription.Parse([]byte(`[` + tc.newProfiles + `]`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			next, _ := stageRefreshedConfig(cfg, "feed", servers)
+			if sub := next.SubscriptionByID("feed"); sub.Selected != "" || !sub.SelectionRequired {
+				t.Fatalf("refresh transferred an ambiguous manual selection: %+v", sub)
+			}
+			for _, cn := range next.Connections {
+				if cn.Disabled {
+					t.Fatalf("refresh transferred ambiguous disabled state to %q", cn.Name)
+				}
+			}
+		})
 	}
 }
 

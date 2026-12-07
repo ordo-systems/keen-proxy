@@ -5,6 +5,7 @@
 
 ### Upgrade notes
 
+- **Rollback to 1.0.0:** Save a full YAML backup before upgrading. KeenProxy 1.0.0 cannot read `native_rule_sets`, `udp_ports` (even in disabled groups), or `ndms_inherit_unassigned`. If you used these options, restore and apply a 1.0.0-compatible configuration before rolling back.
 - **Native SRS backups ([#167](https://github.com/ordo-systems/keen-proxy/pull/167)):** Keep the exact `.srs` binaries with your YAML backup, including sets imported from URLs. YAML records the SHA-256 digest, not the binary, and an unpinned URL can return different bytes later. When restoring on a clean router, stage the matching files before Apply. See the [backup and recovery instructions](https://github.com/ordo-systems/keen-proxy/blob/79cd6cf29286f3a8631ae441123c5339c1f7e8c9/docs/en/user-guide.md#L472-L480).
 
 ### Features
@@ -20,6 +21,8 @@
 * **ndms:** allow subnet inheritance without an explicit policy ([#171](https://github.com/ordo-systems/keen-proxy/issues/171)) ([e5f932a](https://github.com/ordo-systems/keen-proxy/commit/e5f932ab706a5706669742b60768d26e6e67fdea))
 * **netfilter:** preserve IPv4 port forwards and hairpin NAT ([#164](https://github.com/ordo-systems/keen-proxy/issues/164)) ([c148e78](https://github.com/ordo-systems/keen-proxy/commit/c148e78510353bc7a221885ebdfa08978b904cd3))
 * **routing:** honor LAN rules for SOCKS server addresses ([#162](https://github.com/ordo-systems/keen-proxy/issues/162)) ([2532b0f](https://github.com/ordo-systems/keen-proxy/commit/2532b0fdebde693c0a8bcf75c5a97df195b55f41))
+* **subscription:** preserve unambiguous JSON member choices and disabled states from 1.0.0, and initially select the first server in a new manual feed
+* **web:** download the exact SRS revision referenced by a backup loaded into the draft; report missing SRS even if another check already blocked startup
 * **web:** accept spaces in connection link names ([#160](https://github.com/ordo-systems/keen-proxy/issues/160)) ([9e66f02](https://github.com/ordo-systems/keen-proxy/commit/9e66f02f6a4ed18d977196d037520ebd19172d1c))
 
 ## [1.0.0](https://github.com/ordo-systems/keen-proxy/compare/v0.14.4...v1.0.0) (2026-12-04)

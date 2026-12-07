@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
 	"unicode/utf8"
 
@@ -328,6 +329,35 @@ func (s Server) ProfileKey() [32]byte {
 		return keyedProfileKey([]byte(s.Link))
 	}
 	return outboundProfileKey(s.Outbound)
+}
+
+// LegacyJSONProfileKey reports the 1.0 projection of a raw profile changed by
+// the 1.1 allowlist. It is only for matching old member intent, never for feed
+// deduplication or changing the outbound sent to the engine.
+func (s Server) LegacyJSONProfileKey() ([32]byte, bool) {
+	if s.Link != "" {
+		return [32]byte{}, false
+	}
+	var fields []string
+	switch s.Outbound["type"] {
+	case "shadowsocks", "vmess", "vless", "trojan", "socks":
+		fields = []string{"network"}
+	case "hysteria2":
+		fields = []string{"hop_interval_max", "bbr_profile"}
+	}
+	var old map[string]any
+	for _, field := range fields {
+		if _, ok := s.Outbound[field]; ok {
+			if old == nil {
+				old = maps.Clone(s.Outbound)
+			}
+			delete(old, field)
+		}
+	}
+	if old == nil {
+		return [32]byte{}, false
+	}
+	return outboundProfileKey(old), true
 }
 
 // outboundProfileKey hashes the canonical JSON form of a compiled outbound

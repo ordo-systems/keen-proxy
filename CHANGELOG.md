@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.1.0](https://github.com/ordo-systems/keen-proxy/compare/v1.0.0...v1.1.0) (2026-12-06)
+
+
+### Upgrade notes
+
+- **Rollback to 1.0.0:** Save a full YAML backup before upgrading. KeenProxy 1.0.0 cannot read `native_rule_sets`, `udp_ports` (even in disabled groups), or `ndms_inherit_unassigned`. If you used these options, restore and apply a 1.0.0-compatible configuration before rolling back. If a subscription refresh migrated member IDs, restore the pre-upgrade backup before starting 1.0.0, even without those fields. For unchanged feed URLs, turn off the affected subscriptions in the restored draft before Apply to prevent another migration. Wait for the save, roll back, then restore their original switches in 1.0.0. If a feed URL changed, Apply in 1.1.0 clears its members and manual selection even if the subscription is off.
+- **Native SRS backups ([#167](https://github.com/ordo-systems/keen-proxy/pull/167)):** Keep the exact `.srs` binaries with your YAML backup, including sets imported from URLs. YAML records the SHA-256 digest, not the binary, and an unpinned URL can return different bytes later. When restoring on a clean router, stage the matching files before Apply. See the [backup and recovery instructions](https://github.com/ordo-systems/keen-proxy/blob/9166b8e6caa3933044f6d7320e83b8f535036b82/docs/en/user-guide.md#L472-L484).
+
+### Features
+
+* **routing:** route UDP by destination port ([#165](https://github.com/ordo-systems/keen-proxy/issues/165)) ([b853d45](https://github.com/ordo-systems/keen-proxy/commit/b853d45d542a0587a961459c4e729a07eb17cc5d))
+* **routing:** show active SRS rule counts ([#172](https://github.com/ordo-systems/keen-proxy/issues/172)) ([d30b814](https://github.com/ordo-systems/keen-proxy/commit/d30b814803b2877e65b514a0a06e86a4f917fb6c))
+* **subscription:** import Clash and Mihomo proxy feeds ([#166](https://github.com/ordo-systems/keen-proxy/issues/166)) ([e4cd4e6](https://github.com/ordo-systems/keen-proxy/commit/e4cd4e66edab36ecaf3aad66fe5f7ce17c34b93a))
+* **web:** offer native SRS in resource import ([#170](https://github.com/ordo-systems/keen-proxy/issues/170)) ([b7ff990](https://github.com/ordo-systems/keen-proxy/commit/b7ff990b613d417ac796b0505acfe0491b530328)), closes [#155](https://github.com/ordo-systems/keen-proxy/issues/155)
+
+
+### Bug Fixes
+
+* **ndms:** allow subnet inheritance without an explicit policy ([#171](https://github.com/ordo-systems/keen-proxy/issues/171)) ([e5f932a](https://github.com/ordo-systems/keen-proxy/commit/e5f932ab706a5706669742b60768d26e6e67fdea))
+* **netfilter:** preserve IPv4 port forwards and hairpin NAT ([#164](https://github.com/ordo-systems/keen-proxy/issues/164)) ([c148e78](https://github.com/ordo-systems/keen-proxy/commit/c148e78510353bc7a221885ebdfa08978b904cd3))
+* **routing:** honor LAN rules for SOCKS server addresses ([#162](https://github.com/ordo-systems/keen-proxy/issues/162)) ([2532b0f](https://github.com/ordo-systems/keen-proxy/commit/2532b0fdebde693c0a8bcf75c5a97df195b55f41))
+* **subscription:** preserve unambiguous JSON member choices and disabled states from 1.0.0, and initially select the first server in a new manual feed
+* **web:** download the exact SRS revision referenced by a backup loaded into the draft; report missing SRS even if another check already blocked startup
+* **web:** accept spaces in connection link names ([#160](https://github.com/ordo-systems/keen-proxy/issues/160)) ([9e66f02](https://github.com/ordo-systems/keen-proxy/commit/9e66f02f6a4ed18d977196d037520ebd19172d1c))
+
 ## [1.0.0](https://github.com/ordo-systems/keen-proxy/compare/v0.14.4...v1.0.0) (2026-12-04)
 
 

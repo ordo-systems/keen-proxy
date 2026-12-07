@@ -406,10 +406,11 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		}
 	}
 	timing.end("LAN topology and neighbors", phase, topologyErr == nil)
-	if blocked == nil {
-		if err := d.checkNativeSRS(cfg); err != nil {
+	if err := d.checkNativeSRS(cfg); err != nil {
+		// Expose missing assets even when an earlier check already blocked activation.
+		d.startupNativeSRSRecovery = true
+		if blocked == nil {
 			blocked = atConfigStage(err, "native SRS recovery")
-			d.startupNativeSRSRecovery = true
 		}
 	}
 	if blocked == nil && d.opt.NativeOpenWrt && cfg.Intercept.Mode == model.InterceptRedirect {

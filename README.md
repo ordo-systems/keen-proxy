@@ -2,6 +2,8 @@
 
 # KeenProxy
 
+<a href="https://boosty.to/ordosystems/donate"><img src="https://img.shields.io/badge/Boosty-Support%20KeenProxy-A63D14?style=for-the-badge&amp;logo=boosty&amp;logoColor=white&amp;labelColor=272B30" alt="Support KeenProxy on Boosty" width="320"></a>
+
 [Russian](docs/ru/readme-ru.md)
 
 [![CI](https://github.com/ordo-systems/keen-proxy/actions/workflows/ci.yml/badge.svg)](https://github.com/ordo-systems/keen-proxy/actions/workflows/ci.yml)
@@ -10,8 +12,6 @@
 Selective traffic routing and connection failover for Keenetic and Netcraze routers running Entware, and for OpenWrt. KeenProxy embeds [sing-box-lx](https://github.com/Leadaxe/sing-box-lx) and provides a Vue web panel.
 
 KeenProxy lets you choose which devices, domains, IP ranges, and countries use a tunnel, connect directly, or are blocked. The web panel shows router load and lets you install, schedule, or roll back releases on managed Entware and native OpenWrt installations. Router compatibility and protocol support depend on the firmware, kernel modules, and build tags. The project is experimental.
-
-If you find KeenProxy useful, you can [support the project on Boosty](https://boosty.to/ordosystems/donate).
 
 KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze and OpenWrt. Leave memory headroom for firmware and other services; this is not a guarantee that every workload fits. OpenWrt builds target x86-64, 32-bit x86 with SSE2, ARM32, ARM64, little-endian MIPS, and big-endian MIPS. [Router requirements](https://ordo-systems.github.io/keen-proxy/getting-started/#experimental-openwrt-support)
 
@@ -25,10 +25,10 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 ## What works today
 
 - Device and network policies across multiple IPv4 ingress interfaces: split routing, full tunneling, direct access, and per-device overrides identified by MAC address.
-- Domain, IP/CIDR, UDP destination port (TPROXY), and IP database groups with configurable priority within each routing phase. Global block groups run first. Split routing also supports [binary sing-box rule sets](docs/en/user-guide.md#native-srs) from files or public HTTPS URLs.
+- Domain, IP/CIDR, UDP destination port (TPROXY), and IP database groups with configurable priority within each routing phase. Global block groups run first. Split routing also supports [binary sing-box rule sets](https://ordo-systems.github.io/keen-proxy/user-guide/#native-srs) from files or public HTTPS URLs.
 - Domain detection from TLS SNI or HTTP Host, with a bounded IPv4 DNS-answer cache as a fallback when the connection has no readable hostname.
 - WireGuard, AmneziaWG 2/3 single-peer `.conf` profiles, supported sing-box connection links, raw sing-box outbounds/endpoints, and embedded TrustTunnel.
-- Connections through a configured router interface, provider-feed subscriptions, and standalone VLESS profiles that connect through AmneziaWG.
+- Connections through a configured router interface, [provider subscriptions](https://ordo-systems.github.io/keen-proxy/user-guide/#subscriptions) (including Clash/Mihomo proxy lists), and standalone VLESS profiles that connect through AmneziaWG.
 - Connection failover with recovery hysteresis and explicit direct fallback where configured.
 - A UDP/TCP DNS frontend, public resolver presets, DoH/DoT, selectable DNS routing, and DNS-only blocklists.
 - Community domain and IP presets with preview and managed updates that preserve manual additions and exclusions.
@@ -183,7 +183,7 @@ Run `make integration` separately for real DNS/firewall/tunnel tests in disposab
 - Country data is approximate, and DNS-based routing may be ambiguous on shared/CDN addresses.
 - Rule-set file updates are reloaded asynchronously. A written file does not prove immediate packet-level application.
 - WireGuard file import accepts the supported single-peer subset. Unsupported options, commands, and multiple peers are rejected.
-- AWG import accepts standalone Amnezia `vpn://` client exports, not subscription/service activation keys or server provisioning profiles. Profile DNS does not change KeenProxy DNS; application UDP needs TPROXY, and participant UDP/443 remains rejected.
+- AWG import accepts standalone Amnezia `vpn://` client exports, not subscription/service activation keys or server provisioning profiles. Profile DNS does not change KeenProxy DNS; application UDP needs TPROXY, and forwarded UDP/443 from participating devices is rejected except for IPv4 port forwards handled by the router.
 - Firewall recovery uses a periodic watchdog, an NDM callback on compatible Keenetic/Netcraze installations, and read-only firewall4 notifications on managed native OpenWrt. It does not guarantee zero packet loss or hardware fast-path acceleration.
 - Validate full tunneling, kernel features, memory use, and protocol compatibility on the specific router model.
 

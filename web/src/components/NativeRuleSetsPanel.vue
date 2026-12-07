@@ -23,7 +23,7 @@ const full = computed(() => draftSets.value.length >= maxNativeRuleSets)
 const statuses = shallowRef(new Map<string, NativeRuleSetStatus>())
 const statusError = ref('')
 
-type Action = { kind: 'stage' | 'refresh' | 'download'; id?: string; run: (token?: string) => Promise<void> }
+type Action = { kind: 'stage' | 'refresh' | 'download'; id?: string; digest?: string; run: (token?: string) => Promise<void> }
 const retry = shallowRef<Action>()
 const busy = shallowRef<Action>()
 const available = computed(() => api.nativeRuleSetsAvailable && !props.demo && !unsupported.value)
@@ -219,9 +219,10 @@ async function retryApply() {
 }
 
 function backup(source: NativeRuleSet) {
-  return run({ kind: 'download', id: source.id, async run(credential) {
-    const blob = await api.nativeRuleSetBlob(source.digest, credential)
-    if (show.value) saveDownload(blob, `${source.digest}.srs`)
+  const { id, digest } = source
+  return run({ kind: 'download', id, digest, async run(credential) {
+    const blob = await api.nativeRuleSetBlob(digest, credential)
+    if (show.value) saveDownload(blob, `${digest}.srs`)
   } })
 }
 
@@ -387,8 +388,12 @@ function localTime(seconds: number) {
                   {{ t('nativeSRS.refresh') }}
                 </NButton>
                 <NButton v-if="row.applied" size="small" :disabled="locked"
-                  :loading="busy?.kind === 'download' && busy.id === row.source.id" @click="row.applied && backup(row.applied)">
+                  :loading="busy?.kind === 'download' && busy.id === row.source.id && busy.digest === row.applied.digest" @click="row.applied && backup(row.applied)">
                   {{ t('nativeSRS.download') }}
+                </NButton>
+                <NButton v-if="row.inDraft && row.source.digest !== row.applied?.digest" size="small" :disabled="locked"
+                  :loading="busy?.kind === 'download' && busy.id === row.source.id && busy.digest === row.source.digest" @click="backup(row.source)">
+                  {{ t('nativeSRS.downloadDraft') }}
                 </NButton>
                 <NButton v-if="row.inDraft" size="small" :disabled="locked" @click="edit({ mode: 'replace', source: row.source }, pendingImport)">{{ t('nativeSRS.replaceSource') }}</NButton>
                 <NButton v-if="row.inDraft" size="small" :disabled="locked" @click="edit({ mode: 'restore', source: row.source })">{{ t('nativeSRS.restore') }}</NButton>

@@ -444,7 +444,7 @@ func (d *Daemon) checkRefreshedConfigSizeLocked(cfg *model.Config) error {
 }
 
 // stageRefreshedConfig materializes parsed servers as member connections.
-// Exact profiles retain user intent, even when migrating legacy member IDs.
+// Full profiles and unambiguous 1.0 JSON projections retain user intent.
 // A credential rotation can carry intent only when unambiguous. Engine restarts
 // are decided later from the compiled input and the live-flow checks.
 func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscription.Server) (next *model.Config, changed bool) {
@@ -453,7 +453,8 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	old := map[string]model.Connection{}
 	oldByProfile := make(map[[32]byte]string)
 	used := make(map[string]bool, len(next.Connections))
-	var hasIntent bool
+	prefix := subID + "-m-"
+	var hasIntent, hasLegacyJSONIntent bool
 	var kept []model.Connection
 	for _, cn := range next.Connections {
 		used[cn.ID] = true
@@ -465,17 +466,29 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 			} else {
 				oldByProfile[key] = cn.ID
 			}
-			hasIntent = hasIntent || cn.Disabled || cn.ID == sub.Selected
+			intent := cn.Disabled || cn.ID == sub.Selected
+			hasIntent = hasIntent || intent
+			hasLegacyJSONIntent = hasLegacyJSONIntent || (intent && cn.Type == model.ConnSingBox && !strings.HasPrefix(cn.ID, prefix))
 			continue
 		}
 		kept = append(kept, cn)
 	}
+	var keys [][32]byte
+	var legacyHandled map[string]bool
+	if hasLegacyJSONIntent {
+		keys, legacyHandled = matchLegacyJSONProfiles(old, oldByProfile, servers, prefix)
+	}
 	var rotated bool
 	fresh := make([]model.Connection, 0, len(servers))
 	exact := make([]bool, 0, len(servers))
-	prefix := subID + "-m-"
-	for _, s := range servers {
-		previousID := oldByProfile[s.ProfileKey()]
+	for i, s := range servers {
+		var key [32]byte
+		if keys != nil {
+			key = keys[i]
+		} else {
+			key = s.ProfileKey()
+		}
+		previousID := oldByProfile[key]
 		id := previousID
 		if !strings.HasPrefix(id, prefix) {
 			// A persisted ID must not reveal a fingerprint of credentials.
@@ -508,10 +521,8 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 		fresh = append(fresh, cn)
 	}
 	if rotated && hasIntent {
-		carryRotationIntent(old, fresh, exact, sub)
+		carryRotationIntent(old, fresh, exact, legacyHandled, sub)
 	}
-	// Stable order keeps provider reshuffles from restarting the engine.
-	sort.Slice(fresh, func(i, j int) bool { return fresh[i].ID < fresh[j].ID })
 
 	if sub.Mode == model.SubscriptionManual && !sub.SelectionRequired {
 		switch {
@@ -522,6 +533,9 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 			sub.Selected, sub.SelectionRequired = "", true
 		}
 	}
+	// Choose the initial manual member in feed order, then store a stable
+	// order so subsequent provider reshuffles do not restart the engine.
+	sort.Slice(fresh, func(i, j int) bool { return fresh[i].ID < fresh[j].ID })
 
 	// Keep members where the feed lived before, for readable YAML.
 	insert := len(kept)
@@ -557,10 +571,60 @@ func subscriptionServerName(s subscription.Server, fallback string) string {
 	return fallback
 }
 
+// matchLegacyJSONProfiles remaps legacy JSON match keys only when the old
+// projection identifies one profile on each side, including profiles that did
+// not gain options. An ambiguous legacy key must not fall through to credential
+// rotation, nor may a successful match hand its intent to a second member.
+func matchLegacyJSONProfiles(old map[string]model.Connection, oldByProfile map[[32]byte]string, servers []subscription.Server, prefix string) ([][32]byte, map[string]bool) {
+	candidates := make(map[[32]byte]int)
+	for i, s := range servers {
+		if key, added := s.LegacyJSONProfileKey(); added {
+			id := oldByProfile[key]
+			if id == "" || old[id].Type != model.ConnSingBox || strings.HasPrefix(id, prefix) {
+				continue
+			}
+			if _, duplicate := candidates[key]; duplicate {
+				candidates[key] = -1
+			} else {
+				candidates[key] = i
+			}
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	keys := make([][32]byte, len(servers))
+	for i, s := range servers {
+		key := s.ProfileKey()
+		keys[i] = key
+		if _, exists := candidates[key]; exists {
+			candidates[key] = -1
+		}
+	}
+	for _, cn := range old {
+		s := subscription.Server{Link: cn.Link, Outbound: cn.Outbound}
+		if key, added := s.LegacyJSONProfileKey(); added {
+			if _, exists := candidates[key]; exists {
+				candidates[key] = -1
+			}
+		}
+	}
+	handled := make(map[string]bool, len(candidates))
+	for key, i := range candidates {
+		id := oldByProfile[key]
+		handled[id] = true
+		delete(oldByProfile, key)
+		if i >= 0 {
+			oldByProfile[keys[i]] = id
+		}
+	}
+	return keys, handled
+}
+
 // carryRotationIntent matches credentials changed on an otherwise identical
-// profile, and only when that profile is unique on both sides. Exact profile
-// matches, including migrated IDs, retain their own intent and take precedence.
-func carryRotationIntent(old map[string]model.Connection, fresh []model.Connection, exact []bool, sub *model.Subscription) {
+// profile, and only when that profile is unique on both sides. Stronger profile
+// matches, including legacy projections, take precedence.
+func carryRotationIntent(old map[string]model.Connection, fresh []model.Connection, exact []bool, legacyHandled map[string]bool, sub *model.Subscription) {
 	oldIDs := make(map[string]string, len(old))
 	for id, cn := range old {
 		if key := connectionRotationKey(cn); key != "" {
@@ -582,7 +646,7 @@ func carryRotationIntent(old map[string]model.Connection, fresh []model.Connecti
 		}
 	}
 	for key, i := range newIndices {
-		if i < 0 || exact[i] {
+		if i < 0 || exact[i] || legacyHandled[oldIDs[key]] {
 			continue
 		}
 		cn := &fresh[i]

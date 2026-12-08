@@ -21,15 +21,12 @@ test('the first matching configured subnet supplies settings, even when off', ()
   assert.equal(policyNetwork([lan], '192.168.7.256'), undefined)
 })
 
-test('manual IPv6 prefixes follow compiler order and family matching', () => {
-  const broad: Network = { name: 'Manual', cidr: 'fd00:7:abcd:42::1/64', mode: 'split' }
-  const narrow: Network = { name: 'Specific', cidr: 'fd00:7:abcd:42::/112', mode: 'full', target: 'primary' }
+test('IPv6 draft networks do not supply client routing settings', () => {
+  const legacy: Network = { name: 'Legacy', cidr: 'fd00:7:abcd:42::/64', mode: 'split' }
   const mapped: Network = { name: 'Mapped', cidr: '::ffff:192.168.7.0/120', mode: 'off' }
-  assert.equal(policyNetwork([broad, narrow], 'fd00:7:abcd:42:0:0:0:10'), broad)
-  assert.equal(policyNetwork([narrow, broad], 'fd00:7:abcd:42::10'), narrow)
-  assert.equal(policyNetwork([broad], 'fd00:7:abcd:43::10'), undefined)
-  assert.equal(policyNetwork([lan, mapped], '::ffff:192.168.7.55'), mapped)
-  assert.equal(policyNetwork([mapped], '192.168.7.55'), undefined)
+  assert.equal(policyNetwork([legacy, lan], 'fd00:7:abcd:42::10'), undefined)
+  assert.equal(policyNetwork([mapped, lan], '::ffff:192.168.7.55'), undefined)
+  assert.equal(policyNetwork([mapped, lan], '192.168.7.55'), lan)
 })
 
 test('only clients with neither override fully inherit an actual subnet policy', () => {

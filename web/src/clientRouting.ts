@@ -4,35 +4,10 @@ import type { Client, Device, Mode, Network } from './types'
 export type RoutingMode = 'split' | 'full'
 type Policy = { mode: RoutingMode | 'off'; target?: string }
 
-function ipv6Address(ip: string): bigint | undefined {
-  if (!ip.includes(':') || !/^[\da-f:.]+$/i.test(ip)) return
-  try {
-    // URL validates and canonicalizes compressed and IPv4-mapped addresses locally.
-    const [head, tail] = new URL(`http://[${ip}]/`).hostname.slice(1, -1).split('::')
-    const groups = head ? head.split(':') : []
-    if (tail !== undefined) {
-      const suffix = tail ? tail.split(':') : []
-      groups.push(...Array<string>(8 - groups.length - suffix.length).fill('0'), ...suffix)
-    }
-    return BigInt(`0x${groups.map(group => group.padStart(4, '0')).join('')}`)
-  } catch {
-    return undefined
-  }
-}
-
 // Like the compiler, use the first configured prefix, even if it is off.
 export function policyNetwork(networks: readonly Network[], ip: string): Network | undefined {
-  if (!ip) return
-  if (!ip.includes(':')) return networks.find(network => inNet(ip, network.cidr))
-  const address = ipv6Address(ip)
-  if (address === undefined) return
-  return networks.find(({ cidr }) => {
-    const [base, length, extra] = cidr.split('/')
-    if (extra !== undefined || !/^(0|[1-9]\d{0,2})$/.test(length) || +length > 128) return false
-    const start = ipv6Address(base)
-    const shift = BigInt(128 - +length)
-    return start !== undefined && (address >> shift) === (start >> shift)
-  })
+  if (!ip || ip.includes(':')) return
+  return networks.find(network => inNet(ip, network.cidr))
 }
 
 export interface ClientRoutingPolicy {

@@ -398,6 +398,18 @@ class BootstrapTest(BootstrapFixture):
         self.assertEqual(os.readlink(lock), target)
         self.assertFalse(self.requests.exists())
 
+    def test_unrecognized_service_lock_with_nested_staging_path_is_preserved(self):
+        self.release('v1.2.3')
+        self.assert_panel_access(self.install())
+        lock = self.prefix / 'var/run/keenproxy/action.lock'
+        target = (self.prefix / 'tmp').resolve() / 'keenproxy-release.abc/de/.keenproxy-install-v1/action.lock'
+        lock.symlink_to(target)
+        result = self.install('--uninstall')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('service action already in progress', result.stderr)
+        self.assertEqual(os.readlink(lock), str(target))
+        self.assert_release('v1.2.3')
+
     def test_panel_arguments_with_only_busybox_flock(self):
         self.release('v1.2.3')
         self.assert_panel_access(self.install())

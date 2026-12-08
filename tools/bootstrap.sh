@@ -405,9 +405,18 @@ recover_service_lock() {
     # Standalone and older service controllers still use mkdir here. Reclaim
     # only a marker published from this installer's staging namespace, with
     # the installer gate held. Leave its previous payload and backups alone.
-    case "$(lock_target "$state/action.lock" || :)" in
-        "$work_dir"/keenproxy-release.??????/"$lock_namespace"/action.lock:) rm -f "$state/action.lock" ;;
+    service_lock_target=$(lock_target "$state/action.lock" || :)
+    case "$service_lock_target" in
+        "$work_dir"/keenproxy-release.??????/"$lock_namespace"/action.lock:) ;;
+        *) return 0 ;;
     esac
+    staging_id=${service_lock_target#"$work_dir"/keenproxy-release.}
+    staging_id=${staging_id%/"$lock_namespace"/action.lock:}
+    # Shell case wildcards also match slash; mktemp uses only alphanumerics.
+    case "$staging_id" in
+        *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]*) return 0 ;;
+    esac
+    rm -f "$state/action.lock"
 }
 
 lock_service() {

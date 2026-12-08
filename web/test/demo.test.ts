@@ -500,3 +500,41 @@ test('GeoIP demo keeps cached and local data but cannot fetch new data through a
   demo.save(draft)
   assert.equal(demo.geoip().databases.find(db => db.id === 'remote')?.loaded, true)
 })
+
+test('demo rejects WireGuard peers and DNS ports the router rejects without changing saved state', () => {
+  const demo = createDemo()
+  const before = demo.config()
+  const index = before.connections!.findIndex(c => c.type === 'wireguard')
+  assert.ok(index >= 0, 'the demo needs a WireGuard connection')
+  const withPeer = (change: (peer: Record<string, unknown>, wg: Record<string, unknown>) => void, disabled = false) => {
+    const config = demo.config()
+    const connection = config.connections![index]!
+    connection.disabled = disabled
+    change(connection.wireguard!.peer as unknown as Record<string, unknown>, connection.wireguard as unknown as Record<string, unknown>)
+    return config
+  }
+  const invalid: [ReturnType<typeof demo.config>, RegExp][] = [
+    [withPeer(peer => { peer.endpoint = '203.0.113.10:0' }), /peer\.endpoint/],
+    [withPeer(peer => { peer.endpoint = '203.0.113.10:65536' }), /peer\.endpoint/],
+    [withPeer(peer => { peer.endpoint = ':51820' }), /peer\.endpoint/],
+    [withPeer((_, wg) => { wg.private_key = 'c2hvcnQ=' }), /private_key/],
+    [withPeer(peer => { peer.public_key = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA' }), /peer\.public_key/],
+    [withPeer(peer => { peer.preshared_key = 'c2hvcnQ=' }), /peer\.preshared_key/],
+    [withPeer(peer => { peer.allowed_ips = ['0.0.0.0'] }), /peer\.allowed_ips\[0\]/],
+  ]
+  const zeroPort = demo.config()
+  zeroPort.dns.upstreams = [...zeroPort.dns.upstreams, 'udp://192.0.2.53:0']
+  invalid.push([zeroPort, /dns\.upstreams\[\d+\]: port/])
+  for (const [config, error] of invalid) {
+    assert.throws(() => demo.save(config), error)
+    assert.deepEqual(demo.config(), before)
+  }
+  const valid = [
+    withPeer(peer => { peer.endpoint = '[2001:db8::1]:51820'; delete peer.preshared_key; peer.allowed_ips = ['0.0.0.0/0', '::/0'] }),
+    withPeer(peer => { peer.endpoint = '203.0.113.10:0' }, true),
+  ]
+  const defaultPort = demo.config()
+  defaultPort.dns.upstreams = [...defaultPort.dns.upstreams, 'udp://192.0.2.53']
+  valid.push(defaultPort)
+  for (const config of valid) demo.validate(config)
+})

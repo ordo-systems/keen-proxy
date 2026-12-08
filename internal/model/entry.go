@@ -124,9 +124,6 @@ func ParseUpstream(s string) (Upstream, error) {
 		if err != nil {
 			return Upstream{}, fmt.Errorf("port %q: %w", p, err)
 		}
-		if n == 0 {
-			return Upstream{}, fmt.Errorf("port %q: expected a number in 1–65535", p)
-		}
 		up.Port = uint16(n)
 	}
 	return up, nil

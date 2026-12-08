@@ -23,9 +23,9 @@ func validateEngineProfiles(ctx context.Context, cfg *model.Config) error {
 	if err == nil {
 		err = engine.Validate(ctx, raw)
 	}
-	// LinkQueryError names only the connection, so it is safe to show.
-	if linkQuery := (*compile.LinkQueryError)(nil); errors.As(err, &linkQuery) {
-		return linkQuery
+	// A rejected saved connection names only the connection and fields, so it is safe to show.
+	if rejected := compile.RejectedSavedConnection(err); rejected != nil {
+		return rejected
 	}
 	// Parser/constructor errors may contain passwords, UUIDs or keys.
 	if err != nil {

@@ -49,7 +49,7 @@ The file picker accepts `.conf`, `.txt`, `.json`, and `.vpn` up to 2 MiB. For a 
 
 When importing a single-peer WireGuard `.conf` from a file or pasted text, a bare IPv4 address in `Address` gets `/32`, and a bare IPv6 address gets `/128`. Explicit prefixes and multiple interface addresses are preserved. The manual WireGuard form accepts the same bare addresses. KeenProxy checks `ListenPort` and `DNS` but does not apply them: the engine chooses the local port, and KeenProxy keeps its configured DNS. The peer's `Endpoint` port is unchanged.
 
-Saving or applying a WireGuard connection fails if the peer endpoint has no host or its port is not a number from 1 to 65535. It also fails if `PrivateKey`, `PublicKey`, or `PresharedKey` is not a 32-byte key in standard base64, or if an `AllowedIPs` entry is not a CIDR prefix.
+Saving or applying an enabled WireGuard connection fails if the peer endpoint has no host or its port is not a number from 1 to 65535. It also fails if `PrivateKey`, `PublicKey`, or `PresharedKey` is not a 32-byte key in standard base64, or if an `AllowedIPs` entry is not a CIDR prefix. The panel names the field. If such a peer was saved by an earlier release, see [Troubleshooting](troubleshooting.md#invalid-wireguard-peer).
 
 Changes enter the shared draft. Real credentials belong only in your local management session. In the browser demo, use synthetic values.
 

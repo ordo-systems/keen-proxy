@@ -57,6 +57,21 @@ To correct the links in the panel:
 
 If the panel still refuses to save a corrected connection, for example because another saved link contains a space, correct all affected links in a full YAML backup instead. Open **Settings → YAML configuration**, choose **Download full YAML**, and fix every affected link in a private copy of the file. Then use **Import file**, **Validate import**, **Load into draft**, review the draft, and choose **Apply** once. See [Back up and restore settings](user-guide.md#yaml-backups).
 
+## A saved WireGuard peer or DNS server is rejected { #invalid-wireguard-peer }
+
+Earlier releases accepted WireGuard peers that can never connect: an endpoint without a host or with a port outside 1–65535, keys that are not 32-byte standard base64, and `AllowedIPs` entries that are not CIDR prefixes. They also accepted DNS servers with port `0`. Current releases reject these values when you save or apply them. A configuration that already contains them still loads:
+
+- A disabled WireGuard connection does not block startup or other routes, but it cannot be enabled until the peer is corrected.
+- If the connection is enabled, KeenProxy starts in `management-only` mode without interception and reports, for example, `connection "<id>": wireguard peer.endpoint: port must be a number from 1 to 65535; correct the connection and apply`. The message names the field, never the key or address.
+- A DNS server with port `0` stays in the list and is not replaced. Queries to it keep failing as before. **Apply** reports `dns.upstreams[<n>]: port must be a number from 1 to 65535` until you correct or remove it.
+
+To correct the settings in the panel:
+
+1. If several enabled WireGuard connections are affected, use the switch to turn them all off. Do not choose **Apply** yet. Saving a WireGuard connection checks the whole draft, so another enabled invalid peer would block the save.
+2. Open each affected connection, correct the field named in the message, and save it. Correct or remove a DNS server with port `0` under **Settings → DNS**.
+3. Turn the connections you switched off back on.
+4. Choose **Apply** once. If KeenProxy started in `management-only` mode, interception stays inactive until this Apply succeeds.
+
 ## Why does the watchdog restore interception rules?
 
 Older Keenetic Entware builds (such as `iptables 1.4.21-6`) can accept `-w` in `iptables` but reject it in `iptables-restore`. KeenProxy retries once without `-w` only for the known glibc (`invalid option -- 'w'`) or musl (`unrecognized option: w`) diagnostic. It keeps `--noflush` to preserve unrelated firewall rules. Other restore errors are reported as-is. This does not bypass missing Netfilter or TPROXY support.

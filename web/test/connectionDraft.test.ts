@@ -1033,3 +1033,34 @@ test('router-interface edges use copied validation, retain a disabled carrier, a
   assert.equal(removeConnection(config.connections!, renamed.id), true)
   assert.equal(config.connections![0]!.detour, undefined)
 })
+
+test('WireGuard field errors from Add and Edit identify the field and leave the draft unchanged', async () => {
+  const messages: [string, string][] = [
+    ['invalid configuration:\n  connection "wg": peer.endpoint: port must be a number from 1 to 65535', 'dialog.errWGEndpoint'],
+    ['connection "wg": wireguard peer.endpoint: missing host; correct the connection and apply', 'dialog.errWGEndpoint'],
+    ['invalid configuration:\n  connection "wg": private_key: must be a 32-byte key in standard base64', 'dialog.errWGPrivateKey'],
+    ['invalid configuration:\n  connection "wg": peer.public_key: must be a 32-byte key in standard base64', 'dialog.errWGPublicKey'],
+    ['connection "wg": wireguard peer.preshared_key: must be a 32-byte key in standard base64; correct the connection and apply', 'dialog.errWGPresharedKey'],
+    ['invalid configuration:\n  connection "wg": peer.allowed_ips[1]: must be a CIDR prefix', 'dialog.errWGAllowedIPs'],
+  ]
+  for (const [message, key] of messages) assert.equal(connectionErrorKey(new Error(message)), key)
+
+  const existing = wireGuardTunnel('wg')
+  const config = detourConfig(existing)
+  const before = structuredClone(config)
+  const badPort = { ...existing, wireguard: { ...existing.wireguard!, peer: { ...existing.wireguard!.peer, endpoint: '198.51.100.1:0' } } }
+  const shortPSK = 'c2hvcnQ='
+  const added = { ...existing, id: 'new-wg', wireguard: { ...existing.wireguard!, peer: { ...existing.wireguard!.peer, preshared_key: shortPSK } } }
+  const cases: [Connection | null, Connection, string, string][] = [
+    [existing, badPort, messages[0]![0], 'dialog.errWGEndpoint'],
+    [null, added, 'invalid configuration:\n  connection "new-wg": peer.preshared_key: must be a 32-byte key in standard base64', 'dialog.errWGPresharedKey'],
+  ]
+  for (const [previous, edited, message, key] of cases) {
+    await assert.rejects(stageConnectionEdit(config, previous, edited, async () => { throw new Error(message) }, () => true), (error) => {
+      assert.equal(connectionErrorKey(error), key)
+      assert.ok(!(error as Error).message.includes(shortPSK))
+      return true
+    })
+    assert.deepEqual(config, before)
+  }
+})

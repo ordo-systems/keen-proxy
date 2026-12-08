@@ -358,7 +358,7 @@ func decodeConfig(w http.ResponseWriter, r *http.Request) (*model.Config, error)
 func (s *Server) validateConfig(w http.ResponseWriter, r *http.Request) {
 	cfg, err := decodeConfig(w, r)
 	if err == nil {
-		err = cfg.Validate()
+		err = cfg.ValidateDraft()
 	}
 	if err == nil {
 		err = validateEngineProfiles(r.Context(), cfg)

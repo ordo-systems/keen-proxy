@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -173,17 +174,27 @@ func TestBadConnections(t *testing.T) {
 	}
 }
 
-// TestWireGuardEndpointErrorIsReported covers a configuration that skipped
-// model validation: a bad port must fail compilation instead of becoming 0.
-func TestWireGuardEndpointErrorIsReported(t *testing.T) {
+// TestSavedInvalidWireGuardPeerIsNotActivated covers peers that earlier
+// releases saved: an enabled one fails compilation with a safe, typed error
+// instead of becoming port 0; a disabled one is skipped.
+func TestSavedInvalidWireGuardPeerIsNotActivated(t *testing.T) {
 	for _, endpoint := range []string{"203.0.113.10:abc", "203.0.113.10:0", "203.0.113.10:99999", ":51820"} {
 		t.Run(endpoint, func(t *testing.T) {
-			c := &model.Config{Connections: []model.Connection{{ID: "wg", Type: model.ConnWireGuard, WireGuard: &model.WireGuard{
+			peer := model.Connection{ID: "wg", Type: model.ConnWireGuard, WireGuard: &model.WireGuard{
 				PrivateKey: zero32 + "=", Address: []string{"10.0.0.2/32"},
 				Peer: model.WGPeer{Endpoint: endpoint, PublicKey: zero32 + "="},
-			}}}}
-			if _, err := connections(c); err == nil || !strings.Contains(err.Error(), "peer.endpoint") {
-				t.Fatalf("connections() error = %v, want peer.endpoint error", err)
+			}}
+			_, err := connections(&model.Config{Connections: []model.Connection{peer}})
+			rejected := (*WireGuardError)(nil)
+			if !errors.As(err, &rejected) || RejectedSavedConnection(err) == nil || !strings.Contains(err.Error(), `connection "wg": wireguard peer.endpoint`) {
+				t.Fatalf("connections() error = %v, want a WireGuardError for peer.endpoint", err)
+			}
+			if strings.Contains(err.Error(), "203.0.113.10") {
+				t.Fatalf("error repeats the endpoint: %v", err)
+			}
+			peer.Disabled = true
+			if _, err := connections(&model.Config{Connections: []model.Connection{peer}}); err != nil {
+				t.Fatalf("a disabled saved peer must be skipped: %v", err)
 			}
 		})
 	}

@@ -11,8 +11,8 @@ import (
 
 type diskSnapshot struct {
 	*os.File
-	size          int64
-	activeFirstID uint64
+	size    int64
+	storage entryStorage
 }
 
 // snapshot opens the retained files before rotation can replace them and
@@ -34,9 +34,9 @@ func (j *Journal) snapshot() ([]Entry, []diskSnapshot, error) {
 			var st os.FileInfo
 			st, err = f.Stat()
 			if err == nil {
-				file := diskSnapshot{File: f, size: st.Size()}
+				file := diskSnapshot{File: f, size: st.Size(), storage: savedActive}
 				if i == 0 {
-					file.activeFirstID = j.firstID
+					file.storage = savedBackup
 				}
 				files = append(files, file)
 				continue
@@ -68,7 +68,7 @@ func (j *Journal) Visit(emit func(Entry) error) error {
 
 	for _, f := range files {
 		err := visitEntries(io.NewSectionReader(f.File, 0, f.size), func(e Entry) error {
-			return mergeJournalEntry(&ring, e, f.activeFirstID, emit)
+			return mergeJournalEntry(&ring, e, f.storage, emit)
 		})
 		if err != nil {
 			return err
@@ -83,17 +83,17 @@ func (j *Journal) Visit(emit func(Entry) error) error {
 }
 
 // mergeJournalEntry emits pending memory records up to the next disk ID.
-func mergeJournalEntry(pending *[]Entry, disk Entry, activeFirstID uint64, emit func(Entry) error) error {
+func mergeJournalEntry(pending *[]Entry, disk Entry, storage entryStorage, emit func(Entry) error) error {
 	ring := *pending
 	for i, memory := range ring {
 		// While visiting the backup, keep saved active-file records pending.
 		// The active file may have reused IDs from a previously unreadable backup.
-		if memory.ID > disk.ID || (activeFirstID != 0 && memory.ID >= activeFirstID && memory.storage == saved) {
+		if memory.ID > disk.ID || (storage == savedBackup && memory.storage == savedActive) {
 			break
 		}
 		*pending = ring[i+1:]
 		if memory.ID == disk.ID {
-			if memory.storage == saved {
+			if memory.storage == storage {
 				return emit(memory)
 			}
 			if err := emit(disk); err != nil {

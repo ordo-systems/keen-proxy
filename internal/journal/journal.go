@@ -125,9 +125,10 @@ const persistenceBackoff = time.Minute
 type entryStorage uint8
 
 const (
-	pending    entryStorage = iota // Eligible for persistence on insertion or a later repeat.
-	saved                          // Has a matching record on disk.
-	memoryOnly                     // Must not be written, even on a later repeat.
+	pending     entryStorage = iota // Eligible for persistence on insertion or a later repeat.
+	savedActive                     // Has a matching record in the active file.
+	savedBackup                     // Has a matching record in the retained backup.
+	memoryOnly                      // Must not be written, even on a later repeat.
 )
 
 // Journal serializes record IDs, bounded history, disk writes, and nonblocking subscribers.
@@ -144,7 +145,6 @@ type Journal struct {
 	subs    map[chan Entry]struct{}
 	retryAt time.Time // Nonzero while persistence is degraded.
 	diskID  uint64    // Highest known persisted ID, including any retained backup.
-	firstID uint64    // First ID in the active file; zero before its first record.
 	rescan  bool      // Reconcile restored history before appending.
 }
 
@@ -170,7 +170,7 @@ func (j *Journal) Generation() string { return j.generation }
 // scanHistory checks both files for the ID high-water mark. Only startup loads
 // their records into the live ring; recovery must not reuse live IDs.
 func (j *Journal) scanHistory(restore bool) (backupErr, activeErr error) {
-	var firstID uint64
+	firstActive := true
 	scan := func(path string, active bool) error {
 		f, err := os.Open(path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -182,20 +182,21 @@ func (j *Journal) scanHistory(restore bool) (backupErr, activeErr error) {
 		defer f.Close()
 		return visitEntries(f, func(e Entry) error {
 			j.diskID = max(j.diskID, e.ID)
-			if active && firstID == 0 && e.ID != 0 {
-				firstID = e.ID
-				if restore {
-					// A formerly unreadable backup can overlap the active
-					// file. Keep live pagination unique; exports keep both.
-					n := len(j.ring)
-					for n > 0 && j.ring[n-1].ID >= e.ID {
-						n--
-					}
-					j.ring = slices.Delete(j.ring, n, len(j.ring))
-				}
-			}
 			if restore {
-				e.storage = saved
+				e.storage = savedBackup
+				if active {
+					e.storage = savedActive
+					if firstActive && e.ID != 0 {
+						firstActive = false
+						// A formerly unreadable backup can overlap the active
+						// file. Keep live pagination unique; exports keep both.
+						n := len(j.ring)
+						for n > 0 && j.ring[n-1].ID >= e.ID {
+							n--
+						}
+						j.ring = slices.Delete(j.ring, n, len(j.ring))
+					}
+				}
 				j.pushLocked(e)
 			}
 			return nil
@@ -203,10 +204,6 @@ func (j *Journal) scanHistory(restore bool) (backupErr, activeErr error) {
 	}
 	backupErr = scan(j.opt.File+".1", false)
 	activeErr = scan(j.opt.File, true)
-	// A failed rescan must not discard the boundary for saved ring entries.
-	if activeErr == nil || j.firstID == 0 {
-		j.firstID = firstID
-	}
 	j.next = max(j.next, j.diskID+1)
 	return backupErr, activeErr
 }
@@ -302,11 +299,8 @@ func (j *Journal) writeLocked(e *Entry) error {
 	n, err := j.appendLocked(append(raw, '\n'))
 	if n >= len(raw) {
 		// A complete JSON row counts even if only its newline was lost.
-		e.storage = saved
+		e.storage = savedActive
 		j.diskID = e.ID
-		if j.firstID == 0 {
-			j.firstID = e.ID
-		}
 	}
 	if err != nil {
 		return j.pauseLocked(err)
@@ -341,7 +335,16 @@ func (j *Journal) appendLocked(raw []byte) (int, error) {
 			j.rescan = true
 			return 0, err
 		}
-		j.firstID = 0
+		// Rotation replaces the previous backup. Keep in-memory rows, but
+		// only the previous active rows can still match a disk backup row.
+		for i := range j.ring {
+			switch j.ring[i].storage {
+			case savedBackup:
+				j.ring[i].storage = memoryOnly
+			case savedActive:
+				j.ring[i].storage = savedBackup
+			}
+		}
 		f, err := os.OpenFile(j.opt.File, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			j.rescan = true

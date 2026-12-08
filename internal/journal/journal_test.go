@@ -284,6 +284,41 @@ func TestPersistenceKeepsOverlappingHistoryAfterFailedRescan(t *testing.T) {
 	})
 }
 
+func TestPersistenceKeepsOverlappingHistoryWhenActiveFileReturns(t *testing.T) {
+	opt := Options{File: filepath.Join(t.TempDir(), "system.jsonl")}
+	if err := os.Mkdir(opt.File, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(opt.File+".1", []byte("{\"id\":1,\"message\":\"backup entry\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		j := New(opt)
+		defer j.Close()
+		j.Add(Entry{Message: "cannot read active file"})
+		if err := os.Remove(opt.File); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(opt.File, []byte("{\"id\":1,\"message\":\"active entry\"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		j.Add(Entry{Message: "new after recovery"})
+		var overlap []string
+		if err := j.Visit(func(e Entry) error {
+			if e.ID == 1 {
+				overlap = append(overlap, e.Message)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(overlap, "|"); got != "backup entry|active entry" {
+			t.Fatalf("export lost or duplicated overlapping records: %q", got)
+		}
+	})
+}
+
 func TestPersistenceRetriesAfterAnAppendFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		opt := Options{File: filepath.Join(t.TempDir(), "system.jsonl"), Dedup: true}

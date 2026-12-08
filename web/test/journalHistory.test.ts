@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { ref } from 'vue'
 import type { JournalEntry, JournalKind, JournalPage } from '../src/types.ts'
 import { useJournalHistory } from '../src/useJournalHistory.ts'
+import { useJournalStream } from '../src/useJournalStream.ts'
 
 const entry = (id: number): JournalEntry => ({ id, time: '2026-11-06T10:24:01Z' })
 const page = (ids: number[], has_more = true, generation = 'generation-a'): JournalPage =>
@@ -267,6 +268,73 @@ test('the first SSE open reconciles a record written after the initial snapshot'
   journal.requests[1]!.respond(page([101, 100]))
   await opened
   assert.deepEqual(journal.ids(), [101, 100])
+})
+
+test('a refused journal stream can be retried without losing history or a paused snapshot', async () => {
+  const journal = setup()
+  const live = ref(true)
+  const sources: TestJournalSource[] = []
+  class TestJournalSource {
+    readonly CLOSED = 2
+    readyState = 0
+    onopen: ((event: Event) => void) | null = null
+    onerror: ((event: Event) => void) | null = null
+    onmessage: ((event: MessageEvent) => void) | null = null
+    close() { this.readyState = this.CLOSED }
+    fail(state: number) {
+      this.readyState = state
+      this.onerror?.(new Event('error'))
+    }
+    accept() {
+      this.readyState = 1
+      this.onopen?.(new Event('open'))
+    }
+  }
+  const stream = useJournalStream(() => {
+    const source = new TestJournalSource()
+    sources.push(source)
+    return source
+  }, live, journal.reconnect, event => {
+    const { generation, ...row } = JSON.parse(event.data)
+    journal.receive(row, live.value, generation)
+  })
+
+  const initial = journal.load()
+  stream.connect(true)
+  sources[0]!.fail(2)
+  journal.requests[0]!.respond(page([10, 9]))
+  await initial
+  assert.equal(stream.streamState.value, 'closed')
+  assert.deepEqual(journal.ids(), [10, 9])
+  assert.equal(journal.hasMore.value, true)
+
+  stream.connect()
+  sources[0]!.fail(2)
+  assert.equal(stream.streamState.value, 'connecting')
+  sources[1]!.accept()
+  sources[1]!.onmessage?.(new MessageEvent('message', { data: JSON.stringify({ ...entry(12), generation: 'generation-a' }) }))
+  journal.requests[1]!.respond(page([11, 10]))
+  await Promise.resolve()
+  assert.equal(stream.streamState.value, 'open')
+  assert.deepEqual(journal.ids(), [12, 11, 10])
+
+  live.value = false
+  sources[1]!.fail(0)
+  assert.equal(stream.streamState.value, 'connecting')
+  sources[1]!.fail(2)
+  assert.equal(stream.streamState.value, 'closed')
+  stream.connect()
+  sources[2]!.accept()
+  assert.equal(stream.streamState.value, 'open')
+  assert.deepEqual(journal.ids(), [12, 11, 10])
+  assert.equal(journal.requests.length, 2)
+
+  live.value = true
+  const resumed = journal.resume()
+  journal.requests[2]!.respond(page([14, 13]))
+  await resumed
+  assert.deepEqual(journal.ids(), [14, 13])
+  stream.disconnect()
 })
 
 test('a tab switch cannot show old rows or facets when its post-open request fails', async () => {

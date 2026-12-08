@@ -37,6 +37,7 @@ import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
 import { observedDevices } from '../deviceIndex'
 import { useJournalHistory } from '../useJournalHistory'
+import { useJournalStream } from '../useJournalStream'
 import type { JournalEntry, JournalKind } from '../types'
 
 const route = useRoute()
@@ -203,38 +204,33 @@ function matches(e: JournalEntry) {
   return matchesJournalText(e, liveSearch.value)
 }
 
-let source: ReturnType<typeof api.journalStream> | null = null
-// Replace the stream for the selected journal; unmount closes the active connection.
-function connect() {
-  source?.close()
-  if (reloadRequired.value) return
-  const stream = api.journalStream(kind.value)
-  source = stream
-  let firstOpen = true
-  stream.onopen = () => {
-    if (source !== stream) return
-    // A new tab needs its own snapshot even if live updates are paused.
-    void reconnect(firstOpen || live.value)
-    firstOpen = false
-  }
-  stream.onmessage = (ev) => {
-    if (source !== stream) return
-    const e = JSON.parse(ev.data) as JournalEntry & { generation?: unknown }
-    // EventSource can inherit lastEventId from a previous connection.
-    const generation = typeof e.generation === 'string' ? e.generation : ''
-    if (!receive(e, live.value, generation, matches)) return
-    pendingHighlights.add(e.id)
-    if (pendingHighlights.size > entries.value.length) {
-      // Old highlights are cosmetic; never retain an unbounded burst between renders.
-      const oldest = pendingHighlights.values().next().value
-      if (oldest !== undefined) pendingHighlights.delete(oldest)
-    }
+const { streamState, connect, disconnect } = useJournalStream(
+  () => api.journalStream(kind.value),
+  live,
+  reconnect,
+  receiveStreamMessage,
+)
+const streamStatus = computed(() => {
+  if (streamState.value === 'closed') return t('journal.liveDisconnected')
+  if (streamState.value === 'connecting') return t('journal.liveConnecting')
+  return t(live.value ? 'common.realtime' : 'journal.paused')
+})
+
+function receiveStreamMessage(ev: MessageEvent) {
+  const e = JSON.parse(ev.data) as JournalEntry & { generation?: unknown }
+  // EventSource can inherit lastEventId from a previous connection.
+  const generation = typeof e.generation === 'string' ? e.generation : ''
+  if (!receive(e, live.value, generation, matches)) return
+  pendingHighlights.add(e.id)
+  if (pendingHighlights.size > entries.value.length) {
+    // Old highlights are cosmetic; never retain an unbounded burst between renders.
+    const oldest = pendingHighlights.values().next().value
+    if (oldest !== undefined) pendingHighlights.delete(oldest)
   }
 }
 watch(reloadRequired, (required) => {
   if (!required) return
-  source?.close()
-  source = null
+  disconnect()
   resetRender()
 })
 
@@ -244,8 +240,7 @@ function reloadPanel() {
 }
 
 onUnmounted(() => {
-  source?.close()
-  source = null
+  disconnect()
   clearTimeout(timer)
   resetRender()
   invalidate()
@@ -258,7 +253,7 @@ watch(
     expanded.value = []
     resetRender()
     void switchJournal()
-    connect()
+    if (!reloadRequired.value) connect(true)
   },
   { immediate: true },
 )
@@ -682,6 +677,9 @@ const emptyText = computed(() =>
           </template>
           {{ live ? t('journal.pauseHint') : t('journal.resumeHint') }}
         </NTooltip>
+        <NButton v-if="streamState === 'closed'" type="warning" @click="connect()">
+          {{ t('journal.retryLive') }}
+        </NButton>
         <NDropdown :options="exportOptions" trigger="click" @select="download">
           <NButton
             :title="t('journal.downloadHint')"
@@ -708,8 +706,8 @@ const emptyText = computed(() =>
         <NCheckbox :checked="hideQUICCancel" @update:checked="setHideQUICCancel">{{ t('ui.hideQUICCancel') }}</NCheckbox>
       </div>
       <p class="live muted">
-        <i class="dot" :class="{ on: live }" />
-        {{ live ? t('common.realtime') : t('journal.paused') }}
+        <i class="dot" :class="{ on: streamState === 'open' && live }" />
+        <span role="status">{{ streamStatus }}</span>
         <template v-if="kind === 'routes'">
           · {{ t('journal.routesNote') }}</template
         >

@@ -76,6 +76,20 @@ func TestPanelTransport(t *testing.T) {
 			if (resp.TLS != nil) != (scheme == "https") {
 				t.Fatalf("%s connection TLS state: %v", scheme, resp.TLS)
 			}
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, scheme+"://"+host+"/api/session", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("X-Test-Padding", strings.Repeat("x", 64<<10))
+			oversized, err := client.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oversized.Body.Close()
+			if oversized.StatusCode != http.StatusRequestHeaderFieldsTooLarge {
+				t.Fatalf("oversized request header: HTTP %d", oversized.StatusCode)
+			}
+
 			if scheme == "https" {
 				plain, err := client.Get("http://" + host + "/api/session")
 				if err == nil {

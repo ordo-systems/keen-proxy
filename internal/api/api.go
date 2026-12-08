@@ -74,9 +74,10 @@ type Server struct {
 	Log     *slog.Logger
 	Updates *update.Manager
 
-	sessions     panelSessions
-	supportBusy  atomic.Bool
-	resourceBusy atomic.Bool
+	sessions       panelSessions
+	supportBusy    atomic.Bool
+	resourceBusy   atomic.Bool
+	journalStreams atomic.Int32
 
 	// Track the last audited trusted login per address so opening another page
 	// does not produce a separate login event.

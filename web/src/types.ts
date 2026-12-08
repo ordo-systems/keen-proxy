@@ -467,7 +467,7 @@ export interface DomainRecord { name: string; addresses: DomainAddress[]; had_ad
 export interface DomainStatus { records: DomainRecord[]; conflicts: Record<string, string[]>; limited: boolean; error?: string; written_at: string; application: string; demo?: boolean }
 
 // Resolver endpoints, routing and interception policy, bootstrap addresses, and blocking options.
-export interface DNSConfig {listen:string;upstreams:string[];fallback:string;route?:''|'direct'|'connection';connection?:string;failure?:''|'strict'|'direct';bootstrap?:Record<string,string>;client_ip_upstream?:string;block_encrypted?:boolean;firefox_canary?:boolean;bypass_sources?:string[]}
+export interface DNSConfig {listen:string;upstreams:string[];fallback:string;route?:''|'direct'|'connection';connection?:string;failure?:''|'strict'|'direct';bootstrap?:Record<string,string>;client_ip_upstream?:string;block_encrypted?:boolean;firefox_canary?:boolean;bypass_sources?:string[];fake_ip?:boolean}
 // Versioned catalog entry used to preview and maintain a routing group.
 export interface Preset {id:string;name:string;category:string;domains:string[];prefixes:string[] | null;description:string}
 // Catalog resolver endpoints and bootstrap IP for a selectable DNS provider.

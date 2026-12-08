@@ -3,7 +3,7 @@ import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
 import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit } from '../activation.ts'
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
-import { dnsTunnelError, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
+import { dnsTunnelError, eligibleDoHResolver, parseResolverURL, supportsFakeIP } from '../dnsSettings.ts'
 import { isGeoDownloadConnection } from '../geoip.ts'
 import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../groups.ts'
 import { isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
@@ -162,6 +162,9 @@ function wireGuardError({ id, type, disabled, wireguard: wg }: Connection): stri
 function validate(config: Config) {
   if (Boolean(config.api.tls_cert_file) !== Boolean(config.api.tls_key_file)) {
     throw new Error('api.tls_cert_file and api.tls_key_file must be set together')
+  }
+  if (config.dns.fake_ip && !supportsFakeIP(config)) {
+    throw new Error('dns.fake_ip: requires one ordinary TPROXY LAN and an IPv4 wildcard DNS listen address (0.0.0.0)')
   }
   const ingress = validateIngress(config)
   for (const [index, network] of config.networks?.entries() ?? []) {

@@ -338,6 +338,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		}
 		prepared = true
 		d.dnsAdmission.Suspend()
+		d.invalidateFakeIP()
 		d.dnsResumeAfterFirewall = false
 		if rebindScope {
 			// Fence only the scope. Leave the ordinary entry jumps in place across
@@ -398,6 +399,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		(cfg.OpenWrtScope != nil && d.dnsScoped == nil) ||
 		!reflect.DeepEqual(d.dnsPolicy.OpenWrtScope, cfg.OpenWrtScope) ||
 		(len(d.dnsPolicy.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
+		(cfg.DNS.FakeIP && d.dnsPolicy.LAN.Interface != cfg.LAN.Interface) ||
 		dnsFrontendChanged(d.dnsPolicy.DNS, cfg.DNS) || dnsGroupsChanged(d.dnsPolicy.Groups, cfg.Groups) ||
 		(cfg.DNS.Route == "connection" && dnsOutboundPrefix(d.dnsPolicy, cfg.DNS.Connection) != dnsOutboundPrefix(cfg, cfg.DNS.Connection)) {
 		d.closeDNSLocked()

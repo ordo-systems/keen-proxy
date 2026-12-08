@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/ordo-systems/keen-proxy/internal/fakeip"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -24,6 +25,7 @@ const (
 
 // Plan contains interception inputs produced by internal/compile.
 type Plan struct {
+	FakeIP            bool // Reserve the synthetic pool from ordinary forwarding.
 	BlockEncryptedDNS bool
 	Mode              model.InterceptMode
 	Interfaces        []string // eligible client ingress interfaces, primary first
@@ -229,6 +231,11 @@ func (p Plan) Render() string {
 	w("*filter")
 	w(":%s - [0:0]", ChainQUIC)
 	w(":%s - [0:0]", ChainDNSGuard)
+	if p.FakeIP {
+		// Successfully intercepted traffic goes to INPUT, not FORWARD. Never
+		// forward stale synthetic destinations from a now-excluded client.
+		w("-A %s -d %s -j REJECT", ChainQUIC, fakeip.Prefix)
+	}
 	const originalDNS = "-m conntrack --ctdir ORIGINAL --ctorigdstport 53"
 	if scope := p.OpenWrtScope; scope != nil {
 		// Fence the listener even without the nft scope table. Allow only the

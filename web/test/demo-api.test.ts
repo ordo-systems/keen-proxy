@@ -11,6 +11,39 @@ import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts
 import type { Connection } from '../src/types.ts'
 import { isRemoteQUICCancel } from '../src/journal.ts'
 
+test('FakeIP is opt-in and demo Apply accepts it only on a single ordinary TPROXY LAN', async () => {
+  const saved = await api.config()
+  assert.equal(saved.dns.fake_ip, undefined)
+  const draft = structuredClone(saved)
+  draft.dns.fake_ip = true
+  draft.intercept.mode = 'redirect'
+  await assert.rejects(api.saveConfig(draft), /dns\.fake_ip/)
+  draft.dns.fake_ip = false
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  draft.dns.fake_ip = true
+  draft.intercept.mode = 'tproxy'
+  draft.lan.additional_interfaces = ['br-guest']
+  await assert.rejects(api.saveConfig(draft), /dns\.fake_ip/)
+  delete draft.lan.additional_interfaces
+  draft.openwrt_scope = {
+    ingress: draft.lan.interface, group: 'Work', dns_listen: '192.0.2.1:15354',
+    dns_upstream: 'udp://192.0.2.53', tcp_port: 18082, reply_mark: 12,
+  }
+  await assert.rejects(api.saveConfig(draft), /dns\.fake_ip/)
+  delete draft.openwrt_scope
+  draft.dns.listen = '127.0.0.1:5354'
+  await assert.rejects(api.saveConfig(draft), /dns\.fake_ip/)
+  draft.dns.listen = saved.dns.listen
+  assert.deepEqual(await api.config(), saved)
+
+  try {
+    await api.saveConfig(draft)
+    assert.equal((await api.config()).dns.fake_ip, true)
+  } finally {
+    await api.saveConfig(saved)
+  }
+})
+
 test('the system journal hides only exact remote QUIC cancellations before pagination', async () => {
   const cancel = 'connection: connection upload closed: stream 276 canceled by remote with error code 0'
   const entry = { id: 1, time: '2026-01-01T00:00:00Z', level: 'ERROR', source: 'sing-box', message: cancel }

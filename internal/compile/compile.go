@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/ordo-systems/keen-proxy/internal/devices"
+	"github.com/ordo-systems/keen-proxy/internal/fakeip"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
@@ -30,6 +31,9 @@ const (
 
 // ErrIngressRuleBudget means resolved addresses make a plan too large to install.
 var ErrIngressRuleBudget = errors.New("exceeds the multi-interface firewall rule budget")
+
+// ErrFakeIPPoolConflict means a real destination must not be used by the synthetic pool.
+var ErrFakeIPPoolConflict = errors.New("reserved FakeIP range overlaps a protected destination")
 
 // Input combines validated configuration with runtime address information.
 type Input struct {
@@ -179,6 +183,15 @@ func Compile(in Input) (Output, error) {
 	for _, a := range conns.servers {
 		bypass = append(bypass, netip.PrefixFrom(a, 32))
 	}
+	if c.DNS.FakeIP {
+		for _, prefixes := range [][]netip.Prefix{bypass, in.ProtectedPrefixes} {
+			for _, prefix := range prefixes {
+				if prefix.Overlaps(fakeip.Prefix) {
+					return Output{}, fmt.Errorf("dns.fake_ip: %w (%s and %s)", ErrFakeIPPoolConflict, fakeip.Prefix, prefix)
+				}
+			}
+		}
+	}
 	var dnsBypass []netip.Addr
 	if len(c.DNS.BypassSources) > 0 {
 		dnsBypass = make([]netip.Addr, 0, len(c.DNS.BypassSources))
@@ -197,6 +210,7 @@ func Compile(in Input) (Output, error) {
 		interfaces = in.IngressInterfaces
 	}
 	plan := netfilter.Plan{
+		FakeIP:            c.DNS.FakeIP,
 		BlockEncryptedDNS: c.DNS.BlockEncrypted,
 		DNSBypassSources:  dnsBypass,
 		Mode:              c.Intercept.Mode,
@@ -579,6 +593,14 @@ func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []po
 	}
 	ruleSets, blockSets, groupSets, geo := groupRuleSets(c, ruleSetDir, nativeRuleSetDir)
 	rules := []obj{{"inbound": sniffIn, "action": "sniff"}}
+	if c.DNS.FakeIP {
+		// Before sniffing, only an already recovered FakeIP destination has a
+		// domain on these IP-only inbounds. Keep it authoritative over outer SNI.
+		rules = []obj{
+			{"inbound": sniffIn, "domain_regex": ".+", "action": "resolve", "server": "keenproxy-real", "strategy": "ipv4_only", "disable_cache": true},
+			{"type": "logical", "mode": "and", "rules": []obj{{"inbound": sniffIn}, {"domain_regex": ".+", "invert": true}}, "action": "sniff"},
+		}
+	}
 	if scope != nil {
 		rules = appendScopedTCPRules(rules, scope, blockSets, outboundTag(scope.target, tags))
 	}
@@ -602,6 +624,13 @@ func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []po
 		"inbounds":  inbounds,
 		"outbounds": connectionOutbounds(c, conns, chains, subChains, tags),
 		"route":     route,
+	}
+	if c.DNS.FakeIP {
+		cfg["dns"] = obj{"final": "keenproxy-local", "servers": []obj{
+			{"type": "local", "tag": "keenproxy-local"},
+			{"type": fakeip.ResolveTransport, "tag": "keenproxy-real"},
+			{"type": fakeip.MappingTransport, "tag": "keenproxy-mapping"},
+		}}
 	}
 	if len(conns.endpoints) > 0 {
 		cfg["endpoints"] = conns.endpoints

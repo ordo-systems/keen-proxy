@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
+
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +49,7 @@ type Config struct {
 	// SnapshotQuery captures lock-free policy state while admitting a request.
 	// It must not acquire locks held by callers of Admission.Suspend.
 	SnapshotQuery    func(context.Context) context.Context
+	FakeIP           func(netip.Addr) FakeIPPolicy // Ordinary socket clients only.
 	TLSRoots         *x509.CertPool
 	DialContext      func(context.Context, string, string) (net.Conn, error)
 	Bootstrap        map[string]string
@@ -257,7 +260,24 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketCon
 		}
 	}
 	ctx = context.WithValue(ctx, clientKey{}, w.RemoteAddr().String())
+	var fake FakeIPPolicy
+	if s.cfg.FakeIP != nil {
+		var peer netip.Addr
+		switch addr := w.RemoteAddr().(type) {
+		case *net.UDPAddr:
+			peer = addr.AddrPort().Addr()
+		case *net.TCPAddr:
+			peer = addr.AddrPort().Addr()
+		}
+		if peer = peer.Unmap(); peer.Is4() {
+			fake = s.cfg.FakeIP(peer)
+		}
+	}
 	resp, receivedAt := s.resolve(ctx, req)
+	if rewritten, ok := rewriteFakeIP(req, resp, receivedAt, fake); ok {
+		s.writeReply(w, req, rewritten, time.Time{}, fake.Current, admission, generation, udpConn)
+		return
+	}
 	route := s.observeReply(req, resp, receivedAt, generation)
 	rejection := s.awaitRoute(route, generation)
 	if rejection != "" {

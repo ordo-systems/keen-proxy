@@ -32,6 +32,7 @@ func (d *Daemon) openWrtScopePreflight(ctx context.Context, cfg *model.Config) e
 // installFirewall installs the current plan and makes shutdown responsible for its cleanup.
 // A failed update stays pending even when the previous entry jumps remain installed.
 func (d *Daemon) installFirewall(ctx context.Context) error {
+	d.invalidateFakeIP()
 	// Both Apply and watchdog recompilations leave an ephemeral DNS port unset.
 	if d.plan.DNSPort == 0 && d.dns != nil {
 		addr, err := netip.ParseAddrPort(d.dns.Addr())
@@ -79,10 +80,12 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 		return err
 	}
 	d.planPending = false
+	d.publishFakeIP()
 	return nil
 }
 
 func (d *Daemon) detachFirewallLocked(ctx context.Context, budget time.Duration) error {
+	d.invalidateFakeIP()
 	d.planDetachPending = true
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
@@ -136,6 +139,7 @@ func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
 		return
 	}
 
+	d.invalidateFakeIP()
 	event := &journal.FirewallEvent{Trigger: trigger, Before: journalFirewallCheck(before)}
 	d.repairFirewall(ctx, event)
 	if ctx.Err() != nil {
@@ -194,6 +198,7 @@ func (d *Daemon) applyAndVerifyFirewall(ctx context.Context, event *journal.Fire
 	event.After = journalFirewallCheck(d.opt.Firewall.Check(ctx, d.plan))
 	event.Outcome = "restored"
 	if event.After != nil {
+		d.invalidateFakeIP()
 		event.Outcome = "verify_failed"
 	}
 }
@@ -242,6 +247,7 @@ func (d *Daemon) recordFirewallRecovery(event *journal.FirewallEvent) {
 
 // removeFirewall removes active interception rules using a fresh bounded context.
 func (d *Daemon) removeFirewall() error {
+	d.invalidateFakeIP()
 	var legacyErr error
 	if d.planOn || d.planPending || d.planDetachPending || d.rollbackPending != nil {
 		legacyErr = d.removeLegacyFirewall()

@@ -31,10 +31,12 @@ func Context(ctx context.Context) context.Context {
 	out := include.OutboundRegistry()
 	registerSubscriptionEgress(out)
 
+	dnsRegistry := include.DNSTransportRegistry()
+	registerFakeIP(dnsRegistry)
 	return box.Context(ctx, in,
 		out,
 		include.EndpointRegistry(),
-		include.DNSTransportRegistry(),
+		dnsRegistry,
 		service.NewRegistry(),
 		certificate.NewRegistry())
 }

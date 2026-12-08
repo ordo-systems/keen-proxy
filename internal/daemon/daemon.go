@@ -79,6 +79,7 @@ type Daemon struct {
 	domainFingerprint []byte
 	domainFirstQueued atomic.Bool // one first-answer wake until the next publication attempt
 	domainFallback    atomic.Pointer[compile.DNSFallbackMatcher]
+	fakeIP            atomic.Pointer[fakeIPState]
 	opt               Options
 	log               *slog.Logger
 	tproxyProbe       func(context.Context) netfilter.TProxyReadiness
@@ -252,6 +253,7 @@ func New(opt Options) *Daemon {
 	d.stats.OnRoute = d.onRoute
 	d.eng.Tracker = d.stats
 	d.eng.LogOutput = opt.SingBoxLog
+	d.eng.FakeIPRuntime = engine.FakeIPRuntime{Path: fakeIPDatabasePath(opt), Resolve: d.resolveFakeIP}
 	return d
 }
 
@@ -431,6 +433,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 				!errors.Is(err, compile.ErrIngressRuleBudget) &&
 				!errors.Is(err, compile.ErrOpenWrtScopeTopology) &&
 				!errors.Is(err, compile.ErrSubscriptionProfile) &&
+				!errors.Is(err, compile.ErrFakeIPPoolConflict) && !errors.Is(err, engine.ErrFakeIPStore) &&
 				compile.RejectedSavedConnection(err) == nil &&
 				!isScopedBindConflict(err, cfg.OpenWrtScope) &&
 				!(cfg.OpenWrtScope != nil && errors.Is(err, errInstallInterception)) &&
@@ -509,6 +512,13 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 	cfg.Observe = d.observeDomainReply
 	cfg.StripECH = compile.NewDomainMatcher(d.cfg).Match
 	cfg.DropAAAA = true
+	if d.cfg.DNS.FakeIP {
+		// The DNS peer's address alone cannot identify its ingress. Bind both
+		// listener transports to the sole LAN that owns this interception plan.
+		cfg.IPv4Only = true
+		cfg.BindInterface = d.cfg.LAN.Interface
+		cfg.FakeIP = d.clientFakeIP
+	}
 	cfg.Blocked = func(name string) bool { return m.Domain(name) != lists.NoMatch }
 	canary := d.cfg.DNS.FirefoxCanary
 	cfg.BlockReason = func(name string) string {

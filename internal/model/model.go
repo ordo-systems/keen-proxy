@@ -246,6 +246,8 @@ func (c *Config) boundMultiLANRules(add func(string, ...any)) {
 
 // DNS configures local interception, upstream transport, and failure policy.
 type DNS struct {
+	// FakeIP synthesizes IPv4 DNS answers for participating TPROXY clients.
+	FakeIP bool `yaml:"fake_ip,omitempty" json:"fake_ip,omitempty"`
 	// Route is empty for legacy system fallback, or explicitly direct/connection.
 	Route      string `yaml:"route,omitempty" json:"route,omitempty"`
 	Connection string `yaml:"connection,omitempty" json:"connection,omitempty"`
@@ -657,8 +659,13 @@ func (c *Config) Validate() error {
 		// Keenetic BusyBox ip accepts table IDs up to 255; 253–255 are reserved.
 		add("intercept.route_table: %d outside range 1–252", c.Intercept.RouteTable)
 	}
+	if c.DNS.FakeIP && (c.Intercept.Mode != InterceptTProxy || len(c.LAN.AdditionalInterfaces) != 0 || c.OpenWrtScope != nil) {
+		add("dns.fake_ip: requires TPROXY and a single ordinary LAN ingress")
+	}
 	if listen, err := netip.ParseAddrPort(c.DNS.Listen); err != nil {
 		add("dns.listen: %v", err)
+	} else if c.DNS.FakeIP && listen.Addr() != netip.IPv4Unspecified() {
+		add("dns.fake_ip: requires the IPv4 wildcard DNS listen address (0.0.0.0)")
 	} else if len(c.LAN.AdditionalInterfaces) != 0 && listen.Addr() != netip.IPv4Unspecified() {
 		add("dns.listen: multiple LAN interfaces require the IPv4 wildcard address (0.0.0.0)")
 	}

@@ -333,3 +333,33 @@ func TestNoTokenFrom(t *testing.T) {
 		t.Errorf("address without a prefix must fail: %v", err)
 	}
 }
+
+func TestFakeIPRequiresSingleIPv4TProxyLAN(t *testing.T) {
+	for _, tt := range []struct {
+		name, listen string
+		mode         InterceptMode
+		additional   lanInterfaceNames
+		scoped       bool
+	}{
+		{name: "default", mode: InterceptTProxy},
+		{name: "redirect", mode: InterceptRedirect},
+		{name: "IPv6 listener", mode: InterceptTProxy, listen: "[::]:5354"},
+		{name: "multiple ingress", mode: InterceptTProxy, additional: lanInterfaceNames{"br1"}},
+		{name: "scoped ingress", mode: InterceptTProxy, scoped: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{DNS: DNS{FakeIP: true, Listen: tt.listen}, Intercept: Intercept{Mode: tt.mode}, LAN: LAN{AdditionalInterfaces: tt.additional}}
+			if tt.scoped {
+				cfg.OpenWrtScope = &OpenWrtScope{}
+			}
+			cfg.Defaults()
+			err := cfg.Validate()
+			if tt.name == "default" && err != nil {
+				t.Fatal(err)
+			}
+			if tt.name != "default" && (err == nil || !strings.Contains(err.Error(), "dns.fake_ip:")) {
+				t.Fatalf("validation: %v", err)
+			}
+		})
+	}
+}

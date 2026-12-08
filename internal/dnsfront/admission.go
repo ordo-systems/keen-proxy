@@ -24,6 +24,13 @@ func (a *Admission) Suspend() {
 	}
 }
 
+// FenceReplies runs a short policy transition between admitted socket writes.
+func (a *Admission) FenceReplies(update func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	update()
+}
+
 // Resume admits new requests after the routing policy is ready.
 func (a *Admission) Resume() {
 	a.mu.Lock()

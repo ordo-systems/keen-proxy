@@ -95,6 +95,10 @@ func dnsOutboundPrefix(cfg *model.Config, id string) string {
 // uses the separate explicit resolver policy.
 func (d *Daemon) dnsDial(id, tag string) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if generation, ok := ctx.Value(fakeIPGenerationKey{}).(engine.Generation); ok {
+			out, engCtx, found := generation.DNSOutbound(tag)
+			return dialDNSOutbound(ctx, network, address, id, out, engCtx, found)
+		}
 		out, engCtx, ok := d.eng.Outbound(tag)
 		return dialDNSOutbound(ctx, network, address, id, out, engCtx, ok)
 	}

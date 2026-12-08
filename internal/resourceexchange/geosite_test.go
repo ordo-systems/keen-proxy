@@ -2,6 +2,8 @@ package resourceexchange
 
 import (
 	"bytes"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/sagernet/sing-box/common/srs"
@@ -54,5 +56,27 @@ func TestGeoSiteCatalogAndSelection(t *testing.T) {
 	}
 	if _, err := ReadGeoSite(bytes.NewReader(data[:len(data)-1]), int64(len(data)-1)); err == nil {
 		t.Fatal("truncated catalog passed")
+	}
+}
+
+func TestGeoSiteCatalogSkipsUnsupportedAndAmbiguousTags(t *testing.T) {
+	domain := geoBytes(2, []byte("example.com"))
+	var data []byte
+	for _, tag := range []string{"GITHUB", "bad/name", strings.Repeat("x", 97), "", "OPENAI", "github", "GitHub"} {
+		entry := append(geoBytes(1, []byte(tag)), geoBytes(2, domain)...)
+		data = append(data, geoBytes(1, entry)...)
+	}
+	catalog, err := ReadGeoSite(bytes.NewReader(data), int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tags := catalog.Tags(); !slices.Equal(tags, []string{"openai"}) {
+		t.Fatalf("available tags: %v", tags)
+	}
+	if _, err := catalog.Compile([]string{"openai"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := catalog.Compile([]string{"github"}); err == nil || !strings.Contains(err.Error(), "github") {
+		t.Fatalf("ambiguous tag must be unavailable: %v", err)
 	}
 }

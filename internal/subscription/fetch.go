@@ -353,6 +353,9 @@ func readNativeAsset(ctx context.Context, rawURL string, maxBytes int64, source 
 	}
 	limited := &io.LimitedReader{R: resp.Body, N: maxBytes}
 	if err := consume(limited); err != nil {
+		if errors.Is(err, syscall.ENOSPC) {
+			return fmt.Errorf("%s download storage is full", source)
+		}
 		return downloadError(err, source)
 	}
 	if limited.N == 0 {

@@ -76,7 +76,6 @@ type Config struct {
 	LocalPresets []LocalPreset `yaml:"local_presets,omitempty" json:"local_presets,omitempty"`
 
 	NativeRuleSets []NativeRuleSet `yaml:"native_rule_sets,omitempty" json:"native_rule_sets,omitempty"`
-	GeoSiteURL     string          `yaml:"geosite_url,omitempty" json:"geosite_url,omitempty"`
 
 	// Revision is an opaque runtime token, never persisted. A PUT may omit
 	// it for an unconditional write; panel drafts carry the token from GET.

@@ -299,9 +299,9 @@ Files are limited to 2 MiB and 20,000 input entries; binary validation also boun
 
 Open **Rules → Whitelist**, then add a domain/IP group or open an existing group by clicking its name. Open the **GeoSite** tab and enter a public HTTPS URL for a V2Ray/Xray `geosite.dat` database. Choose **Load categories**, select tags, save the group, and click **Apply**. The group's route applies to any selected category. The URL field starts empty for new groups. Reopen an existing GeoSite group to see its source and change its selection. [Loyalsoldier database](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat)
 
-The database download is temporary and limited to 32 MiB. KeenProxy compiles the chosen tags into a domain-only Native SRS set. Up to 32 tags fit in a selection, subject to Native SRS validation and size limits. Identical selections from the same URL share one slot. Large categories or combinations may exceed the compiler's domain budget. GeoSite attributes are ignored when selecting whole tags.
+KeenProxy stores the temporary database next to the Native SRS store. The download is limited to 32 MiB. KeenProxy compiles the chosen tags into a domain-only Native SRS set. Up to 32 tags fit in a selection, subject to Native SRS validation and size limits. Identical selections from the same URL share one slot. Large categories or combinations may exceed the compiler's domain budget. GeoSite attributes are ignored when selecting whole tags. Unsupported tag names and names that occur more than once, ignoring case, are omitted.
 
-Applied selections refresh daily. If a selected tag disappears or a new revision fails, the last verified set stays active and the panel shows the error. A restart can use its stored SRS without the source. Save the original SRS blobs with the YAML for offline restoration. Refer to [Native SRS](#native-srs) for rule precedence and backup behavior.
+Applied selections refresh daily. If a selected tag becomes unavailable or a new revision fails, the last verified set stays active and the panel shows the error. A restart can use its stored SRS without the source. Save the original SRS blobs with the YAML for offline restoration. Refer to [Native SRS](#native-srs) for rule precedence and backup behavior.
 
 ### Use a binary rule set without converting it { #native-srs }
 

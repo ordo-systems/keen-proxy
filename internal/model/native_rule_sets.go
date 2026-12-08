@@ -38,12 +38,6 @@ func NativeRuleSetPath(dir, digest string) string {
 }
 
 func (c *Config) validateNativeRuleSets(add func(string, ...any)) {
-	if c.GeoSiteURL != "" {
-		u, _, err := ParseProbeURL(c.GeoSiteURL)
-		if err != nil || u.Scheme != "https" || u.User != nil {
-			add("geosite_url: expected an HTTPS URL with a host and valid port, without credentials")
-		}
-	}
 	if len(c.NativeRuleSets) > MaxNativeRuleSets {
 		add("native_rule_sets: at most %d sources", MaxNativeRuleSets)
 		return

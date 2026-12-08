@@ -39,13 +39,16 @@ func ReadGeoSite(data io.ReaderAt, size int64) (*GeoSite, error) {
 	}
 	catalog := &GeoSite{data: data, entries: make(map[string]geoSiteSpan)}
 	input := newGeoWire(data, 0, size)
+	ambiguous := make(map[string]bool)
+	categoryCount := 0
 	for input.remaining > 0 {
 		field, kind, n, err := input.field()
 		if err != nil {
 			return nil, err
 		}
 		if field == 1 {
-			if kind != protowire.BytesType || n == 0 || len(catalog.entries) >= maxGeoSiteCategories {
+			categoryCount++
+			if kind != protowire.BytesType || n == 0 || categoryCount > maxGeoSiteCategories {
 				return nil, errors.New("invalid GeoSite entry or too many categories")
 			}
 			span := geoSiteSpan{size - input.remaining, n}
@@ -53,10 +56,15 @@ func ReadGeoSite(data io.ReaderAt, size int64) (*GeoSite, error) {
 			if err != nil {
 				return nil, err
 			}
-			if _, exists := catalog.entries[tag]; exists {
-				return nil, errors.New("duplicate GeoSite tag")
+			if tag != "" && !ambiguous[tag] {
+				if _, exists := catalog.entries[tag]; exists {
+					// Exclude every entry for a duplicate name to avoid changing its rules silently.
+					delete(catalog.entries, tag)
+					ambiguous[tag] = true
+				} else {
+					catalog.entries[tag] = span
+				}
 			}
-			catalog.entries[tag] = span
 		}
 		if err := input.skip(n); err != nil {
 			return nil, err
@@ -71,26 +79,32 @@ func ReadGeoSite(data io.ReaderAt, size int64) (*GeoSite, error) {
 func geoSiteEntryTag(data io.ReaderAt, span geoSiteSpan) (string, error) {
 	input := newGeoWire(data, span.offset, span.size)
 	var tag string
+	nameSeen := false
 	for input.remaining > 0 {
 		field, kind, n, err := input.field()
 		if err != nil {
 			return "", err
 		}
 		if field == 1 {
-			if kind != protowire.BytesType || tag != "" || n == 0 || n > model.MaxGeoSiteTagBytes {
+			if kind != protowire.BytesType || nameSeen {
 				return "", errors.New("invalid GeoSite category name")
 			}
-			b, err := input.read(n)
-			if err != nil {
-				return "", err
+			nameSeen = true
+			if n <= model.MaxGeoSiteTagBytes {
+				b, err := input.read(n)
+				if err != nil {
+					return "", err
+				}
+				tag = strings.ToLower(string(b))
+				continue
 			}
-			tag = strings.ToLower(string(b))
-		} else if err := input.skip(n); err != nil {
+		}
+		if err := input.skip(n); err != nil {
 			return "", err
 		}
 	}
 	if !model.ValidGeoSiteTag(tag) {
-		return "", errors.New("invalid GeoSite category name")
+		return "", nil
 	}
 	return tag, nil
 }

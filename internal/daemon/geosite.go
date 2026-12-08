@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
@@ -75,7 +76,12 @@ func (d *Daemon) openGeoSite(ctx context.Context, url string) (*resourceexchange
 		return d.geoSite.catalog, nil
 	}
 	d.closeGeoSite()
-	file, err := os.CreateTemp("", "keenproxy-geosite-*")
+	// GeoSite can exceed the available RAM-backed /tmp on small routers.
+	dir := filepath.Dir(d.nativeSRSDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, NativeSRSDiagnostic("cannot allocate GeoSite download storage")
+	}
+	file, err := os.CreateTemp(dir, ".geosite-*")
 	if err != nil {
 		return nil, NativeSRSDiagnostic("cannot allocate GeoSite download storage")
 	}

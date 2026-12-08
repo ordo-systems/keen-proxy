@@ -15,6 +15,18 @@ import (
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
+func TestGeoSitePreviewReportsUnavailableStorage(t *testing.T) {
+	blocked := filepath.Join(t.TempDir(), "blocked")
+	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d := &Daemon{cfg: quietConfig(t), nativeSRSDir: filepath.Join(blocked, "native")}
+	_, err := d.PreviewGeoSite(t.Context(), "https://127.0.0.1/geosite.dat")
+	if err == nil || !strings.Contains(err.Error(), "GeoSite download storage") {
+		t.Fatalf("preview should report unavailable storage: %v", err)
+	}
+}
+
 func TestGeoSiteApplyRefreshAndUnavailableCategory(t *testing.T) {
 	ctx := t.Context()
 	cfg := quietConfig(t)
@@ -42,7 +54,6 @@ func TestGeoSiteApplyRefreshAndUnavailableCategory(t *testing.T) {
 	}
 
 	draft := d.Config()
-	draft.GeoSiteURL = url
 	draft.NativeRuleSets = []model.NativeRuleSet{{ID: "geosite", Name: "GeoSite", Digest: digest, URL: url, GeoSiteTags: "github"}}
 	draft.Groups = []model.Group{{Name: "Domain routes", Target: model.TargetDirect, NativeRuleSets: []string{"geosite"}}}
 	if err := d.Apply(ctx, draft); err != nil {
@@ -69,7 +80,7 @@ func TestGeoSiteApplyRefreshAndUnavailableCategory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if restored.GeoSiteURL != url || restored.NativeRuleSets[0].GeoSiteTags != "github" ||
+	if restored.NativeRuleSets[0].URL != url || restored.NativeRuleSets[0].GeoSiteTags != "github" ||
 		restored.NativeRuleSets[0].Digest != latest || restored.Groups[0].Target != model.TargetDirect ||
 		!slices.Equal(restored.Groups[0].NativeRuleSets, []string{"geosite"}) {
 		t.Fatalf("round trip lost the selection or route: %+v", restored.NativeRuleSets)

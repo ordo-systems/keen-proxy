@@ -202,7 +202,7 @@ retry_release_bootstrap() {
     if [ "$require_guard" = 1 ]; then set -- "$@" --require-guard; fi
     if [ "$legacy_optout" = 1 ]; then set -- "$@" --without-trusttunnel; fi
     # The fallback takes its own installer lock and revalidates installed state.
-    rmdir "$lock" || fail 'could not release installer lock for fallback'
+    release_install_lock || fail 'could not release installer lock for fallback'
     lock=
     if KEENPROXY_BOOTSTRAP_RETRY=1 sh -s -- "$@" < "$work/bootstrap.sh"; then exit 0; fi
     if [ -n "$expected_variant" ]; then
@@ -671,8 +671,74 @@ finish() {
         rmdir "$service_lock" || :
     fi
     if [ -n "$work" ] && [ "$keep_work" = 0 ]; then rm -rf "$work"; fi
-    if [ -n "$lock" ]; then rmdir "$lock" || :; fi
+    if [ -n "$lock" ]; then release_install_lock || :; fi
     exit "$result"
+}
+
+# The installer lock lives on persistent storage, so a killed run or a power
+# loss can leave it behind. Each owner records its process and kernel boot so
+# a later run can tell such a lock from a live one. A lock without a complete
+# record belongs to an older installer or the daemon's configuration
+# migration and is never reclaimed.
+boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || :; }
+# The installer runs in a subshell, so $$ would name its parent instead.
+installer_pid() { exec sh -c 'echo "$PPID"'; }
+
+stale_lock() {
+    [ -f "$1/owner" ] && [ ! -L "$1/owner" ] || return 1
+    owner_pid=
+    owner_boot=
+    while read -r key value; do
+        case "$key" in
+            pid) owner_pid=$value ;;
+            boot) owner_boot=$value ;;
+        esac
+    done < "$1/owner"
+    case "$owner_pid" in ''|*[!0-9]*) return 1 ;; esac
+    current_boot=$(boot_id)
+    if [ -n "$owner_boot" ] && [ -n "$current_boot" ] && [ "$owner_boot" != "$current_boot" ]; then
+        return 0
+    fi
+    ! kill -0 "$owner_pid" 2>/dev/null
+}
+
+# Move a stale lock aside before removing it, so two installers reclaiming
+# the same lock cannot both acquire the replacement.
+reclaim_stale_lock() {
+    stale_lock "$lock" || return 1
+    stale_owner=$(cat "$lock/owner") || return 1
+    aside=$(mktemp -d "$lock.stale.XXXXXX") || return 1
+    if ! mv "$lock" "$aside/lock" 2>/dev/null; then
+        rmdir "$aside" || :
+        return 1
+    fi
+    if [ "$(cat "$aside/lock/owner" 2>/dev/null)" != "$stale_owner" ]; then
+        # Another installer replaced the lock after the check; give it back.
+        mv "$aside/lock" "$lock" 2>/dev/null || :
+        rmdir "$aside" 2>/dev/null || :
+        return 1
+    fi
+    rm -rf "$aside"
+    printf 'KeenProxy: removed a stale installer lock left by process %s; files from the interrupted run may remain in %s\n' \
+        "$owner_pid" "$staging" >&2
+}
+
+acquire_install_lock() {
+    if ! mkdir "$lock" 2>/dev/null; then
+        reclaim_stale_lock && mkdir "$lock" 2>/dev/null ||
+            fail 'another installer is active or an interrupted run left a lock'
+    fi
+    # Publish the record atomically: a partial record must not look stale.
+    if ! printf 'pid %s\nboot %s\n' "$(installer_pid)" "$(boot_id)" > "$lock/owner.new" ||
+        ! mv "$lock/owner.new" "$lock/owner"; then
+        rm -f "$lock/owner.new" "$lock/owner" || :
+        rmdir "$lock" || :
+        fail 'could not record the installer lock owner'
+    fi
+}
+
+release_install_lock() {
+    rm -f "$lock/owner" && rmdir "$lock"
 }
 
 # The v1 marker is also used by the daemon to recognize stale owned hooks.
@@ -738,9 +804,14 @@ done
 if [ -e "$service" ] || [ -L "$service" ]; then
     managed_service || fail 'existing init script is not managed by this installer'
 fi
-mkdir -p "$prefix/tmp" "$prefix/var/lock"
+if [ "$platform" = openwrt ]; then
+    staging="$prefix/usr/share/keenproxy"
+else
+    staging="$prefix/tmp"
+fi
+mkdir -p "$staging" "$prefix/var/lock"
 lock="$prefix/var/lock/keenproxy-install.lock"
-mkdir "$lock" 2>/dev/null || fail 'another installer is active or an interrupted run left a lock'
+acquire_install_lock
 work=
 service_lock=
 replacing=0
@@ -757,12 +828,7 @@ check_routing=0
 planned_udp=unknown
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
-if [ "$platform" = openwrt ]; then
-    mkdir -p "$prefix/usr/share/keenproxy"
-    work=$(mktemp -d "$prefix/usr/share/keenproxy/keenproxy-release.XXXXXX")
-else
-    work=$(mktemp -d "$prefix/tmp/keenproxy-release.XXXXXX")
-fi
+work=$(mktemp -d "$staging/keenproxy-release.XXXXXX")
 if [ "$uninstall" = 1 ]; then
     uninstall_release
     exit 0

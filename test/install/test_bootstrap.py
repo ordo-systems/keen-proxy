@@ -2,12 +2,15 @@
 import hashlib
 import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 ACCESS_URL = 'http://192.0.2.10:8086'
+BOOT_ID = Path('/proc/sys/kernel/random/boot_id')
 
 class BootstrapFixture(unittest.TestCase):
     prefix_name = 'opt'
@@ -201,6 +204,79 @@ class BootstrapTest(BootstrapFixture):
         self.assertEqual(self.release_record.read_text(),
                          f'current {current}\nprevious {previous}\nvariant {variant}\n')
         self.assertEqual(self.release_record.stat().st_mode & 0o777, 0o600)
+
+    @property
+    def install_lock(self):
+        return self.prefix / 'var/lock/keenproxy-install.lock'
+
+    def start_blocked_install(self):
+        """Start an installer that holds the lock until the test kills it."""
+        self.command('curl', '''
+for arg in "$@"; do
+    case "$arg" in
+        */SHA256SUMS) [ -z "${BLOCK_FETCH:-}" ] || { touch "$BLOCK_FETCH"; exec sleep 30; } ;;
+    esac
+done
+''' + (self.commands / 'curl').read_text().split('\n', 1)[1])
+        marker = self.root / 'fetch-blocked'
+        script = self.bootstrap_script.open('rb')
+        self.addCleanup(script.close)
+        process = subprocess.Popen(['sh', '-s', '--', '--version', 'v1.2.3'], stdin=script,
+                                   env=dict(self.env, BLOCK_FETCH=str(marker)),
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   start_new_session=True)
+        self.addCleanup(lambda: process.poll() is not None or self.kill(process))
+        for _ in range(200):
+            if marker.exists():
+                return process
+            time.sleep(0.05)
+        self.fail('installer did not reach the blocked download')
+
+    def kill(self, process):
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+    def test_lock_left_by_killed_installer_is_reclaimed(self):
+        self.release('v1.2.3')
+        self.kill(self.start_blocked_install())
+        self.assertTrue(self.install_lock.is_dir())
+        result = self.install('--version', 'v1.2.3')
+        self.assert_panel_access(result)
+        self.assert_release('v1.2.3')
+        self.assertIn('removed a stale installer lock', result.stderr)
+        self.assertFalse(self.install_lock.exists())
+        self.assertEqual(list(self.install_lock.parent.iterdir()), [])
+
+    def test_lock_held_by_running_installer_blocks_concurrent_run(self):
+        self.release('v1.2.3')
+        first = self.start_blocked_install()
+        result = self.install('--version', 'v1.2.3')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('another installer is active', result.stderr)
+        self.assertIsNone(first.poll())
+        self.assertTrue(self.install_lock.is_dir())
+        self.assertFalse(self.binary.exists())
+
+    def test_lock_without_owner_record_is_kept(self):
+        # Older installers and the daemon's configuration migration hold an empty lock.
+        self.release('v1.2.3')
+        self.install_lock.mkdir(parents=True)
+        result = self.install('--version', 'v1.2.3')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('another installer is active', result.stderr)
+        self.assertTrue(self.install_lock.is_dir())
+        self.assertFalse(self.binary.exists())
+
+    @unittest.skipUnless(BOOT_ID.exists(), 'kernel boot ID is unavailable')
+    def test_lock_from_previous_boot_is_reclaimed(self):
+        # After a reboot the recorded PID may belong to an unrelated live process.
+        self.release('v1.2.3')
+        self.install_lock.mkdir(parents=True)
+        (self.install_lock / 'owner').write_text(
+            f'pid {os.getpid()}\nboot 00000000-0000-0000-0000-000000000000\n')
+        result = self.install('--version', 'v1.2.3')
+        self.assert_panel_access(result)
+        self.assertFalse(self.install_lock.exists())
 
     def test_release_bootstrap_recovers_staging_failure_once(self):
         self.release('v1.2.3')

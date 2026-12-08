@@ -193,7 +193,7 @@ Before updating, download a [full YAML backup](user-guide.md#yaml-backups) from 
 
 Upgrading from 0.x to `v1.0.0` changes the on-disk format in one direction only. An automatic installer rollback before migration leaves the original configuration untouched; an intentional downgrade after migration requires restoring legacy files with the service stopped.
 
-Automatic recovery covers errors the installer can handle; it is not a crash-safe transaction. After power loss or a forced kill during replacement, do not assume the files all belong to the same release or that the forwarding guard survived. From the LAN, confirm that no installer or service action is still running, keep any staged recovery files, and reinstall a known-good tag and build variant before relying on client routing. A stale `keenproxy-install.lock` or service `action.lock` can block a retry.
+Automatic recovery covers errors the installer can handle; it is not a crash-safe transaction. After power loss or a forced kill during replacement, do not assume the files all belong to the same release or that the forwarding guard survived. From the LAN, confirm that no installer or service action is still running, keep any staged recovery files, and reinstall a known-good tag and build variant before relying on client routing. The next installer run removes a `keenproxy-install.lock` whose recorded process no longer exists and reports where the interrupted run's staged files may remain. A stale service `action.lock` can still block a retry.
 
 ### Manually downgrade to 0.x offline { #offline-downgrade-to-0x }
 

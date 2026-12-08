@@ -201,6 +201,8 @@ Upgrading from 0.x to `v1.0.0` changes the on-disk format in one direction only.
 
 Automatic rollback covers errors the installer can handle; it is not a crash-safe transaction. After power loss or a forced kill during replacement, do not assume the files all belong to the same release or that the forwarding guard survived. From the LAN, keep any staged recovery files and rerun the current bootstrap with a known-good tag and build variant before relying on client routing. It recovers its own interrupted locks once their processes exit and leaves previous staging files in place. If an [older lock directory](troubleshooting.md#configuration-migration-pending) blocks the retry, the bootstrap leaves it alone because it cannot identify its owner.
 
+If only a manual service action was interrupted, retry that action. With `flock`, the current Entware and OpenWrt controllers can recover their own service locks without a reboot. If an install, update, or rollback was interrupted during replacement, use the bootstrap recovery procedure above instead of just restarting the service.
+
 ### Manually downgrade to 0.x offline { #offline-downgrade-to-0x }
 
 Use this procedure after a successful split-storage migration: the migration warning has cleared, and `config.yaml` is a schema 2 manifest with its `config.yaml.store` directory. Do not try to reverse the migration with panel rollback, bootstrap, or a 0.x backup import into 1.x. A return to 0.x also returns to HTTP and the old panel token cookie. Keep the 0.x panel on a trusted LAN only; never expose its HTTP port to untrusted clients.

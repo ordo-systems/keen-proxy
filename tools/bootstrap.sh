@@ -192,6 +192,10 @@ find_flock() {
     flock_uses_busybox=1
 }
 
+try_flock() {
+    if [ "$flock_uses_busybox" = 1 ]; then busybox flock -n "$1"; else flock -n "$1"; fi
+}
+
 lock_installer() {
     lock_root="$prefix/var/lock"
     lock_namespace=.keenproxy-install-v1
@@ -212,14 +216,13 @@ lock_installer() {
         if [ "$platform" = openwrt ]; then install_openwrt_packages flock; else install_entware_packages flock; fi
         find_flock || fail 'flock is still unavailable after package setup'
     fi
-    if [ "$flock_uses_busybox" = 1 ]; then set -- busybox flock; else set -- flock; fi
     [ ! -L "$lock_root/$lock_namespace" ] && [ ! -L "$lock_root/$marker_target" ] ||
         fail 'unsupported installer lock path'
     mkdir -p "$lock_root/$marker_target"
     # Never unlink the inode used by flock. The link at the old mkdir path
     # keeps older installers and daemons out until this transaction is done.
     exec 9< "$lock_root/$lock_namespace"
-    "$@" -n 9 || fail 'installer lock is in use or unavailable'
+    try_flock 9 || fail 'installer lock is in use or unavailable'
     target=$(lock_target "$lock_path" || :)
     if [ "$target" != "$marker_target:" ]; then
         # A config migration points straight at the gate. If we hold flock,
@@ -401,12 +404,27 @@ ensure_firewall_tools() {
     fi
 }
 
+lock_service_gate() {
+    [ ! -L "$state/$service_lock_namespace" ] && [ ! -L "$state/$service_marker_target" ] || return 1
+    mkdir -p "$state/$service_marker_target" || return 1
+    # Keep the flock inode in place, even when removing the compatibility marker.
+    exec 8< "$state/$service_lock_namespace"
+    try_flock 8
+}
+
+recover_current_service_lock() (
+    # Do not keep the service gate held while fetching or staging the release.
+    lock_service_gate || return 0
+    [ "$(lock_target "$service_lock_path" || :)" = "$service_marker_target:" ] || return 0
+    rm -f "$service_lock_path"
+)
+
 recover_service_lock() {
-    # Standalone and older service controllers still use mkdir here. Reclaim
-    # only a marker published from this installer's staging namespace, with
-    # the installer gate held. Leave its previous payload and backups alone.
-    service_lock_target=$(lock_target "$state/action.lock" || :)
+    # Older installers published their marker from the staging directory while
+    # holding the installer gate. Leave their payload and backups alone.
+    service_lock_target=$(lock_target "$service_lock_path" || :)
     case "$service_lock_target" in
+        "$service_marker_target:") recover_current_service_lock; return ;;
         "$work_dir"/keenproxy-release.??????/"$lock_namespace"/action.lock:) ;;
         *) return 0 ;;
     esac
@@ -416,31 +434,30 @@ recover_service_lock() {
     case "$staging_id" in
         *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]*) return 0 ;;
     esac
-    rm -f "$state/action.lock"
+    rm -f "$service_lock_path"
 }
 
 lock_service() {
-    mkdir -p "$state"
     if [ "$legacy_lock" = 1 ]; then
-        mkdir "$state/action.lock" 2>/dev/null || fail 'service action already in progress'
-        service_lock="$state/action.lock"
-        owner="$service_lock"
+        mkdir -p "$state"
+        mkdir "$service_lock_path" 2>/dev/null || fail 'service action already in progress'
     else
-        owner="$work/$lock_namespace/action.lock"
-        mkdir -p "$owner"
+        lock_service_gate || fail 'service action already in progress or lock unavailable'
+        if [ "$(lock_target "$service_lock_path" || :)" != "$service_marker_target:" ]; then
+            ln -s "$service_marker_target" "$state/" 2>/dev/null || fail 'service action already in progress'
+        fi
     fi
-    printf '%s\n' "$work" > "$owner/owner"
-    if [ "$legacy_lock" = 0 ]; then
-        ln -s "$owner" "$state/" 2>/dev/null || fail 'service action already in progress'
-        service_lock="$state/action.lock"
-    fi
+    service_lock="$service_lock_path"
+    if [ "$legacy_lock" = 0 ]; then rm -f "$service_lock/owner"; fi
+    printf '%s\n' "$work" > "$service_lock/owner"
 }
 
 unlock_service() {
+    rm -f "$service_lock/owner" || return 1
     if [ "$legacy_lock" = 1 ]; then
-        rm -f "$service_lock/owner" && rmdir "$service_lock"
+        rmdir "$service_lock"
     else
-        rm -f "$service_lock"
+        rm -f "$service_lock" && exec 8<&-
     fi
 }
 
@@ -453,10 +470,10 @@ service_action() (
     else
         set -- "$service" "$1"
     fi
-    # The waiting shell retains flock even if the installer dies here, but
-    # the controller must not pass the lock on to a long-lived daemon.
+    # The waiting shell retains both locks if the installer dies here, but
+    # the controller must not pass them on to a long-lived daemon.
     status=0
-    KEENPROXY_SERVICE_LOCK_TOKEN="$work" sh "$@" 9<&- || status=$?
+    KEENPROXY_SERVICE_LOCK_TOKEN="$work" sh "$@" 8<&- 9<&- || status=$?
     exit "$status"
 )
 
@@ -845,6 +862,9 @@ work=
 service_lock=
 state="$prefix/var/run/keenproxy"
 if [ "$prefix" = /opt ]; then state=/var/run/keenproxy; fi
+service_lock_namespace=.keenproxy-action-v1
+service_marker_target="$service_lock_namespace/action.lock"
+service_lock_path="$state/action.lock"
 replacing=0
 start_attempted=0
 was_running=0

@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import resource
+import select
 import shutil
 import signal
 import subprocess
@@ -170,6 +171,51 @@ esac''')
         self.assert_success(self.action('stop', token='installer'))
         self.assertIsNone(self.process_executable(pid))
         self.assertEqual(owner.read_text(), 'installer\n')
+
+    def test_interrupted_start_releases_the_action_lock_with_daemon_still_running(self):
+        self.command('sleep', '''
+if [ -n "${FIXTURE_STARTUP_GATE:-}" ]; then
+    while [ ! -s "$FIXTURE_PIDS" ]; do /bin/sleep 0.01; done
+    printf '%s\\n' "$PPID"
+    read -r proceed
+    # This foreground helper must exit without keeping the controller's fd.
+    exec 8<&-
+    exit 0
+fi
+exec /bin/sleep 0.05
+''')
+        env = dict(self.env, FIXTURE_STARTUP_GATE=str(self.root / 'not-ready'))
+        with subprocess.Popen(['sh', str(CONTROLLER), 'start'], env=env, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0],
+                                'controller did not reach the startup wait')
+                holder = int(proc.stdout.readline())
+                self.assertEqual(os.getpgid(holder), proc.pid)
+                pid = self.running_pid()
+                blocked = self.action('stop')
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn('service action already in progress', blocked.stderr)
+                with self.assertRaises(FileExistsError):
+                    self.lock.mkdir()
+
+                # The outer script waits for this subshell; do not kill the daemon.
+                os.kill(holder, signal.SIGKILL)
+                _, stderr = proc.communicate(input='continue\n', timeout=5)
+                self.assertNotEqual(proc.returncode, 0, stderr)
+                self.assertTrue(self.lock.exists())
+                self.assertEqual(self.running_pid(), pid)
+                self.assert_success(self.action('stop'))
+                self.assertIsNone(self.process_executable(pid))
+                self.assertFalse(os.path.lexists(self.lock))
+                self.assert_success(self.action('start'))
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
 
     def test_management_only_start_requires_the_managed_pid_and_cleans_up(self):
         self.env['FIXTURE_STARTUP_STATE'] = 'management-only'

@@ -5,10 +5,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
@@ -94,6 +98,524 @@ func TestFileRotationAndReload(t *testing.T) {
 	if !strings.Contains(buf.String(), "after.restart") || !strings.Contains(buf.String(), "group «Video»") {
 		t.Errorf("export:\n%s", buf.String())
 	}
+}
+
+func TestPersistenceRetriesAfterStorageRecovers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "journal")
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "audit.jsonl")
+	synctest.Test(t, func(t *testing.T) {
+		j := New(Options{File: path})
+		defer j.Close()
+		j.Add(Entry{Message: "storage unavailable"})
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute - time.Nanosecond)
+		skipped := j.Add(Entry{Message: "still in backoff"})
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("journal wrote before retry deadline: %v", err)
+		}
+		time.Sleep(time.Nanosecond)
+		saved := j.Add(Entry{Message: "storage recovered"})
+		if entries := j.Find(Query{}, nil).Entries; len(entries) != 3 || entries[1].ID != skipped.ID {
+			t.Fatalf("memory lost entries during backoff: %+v", entries)
+		}
+		if entries := New(Options{File: path}).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID {
+			t.Fatalf("persisted entries after recovery: %+v", entries)
+		}
+	})
+}
+
+func TestPersistenceWritesWithUnreadableBackup(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		active string
+		next   uint64
+	}{
+		{name: "no active file", next: 1},
+		{name: "readable active file", active: `{"id":25,"message":"last active"}` + "\n", next: 26},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opt := Options{File: filepath.Join(t.TempDir(), "routes.jsonl")}
+			backup := opt.File + ".1"
+			const backupData = `{"id":1,"message":"old entry"}` + "\n" + `{"id":20,"message":"last backup"}` + "\n"
+			held := backup + ".held"
+			if err := os.WriteFile(held, []byte(backupData), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.active != "" {
+				if err := os.WriteFile(opt.File, []byte(tc.active), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(backup, backup); err != nil {
+				t.Fatal(err)
+			}
+			j := New(opt)
+			defer j.Close()
+			first := j.Add(Entry{Message: "first new entry"})
+			second := j.Add(Entry{Message: "second new entry"})
+			if err := j.Visit(func(Entry) error { return nil }); !errors.Is(err, syscall.ELOOP) {
+				t.Fatalf("export did not report the unreadable backup: %v", err)
+			}
+			if first.ID != tc.next || second.ID != first.ID+1 {
+				t.Fatalf("new IDs = %d, %d; want %d, %d", first.ID, second.ID, tc.next, tc.next+1)
+			}
+			j.Close()
+			if target, err := os.Readlink(backup); err != nil || target != backup {
+				t.Fatalf("unreadable backup changed without rotation: %q, %v", target, err)
+			}
+			if err := os.Rename(held, backup); err != nil {
+				t.Fatal(err)
+			}
+			if raw, err := os.ReadFile(backup); err != nil || string(raw) != backupData {
+				t.Fatalf("backup changed without rotation: %q, %v", raw, err)
+			}
+			restored := New(opt)
+			defer restored.Close()
+			page := restored.Find(Query{Limit: 1}, nil).Entries
+			if len(page) != 1 || page[0].ID != second.ID || page[0].Message != second.Message {
+				t.Fatalf("last append was not restored: %+v", page)
+			}
+			page = restored.Find(Query{Before: second.ID, Limit: 1}, nil).Entries
+			if len(page) != 1 || page[0].ID != first.ID || page[0].Message != first.Message {
+				t.Fatalf("previous append was not paged in order: %+v", page)
+			}
+			want := []string{"old entry", "last backup"}
+			if tc.active != "" {
+				want = append(want, "last active")
+			}
+			want = append(want, first.Message, second.Message)
+			for _, instance := range []*Journal{j, restored} {
+				var history []string
+				if err := instance.Visit(func(e Entry) error {
+					history = append(history, e.Message)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if strings.Join(history, "|") != strings.Join(want, "|") {
+					t.Fatalf("merged history = %q, want %q", history, want)
+				}
+			}
+			if fresh := restored.Add(Entry{Message: "after backup access returns"}); fresh.ID != max(20, second.ID)+1 {
+				t.Fatalf("ID after restoring backup = %d, want %d", fresh.ID, max(20, second.ID)+1)
+			}
+		})
+	}
+}
+
+func TestPersistenceWaitsForUnreadableActiveFile(t *testing.T) {
+	opt := Options{File: filepath.Join(t.TempDir(), "routes.jsonl")}
+	const old = `{"id":25,"message":"last active"}` + "\n"
+	held := opt.File + ".held"
+	if err := os.WriteFile(held, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(opt.File, opt.File); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		j := New(opt)
+		defer j.Close()
+		live := j.Add(Entry{Message: "in memory during outage"})
+		if target, err := os.Readlink(opt.File); err != nil || target != opt.File {
+			t.Fatalf("unreadable active file changed before recovery: %q, %v", target, err)
+		}
+		if err := os.Rename(held, opt.File); err != nil {
+			t.Fatal(err)
+		}
+		if raw, err := os.ReadFile(opt.File); err != nil || string(raw) != old {
+			t.Fatalf("journal wrote before checking active history: %q, %v", raw, err)
+		}
+		time.Sleep(time.Minute)
+		fresh := j.Add(Entry{Message: "active recovered"})
+		if fresh.ID != 26 || live.ID >= 25 {
+			t.Fatalf("unexpected recovery IDs: live %d, persisted %d", live.ID, fresh.ID)
+		}
+		entries := New(opt).Find(Query{}, nil).Entries
+		if len(entries) != 2 || entries[0].ID != fresh.ID || entries[1].ID != 25 {
+			t.Fatalf("active history is out of order after recovery: %+v", entries)
+		}
+	})
+}
+
+func TestPersistenceKeepsOverlappingHistoryAfterFailedRescan(t *testing.T) {
+	opt := Options{File: filepath.Join(t.TempDir(), "system.jsonl")}
+	synctest.Test(t, func(t *testing.T) {
+		j := New(opt)
+		active := j.Add(Entry{Message: "active entry"})
+		j.Close()
+		if err := os.WriteFile(opt.File+".1", []byte("{\"id\":1,\"message\":\"backup entry\"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		held := opt.File + ".held"
+		if err := os.Rename(opt.File, held); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(opt.File, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		j.Add(Entry{Message: "cannot open active file"})
+		time.Sleep(time.Minute)
+		j.Add(Entry{Message: "cannot rescan active file"})
+		if err := os.Remove(opt.File); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(held, opt.File); err != nil {
+			t.Fatal(err)
+		}
+		var overlap []string
+		if err := j.Visit(func(e Entry) error {
+			if e.ID == active.ID {
+				overlap = append(overlap, e.Message)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(overlap, "|"); got != "backup entry|active entry" {
+			t.Fatalf("export lost or duplicated overlapping records: %q", got)
+		}
+	})
+}
+
+func TestPersistenceKeepsOverlappingHistoryWhenActiveFileReturns(t *testing.T) {
+	opt := Options{File: filepath.Join(t.TempDir(), "system.jsonl")}
+	if err := os.Mkdir(opt.File, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(opt.File+".1", []byte("{\"id\":1,\"message\":\"backup entry\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		j := New(opt)
+		defer j.Close()
+		j.Add(Entry{Message: "cannot read active file"})
+		if err := os.Remove(opt.File); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(opt.File, []byte("{\"id\":1,\"message\":\"active entry\"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		j.Add(Entry{Message: "new after recovery"})
+		var overlap []string
+		if err := j.Visit(func(e Entry) error {
+			if e.ID == 1 {
+				overlap = append(overlap, e.Message)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Join(overlap, "|"); got != "backup entry|active entry" {
+			t.Fatalf("export lost or duplicated overlapping records: %q", got)
+		}
+	})
+}
+
+func TestPersistenceRetriesAfterAnAppendFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		opt := Options{File: filepath.Join(t.TempDir(), "system.jsonl"), Dedup: true}
+		j := New(opt)
+		defer j.Close()
+		old := j.Add(Entry{Message: "saved before failure"})
+		if err := j.file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(opt.File)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Fail the next append without changing the saved history.
+		j.file = f
+		live := j.Add(Entry{Message: "append failed"})
+		time.Sleep(time.Minute)
+		repeat := j.Add(Entry{Message: live.Message})
+		if repeat.ID != live.ID || repeat.Count != 2 {
+			t.Fatalf("failed append changed the live repeat: %+v", repeat)
+		}
+		entries := New(opt).Find(Query{}, nil).Entries
+		if len(entries) != 2 || entries[0].ID != live.ID || entries[0].Count != 2 || entries[1].ID != old.ID {
+			t.Fatalf("saved history after append recovery: %+v", entries)
+		}
+	})
+}
+
+func TestPersistenceKeepsOldHistoryWhenStorageReturns(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		active     string
+		last       uint64
+		failOnOpen bool
+	}{
+		{name: "backup only", last: 20},
+		{name: "active and backup", active: `{"id":25,"message":"last active"}` + "\n", last: 25},
+		{name: "history visible after a failed open", active: `{"id":25,"message":"last active"}` + "\n", last: 25, failOnOpen: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			hidden := filepath.Join(dir, "retained")
+			if err := os.Mkdir(hidden, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const name = "system.jsonl"
+			backup := `{"id":1,"message":"old entry"}` + "\n" + `{"id":20,"message":"last backup"}` + "\n"
+			if err := os.WriteFile(filepath.Join(hidden, name+".1"), []byte(backup), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.active != "" {
+				if err := os.WriteFile(filepath.Join(hidden, name), []byte(tc.active), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unavailable := filepath.Join(dir, "journal")
+			if !tc.failOnOpen {
+				if err := os.WriteFile(unavailable, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			synctest.Test(t, func(t *testing.T) {
+				opt := Options{File: filepath.Join(unavailable, name), Dedup: true}
+				j := New(opt)
+				defer j.Close()
+				if tc.failOnOpen {
+					if err := os.WriteFile(unavailable, nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				ch, cancel := j.Subscribe()
+				defer cancel()
+				live := j.Add(Entry{Message: "live during outage"})
+				if err := os.Remove(unavailable); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(hidden, unavailable); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Minute)
+				repeat := j.Add(Entry{Message: live.Message})
+				fresh := j.Add(Entry{Message: "new after recovery"})
+				if first, update := <-ch, <-ch; first.ID != live.ID || update.ID != live.ID || update.Count != 2 || repeat.ID != live.ID || fresh.ID != tc.last+1 {
+					t.Fatalf("recovery changed a published ID or reused a disk ID: %+v %+v %+v", first, update, fresh)
+				}
+				var history []string
+				if err := j.Visit(func(e Entry) error {
+					history = append(history, e.Message)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				want := []string{"old entry", live.Message, "last backup"}
+				if tc.active != "" {
+					want = append(want, "last active")
+				}
+				want = append(want, fresh.Message)
+				if strings.Join(history, "|") != strings.Join(want, "|") {
+					t.Fatalf("merged history = %q, want %q", history, want)
+				}
+				entries := New(opt).Find(Query{}, nil).Entries
+				if len(entries) != len(want)-1 || entries[0].ID != fresh.ID || entries[1].ID != tc.last || entries[len(entries)-1].Message != "old entry" {
+					t.Fatalf("restored history is out of order or a conflicting repeat reached disk: %+v", entries)
+				}
+			})
+		})
+	}
+}
+
+func TestPersistenceRescansAfterOversizedRetry(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "journal")
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		opt := Options{File: filepath.Join(dir, "system.jsonl"), MaxBytes: 512}
+		j := New(opt)
+		defer j.Close()
+		j.Add(Entry{Message: "live during outage"})
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		j.Add(Entry{Message: strings.Repeat("x", 512)})
+		if err := os.WriteFile(opt.File, []byte("{\"id\":25,\"message\":\"old entry\"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fresh := j.Add(Entry{Message: "new after recovery"})
+		entries := New(opt).Find(Query{}, nil).Entries
+		if fresh.ID != 26 || len(entries) != 2 || entries[0].ID != 26 || entries[1].ID != 25 {
+			t.Fatalf("recovered history is out of order: %+v", entries)
+		}
+	})
+}
+
+func TestFailedRotationKeepsFileBoundedAndMemoryLive(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "system.jsonl")
+	if err := os.Mkdir(path+".1", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	diag, err := os.Create(filepath.Join(dir, "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := os.Stderr
+	os.Stderr = diag
+	defer func() {
+		os.Stderr = stderr
+		diag.Close()
+	}()
+
+	synctest.Test(t, func(t *testing.T) {
+		opt := Options{File: path, MaxBytes: 240}
+		j := New(opt)
+		defer j.Close()
+		first := j.Add(Entry{Message: strings.Repeat("a", 100)})
+		ch, cancel := j.Subscribe()
+		defer cancel()
+		skipped := j.Add(Entry{Message: strings.Repeat("b", 100)})
+		select {
+		case e := <-ch:
+			if e.ID != skipped.ID {
+				t.Fatalf("subscriber received ID %d, want %d", e.ID, skipped.ID)
+			}
+		default:
+			t.Fatal("rotation failure prevented delivery to subscriber")
+		}
+		time.Sleep(time.Minute)
+		for range 10 {
+			j.Add(skipped)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int64(len(raw)) > opt.MaxBytes || bytes.Contains(raw, []byte(skipped.Message)) {
+			t.Fatalf("failed rotation appended to the active file: %q", raw)
+		}
+		if err := os.Remove(path + ".1"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		last := j.Add(Entry{Message: strings.Repeat("c", 100)})
+		if entries := New(opt).Find(Query{}, nil).Entries; len(entries) != 2 || entries[0].ID != last.ID || entries[1].ID != first.ID {
+			t.Fatalf("persisted entries after rotation recovered: %+v", entries)
+		}
+		log, err := os.ReadFile(diag.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := bytes.Count(log, []byte("journal persistence paused")); n != 1 {
+			t.Fatalf("got %d warnings during one storage outage: %s", n, log)
+		}
+	})
+}
+
+func TestPersistenceWarningsAppearOnceInSystemMemory(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		set := NewSet(dir)
+		sys := set[System]
+		defer sys.Close()
+		routes := set[Routes]
+		defer routes.Close()
+		routePath := filepath.Join(dir, "routes.jsonl")
+		systemPath := filepath.Join(dir, "system.jsonl")
+		if err := os.Mkdir(routePath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		routes.Add(Entry{Host: "example.com"})
+		// If the route warning went through persistence, system.jsonl now
+		// exists as a file and cannot be blocked by this directory.
+		if err := os.Mkdir(systemPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sys.Add(Entry{Message: "system write fails too"})
+		time.Sleep(time.Minute)
+		routes.Add(Entry{Host: "example.net"})
+		pending := sys.Add(Entry{Message: "system retry still fails"})
+		warnings := sys.Find(Query{Text: "journal persistence paused"}, nil).Entries
+		if len(warnings) != 2 || !strings.Contains(warnings[0].Message, systemPath) || !strings.Contains(warnings[1].Message, routePath) {
+			t.Fatalf("expected one warning for each failed journal: %+v", warnings)
+		}
+		if err := os.Remove(systemPath); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		ch, cancel := sys.Subscribe()
+		defer cancel()
+		// A busy System journal can repeat the last message throughout an outage.
+		saved := sys.Add(Entry{Message: pending.Message})
+		if update := <-ch; saved.ID != pending.ID || saved.Count != 2 || update.ID != saved.ID || update.Count != 2 {
+			t.Fatalf("retry replaced the repeated System entry: %+v %+v", saved, update)
+		}
+		if entries := New(Options{File: systemPath}).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID || entries[0].Count != 2 {
+			t.Fatalf("system warnings persisted or blocked recovery: %+v", entries)
+		}
+		sys.Close()
+		if err := os.Remove(systemPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(systemPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sys.Add(Entry{Message: "new storage outage"})
+		if warnings := sys.Find(Query{Text: "journal persistence paused"}, nil).Entries; len(warnings) != 3 || !strings.Contains(warnings[0].Message, systemPath) {
+			t.Fatalf("new outage was not reported after recovery: %+v", warnings)
+		}
+	})
+}
+
+func TestPersistenceSkipsOversizedEntriesAndRecoversFromPartialLine(t *testing.T) {
+	opt := Options{File: filepath.Join(t.TempDir(), "audit.jsonl"), MaxBytes: 200}
+	if err := os.WriteFile(opt.File, []byte(`{"id":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	j := New(opt)
+	defer j.Close()
+	large := j.Add(Entry{Message: strings.Repeat("x", 300)})
+	normal := j.Add(Entry{Message: "fits"})
+	if entries := j.Find(Query{}, nil).Entries; len(entries) != 2 || entries[1].ID != large.ID {
+		t.Fatalf("oversized entry not retained in memory: %+v", entries)
+	}
+	if entries := New(opt).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != normal.ID {
+		t.Fatalf("persisted entries after partial line and oversized entry: %+v", entries)
+	}
+}
+
+func TestPersistenceKeepsOversizedRepeatsDeduplicatedAfterBackoff(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "journal")
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		opt := Options{File: filepath.Join(dir, "system.jsonl"), Memory: 4, MaxBytes: 200, Dedup: true}
+		j := New(opt)
+		defer j.Close()
+		old := j.Add(Entry{Message: "older message"})
+		large := j.Add(Entry{Message: strings.Repeat("x", 300)})
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		for range 20 {
+			j.Add(Entry{Message: large.Message})
+		}
+		if entries := j.Find(Query{}, nil).Entries; len(entries) != 2 || entries[0].ID != large.ID || entries[0].Count != 21 || entries[1].ID != old.ID {
+			t.Fatalf("oversized repeats displaced history or changed ID: %+v", entries)
+		}
+		saved := j.Add(Entry{Message: "fits"})
+		if entries := New(opt).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID {
+			t.Fatalf("persisted entries after oversized repeats: %+v", entries)
+		}
+	})
 }
 
 func TestSubscribe(t *testing.T) {

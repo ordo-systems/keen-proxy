@@ -11,7 +11,8 @@ import (
 
 type diskSnapshot struct {
 	*os.File
-	size int64
+	size    int64
+	storage entryStorage
 }
 
 // snapshot opens the retained files before rotation can replace them and
@@ -24,7 +25,7 @@ func (j *Journal) snapshot() ([]Entry, []diskSnapshot, error) {
 		return ring, nil, nil
 	}
 	var files []diskSnapshot
-	for _, path := range []string{j.opt.File + ".1", j.opt.File} {
+	for i, path := range []string{j.opt.File + ".1", j.opt.File} {
 		f, err := os.Open(path)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -33,7 +34,11 @@ func (j *Journal) snapshot() ([]Entry, []diskSnapshot, error) {
 			var st os.FileInfo
 			st, err = f.Stat()
 			if err == nil {
-				files = append(files, diskSnapshot{f, st.Size()})
+				file := diskSnapshot{File: f, size: st.Size(), storage: savedActive}
+				if i == 0 {
+					file.storage = savedBackup
+				}
+				files = append(files, file)
 				continue
 			}
 			f.Close()
@@ -50,8 +55,10 @@ func closeSnapshots(files []diskSnapshot) {
 	}
 }
 
-// Visit reads retained history in ID order without holding the journal lock
-// during callbacks. Memory wins where disk has an older repetition count.
+// Visit reads retained history without holding the journal lock during
+// callbacks. Records are emitted in ID order unless a recovered backup
+// overlaps with the active file. A memory copy of a disk record supplies its
+// newer count; unrelated live and disk records with the same ID are both emitted.
 func (j *Journal) Visit(emit func(Entry) error) error {
 	ring, files, err := j.snapshot()
 	if err != nil {
@@ -61,7 +68,7 @@ func (j *Journal) Visit(emit func(Entry) error) error {
 
 	for _, f := range files {
 		err := visitEntries(io.NewSectionReader(f.File, 0, f.size), func(e Entry) error {
-			return mergeJournalEntry(&ring, e, emit)
+			return mergeJournalEntry(&ring, e, f.storage, emit)
 		})
 		if err != nil {
 			return err
@@ -75,16 +82,23 @@ func (j *Journal) Visit(emit func(Entry) error) error {
 	return nil
 }
 
-// mergeJournalEntry emits pending memory records before the next disk record,
-// then prefers the in-memory record when both sources have the same ID.
-func mergeJournalEntry(pending *[]Entry, disk Entry, emit func(Entry) error) error {
+// mergeJournalEntry emits pending memory records up to the next disk ID.
+func mergeJournalEntry(pending *[]Entry, disk Entry, storage entryStorage, emit func(Entry) error) error {
 	ring := *pending
 	for i, memory := range ring {
-		if memory.ID > disk.ID {
+		// While visiting the backup, keep saved active-file records pending.
+		// The active file may have reused IDs from a previously unreadable backup.
+		if memory.ID > disk.ID || (storage == savedBackup && memory.storage == savedActive) {
 			break
 		}
 		*pending = ring[i+1:]
 		if memory.ID == disk.ID {
+			if memory.storage == storage {
+				return emit(memory)
+			}
+			if err := emit(disk); err != nil {
+				return err
+			}
 			return emit(memory)
 		}
 		if err := emit(memory); err != nil {

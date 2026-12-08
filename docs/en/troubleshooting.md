@@ -44,6 +44,16 @@ The Entware service waits about 90 seconds for startup readiness. A web port tha
 
 Look for `startup phase started` and `startup phase finished` in the System journal. A completed phase records `elapsed_ms`; a start with no matching finish identifies where startup was interrupted. The `keenProxy started` message records `startup_elapsed_ms` for the daemon startup. If the panel is unavailable, inspect `/opt/var/lib/keenproxy/journal/system.jsonl` locally. Share only the relevant log excerpt and remove secrets before posting it.
 
+## Journal entries disappear after a restart
+
+Check available space and permissions for the journal directory. For each affected journal, KeenProxy reports `journal persistence paused` with the affected path once per outage in the live System journal. The panel warning does not survive a restart. It also goes to standard error, which the native OpenWrt service forwards to the system log.
+
+KeenProxy waits at least one minute after each failed attempt before trying again on the next entry or repeated message that can be saved. If rotation fails, it does not append beyond the file's size limit. Skipped entries are not replayed after recovery, but a new occurrence of a repeated message can save its current count. Entries above the size limit stay in memory only.
+
+If only the rotated backup (`.1`) cannot be read, KeenProxy keeps writing to the active file and leaves the backup in place until normal rotation. Downloads can fail while the backup is unreadable. If it becomes readable before rotation, downloads include both files, but IDs can repeat or appear out of order. When loading history after a restart, the panel only loads backup records with IDs below the first ID in the active file.
+
+If the active file cannot be read, KeenProxy pauses disk writes until it can check the existing records. The live panel loads older disk history only at startup. Downloads can include older records as soon as the storage is readable again, even if they share an ID with a memory-only entry created during the outage.
+
 ## A saved connection link has a malformed query { #malformed-link-query }
 
 Earlier releases silently ignored query pairs that contain `;` or an invalid `%` escape, so a connection could run without its `sni`, `host`, `path`, or other settings. Current releases reject such links when you add them. A link that is already saved still loads, including one that uses a detour carrier, but KeenProxy never activates it:

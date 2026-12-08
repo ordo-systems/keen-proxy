@@ -59,7 +59,7 @@ func TestVisitMergesMemoryAndDiskRetention(t *testing.T) {
 		memory   int
 		maxBytes int64
 	}{
-		{"memory outlives rotation", 10, 1},
+		{"memory outlives rotation", 10, 100},
 		{"disk outlives memory", 1, 1 << 20},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

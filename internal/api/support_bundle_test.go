@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
@@ -37,12 +38,15 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	d.cfg.Connections = []model.Connection{{ID: "private-connection", Name: "private-tunnel-name", Type: model.ConnLink, Link: "vless://secret@example.net"}}
 	d.cfg.Groups = []model.Group{{Name: "private rule name", Target: "private-connection", Entries: []string{"private-host.example"}}}
 	path := t.TempDir() + "/routes.jsonl"
-	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 1, MaxBytes: 1})
+	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 1})
 	e := journal.Entry{Time: time.Now().Add(-72 * time.Hour), Client: "192.168.7.42:4040", Host: "private-host.example", IP: "203.0.113.9", DestinationPort: 443, Network: "tcp", Outbound: "private-connection", Rule: "DNS IP fallback: group «private rule name»"}
 	d.journals[journal.Routes].Add(e)
-	// Reopen with a larger limit so one entry is in the rotated file and one in the active file.
+	// Seed retained history in the backup and reopen for current entries.
 	d.journals[journal.Routes].Close()
-	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 1, MaxBytes: 1 << 20})
+	if err := os.Rename(path, path+".1"); err != nil {
+		t.Fatal(err)
+	}
+	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 1})
 	defer d.journals[journal.Routes].Close()
 	e.Time = time.Now()
 	e.Client = "192.168.7.42:5050"
@@ -52,6 +56,7 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	// System/audit fields can contain arbitrary text from an old configuration.
 	d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Result: "error", Target: "config", Details: "retired-password https://private-url.example"})
 	d.journals[journal.System].Add(journal.Entry{Source: "sing-box", Level: "WARN", Message: "connect failed: private-host.example: i/o timeout", Count: 4})
+	d.journals[journal.System].Add(journal.Entry{Source: "keenproxy", Level: "WARN", Message: `journal persistence paused for "/private/journal.jsonl": no space left on device`})
 	read := func() map[string]string {
 		t.Helper()
 		w := do(t, s.Handler(), "GET", bundlePath, "", s.Token, lan)
@@ -123,6 +128,7 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 		previous = first.Outbound
 		if !strings.Contains(files["journals/audit.jsonl"], "Configuration rejected") ||
 			!strings.Contains(files["journals/system.jsonl"], "timeout") ||
+			!strings.Contains(files["journals/system.jsonl"], "journal persistence paused: out of storage") ||
 			!strings.Contains(files["journals/system.jsonl"], `"count":4`) {
 			t.Errorf("diagnostic event classes missing")
 		}

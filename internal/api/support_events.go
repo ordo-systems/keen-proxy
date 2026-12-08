@@ -111,6 +111,7 @@ func systemEvent(message string) string {
 		"ARP unavailable", "IP database loaded", "IP database download failed",
 		"upstream DNS did not respond", "system resolver did not respond",
 		"scheduled update failed to start", "no connection in the chain is available",
+		"journal persistence paused",
 		"connection is unavailable", "connection is available again", "selector did not switch",
 	} {
 		if strings.HasPrefix(message, prefix) {

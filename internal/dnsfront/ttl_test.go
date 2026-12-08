@@ -233,9 +233,10 @@ func TestLANReplyAgesTTLAfterCallback(t *testing.T) {
 				}
 				cfg := Config{Upstreams: []model.Upstream{fakeUpstream(t, "203.0.113.1")}}
 				if observe {
-					cfg.Observe = func(_ string, m *dns.Msg, _ time.Time) {
+					cfg.Observe = func(_ string, m *dns.Msg, _ time.Time) AnswerRoute {
 						observedTTL <- answerTTL(m)
 						delay()
+						return AnswerRoute{}
 					}
 				} else {
 					cfg.OnRoute = func(string) { delay() }
@@ -293,9 +294,10 @@ func TestLANReplyExpiredPathFails(t *testing.T) {
 	release := make(chan struct{})
 	s := startServer(t, Config{
 		Upstreams: []model.Upstream{fixedUpstream(t, 1)},
-		Observe: func(string, *dns.Msg, time.Time) {
+		Observe: func(string, *dns.Msg, time.Time) AnswerRoute {
 			entered <- struct{}{}
 			<-release
+			return AnswerRoute{}
 		},
 	})
 	client := &dns.Client{Net: "udp", Timeout: 5 * time.Second}
@@ -360,9 +362,10 @@ func TestLANReplyExpiredZeroMixedChainFails(t *testing.T) {
 						&dns.A{Hdr: dns.RR_Header{Name: "cdn.example.net.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 1}, A: net.ParseIP("203.0.113.1")},
 					}
 				})},
-				Observe: func(string, *dns.Msg, time.Time) {
+				Observe: func(string, *dns.Msg, time.Time) AnswerRoute {
 					entered <- struct{}{}
 					<-release
+					return AnswerRoute{}
 				},
 			}
 			if tc.rule {

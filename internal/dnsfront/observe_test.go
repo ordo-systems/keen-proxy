@@ -14,7 +14,10 @@ import (
 
 func TestResolveObservationAndRaw(t *testing.T) {
 	seen := 0
-	s := New(Config{Blocked: func(string) bool { return true }, Observe: func(string, *dns.Msg, time.Time) { seen++ }})
+	s := New(Config{Blocked: func(string) bool { return true }, Observe: func(string, *dns.Msg, time.Time) AnswerRoute {
+		seen++
+		return AnswerRoute{}
+	}})
 	req := new(dns.Msg)
 	req.SetQuestion("blocked.test.", dns.TypeA)
 	if r := s.Resolve(context.Background(), req); r.Rcode != dns.RcodeSuccess || seen != 0 {
@@ -27,7 +30,7 @@ func TestResolveObservationAndRaw(t *testing.T) {
 
 func TestObserveSuccessfulUpstream(t *testing.T) {
 	var seen atomic.Int32
-	s := startServer(t, Config{Upstreams: []model.Upstream{fakeUpstream(t, "203.0.113.1")}, Observe: func(name string, m *dns.Msg, receivedAt time.Time) {
+	s := startServer(t, Config{Upstreams: []model.Upstream{fakeUpstream(t, "203.0.113.1")}, Observe: func(name string, m *dns.Msg, receivedAt time.Time) AnswerRoute {
 		if name != "example.com." || firstA(m) != "203.0.113.1" {
 			t.Error("wrong observation")
 		}
@@ -35,6 +38,7 @@ func TestObserveSuccessfulUpstream(t *testing.T) {
 			t.Error("missing receipt time")
 		}
 		seen.Add(1)
+		return AnswerRoute{}
 	}})
 	query(t, s.Addr(), "tcp", "example.com", dns.TypeA)
 	if seen.Load() != 1 {
@@ -73,7 +77,10 @@ func TestObserveTimestampBeforeRouteCallback(t *testing.T) {
 			routeBegan <- time.Now()
 			<-routeRelease
 		},
-		Observe: func(_ string, _ *dns.Msg, receivedAt time.Time) { observed <- receivedAt },
+		Observe: func(_ string, _ *dns.Msg, receivedAt time.Time) AnswerRoute {
+			observed <- receivedAt
+			return AnswerRoute{}
+		},
 	})
 	released := false
 	defer func() {

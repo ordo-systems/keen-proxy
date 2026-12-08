@@ -33,6 +33,7 @@ type inboundState struct {
 	held      bool
 	barrier   *admissionBarrier
 	listeners []*gatedListener
+	router    adapter.Router // immutable once published as an active generation
 }
 
 func newInboundState(held bool) *inboundState {

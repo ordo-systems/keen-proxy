@@ -4,7 +4,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"iter"
 	"net/netip"
+	"slices"
 	"sort"
 	"strings"
 
@@ -63,21 +65,75 @@ func NewDomainMatcher(c *model.Config) *DomainMatcher {
 
 // Match accepts an exact domain or any label-delimited subdomain.
 func (m *DomainMatcher) Match(name string) bool {
-	name = strings.ToLower(strings.TrimSuffix(name, "."))
-	for {
-		if m.names[name] {
+	for suffix := range domainSuffixes(name) {
+		if m.names[suffix] {
 			return true
 		}
-		next, end := dns.NextLabel(name, 0)
-		if end {
-			return false
-		}
-		name = name[next:]
 	}
+	return false
 }
 
 // MatchesDomain checks whether a name belongs to an enabled routing group.
 func MatchesDomain(c *model.Config, name string) bool { return NewDomainMatcher(c).Match(name) }
+
+// DNSFallbackMatcher indexes only names with an ordinary DNS-derived IP rule.
+// Roots covered by a single group share the same tag slice.
+type DNSFallbackMatcher struct{ roots map[string][]string }
+
+// NewDNSFallbackMatcher publishes an immutable per-policy suffix index.
+func NewDNSFallbackMatcher(c *model.Config) *DNSFallbackMatcher {
+	m := &DNSFallbackMatcher{roots: make(map[string][]string)}
+	for _, g := range ordinaryGroups(c) {
+		if !hasDNSFallback(g) {
+			continue
+		}
+		var group []string
+		for raw := range g.ActiveEntries() {
+			e, err := model.ParseEntry(raw)
+			if err != nil || e.Kind != model.EntryDomain {
+				continue
+			}
+			if group == nil {
+				group = []string{DomainTag(*g)}
+			}
+			if tags := m.roots[e.Domain]; len(tags) == 0 {
+				m.roots[e.Domain] = group
+			} else if !slices.Contains(tags, group[0]) {
+				m.roots[e.Domain] = append(tags, group[0])
+			}
+		}
+	}
+	return m
+}
+
+// Tags yields the fallback sets for the matching DNS suffixes, not every
+// configured group or every cache record. A group can match multiple suffixes.
+func (m *DNSFallbackMatcher) Tags(name string) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for suffix := range domainSuffixes(name) {
+			for _, tag := range m.roots[suffix] {
+				if !yield(tag) {
+					return
+				}
+			}
+		}
+	}
+}
+
+func domainSuffixes(name string) iter.Seq[string] {
+	name = strings.ToLower(strings.TrimSuffix(name, "."))
+	return func(yield func(string) bool) {
+		for suffix := name; yield(suffix); {
+			next, end := dns.NextLabel(suffix, 0)
+			if end {
+				return
+			}
+			suffix = suffix[next:]
+		}
+	}
+}
+
+func hasDNSFallback(g *model.Group) bool { return !g.IsGeo() && len(g.UDPPorts) == 0 }
 
 // DNSRuleSets builds deterministic IPv4 fallback sets for ordinary enabled entry groups.
 // Records must contain fresh cache addresses indexed by normalized DNS names.
@@ -85,7 +141,7 @@ func MatchesDomain(c *model.Config, name string) bool { return NewDomainMatcher(
 func DNSRuleSets(c *model.Config, records map[string][]string) map[string][]byte {
 	groupIndex := make([]int, 0, len(c.Groups))
 	for gi, g := range ordinaryGroups(c) {
-		if !g.IsGeo() && len(g.UDPPorts) == 0 {
+		if hasDNSFallback(g) {
 			groupIndex = append(groupIndex, gi)
 		}
 	}

@@ -790,7 +790,7 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 		nativeDigests[s.ID] = s.Digest
 	}
 	for i, g := range ordinaryGroups(c) {
-		if g.IsGeo() || len(g.UDPPorts) != 0 {
+		if !hasDNSFallback(g) {
 			continue
 		}
 		tag := DomainTag(*g)

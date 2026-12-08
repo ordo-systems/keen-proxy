@@ -115,10 +115,12 @@ func (d *Daemon) startScopedDNS(cfg dnsfront.Config) error {
 	cfg.StripECH = func(name string) bool {
 		return matchesScopedDomain(domains, name) || stripOrdinaryECH(name)
 	}
-	cfg.Observe = func(name string, msg *dns.Msg, receivedAt time.Time) {
-		if !matchesScopedDomain(domains, name) {
-			d.observeDomain(name, msg, receivedAt)
+	observeOrdinary := cfg.Observe
+	cfg.Observe = func(name string, msg *dns.Msg, receivedAt time.Time) dnsfront.AnswerRoute {
+		if matchesScopedDomain(domains, name) {
+			return dnsfront.AnswerRoute{}
 		}
+		return observeOrdinary(name, msg, receivedAt)
 	}
 	cfg.SelectResolver = func(name string) *dnsfront.Server {
 		if matchesScopedDomain(domains, name) {

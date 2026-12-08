@@ -391,6 +391,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.reselectLocked()
 	}
 	d.dependenciesPending = false
+	d.domainFallback.Store(compile.NewDNSFallbackMatcher(cfg))
 	d.filters.Configure(cfg.Filters)
 
 	if d.dns == nil || d.rollbackPending != nil || rebindScope ||

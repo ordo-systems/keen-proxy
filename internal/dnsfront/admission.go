@@ -11,32 +11,46 @@ import (
 // value rejects requests, and a suspended generation cannot publish again.
 type Admission struct {
 	mu         sync.RWMutex
-	generation uint64
-	open       bool
+	generation chan struct{} // nil while suspended, closed when retired
 }
 
 // Suspend invalidates current requests and waits for any admitted write.
 func (a *Admission) Suspend() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.open = false
-	a.generation++
+	if a.generation != nil {
+		close(a.generation)
+		a.generation = nil
+	}
 }
 
 // Resume admits new requests after the routing policy is ready.
 func (a *Admission) Resume() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.open = true
+	if a.generation == nil {
+		a.generation = make(chan struct{})
+	}
 }
 
-func (a *Admission) begin(ctx context.Context, snapshot func(context.Context) context.Context) (context.Context, uint64, bool) {
+func (a *Admission) begin(ctx context.Context, snapshot func(context.Context) context.Context) (context.Context, <-chan struct{}) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	if a.open && snapshot != nil {
+	if a.generation != nil && snapshot != nil {
 		ctx = snapshot(ctx)
 	}
-	return ctx, a.generation, a.open
+	return ctx, a.generation
+}
+
+// admit holds the read lock on success, fencing observation or a socket write
+// against Apply. Callers must never hold it while waiting for routing updates.
+func (a *Admission) admit(generation <-chan struct{}) bool {
+	a.mu.RLock()
+	if a.generation != generation {
+		a.mu.RUnlock()
+		return false
+	}
+	return true
 }
 
 const socketWriteTimeout = time.Second

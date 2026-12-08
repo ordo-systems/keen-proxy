@@ -4,6 +4,7 @@ package engine_test
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ecdh"
 	"crypto/ecdsa"
@@ -201,9 +202,13 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 		return nil
 	})
 	// Each TLS probe reports its client address and expected outbound. Several
-	// controls share the outer SNI, IP and port, so a route is matched to the
-	// newest journal entry from that exact client socket.
-	checkRoutes := func(out []byte) {
+	// controls share the outer SNI, IP and port, so routes are matched by order:
+	// probes run one at a time, and the daemon journals a connection before it
+	// dials the origin, so journal IDs follow probe order. The client port is
+	// not a key: REDIRECT sends every destination to one listener port, so when
+	// the client reuses a source port of another tracked intercepted connection,
+	// the kernel gives the redirected connection a new source port (#188).
+	checkRoutes := func(after uint64, out []byte) uint64 {
 		t.Helper()
 		var probes [][3]string
 		for _, line := range strings.Split(string(out), "\n") {
@@ -214,30 +219,37 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 		if want := len(platformECHOrders) * len(platformECHNames); len(probes) != want {
 			t.Fatalf("got %d TLS probes, want %d", len(probes), want)
 		}
+		var routes []journal.Entry
 		waitPlatformECH(t, ctx, "a route for each TLS probe", func() error {
 			var page struct{ Entries []journal.Entry }
 			if err := apiRequest(http.MethodGet, "journal/routes?limit=1000", nil, &page); err != nil {
 				return err
 			}
-			for _, probe := range probes {
-				var newest *journal.Entry
-				for i, row := range page.Entries {
-					if row.Network == "tcp" && row.Client == probe[1] && row.IP == platformECHService && row.DestinationPort == 18085 &&
-						(newest == nil || row.ID > newest.ID) {
-						newest = &page.Entries[i]
-					}
-				}
-				if newest == nil {
-					return fmt.Errorf("no route yet for %s from %s", probe[0], probe[1])
-				}
-				if newest.Outbound != probe[2] {
-					t.Fatalf("%s from %s (host %q) used %q, want %q", probe[0], probe[1], newest.Host, newest.Outbound, probe[2])
-				}
+			routes = slices.DeleteFunc(page.Entries, func(row journal.Entry) bool {
+				return row.ID <= after || row.Network != "tcp" || row.IP != platformECHService || row.DestinationPort != 18085
+			})
+			if len(routes) < len(probes) {
+				return fmt.Errorf("%d of %d TLS probe routes journaled", len(routes), len(probes))
 			}
 			return nil
 		})
+		if len(routes) != len(probes) {
+			t.Fatalf("got %d TLS routes for %d probes: %+v", len(routes), len(probes), routes)
+		}
+		slices.SortFunc(routes, func(a, b journal.Entry) int { return cmp.Compare(a.ID, b.ID) })
+		for i, probe := range probes {
+			row := routes[i]
+			if platformECHHost(t, row.Client) != platformECHHost(t, probe[1]) || row.Outbound != probe[2] {
+				t.Fatalf("probe %d, %s from %s: route from %s (host %q) used %q, want %q",
+					i+1, probe[0], probe[1], row.Client, row.Host, row.Outbound, probe[2])
+			}
+			if row.Client != probe[1] {
+				t.Logf("probe %d, %s: the kernel changed source %s to %s after REDIRECT", i+1, probe[0], probe[1], row.Client)
+			}
+		}
+		return routes[len(routes)-1].ID
 	}
-	checkRoutes(probeLAN("lan"))
+	last := checkRoutes(0, probeLAN("lan"))
 	t.Log("same IPv4: each rule-matched TLS connection used its explicit route; each unrelated name kept real TLS ECH and used Direct")
 
 	var applied model.Config
@@ -255,8 +267,18 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 	if err := apiRequest(http.MethodPut, "config", bytes.NewReader(body), nil); err != nil {
 		t.Fatal(err)
 	}
-	checkRoutes(probeLAN("lan-disabled"))
+	checkRoutes(last, probeLAN("lan-disabled"))
 	t.Log("disabling the rule via Apply restores ECH and Direct for the previously matched names")
+}
+
+// platformECHHost returns the address part of a client socket.
+func platformECHHost(t *testing.T, address string) string {
+	t.Helper()
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		t.Fatalf("client address %q: %v", address, err)
+	}
+	return host
 }
 
 func waitPlatformECH(t *testing.T, ctx context.Context, label string, probe func() error) {

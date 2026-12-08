@@ -6,9 +6,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
@@ -93,6 +95,164 @@ func TestFileRotationAndReload(t *testing.T) {
 	}
 	if !strings.Contains(buf.String(), "after.restart") || !strings.Contains(buf.String(), "group «Video»") {
 		t.Errorf("export:\n%s", buf.String())
+	}
+}
+
+func TestPersistenceRetriesAfterStorageRecovers(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "journal")
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "audit.jsonl")
+	synctest.Test(t, func(t *testing.T) {
+		j := New(Options{File: path})
+		defer j.Close()
+		j.Add(Entry{Message: "storage unavailable"})
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute - time.Nanosecond)
+		skipped := j.Add(Entry{Message: "still in backoff"})
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("journal wrote before retry deadline: %v", err)
+		}
+		time.Sleep(time.Nanosecond)
+		saved := j.Add(Entry{Message: "storage recovered"})
+		if entries := j.Find(Query{}, nil).Entries; len(entries) != 3 || entries[1].ID != skipped.ID {
+			t.Fatalf("memory lost entries during backoff: %+v", entries)
+		}
+		if entries := New(Options{File: path}).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID {
+			t.Fatalf("persisted entries after recovery: %+v", entries)
+		}
+	})
+}
+
+func TestFailedRotationKeepsFileBoundedAndMemoryLive(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "system.jsonl")
+	if err := os.Mkdir(path+".1", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	diag, err := os.Create(filepath.Join(dir, "stderr"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderr := os.Stderr
+	os.Stderr = diag
+	defer func() {
+		os.Stderr = stderr
+		diag.Close()
+	}()
+
+	synctest.Test(t, func(t *testing.T) {
+		opt := Options{File: path, MaxBytes: 240}
+		j := New(opt)
+		defer j.Close()
+		first := j.Add(Entry{Message: strings.Repeat("a", 100)})
+		ch, cancel := j.Subscribe()
+		defer cancel()
+		skipped := j.Add(Entry{Message: strings.Repeat("b", 100)})
+		select {
+		case e := <-ch:
+			if e.ID != skipped.ID {
+				t.Fatalf("subscriber received ID %d, want %d", e.ID, skipped.ID)
+			}
+		default:
+			t.Fatal("rotation failure prevented delivery to subscriber")
+		}
+		time.Sleep(time.Minute)
+		for range 10 {
+			j.Add(skipped)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if int64(len(raw)) > opt.MaxBytes || bytes.Contains(raw, []byte(skipped.Message)) {
+			t.Fatalf("failed rotation appended to the active file: %q", raw)
+		}
+		if err := os.Remove(path + ".1"); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		last := j.Add(Entry{Message: strings.Repeat("c", 100)})
+		if entries := New(opt).Find(Query{}, nil).Entries; len(entries) != 2 || entries[0].ID != last.ID || entries[1].ID != first.ID {
+			t.Fatalf("persisted entries after rotation recovered: %+v", entries)
+		}
+		log, err := os.ReadFile(diag.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := bytes.Count(log, []byte("journal persistence paused")); n != 1 {
+			t.Fatalf("got %d warnings during one storage outage: %s", n, log)
+		}
+	})
+}
+
+func TestPersistenceWarningsAppearOnceInSystemMemory(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		set := NewSet(dir)
+		sys := set[System]
+		defer sys.Close()
+		routes := set[Routes]
+		defer routes.Close()
+		routePath := filepath.Join(dir, "routes.jsonl")
+		systemPath := filepath.Join(dir, "system.jsonl")
+		if err := os.Mkdir(routePath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		routes.Add(Entry{Host: "example.com"})
+		// If the route warning went through persistence, system.jsonl now
+		// exists as a file and cannot be blocked by this directory.
+		if err := os.Mkdir(systemPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sys.Add(Entry{Message: "system write fails too"})
+		time.Sleep(time.Minute)
+		routes.Add(Entry{Host: "example.net"})
+		sys.Add(Entry{Message: "system retry still fails"})
+		warnings := sys.Find(Query{Text: "journal persistence paused"}, nil).Entries
+		if len(warnings) != 2 || !strings.Contains(warnings[0].Message, systemPath) || !strings.Contains(warnings[1].Message, routePath) {
+			t.Fatalf("expected one warning for each failed journal: %+v", warnings)
+		}
+		if err := os.Remove(systemPath); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		// A busy System journal can repeat the last message throughout an outage.
+		saved := sys.Add(Entry{Message: "system retry still fails"})
+		if entries := New(Options{File: systemPath}).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID {
+			t.Fatalf("system warnings persisted or blocked recovery: %+v", entries)
+		}
+		sys.Close()
+		if err := os.Remove(systemPath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(systemPath, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		sys.Add(Entry{Message: "new storage outage"})
+		if warnings := sys.Find(Query{Text: "journal persistence paused"}, nil).Entries; len(warnings) != 3 || !strings.Contains(warnings[0].Message, systemPath) {
+			t.Fatalf("new outage was not reported after recovery: %+v", warnings)
+		}
+	})
+}
+
+func TestPersistenceSkipsOversizedEntriesAndRecoversFromPartialLine(t *testing.T) {
+	opt := Options{File: filepath.Join(t.TempDir(), "audit.jsonl"), MaxBytes: 200}
+	if err := os.WriteFile(opt.File, []byte(`{"id":`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	j := New(opt)
+	defer j.Close()
+	large := j.Add(Entry{Message: strings.Repeat("x", 300)})
+	normal := j.Add(Entry{Message: "fits"})
+	if entries := j.Find(Query{}, nil).Entries; len(entries) != 2 || entries[1].ID != large.ID {
+		t.Fatalf("oversized entry not retained in memory: %+v", entries)
+	}
+	if entries := New(opt).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != normal.ID {
+		t.Fatalf("persisted entries after partial line and oversized entry: %+v", entries)
 	}
 }
 

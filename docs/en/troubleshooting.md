@@ -40,6 +40,12 @@ The Entware service waits about 90 seconds for startup readiness. A web port tha
 
 Look for `startup phase started` and `startup phase finished` in the System journal. A completed phase records `elapsed_ms`; a start with no matching finish identifies where startup was interrupted. The `keenProxy started` message records `startup_elapsed_ms` for the daemon startup. If the panel is unavailable, inspect `/opt/var/lib/keenproxy/journal/system.jsonl` locally. Share only the relevant log excerpt and remove secrets before posting it.
 
+## Journal entries disappear after a restart
+
+Check available space and permissions for the journal directory. For each affected journal, KeenProxy reports `journal persistence paused` with the affected path once per outage in the live System journal. The panel warning does not survive a restart. It also goes to standard error, which the native OpenWrt service forwards to the system log.
+
+KeenProxy tries again on a new entry no sooner than one minute after each failed attempt. If rotation fails, it does not append beyond the file's size limit. Entries skipped during the outage or because they exceed the limit are kept only in the live journal's memory; they are not saved later.
+
 ## A saved connection link has a malformed query { #malformed-link-query }
 
 Earlier releases silently ignored query pairs that contain `;` or an invalid `%` escape, so a connection could run without its `sni`, `host`, `path`, or other settings. Current releases reject such links when you add them. A link that is already saved still loads, including one that uses a detour carrier, but KeenProxy never activates it:

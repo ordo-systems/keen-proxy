@@ -6,6 +6,7 @@ package journal
 import (
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
@@ -110,26 +111,28 @@ func (e *Entry) text() string {
 type Options struct {
 	Memory   int    // Maximum recent entries retained in memory.
 	File     string // JSONL path; empty keeps entries in memory only.
-	MaxBytes int64  // File size threshold for rotation.
+	MaxBytes int64  // Maximum bytes per persisted file.
 	// Dedup increments the last entry's Count for consecutive matching
 	// messages within DedupWindow instead of adding another entry.
 	Dedup bool
 }
 
 const dedupWindow = 10 * time.Minute
+const persistenceBackoff = time.Minute
 
 // Journal serializes record IDs, bounded history, disk writes, and nonblocking subscribers.
 type Journal struct {
 	opt        Options
 	generation string
+	system     *Journal // Memory-only sink for persistence warnings.
 
-	mu     sync.Mutex
-	ring   []Entry // Ascending ID order.
-	next   uint64
-	file   *os.File
-	size   int64
-	subs   map[chan Entry]struct{}
-	failed bool // Suppress repeated file-write errors after a failure.
+	mu      sync.Mutex
+	ring    []Entry // Ascending ID order.
+	next    uint64
+	file    *os.File
+	size    int64
+	subs    map[chan Entry]struct{}
+	retryAt time.Time // Nonzero while persistence is degraded.
 }
 
 // New creates a journal and restores persisted history when a file is configured.
@@ -182,56 +185,126 @@ func (j *Journal) Add(e Entry) Entry {
 		e.Time = time.Now()
 	}
 	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.opt.Dedup && len(j.ring) > 0 {
+	e, err := j.addLocked(e)
+	j.mu.Unlock()
+	if err != nil {
+		j.reportPersistenceFailure(err)
+	}
+	return e
+}
+
+func (j *Journal) addLocked(e Entry) (Entry, error) {
+	// A repeated message must still retry disk I/O once backoff expires.
+	if j.opt.Dedup && len(j.ring) > 0 && (j.retryAt.IsZero() || time.Now().Before(j.retryAt)) {
 		last := &j.ring[len(j.ring)-1]
 		if last.Level == e.Level && last.Source == e.Source && last.Message == e.Message && e.Time.Sub(last.Time) < dedupWindow {
 			last.Count = max(last.Count, 1) + 1
 			last.Time = e.Time
 			j.publishLocked(*last)
-			return *last
+			return *last, nil
 		}
 	}
+	e = j.recordLocked(e)
+	err := j.writeLocked(e)
+	j.publishLocked(e)
+	return e, err
+}
+
+func (j *Journal) recordLocked(e Entry) Entry {
 	e.ID = j.next
 	j.next++
 	j.pushLocked(e)
-	j.writeLocked(e)
-	j.publishLocked(e)
 	return e
 }
 
-// writeLocked appends JSONL and rotates at the size limit; the caller holds j.mu.
-// A write failure disables further persistence attempts for this journal.
-func (j *Journal) writeLocked(e Entry) {
-	if j.opt.File == "" || j.failed {
-		return
+// reportPersistenceFailure runs after releasing the failed journal's lock.
+// The System journal may be the affected journal; never persist its warning.
+func (j *Journal) reportPersistenceFailure(err error) {
+	msg := fmt.Sprintf("journal persistence paused for %q: %v", j.opt.File, err)
+	fmt.Fprintln(os.Stderr, "keenproxy:", msg)
+	if system := j.system; system != nil {
+		system.mu.Lock()
+		e := system.recordLocked(Entry{Time: time.Now(), Level: "WARN", Source: "keenproxy", Message: msg})
+		system.publishLocked(e)
+		system.mu.Unlock()
 	}
+}
+
+// writeLocked returns an error only when entering a persistence outage.
+// New entries that cannot fit on disk remain in memory.
+func (j *Journal) writeLocked(e Entry) error {
+	if j.opt.File == "" || (!j.retryAt.IsZero() && time.Now().Before(j.retryAt)) {
+		return nil
+	}
+	raw, err := json.Marshal(e)
+	if err != nil || int64(len(raw)) >= j.opt.MaxBytes {
+		return nil
+	}
+	if err := j.appendLocked(append(raw, '\n')); err != nil {
+		j.closeFileLocked()
+		first := j.retryAt.IsZero()
+		j.retryAt = time.Now().Add(persistenceBackoff)
+		if first {
+			return err
+		}
+		return nil
+	}
+	j.retryAt = time.Time{}
+	return nil
+}
+
+func (j *Journal) appendLocked(raw []byte) error {
 	if j.file == nil {
-		if err := os.MkdirAll(filepath.Dir(j.opt.File), 0o755); err != nil {
-			j.failed = true
-			return
+		if err := j.openLocked(); err != nil {
+			return err
 		}
-		f, err := os.OpenFile(j.opt.File, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	}
+	if j.size > j.opt.MaxBytes-int64(len(raw)) {
+		if err := j.closeFileLocked(); err != nil {
+			return err
+		}
+		if err := os.Rename(j.opt.File, j.opt.File+".1"); err != nil {
+			return err
+		}
+		f, err := os.OpenFile(j.opt.File, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
-			j.failed = true
-			return
+			return err
 		}
-		st, _ := f.Stat()
-		j.file, j.size = f, st.Size()
+		j.file, j.size = f, 0
 	}
-	raw, _ := json.Marshal(e)
-	raw = append(raw, '\n')
 	n, err := j.file.Write(raw)
-	if err != nil {
-		j.failed = true
-		return
-	}
 	j.size += int64(n)
-	if j.size >= j.opt.MaxBytes {
-		j.file.Close()
-		j.file = nil
-		os.Rename(j.opt.File, j.opt.File+".1")
+	return err
+}
+
+func (j *Journal) openLocked() error {
+	if err := os.MkdirAll(filepath.Dir(j.opt.File), 0o755); err != nil {
+		return err
 	}
+	f, err := os.OpenFile(j.opt.File, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	j.file = f
+	st, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	j.size = st.Size()
+	// A partial write can leave an unterminated line. Separate it from the
+	// next entry unless the current file already needs to be rotated.
+	if j.size > 0 && j.size < j.opt.MaxBytes {
+		var tail [1]byte
+		if _, err := f.ReadAt(tail[:], j.size-1); err != nil {
+			return err
+		}
+		if tail[0] != '\n' {
+			n, err := f.WriteString("\n")
+			j.size += int64(n)
+			return err
+		}
+	}
+	return nil
 }
 
 func (j *Journal) publishLocked(e Entry) {
@@ -369,10 +442,16 @@ func Format(kind Kind, e Entry) string {
 func (j *Journal) Close() {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.file != nil {
-		j.file.Close()
-		j.file = nil
+	j.closeFileLocked()
+}
+
+func (j *Journal) closeFileLocked() error {
+	if j.file == nil {
+		return nil
 	}
+	err := j.file.Close()
+	j.file = nil
+	return err
 }
 
 // Set contains the daemon's route, audit, and system journals.
@@ -386,9 +465,13 @@ func NewSet(dir string) Set {
 		}
 		return filepath.Join(dir, name+".jsonl")
 	}
-	return Set{
+	set := Set{
 		Routes: New(Options{Memory: 5000, File: file("routes"), MaxBytes: 4 << 20}),
 		Audit:  New(Options{Memory: 2000, File: file("audit"), MaxBytes: 1 << 20}),
 		System: New(Options{Memory: 3000, File: file("system"), MaxBytes: 2 << 20, Dedup: true}),
 	}
+	for _, j := range set {
+		j.system = set[System]
+	}
+	return set
 }

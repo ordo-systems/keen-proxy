@@ -253,15 +253,24 @@ func TestPanelSessionJournalStream(t *testing.T) {
 				r := httptest.NewRequestWithContext(ctx, http.MethodGet, routerOrigin+"/api/journal/system/stream", nil)
 				r.RemoteAddr = lan
 				r.AddCookie(cookie)
-				w := journalRecorder{httptest.NewRecorder()}
+				opened := make(chan bool, 1)
+				w := &journalRecorder{ResponseRecorder: httptest.NewRecorder()}
+				w.report = func() {
+					opened <- w.Code == http.StatusOK && strings.Contains(w.Body.String(), ": ok\n\n")
+				}
 				closed := make(chan struct{})
 				go func() {
 					defer close(closed)
 					h.ServeHTTP(w, r)
 				}()
 				synctest.Wait()
-				if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), ": ok\n\n") {
-					t.Fatalf("journal stream did not open: %d %s", w.Code, w.Body)
+				select {
+				case ok := <-opened:
+					if !ok {
+						t.Fatal("invalid journal stream response")
+					}
+				default:
+					t.Fatal("journal stream did not open")
 				}
 
 				if tc.expire {
@@ -285,6 +294,8 @@ func TestPanelSessionJournalStream(t *testing.T) {
 						t.Fatal("invalid session kept the stream open")
 					}
 				}
+				cancel()
+				<-closed
 				if delivered := strings.Contains(w.Body.String(), "new journal entry"); delivered != tc.trust {
 					t.Fatalf("journal delivery under the current authorization: %v", delivered)
 				}

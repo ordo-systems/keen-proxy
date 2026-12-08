@@ -276,8 +276,7 @@ func serveAPI(ctx context.Context, cfg model.API, d api.Daemon, updates *update.
 		MaxHeaderBytes:    32 << 10,
 		TLSConfig:         tlsConfig,
 	}
-	listen := panelListenConfig(log)
-	ln, err := listen.Listen(ctx, "tcp", srv.Addr)
+	ln, err := listenPanel(ctx, srv.Addr, log)
 	if err != nil {
 		return err
 	}

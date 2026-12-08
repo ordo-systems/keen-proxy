@@ -140,9 +140,24 @@ func TestJournalStreamPeerDisconnect(t *testing.T) {
 }
 
 // ResponseRecorder writes in memory and needs no transport deadlines.
-type journalRecorder struct{ *httptest.ResponseRecorder }
+type journalRecorder struct {
+	*httptest.ResponseRecorder
+	report func()
+}
 
-func (w journalRecorder) SetWriteDeadline(time.Time) error { return nil }
+func (*journalRecorder) SetWriteDeadline(time.Time) error { return nil }
+
+func (w *journalRecorder) Flush() {
+	w.ResponseRecorder.Flush()
+	w.reportResponse()
+}
+
+func (w *journalRecorder) reportResponse() {
+	if w.report != nil {
+		w.report()
+		w.report = nil
+	}
+}
 
 func TestJournalStreamCap(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -152,26 +167,44 @@ func TestJournalStreamCap(t *testing.T) {
 		defer cancel()
 		cancellable, cancelStream := context.WithCancel(ctx)
 		defer cancelStream()
-		start := func(ctx context.Context, kind string) journalRecorder {
+		type response struct {
+			code              int
+			contentType, body string
+		}
+		start := func(ctx context.Context, kind string) response {
 			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/journal/"+kind+"/stream", nil)
 			r.RemoteAddr = lan
 			r.Header.Set("Authorization", "Bearer secret")
-			w := journalRecorder{httptest.NewRecorder()}
-			go h.ServeHTTP(w, r)
+			w := &journalRecorder{ResponseRecorder: httptest.NewRecorder()}
+			reported := make(chan response, 1)
+			// Snapshot on the response goroutine; later heartbeats still own the recorder.
+			w.report = func() {
+				reported <- response{w.Code, w.Header().Get("Content-Type"), w.Body.String()}
+			}
+			go func() {
+				h.ServeHTTP(w, r)
+				w.reportResponse() // A rejected request completes without flushing.
+			}()
 			synctest.Wait()
-			return w
+			select {
+			case result := <-reported:
+				return result
+			default:
+				t.Fatal("request did not respond")
+				return response{}
+			}
 		}
-		checkOpen := func(w journalRecorder) {
+		checkOpen := func(w response) {
 			t.Helper()
-			if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), ": ok\n\n") {
-				t.Fatalf("stream did not open: %d %s", w.Code, w.Body)
+			if w.code != http.StatusOK || !strings.Contains(w.body, ": ok\n\n") {
+				t.Fatalf("stream did not open: %d %s", w.code, w.body)
 			}
 		}
 		checkFull := func() {
 			t.Helper()
 			w := start(ctx, "routes")
-			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Content-Type") == "text/event-stream" {
-				t.Fatalf("stream over cap: %d %s", w.Code, w.Body)
+			if w.code != http.StatusServiceUnavailable || w.contentType == "text/event-stream" {
+				t.Fatalf("stream over cap: %d %s", w.code, w.body)
 			}
 		}
 

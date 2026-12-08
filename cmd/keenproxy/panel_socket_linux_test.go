@@ -13,8 +13,7 @@ import (
 func TestPanelListenerTCPUserTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	cfg := panelListenConfig(slog.Default())
-	ln, err := cfg.Listen(ctx, "tcp", "127.0.0.1:0")
+	ln, err := listenPanel(ctx, "127.0.0.1:0", slog.Default())
 	if err != nil {
 		t.Fatal(err)
 	}

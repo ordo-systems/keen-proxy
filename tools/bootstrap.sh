@@ -678,14 +678,15 @@ finish() {
 # The installer lock lives on persistent storage, so a killed run or a power
 # loss can leave it behind. Each owner records its process and kernel boot so
 # a later run can tell such a lock from a live one. A lock without a complete
-# record belongs to an older installer or the daemon's configuration
-# migration and is never reclaimed.
+# record belongs to an older installer, the daemon's configuration migration,
+# or a run killed while recording its owner, and is never reclaimed.
 boot_id() { cat /proc/sys/kernel/random/boot_id 2>/dev/null || :; }
 # The installer runs in a subshell, so $$ would name its parent instead.
 installer_pid() { exec sh -c 'echo "$PPID"'; }
 
-stale_lock() {
-    [ -f "$1/owner" ] && [ ! -L "$1/owner" ] || return 1
+# Succeeds when an owner record names a previous boot or a process that no
+# longer exists. Incomplete or unreadable records never count as stale.
+stale_owner() {
     owner_pid=
     owner_boot=
     while read -r key value; do
@@ -693,7 +694,9 @@ stale_lock() {
             pid) owner_pid=$value ;;
             boot) owner_boot=$value ;;
         esac
-    done < "$1/owner"
+    done <<EOF
+$1
+EOF
     case "$owner_pid" in ''|*[!0-9]*) return 1 ;; esac
     current_boot=$(boot_id)
     if [ -n "$owner_boot" ] && [ -n "$current_boot" ] && [ "$owner_boot" != "$current_boot" ]; then
@@ -702,39 +705,40 @@ stale_lock() {
     ! kill -0 "$owner_pid" 2>/dev/null
 }
 
-# Move a stale lock aside before removing it, so two installers reclaiming
-# the same lock cannot both acquire the replacement.
+# Publish the record atomically: a partial record must not look stale.
+publish_lock_owner() {
+    printf 'pid %s\nboot %s\nsince %s\n' "$(installer_pid)" "$(boot_id)" "$(date +%s)" \
+        > "$lock/owner.new" && mv "$lock/owner.new" "$lock/owner"
+}
+
+# Take a stale lock over in place, so the lock path never disappears and the
+# daemon or an older installer cannot acquire it meanwhile. Renaming the
+# owner record is the claim: only one installer can move it, and the moved
+# record must still be the one judged stale. Otherwise another installer
+# already took the lock over, and its record goes back untouched.
 reclaim_stale_lock() {
-    stale_lock "$lock" || return 1
-    stale_owner=$(cat "$lock/owner") || return 1
-    aside=$(mktemp -d "$lock.stale.XXXXXX") || return 1
-    if ! mv "$lock" "$aside/lock" 2>/dev/null; then
-        rmdir "$aside" || :
+    [ -f "$lock/owner" ] && [ ! -L "$lock/owner" ] || return 1
+    stale=$(cat "$lock/owner") || return 1
+    stale_owner "$stale" || return 1
+    claim="$lock/owner.reclaim.$(installer_pid)"
+    mv "$lock/owner" "$claim" 2>/dev/null || return 1
+    if [ "$(cat "$claim")" != "$stale" ] || ! publish_lock_owner; then
+        mv "$claim" "$lock/owner" || :
         return 1
     fi
-    if [ "$(cat "$aside/lock/owner" 2>/dev/null)" != "$stale_owner" ]; then
-        # Another installer replaced the lock after the check; give it back.
-        mv "$aside/lock" "$lock" 2>/dev/null || :
-        rmdir "$aside" 2>/dev/null || :
-        return 1
-    fi
-    rm -rf "$aside"
-    printf 'KeenProxy: removed a stale installer lock left by process %s; files from the interrupted run may remain in %s\n' \
+    rm -f "$claim"
+    printf 'KeenProxy: reclaimed a stale installer lock left by process %s; files from the interrupted run may remain in %s\n' \
         "$owner_pid" "$staging" >&2
 }
 
 acquire_install_lock() {
-    if ! mkdir "$lock" 2>/dev/null; then
-        reclaim_stale_lock && mkdir "$lock" 2>/dev/null ||
-            fail 'another installer is active or an interrupted run left a lock'
-    fi
-    # Publish the record atomically: a partial record must not look stale.
-    if ! printf 'pid %s\nboot %s\n' "$(installer_pid)" "$(boot_id)" > "$lock/owner.new" ||
-        ! mv "$lock/owner.new" "$lock/owner"; then
+    if mkdir "$lock" 2>/dev/null; then
+        publish_lock_owner && return 0
         rm -f "$lock/owner.new" "$lock/owner" || :
         rmdir "$lock" || :
         fail 'could not record the installer lock owner'
     fi
+    reclaim_stale_lock || fail 'another installer is active or an interrupted run left a lock'
 }
 
 release_install_lock() {

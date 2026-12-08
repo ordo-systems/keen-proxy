@@ -45,6 +45,9 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+case "$url" in
+    */SHA256SUMS) [ -z "${BLOCK_FETCH:-}" ] || { touch "$BLOCK_FETCH"; exec sleep 30; } ;;
+esac
 printf '%s\\n' "$url" >> "$REQUESTS"
 case "$url" in
     */releases/latest) cat "$FIXTURES/latest"; exit ;;
@@ -209,43 +212,100 @@ class BootstrapTest(BootstrapFixture):
     def install_lock(self):
         return self.prefix / 'var/lock/keenproxy-install.lock'
 
-    def start_blocked_install(self):
-        """Start an installer that holds the lock until the test kills it."""
-        self.command('curl', '''
-for arg in "$@"; do
-    case "$arg" in
-        */SHA256SUMS) [ -z "${BLOCK_FETCH:-}" ] || { touch "$BLOCK_FETCH"; exec sleep 30; } ;;
-    esac
-done
-''' + (self.commands / 'curl').read_text().split('\n', 1)[1])
-        marker = self.root / 'fetch-blocked'
+    def start_install(self, mark, **env):
+        """Start an installer in its own session and wait until it reaches mark."""
         script = self.bootstrap_script.open('rb')
         self.addCleanup(script.close)
         process = subprocess.Popen(['sh', '-s', '--', '--version', 'v1.2.3'], stdin=script,
-                                   env=dict(self.env, BLOCK_FETCH=str(marker)),
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                   start_new_session=True)
+                                   env=dict(self.env, **env), stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.PIPE, text=True, start_new_session=True)
         self.addCleanup(lambda: process.poll() is not None or self.kill(process))
         for _ in range(200):
-            if marker.exists():
+            if mark.exists():
                 return process
             time.sleep(0.05)
-        self.fail('installer did not reach the blocked download')
+        self.fail(f'installer did not reach {mark.name}')
+
+    def start_blocked_install(self, name='blocked'):
+        """Start an installer that holds the lock until the test kills it."""
+        mark = self.root / f'{name}-fetch'
+        return self.start_install(mark, BLOCK_FETCH=str(mark))
+
+    def pause_command(self, name):
+        """Let a test stop an installer when it runs name with PAUSE_ARG first."""
+        self.command(name, f'''
+if [ -n "${{PAUSE_ARG:-}}" ] && [ "$1" = "$PAUSE_ARG" ]; then
+    touch "$PAUSE_MARK"
+    while [ ! -e "$PAUSE_MARK.go" ]; do sleep 0.05; done
+fi
+exec /bin/{name} "$@"''')
 
     def kill(self, process):
         os.killpg(process.pid, signal.SIGKILL)
         process.wait()
+        if process.stderr:
+            process.stderr.close()
 
     def test_lock_left_by_killed_installer_is_reclaimed(self):
         self.release('v1.2.3')
         self.kill(self.start_blocked_install())
         self.assertTrue(self.install_lock.is_dir())
+        [staged] = (self.prefix / 'tmp').glob('keenproxy-release.*')
+        (staged / 'recovery').write_text('previous release\n')
         result = self.install('--version', 'v1.2.3')
         self.assert_panel_access(result)
         self.assert_release('v1.2.3')
-        self.assertIn('removed a stale installer lock', result.stderr)
+        self.assertIn('reclaimed a stale installer lock', result.stderr)
         self.assertFalse(self.install_lock.exists())
         self.assertEqual(list(self.install_lock.parent.iterdir()), [])
+        # The interrupted run's staging may hold the only rollback copy.
+        self.assertEqual((staged / 'recovery').read_text(), 'previous release\n')
+
+    def assert_late_reclaimer_loses(self, command):
+        """Pause one reclaimer at command while another takes the stale lock over."""
+        self.release('v1.2.3')
+        self.pause_command(command)
+        self.kill(self.start_blocked_install('killed'))
+        stale = (self.install_lock / 'owner').read_text()
+        mark = self.root / 'reclaim-paused'
+        late = self.start_install(mark, PAUSE_ARG=str(self.install_lock / 'owner'),
+                                  PAUSE_MARK=str(mark))
+        live = self.start_blocked_install('live')
+        owner = (self.install_lock / 'owner').read_text()
+        self.assertNotEqual(owner, stale)
+        (self.root / 'reclaim-paused.go').touch()
+        _, stderr = late.communicate(timeout=20)
+        self.assertEqual(late.returncode, 1, stderr)
+        self.assertIn('another installer is active', stderr)
+        self.assertIsNone(live.poll())
+        self.assertEqual((self.install_lock / 'owner').read_text(), owner)
+        with self.assertRaises(FileExistsError):
+            self.install_lock.mkdir()  # the daemon's configuration migration lock
+        self.assertFalse(self.binary.exists())
+
+    def test_lock_reclaimer_paused_before_reading_owner_loses(self):
+        self.assert_late_reclaimer_loses('cat')
+
+    def test_lock_reclaimer_paused_before_claiming_owner_loses(self):
+        self.assert_late_reclaimer_loses('mv')
+
+    def test_lock_killed_while_recording_owner_waits_for_documented_cleanup(self):
+        self.release('v1.2.3')
+        self.pause_command('mv')
+        mark = self.root / 'publish-paused'
+        self.kill(self.start_install(mark, PAUSE_ARG=str(self.install_lock / 'owner.new'),
+                                     PAUSE_MARK=str(mark)))
+        leftovers = sorted(path.name for path in self.install_lock.iterdir())
+        self.assertEqual(leftovers, ['owner.new'])
+        result = self.install('--version', 'v1.2.3')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn('another installer is active', result.stderr)
+        self.assertEqual(sorted(path.name for path in self.install_lock.iterdir()), leftovers)
+        # Troubleshooting guide: remove the owner files, then the empty directory.
+        for path in self.install_lock.glob('owner*'):
+            path.unlink()
+        self.install_lock.rmdir()
+        self.assert_panel_access(self.install('--version', 'v1.2.3'))
 
     def test_lock_held_by_running_installer_blocks_concurrent_run(self):
         self.release('v1.2.3')

@@ -75,13 +75,14 @@ function validateDNSUpstreams(dns: Config['dns']) {
     if (!isResolverIP(address)) throw new Error(`dns.bootstrap[${host}]: invalid IP`)
   }
   if (route && !upstreams?.length) throw new Error('dns.upstreams: at least one server is required')
-  for (const raw of upstreams ?? []) {
+  for (const [index, raw] of upstreams?.entries() ?? []) {
     const bareIP = isResolverIP(raw)
     const endpoint = bareIP ? undefined : parseResolverURL(raw)
     const protocol = bareIP ? 'udp' : endpoint?.protocol
     if (!protocol) {
       throw new Error('dns.upstreams: expected a DNS server address')
     }
+    if (endpoint?.port === '0') throw new Error(`dns.upstreams[${index}]: port must be a number from 1 to 65535`)
     if (route === 'connection' && protocol === 'udp') throw new Error('dns: routing through a connection requires DoH or DoT')
     const host = endpoint?.host
     if (route && host && !isResolverIP(host) && !isResolverIP(bootstrap?.[host])) {
@@ -123,6 +124,39 @@ function validateIngress({ lan, dns, networks, clients }: Config) {
   return { primary, listen }
 }
 
+const wireGuardKey = /^[A-Za-z0-9+/]{43}=$/
+const ipv4Address = /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/
+
+function isPrefix(raw: string) {
+  const [addr, bits, extra] = raw.split('/')
+  if (extra !== undefined || !addr || !bits || !/^(?:0|[1-9]\d*)$/.test(bits)) return false
+  if (ipv4Address.test(addr)) return Number(bits) <= 32
+  if (!addr.includes(':') || addr.includes('%')) return false
+  try {
+    new URL(`http://[${addr}]/`)
+  } catch {
+    return false
+  }
+  return Number(bits) <= 128
+}
+
+// Mirrors model.WireGuardProblems for enabled connections; no peer is contacted.
+function wireGuardError({ id, type, disabled, wireguard: wg }: Connection): string | undefined {
+  if (type !== 'wireguard' || !wg || disabled) return undefined
+  const endpoint = /^(?:\[([^\]]*)\]|([^:[\]]*)):(\d+)$/.exec(wg.peer.endpoint)
+  const port = Number(endpoint?.[3])
+  if (!endpoint || !(endpoint[1] || endpoint[2]) || port < 1 || port > 65535) {
+    return `connection "${id}": peer.endpoint: expected a host and a port from 1 to 65535`
+  }
+  for (const [field, key] of [['private_key', wg.private_key], ['peer.public_key', wg.peer.public_key], ['peer.preshared_key', wg.peer.preshared_key]] as const) {
+    if (field === 'peer.preshared_key' && !key) continue
+    if (!wireGuardKey.test(key ?? '')) return `connection "${id}": ${field}: must be a 32-byte key in standard base64`
+  }
+  const index = wg.peer.allowed_ips?.findIndex(prefix => !isPrefix(prefix)) ?? -1
+  if (index >= 0) return `connection "${id}": peer.allowed_ips[${index}]: must be a CIDR prefix`
+  return undefined
+}
+
 // This small validation subset protects the demo state; the real daemon is authoritative.
 function validate(config: Config) {
   if (Boolean(config.api.tls_cert_file) !== Boolean(config.api.tls_key_file)) {
@@ -133,7 +167,7 @@ function validate(config: Config) {
   const ids = connections.map(c => c.id)
   if (new Set(ids).size !== ids.length || ids.some(id => !id)) throw new Error('Connection IDs must be non-empty and unique')
   for (const c of connections) {
-    const error = connectionDetourError(connections, c)
+    const error = connectionDetourError(connections, c) ?? wireGuardError(c)
     if (error) throw new Error(error)
   }
   const subIds = (config.subscriptions ?? []).map(s => s.id)

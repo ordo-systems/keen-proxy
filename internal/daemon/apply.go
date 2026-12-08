@@ -60,7 +60,7 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		return err
 	}
 	prepareSubscriptionChanges(d.cfg, cfg)
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.ValidateDraft(); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", "validate configuration"+from)
 		return err
 	}
@@ -158,7 +158,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		// or a second ARP scan.
 		d.neighbors = neighbors
 		if errors.Is(err, compile.ErrIngressRuleBudget) || errors.Is(err, compile.ErrOpenWrtScopeTopology) || errors.Is(err, compile.ErrSubscriptionProfile) ||
-			errors.As(err, new(*compile.LinkQueryError)) {
+			compile.RejectedSavedConnection(err) != nil {
 			d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
 			return err
 		}

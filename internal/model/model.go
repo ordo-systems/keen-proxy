@@ -3,6 +3,7 @@
 package model
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -1184,7 +1185,9 @@ func detourECHEnabled(value any) bool {
 	return false
 }
 
-// validateWireGuard checks tunnel addresses, endpoint syntax, and required key fields.
+// validateWireGuard checks tunnel addresses, endpoint syntax, and required key
+// fields. Saved configurations must keep loading with these rules; stricter
+// peer checks live in WireGuardProblems.
 func validateWireGuard(id string, wg *WireGuard, add func(string, ...any)) {
 	if wg.PrivateKey == "" {
 		add("connection %q: empty private_key", id)
@@ -1203,6 +1206,83 @@ func validateWireGuard(id string, wg *WireGuard, add func(string, ...any)) {
 	if wg.Peer.PublicKey == "" {
 		add("connection %q: empty peer.public_key", id)
 	}
+}
+
+// WireGuardProblems lists peer settings the engine cannot use: an endpoint
+// without a host or with a port outside 1–65535, keys that are not 32 bytes
+// in standard base64, and allowed IPs that are not CIDR prefixes. Earlier
+// releases saved such values, so Load accepts them; ValidateDraft and the
+// compiler reject them for enabled connections. Messages name the field and
+// constraint only, never the submitted key or address.
+func WireGuardProblems(wg *WireGuard) []string {
+	var problems []string
+	add := func(format string, a ...any) { problems = append(problems, fmt.Sprintf(format, a...)) }
+	if _, _, err := ParseHostPort(wg.Peer.Endpoint); err != nil {
+		add("peer.endpoint: %v", err)
+	}
+	for _, key := range []struct{ field, value string }{
+		{"private_key", wg.PrivateKey}, {"peer.public_key", wg.Peer.PublicKey}, {"peer.preshared_key", wg.Peer.PresharedKey},
+	} {
+		if key.value == "" && key.field == "peer.preshared_key" {
+			continue
+		}
+		if raw, err := base64.StdEncoding.DecodeString(key.value); err != nil || len(raw) != 32 {
+			add("%s: must be a 32-byte key in standard base64", key.field)
+		}
+	}
+	for i, a := range wg.Peer.AllowedIPs {
+		if _, err := netip.ParsePrefix(a); err != nil {
+			add("peer.allowed_ips[%d]: must be a CIDR prefix", i)
+		}
+	}
+	return problems
+}
+
+// ParseHostPort splits host:port and requires a non-empty host and a numeric
+// port in 1–65535. Errors do not repeat the input, which may be private.
+func ParseHostPort(s string) (string, uint16, error) {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		return "", 0, errors.New("expected host:port")
+	}
+	if host == "" {
+		return "", 0, errors.New("missing host")
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return "", 0, errors.New("port must be a number from 1 to 65535")
+	}
+	return host, uint16(n), nil
+}
+
+// ValidateDraft runs Validate and then rules added after configurations were
+// already saved: DNS upstream port 0 and WireGuardProblems on enabled
+// connections. Save and Apply use it so no new invalid value is accepted,
+// while Load keeps older files usable for recovery. Disabled connections are
+// never activated, so their saved values stay editable until switched on.
+func (c *Config) ValidateDraft() error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	var errs []string
+	for i, raw := range c.DNS.Upstreams {
+		if u, err := ParseUpstream(raw); err == nil && u.Port == 0 {
+			errs = append(errs, fmt.Sprintf("dns.upstreams[%d]: port must be a number from 1 to 65535", i))
+		}
+	}
+	for i := range c.Connections {
+		cn := &c.Connections[i]
+		if cn.Type != ConnWireGuard || cn.WireGuard == nil || cn.Disabled || c.FeedDisabled(cn.Subscription) {
+			continue
+		}
+		for _, problem := range WireGuardProblems(cn.WireGuard) {
+			errs = append(errs, fmt.Sprintf("connection %q: %s", cn.ID, problem))
+		}
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("invalid configuration:\n  %s", strings.Join(errs, "\n  "))
+	}
+	return nil
 }
 
 // Load reads, defaults, and validates a YAML configuration file.

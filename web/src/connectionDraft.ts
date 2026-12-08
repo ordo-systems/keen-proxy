@@ -629,7 +629,7 @@ export async function stageConnectionEdit(
   if (next.detour && next.detour !== previous?.detour && list.some((c) => c.id === next.detour && c.disabled)) {
     throw new Error(DETOUR_CARRIER)
   }
-  if (next.type === 'amneziawg' || (previous && boundRouterInterface(previous)) ||
+  if (next.type === 'amneziawg' || next.type === 'wireguard' || (previous && boundRouterInterface(previous)) ||
       next.detour || previous?.detour ||
       (from !== undefined && (config.geoip?.download_via === from || hasDetourDependents(list, from)))) {
     const snapshot = JSON.stringify(config)
@@ -725,11 +725,22 @@ const connectionErrors: Record<string, string> = {
   [DETOUR_WRAPPER]: 'dialog.errDetourWrapper',
 }
 
+// Server WireGuard errors name the field, never the submitted value.
+const wireGuardFieldErrors: [RegExp, string][] = [
+  [/\bpeer\.endpoint\b/, 'dialog.errWGEndpoint'],
+  [/\bpeer\.preshared_key\b/, 'dialog.errWGPresharedKey'],
+  [/\bpeer\.public_key\b/, 'dialog.errWGPublicKey'],
+  [/(?:^|[\s:])private_key\b/, 'dialog.errWGPrivateKey'],
+  [/\bpeer\.allowed_ips\b/, 'dialog.errWGAllowedIPs'],
+]
+
 // Map stable import failures to translation keys. Never echo parser text; it can contain secrets.
 export function connectionErrorKey(cause: unknown, fallback = 'ui.invalid'): string {
   const code = cause instanceof Error ? cause.message : ''
   if (code.startsWith('Unsupported WireGuard setting')) return 'ui.unsupportedWG'
   if (code.includes(': detour:')) return 'dialog.errDetourConfig'
   if (code.includes('geoip.download_via:')) return 'dialog.errGeoIPDownloadVia'
+  const wireGuard = wireGuardFieldErrors.find(([pattern]) => pattern.test(code))
+  if (wireGuard) return wireGuard[1]
   return connectionErrors[code] ?? fallback
 }

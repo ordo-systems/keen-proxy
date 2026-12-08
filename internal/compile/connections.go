@@ -4,9 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 
 	"github.com/ordo-systems/keen-proxy/internal/awg"
 	"github.com/ordo-systems/keen-proxy/internal/links"
@@ -27,6 +27,32 @@ func (e *LinkQueryError) Error() string {
 }
 
 func (e *LinkQueryError) Unwrap() error { return links.ErrMalformedQuery }
+
+// WireGuardError reports an enabled WireGuard connection with peer settings
+// the engine cannot use. Earlier releases saved such values, so the
+// configuration still loads, but the connection is never activated. Problems
+// name fields and constraints only, never keys or addresses.
+type WireGuardError struct {
+	Connection string
+	Problems   []string
+}
+
+func (e *WireGuardError) Error() string {
+	return fmt.Sprintf("connection %q: wireguard %s; correct the connection and apply", e.Connection, strings.Join(e.Problems, "; "))
+}
+
+// RejectedSavedConnection returns the safe error for a saved connection that
+// loads but must not activate until corrected, or nil. Startup treats it as
+// management-only, and Apply rejects it without a rollback.
+func RejectedSavedConnection(err error) error {
+	if linkQuery := (*LinkQueryError)(nil); errors.As(err, &linkQuery) {
+		return linkQuery
+	}
+	if wireGuard := (*WireGuardError)(nil); errors.As(err, &wireGuard) {
+		return wireGuard
+	}
+	return nil
+}
 
 // connOut collects protocol objects and runtime dependencies for all connections.
 type connOut struct {
@@ -161,8 +187,13 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 		}
 		switch cn.Type {
 		case model.ConnWireGuard:
-			ep := wireGuard(cn)
-			host, _, _ := net.SplitHostPort(cn.WireGuard.Peer.Endpoint)
+			if problems := model.WireGuardProblems(cn.WireGuard); len(problems) > 0 {
+				return out, &WireGuardError{Connection: cn.ID, Problems: problems}
+			}
+			ep, host, err := wireGuard(cn)
+			if err != nil {
+				return out, fmt.Errorf("connection %q: wireguard: %w", cn.ID, err)
+			}
 			addServer(cn, host, true)
 			addConnection(cn, ep, true)
 		case model.ConnAmneziaWG:
@@ -229,11 +260,14 @@ func subscriptionMember(cn *model.Connection) (obj, error) {
 	return nil, ErrSubscriptionProfile
 }
 
-// wireGuard translates a validated tunnel into a sing-box userspace endpoint.
-func wireGuard(cn *model.Connection) obj {
+// wireGuard translates a checked tunnel into a sing-box userspace endpoint
+// and returns the peer host. A bad endpoint is an error, never port 0.
+func wireGuard(cn *model.Connection) (obj, string, error) {
 	wg := cn.WireGuard
-	host, port, _ := net.SplitHostPort(wg.Peer.Endpoint)
-	p, _ := strconv.Atoi(port)
+	host, p, err := model.ParseHostPort(wg.Peer.Endpoint)
+	if err != nil {
+		return nil, "", fmt.Errorf("peer.endpoint: %w", err)
+	}
 	allowed := wg.Peer.AllowedIPs
 	if len(allowed) == 0 {
 		allowed = []string{"0.0.0.0/0", "::/0"}
@@ -249,5 +283,5 @@ func wireGuard(cn *model.Connection) obj {
 	if wg.MTU > 0 {
 		ep["mtu"] = wg.MTU
 	}
-	return ep
+	return ep, host, nil
 }

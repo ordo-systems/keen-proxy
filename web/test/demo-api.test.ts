@@ -544,8 +544,8 @@ test('demo support YAML removes protocol payloads and other sensitive fields wit
     { id: 'awg-fixture', name: 'AWG fixture', type: 'amneziawg', disabled: true, fallback: 'fi',
       amneziawg: '[Interface]\nPrivateKey = synthetic-awg-private\nHeaderProtectionKey = synthetic-awg-header\n[Peer]\nPresharedKey = synthetic-awg-peer\n' },
     { id: 'wg-fixture', name: 'WG fixture', type: 'wireguard', wireguard: {
-      private_key: 'synthetic-wg-private', address: ['192.0.2.2/32'],
-      peer: { endpoint: 'wg-fixture.example:51820', public_key: 'synthetic-wg-public', preshared_key: 'synthetic-wg-peer' },
+      private_key: 'ERERERERERERERERERERERERERERERERERERERERERE=', address: ['192.0.2.2/32'],
+      peer: { endpoint: 'wg-fixture.example:51820', public_key: 'IiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiIiI=', preshared_key: 'MzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzMzM=' },
     } },
     { id: 'link-fixture', name: 'Link fixture', type: 'link', link: 'trojan://synthetic-link-password@link-fixture.example:443' },
     { id: 'outbound-fixture', name: 'Outbound fixture', type: 'singbox',

@@ -49,6 +49,8 @@ The file picker accepts `.conf`, `.txt`, `.json`, and `.vpn` up to 2 MiB. For a 
 
 When importing a single-peer WireGuard `.conf` from a file or pasted text, a bare IPv4 address in `Address` gets `/32`, and a bare IPv6 address gets `/128`. Explicit prefixes and multiple interface addresses are preserved. The manual WireGuard form accepts the same bare addresses. KeenProxy checks `ListenPort` and `DNS` but does not apply them: the engine chooses the local port, and KeenProxy keeps its configured DNS. The peer's `Endpoint` port is unchanged.
 
+Saving or applying an enabled WireGuard connection fails if the peer endpoint has no host or its port is not a number from 1 to 65535. It also fails if `PrivateKey`, `PublicKey`, or `PresharedKey` is not a 32-byte key in standard base64, or if an `AllowedIPs` entry is not a CIDR prefix. The panel names the field. If such a peer was saved by an earlier release, see [Troubleshooting](troubleshooting.md#invalid-wireguard-peer).
+
 Changes enter the shared draft. Real credentials belong only in your local management session. In the browser demo, use synthetic values.
 
 Use the connection's **On**/**Off** switch to pause it without deleting its profile, credentials, or routing references. The switch changes the draft only; the running connection changes after **Apply**, and **Discard** restores the saved state. A disabled connection stays visible and editable, but its tunnel and availability checks do not run.
@@ -445,7 +447,7 @@ Open **Settings** with the gear icon. On narrow screens, choose a section from t
 
 ![DNS settings with upstream resolvers, DNS route, and the settings navigation](../assets/screenshots/en-settings.png)
 
-In **Settings → DNS**, choose **Primary DNS** and, optionally, a different **Secondary DNS**. Select a provider and protocol, or choose **Custom DNS server** and enter an IP address or a DoH (`https://`), DoT (`tls://`), or UDP (`udp://`) URL. The list identifies each provider option's filtering policy. KeenProxy tries the configured servers in priority order when a server does not respond. **Advanced settings** contains additional servers, bootstrap mappings, and the listening address. YAML can also use a single `dns.upstreams` entry.
+In **Settings → DNS**, choose **Primary DNS** and, optionally, a different **Secondary DNS**. Select a provider and protocol, or choose **Custom DNS server** and enter an IP address or a DoH (`https://`), DoT (`tls://`), or UDP (`udp://`) URL. An explicit port must be from 1 to 65535. The list identifies each provider option's filtering policy. KeenProxy tries the configured servers in priority order when a server does not respond. **Advanced settings** contains additional servers, bootstrap mappings, and the listening address. YAML can also use a single `dns.upstreams` entry.
 
 If you clear **Secondary DNS** while additional servers are configured, the first additional server moves into that slot. The other servers keep their priority order. To keep only the primary, remove all additional servers before clearing the secondary, then choose **Apply**.
 

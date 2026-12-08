@@ -10,6 +10,34 @@ keenproxy_binary="$keenproxy_root/usr/bin/keenproxy"
 keenproxy_state="$keenproxy_root/var/run/keenproxy"
 keenproxy_startup_state="$keenproxy_state/startup-state"
 
+keenproxy_lock_standalone() {
+    local lock="$keenproxy_state/action.lock" namespace=.keenproxy-action-v1 marker
+    if command -v flock >/dev/null 2>&1; then
+        set -- flock
+    elif busybox --list 2>/dev/null | grep -Fxq flock; then
+        set -- busybox flock
+    else
+        mkdir "$lock" 2>/dev/null || return 1
+        keenproxy_lock_owned=mkdir
+        return 0
+    fi
+
+    marker="$namespace/action.lock"
+    [ ! -L "$keenproxy_state/$namespace" ] &&
+        mkdir -p "$keenproxy_state/$namespace" || return 1
+    # Keep the flock inode stable; the symlink also excludes legacy mkdir.
+    exec 8< "$keenproxy_state/$namespace" || return 1
+    "$@" -n 8 || return 1
+    [ ! -L "$keenproxy_state/$marker" ] &&
+        mkdir -p "$keenproxy_state/$marker" || return 1
+    # Preserve trailing newlines in foreign symlink targets.
+    if [ "$(readlink -n "$lock" 2>/dev/null && printf ':')" != "$marker:" ]; then
+        ln -s "$marker" "$keenproxy_state/" 2>/dev/null || return 1
+    fi
+    rm -f "$keenproxy_state/$marker/owner" || return 1
+    keenproxy_lock_owned=flock
+}
+
 keenproxy_lock() {
     mkdir -p "$keenproxy_state" || return 1
     keenproxy_lock_owned=0
@@ -22,16 +50,18 @@ keenproxy_lock() {
             return 1
         }
     else
-        mkdir "$keenproxy_state/action.lock" 2>/dev/null || {
+        keenproxy_lock_standalone || {
             echo 'KeenProxy: service action already in progress' >&2
             return 1
         }
-        keenproxy_lock_owned=1
     fi
 }
 
 keenproxy_unlock() {
-    [ "${keenproxy_lock_owned:-0}" != 1 ] || rmdir "$keenproxy_state/action.lock"
+    case "${keenproxy_lock_owned:-0}" in
+        mkdir) rmdir "$keenproxy_state/action.lock" ;;
+        flock) rm -f "$keenproxy_state/action.lock"; exec 8<&- ;;
+    esac
     keenproxy_lock_owned=0
 }
 

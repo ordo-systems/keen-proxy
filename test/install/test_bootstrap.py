@@ -13,6 +13,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 ACCESS_URL = 'http://192.0.2.10:8086'
+ACTION_GATE = '.keenproxy-action-v1'
 
 class BootstrapFixture(unittest.TestCase):
     prefix_name = 'opt'
@@ -202,8 +203,9 @@ command() {
 if [ "$1" = --fixture-start ] && [ -n "${START_GATE:-}" ]; then
     touch "$START_READY"
     read -r proceed < "$START_GATE" || exit 1
-    # A daemon detached by an old controller must not inherit the installer lock.
+    # A daemon detached by an old controller must not inherit either lock.
     sleep 30 </dev/null >/dev/null 2>&1 &
+    printf '%s\\n' "$!" > "$START_READY.daemon"
 fi
 if [ "$1" = --fixture-start ]; then'''))
         self.write_checksums(candidate.parent)
@@ -220,7 +222,7 @@ if [ "$1" = --fixture-start ]; then'''))
 exec python3 -c '
 import os
 import sys
-if "LOCK_HOLDER_PID_FILE" in os.environ:
+if sys.argv[3] == "9" and "LOCK_HOLDER_PID_FILE" in os.environ:
     with open(os.environ["LOCK_HOLDER_PID_FILE"], "w") as out:
         print(os.getppid(), file=out)
 os.execv(sys.argv[1], sys.argv[1:])
@@ -270,13 +272,19 @@ os.execv(sys.argv[1], sys.argv[1:])
             # Kill just the transaction shell, not its waiting service wrapper.
             os.kill(int(ready.with_suffix('.pid').read_text()), signal.SIGKILL)
             self.assertNotEqual(proc.wait(timeout=5), 0)
+            fd = os.open(service_lock.parent / ACTION_GATE, os.O_RDONLY)
+            try:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(fd)
             blocked = self.install('--version', 'v1.2.3')
             self.assertNotEqual(blocked.returncode, 0)
             self.assertIn('installer lock is in use', blocked.stderr)
             self.assertEqual(self.requests.read_bytes(), requests)
 
         self.assertTrue(lock.is_symlink())
-        self.assertTrue(service_lock.is_symlink())
+        self.assertEqual(os.readlink(service_lock), f'{ACTION_GATE}/action.lock')
         (work,) = (self.prefix / staging).glob('keenproxy-release.*')
         backup = work / 'previous' / self.binary.relative_to(self.prefix)
         self.assertEqual(backup.read_bytes(), first.read_bytes())
@@ -285,28 +293,35 @@ os.execv(sys.argv[1], sys.argv[1:])
             self.command('curl', '''
 lock="$KEENPROXY_PREFIX/var/run/keenproxy/action.lock"
 [ ! -e "$lock" ] && [ ! -L "$lock" ] || exit 99
+flock -n 8 8< "${lock%/*}/.keenproxy-action-v1" || exit 98
 echo 'fixture network unreachable' >&2
 exit 6''')
-            offline = self.install(*args)
-            self.assertNotEqual(offline.returncode, 0)
-            self.assertIn('fixture network unreachable', offline.stderr)
-            # A service controller can run again even though the release
-            # could not be fetched. Its predecessor's backup is still intact.
-            service_lock.mkdir()
-            service_lock.rmdir()
-            self.assertFalse(lock.is_symlink())
-            self.assertEqual(backup.read_bytes(), first.read_bytes())
+            historical = work.resolve() / '.keenproxy-install-v1/action.lock'
+            historical.mkdir(parents=True)
+            for target in (None, historical):
+                with self.subTest(historical=target is not None):
+                    if target is not None:
+                        service_lock.symlink_to(target)
+                    offline = self.install(*args)
+                    self.assertNotEqual(offline.returncode, 0)
+                    self.assertIn('fixture network unreachable', offline.stderr)
+                    # The old controller can act even though fetching failed.
+                    service_lock.mkdir()
+                    service_lock.rmdir()
+                    self.assertFalse(lock.is_symlink())
+                    self.assertEqual(backup.read_bytes(), first.read_bytes())
             return
 
         with attempt('recover-a') as a, attempt('recover-b') as b:
             wait_until(lambda: any(ready.exists() and other.poll() is not None
                                    for (_, ready), (other, _) in ((a, b), (b, a))))
-            (winner, _), (loser, _) = (a, b) if a[1].exists() else (b, a)
+            (winner, ready), (loser, _) = (a, b) if a[1].exists() else (b, a)
             self.assertNotEqual(loser.returncode, 0)
             self.assertIn('installer lock is in use', loser.communicate()[1])
             os.write(gate_fd, b'continue\n')
             stdout, stderr = winner.communicate(timeout=5)
             self.assert_panel_access(subprocess.CompletedProcess(winner.args, winner.returncode, stdout, stderr))
+            os.kill(int(ready.with_suffix('.daemon').read_text()), 0)
             self.assert_panel_access(self.install(*args))  # The detached process is still alive.
 
         self.assertFalse(lock.exists())
@@ -368,6 +383,25 @@ class BootstrapTest(BootstrapFixture):
     def test_offline_retry_releases_interrupted_service_lock_and_keeps_backups(self):
         self.assert_interrupted_install_recovers('tmp', offline_retry=True)
 
+    def test_installer_leaves_live_service_lock_unchanged(self):
+        first = self.release('v1.2.3')
+        self.assert_panel_access(self.install())
+        self.release('v1.2.4')
+        lock = self.prefix / 'var/run/keenproxy/action.lock'
+        gate = lock.parent / ACTION_GATE
+        target = f'{ACTION_GATE}/action.lock'
+        fd = os.open(gate, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock.symlink_to(target)
+            result = self.install('--version', 'v1.2.4')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('service action already in progress', result.stderr)
+            self.assertEqual(os.readlink(lock), target)
+            self.assertEqual(self.binary.read_bytes(), first.read_bytes())
+        finally:
+            os.close(fd)
+
     def test_installer_respects_live_config_migration_then_recovers_its_lock(self):
         self.release('v1.2.3')
         lock = self.prefix / 'var/lock/keenproxy-install.lock'
@@ -398,17 +432,43 @@ class BootstrapTest(BootstrapFixture):
         self.assertEqual(os.readlink(lock), target)
         self.assertFalse(self.requests.exists())
 
-    def test_unrecognized_service_lock_with_nested_staging_path_is_preserved(self):
+    def test_unrecognized_service_lock_markers_are_preserved(self):
         self.release('v1.2.3')
         self.assert_panel_access(self.install())
         lock = self.prefix / 'var/run/keenproxy/action.lock'
-        target = (self.prefix / 'tmp').resolve() / 'keenproxy-release.abc/de/.keenproxy-install-v1/action.lock'
-        lock.symlink_to(target)
-        result = self.install('--uninstall')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('service action already in progress', result.stderr)
-        self.assertEqual(os.readlink(lock), str(target))
-        self.assert_release('v1.2.3')
+        nested = (self.prefix / 'tmp').resolve() / 'keenproxy-release.abc/de/.keenproxy-install-v1/action.lock'
+        for target in (str(nested), f'{ACTION_GATE}/action.lock\n'):
+            with self.subTest(target=target):
+                lock.symlink_to(target)
+                try:
+                    result = self.install('--uninstall')
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('service action already in progress', result.stderr)
+                    self.assertEqual(os.readlink(lock), target)
+                    self.assert_release('v1.2.3')
+                finally:
+                    lock.unlink()
+
+    def test_service_lock_rejects_linked_inner_directories(self):
+        state = self.prefix / 'var/run/keenproxy'
+        lock = state / 'action.lock'
+        foreign = self.root / 'foreign-lock'
+        foreign.mkdir()
+        for directory in (state / ACTION_GATE, state / ACTION_GATE / 'action.lock'):
+            with self.subTest(directory=directory):
+                directory.parent.mkdir(parents=True, exist_ok=True)
+                directory.symlink_to(foreign)
+                lock.symlink_to(f'{ACTION_GATE}/action.lock')
+                try:
+                    result = self.install('--uninstall')
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('service action already in progress', result.stderr)
+                    self.assertEqual(os.readlink(lock), f'{ACTION_GATE}/action.lock')
+                    self.assertEqual(os.readlink(directory), str(foreign))
+                    self.assertFalse(list(foreign.iterdir()))
+                finally:
+                    lock.unlink()
+                    directory.unlink()
 
     def test_panel_arguments_with_only_busybox_flock(self):
         self.release('v1.2.3')
@@ -518,6 +578,29 @@ exit 1
         self.assertEqual(list((self.prefix / 'tmp').glob('keenproxy-release.*')), [])
         self.assertFalse(self.binary.exists())
 
+    def test_uninstall_authenticates_with_historical_controller(self):
+        self.release('v1.2.3')
+        self.assert_panel_access(self.install())
+        shutil.copyfile(ROOT / 'test/install/fixtures/S99keenproxy-v0.9.1', self.service)
+        pidfile = self.prefix / 'var/run/keenproxy/pid'
+        pidfile.write_text('4242\n')
+        # Simulate the old daemon exiting after the status check but before
+        # stop, so the real historical script can exercise its token check.
+        self.command('readlink', '''
+case "$*" in
+    /proc/4242/exe)
+        seen="$KEENPROXY_PREFIX/seen-old-daemon"
+        [ ! -e "$seen" ] || exit 1
+        touch "$seen"
+        printf '%s\\n' "$KEENPROXY_PREFIX/bin/keenproxy" ;;
+    "-f $KEENPROXY_PREFIX/bin/keenproxy") printf '%s\\n' "$KEENPROXY_PREFIX/bin/keenproxy" ;;
+    *) exec /usr/bin/readlink "$@" ;;
+esac''')
+        result = self.install('--uninstall')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(pidfile.exists())
+        self.assertFalse(self.service.exists())
+
     def test_uninstall_stops_service_and_preserves_settings_without_network(self):
         self.release('v0.9.3')
         self.bootstrap_script = ROOT / 'test/install/fixtures/bootstrap-external-client.sh'
@@ -537,7 +620,8 @@ exit 1
         installer_target = '.keenproxy-install-v1/keenproxy-install.lock'
         action_target = str((self.prefix / 'tmp').resolve() / 'keenproxy-release.abcdef/.keenproxy-install-v1/action.lock')
         for path, target in ((lock, None), (lock, installer_target),
-                             (action_lock, None), (action_lock, action_target)):
+                             (action_lock, None), (action_lock, action_target),
+                             (action_lock, f'{ACTION_GATE}/action.lock')):
             with self.subTest(path=path, target=target):
                 if target is not None:
                     path.symlink_to(target)

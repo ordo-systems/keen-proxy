@@ -28,6 +28,12 @@ If the system journal says `keenproxy-install.lock is already held`, let any run
 
 An older version or an offline uninstall without `flock` can leave an empty lock directory with no record of its owner. The current bootstrap leaves it alone. From the LAN, wait for any active installer or service action to finish, stop KeenProxy, and check again that no installer is still running. Only for a known stale, empty legacy directory, run `rmdir /opt/var/lock/keenproxy-install.lock` on Entware or `rmdir /var/lock/keenproxy-install.lock` on native OpenWrt. If the command fails, do not force removal. Then retry the bootstrap or start KeenProxy if no reinstall is needed. Leave other lock files, staging files, and configuration alone.
 
+## Service action is still in progress { #service-action-lock }
+
+Wait for any active installer, update, rollback, or service command to finish. If a manual service command was killed, retry it. With `flock`, the current controller and bootstrap share a service lock; a new action can recover a recognized abandoned lock after the last process holding it exits. No reboot is needed. An interrupted update may leave mismatched release files: [rerun the current bootstrap](getting-started.md#updates-and-recovery) with the intended tag and variant instead of only restarting the service. Retrying preserves staged rollback files.
+
+If `flock` is missing, a manual service command uses a legacy directory lock and does not fetch packages or recover abandoned locks. The installer provisions `flock` on install and update. A marker from an older bootstrap can require a bootstrap retry rather than a service command.
+
 If service commands still report `service action already in progress`, inspect `/var/run/keenproxy/action.lock` with `ls -ld`. A legacy lock is a directory, not a symlink. An `owner` file, if present, names a staging directory; it is not proof that the installer has exited. Verify that no installer, including a detached panel update, or service action is still running. Only if you can identify the legacy lock as stale, keep the staged files, remove its `owner` file if that is the directory's sole entry and is a regular file, then run `rmdir /var/run/keenproxy/action.lock`. Leave unrecognized locks alone and do not force removal if `rmdir` fails.
 
 ## HTTP passes but the application fails

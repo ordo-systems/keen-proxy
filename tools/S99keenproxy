@@ -15,6 +15,34 @@ startup_state="$state/startup-state"
 startup_wait=90
 stop_wait=30
 
+lock_standalone() {
+    if command -v flock >/dev/null 2>&1; then
+        set -- flock
+    elif busybox --list 2>/dev/null | grep -Fxq flock; then
+        set -- busybox flock
+    else
+        mkdir "$lock" 2>/dev/null || return 1
+        trap 'rmdir "$lock"' EXIT
+        return 0
+    fi
+
+    action_namespace=.keenproxy-action-v1
+    action_marker="$action_namespace/action.lock"
+    [ ! -L "$state/$action_namespace" ] &&
+        mkdir -p "$state/$action_namespace" || return 1
+    # Keep the flock inode stable; the symlink also excludes legacy mkdir.
+    exec 8< "$state/$action_namespace" || return 1
+    "$@" -n 8 || return 1
+    [ ! -L "$state/$action_marker" ] &&
+        mkdir -p "$state/$action_marker" || return 1
+    # Preserve trailing newlines in foreign symlink targets.
+    if [ "$(readlink -n "$lock" 2>/dev/null && printf ':')" != "$action_marker:" ]; then
+        ln -s "$action_marker" "$state/" 2>/dev/null || return 1
+    fi
+    trap 'rm -f "$lock"; exec 8<&-' EXIT
+    rm -f "$state/$action_marker/owner"
+}
+
 owns_pid() {
     [ -f "$pidfile" ] || return 1
     read -r pid < "$pidfile" || return 1
@@ -72,13 +100,14 @@ start() {
         echo 'KeenProxy: could not raise the open-file limit to 8192; continuing startup' >&2
     fi
     # The daemon writes a bounded system journal beside its rule sets.
+    # Close fd 8 only for the detached daemon, not for the waiting action.
     (
         trap '' HUP
         export KEENPROXY_STARTUP_STATE_FILE="$startup_state"
         exec "$binary" -config "$prefix/etc/keenproxy/config.yaml" \
             -rule-sets "$prefix/var/lib/keenproxy/rule-sets" \
             -iptables "$prefix/sbin/iptables" -iptables-restore "$prefix/sbin/iptables-restore"
-    ) </dev/null >/dev/null 2>&1 &
+    ) </dev/null >/dev/null 2>&1 8<&- &
     child=$!
     if ! printf '%s\n' "$child" > "$pidfile"; then
         kill -TERM "$child" 2>/dev/null || :
@@ -134,8 +163,7 @@ case "${1:-}" in
             if [ -r "$lock/owner" ]; then read -r owner < "$lock/owner" || :; fi
             [ "$owner" = "$KEENPROXY_SERVICE_LOCK_TOKEN" ] || { echo 'KeenProxy: invalid installer lock' >&2; exit 1; }
         else
-            mkdir "$lock" 2>/dev/null || { echo 'KeenProxy: service action already in progress' >&2; exit 1; }
-            trap 'rmdir "$lock"' EXIT
+            lock_standalone || { echo 'KeenProxy: service action already in progress' >&2; exit 1; }
         fi
         trap 'exit 1' INT TERM
         case "$1" in

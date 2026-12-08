@@ -1,5 +1,9 @@
 """Native release transactions against an isolated OpenWrt filesystem."""
+import fcntl
+import os
+import select
 import shlex
+import shutil
 import subprocess
 import unittest
 
@@ -481,6 +485,9 @@ class ArchitectureTest(NativeFixture):
 class ProcdControllerTest(NativeFixture):
     def setUp(self):
         super().setUp()
+        self.env.pop('KEENPROXY_SERVICE_LOCK_TOKEN', None)
+        self.state = self.prefix / 'var/run/keenproxy'
+        self.lock = self.state / 'action.lock'
         self.executable(self.binary, '''
 [ "$*" = -startup-state-protocol ] || exit 1
 case "$FIXTURE_PROTOCOL" in
@@ -493,6 +500,124 @@ esac
         self.executable(self.prefix / 'usr/sbin/iptables',
                         '[ "$FIXTURE_RESIDUAL_JUMP" = yes ]')
         self.env['FIXTURE_RESIDUAL_JUMP'] = 'no'
+
+    def stop_command(self, body='service_stopped'):
+        return ['/bin/sh', '-c', 'action=stop\n. "$1"\n' + body,
+                'fixture', str(ROOT / 'tools/keenproxy.openwrt')]
+
+    def stop_action(self, **env):
+        return subprocess.run(self.stop_command(), env=dict(self.env, **env),
+                              text=True, capture_output=True, timeout=5)
+
+    def test_controller_reclaims_an_interrupted_stop(self):
+        body = 'printf "%s\\n" locked\nread -r proceed\nservice_stopped'
+        self.state.mkdir(parents=True)
+        startup = self.state / 'startup-state'
+        startup.write_text('active 42\n')
+        with subprocess.Popen(self.stop_command(body), env=self.env, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as proc:
+            try:
+                self.assertTrue(select.select([proc.stdout], [], [], 5)[0],
+                                'controller did not reach the stop callback')
+                self.assertEqual(proc.stdout.readline(), 'locked\n')
+                blocked = self.stop_action()
+                self.assertNotEqual(blocked.returncode, 0)
+                self.assertIn('service action already in progress', blocked.stderr)
+                self.assertTrue(startup.exists())
+                with self.assertRaises(FileExistsError):
+                    self.lock.mkdir()
+            finally:
+                proc.kill()
+                proc.wait(timeout=5)
+
+        self.assertTrue(self.lock.exists())
+        stopped = self.stop_action()
+        self.assertEqual(stopped.returncode, 0, stopped.stderr)
+        self.assertFalse(startup.exists())
+        self.assertFalse(os.path.lexists(self.lock))
+
+    def test_controller_excludes_manual_stops_but_allows_installer_delegation(self):
+        gate = self.state / '.keenproxy-action-v1'
+        marker = gate / 'action.lock'
+        marker.mkdir(parents=True)
+        owner = marker / 'owner'
+        owner.write_text('installer\nignored metadata\n')
+        self.lock.symlink_to(marker.relative_to(self.state))
+        fd = os.open(gate, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            blocked = self.stop_action()
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('service action already in progress', blocked.stderr)
+            delegated = self.stop_action(KEENPROXY_SERVICE_LOCK_TOKEN='installer')
+            self.assertEqual(delegated.returncode, 0, delegated.stderr)
+            self.assertEqual(owner.read_text(), 'installer\nignored metadata\n')
+            self.assertTrue(self.lock.is_symlink())
+        finally:
+            os.close(fd)
+
+        recovered = self.stop_action()
+        self.assertEqual(recovered.returncode, 0, recovered.stderr)
+        self.assertFalse(owner.exists())
+        self.assertFalse(os.path.lexists(self.lock))
+
+    def test_controller_preserves_unrecognized_markers(self):
+        self.lock.mkdir(parents=True)
+        owner = self.lock / 'owner'
+        owner.write_text('legacy installer\n')
+        result = self.stop_action()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(owner.read_text(), 'legacy installer\n')
+        owner.unlink()
+        self.lock.rmdir()
+
+        foreign = '.keenproxy-action-v1/action.lock\n'
+        self.lock.symlink_to(foreign)
+        result = self.stop_action()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(os.readlink(self.lock), foreign)
+
+    def test_controller_preserves_token_on_unrecognized_marker(self):
+        target = './.keenproxy-action-v1/action.lock'
+        marker = self.state / target
+        marker.mkdir(parents=True)
+        owner = marker / 'owner'
+        owner.write_text('installer\n')
+        self.lock.symlink_to(target)
+        result = self.stop_action()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('service action already in progress', result.stderr)
+        self.assertEqual(os.readlink(self.lock), target)
+        self.assertEqual(owner.read_text(), 'installer\n')
+
+    def test_controller_rejects_symlinked_lock_directories(self):
+        foreign = self.root / 'foreign'
+        foreign.mkdir()
+        owner = foreign / 'owner'
+        owner.write_text('leave intact\n')
+        gate = self.state / '.keenproxy-action-v1'
+        for directory in (gate, gate / 'action.lock'):
+            with self.subTest(directory=directory.name):
+                directory.parent.mkdir(parents=True, exist_ok=True)
+                directory.symlink_to(foreign)
+                result = self.stop_action()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(owner.read_text(), 'leave intact\n')
+                self.assertTrue(directory.is_symlink())
+                directory.unlink()
+
+    def test_controller_without_flock_uses_legacy_mkdir(self):
+        path = self.root / 'no-flock'
+        path.mkdir()
+        for name in ('grep', 'mkdir', 'pidof', 'rm', 'rmdir'):
+            (path / name).symlink_to(shutil.which(name, path=self.env['PATH']))
+        result = subprocess.run(self.stop_command('''
+test -d "$keenproxy_state/action.lock" &&
+    test ! -L "$keenproxy_state/action.lock" && service_stopped
+'''), env=dict(self.env, PATH=str(path)), text=True, capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(os.path.lexists(self.lock))
 
     def test_controller_startup_failure_cleans_up_without_recursive_rc_common(self):
         controller = ROOT / 'tools/keenproxy.openwrt'

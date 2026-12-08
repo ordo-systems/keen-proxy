@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net"
 	"net/netip"
 	"strconv"
 
@@ -161,8 +160,10 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 		}
 		switch cn.Type {
 		case model.ConnWireGuard:
-			ep := wireGuard(cn)
-			host, _, _ := net.SplitHostPort(cn.WireGuard.Peer.Endpoint)
+			ep, host, err := wireGuard(cn)
+			if err != nil {
+				return out, fmt.Errorf("connection %q: wireguard: %w", cn.ID, err)
+			}
 			addServer(cn, host, true)
 			addConnection(cn, ep, true)
 		case model.ConnAmneziaWG:
@@ -229,11 +230,14 @@ func subscriptionMember(cn *model.Connection) (obj, error) {
 	return nil, ErrSubscriptionProfile
 }
 
-// wireGuard translates a validated tunnel into a sing-box userspace endpoint.
-func wireGuard(cn *model.Connection) obj {
+// wireGuard translates a validated tunnel into a sing-box userspace endpoint
+// and returns the peer host. An endpoint that bypassed validation is an error.
+func wireGuard(cn *model.Connection) (obj, string, error) {
 	wg := cn.WireGuard
-	host, port, _ := net.SplitHostPort(wg.Peer.Endpoint)
-	p, _ := strconv.Atoi(port)
+	host, p, err := model.ParseHostPort(wg.Peer.Endpoint)
+	if err != nil {
+		return nil, "", fmt.Errorf("peer.endpoint: %w", err)
+	}
 	allowed := wg.Peer.AllowedIPs
 	if len(allowed) == 0 {
 		allowed = []string{"0.0.0.0/0", "::/0"}
@@ -249,5 +253,5 @@ func wireGuard(cn *model.Connection) obj {
 	if wg.MTU > 0 {
 		ep["mtu"] = wg.MTU
 	}
-	return ep
+	return ep, host, nil
 }

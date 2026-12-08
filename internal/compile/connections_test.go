@@ -172,3 +172,19 @@ func TestBadConnections(t *testing.T) {
 		}
 	}
 }
+
+// TestWireGuardEndpointErrorIsReported covers a configuration that skipped
+// model validation: a bad port must fail compilation instead of becoming 0.
+func TestWireGuardEndpointErrorIsReported(t *testing.T) {
+	for _, endpoint := range []string{"203.0.113.10:abc", "203.0.113.10:0", "203.0.113.10:99999", ":51820"} {
+		t.Run(endpoint, func(t *testing.T) {
+			c := &model.Config{Connections: []model.Connection{{ID: "wg", Type: model.ConnWireGuard, WireGuard: &model.WireGuard{
+				PrivateKey: zero32 + "=", Address: []string{"10.0.0.2/32"},
+				Peer: model.WGPeer{Endpoint: endpoint, PublicKey: zero32 + "="},
+			}}}}
+			if _, err := connections(c); err == nil || !strings.Contains(err.Error(), "peer.endpoint") {
+				t.Fatalf("connections() error = %v, want peer.endpoint error", err)
+			}
+		})
+	}
+}

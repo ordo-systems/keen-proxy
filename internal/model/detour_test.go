@@ -6,8 +6,8 @@ import (
 )
 
 const (
-	detourWGPrivateKey = "cHJpdmF0ZQ=="
-	detourWGPublicKey  = "cHVibGlj"
+	detourWGPrivateKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+	detourWGPublicKey  = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 )
 
 func detourWGConnection(id, endpoint, detour string) Connection {

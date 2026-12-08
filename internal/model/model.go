@@ -3,6 +3,7 @@
 package model
 
 import (
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
@@ -1184,11 +1185,10 @@ func detourECHEnabled(value any) bool {
 	return false
 }
 
-// validateWireGuard checks tunnel addresses, endpoint syntax, and required key fields.
+// validateWireGuard checks tunnel addresses, the peer endpoint, keys, and
+// allowed IPs, so the compiler never emits a tunnel the engine cannot start.
 func validateWireGuard(id string, wg *WireGuard, add func(string, ...any)) {
-	if wg.PrivateKey == "" {
-		add("connection %q: empty private_key", id)
-	}
+	validateWGKey(id, "private_key", wg.PrivateKey, true, add)
 	if len(wg.Address) == 0 {
 		add("connection %q: missing address", id)
 	}
@@ -1197,12 +1197,47 @@ func validateWireGuard(id string, wg *WireGuard, add func(string, ...any)) {
 			add("connection %q: address %q: %v", id, a, err)
 		}
 	}
-	if _, _, err := net.SplitHostPort(wg.Peer.Endpoint); err != nil {
+	if _, _, err := ParseHostPort(wg.Peer.Endpoint); err != nil {
 		add("connection %q: peer.endpoint: %v", id, err)
 	}
-	if wg.Peer.PublicKey == "" {
-		add("connection %q: empty peer.public_key", id)
+	validateWGKey(id, "peer.public_key", wg.Peer.PublicKey, true, add)
+	validateWGKey(id, "peer.preshared_key", wg.Peer.PresharedKey, false, add)
+	for _, a := range wg.Peer.AllowedIPs {
+		if _, err := netip.ParsePrefix(a); err != nil {
+			add("connection %q: peer.allowed_ips %q: %v", id, a, err)
+		}
 	}
+}
+
+// validateWGKey requires the engine's key encoding: 32 bytes in standard
+// padded base64. Optional keys are checked only when set.
+func validateWGKey(id, field, key string, required bool, add func(string, ...any)) {
+	if key == "" {
+		if required {
+			add("connection %q: empty %s", id, field)
+		}
+		return
+	}
+	if raw, err := base64.StdEncoding.DecodeString(key); err != nil || len(raw) != 32 {
+		add("connection %q: %s must be a 32-byte key in standard base64", id, field)
+	}
+}
+
+// ParseHostPort splits host:port and requires a non-empty host and a numeric
+// port in 1–65535. Validation and the compiler share it so they cannot disagree.
+func ParseHostPort(s string) (string, uint16, error) {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil {
+		return "", 0, err
+	}
+	if host == "" {
+		return "", 0, fmt.Errorf("missing host in %q", s)
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	if err != nil || n == 0 {
+		return "", 0, fmt.Errorf("port %q: expected a number in 1–65535", port)
+	}
+	return host, uint16(n), nil
 }
 
 // Load reads, defaults, and validates a YAML configuration file.

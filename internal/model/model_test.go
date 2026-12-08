@@ -19,11 +19,11 @@ connections:
     name: Finland
     type: wireguard
     wireguard:
-      private_key: cHJpdmF0ZQ==
+      private_key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
       address: ["10.13.13.2/32"]
       peer:
         endpoint: 203.0.113.10:42820
-        public_key: cHVibGlj
+        public_key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
 groups:
   - name: Foreign
     target: fi

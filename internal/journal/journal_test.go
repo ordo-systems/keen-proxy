@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -140,7 +142,8 @@ func TestPersistenceWritesWithUnreadableBackup(t *testing.T) {
 			opt := Options{File: filepath.Join(t.TempDir(), "routes.jsonl")}
 			backup := opt.File + ".1"
 			const backupData = `{"id":1,"message":"old entry"}` + "\n" + `{"id":20,"message":"last backup"}` + "\n"
-			if err := os.WriteFile(backup, []byte(backupData), 0o600); err != nil {
+			held := backup + ".held"
+			if err := os.WriteFile(held, []byte(backupData), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if tc.active != "" {
@@ -148,19 +151,24 @@ func TestPersistenceWritesWithUnreadableBackup(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			makeJournalFileUnreadable(t, backup)
+			if err := os.Symlink(backup, backup); err != nil {
+				t.Fatal(err)
+			}
 			j := New(opt)
 			defer j.Close()
 			first := j.Add(Entry{Message: "first new entry"})
 			second := j.Add(Entry{Message: "second new entry"})
-			if err := j.Visit(func(Entry) error { return nil }); !os.IsPermission(err) {
+			if err := j.Visit(func(Entry) error { return nil }); !errors.Is(err, syscall.ELOOP) {
 				t.Fatalf("export did not report the unreadable backup: %v", err)
 			}
 			if first.ID != tc.next || second.ID != first.ID+1 {
 				t.Fatalf("new IDs = %d, %d; want %d, %d", first.ID, second.ID, tc.next, tc.next+1)
 			}
 			j.Close()
-			if err := os.Chmod(backup, 0o600); err != nil {
+			if target, err := os.Readlink(backup); err != nil || target != backup {
+				t.Fatalf("unreadable backup changed without rotation: %q, %v", target, err)
+			}
+			if err := os.Rename(held, backup); err != nil {
 				t.Fatal(err)
 			}
 			if raw, err := os.ReadFile(backup); err != nil || string(raw) != backupData {
@@ -203,15 +211,21 @@ func TestPersistenceWritesWithUnreadableBackup(t *testing.T) {
 func TestPersistenceWaitsForUnreadableActiveFile(t *testing.T) {
 	opt := Options{File: filepath.Join(t.TempDir(), "routes.jsonl")}
 	const old = `{"id":25,"message":"last active"}` + "\n"
-	if err := os.WriteFile(opt.File, []byte(old), 0o600); err != nil {
+	held := opt.File + ".held"
+	if err := os.WriteFile(held, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	makeJournalFileUnreadable(t, opt.File)
+	if err := os.Symlink(opt.File, opt.File); err != nil {
+		t.Fatal(err)
+	}
 	synctest.Test(t, func(t *testing.T) {
 		j := New(opt)
 		defer j.Close()
 		live := j.Add(Entry{Message: "in memory during outage"})
-		if err := os.Chmod(opt.File, 0o600); err != nil {
+		if target, err := os.Readlink(opt.File); err != nil || target != opt.File {
+			t.Fatalf("unreadable active file changed before recovery: %q, %v", target, err)
+		}
+		if err := os.Rename(held, opt.File); err != nil {
 			t.Fatal(err)
 		}
 		if raw, err := os.ReadFile(opt.File); err != nil || string(raw) != old {
@@ -227,21 +241,6 @@ func TestPersistenceWaitsForUnreadableActiveFile(t *testing.T) {
 			t.Fatalf("active history is out of order after recovery: %+v", entries)
 		}
 	})
-}
-
-func makeJournalFileUnreadable(t *testing.T, path string) {
-	t.Helper()
-	if err := os.Chmod(path, 0o200); err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.Open(path)
-	if err == nil {
-		f.Close()
-		t.Skip("test process can read a write-only file")
-	}
-	if !os.IsPermission(err) {
-		t.Fatal(err)
-	}
 }
 
 func TestPersistenceKeepsOverlappingHistoryAfterFailedRescan(t *testing.T) {

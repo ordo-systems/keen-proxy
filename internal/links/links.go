@@ -5,6 +5,7 @@ package links
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -68,6 +69,21 @@ func server(u *url.URL) (string, int, error) {
 		return "", 0, fmt.Errorf("invalid port %q", u.Port())
 	}
 	return host, port, nil
+}
+
+// ErrMalformedQuery marks a link whose query cannot be parsed. Earlier
+// releases silently dropped such pairs, so saved configurations can still
+// contain these links; callers use it to keep them loadable but inactive.
+var ErrMalformedQuery = errors.New("invalid link query")
+
+// query parses a link query strictly. url.URL.Query drops pairs that contain
+// ';' or invalid escapes, which would turn a malformed link into a partial outbound.
+func query(u *url.URL) (url.Values, error) {
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrMalformedQuery, err)
+	}
+	return q, nil
 }
 
 func truthy(v string) bool {
@@ -264,7 +280,10 @@ func parseVLESS(link string) (Outbound, error) {
 	if id == "" {
 		return nil, fmt.Errorf("vless: missing UUID")
 	}
-	q := u.Query()
+	q, err := query(u)
+	if err != nil {
+		return nil, err
+	}
 	o := Outbound{"type": "vless", "server": host, "server_port": port, "uuid": id, "packet_encoding": "xudp"}
 	if flow := q.Get("flow"); flow != "" {
 		o["flow"] = flow
@@ -287,9 +306,13 @@ func parseTrojan(link string) (Outbound, error) {
 	if password == "" {
 		return nil, fmt.Errorf("trojan: missing password")
 	}
+	q, err := query(u)
+	if err != nil {
+		return nil, err
+	}
 	o := Outbound{"type": "trojan", "server": host, "server_port": port, "password": password}
 	// Trojan enables TLS by default.
-	return o, withTLSAndTransport(o, u.Query(), host, true)
+	return o, withTLSAndTransport(o, q, host, true)
 }
 
 // parseVMess accepts vmess://base64(JSON) in v2rayN format.
@@ -340,6 +363,17 @@ func parseVMess(link string) (Outbound, error) {
 	if str("type") == "http" {
 		q.Set("headerType", "http")
 	}
+	if strings.EqualFold(str("net"), "grpc") {
+		// v2rayN stores the gRPC service name in path. An explicit
+		// serviceName key wins even when empty.
+		sn := str("path")
+		if _, ok := v["serviceName"]; ok {
+			sn = str("serviceName")
+		}
+		if sn != "" {
+			q.Set("serviceName", sn)
+		}
+	}
 	if tls := str("tls"); tls == "tls" || tls == "reality" {
 		q.Set("security", tls)
 		if q.Get("sni") == "" && str("host") != "" {
@@ -360,7 +394,11 @@ func parseShadowsocks(link string) (Outbound, error) {
 	if i := strings.IndexByte(body, '?'); i >= 0 {
 		body, query = body[:i], body[i+1:]
 	}
-	if q, _ := url.ParseQuery(query); q.Get("plugin") != "" {
+	q, err := url.ParseQuery(query)
+	if err != nil {
+		return nil, fmt.Errorf("ss: %w: %w", ErrMalformedQuery, err)
+	}
+	if q.Get("plugin") != "" {
 		return nil, fmt.Errorf("ss: plugins (%s) are not supported in links; use type: singbox", q.Get("plugin"))
 	}
 	var userinfo, hostport string
@@ -432,7 +470,10 @@ func parseHysteria2(link string) (Outbound, error) {
 	if host == "" {
 		return nil, fmt.Errorf("hysteria2: missing server address")
 	}
-	q := u.Query()
+	q, err := query(u)
+	if err != nil {
+		return nil, err
+	}
 	o := Outbound{"type": "hysteria2", "server": host}
 	ports := u.Port()
 	if hop != "" {
@@ -483,7 +524,10 @@ func parseTUIC(link string) (Outbound, error) {
 	if err != nil {
 		return nil, err
 	}
-	q := u.Query()
+	q, err := query(u)
+	if err != nil {
+		return nil, err
+	}
 	id := u.User.Username()
 	pw, _ := u.User.Password()
 	if id == "" {
@@ -517,8 +561,12 @@ func parseAnyTLS(link string) (Outbound, error) {
 	if err != nil {
 		return nil, err
 	}
+	q, err := query(u)
+	if err != nil {
+		return nil, err
+	}
 	o := Outbound{"type": "anytls", "server": host, "server_port": port, "password": u.User.Username()}
-	t, err := tlsOptions(u.Query(), host, true)
+	t, err := tlsOptions(q, host, true)
 	if err != nil {
 		return nil, err
 	}

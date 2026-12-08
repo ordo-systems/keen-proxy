@@ -1,2 +1,6 @@
 # Historical OpenWrt smoke fixture: a synthetic token used only on container loopback.
 4bd4fb75fc2b8fbd2f2b9a5f10e3ef290d25929c:test/openwrt/smoke.sh:curl-auth-header:33
+# Synthetic WireGuard test keys from a superseded PR commit; the tests now generate low-entropy keys.
+4580a2cfb073266d261c9ad664d09302f7c89864:internal/daemon/link_query_test.go:generic-api-key:25
+4580a2cfb073266d261c9ad664d09302f7c89864:internal/model/link_query_test.go:generic-api-key:11
+4580a2cfb073266d261c9ad664d09302f7c89864:internal/compile/link_query_test.go:generic-api-key:19

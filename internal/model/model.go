@@ -930,7 +930,11 @@ func validateConnection(cn *Connection, detourTarget, routerCarrier bool, add fu
 	case ConnLink:
 		if cn.Link == "" {
 			add("%s: missing link", where)
-		} else if parsed, err := links.Parse(cn.Link); err != nil {
+		} else if parsed, err := links.Parse(cn.Link); errors.Is(err, links.ErrMalformedQuery) {
+			// Earlier releases dropped malformed query pairs, so a saved link
+			// can still contain them. Keep it loadable so the panel can correct
+			// it; compilation refuses to activate it.
+		} else if err != nil {
 			add("%s: link: %v", where, err)
 		} else {
 			outbound = parsed
@@ -999,6 +1003,12 @@ func validateDetourSource(cn *Connection, outbound map[string]any, awgEndpoint m
 			add("%s: detour: AmneziaWG ListenPort must be zero for a detoured tunnel", where)
 		}
 	case ConnLink, ConnSingBox:
+		if cn.Type == ConnLink && outbound == nil {
+			// The link parser already reported the failure, or the link is a
+			// saved one with a malformed query that compilation refuses to
+			// activate. Detour fields are checked again once it is corrected.
+			return
+		}
 		if routerCarrier {
 			switch outbound["type"] {
 			case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks", "trusttunnel":

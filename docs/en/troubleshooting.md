@@ -40,6 +40,23 @@ The Entware service waits about 90 seconds for startup readiness. A web port tha
 
 Look for `startup phase started` and `startup phase finished` in the System journal. A completed phase records `elapsed_ms`; a start with no matching finish identifies where startup was interrupted. The `keenProxy started` message records `startup_elapsed_ms` for the daemon startup. If the panel is unavailable, inspect `/opt/var/lib/keenproxy/journal/system.jsonl` locally. Share only the relevant log excerpt and remove secrets before posting it.
 
+## A saved connection link has a malformed query { #malformed-link-query }
+
+Earlier releases silently ignored query pairs that contain `;` or an invalid `%` escape, so a connection could run without its `sni`, `host`, `path`, or other settings. Current releases reject such links when you add them. A link that is already saved still loads, including one that uses a detour carrier, but KeenProxy never activates it:
+
+- If the connection is enabled, KeenProxy starts in `management-only` mode without interception and reports `connection "<id>": link has a malformed query; correct the link and apply`.
+- A disabled connection does not block startup, but it cannot be enabled until the link is corrected.
+- A subscription member with such a link blocks activation like other unsupported subscription profiles, with `unsupported or unsafe subscription proxy profile`. Refresh or disable the subscription and choose **Apply**.
+
+To correct the links in the panel:
+
+1. Use the switch to turn off every affected connection. Do not choose **Apply** yet. Before saving a connection that uses a detour, the panel checks the whole draft, so another enabled malformed link would block the save.
+2. Open each affected connection, replace the link with a correctly encoded copy from your provider (a `;` inside a value is written as `%3B`), and save it.
+3. Turn the connections you switched off back on.
+4. Choose **Apply** once. If KeenProxy started in `management-only` mode, interception stays inactive until this Apply succeeds.
+
+If the panel still refuses to save a corrected connection, for example because another saved link contains a space, correct all affected links in a full YAML backup instead. Open **Settings → YAML configuration**, choose **Download full YAML**, and fix every affected link in a private copy of the file. Then use **Import file**, **Validate import**, **Load into draft**, review the draft, and choose **Apply** once. See [Back up and restore settings](user-guide.md#yaml-backups).
+
 ## Why does the watchdog restore interception rules?
 
 Older Keenetic Entware builds (such as `iptables 1.4.21-6`) can accept `-w` in `iptables` but reject it in `iptables-restore`. KeenProxy retries once without `-w` only for the known glibc (`invalid option -- 'w'`) or musl (`unrecognized option: w`) diagnostic. It keeps `--noflush` to preserve unrelated firewall rules. Other restore errors are reported as-is. This does not bypass missing Netfilter or TPROXY support.

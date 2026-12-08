@@ -376,6 +376,8 @@ func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, re
 		return reject(err, compile.ErrOpenWrtScopeTopology.Error())
 	case errors.Is(err, compile.ErrSubscriptionProfile):
 		return reject(err, compile.ErrSubscriptionProfile.Error())
+	case errors.As(err, new(*compile.LinkQueryError)):
+		return reject(err, err.Error())
 	default:
 		return reject(err, "compile configuration: rejected routing or connection settings")
 	}

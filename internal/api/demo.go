@@ -56,6 +56,9 @@ func (d *Demo) Apply(ctx context.Context, cfg *model.Config) error {
 		d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Target: "config", Result: "error", Details: err.Error()})
 		return err
 	}
+	if err := daemon.ValidateDNSRouterVPN(cfg, demoDNSVPN); err != nil {
+		return err
+	}
 	d.mu.Lock()
 	if err := daemon.CheckPanelAccess(ctx, d.cfg, cfg); err != nil {
 		d.mu.Unlock()

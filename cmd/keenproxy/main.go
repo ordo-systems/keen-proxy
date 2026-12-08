@@ -351,6 +351,9 @@ func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, re
 	if err != nil {
 		return reject(err, "load configuration: "+configstore.DiagnosticReason(err))
 	}
+	if err := daemon.ValidateDNSRouterVPN(cfg, nil); err != nil {
+		return reject(err, "validate outbound VPN interface for DNS failed")
+	}
 	topology, err := readTopology(cfg)
 	if err != nil {
 		const stage = "read protected IPv4 destinations"

@@ -3,7 +3,7 @@ import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
 import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit } from '../activation.ts'
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
-import { dnsTunnelError, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
+import { dnsTunnelError, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
 import { isGeoDownloadConnection } from '../geoip.ts'
 import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../groups.ts'
 import { isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
@@ -25,6 +25,11 @@ export const catalog: Catalog = {
     { id: 'runetfreedom-services', name: 'runetfreedom: service networks', kind: 'category', categories: ['CLOUDFLARE', 'CLOUDFRONT', 'DDOS-GUARD', 'FACEBOOK', 'FASTLY', 'GOOGLE', 'NETFLIX', 'TELEGRAM', 'TWITTER', 'YANDEX'], homepage: 'https://github.com/runetfreedom/russia-blocked-geoip', license: 'GPL-3.0 repository', updates: '6h', enabled: false, origin: 'GitHub latest release runetfreedom/russia-blocked-geoip · Country-asn.mmdb' },
   ],
 }
+
+// Synthetic verified outbound-VPN interface published by the demo /api/interfaces.
+// The Home WireGuard nwg0 is a VPN server, not an outbound VPN, and is excluded.
+export const demoDNSVPNDevices: Readonly<Record<string, true>> = { wg0: true }
+const demoDNSVPNInterfaces = Object.keys(demoDNSVPNDevices).map(name => ({ name, up: false, dns_vpn: true }))
 
 // Synthetic country answers shared by every demo database (documentation and well-known ranges).
 const demoGeo: [string, number, string][] = [['77.88.0.0', 16, 'RU'], ['8.8.8.0', 24, 'US'], ['1.1.1.0', 24, 'AU'], ['185.199.108.0', 22, 'NL']]
@@ -217,7 +222,8 @@ function validate(config: Config) {
   }
   const { route, connection, failure } = config.dns
   if (route === 'connection') {
-    const error = dnsTunnelError(config.connections ?? [], connection ?? '', failure, config.subscriptions ?? [])
+    const error = dnsTunnelError(config.connections ?? [], connection ?? '', failure, config.subscriptions ?? [],
+      dnsVPNInterfaces(demoDNSVPNInterfaces, config.lan))
     if (error) throw new Error(error)
   }
   validateDNSUpstreams(config.dns)

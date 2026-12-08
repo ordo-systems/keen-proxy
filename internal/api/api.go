@@ -362,6 +362,9 @@ func (s *Server) validateConfig(w http.ResponseWriter, r *http.Request) {
 		err = cfg.ValidateDraft()
 	}
 	if err == nil {
+		err = s.validateDNSRouterVPN(cfg)
+	}
+	if err == nil {
 		err = validateEngineProfiles(r.Context(), cfg)
 	}
 	if err != nil {

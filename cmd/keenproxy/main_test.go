@@ -212,3 +212,24 @@ func TestDryRunReportsProtectedPrefixReadFailure(t *testing.T) {
 		t.Fatalf("dry-run did not reject unavailable scope: %v", err)
 	}
 }
+
+func TestDryRunRejectsUnverifiedRouterVPNForDNS(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	cfg := &model.Config{Connections: []model.Connection{{
+		ID: "local", Name: "Local", Type: model.ConnSingBox,
+		Outbound: map[string]any{"type": "direct", "bind_interface": "lo"},
+	}}}
+	cfg.Defaults()
+	cfg.DNS.Route, cfg.DNS.Connection = "connection", "local"
+	cfg.DNS.Upstreams = []string{"tls://192.0.2.53"}
+	if err := configstore.Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	_, err := dryRunOutput(path, "", dir, true, func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "not a verified outbound VPN") {
+		t.Fatalf("dry-run accepted a non-VPN DNS interface: %v", err)
+	}
+}

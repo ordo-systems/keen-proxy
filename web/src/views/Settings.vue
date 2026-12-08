@@ -178,7 +178,7 @@ const themeOptions = computed(() => [
     </select>
     <div class="settings-panel">
       <section v-if="visited.has('dns')" v-show="section === 'dns'">
-        <DNSSettings />
+        <DNSSettings :active="section === 'dns'" />
       </section>
       <section v-if="visited.has('network')" v-show="section === 'network'">
         <div class="settings-fields">

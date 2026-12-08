@@ -20,7 +20,9 @@ import (
 )
 
 func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
+	var upstreamQueries atomic.Int32
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamQueries.Add(1)
 		raw, _ := io.ReadAll(r.Body)
 		q := new(dns.Msg)
 		if q.Unpack(raw) != nil {
@@ -111,6 +113,26 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 		t.Fatalf("new DNS frontend did not use its subscription selector: %v, proxy connects=%d", r, connects.Load())
 	}
 	subResolver.CloseIdle()
+	// With the pool warm, replacing the engine must not reuse the previous
+	// TLS socket or send the new query through an unchecked named direct.
+	pooled := new(dns.Msg).SetQuestion("warm.example.", dns.TypeA)
+	if r, _ := resolver.ResolveRaw(t.Context(), pooled); r.Rcode != dns.RcodeSuccess || connects.Load() != 2 {
+		t.Fatalf("the DoH pool did not reuse the original proxy connection: %v, proxy connects=%d", r, connects.Load())
+	}
+	staleQuery := d.snapshotDNSQuery(t.Context())
+	priorQueries := upstreamQueries.Load()
+	if _, err := d.eng.Apply([]byte(`{"outbounds":[{"type":"direct","tag":"vpn"}]}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, ctx := range []context.Context{staleQuery, t.Context()} {
+		fresh := new(dns.Msg).SetQuestion("new-generation.example.", dns.TypeA)
+		if r, _ := resolver.ResolveRaw(ctx, fresh); r.Rcode != dns.RcodeServerFailure || upstreamQueries.Load() != priorQueries {
+			t.Fatalf("retired or unchecked outbound carried a new DoH query: %v", r)
+		}
+	}
+	if _, err := d.eng.Apply(raw); err != nil {
+		t.Fatal(err)
+	}
 	// With the same bootstrap destination reachable directly, a dead proxy still
 	// must cause strict failure, proving it cannot silently dial the destination.
 	ln.Close()

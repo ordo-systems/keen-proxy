@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -138,6 +139,53 @@ func TestUnavailableTopologyDetachesResidualStartupJumps(t *testing.T) {
 	d.mu.Unlock()
 	if err != nil || blocked == nil || !runner.missing || runner.applyCalls != 0 || d.Status(t.Context()).Firewall {
 		t.Fatalf("startup with unreadable topology did not detach residual rules and park interception: blocked=%t err=%v", blocked != nil, err)
+	}
+}
+
+func TestSavedRouterDNSDistinguishesWrongDeviceFromMissingTunnel(t *testing.T) {
+	holdMemoryLimit(t)
+	links, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loopback string
+	for _, link := range links {
+		if link.Flags&net.FlagLoopback != 0 {
+			loopback = link.Name
+			break
+		}
+	}
+	if loopback == "" {
+		t.Fatal("test requires a loopback interface")
+	}
+	for _, tc := range []struct {
+		device string
+		block  bool
+	}{{loopback, true}, {"kp-no-wg-test", false}} {
+		t.Run(tc.device, func(t *testing.T) {
+			cfg := quietConfig(t)
+			cfg.Connections = []model.Connection{{
+				ID: "router-vpn", Name: "Router VPN", Type: model.ConnSingBox,
+				Outbound: map[string]any{"type": "direct", "bind_interface": tc.device},
+			}}
+			cfg.DNS.Route, cfg.DNS.Connection = "connection", "router-vpn"
+			cfg.DNS.Upstreams = []string{"https://192.0.2.53/dns-query"}
+			runner := &watchdogRunner{}
+			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+			t.Cleanup(d.shutdown)
+			d.mu.Lock()
+			blocked, err := d.startLocked(t.Context(), d.applyLocked)
+			d.mu.Unlock()
+			if err != nil || (blocked != nil) != tc.block || d.Status(t.Context()).Firewall == tc.block {
+				t.Fatalf("unexpected startup: rejected=%t, want %t; err=%v", blocked != nil, tc.block, err)
+			}
+			if tc.block {
+				err := d.RetrySavedTProxy(t.Context())
+				if err == nil || !strings.Contains(err.Error(), "not a verified outbound VPN") || d.Status(t.Context()).Firewall {
+					t.Fatalf("recovery activated a known non-VPN interface: %v", err)
+				}
+			}
+		})
 	}
 }
 

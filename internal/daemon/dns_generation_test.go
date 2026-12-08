@@ -73,7 +73,7 @@ func TestScopedDNSDialPinsGenerationAcrossTCPFallback(t *testing.T) {
 	dial := d.scopedDNSDial(tag, func(ctx context.Context) engine.Generation {
 		generation, _ := ctx.Value(generationKey{}).(engine.Generation)
 		return generation
-	})
+	}, nil)
 	tcpDials := 0
 	resolver := dnsfront.New(dnsfront.Config{
 		Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: "127.0.0.1", Port: uint16(pc.LocalAddr().(*net.UDPAddr).Port)}},

@@ -346,6 +346,9 @@ export interface RouterInterface {
   kind?: string
   role?: 'lan' | 'wan' | 'vpn-candidate' | 'vpn-server'
   ipv4_subnets?: string[]
+  // The daemon verified this device as a router-managed outbound VPN that can
+  // carry DNS. Absent or false means unverified and ineligible.
+  dns_vpn?: boolean
 }
 
 // Display metadata returned by the server-side connection-link parser.

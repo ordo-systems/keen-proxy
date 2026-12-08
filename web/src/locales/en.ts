@@ -1110,6 +1110,7 @@ const en: Messages = {
     dnsTokenHint: 'The token is used only for this check and is not saved.',
     dnsTokenRejected: 'The token was not accepted.',
     dnsTokenCheckFailed: 'The DNS check failed. The draft was not applied.',
+    dnsConnectionInvalid: 'Choose a DNS connection compatible with the failure policy and the router interfaces.',
     intro: 'DNS, interception method, router network and panel access. Changes take effect after “Apply”.',
     upstreams: 'Servers in priority order',
     upstreamsHint: 'Supported: https:// (DoH), tls:// (DoT), udp:// and a plain IP. If a server does not respond, keenProxy switches to the next one for 30 seconds.',

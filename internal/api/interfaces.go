@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -28,6 +29,7 @@ type routerInterface struct {
 	Kind        string   `json:"kind,omitempty"`         // positively identified link type
 	Role        string   `json:"role,omitempty"`         // lan, wan, vpn-candidate or vpn-server
 	IPv4Subnets []string `json:"ipv4_subnets,omitempty"` // canonical directly assigned prefixes
+	DNSVPN      bool     `json:"dns_vpn,omitempty"`
 }
 
 func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
@@ -38,7 +40,7 @@ func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 			{Name: "br-guest", Label: "Guest", Up: true, Kind: "bridge", Role: "lan", IPv4Subnets: []string{"192.168.50.0/24"}},
 			{Name: "eth3", Label: "Internet", Up: true, Kind: "ether", Role: "wan", IPv4Subnets: []string{"198.51.100.0/24"}},
 			{Name: "nwg0", Label: "Home WireGuard", Up: true, Kind: "wireguard", Role: "vpn-server", IPv4Subnets: []string{"10.20.0.0/24"}},
-			{Name: "wg0", Kind: "wireguard", Role: "vpn-candidate"},
+			{Name: "wg0", Kind: "wireguard", Role: "vpn-candidate", DNSVPN: true},
 		})
 		return
 	}
@@ -52,7 +54,22 @@ func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 		lan = cfg.LAN
 	}
 	topology := readInterfaceTopology()
-	writeJSON(w, http.StatusOK, interfaceInventory(links, topology, readNDMInterfaces(r.Context()), lan, (*net.Interface).Addrs))
+	rows := interfaceInventory(links, topology, readNDMInterfaces(r.Context()), lan, (*net.Interface).Addrs)
+	for i := range rows {
+		if row := &rows[i]; row.Kind == "wireguard" && row.Name != lan.Interface && row.Name != lan.WAN &&
+			!slices.Contains(lan.AdditionalInterfaces, row.Name) {
+			row.DNSVPN = daemon.DNSRouterVPN(row.Name)
+		}
+	}
+	writeJSON(w, http.StatusOK, rows)
+}
+
+// validateDNSRouterVPN substitutes topology only for the offline demo.
+func (s *Server) validateDNSRouterVPN(cfg *model.Config) error {
+	if _, demo := s.D.(*Demo); demo {
+		return daemon.ValidateDNSRouterVPN(cfg, demoDNSVPN)
+	}
+	return daemon.ValidateDNSRouterVPN(cfg, nil)
 }
 
 // readNDMInterfaces never runs a shell or consults PATH. Other firmware and

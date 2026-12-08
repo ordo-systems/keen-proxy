@@ -32,6 +32,15 @@ func (d *Daemon) openWrtScopePreflight(ctx context.Context, cfg *model.Config) e
 // installFirewall installs the current plan and makes shutdown responsible for its cleanup.
 // A failed update stays pending even when the previous entry jumps remain installed.
 func (d *Daemon) installFirewall(ctx context.Context) error {
+	if err := d.installFirewallPlan(ctx); err != nil {
+		return err
+	}
+	d.publishFakeIP()
+	return nil
+}
+
+// A repair must verify the installed plan before publishing it to DNS.
+func (d *Daemon) installFirewallPlan(ctx context.Context) error {
 	d.invalidateFakeIP()
 	// Both Apply and watchdog recompilations leave an ephemeral DNS port unset.
 	if d.plan.DNSPort == 0 && d.dns != nil {
@@ -80,7 +89,6 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 		return err
 	}
 	d.planPending = false
-	d.publishFakeIP()
 	return nil
 }
 
@@ -139,7 +147,6 @@ func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
 		return
 	}
 
-	d.invalidateFakeIP()
 	event := &journal.FirewallEvent{Trigger: trigger, Before: journalFirewallCheck(before)}
 	d.repairFirewall(ctx, event)
 	if ctx.Err() != nil {
@@ -183,7 +190,7 @@ func (d *Daemon) repairFirewall(ctx context.Context, event *journal.FirewallEven
 func (d *Daemon) applyAndVerifyFirewall(ctx context.Context, event *journal.FirewallEvent) {
 	// Evidence describes the final attempt, which may fail before verification.
 	event.After, event.Restore, event.Insert, event.ApplyError = nil, nil, nil, ""
-	if err := d.installFirewall(ctx); err != nil {
+	if err := d.installFirewallPlan(ctx); err != nil {
 		event.Outcome, event.ApplyError = "apply_failed", err.Error()
 		event.Restore = journalRestoreFailure(err)
 		var insert *netfilter.JumpInsertFailure
@@ -196,11 +203,14 @@ func (d *Daemon) applyAndVerifyFirewall(ctx context.Context, event *journal.Fire
 		return
 	}
 	event.After = journalFirewallCheck(d.opt.Firewall.Check(ctx, d.plan))
-	event.Outcome = "restored"
 	if event.After != nil {
-		d.invalidateFakeIP()
+		// Retry even if the jumps reappear before the next check.
+		d.planPending = d.plan.FakeIP
 		event.Outcome = "verify_failed"
+		return
 	}
+	d.publishFakeIP()
+	event.Outcome = "restored"
 }
 
 func journalFirewallCheck(failure *netfilter.CheckFailure) *journal.FirewallCheck {

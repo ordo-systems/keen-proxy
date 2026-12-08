@@ -40,6 +40,16 @@ The Entware service waits about 90 seconds for startup readiness. A web port tha
 
 Look for `startup phase started` and `startup phase finished` in the System journal. A completed phase records `elapsed_ms`; a start with no matching finish identifies where startup was interrupted. The `keenProxy started` message records `startup_elapsed_ms` for the daemon startup. If the panel is unavailable, inspect `/opt/var/lib/keenproxy/journal/system.jsonl` locally. Share only the relevant log excerpt and remove secrets before posting it.
 
+## A saved connection link has a malformed query { #malformed-link-query }
+
+Earlier releases silently ignored query pairs that contain `;` or an invalid `%` escape, so a connection could run without its `sni`, `host`, `path`, or other settings. Current releases reject such links when you add them. A link that is already saved still loads, but KeenProxy never activates it:
+
+- If the connection is enabled, KeenProxy starts in `management-only` mode without interception and reports `connection "<id>": link has a malformed query; correct the link and apply`.
+- A disabled connection does not block startup, but it cannot be enabled until the link is corrected.
+- A subscription member with such a link blocks activation like other unsupported subscription profiles, with `unsupported or unsafe subscription proxy profile`. Refresh or disable the subscription and choose **Apply**.
+
+Open the connection in the panel, replace the link with a correctly encoded copy from your provider (a `;` inside a value is written as `%3B`), and choose **Apply**.
+
 ## Why does the watchdog restore interception rules?
 
 Older Keenetic Entware builds (such as `iptables 1.4.21-6`) can accept `-w` in `iptables` but reject it in `iptables-restore`. KeenProxy retries once without `-w` only for the known glibc (`invalid option -- 'w'`) or musl (`unrecognized option: w`) diagnostic. It keeps `--noflush` to preserve unrelated firewall rules. Other restore errors are reported as-is. This does not bypass missing Netfilter or TPROXY support.

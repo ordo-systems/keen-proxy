@@ -5,6 +5,7 @@ package links
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -70,12 +71,17 @@ func server(u *url.URL) (string, int, error) {
 	return host, port, nil
 }
 
+// ErrMalformedQuery marks a link whose query cannot be parsed. Earlier
+// releases silently dropped such pairs, so saved configurations can still
+// contain these links; callers use it to keep them loadable but inactive.
+var ErrMalformedQuery = errors.New("invalid link query")
+
 // query parses a link query strictly. url.URL.Query drops pairs that contain
 // ';' or invalid escapes, which would turn a malformed link into a partial outbound.
 func query(u *url.URL) (url.Values, error) {
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return nil, fmt.Errorf("invalid link query: %w", err)
+		return nil, fmt.Errorf("%w: %w", ErrMalformedQuery, err)
 	}
 	return q, nil
 }
@@ -358,11 +364,14 @@ func parseVMess(link string) (Outbound, error) {
 		q.Set("headerType", "http")
 	}
 	if strings.EqualFold(str("net"), "grpc") {
-		// v2rayN stores the gRPC service name in path.
-		if sn := str("serviceName"); sn != "" {
+		// v2rayN stores the gRPC service name in path. An explicit
+		// serviceName key wins even when empty.
+		sn := str("path")
+		if _, ok := v["serviceName"]; ok {
+			sn = str("serviceName")
+		}
+		if sn != "" {
 			q.Set("serviceName", sn)
-		} else if p := str("path"); p != "" {
-			q.Set("serviceName", p)
 		}
 	}
 	if tls := str("tls"); tls == "tls" || tls == "reality" {
@@ -387,7 +396,7 @@ func parseShadowsocks(link string) (Outbound, error) {
 	}
 	q, err := url.ParseQuery(query)
 	if err != nil {
-		return nil, fmt.Errorf("ss: invalid link query: %w", err)
+		return nil, fmt.Errorf("ss: %w: %w", ErrMalformedQuery, err)
 	}
 	if q.Get("plugin") != "" {
 		return nil, fmt.Errorf("ss: plugins (%s) are not supported in links; use type: singbox", q.Get("plugin"))

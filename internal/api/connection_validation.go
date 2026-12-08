@@ -23,6 +23,10 @@ func validateEngineProfiles(ctx context.Context, cfg *model.Config) error {
 	if err == nil {
 		err = engine.Validate(ctx, raw)
 	}
+	// LinkQueryError names only the connection, so it is safe to show.
+	if linkQuery := (*compile.LinkQueryError)(nil); errors.As(err, &linkQuery) {
+		return linkQuery
+	}
 	// Parser/constructor errors may contain passwords, UUIDs or keys.
 	if err != nil {
 		return errors.New("core rejected connection parameters: check type, required fields, and keys")

@@ -17,6 +17,17 @@ import (
 // ErrSubscriptionProfile identifies a rejected downloaded profile without exposing its contents.
 var ErrSubscriptionProfile = errors.New("unsupported or unsafe subscription proxy profile")
 
+// LinkQueryError reports a link whose query no longer parses. Such a link is
+// kept in the configuration for correction but never activated. The message
+// omits parser details because the rejected pair can carry credentials.
+type LinkQueryError struct{ Connection string }
+
+func (e *LinkQueryError) Error() string {
+	return fmt.Sprintf("connection %q: link has a malformed query; correct the link and apply", e.Connection)
+}
+
+func (e *LinkQueryError) Unwrap() error { return links.ErrMalformedQuery }
+
 // connOut collects protocol objects and runtime dependencies for all connections.
 type connOut struct {
 	outbounds []obj
@@ -165,6 +176,9 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 			addConnection(cn, e, true)
 		case model.ConnLink:
 			o, err := links.Parse(cn.Link)
+			if errors.Is(err, links.ErrMalformedQuery) {
+				return out, &LinkQueryError{Connection: cn.ID}
+			}
 			if err != nil {
 				return out, fmt.Errorf("connection %q: %w", cn.ID, err)
 			}

@@ -930,7 +930,11 @@ func validateConnection(cn *Connection, detourTarget, routerCarrier bool, add fu
 	case ConnLink:
 		if cn.Link == "" {
 			add("%s: missing link", where)
-		} else if parsed, err := links.Parse(cn.Link); err != nil {
+		} else if parsed, err := links.Parse(cn.Link); errors.Is(err, links.ErrMalformedQuery) {
+			// Earlier releases dropped malformed query pairs, so a saved link
+			// can still contain them. Keep it loadable so the panel can correct
+			// it; compilation refuses to activate it.
+		} else if err != nil {
 			add("%s: link: %v", where, err)
 		} else {
 			outbound = parsed

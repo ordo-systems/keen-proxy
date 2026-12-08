@@ -3,6 +3,7 @@ package links
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/url"
 	"strings"
 	"testing"
@@ -45,6 +46,8 @@ func TestParse(t *testing.T) {
 			map[string]any{"transport.type": "grpc", "transport.service_name": "svc"}},
 		{vmessLink(`{"add":"vm.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","net":"grpc","path":"svc","serviceName":"named"}`),
 			map[string]any{"transport.type": "grpc", "transport.service_name": "named"}},
+		{vmessLink(`{"add":"vm.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","net":"grpc","path":"svc","serviceName":""}`),
+			map[string]any{"transport.type": "grpc", "transport.service_name": nil}},
 		{"trojan://secret@tr.example:443?type=tcp#t", map[string]any{"type": "trojan", "password": "secret", "tls.enabled": true, "tls.server_name": "tr.example"}},
 		{"ss://" + base64.RawURLEncoding.EncodeToString([]byte("aes-256-gcm:pw")) + "@ss.example:8388#x", map[string]any{"type": "shadowsocks", "method": "aes-256-gcm", "password": "pw", "server_port": 8388}},
 		{"ss://" + base64.StdEncoding.EncodeToString([]byte("chacha20-ietf-poly1305:pw@1.2.3.4:443")), map[string]any{"method": "chacha20-ietf-poly1305", "server": "1.2.3.4"}},
@@ -80,18 +83,30 @@ func TestParseErrors(t *testing.T) {
 		"wireguard://x":                    "not supported",
 		"ss://YWVzOnB3@h:1?plugin=obfs":    "plugins",
 		"vless://@h:443":                   "UUID",
-		"vless://u@h.example:443?security=tls&sni=a.example&type=ws&path=/a;b&host=c.example": "invalid link query",
-		"vless://u@h:443?type=ws&path=%zz":  "invalid link query",
-		"trojan://pw@h:443?sni=a.example;b": "invalid link query",
-		"hysteria2://pw@h:443?sni=%zz":      "invalid link query",
-		"tuic://u:pw@h:443?alpn=h3;x":       "invalid link query",
-		"anytls://pw@h:443?sni=%zz":         "invalid link query",
-		"ss://YWVzOnB3@h:1?plugin=obfs;x":   "invalid link query",
-		"nonsense":                          "scheme",
+		"nonsense":                         "scheme",
 	} {
 		_, err := Parse(link)
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: error %v, expected to contain %q", link, err, want)
+		}
+	}
+}
+
+// TestMalformedQuery checks that every query-reading parser rejects pairs
+// that url.URL.Query would drop, with an error callers can recognize.
+func TestMalformedQuery(t *testing.T) {
+	for _, link := range []string{
+		"vless://u@h.example:443?security=tls&sni=a.example&type=ws&path=/a;b&host=c.example",
+		"vless://u@h:443?type=ws&path=%zz",
+		"trojan://pw@h:443?sni=a.example;b",
+		"hysteria2://pw@h:443?sni=%zz",
+		"tuic://u:pw@h:443?alpn=h3;x",
+		"anytls://pw@h:443?sni=%zz",
+		"ss://YWVzOnB3@h:1?plugin=obfs;x",
+	} {
+		o, err := Parse(link)
+		if !errors.Is(err, ErrMalformedQuery) || o != nil {
+			t.Errorf("%s: got %v, %v; expected ErrMalformedQuery and no outbound", link, o, err)
 		}
 	}
 }

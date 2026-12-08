@@ -35,6 +35,7 @@ func atConfigStage(err error, reason string) error {
 
 func configFailureReason(err error) string {
 	var staged *configStageError
+	var linkQuery *compile.LinkQueryError
 	reason := "apply interception configuration"
 	switch {
 	case errors.Is(err, compile.ErrIngressRuleBudget):
@@ -43,6 +44,8 @@ func configFailureReason(err error) string {
 		return compile.ErrOpenWrtScopeTopology.Error()
 	case errors.Is(err, compile.ErrSubscriptionProfile):
 		return compile.ErrSubscriptionProfile.Error()
+	case errors.As(err, &linkQuery):
+		return linkQuery.Error()
 	case errors.As(err, &staged):
 		reason = staged.reason
 	case errors.Is(err, errProtectionPreflight):

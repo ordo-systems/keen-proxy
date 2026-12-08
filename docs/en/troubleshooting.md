@@ -44,7 +44,9 @@ Look for `startup phase started` and `startup phase finished` in the System jour
 
 Check available space and permissions for the journal directory. For each affected journal, KeenProxy reports `journal persistence paused` with the affected path once per outage in the live System journal. The panel warning does not survive a restart. It also goes to standard error, which the native OpenWrt service forwards to the system log.
 
-KeenProxy tries again on a new entry no sooner than one minute after each failed attempt. If rotation fails, it does not append beyond the file's size limit. Entries skipped during the outage or because they exceed the limit are kept only in the live journal's memory; they are not saved later.
+KeenProxy waits at least one minute after each failed attempt before trying again on the next entry or repeated message that can be saved. If rotation fails, it does not append beyond the file's size limit. Skipped entries are not replayed after recovery, but a new occurrence of a repeated message can save its current count. Entries above the size limit stay in memory only.
+
+If KeenProxy could not read older records at startup, the live panel does not load them again until restart. Journal downloads can include them once storage is accessible, so two different records in a download can temporarily have the same ID.
 
 ## A saved connection link has a malformed query { #malformed-link-query }
 

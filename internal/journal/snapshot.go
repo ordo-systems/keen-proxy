@@ -51,7 +51,8 @@ func closeSnapshots(files []diskSnapshot) {
 }
 
 // Visit reads retained history in ID order without holding the journal lock
-// during callbacks. Memory wins where disk has an older repetition count.
+// during callbacks. A memory copy of a disk record supplies its newer count;
+// an unrelated live record with the same ID is emitted after the disk record.
 func (j *Journal) Visit(emit func(Entry) error) error {
 	ring, files, err := j.snapshot()
 	if err != nil {
@@ -75,8 +76,7 @@ func (j *Journal) Visit(emit func(Entry) error) error {
 	return nil
 }
 
-// mergeJournalEntry emits pending memory records before the next disk record,
-// then prefers the in-memory record when both sources have the same ID.
+// mergeJournalEntry emits pending memory records up to the next disk ID.
 func mergeJournalEntry(pending *[]Entry, disk Entry, emit func(Entry) error) error {
 	ring := *pending
 	for i, memory := range ring {
@@ -85,6 +85,12 @@ func mergeJournalEntry(pending *[]Entry, disk Entry, emit func(Entry) error) err
 		}
 		*pending = ring[i+1:]
 		if memory.ID == disk.ID {
+			if memory.storage == saved {
+				return emit(memory)
+			}
+			if err := emit(disk); err != nil {
+				return err
+			}
 			return emit(memory)
 		}
 		if err := emit(memory); err != nil {

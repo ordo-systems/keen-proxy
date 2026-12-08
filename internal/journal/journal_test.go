@@ -127,6 +127,78 @@ func TestPersistenceRetriesAfterStorageRecovers(t *testing.T) {
 	})
 }
 
+func TestPersistenceKeepsOldHistoryWhenStorageReturns(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		active string
+		last   uint64
+	}{
+		{name: "backup only", last: 20},
+		{name: "active and backup", active: `{"id":25,"message":"last active"}` + "\n", last: 25},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			hidden := filepath.Join(dir, "retained")
+			if err := os.Mkdir(hidden, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			const name = "system.jsonl"
+			backup := `{"id":1,"message":"old entry"}` + "\n" + `{"id":20,"message":"last backup"}` + "\n"
+			if err := os.WriteFile(filepath.Join(hidden, name+".1"), []byte(backup), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.active != "" {
+				if err := os.WriteFile(filepath.Join(hidden, name), []byte(tc.active), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			unavailable := filepath.Join(dir, "journal")
+			if err := os.WriteFile(unavailable, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Test(t, func(t *testing.T) {
+				opt := Options{File: filepath.Join(unavailable, name), Dedup: true}
+				j := New(opt)
+				defer j.Close()
+				ch, cancel := j.Subscribe()
+				defer cancel()
+				live := j.Add(Entry{Message: "live during outage"})
+				if err := os.Remove(unavailable); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(hidden, unavailable); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Minute)
+				repeat := j.Add(Entry{Message: live.Message})
+				fresh := j.Add(Entry{Message: "new after recovery"})
+				if first, update := <-ch, <-ch; first.ID != live.ID || update.ID != live.ID || update.Count != 2 || repeat.ID != live.ID || fresh.ID != tc.last+1 {
+					t.Fatalf("recovery changed a published ID or reused a disk ID: %+v %+v %+v", first, update, fresh)
+				}
+				var history []string
+				if err := j.Visit(func(e Entry) error {
+					history = append(history, e.Message)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				want := []string{"old entry", live.Message, "last backup"}
+				if tc.active != "" {
+					want = append(want, "last active")
+				}
+				want = append(want, fresh.Message)
+				if strings.Join(history, "|") != strings.Join(want, "|") {
+					t.Fatalf("merged history = %q, want %q", history, want)
+				}
+				entries := New(opt).Find(Query{}, nil).Entries
+				if len(entries) != len(want)-1 || entries[0].ID != fresh.ID || entries[1].ID != tc.last || entries[len(entries)-1].Message != "old entry" {
+					t.Fatalf("restored history is out of order or a conflicting repeat reached disk: %+v", entries)
+				}
+			})
+		})
+	}
+}
+
 func TestFailedRotationKeepsFileBoundedAndMemoryLive(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "system.jsonl")
@@ -211,7 +283,7 @@ func TestPersistenceWarningsAppearOnceInSystemMemory(t *testing.T) {
 		sys.Add(Entry{Message: "system write fails too"})
 		time.Sleep(time.Minute)
 		routes.Add(Entry{Host: "example.net"})
-		sys.Add(Entry{Message: "system retry still fails"})
+		pending := sys.Add(Entry{Message: "system retry still fails"})
 		warnings := sys.Find(Query{Text: "journal persistence paused"}, nil).Entries
 		if len(warnings) != 2 || !strings.Contains(warnings[0].Message, systemPath) || !strings.Contains(warnings[1].Message, routePath) {
 			t.Fatalf("expected one warning for each failed journal: %+v", warnings)
@@ -220,9 +292,14 @@ func TestPersistenceWarningsAppearOnceInSystemMemory(t *testing.T) {
 			t.Fatal(err)
 		}
 		time.Sleep(time.Minute)
+		ch, cancel := sys.Subscribe()
+		defer cancel()
 		// A busy System journal can repeat the last message throughout an outage.
-		saved := sys.Add(Entry{Message: "system retry still fails"})
-		if entries := New(Options{File: systemPath}).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID {
+		saved := sys.Add(Entry{Message: pending.Message})
+		if update := <-ch; saved.ID != pending.ID || saved.Count != 2 || update.ID != saved.ID || update.Count != 2 {
+			t.Fatalf("retry replaced the repeated System entry: %+v %+v", saved, update)
+		}
+		if entries := New(Options{File: systemPath}).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID || entries[0].Count != 2 {
 			t.Fatalf("system warnings persisted or blocked recovery: %+v", entries)
 		}
 		sys.Close()
@@ -254,6 +331,34 @@ func TestPersistenceSkipsOversizedEntriesAndRecoversFromPartialLine(t *testing.T
 	if entries := New(opt).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != normal.ID {
 		t.Fatalf("persisted entries after partial line and oversized entry: %+v", entries)
 	}
+}
+
+func TestPersistenceKeepsOversizedRepeatsDeduplicatedAfterBackoff(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "journal")
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		opt := Options{File: filepath.Join(dir, "system.jsonl"), Memory: 4, MaxBytes: 200, Dedup: true}
+		j := New(opt)
+		defer j.Close()
+		old := j.Add(Entry{Message: "older message"})
+		large := j.Add(Entry{Message: strings.Repeat("x", 300)})
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		for range 20 {
+			j.Add(Entry{Message: large.Message})
+		}
+		if entries := j.Find(Query{}, nil).Entries; len(entries) != 2 || entries[0].ID != large.ID || entries[0].Count != 21 || entries[1].ID != old.ID {
+			t.Fatalf("oversized repeats displaced history or changed ID: %+v", entries)
+		}
+		saved := j.Add(Entry{Message: "fits"})
+		if entries := New(opt).Find(Query{}, nil).Entries; len(entries) != 1 || entries[0].ID != saved.ID {
+			t.Fatalf("persisted entries after oversized repeats: %+v", entries)
+		}
+	})
 }
 
 func TestSubscribe(t *testing.T) {

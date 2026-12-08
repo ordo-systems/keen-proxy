@@ -56,6 +56,7 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	// System/audit fields can contain arbitrary text from an old configuration.
 	d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Result: "error", Target: "config", Details: "retired-password https://private-url.example"})
 	d.journals[journal.System].Add(journal.Entry{Source: "sing-box", Level: "WARN", Message: "connect failed: private-host.example: i/o timeout", Count: 4})
+	d.journals[journal.System].Add(journal.Entry{Source: "keenproxy", Level: "WARN", Message: `journal persistence paused for "/private/journal.jsonl": no space left on device`})
 	read := func() map[string]string {
 		t.Helper()
 		w := do(t, s.Handler(), "GET", bundlePath, "", s.Token, lan)
@@ -127,6 +128,7 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 		previous = first.Outbound
 		if !strings.Contains(files["journals/audit.jsonl"], "Configuration rejected") ||
 			!strings.Contains(files["journals/system.jsonl"], "timeout") ||
+			!strings.Contains(files["journals/system.jsonl"], "journal persistence paused: out of storage") ||
 			!strings.Contains(files["journals/system.jsonl"], `"count":4`) {
 			t.Errorf("diagnostic event classes missing")
 		}

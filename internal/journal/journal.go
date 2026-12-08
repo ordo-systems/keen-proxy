@@ -6,6 +6,7 @@ package journal
 import (
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 )
@@ -33,7 +35,8 @@ var Kinds = []Kind{Routes, Audit, System}
 
 // Entry is one journal record; populated fields depend on the journal kind.
 type Entry struct {
-	DestinationPort uint16    `json:"destination_port,omitempty"`
+	DestinationPort uint16 `json:"destination_port,omitempty"`
+	storage         entryStorage
 	ID              uint64    `json:"id"`
 	Time            time.Time `json:"time"`
 
@@ -120,6 +123,14 @@ type Options struct {
 const dedupWindow = 10 * time.Minute
 const persistenceBackoff = time.Minute
 
+type entryStorage uint8
+
+const (
+	pending    entryStorage = iota // Eligible for persistence on insertion or a later repeat.
+	saved                          // Has a matching record on disk.
+	memoryOnly                     // Must not be written, even on a later repeat.
+)
+
 // Journal serializes record IDs, bounded history, disk writes, and nonblocking subscribers.
 type Journal struct {
 	opt        Options
@@ -133,6 +144,8 @@ type Journal struct {
 	size    int64
 	subs    map[chan Entry]struct{}
 	retryAt time.Time // Nonzero while persistence is degraded.
+	diskID  uint64    // Highest known persisted ID, including any retained backup.
+	rescan  bool      // Reconcile restored history before appending.
 }
 
 // New creates a journal and restores persisted history when a file is configured.
@@ -145,7 +158,7 @@ func New(opt Options) *Journal {
 	}
 	j := &Journal{opt: opt, generation: rand.Text(), next: 1, subs: map[chan Entry]struct{}{}}
 	if opt.File != "" {
-		j.load()
+		j.rescan = j.scanHistory(true) != nil
 	}
 	return j
 }
@@ -153,20 +166,31 @@ func New(opt Options) *Journal {
 // Generation identifies this in-memory instance even when entry IDs are reused.
 func (j *Journal) Generation() string { return j.generation }
 
-// load restores recent entries and sequence numbering from disk after restart.
-func (j *Journal) load() {
+// scanHistory checks both files for the ID high-water mark. Only startup loads
+// their records into the live ring; recovery must not reuse live IDs.
+func (j *Journal) scanHistory(restore bool) error {
+	var scanErr error
 	for _, path := range []string{j.opt.File + ".1", j.opt.File} {
 		f, err := os.Open(path)
-		if err != nil {
-			continue
+		if err == nil {
+			err = visitEntries(f, func(e Entry) error {
+				j.diskID = max(j.diskID, e.ID)
+				if restore {
+					e.storage = saved
+					j.pushLocked(e)
+				}
+				return nil
+			})
+			f.Close()
 		}
-		_ = visitEntries(f, func(e Entry) error {
-			j.pushLocked(e)
-			j.next = max(j.next, e.ID+1)
-			return nil
-		})
-		f.Close()
+		// A directory at either path holds no journal records. Trying to
+		// append or rotate into it will still report the storage failure.
+		if err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.EISDIR) && scanErr == nil {
+			scanErr = err
+		}
 	}
+	j.next = max(j.next, j.diskID+1)
+	return scanErr
 }
 
 func (j *Journal) pushLocked(e Entry) {
@@ -194,18 +218,19 @@ func (j *Journal) Add(e Entry) Entry {
 }
 
 func (j *Journal) addLocked(e Entry) (Entry, error) {
-	// A repeated message must still retry disk I/O once backoff expires.
-	if j.opt.Dedup && len(j.ring) > 0 && (j.retryAt.IsZero() || time.Now().Before(j.retryAt)) {
+	if j.opt.Dedup && len(j.ring) > 0 {
 		last := &j.ring[len(j.ring)-1]
 		if last.Level == e.Level && last.Source == e.Source && last.Message == e.Message && e.Time.Sub(last.Time) < dedupWindow {
 			last.Count = max(last.Count, 1) + 1
 			last.Time = e.Time
+			err := j.writeLocked(last)
 			j.publishLocked(*last)
-			return *last, nil
+			return *last, err
 		}
 	}
+	e.ID, e.storage = 0, pending
+	err := j.writeLocked(&e)
 	e = j.recordLocked(e)
-	err := j.writeLocked(e)
 	j.publishLocked(e)
 	return e, err
 }
@@ -224,57 +249,85 @@ func (j *Journal) reportPersistenceFailure(err error) {
 	fmt.Fprintln(os.Stderr, "keenproxy:", msg)
 	if system := j.system; system != nil {
 		system.mu.Lock()
-		e := system.recordLocked(Entry{Time: time.Now(), Level: "WARN", Source: "keenproxy", Message: msg})
+		e := system.recordLocked(Entry{Time: time.Now(), Level: "WARN", Source: "keenproxy", Message: msg, storage: memoryOnly})
 		system.publishLocked(e)
 		system.mu.Unlock()
 	}
 }
 
 // writeLocked returns an error only when entering a persistence outage.
-// New entries that cannot fit on disk remain in memory.
-func (j *Journal) writeLocked(e Entry) error {
-	if j.opt.File == "" || (!j.retryAt.IsZero() && time.Now().Before(j.retryAt)) {
+// A zero ID marks a new entry that has not been published yet.
+func (j *Journal) writeLocked(e *Entry) error {
+	if j.opt.File == "" || e.storage != pending || (!j.retryAt.IsZero() && time.Now().Before(j.retryAt)) {
+		return nil
+	}
+	if j.rescan {
+		if err := j.scanHistory(false); err != nil {
+			return j.pauseLocked(err)
+		}
+		j.rescan = false
+	}
+	if e.ID == 0 {
+		e.ID = j.next
+	}
+	if e.ID <= j.diskID {
+		// An ID already published during the outage may belong to older
+		// disk history. Keep that live entry in memory only.
+		e.storage = memoryOnly
 		return nil
 	}
 	raw, err := json.Marshal(e)
 	if err != nil || int64(len(raw)) >= j.opt.MaxBytes {
+		e.storage = memoryOnly
 		return nil
 	}
-	if err := j.appendLocked(append(raw, '\n')); err != nil {
-		j.closeFileLocked()
-		first := j.retryAt.IsZero()
-		j.retryAt = time.Now().Add(persistenceBackoff)
-		if first {
-			return err
-		}
-		return nil
+	n, err := j.appendLocked(append(raw, '\n'))
+	if n >= len(raw) {
+		// A complete JSON row counts even if only its newline was lost.
+		e.storage = saved
+		j.diskID = e.ID
+	}
+	if err != nil {
+		return j.pauseLocked(err)
 	}
 	j.retryAt = time.Time{}
 	return nil
 }
 
-func (j *Journal) appendLocked(raw []byte) error {
+func (j *Journal) pauseLocked(err error) error {
+	j.closeFileLocked()
+	first := j.retryAt.IsZero()
+	j.retryAt = time.Now().Add(persistenceBackoff)
+	if first {
+		j.rescan = true
+		return err
+	}
+	return nil
+}
+
+func (j *Journal) appendLocked(raw []byte) (int, error) {
 	if j.file == nil {
 		if err := j.openLocked(); err != nil {
-			return err
+			j.rescan = true
+			return 0, err
 		}
 	}
 	if j.size > j.opt.MaxBytes-int64(len(raw)) {
 		if err := j.closeFileLocked(); err != nil {
-			return err
+			return 0, err
 		}
 		if err := os.Rename(j.opt.File, j.opt.File+".1"); err != nil {
-			return err
+			return 0, err
 		}
 		f, err := os.OpenFile(j.opt.File, os.O_CREATE|os.O_EXCL|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		j.file, j.size = f, 0
 	}
 	n, err := j.file.Write(raw)
 	j.size += int64(n)
-	return err
+	return n, err
 }
 
 func (j *Journal) openLocked() error {

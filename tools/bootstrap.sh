@@ -180,6 +180,68 @@ verify() {
     [ "$(checksum "$work/$1")" = "$expected" ] || fail "SHA256 mismatch for $1"
 }
 
+# Preserve trailing newlines so foreign symlink targets cannot match our markers.
+lock_target() {
+    readlink -n "$1" 2>/dev/null && printf ':'
+}
+
+find_flock() {
+    flock_uses_busybox=0
+    if command -v flock >/dev/null 2>&1; then return 0; fi
+    busybox --list 2>/dev/null | grep -Fxq flock || return 1
+    flock_uses_busybox=1
+}
+
+lock_installer() {
+    lock_root="$prefix/var/lock"
+    lock_namespace=.keenproxy-install-v1
+    marker_target="$lock_namespace/keenproxy-install.lock"
+    lock_path="$lock_root/keenproxy-install.lock"
+    if ! find_flock; then
+        if [ "$uninstall" = 1 ]; then
+            # Keep offline uninstall compatible with older installers. mkdir
+            # excludes all owners, but cannot prove a newer marker is stale.
+            legacy_lock=1
+            mkdir -p "$lock_root"
+            mkdir "$lock_path" 2>/dev/null || fail 'installer lock is in use or unrecognized'
+            lock="$lock_path"
+            return
+        fi
+        # The package manager serializes its own writes. Do not start a
+        # release transaction or open its gate until flock is available.
+        if [ "$platform" = openwrt ]; then install_openwrt_packages flock; else install_entware_packages flock; fi
+        find_flock || fail 'flock is still unavailable after package setup'
+    fi
+    if [ "$flock_uses_busybox" = 1 ]; then set -- busybox flock; else set -- flock; fi
+    [ ! -L "$lock_root/$lock_namespace" ] && [ ! -L "$lock_root/$marker_target" ] ||
+        fail 'unsupported installer lock path'
+    mkdir -p "$lock_root/$marker_target"
+    # Never unlink the inode used by flock. The link at the old mkdir path
+    # keeps older installers and daemons out until this transaction is done.
+    exec 9< "$lock_root/$lock_namespace"
+    "$@" -n 9 || fail 'installer lock is in use or unavailable'
+    target=$(lock_target "$lock_path" || :)
+    if [ "$target" != "$marker_target:" ]; then
+        # A config migration points straight at the gate. If we hold flock,
+        # only an interrupted migration could have left this marker.
+        if [ "$target" = "$lock_namespace:" ]; then rm -f "$lock_path"; fi
+        ln -s "$marker_target" "$lock_root/" 2>/dev/null ||
+            fail 'installer lock is in use or unrecognized'
+    fi
+    lock="$lock_path"
+}
+
+unlock_installer() {
+    if [ "$legacy_lock" = 1 ]; then
+        rmdir "$lock" || return 1
+        lock=
+        return
+    fi
+    rm -f "$lock" || return 1
+    lock=
+    exec 9<&-
+}
+
 # Retry only from preflight, before touching service state or installed files.
 retry_release_bootstrap() {
     printf 'KeenProxy: %s\n' "$1" >&2
@@ -202,8 +264,7 @@ retry_release_bootstrap() {
     if [ "$require_guard" = 1 ]; then set -- "$@" --require-guard; fi
     if [ "$legacy_optout" = 1 ]; then set -- "$@" --without-trusttunnel; fi
     # The fallback takes its own installer lock and revalidates installed state.
-    rmdir "$lock" || fail 'could not release installer lock for fallback'
-    lock=
+    unlock_installer || fail 'could not release installer lock for fallback'
     if KEENPROXY_BOOTSTRAP_RETRY=1 sh -s -- "$@" < "$work/bootstrap.sh"; then exit 0; fi
     if [ -n "$expected_variant" ]; then
         echo 'KeenProxy: panel fallback requires a bootstrap with --expect-variant support; retry from the LAN if the release bootstrap does not recognize it' >&2
@@ -319,12 +380,16 @@ firewall_probe() {
     done
 }
 
+install_entware_packages() {
+    [ -x "$prefix/bin/opkg" ] || fail "opkg is required to install $*"
+    "$prefix/bin/opkg" update && "$prefix/bin/opkg" install "$@" || fail "cannot install Entware $*"
+}
+
 ensure_firewall_tools() {
     if [ "$platform" = openwrt ]; then
         ensure_openwrt_firewall_tools
     elif [ ! -x "$prefix/sbin/iptables" ] || [ ! -x "$prefix/sbin/iptables-restore" ]; then
-        [ -x "$prefix/bin/opkg" ] || fail 'opkg is required to install iptables'
-        "$prefix/bin/opkg" update && "$prefix/bin/opkg" install iptables || fail 'cannot install Entware iptables'
+        install_entware_packages iptables
     fi
     [ -x "$prefix/$firewall_path/iptables" ] && [ -x "$prefix/$firewall_path/iptables-restore" ] || fail 'iptables tools are missing'
     if firewall_probe /dev/null "$prefix/$firewall_path/iptables" -t nat -S; then
@@ -336,25 +401,64 @@ ensure_firewall_tools() {
     fi
 }
 
+recover_service_lock() {
+    # Standalone and older service controllers still use mkdir here. Reclaim
+    # only a marker published from this installer's staging namespace, with
+    # the installer gate held. Leave its previous payload and backups alone.
+    service_lock_target=$(lock_target "$state/action.lock" || :)
+    case "$service_lock_target" in
+        "$work_dir"/keenproxy-release.??????/"$lock_namespace"/action.lock:) ;;
+        *) return 0 ;;
+    esac
+    staging_id=${service_lock_target#"$work_dir"/keenproxy-release.}
+    staging_id=${staging_id%/"$lock_namespace"/action.lock:}
+    # Shell case wildcards also match slash; mktemp uses only alphanumerics.
+    case "$staging_id" in
+        *[!0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz]*) return 0 ;;
+    esac
+    rm -f "$state/action.lock"
+}
+
 lock_service() {
-    state="$prefix/var/run/keenproxy"
-    if [ "$prefix" = /opt ]; then state=/var/run/keenproxy; fi
     mkdir -p "$state"
-    mkdir "$state/action.lock" 2>/dev/null || fail 'service action already in progress'
-    service_lock="$state/action.lock"
-    printf '%s\n' "$work" > "$service_lock/owner"
+    if [ "$legacy_lock" = 1 ]; then
+        mkdir "$state/action.lock" 2>/dev/null || fail 'service action already in progress'
+        service_lock="$state/action.lock"
+        owner="$service_lock"
+    else
+        owner="$work/$lock_namespace/action.lock"
+        mkdir -p "$owner"
+    fi
+    printf '%s\n' "$work" > "$owner/owner"
+    if [ "$legacy_lock" = 0 ]; then
+        ln -s "$owner" "$state/" 2>/dev/null || fail 'service action already in progress'
+        service_lock="$state/action.lock"
+    fi
+}
+
+unlock_service() {
+    if [ "$legacy_lock" = 1 ]; then
+        rm -f "$service_lock/owner" && rmdir "$service_lock"
+    else
+        rm -f "$service_lock"
+    fi
 }
 
 # Each installed binary is controlled by the script installed alongside it.
-service_action() {
+service_action() (
     if [ "$platform" = openwrt ]; then
         action=$1
         if [ "$action" = check ]; then action=running; fi
-        KEENPROXY_SERVICE_LOCK_TOKEN="$work" sh "$prefix/etc/rc.common" "$service" "$action"
+        set -- "$prefix/etc/rc.common" "$service" "$action"
     else
-        KEENPROXY_SERVICE_LOCK_TOKEN="$work" sh "$service" "$1"
+        set -- "$service" "$1"
     fi
-}
+    # The waiting shell retains flock even if the installer dies here, but
+    # the controller must not pass the lock on to a long-lived daemon.
+    status=0
+    KEENPROXY_SERVICE_LOCK_TOKEN="$work" sh "$@" 9<&- || status=$?
+    exit "$status"
+)
 
 # Match only the installer-owned rule. FORWARD leaves access to router services
 # and the replacement daemon's outbound connections available during startup.
@@ -666,12 +770,9 @@ finish() {
     if [ "$held4$held6" != 00 ]; then
         echo 'KeenProxy: forwarding guard remains active; restore a working release from the LAN' >&2
     fi
-    if [ -n "$service_lock" ]; then
-        rm -f "$service_lock/owner" || :
-        rmdir "$service_lock" || :
-    fi
+    if [ -n "$service_lock" ]; then unlock_service || :; fi
     if [ -n "$work" ] && [ "$keep_work" = 0 ]; then rm -rf "$work"; fi
-    if [ -n "$lock" ]; then rmdir "$lock" || :; fi
+    if [ -n "$lock" ]; then unlock_installer || result=1; fi
     exit "$result"
 }
 
@@ -738,11 +839,12 @@ done
 if [ -e "$service" ] || [ -L "$service" ]; then
     managed_service || fail 'existing init script is not managed by this installer'
 fi
-mkdir -p "$prefix/tmp" "$prefix/var/lock"
-lock="$prefix/var/lock/keenproxy-install.lock"
-mkdir "$lock" 2>/dev/null || fail 'another installer is active or an interrupted run left a lock'
+lock=
+legacy_lock=0
 work=
 service_lock=
+state="$prefix/var/run/keenproxy"
+if [ "$prefix" = /opt ]; then state=/var/run/keenproxy; fi
 replacing=0
 start_attempted=0
 was_running=0
@@ -757,12 +859,12 @@ check_routing=0
 planned_udp=unknown
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
-if [ "$platform" = openwrt ]; then
-    mkdir -p "$prefix/usr/share/keenproxy"
-    work=$(mktemp -d "$prefix/usr/share/keenproxy/keenproxy-release.XXXXXX")
-else
-    work=$(mktemp -d "$prefix/tmp/keenproxy-release.XXXXXX")
-fi
+lock_installer
+if [ "$platform" = openwrt ]; then work_dir="$prefix/usr/share/keenproxy"; else work_dir="$prefix/tmp"; fi
+mkdir -p "$work_dir"
+work_dir=$(cd "$work_dir" && pwd -P)
+if [ "$legacy_lock" = 0 ]; then recover_service_lock; fi
+work=$(mktemp -d "$work_dir/keenproxy-release.XXXXXX")
 if [ "$uninstall" = 1 ]; then
     uninstall_release
     exit 0

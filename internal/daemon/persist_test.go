@@ -14,6 +14,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"golang.org/x/sys/unix"
 )
 
 type cancelAfterLog struct {
@@ -80,6 +81,69 @@ func TestPersistConfigRespectsInstallerLockDuringMigration(t *testing.T) {
 	}
 	if saved, err := configstore.Load(path); err != nil || saved.LAN.Interface != cfg.LAN.Interface {
 		t.Fatalf("configuration was not saved after lock release: %v (%v)", saved, err)
+	}
+}
+
+func TestConfigMigrationRecoversOnlyItsOwnLock(t *testing.T) {
+	for _, tt := range []struct {
+		name, marker  string
+		blocked, held bool
+	}{
+		{name: "interrupted release", marker: ".keenproxy-install-v1/keenproxy-install.lock", blocked: true},
+		{name: "interrupted migration", marker: ".keenproxy-install-v1"},
+		{name: "live installer before marker replacement", marker: ".keenproxy-install-v1", blocked: true, held: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			prefix := t.TempDir()
+			path := filepath.Join(prefix, "etc", "keenproxy", "config.yaml")
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			original := []byte("schema_version: 1\n# retain legacy configuration until installer retry\n")
+			if err := os.WriteFile(path, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			lockDir := filepath.Join(prefix, "var", "lock")
+			if err := os.MkdirAll(filepath.Join(lockDir, tt.marker), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			lock := filepath.Join(lockDir, "keenproxy-install.lock")
+			if err := os.Symlink(tt.marker, lock); err != nil {
+				t.Fatal(err)
+			}
+			if tt.held {
+				gate, err := os.Open(filepath.Join(lockDir, ".keenproxy-install-v1"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer gate.Close()
+				if err := unix.Flock(int(gate.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			d := New(Options{ConfigPath: path})
+			cfg, err := configstore.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.persistConfig(cfg, false)
+			if tt.blocked {
+				if !errors.Is(err, os.ErrExist) {
+					t.Fatalf("migration did not respect the installer lock: %v", err)
+				}
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+					t.Fatalf("migration changed legacy configuration: %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("migration did not recover its lock: %v", err)
+				}
+				if legacy, err := configstore.Legacy(path); err != nil || legacy {
+					t.Fatalf("configuration was not migrated: legacy=%t, error=%v", legacy, err)
+				}
+			}
+		})
 	}
 }
 

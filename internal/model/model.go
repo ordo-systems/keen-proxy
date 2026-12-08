@@ -1003,6 +1003,12 @@ func validateDetourSource(cn *Connection, outbound map[string]any, awgEndpoint m
 			add("%s: detour: AmneziaWG ListenPort must be zero for a detoured tunnel", where)
 		}
 	case ConnLink, ConnSingBox:
+		if cn.Type == ConnLink && outbound == nil {
+			// The link parser already reported the failure, or the link is a
+			// saved one with a malformed query that compilation refuses to
+			// activate. Detour fields are checked again once it is corrected.
+			return
+		}
 		if routerCarrier {
 			switch outbound["type"] {
 			case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks", "trusttunnel":

@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -9,12 +10,42 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
 
-// An enabled link saved by an earlier release with a malformed query pair
-// must not activate as a partial outbound or stop the panel from starting.
+const (
+	malformedQueryLink = "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=tls&sni=a.example&type=ws&path=/a;b"
+	correctedQueryLink = "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=tls&sni=a.example&type=ws&path=%2Fa%3Bb"
+)
+
+// A link saved by an earlier release with a malformed query pair must not
+// activate as a partial outbound or stop the panel from starting. An enabled
+// link blocks interception until it is corrected; a disabled one does not.
 func TestSavedLinkWithMalformedQueryLeavesManagementAvailable(t *testing.T) {
+	carriers := map[string][]model.Connection{
+		"standalone": nil,
+		"native carrier": {{ID: "carrier", Type: model.ConnWireGuard, WireGuard: &model.WireGuard{
+			PrivateKey: "CzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYY=", Address: []string{"10.0.0.2/32"},
+			Peer: model.WGPeer{Endpoint: "192.0.2.1:51820", PublicKey: "BzxxptsQRXqv5BlOg7jtIleMwfYrYJXK/zRpntMIPXI="},
+		}}},
+		"router-interface carrier": {{ID: "carrier", Type: model.ConnSingBox,
+			Outbound: map[string]any{"type": "direct", "bind_interface": "wg0"}}},
+	}
+	for name, carrier := range carriers {
+		for _, disabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/disabled=%t", name, disabled), func(t *testing.T) {
+				source := model.Connection{ID: "saved", Type: model.ConnLink, Link: malformedQueryLink, Disabled: disabled}
+				if carrier != nil {
+					source.Detour = "carrier"
+				}
+				checkLinkQueryRecovery(t, append(append([]model.Connection(nil), carrier...), source), disabled)
+			})
+		}
+	}
+}
+
+func checkLinkQueryRecovery(t *testing.T, connections []model.Connection, disabled bool) {
+	t.Helper()
 	holdMemoryLimit(t)
 	cfg := quietConfig(t)
-	cfg.Connections = []model.Connection{{ID: "saved", Type: model.ConnLink, Link: "vless://11111111-2222-3333-4444-555555555555@h.example:443?security=tls&type=ws&path=/a;b"}}
+	cfg.Connections = connections
 	path := writeSavedConfig(t, cfg)
 	stale := [3]string{"nat", "PREROUTING", netfilter.ChainTCP}
 	runner := &recoveryFirewall{
@@ -26,30 +57,41 @@ func TestSavedLinkWithMalformedQueryLeavesManagementAvailable(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked == nil {
-		t.Fatalf("expected management-only startup, blocked=%t error=%v", blocked != nil, err)
+	if err != nil {
+		t.Fatalf("startup failed: %v", err)
 	}
-	if runner.jumps[stale] || d.Status(t.Context()).Firewall {
-		t.Fatal("malformed saved link left interception active")
-	}
-	if reason := lastAudit(t, d, "Start keenProxy without interception"); !strings.Contains(reason, `"saved"`) || strings.Contains(reason, "a;b") {
-		t.Fatalf("management-only reason must name the connection without the query: %q", reason)
+	if disabled {
+		if blocked != nil || !d.Status(t.Context()).Firewall {
+			t.Fatal("a disabled malformed link blocked startup")
+		}
+	} else {
+		if blocked == nil {
+			t.Fatal("expected management-only startup")
+		}
+		if runner.jumps[stale] || d.Status(t.Context()).Firewall {
+			t.Fatal("malformed saved link left interception active")
+		}
+		if reason := lastAudit(t, d, "Start keenProxy without interception"); !strings.Contains(reason, `"saved"`) || strings.Contains(reason, "a;b") {
+			t.Fatalf("management-only reason must name the connection without the query: %q", reason)
+		}
 	}
 	draft := d.Config()
-	draft.Connections[0].Link = "vless://11111111-2222-3333-4444-555555555555@h.example:443?security=tls&type=ws&path=%2Fa%3Bb"
+	draft.Connections[len(draft.Connections)-1].Link = correctedQueryLink
 	if err := d.Apply(t.Context(), draft); err != nil {
 		t.Fatalf("could not recover by correcting the link: %v", err)
 	}
-	select {
-	case <-blocked:
-	default:
-		t.Fatal("successful Apply did not release management-only startup")
+	if blocked != nil {
+		select {
+		case <-blocked:
+		default:
+			t.Fatal("successful Apply did not release management-only startup")
+		}
 	}
 	if !d.Status(t.Context()).Firewall {
 		t.Fatal("recovery did not activate the corrected configuration")
 	}
 	saved, err := configstore.Load(path)
-	if err != nil || saved.Connections[0].Link != "vless://11111111-2222-3333-4444-555555555555@h.example:443?security=tls&type=ws&path=%2Fa%3Bb" {
+	if err != nil || saved.Connections[len(saved.Connections)-1].Link != correctedQueryLink {
 		t.Fatalf("corrected configuration did not persist: %v", err)
 	}
 }

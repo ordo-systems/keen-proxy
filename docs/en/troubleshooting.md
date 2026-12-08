@@ -42,7 +42,7 @@ Look for `startup phase started` and `startup phase finished` in the System jour
 
 ## A saved connection link has a malformed query { #malformed-link-query }
 
-Earlier releases silently ignored query pairs that contain `;` or an invalid `%` escape, so a connection could run without its `sni`, `host`, `path`, or other settings. Current releases reject such links when you add them. A link that is already saved still loads, but KeenProxy never activates it:
+Earlier releases silently ignored query pairs that contain `;` or an invalid `%` escape, so a connection could run without its `sni`, `host`, `path`, or other settings. Current releases reject such links when you add them. A link that is already saved still loads, including one that uses a detour carrier, but KeenProxy never activates it:
 
 - If the connection is enabled, KeenProxy starts in `management-only` mode without interception and reports `connection "<id>": link has a malformed query; correct the link and apply`.
 - A disabled connection does not block startup, but it cannot be enabled until the link is corrected.

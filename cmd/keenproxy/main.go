@@ -272,6 +272,9 @@ func serveAPI(ctx context.Context, cfg model.API, d api.Daemon, updates *update.
 		Addr:              cfg.Listen,
 		Handler:           (&api.Server{D: d, Token: token, UI: web.FS(), Log: log, Updates: updates}).Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second, // File conversion routes set their own deadline.
+		IdleTimeout:       time.Minute,
+		MaxHeaderBytes:    32 << 10,
 		TLSConfig:         tlsConfig,
 	}
 	ln, err := net.Listen("tcp", srv.Addr)

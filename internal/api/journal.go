@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -11,6 +12,11 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/journal"
+)
+
+const (
+	maxJournalStreams   = 8 // Shared by all journal kinds on the panel.
+	journalWriteTimeout = 5 * time.Second
 )
 
 func clientIP(r *http.Request) string {
@@ -67,8 +73,30 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	for {
+		active := s.journalStreams.Load()
+		if active >= maxJournalStreams {
+			writeError(w, http.StatusServiceUnavailable, "too many journal streams")
+			return
+		}
+		if s.journalStreams.CompareAndSwap(active, active+1) {
+			break
+		}
+	}
+	defer s.journalStreams.Add(-1)
+
+	controller := http.NewResponseController(w)
+	setDeadline := func() error {
+		return controller.SetWriteDeadline(time.Now().Add(journalWriteTimeout))
+	}
+	flush := func() error {
+		if err := controller.Flush(); err != nil {
+			return err
+		}
+		// A deadline is only needed during writes, not between events.
+		return controller.SetWriteDeadline(time.Time{})
+	}
+	if err := setDeadline(); err != nil {
 		writeError(w, http.StatusInternalServerError, "streaming not supported")
 		return
 	}
@@ -77,17 +105,19 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	ch, cancel := j.Subscribe()
 	defer cancel()
-	fmt.Fprint(w, ": ok\n\n")
-	flusher.Flush()
+	if _, err := io.WriteString(w, ": ok\n\n"); err != nil || flush() != nil {
+		return
+	}
 	generation := j.Generation()
 	eventPrefix := "id: " + generation + "\ndata: "
 	// EventSource can retain an earlier ID across reconnects. Tag each payload too.
-	writeEntry := func(entry journal.Entry) {
+	writeEntry := func(entry journal.Entry) error {
 		raw, _ := json.Marshal(struct {
 			journal.Entry
 			Generation string `json:"generation"`
 		}{entry, generation})
-		fmt.Fprintf(w, "%s%s\n\n", eventPrefix, raw)
+		_, err := fmt.Fprintf(w, "%s%s\n\n", eventPrefix, raw)
+		return err
 	}
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
@@ -95,23 +125,32 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-r.Context().Done():
+			// net/http may write a final frame after the handler returns.
+			_ = setDeadline()
 			return
 		case <-ping.C:
-			if !s.panelAuthorized(r) {
+			if setDeadline() != nil || !s.panelAuthorized(r) {
 				return
 			}
-			fmt.Fprint(w, ": ping\n\n")
-			flusher.Flush()
+			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
+				return
+			}
 		case e := <-ch:
-			if !s.panelAuthorized(r) {
+			if setDeadline() != nil || !s.panelAuthorized(r) {
 				return
 			}
-			writeEntry(e)
+			if err := writeEntry(e); err != nil {
+				return
+			}
 			// Batch writes to avoid flushing once per entry under load.
 			for n := len(ch); n > 0; n-- {
-				writeEntry(<-ch)
+				if err := writeEntry(<-ch); err != nil {
+					return
+				}
 			}
-			flusher.Flush()
+		}
+		if flush() != nil {
+			return
 		}
 	}
 }

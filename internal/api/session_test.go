@@ -253,7 +253,7 @@ func TestPanelSessionJournalStream(t *testing.T) {
 				r := httptest.NewRequestWithContext(ctx, http.MethodGet, routerOrigin+"/api/journal/system/stream", nil)
 				r.RemoteAddr = lan
 				r.AddCookie(cookie)
-				w := httptest.NewRecorder()
+				w := journalRecorder{httptest.NewRecorder()}
 				closed := make(chan struct{})
 				go func() {
 					defer close(closed)

@@ -96,7 +96,7 @@ Each entry lists the STRIDE category (Spoofing, Tampering, Repudiation, Informat
 | M6 | Clickjacking and script injection (T, E) | No `v-html` or `innerHTML` sinks in the panel; Vue escapes interpolated data; links are bound only to built-in data. | No `Content-Security-Policy`, `frame-ancestors`, or `X-Frame-Options`. Token-exempt sessions can be framed by another site. | Low; Open |
 | M7 | Exposure beyond the LAN (I, E) | Requests from addresses outside private, loopback, and link-local ranges are rejected using `RemoteAddr` only; forwarded headers are ignored. | The default listener `0.0.0.0:8086` accepts IPv4 and IPv6. The check uses the peer address, not the router's WAN address: if the upstream network uses RFC 1918 addresses, or a WAN peer uses an IPv6 link-local address, those peers pass the check and depend on S1 and the token. Peers in the carrier-grade NAT range `100.64.0.0/10` are rejected. | Low to medium; Partial |
 | M8 | Secret disclosure through authenticated reads and exports (I) | `Cache-Control: no-store`. The diagnostic ZIP is built from an allowlist with per-archive HMAC aliases. Journal export masks the token and current secrets. A redacted YAML export exists. | Configuration GET, the previous configuration, and the YAML backup return secrets by design. Live journal views are not masked. The redacted YAML keeps client names, MAC and IP addresses, and group entries. | Low; Accepted |
-| M9 | API resource exhaustion (D) | Per-route body limits; one file conversion at a time; `ReadHeaderTimeout`. | No read, write, or idle timeouts; no limit on journal stream subscribers. | Low; Partial |
+| M9 | API resource exhaustion (D) | Header and per-route body size limits; request read and keep-alive idle timeouts; one file conversion at a time with its own deadlines. Across all journals, at most eight live streams are allowed; additional streams receive HTTP 503. Each write batch has five seconds to finish. | Some non-streaming responses have no write deadline. | Low; Partial |
 | M10 | Unattributed actions (R) | The audit journal records logins, token-exempt visits, Apply actor and client address, and firewall repairs. | One shared token means actions cannot be attributed to a person. The journal is local, size-bounded, and has no integrity protection. | Low; Accepted |
 
 ### Data plane and routing
@@ -166,7 +166,7 @@ Each entry lists the STRIDE category (Spoofing, Tampering, Repudiation, Informat
 | P3 | Run `npm ci --ignore-scripts` in release builds where dependencies allow it; extend govulncheck to router architectures. | B3 |
 | P3 | Add journal retention and opt-out settings; write files with client data with mode 0600; set a umask in the OpenWrt service. | H2, H4 |
 | P3 | Lower IP database limits for small routers and cap prefix counts. | U6 |
-| P3 | Add read and idle timeouts and a journal stream subscriber limit. | M9 |
+| P3 | Bound the write time of panel responses that do not yet have a deadline. | M9 |
 | P3 | Offer an optional strict mode that keeps a block guard while KeenProxy is stopped. | D5 |
 | P3 | Reject overly broad token-exempt ranges, token files outside the configuration directory, and short token values. | M2 |
 

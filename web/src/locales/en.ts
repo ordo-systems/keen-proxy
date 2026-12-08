@@ -382,6 +382,14 @@ const en: Messages = {
     nameLimit: 'Enter a name of up to 64 characters.',
     formats: { txt: 'Plain text (TXT)', csv: 'CSV', json: 'KeenProxy JSON', 'sing-box-json': 'sing-box JSON', srs: 'sing-box SRS' },
   },
+  geoSite: {
+    categories: 'GeoSite domain categories',
+    url: 'GeoSite database URL',
+    load: 'Load categories',
+    missing: '{tag} (missing from the database)',
+    pending: 'Changes take effect on Apply.',
+    limit: 'Select up to 32 categories. The compiled set uses one Native SRS slot.',
+  },
   nativeSRS: {
     title: 'Native SRS rule sets',
     intro: 'Attach a sing-box rule set to one or more Split groups without converting it into editable entries. Group changes take effect after Apply.',

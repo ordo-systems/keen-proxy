@@ -160,7 +160,9 @@ function prepare() {
     }
   }
   return run({ kind: 'stage', async run(credential) {
-    const staged = await api.stageNativeRuleSet(typeof supplied === 'string' ? { url: supplied } : supplied, credential)
+    const staged = typeof supplied === 'string' && restore?.geosite_tags
+      ? await api.stageGeoSite(supplied, restore.geosite_tags.split(','), credential)
+      : await api.stageNativeRuleSet(typeof supplied === 'string' ? { url: supplied } : supplied, credential)
     if (!show.value) return
     if (!restore) digest.value = staged.digest
     else if (staged.digest === restore.digest) {
@@ -358,6 +360,7 @@ function localTime(seconds: number) {
                 <span v-if="!row.inDraft" class="pill warn">{{ t('nativeSRS.removedInDraft') }}</span>
                 <span v-else-if="!row.applied || row.applied.name !== row.source.name || row.applied.digest !== row.source.digest || row.applied.url !== row.source.url" class="pill dim">{{ t('nativeSRS.inDraft') }}</span>
               </div>
+              <p v-if="row.source.geosite_tags">{{ row.source.geosite_tags.split(',').join(', ') }}</p>
               <p v-if="row.source.url" class="mono muted">{{ row.source.url }}</p>
               <p v-else class="muted">{{ t('nativeSRS.uploadedFile') }}</p>
               <template v-if="row.applied">
@@ -376,7 +379,8 @@ function localTime(seconds: number) {
                 </template>
                 <p v-else-if="!statusError" class="muted" role="status">{{ t('nativeSRS.readingStatus') }}</p>
               </template>
-              <label v-if="row.inDraft">{{ t('nativeSRS.groups') }}
+              <p v-if="row.source.geosite_tags">{{ attached(row.source.id).map(key => choices.find(choice => choice.value === key)?.group.name).join(', ') }}</p>
+              <label v-else-if="row.inDraft">{{ t('nativeSRS.groups') }}
                 <NSelect :value="attached(row.source.id)" :options="choices" multiple filterable
                   :disabled="locked || !choices.length" :placeholder="t('nativeSRS.chooseGroups')"
                   :aria-label="t('nativeSRS.groupsFor', { name: row.source.name })" @update:value="attach(row.source.id, $event)" />
@@ -395,9 +399,9 @@ function localTime(seconds: number) {
                   :loading="busy?.kind === 'download' && busy.id === row.source.id && busy.digest === row.source.digest" @click="backup(row.source)">
                   {{ t('nativeSRS.downloadDraft') }}
                 </NButton>
-                <NButton v-if="row.inDraft" size="small" :disabled="locked" @click="edit({ mode: 'replace', source: row.source }, pendingImport)">{{ t('nativeSRS.replaceSource') }}</NButton>
+                <NButton v-if="row.inDraft && !row.source.geosite_tags" size="small" :disabled="locked" @click="edit({ mode: 'replace', source: row.source }, pendingImport)">{{ t('nativeSRS.replaceSource') }}</NButton>
                 <NButton v-if="row.inDraft" size="small" :disabled="locked" @click="edit({ mode: 'restore', source: row.source })">{{ t('nativeSRS.restore') }}</NButton>
-                <NButton v-if="row.inDraft" size="small" quaternary type="error" :disabled="locked" @click="remove(row.source)">{{ t('common.delete') }}</NButton>
+                <NButton v-if="row.inDraft && !row.source.geosite_tags" size="small" quaternary type="error" :disabled="locked" @click="remove(row.source)">{{ t('common.delete') }}</NButton>
               </div>
             </li>
           </ul>

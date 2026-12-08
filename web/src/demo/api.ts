@@ -128,6 +128,8 @@ export const api = {
   exportResources: async (_format: ResourceFormat, _list: ResourceList): Promise<ResourceExport> => { throw new Error(resourceFileUnavailable) },
   nativeRuleSetsAvailable: false,
   stageNativeRuleSet: async (_source: Blob | { url: string }, _oneShotToken?: string): Promise<{ digest: string }> => { throw new Error(nativeRuleSetsUnavailable) },
+  geoSiteTags: async (_url: string, _token?: string): Promise<{ tags: string[] }> => { throw new Error(nativeRuleSetsUnavailable) },
+  stageGeoSite: async (_url: string, _tags: string[], _token?: string): Promise<{ digest: string }> => { throw new Error(nativeRuleSetsUnavailable) },
   nativeRuleSetStatuses: async (): Promise<NativeRuleSetStatus[]> => [],
   refreshNativeRuleSet: async (_id: string, _oneShotToken?: string): Promise<void> => { throw new Error(nativeRuleSetsUnavailable) },
   nativeRuleSetBlob: async (_digest: string, _oneShotToken?: string): Promise<Blob> => { throw new Error(nativeRuleSetsUnavailable) },

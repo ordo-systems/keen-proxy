@@ -295,16 +295,24 @@ Only equivalent sing-box rules can be imported. An exact domain by itself does n
 
 Files are limited to 2 MiB and 20,000 input entries; binary validation also bounds decompression and expansion. An export outside these limits is rejected rather than producing a file that KeenProxy cannot reimport. A local preset can hold up to 20,000 entries. The router stores up to 64 local presets and at most 40,000 combined values or 1 MiB of resource text, including disabled markers. Suffixes that would be stored as IP addresses, such as `*.192.0.2.1`, are not representable.
 
+### GeoSite domain categories
+
+Open **Rules → Whitelist**, then add a domain/IP group or open an existing group by clicking its name. Open the **GeoSite** tab and enter a public HTTPS URL for a V2Ray/Xray `geosite.dat` database. Choose **Load categories**, select tags, save the group, and click **Apply**. The group's route applies to any selected category. The URL field starts empty for new groups. Reopen an existing GeoSite group to see its source and change its selection. [Loyalsoldier database](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat)
+
+The database download is temporary and limited to 32 MiB. KeenProxy compiles the chosen tags into a domain-only Native SRS set. Up to 32 tags fit in a selection, subject to Native SRS validation and size limits. Identical selections from the same URL share one slot. Large categories or combinations may exceed the compiler's domain budget. GeoSite attributes are ignored when selecting whole tags.
+
+Applied selections refresh daily. If a selected tag disappears or a new revision fails, the last verified set stays active and the panel shows the error. A restart can use its stored SRS without the source. Save the original SRS blobs with the YAML for offline restoration. Refer to [Native SRS](#native-srs) for rule precedence and backup behavior.
+
 ### Use a binary rule set without converting it { #native-srs }
 
-Choose **Import resources → Attach a sing-box rule set (.srs)**, or open **Native SRS rule sets** directly. Select a binary `.srs` file or enter a public HTTPS URL that returns the file itself. KeenProxy validates the bytes before use. Attach the set to one or more ordinary Split groups; each uses its existing route target. The set's individual rules are not editable in KeenProxy. Use **Replace rule set** to validate a new file or URL while keeping the existing group attachments. Adding, replacing, attaching, or detaching a set uses the shared draft and takes effect on **Apply**.
+Choose **Import resources → Attach a sing-box rule set (.srs)**, or open **Native SRS rule sets** directly. Select a binary `.srs` file or enter a public HTTPS URL that returns the file itself. KeenProxy validates the bytes before use. Attach the set to one or more ordinary Split groups. You can also choose an existing SRS set directly on the **Group** tab when creating or editing a group. Each group uses its existing route target. The set's individual rules are not editable in KeenProxy. Use **Replace rule set** to validate a new file or URL while keeping the existing group attachments. Adding, replacing, attaching, or detaching a set uses the shared draft and takes effect on **Apply**.
 
 Native SRS keeps exact domains, suffixes, keywords, regular expressions, destination CIDRs, and bounded combinations with AND, OR, or inversion. An exact domain does not include its subdomains. Domain conditions need a name visible at routing time; Native SRS does not generate DNS-derived IP fallback or feed DNS blocking. Empty, invalid, oversized, or unsupported sets are rejected, including sets with process, device, source, or port filters. Sets cannot be attached to Block, country/category, or scoped-only groups. Use [resource import](#resource-lists) instead if you need editable entries and the source can be converted without changing what it matches.
 UDP port groups also cannot attach Native SRS sets.
 
 The router can configure up to 16 sets. Each file is limited to 1 MiB compressed and 2 MiB after decompression, with at most 1,024 rules including nested rules. Separate limits apply to matcher size and complexity.
 
-The Native SRS card counts sing-box rules in the active revision, including nested rules. One rule can match many domains or prefixes. In the whitelist, the **Entries** column counts only editable entries and shows a dash for groups that use only SRS.
+The Native SRS card counts sing-box rules in the active revision, including nested rules. One rule can match many domains or prefixes. In the whitelist, the **Entries** column counts only editable entries and shows a dash for groups that use only SRS. Expand a group to see its attached SRS set names and selected GeoSite tags.
 
 ![Native SRS card showing one sing-box rule in the active revision and its group attachment](../assets/screenshots/en-srs-card.png)
 

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/engine"
@@ -154,7 +155,14 @@ func (d *Daemon) refreshNativeSRS(ctx context.Context, id string, fetch bool) er
 	var err error
 	if fetch || digest == "" {
 		state.CheckedAt = time.Now().Unix()
-		digest, err = d.fetchNativeSRS(ctx, source.URL)
+		if source.GeoSiteTags != "" {
+			if fetch {
+				d.closeGeoSite()
+			}
+			digest, err = d.stageGeoSite(ctx, source.URL, strings.Split(source.GeoSiteTags, ","))
+		} else {
+			digest, err = d.fetchNativeSRS(ctx, source.URL)
+		}
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -214,7 +222,18 @@ func (d *Daemon) refreshNativeSRS(ctx context.Context, id string, fetch bool) er
 func (d *Daemon) runNativeSRSUpdates(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	defer func() {
+		d.nativeSRSWork.Lock()
+		defer d.nativeSRSWork.Unlock()
+		d.closeGeoSite()
+	}()
 	for {
+		if d.nativeSRSWork.TryLock() {
+			if !time.Now().Before(d.geoSite.expires) {
+				d.closeGeoSite()
+			}
+			d.nativeSRSWork.Unlock()
+		}
 		d.mu.Lock()
 		var due []string
 		if d.cfg != nil && d.startupBlocked == nil && d.rollbackPending == nil {

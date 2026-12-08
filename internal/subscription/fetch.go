@@ -277,67 +277,94 @@ func Fetch(ctx context.Context, rawURL, installationSecret string, policy Destin
 }
 
 // FetchNativeSRS downloads raw rule-set bytes from public HTTPS endpoints only.
-// The same policy applies to redirects, including the route check for each dial.
 func FetchNativeSRS(ctx context.Context, rawURL string, maxBytes int64, lan []string) ([]byte, error) {
-	client := &http.Client{Transport: newFeedTransport(netip.AddrPort{}, net.Dialer{
-		ControlContext: func(ctx context.Context, _, address string, raw syscall.RawConn) error {
-			return bindNativeSRSEgress(ctx, address, lan, raw)
-		},
-	})}
+	client := nativeAssetClient(lan)
 	defer client.CloseIdleConnections()
 	return fetchNativeSRS(ctx, rawURL, maxBytes, client)
 }
 
+// DownloadGeoSite streams the database through the same public HTTPS policy as SRS.
+func DownloadGeoSite(ctx context.Context, rawURL string, maxBytes int64, lan []string, dst io.Writer) error {
+	client := nativeAssetClient(lan)
+	defer client.CloseIdleConnections()
+	return readNativeAsset(ctx, rawURL, maxBytes, "GeoSite", client, func(src io.Reader) error {
+		_, err := io.Copy(dst, src)
+		return err
+	})
+}
+
+func nativeAssetClient(lan []string) *http.Client {
+	return &http.Client{Transport: newFeedTransport(netip.AddrPort{}, net.Dialer{
+		ControlContext: func(ctx context.Context, _, address string, raw syscall.RawConn) error {
+			return bindNativeSRSEgress(ctx, address, lan, raw)
+		},
+	})}
+}
+
 func fetchNativeSRS(ctx context.Context, rawURL string, maxBytes int64, client *http.Client) ([]byte, error) {
-	if maxBytes <= 0 {
-		return nil, errors.New("native SRS download requires a positive byte limit")
-	}
-	ctx, cancel := context.WithTimeout(ctx, feedTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil || !validNativeSRSURL(req.URL) {
-		return nil, errors.New("native SRS URL must be an absolute HTTPS URL without credentials")
-	}
-	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		if !validNativeSRSURL(req.URL) {
-			return errors.New("native SRS redirect requires HTTPS without credentials")
-		}
-		return checkFeedRedirect(req, via)
-	}
-	resp, err := client.Do(req)
+	var body []byte
+	err := readNativeAsset(ctx, rawURL, maxBytes, "native SRS", client, func(src io.Reader) error {
+		var err error
+		body, err = io.ReadAll(src)
+		return err
+	})
 	if err != nil {
-		return nil, downloadError(err, "native SRS")
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("native SRS download: HTTP %d", resp.StatusCode)
-	}
-	media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	if media == "text/html" || media == "application/xhtml+xml" {
-		return nil, errNativeSRSHTML
-	}
-	if resp.ContentLength > maxBytes {
-		return nil, fmt.Errorf("native SRS response exceeds %d bytes", maxBytes)
-	}
-	limited := &io.LimitedReader{R: resp.Body, N: maxBytes}
-	body, err := io.ReadAll(limited)
-	if err != nil {
-		return nil, downloadError(err, "native SRS")
-	}
-	if limited.N == 0 {
-		// Probe one byte without allocating space for an oversized response or
-		// incrementing the caller's limit (which may be MaxInt64).
-		var extra [1]byte
-		if _, err := io.ReadFull(resp.Body, extra[:]); err == nil {
-			return nil, fmt.Errorf("native SRS response exceeds %d bytes", maxBytes)
-		} else if err != io.EOF {
-			return nil, downloadError(err, "native SRS")
-		}
+		return nil, err
 	}
 	if http.DetectContentType(bytes.TrimPrefix(body, []byte{0xef, 0xbb, 0xbf})) == "text/html; charset=utf-8" {
 		return nil, errNativeSRSHTML
 	}
 	return body, nil
+}
+
+func readNativeAsset(ctx context.Context, rawURL string, maxBytes int64, source string, client *http.Client, consume func(io.Reader) error) error {
+	if maxBytes <= 0 {
+		return fmt.Errorf("%s download requires a positive byte limit", source)
+	}
+	ctx, cancel := context.WithTimeout(ctx, feedTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil || !validNativeSRSURL(req.URL) {
+		return fmt.Errorf("%s URL must be an absolute HTTPS URL without credentials", source)
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !validNativeSRSURL(req.URL) {
+			return fmt.Errorf("%s redirect requires HTTPS without credentials", source)
+		}
+		return checkFeedRedirect(req, via)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return downloadError(err, source)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s download: HTTP %d", source, resp.StatusCode)
+	}
+	media, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if media == "text/html" || media == "application/xhtml+xml" {
+		if source == "native SRS" {
+			return errNativeSRSHTML
+		}
+		return errors.New("GeoSite download returned HTML; use the direct HTTPS link to geosite.dat")
+	}
+	if resp.ContentLength > maxBytes {
+		return fmt.Errorf("%s response exceeds %d bytes", source, maxBytes)
+	}
+	limited := &io.LimitedReader{R: resp.Body, N: maxBytes}
+	if err := consume(limited); err != nil {
+		return downloadError(err, source)
+	}
+	if limited.N == 0 {
+		// Probe one byte without growing the caller's limit or retaining the excess.
+		var extra [1]byte
+		if _, err := io.ReadFull(resp.Body, extra[:]); err == nil {
+			return fmt.Errorf("%s response exceeds %d bytes", source, maxBytes)
+		} else if err != io.EOF {
+			return downloadError(err, source)
+		}
+	}
+	return nil
 }
 
 func validNativeSRSURL(u *url.URL) bool {

@@ -42,6 +42,31 @@ export function replaceNativeRuleSet(draft: Config, previous: NativeRuleSet, sou
   return true
 }
 
+// Derive one local SRS for each distinct GeoSite selection. A group can
+// change its selection without rewriting a source still used by another group.
+export function setGeoSiteSelection(draft: Config, group: Group, source?: Omit<NativeRuleSet, 'id'>) {
+  const ordinary = group.native_rule_sets?.filter(id =>
+    !draft.native_rule_sets?.some(item => item.id === id && item.geosite_tags),
+  ) ?? []
+  if (ordinary.length) group.native_rule_sets = ordinary
+  else delete group.native_rule_sets
+  if (source) {
+    const shared = draft.native_rule_sets?.find(item =>
+      item.url === source.url && item.geosite_tags === source.geosite_tags,
+    )
+    if (shared) group.native_rule_sets = [...ordinary, shared.id]
+    else addNativeRuleSet(draft, source, new Set([group]))
+  }
+  pruneUnusedGeoSite(draft)
+}
+
+export function pruneUnusedGeoSite(draft: Config) {
+  const used = new Set(draft.groups?.flatMap(group => group.native_rule_sets ?? []))
+  const sets = draft.native_rule_sets?.filter(source => !source.geosite_tags || used.has(source.id))
+  if (sets?.length) draft.native_rule_sets = sets
+  else delete draft.native_rule_sets
+}
+
 export function removeNativeRuleSet(draft: Config, id: string) {
   setNativeRuleSetGroups(draft, id)
   const remaining = draft.native_rule_sets?.filter(source => source.id !== id)

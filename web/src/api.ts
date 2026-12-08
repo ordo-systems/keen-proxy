@@ -83,6 +83,10 @@ export const api = {
  nativeRuleSetsAvailable: true,
  stageNativeRuleSet: (source: Blob | { url: string }, oneShotToken?: string) =>
    request<{ digest: string }>('POST', `${nativeRuleSetsPath}/stage`, source, { oneShotToken }),
+ geoSiteTags: (url: string, oneShotToken?: string) =>
+   request<{ tags: string[] }>('POST', `${nativeRuleSetsPath}/geosite`, { url }, { oneShotToken }),
+ stageGeoSite: (url: string, tags: string[], oneShotToken?: string) =>
+   request<{ digest: string }>('POST', `${nativeRuleSetsPath}/geosite`, { url, tags }, { oneShotToken }),
  nativeRuleSetStatuses: () => request<NativeRuleSetStatus[]>('GET', nativeRuleSetsPath),
  refreshNativeRuleSet: async (id: string, oneShotToken?: string): Promise<void> => {
    await send('POST', `${nativeRuleSetsPath}/${encodeURIComponent(id)}/refresh`, undefined, { oneShotToken })

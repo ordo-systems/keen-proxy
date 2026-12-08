@@ -265,7 +265,6 @@ func (j *Journal) writeLocked(e *Entry) error {
 		if err := j.scanHistory(false); err != nil {
 			return j.pauseLocked(err)
 		}
-		j.rescan = false
 	}
 	if e.ID == 0 {
 		e.ID = j.next
@@ -290,6 +289,7 @@ func (j *Journal) writeLocked(e *Entry) error {
 	if err != nil {
 		return j.pauseLocked(err)
 	}
+	j.rescan = false
 	j.retryAt = time.Time{}
 	return nil
 }

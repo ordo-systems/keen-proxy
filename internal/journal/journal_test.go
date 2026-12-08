@@ -199,6 +199,35 @@ func TestPersistenceKeepsOldHistoryWhenStorageReturns(t *testing.T) {
 	}
 }
 
+func TestPersistenceRescansAfterOversizedRetry(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "journal")
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		opt := Options{File: filepath.Join(dir, "system.jsonl"), MaxBytes: 512}
+		j := New(opt)
+		defer j.Close()
+		j.Add(Entry{Message: "live during outage"})
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(time.Minute)
+		j.Add(Entry{Message: strings.Repeat("x", 512)})
+		if err := os.WriteFile(opt.File, []byte("{\"id\":25,\"message\":\"old entry\"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		fresh := j.Add(Entry{Message: "new after recovery"})
+		entries := New(opt).Find(Query{}, nil).Entries
+		if fresh.ID != 26 || len(entries) != 2 || entries[0].ID != 26 || entries[1].ID != 25 {
+			t.Fatalf("recovered history is out of order: %+v", entries)
+		}
+	})
+}
+
 func TestFailedRotationKeepsFileBoundedAndMemoryLive(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "system.jsonl")

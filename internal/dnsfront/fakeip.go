@@ -56,10 +56,17 @@ func rewriteFakeIP(req, resp *dns.Msg, receivedAt time.Time, policy FakeIPPolicy
 }
 
 // ResolveFakeIP uses the ordinary filtering and upstream policy without any
-// socket-only rewriting, forwarding of client identity, or DNS route observation.
-func (s *Server) ResolveFakeIP(ctx context.Context, req *dns.Msg, allow func(netip.Addr) bool) (*dns.Msg, error) {
+// socket-only rewriting or DNS route observation. The source of the intercepted
+// connection is used only for the already opted-in trusted DoH resolver.
+func (s *Server) ResolveFakeIP(ctx context.Context, req *dns.Msg, peer netip.AddrPort, allow func(netip.Addr) bool) (*dns.Msg, error) {
 	if len(req.Question) != 1 || req.Question[0].Qclass != dns.ClassINET || req.Question[0].Qtype != dns.TypeA {
 		return nil, errors.New("FakeIP recovery requires an IPv4 DNS question")
+	}
+	if s.cfg.ClientIPUpstream != nil {
+		if !peer.IsValid() {
+			return nil, errors.New("FakeIP recovery requires a client address for per-device DNS")
+		}
+		ctx = context.WithValue(ctx, clientKey{}, peer.String())
 	}
 	upstream, when := s.resolve(ctx, req)
 	if when.IsZero() || upstream.Rcode != dns.RcodeSuccess || upstream.Truncated {

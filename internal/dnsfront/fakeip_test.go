@@ -43,7 +43,7 @@ func TestFakeIPSocketAnswersAndRealResolution(t *testing.T) {
 		}
 	}
 	req := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
-	resolved, err := s.ResolveFakeIP(context.Background(), req, func(ip netip.Addr) bool { return ip == real })
+	resolved, err := s.ResolveFakeIP(context.Background(), req, netip.AddrPort{}, func(ip netip.Addr) bool { return ip == real })
 	if err != nil || firstA(resolved) != real.String() {
 		t.Fatalf("real resolution: %v %v", resolved, err)
 	}

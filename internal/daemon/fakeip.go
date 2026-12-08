@@ -12,6 +12,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/fakeip"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"github.com/sagernet/sing-box/adapter"
 )
 
 // fakeIPState pairs the installed interception policy with its real DNS server.
@@ -77,7 +78,11 @@ func (d *Daemon) resolveFakeIP(ctx context.Context, generation engine.Generation
 		return nil, errors.New("FakeIP DNS policy is not active")
 	}
 	ctx = context.WithValue(ctx, fakeIPGenerationKey{}, generation)
-	resp, err := state.resolver.ResolveFakeIP(ctx, q, state.allowReal)
+	var peer netip.AddrPort
+	if meta := adapter.ContextFrom(ctx); meta != nil {
+		peer = meta.Source.AddrPort()
+	}
+	resp, err := state.resolver.ResolveFakeIP(ctx, q, peer, state.allowReal)
 	if d.fakeIP.Load() != state || d.eng.Generation() != generation {
 		return nil, errors.New("FakeIP DNS policy changed during resolution")
 	}

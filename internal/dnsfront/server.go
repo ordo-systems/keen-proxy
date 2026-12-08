@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,6 +29,8 @@ const (
 	routeWaitLimit = 500 * time.Millisecond
 	routeWaitPoll  = 25 * time.Millisecond
 	routeWaitSlots = 32
+
+	routeWarnInterval = time.Minute
 )
 
 // AnswerRoute checks a device answer against the active fallback rules.
@@ -91,6 +94,8 @@ type Server struct {
 	udpWriteMu sync.Mutex
 	routeWait  chan struct{}
 	tcp        *dns.Server
+
+	routeWarnAfter atomic.Int64
 }
 
 // upstream adds a synchronized retry cooldown to one configured resolver.
@@ -254,10 +259,23 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketCon
 	ctx = context.WithValue(ctx, clientKey{}, w.RemoteAddr().String())
 	resp, receivedAt := s.resolve(ctx, req)
 	route := s.observeReply(req, resp, receivedAt, generation)
-	if !s.awaitRoute(route, generation) {
+	rejection := s.awaitRoute(route, generation)
+	if rejection != "" {
 		resp, receivedAt = reply(req, dns.RcodeServerFailure), time.Time{}
 	}
 	s.writeReply(w, req, resp, receivedAt, route.Check, admission, generation, udpConn)
+	if rejection != "" && rejection != "canceled" {
+		s.warnRouteRejection(rejection)
+	}
+}
+
+// Keep diagnostics outside the reply and admission locks, without logging
+// query names or turning a burst of unavailable routes into a burst of writes.
+func (s *Server) warnRouteRejection(reason string) {
+	now := time.Now()
+	if next := s.routeWarnAfter.Load(); now.UnixNano() >= next && s.routeWarnAfter.CompareAndSwap(next, now.Add(routeWarnInterval).UnixNano()) {
+		s.cfg.Log.Warn("DNS answer withheld: fallback route unavailable", "reason", reason)
+	}
 }
 
 func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt time.Time, ready func() bool, admission *Admission, generation <-chan struct{}, udpConn net.PacketConn) {
@@ -334,17 +352,17 @@ func (s *Server) observeReply(req, resp *dns.Msg, receivedAt time.Time, generati
 
 // Only misses sleep; each poll checks a bounded answer against the already
 // loaded sets. Neither the shared UDP writer nor Apply admission is held.
-func (s *Server) awaitRoute(route AnswerRoute, generation <-chan struct{}) bool {
+func (s *Server) awaitRoute(route AnswerRoute, generation <-chan struct{}) string {
 	if route.Check == nil || route.Check() {
-		return true
+		return ""
 	}
 	if route.Publish == nil {
-		return false
+		return "answer cannot be published"
 	}
 	select {
 	case s.routeWait <- struct{}{}:
 	default:
-		return false
+		return "wait slots full"
 	}
 	defer func() { <-s.routeWait }()
 	until := time.Now().Add(routeWaitLimit)
@@ -356,17 +374,17 @@ func (s *Server) awaitRoute(route AnswerRoute, generation <-chan struct{}) bool 
 	for {
 		select {
 		case <-s.lifetime.Done():
-			return false
+			return "canceled"
 		case <-generation:
-			return false
+			return "canceled"
 		case <-deadline.C:
-			return false
+			return "timeout"
 		case <-poll.C:
 			if !time.Now().Before(until) {
-				return false
+				return "timeout"
 			}
 			if route.Check() {
-				return true
+				return ""
 			}
 		}
 	}

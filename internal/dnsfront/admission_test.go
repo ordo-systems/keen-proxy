@@ -1,11 +1,14 @@
 package dnsfront
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -386,6 +389,24 @@ func TestLANReplyWithoutActiveRouteReturnsSERVFAIL(t *testing.T) {
 	}
 }
 
+func TestRouteRejectionWarningIsRateLimited(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		s := New(Config{Log: slog.New(slog.NewTextHandler(&logs, nil))})
+		defer s.CloseIdle()
+		s.warnRouteRejection("wait slots full")
+		s.warnRouteRejection("timeout")
+		if got := logs.String(); strings.Count(got, "DNS answer withheld") != 1 || !strings.Contains(got, "wait slots full") {
+			t.Fatalf("unexpected warnings during burst: %s", got)
+		}
+		time.Sleep(time.Minute)
+		s.warnRouteRejection("timeout")
+		if got := logs.String(); strings.Count(got, "DNS answer withheld") != 2 || !strings.Contains(got, "timeout") {
+			t.Fatalf("missing warning after cooldown: %s", got)
+		}
+	})
+}
+
 func TestRouteWaitCancellationAndCapacity(t *testing.T) {
 	for _, retire := range []bool{false, true} {
 		name := "listener close"
@@ -400,7 +421,7 @@ func TestRouteWaitCancellationAndCapacity(t *testing.T) {
 				defer s.CloseIdle()
 				_, generation := gate.begin(t.Context(), nil)
 				started := make(chan struct{}, routeWaitSlots)
-				done := make(chan bool, routeWaitSlots)
+				done := make(chan string, routeWaitSlots)
 				route := AnswerRoute{
 					Check:   func() bool { return false },
 					Publish: func() { started <- struct{}{} },
@@ -410,7 +431,7 @@ func TestRouteWaitCancellationAndCapacity(t *testing.T) {
 					go func() { done <- s.awaitRoute(route, generation) }()
 					<-started
 				}
-				if s.awaitRoute(route, generation) || !time.Now().Equal(start) {
+				if got := s.awaitRoute(route, generation); got != "wait slots full" || !time.Now().Equal(start) {
 					t.Fatal("an extra reply waited with no free route wait slot")
 				}
 				if retire {
@@ -420,7 +441,7 @@ func TestRouteWaitCancellationAndCapacity(t *testing.T) {
 					s.CloseIdle()
 				}
 				for range routeWaitSlots {
-					if <-done {
+					if <-done != "canceled" {
 						t.Error("canceled wait admitted an uncovered route")
 					}
 				}

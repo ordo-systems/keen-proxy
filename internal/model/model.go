@@ -495,7 +495,7 @@ func (g Group) MatchesNDMSProfile(p NDMSProfile) bool {
 	return g.Target != TargetBlock && (p.AllGroups || slices.Contains(g.NDMSProfiles, p.ID))
 }
 
-// Network applies a routing policy to a CIDR unless a client overrides it.
+// Network applies a routing policy to an IPv4 subnet unless a client overrides it.
 type Network struct {
 	Name   string `yaml:"name" json:"name"`
 	CIDR   string `yaml:"cidr" json:"cidr"`
@@ -507,7 +507,7 @@ type Network struct {
 type Client struct {
 	Name   string `yaml:"name" json:"name"`
 	MAC    string `yaml:"mac" json:"mac"`
-	IP     string `yaml:"ip,omitempty" json:"ip,omitempty"` // static address; otherwise resolved from ARP/DHCP
+	IP     string `yaml:"ip,omitempty" json:"ip,omitempty"` // static IPv4 address; otherwise resolved from ARP/DHCP
 	Mode   Mode   `yaml:"mode,omitempty" json:"mode,omitempty"`
 	Target string `yaml:"target,omitempty" json:"target,omitempty"`
 }
@@ -834,8 +834,8 @@ func (c *Config) Validate() error {
 	}
 	for i, n := range c.Networks {
 		where := fmt.Sprintf("networks[%d] %q", i, n.Name)
-		if _, err := netip.ParsePrefix(n.CIDR); err != nil {
-			add("%s: cidr: %v", where, err)
+		if cidr, err := netip.ParsePrefix(n.CIDR); err != nil || !cidr.Addr().Is4() {
+			add("networks[%d].cidr: expected an IPv4 CIDR", i)
 		}
 		validateMode(where, n.Mode, false, add)
 		target(where, n.Target, n.Mode != ModeFull)
@@ -855,8 +855,8 @@ func (c *Config) Validate() error {
 			macs[mac.String()] = true
 		}
 		if cl.IP != "" {
-			if _, err := netip.ParseAddr(cl.IP); err != nil {
-				add("%s: ip: %v", where, err)
+			if ip, err := netip.ParseAddr(cl.IP); err != nil || !ip.Is4() {
+				add("clients[%d].ip: expected an IPv4 address", i)
 			}
 		}
 		validateMode(where, cl.Mode, true, add)

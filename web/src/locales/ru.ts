@@ -729,6 +729,8 @@ const ru = {
     deleteNetworkFor: 'Удалить сеть {name}',
     networkName: 'Название сети',
     networkCIDR: 'CIDR сети',
+    invalidNetworkCIDR: 'Укажите подсеть IPv4 в формате CIDR, например 192.168.1.0/24.',
+    invalidStaticIPv4: 'Статический IP клиента должен быть адресом IPv4 без длины префикса.',
     inheritanceCount: '{n} из {total} используют настройки сети',
     unconfiguredNetwork: 'Нет настроенной политики сети',
     noMatchingNetwork: 'Нет подходящей сети',

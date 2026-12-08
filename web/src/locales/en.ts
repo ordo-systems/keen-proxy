@@ -730,6 +730,8 @@ const en: Messages = {
     deleteNetworkFor: 'Delete network {name}',
     networkName: 'Network name',
     networkCIDR: 'Network CIDR',
+    invalidNetworkCIDR: 'Enter an IPv4 subnet in CIDR notation, such as 192.168.1.0/24.',
+    invalidStaticIPv4: 'The static client IP must be an IPv4 address without a prefix.',
     inheritanceCount: '{n} of {total} use network settings',
     unconfiguredNetwork: 'No network policy configured',
     noMatchingNetwork: 'No matching network',

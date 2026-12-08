@@ -138,6 +138,42 @@ func TestMultiLANRejectsOversizedFirewallPlan(t *testing.T) {
 	}
 }
 
+func TestValidateLANSourceAddresses(t *testing.T) {
+	for _, tc := range []struct {
+		name, cidr, ip string
+		badCIDR, badIP bool
+	}{
+		{name: "IPv4", cidr: "192.168.7.10/24", ip: "192.168.7.10"},
+		{name: "discovered client", cidr: "0.0.0.0/0"},
+		{name: "IPv6", cidr: "2001:db8::/32", ip: "2001:db8::1", badCIDR: true, badIP: true},
+		{name: "zoned IPv6", cidr: "fe80::%eth0/64", ip: "fe80::1%eth0", badCIDR: true, badIP: true},
+		{name: "mapped IPv6", cidr: "::ffff:192.168.7.0/120", ip: "::ffff:192.168.7.10", badCIDR: true, badIP: true},
+		{name: "wrong forms", cidr: "192.168.7.0", ip: "192.168.7.10/32", badCIDR: true, badIP: true},
+		{name: "invalid prefix length", cidr: "192.168.7.0/33", badCIDR: true},
+		{name: "leading zero in prefix length", cidr: "192.168.7.0/024", badCIDR: true},
+		{name: "positive sign in prefix length", cidr: "192.168.7.0/+24", badCIDR: true},
+		{name: "negative sign in prefix length", cidr: "192.168.7.0/-0", badCIDR: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(validYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.Networks[0].CIDR = tc.cidr
+			cfg.Clients[0].IP = tc.ip
+			// Destination entries and DNS upstreams are not LAN source addresses.
+			cfg.Groups[0].Entries = append(cfg.Groups[0].Entries, "2001:db8::/32")
+			cfg.DNS.Upstreams = append(cfg.DNS.Upstreams, "2001:db8::53")
+			err = cfg.Validate()
+			if tc.badCIDR != (err != nil && strings.Contains(err.Error(), "networks[0].cidr: expected an IPv4 CIDR")) ||
+				tc.badIP != (err != nil && strings.Contains(err.Error(), "clients[0].ip: expected an IPv4 address")) ||
+				!tc.badCIDR && !tc.badIP && err != nil {
+				t.Fatalf("unexpected validation result: %v", err)
+			}
+		})
+	}
+}
+
 func TestValidateCollectsAllErrors(t *testing.T) {
 	bad := strings.NewReplacer(
 		"target: fi\n    entries", "target: nope\n    entries",

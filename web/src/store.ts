@@ -2,6 +2,7 @@ import { computed, reactive, ref, shallowRef, toRaw, watch } from 'vue'
 import { api } from './api'
 import { ApiError } from './apiError'
 import { dnsUpstreamsIncomplete } from './dnsSettings'
+import { isLANClientIP, isLANNetworkCIDR } from './lanDiscovery'
 import { openWrtScopeIssues } from './openwrtScope'
 import { t } from './i18n'
 import type { Client, Config, Device, Group, Status } from './types'
@@ -423,6 +424,10 @@ export const store = {
     if (!state.config || state.applying) return Promise.resolve()
     if (invalidDNSUpstreams.value) return Promise.reject(new Error(t('settings.dnsUpstreamsRequired')))
     if (invalidOpenWrtScope.value) return Promise.reject(new Error(t('openwrtScope.invalidDraft')))
+    const invalidNetwork = state.config.networks?.findIndex(network => !isLANNetworkCIDR(network.cidr)) ?? -1
+    if (invalidNetwork !== -1) return Promise.reject(new Error(`networks[${invalidNetwork}].cidr: ${t('clients.invalidNetworkCIDR')}`))
+    const invalidClient = state.config.clients?.findIndex(client => !isLANClientIP(client.ip)) ?? -1
+    if (invalidClient !== -1) return Promise.reject(new Error(`clients[${invalidClient}].ip: ${t('clients.invalidStaticIPv4')}`))
     return sendDraft({
       sent: JSON.stringify(state.config),
       clients: state.config.clients ? [...state.config.clients] : [],

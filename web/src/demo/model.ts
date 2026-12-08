@@ -6,6 +6,7 @@ import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
 import { dnsTunnelError, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
 import { isGeoDownloadConnection } from '../geoip.ts'
 import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../groups.ts'
+import { isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
 import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
 // Only synthetic examples are bundled; the demo never imports runtime configuration.
@@ -163,6 +164,12 @@ function validate(config: Config) {
     throw new Error('api.tls_cert_file and api.tls_key_file must be set together')
   }
   const ingress = validateIngress(config)
+  for (const [index, network] of config.networks?.entries() ?? []) {
+    if (!isLANNetworkCIDR(network.cidr)) throw new Error(`networks[${index}].cidr: expected an IPv4 CIDR`)
+  }
+  for (const [index, client] of config.clients?.entries() ?? []) {
+    if (!isLANClientIP(client.ip)) throw new Error(`clients[${index}].ip: expected an IPv4 address`)
+  }
   const connections = config.connections ?? []
   const ids = connections.map(c => c.id)
   if (new Set(ids).size !== ids.length || ids.some(id => !id)) throw new Error('Connection IDs must be non-empty and unique')

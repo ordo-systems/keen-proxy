@@ -20,7 +20,7 @@ import { deviceDisplayName, deviceMatches } from '../deviceNames'
 import { deviceIndex, deviceOnline, observedDevices } from '../deviceIndex'
 import { normalizeMAC } from '../mac.ts'
 import { api } from '../api'
-import { discoveredLANs, discoveredLANState, inNet, setDiscoveredLANMode } from '../lanDiscovery'
+import { discoveredLANs, discoveredLANState, inNet, isLANClientIP, isLANNetworkCIDR, setDiscoveredLANMode } from '../lanDiscovery'
 import { routerInterfaceName } from '../routerInterface'
 import { ndmsRoutingProfiles } from '../ndmsPolicy'
 import {
@@ -178,13 +178,14 @@ interface Section {
   net?: Network
   detected?: (typeof detected.value)[number]
   key: string
+  invalidCIDR: boolean
   rows: PolicyRow[]
   total: number
   inherited: number
 }
 
 function section(key: string, net?: Network, discovered?: Section['detected']): Section {
-  return { key, net, detected: discovered, rows: [], total: 0, inherited: 0 }
+  return { key, net, detected: discovered, invalidCIDR: !!net && !isLANNetworkCIDR(net.cidr), rows: [], total: 0, inherited: 0 }
 }
 
 // Merge configured and ARP-discovered devices, deduplicating by MAC.
@@ -464,7 +465,21 @@ function modeText(m: string) {
           <template v-if="sec.net">
             <NInput v-model:value="sec.net.name" size="tiny" class="net-name" :input-props="{ 'aria-label': t('clients.networkName') }" />
             <span v-if="sec.detected || !canEditManually" class="chip mono">{{ sec.detected?.subnet.cidr ?? (sec.net.cidr || '—') }}</span>
-            <NInput v-else v-model:value="sec.net.cidr" size="tiny" class="mono net-cidr" placeholder="192.168.1.0/24" :input-props="{ 'aria-label': t('clients.networkCIDR') }" />
+            <div v-else class="net-field">
+              <NInput
+                v-model:value="sec.net.cidr"
+                size="tiny"
+                class="mono net-cidr"
+                placeholder="192.168.1.0/24"
+                :status="sec.invalidCIDR ? 'error' : undefined"
+                :input-props="{
+                  'aria-label': t('clients.networkCIDR'),
+                  'aria-invalid': sec.invalidCIDR,
+                  'aria-describedby': sec.invalidCIDR ? `${sec.key}-cidr-error` : undefined,
+                }"
+              />
+              <small v-if="sec.invalidCIDR" :id="`${sec.key}-cidr-error`" class="source-error">{{ t('clients.invalidNetworkCIDR') }}</small>
+            </div>
             <span class="group-count muted">{{ t('clients.inheritanceCount', { n: sec.inherited, total: sec.total }) }}</span>
             <span class="spacer" />
             <label v-if="sec.detected || canEditManually" class="net-field">
@@ -579,6 +594,7 @@ function modeText(m: string) {
             <span class="row-field">
               <small class="m-label muted">{{ t('clients.thIP') }}</small>
               <span><span class="chip mono">{{ r.ip || '—' }}</span></span>
+              <small v-if="!isLANClientIP(r.client?.ip)" class="source-error">{{ t('clients.invalidStaticIPv4') }}</small>
             </span>
             <span class="row-field">
               <small class="m-label muted">{{ t('clients.thMAC') }}</small>
@@ -646,6 +662,7 @@ function modeText(m: string) {
 .device-identity { display:flex; flex-direction:column; min-width:0; gap:3px; }
 .device-identity small { overflow-wrap:anywhere; }
 .conflict-note { color: var(--warn); }
+.source-error { color: var(--bad); }
 .title-icon {
   color: #60a5fa;
 }

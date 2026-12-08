@@ -16,6 +16,15 @@ function range(cidr: string): [number, number] | undefined {
   return [start, start + size - 1]
 }
 
+// LAN source fields use Go netip syntax, not the destination-entry grammar.
+export function isLANNetworkCIDR(value: unknown): boolean {
+  return typeof value === 'string' && range(value) !== undefined
+}
+
+export function isLANClientIP(value: unknown): boolean {
+  return value == null || value === '' || (typeof value === 'string' && ip4(value) !== null)
+}
+
 function overlaps(a: [number, number], b: [number, number]) {
   return a[0] <= b[1] && b[0] <= a[1]
 }

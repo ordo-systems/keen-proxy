@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -95,7 +94,8 @@ type Server struct {
 	routeWait  chan struct{}
 	tcp        *dns.Server
 
-	routeWarnAfter atomic.Int64
+	routeWarnMu    sync.Mutex
+	routeWarnAfter time.Time
 }
 
 // upstream adds a synchronized retry cooldown to one configured resolver.
@@ -263,8 +263,8 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketCon
 	if rejection != "" {
 		resp, receivedAt = reply(req, dns.RcodeServerFailure), time.Time{}
 	}
-	s.writeReply(w, req, resp, receivedAt, route.Check, admission, generation, udpConn)
-	if rejection != "" && rejection != "canceled" {
+	current := s.writeReply(w, req, resp, receivedAt, route.Check, admission, generation, udpConn)
+	if current && rejection != "" && rejection != "canceled" {
 		s.warnRouteRejection(rejection)
 	}
 }
@@ -272,28 +272,36 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketCon
 // Keep diagnostics outside the reply and admission locks, without logging
 // query names or turning a burst of unavailable routes into a burst of writes.
 func (s *Server) warnRouteRejection(reason string) {
+	s.routeWarnMu.Lock()
 	now := time.Now()
-	if next := s.routeWarnAfter.Load(); now.UnixNano() >= next && s.routeWarnAfter.CompareAndSwap(next, now.Add(routeWarnInterval).UnixNano()) {
-		s.cfg.Log.Warn("DNS answer withheld: fallback route unavailable", "reason", reason)
+	if now.Before(s.routeWarnAfter) {
+		s.routeWarnMu.Unlock()
+		return
 	}
+	s.routeWarnAfter = now.Add(routeWarnInterval)
+	s.routeWarnMu.Unlock()
+	s.cfg.Log.Warn("DNS answer withheld: fallback route unavailable", "reason", reason)
 }
 
-func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt time.Time, ready func() bool, admission *Admission, generation <-chan struct{}, udpConn net.PacketConn) {
+// writeReply reports whether the reply for the current generation was sent.
+func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt time.Time, ready func() bool, admission *Admission, generation <-chan struct{}, udpConn net.PacketConn) bool {
 	_, isUDP := w.RemoteAddr().(*net.UDPAddr)
 	if isUDP {
 		// Wait for the shared socket before acquiring the policy read lock.
 		s.udpWriteMu.Lock()
 		defer s.udpWriteMu.Unlock()
 	}
+	current := true
 	if admission != nil {
 		if !admission.admit(generation) {
+			current = false
 			resp, receivedAt = reply(req, dns.RcodeServerFailure), time.Time{}
 		} else {
 			defer admission.mu.RUnlock()
 		}
 	}
 	if s.lifetime.Err() != nil {
-		return
+		return false
 	}
 	if !receivedAt.IsZero() {
 		live := finalizeAnswerTTLs(resp, receivedAt, time.Now())
@@ -315,7 +323,7 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 		}
 		resp.Truncate(int(size))
 		if err := udpConn.SetWriteDeadline(time.Now().Add(socketWriteTimeout)); err != nil {
-			return
+			return false
 		}
 		defer udpConn.SetWriteDeadline(time.Time{})
 	} else if resp.Len() > dns.MaxMsgSize {
@@ -331,7 +339,7 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 	if ready != nil && resp.Rcode == dns.RcodeSuccess && !ready() {
 		resp = reply(req, dns.RcodeServerFailure)
 	}
-	_ = w.WriteMsg(resp)
+	return w.WriteMsg(resp) == nil && current
 }
 
 func (s *Server) observeReply(req, resp *dns.Msg, receivedAt time.Time, generation <-chan struct{}) AnswerRoute {

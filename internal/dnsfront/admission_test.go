@@ -284,11 +284,15 @@ func TestQueuedUDPReplyRechecksGeneration(t *testing.T) {
 type pendingUDPReply struct {
 	dns.ResponseWriter
 	ready chan struct{}
+	calls int
 	wrote bool
 }
 
 func (w *pendingUDPReply) RemoteAddr() net.Addr {
-	close(w.ready)
+	w.calls++
+	if w.calls == 2 { // The first lookup identifies the client during resolution.
+		close(w.ready)
+	}
 	return &net.UDPAddr{}
 }
 
@@ -298,14 +302,21 @@ func (w *pendingUDPReply) WriteMsg(*dns.Msg) error {
 }
 
 func TestClosingListenerDiscardsQueuedUDPReply(t *testing.T) {
-	s := startServer(t, Config{})
+	var logs bytes.Buffer
+	s := startServer(t, Config{
+		Upstreams: []model.Upstream{fakeUpstream(t, "192.0.2.34")},
+		Log:       slog.New(slog.NewTextHandler(&logs, nil)),
+		Observe: func(string, *dns.Msg, time.Time) AnswerRoute {
+			return AnswerRoute{Check: func() bool { return false }}
+		},
+	})
 	w := &pendingUDPReply{ready: make(chan struct{})}
 	q := new(dns.Msg).SetQuestion("app.example.test.", dns.TypeA)
 	s.udpWriteMu.Lock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.writeReply(w, q, reply(q, dns.RcodeSuccess), time.Time{}, nil, nil, nil, s.udp.PacketConn)
+		s.serve(w, q, s.udp.PacketConn)
 	}()
 	select {
 	case <-w.ready:
@@ -318,6 +329,9 @@ func TestClosingListenerDiscardsQueuedUDPReply(t *testing.T) {
 	<-done
 	if w.wrote {
 		t.Fatal("queued response wrote after shutdown canceled the listener lifetime")
+	}
+	if strings.Contains(logs.String(), "DNS answer withheld") {
+		t.Fatal("canceled response reported an unavailable route")
 	}
 }
 

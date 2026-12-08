@@ -52,7 +52,7 @@ func (d *Demo) Config() *model.Config {
 // Apply validates and retains the supplied configuration in memory without network effects.
 func (d *Demo) Apply(ctx context.Context, cfg *model.Config) error {
 	cfg.Defaults()
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.ValidateDraft(); err != nil {
 		d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Target: "config", Result: "error", Details: err.Error()})
 		return err
 	}

@@ -68,9 +68,10 @@ Earlier releases accepted WireGuard peers that can never connect: an endpoint wi
 To correct the settings in the panel:
 
 1. If several enabled WireGuard connections are affected, use the switch to turn them all off. Do not choose **Apply** yet. Saving a WireGuard connection checks the whole draft, so another enabled invalid peer would block the save.
-2. Open each affected connection, correct the field named in the message, and save it. Correct or remove a DNS server with port `0` under **Settings → DNS**.
-3. Turn the connections you switched off back on.
-4. Choose **Apply** once. If KeenProxy started in `management-only` mode, interception stays inactive until this Apply succeeds.
+2. Before saving any WireGuard edits, correct or remove any DNS server with port `0` under **Settings → DNS**. Leave the DNS change in the draft; an invalid DNS port also blocks a WireGuard save.
+3. Open each affected connection, correct the field named in the message, and save it.
+4. Turn the connections you switched off back on.
+5. Choose **Apply** once. If KeenProxy started in `management-only` mode, interception stays inactive until this Apply succeeds.
 
 ## Why does the watchdog restore interception rules?
 

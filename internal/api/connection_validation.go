@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"regexp"
@@ -43,23 +42,6 @@ func invalidProfileField(field string) error {
 	return fmt.Errorf("invalid connection field format: %s", field)
 }
 
-// validWGKey requires a base64-encoded 32-byte WireGuard key.
-func validWGKey(value string) bool {
-	raw, err := base64.StdEncoding.DecodeString(value)
-	return err == nil && len(raw) == 32
-}
-func validateWGKeys(wg *model.WireGuard) error {
-	if wg == nil {
-		return nil
-	}
-	if !validWGKey(wg.PrivateKey) || !validWGKey(wg.Peer.PublicKey) {
-		return invalidProfileField("WireGuard key")
-	}
-	if wg.Peer.PresharedKey != "" && !validWGKey(wg.Peer.PresharedKey) {
-		return invalidProfileField("WireGuard key")
-	}
-	return nil
-}
 func profileString(out map[string]any, key string) string {
 	value, _ := out[key].(string)
 	return value
@@ -88,9 +70,6 @@ func validateOutboundFields(out map[string]any, feedMember bool) error {
 }
 func validateProfileFields(cfg *model.Config) error {
 	for _, connection := range cfg.Connections {
-		if err := validateWGKeys(connection.WireGuard); err != nil {
-			return err
-		}
 		if err := validateOutboundFields(connection.Outbound, connection.Subscription != ""); err != nil {
 			return err
 		}

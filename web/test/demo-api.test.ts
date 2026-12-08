@@ -202,6 +202,38 @@ test('demo validates, applies and exports additional ingress interfaces in order
   assert.deepEqual((await api.previousConfig()).lan.additional_interfaces, names)
 })
 
+test('demo validates IPv4 LAN sources without restricting IPv6 destinations or upstreams', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = structuredClone(original)
+  draft.networks = [{ name: 'Home', cidr: '192.168.7.10/24', mode: 'split' }]
+  draft.clients = [
+    { name: 'Static device', mac: '02:00:00:00:00:10', ip: '192.168.7.10' },
+    { name: 'Discovered device', mac: '02:00:00:00:00:11' },
+  ]
+  draft.groups = [{ name: 'IPv6 destination', target: 'direct', entries: ['2001:db8::/32'] }]
+  draft.dns.upstreams = ['2001:db8::53']
+  for (const cidr of ['2001:db8::/32', 'fe80::%eth0/64', '::ffff:192.168.7.0/120',
+    '', '192.168.7.0', '192.168.7.0/33', '192.168.7.0/024', '192.168.7.0/+24', '192.168.7.0/-0']) {
+    const invalid = { ...draft, networks: [{ ...draft.networks[0], cidr }] }
+    const error = /networks\[0\]\.cidr: expected an IPv4 CIDR/
+    await assert.rejects(api.validateConfig(invalid), error, cidr)
+    await assert.rejects(api.saveConfig(invalid), error, cidr)
+  }
+  for (const ip of ['2001:db8::1', 'fe80::1%eth0', '::ffff:192.168.7.10',
+    '192.168.7.10/32', '192.168.7.010', '192.168.7.10 ']) {
+    const invalid = { ...draft, clients: [{ ...draft.clients[0], ip }] }
+    const error = /clients\[0\]\.ip: expected an IPv4 address/
+    await assert.rejects(api.validateConfig(invalid), error, ip)
+    await assert.rejects(api.saveConfig(invalid), error, ip)
+  }
+  assert.deepEqual(await api.config(), original)
+  assert.deepEqual(await api.validateConfig(draft), { ok: true })
+  const saved = await api.saveConfig(draft)
+  assert.deepEqual(saved.networks, draft.networks)
+  assert.deepEqual(saved.clients, draft.clients)
+})
+
 test('demo DNS Check previews draft DNS but only uses applied connection profiles', async (t) => {
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected network request') })
   const original = await api.config()

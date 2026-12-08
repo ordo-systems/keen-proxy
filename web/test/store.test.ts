@@ -74,6 +74,29 @@ test('the shared draft treats empty and omitted additional ingress interfaces al
   assert.equal(store.dirty.value, false)
 })
 
+test('Apply leaves invalid LAN sources in the editable draft without sending a PUT', async (t) => {
+  const baseline = store.state.saved
+  const save = t.mock.method(api, 'saveConfig', async (snapshot: Config) => snapshot)
+  t.mock.method(api, 'status', async () => status('now'))
+  const draft = config()
+  draft.networks = [{ name: 'Home', cidr: '2001:db8::/32', mode: 'off' }]
+  draft.clients = [{ name: 'Phone', mac: '02:00:00:00:00:10', ip: 'fe80::1%eth0' }]
+  store.setDraft(draft)
+  const editable = store.state.config!
+  await assert.rejects(store.apply(), /networks\[0\]\.cidr/)
+  editable.networks![0].cidr = '192.168.7.0/24'
+  await assert.rejects(store.apply(), /clients\[0\]\.ip/)
+  assert.equal(save.mock.calls.length, 0)
+  assert.equal(store.state.saved, baseline)
+  assert.equal(editable.clients![0].ip, 'fe80::1%eth0')
+  assert.equal(store.dirty.value, true)
+
+  editable.clients![0].ip = '192.168.7.10'
+  await store.apply()
+  assert.equal(store.applied.value?.clients?.[0].ip, '192.168.7.10')
+  assert.equal(store.dirty.value, false)
+})
+
 test('one validated rule set is shared by ordinary draft groups and takes effect only on Apply', async (t) => {
   const initial = config()
   initial.intercept.mode = 'tproxy'

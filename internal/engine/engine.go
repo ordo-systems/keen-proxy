@@ -182,6 +182,7 @@ func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare f
 			return false, fmt.Errorf("start interception listeners: %w", err)
 		}
 	}
+	state.router = instance.Router()
 	e.activeGeneration.Store(state)
 	return true, nil
 }
@@ -236,6 +237,16 @@ func (e *Engine) closeLocked() error {
 // Generation snapshots the running instance without acquiring the engine lock.
 func (e *Engine) Generation() Generation {
 	return Generation{state: e.activeGeneration.Load()}
+}
+
+// RuleSetAt reads the published router's immutable tag index without the
+// engine mutex. A caller must confirm the generation after checking content.
+func (e *Engine) RuleSetAt(generation Generation, tag string) adapter.RuleSet {
+	if generation.state == nil || generation.state != e.activeGeneration.Load() {
+		return nil
+	}
+	set, _ := generation.state.router.RuleSet(tag)
+	return set
 }
 
 // OutboundAt looks up tag only on the captured instance. A later swap cancels

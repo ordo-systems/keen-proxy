@@ -39,6 +39,8 @@ ip -n wan addr add 198.51.100.3/24 dev eth0 # ordinary site; .2 hosts DNS and tu
 ip -n wan addr add 198.51.100.4/24 dev eth0 # Steam: reachable directly, but mapped to Finland by GeoIP
 ip -n wan addr add 198.51.100.5/24 dev eth0 # DNS fallback: RU, direct without a rule
 ip -n wan addr add 198.51.100.6/24 dev eth0 # SOCKS endpoint shared by the router profile and the application
+ip -n wan addr add 198.51.100.7/24 dev eth0
+ip -n wan addr add 198.51.100.8/24 dev eth0
 ip -n wan link set eth0 up && ip -n wan link set lo up
 ip -n wan route add 192.168.77.11/32 via 198.51.100.1
 ip -n wan route add 192.168.77.12/32 via 198.51.100.1
@@ -47,11 +49,14 @@ ip -n wan route add 192.168.77.12/32 via 198.51.100.1
 ECH_RDATA=$(python3 /work/test/netns/ech-client.py rr)
 ip netns exec wan dnsmasq -k --no-resolv --no-hosts --listen-address=198.51.100.2,198.51.100.3 --bind-interfaces \
 	--local-ttl=5 --address=/fallback.test/198.51.100.5 --address=/unrelated.test/198.51.100.5 \
+	--host-record=first-udp.cold.test,198.51.100.7,30 --host-record=first-tcp.cold.test,198.51.100.8,30 \
 	--dns-rr="fallback.test,65,$ECH_RDATA" --dns-rr="unrelated.test,65,$ECH_RDATA" \
 	--address=/example.test/198.51.100.2 --address=/ads.test/198.51.100.2 --log-queries --log-facility=/tmp/dnsmasq.log &
 ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.3 >/tmp/http.log 2>&1 &
 ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.4 >/tmp/steam.log 2>&1 &
 ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.5 >/tmp/fallback-http.log 2>&1 &
+ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.7 >/tmp/first-udp-http.log 2>&1 &
+ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.8 >/tmp/first-tcp-http.log 2>&1 &
 # Hidden targets exist only inside the WAN namespace and have no router route.
 # Reaching them proves use of the configured tunnel server.
 ip -n wan addr add 203.0.113.80/32 dev lo
@@ -106,6 +111,7 @@ groups:
   - {name: Advertising, target: block, entries: ["ads.test"]}
   - {name: All except Russia, target: ss, countries: [RU], except: true}
   - {name: Via VLESS, target: vless, entries: ["hidden.test"]}
+  - {name: First DNS connection, target: vless, entries: ["cold.test"]}
   - {name: SOCKS endpoint via VPN, target: vless, entries: ["198.51.100.6/32"]}
   - {name: Console traffic via SOCKS, target: socks, entries: ["203.0.113.82/32"]}
   - {name: Steam direct, target: direct, entries: ["steam.test"]}
@@ -253,6 +259,27 @@ for transport in +notcp +tcp; do
 	[ "$a" = "0.0.0.0" ] || fail "DNS interception not restored on Apply ($transport): '$a'"
 done
 ok "clearing DNS bypass through Apply restores UDP/TCP interception"
+
+# The background resolver knows only cold.test, not either of these names.
+# Use a distinct fresh address per transport and make exactly one connection.
+first_dns_connection() {
+	transport=$1
+	name=$2
+	want=$3
+	answer=$(ip netns exec client dig "$transport" +noall +answer +stats +time=2 +tries=1 @192.168.77.1 "$name" A)
+	address=$(printf '%s\n' "$answer" | awk '$4 == "A" {print $5}')
+	[ "$address" = "$want" ] || fail "fresh DNS answer for $name: '$answer'"
+	ip netns exec client curl -fsS -m 3 --http1.0 -H 'Host:' "http://$address/" >/dev/null ||
+		fail "first IP-only connection after DNS lookup for $name"
+	api_get 'journal/routes?limit=200' | python3 -c '
+import json,sys
+flows=[e for e in json.load(sys.stdin)["entries"] if e.get("ip")==sys.argv[1]]
+assert len(flows)==1 and flows[0]["outbound"]=="vless" and "DNS" in flows[0]["rule"], flows
+' "$address" || fail "fresh address did not take the selected DNS route on its first connection"
+	ok "first $transport DNS fallback for $name ($(printf '%s\n' "$answer" | sed -n 's/^;; Query time: //p'))"
+}
+first_dns_connection +notcp first-udp.cold.test 198.51.100.7
+first_dns_connection +tcp first-tcp.cold.test 198.51.100.8
 
 api_post domains/resolve '{"names":["fallback.test"],"preview":true}' >/tmp/dns-preview.json
 api_get domains | python3 -c 'import json,sys; assert not any(r["name"]=="fallback.test" for r in json.load(sys.stdin)["records"])' || fail "preview changed active cache"

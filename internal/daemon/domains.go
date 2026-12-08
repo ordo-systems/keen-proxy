@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -29,25 +30,74 @@ type DomainStatus struct {
 	Demo        bool                 `json:"demo,omitempty"`
 }
 
-// observeDomain retains device DNS answers only for currently configured
-// domains. The frontend supplies the wire receipt time, so a reply delayed
-// behind the cache lock cannot look newer than a service answer that already
-// committed. Short-lived visible addresses advance the rule-file publication
-// and carry their own deadline so a window shorter than the coalescing pause is
-// not missed.
-func (d *Daemon) observeDomain(name string, m *dns.Msg, receivedAt time.Time) {
-	cfg := d.live.Load()
-	name = domaincache.Normalize(name)
-	if cfg != nil && compile.MatchesDomain(cfg, name) {
-		pub := d.domains.ObserveAtState(name, m, "observed", receivedAt)
-		now := time.Now()
-		if pub.Revision > d.domainPublished.Load() && publicationUrgent(m, receivedAt, pub, now) {
-			d.requestDomainPublication(pub.Deadline)
-		}
-		if shortTTL(m, receivedAt, now) {
-			d.wakeDomains()
+// observeDomain records a matched device answer at its upstream receipt time
+// and preserves the existing publication deadline for short-lived addresses.
+func (d *Daemon) observeDomain(name string, m *dns.Msg, receivedAt time.Time) domaincache.Publication {
+	pub := d.domains.ObserveAtState(name, m, "observed", receivedAt)
+	now := time.Now()
+	if pub.Revision > d.domainPublished.Load() && publicationUrgent(m, receivedAt, pub, now) {
+		d.requestDomainPublication(pub.Deadline)
+	}
+	if shortTTL(m, receivedAt, now) {
+		d.wakeDomains()
+	}
+	return pub
+}
+
+// observeDomainReply is called under DNS admission, so it only touches the
+// cache, immutable policy, and lock-free engine generation. Disk publication
+// and the listener's bounded wait happen outside admission.
+func (d *Daemon) observeDomainReply(name string, m *dns.Msg, receivedAt time.Time) dnsfront.AnswerRoute {
+	matcher := d.domainFallback.Load()
+	if matcher == nil {
+		return dnsfront.AnswerRoute{}
+	}
+	var tags []string
+	for tag := range matcher.Tags(name) {
+		if !slices.Contains(tags, tag) {
+			tags = append(tags, tag)
 		}
 	}
+	if len(tags) == 0 {
+		return dnsfront.AnswerRoute{}
+	}
+	generation := d.eng.Generation()
+	pub := d.observeDomain(name, m, receivedAt)
+	addresses, cacheable, overLimit := domaincache.RouteAddresses(name, m, receivedAt, time.Now())
+	if overLimit {
+		return dnsfront.AnswerRoute{Check: func() bool { return false }}
+	}
+	if len(addresses) == 0 {
+		return dnsfront.AnswerRoute{}
+	}
+	check := func() bool {
+		for _, tag := range tags {
+			set := d.eng.RuleSetAt(generation, tag)
+			if set == nil {
+				return false
+			}
+			// A generated fallback set is exactly one ip_cidr rule.
+			ipSets := set.ExtractIPSet()
+			if len(ipSets) != 1 {
+				return false
+			}
+			for _, ip := range addresses {
+				if !ipSets[0].Contains(ip) {
+					return false
+				}
+			}
+		}
+		return d.eng.Generation() == generation
+	}
+	route := dnsfront.AnswerRoute{Check: check}
+	if cacheable {
+		route.Publish = func() {
+			if pub.Revision > d.domainPublished.Load() && d.domainFirstQueued.CompareAndSwap(false, true) {
+				d.requestDomainPublication(time.Time{})
+			}
+		}
+	}
+	return route
 }
 
 // publicationUrgent reports whether a visible change needs a write before the
@@ -107,11 +157,13 @@ func (d *Daemon) wakeDomains() {
 // drop an earlier window. The scheduler bypasses its coalescing floor only when
 // that deadline falls inside the pause.
 func (d *Daemon) requestDomainPublication(deadline time.Time) {
-	d.domainUrgentMu.Lock()
-	if !deadline.IsZero() && (d.domainUrgentAt.IsZero() || deadline.Before(d.domainUrgentAt)) {
-		d.domainUrgentAt = deadline
+	if !deadline.IsZero() {
+		d.domainUrgentMu.Lock()
+		if d.domainUrgentAt.IsZero() || deadline.Before(d.domainUrgentAt) {
+			d.domainUrgentAt = deadline
+		}
+		d.domainUrgentMu.Unlock()
 	}
-	d.domainUrgentMu.Unlock()
 	select {
 	case d.domainUrgent <- struct{}{}:
 	default:
@@ -268,9 +320,9 @@ const (
 	domainRetryFloor = 30 * time.Second
 	// domainFlushInterval is the ordinary rule-set publication cadence.
 	domainFlushInterval = time.Second
-	// domainUrgentFlushInterval spaces urgent rebuilds so short-TTL answers
-	// can advance publication without rebuilding on each completion.
-	domainUrgentFlushInterval = 100 * time.Millisecond
+	// Leave room for sing-box's 100 ms file-watch debounce between coalesced
+	// writes, so a series of fresh replies does not keep resetting it.
+	domainUrgentFlushInterval = 125 * time.Millisecond
 	// domainShortLifetime is the remaining lifetime below which an answer must
 	// wake the publisher before the ordinary scan.
 	domainShortLifetime = 2 * time.Second
@@ -581,9 +633,9 @@ func (d *Daemon) runDomains(ctx context.Context) {
 		openingDue := !openingFlush.IsZero() && !now.Before(openingFlush)
 		periodicDue := !now.Before(nextFlush)
 		if cfg != nil && (periodicDue || urgentDue || openingDue) {
-			now = time.Now()
+			d.domainFirstQueued.Store(false)
 			ok := d.flushDomains()
-			lastFlush = now
+			lastFlush = time.Now()
 			urgentAt = time.Time{}
 			nextFlush = lastFlush.Add(domainFlushInterval)
 			if ok {

@@ -16,6 +16,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domaincache"
+	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -1317,5 +1318,84 @@ func TestObserveDomainCarriesPublicationDeadline(t *testing.T) {
 	want := received.Add(300 * time.Second)
 	if deadline.IsZero() || !deadline.Equal(want) {
 		t.Fatalf("publication deadline = %v, want %v", deadline, want)
+	}
+}
+
+func TestObservedReplyChecksLoadedTerminalAddresses(t *testing.T) {
+	dir := t.TempDir()
+	d := New(Options{RuleSetDir: dir})
+	const (
+		name = "app.parent.test"
+		edge = "edge.cdn.test."
+		a    = "198.51.100.1"
+		b    = "198.51.100.2"
+	)
+	cfg := &model.Config{Groups: []model.Group{
+		{Name: "parent", Target: model.TargetDirect, Entries: []string{"parent.test"}},
+		{Name: "app", Target: model.TargetDirect, Entries: []string{name}},
+	}}
+	d.domainFallback.Store(compile.NewDNSFallbackMatcher(cfg))
+	parent, app := compile.DomainTag(cfg.Groups[0]), compile.DomainTag(cfg.Groups[1])
+	raw := fmt.Appendf(nil, `{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"direct"}],
+		"route":{"rules":[{"rule_set":[%q],"outbound":"direct"},{"rule_set":[%q],"outbound":"direct"}],
+		"rule_set":[{"type":"local","format":"source","tag":%q,"path":%q},
+		{"type":"local","format":"source","tag":%q,"path":%q}]}}`,
+		parent, app, parent, filepath.Join(dir, parent+".json"), app, filepath.Join(dir, app+".json"))
+	load := func(records map[string][]string) {
+		t.Helper()
+		for file, data := range compile.DNSRuleSets(cfg, records) {
+			if err := writeFile(dir, file, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if restarted, err := d.eng.ApplyCtx(engine.WithForcedRestart(t.Context()), raw); !restarted || err != nil {
+			t.Fatalf("load engine: restarted=%v, error=%v", restarted, err)
+		}
+	}
+	t.Cleanup(func() { _ = d.eng.Close() })
+	load(map[string][]string{"parent.test": {b}, name: {a}})
+	reply := dnsAnswer(edge, 300, a)
+	alias, _ := dns.NewRR(name + ". 300 IN CNAME " + edge)
+	reply.Answer = append(reply.Answer, alias, dnsAnswer(edge, 300, b).Answer[0])
+	route := d.observeDomainReply(name+".", reply, time.Now())
+	if route.Check == nil || route.Check() {
+		t.Fatal("cached IP missing from one active fallback set was admitted")
+	}
+	load(map[string][]string{name: {a, b}})
+	if route.Check() {
+		t.Fatal("a reply pinned to the old core used the replacement core")
+	}
+	if next := d.observeDomainReply(name+".", reply, time.Now()); next.Check == nil || !next.Check() {
+		t.Fatal("the current core covers both terminal IPs in both sets")
+	}
+	alias.Header().Ttl = 0
+	if next := d.observeDomainReply(name+".", reply, time.Now()); next.Check == nil || !next.Check() || next.Publish != nil {
+		t.Fatal("a noncacheable but already-covered answer was not ready without a wait")
+	}
+	reply.Answer = append(reply.Answer, dnsAnswer(edge, 300, "198.51.100.3").Answer[0])
+	if next := d.observeDomainReply(name+".", reply, time.Now()); next.Check == nil || next.Check() || next.Publish != nil {
+		t.Fatal("an uncovered zero-TTL alias was admitted or would wait for publication")
+	}
+}
+
+func TestObservedReplyDoesNotWaitForOverLimitOrScope(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	cfg := &model.Config{
+		Groups: []model.Group{
+			{Name: "ordinary", Entries: []string{"ordinary.test"}},
+			{Name: "isolated", Entries: []string{"isolated.test"}},
+		},
+		OpenWrtScope: &model.OpenWrtScope{Group: "isolated"},
+	}
+	d.domainFallback.Store(compile.NewDNSFallbackMatcher(cfg))
+	reply := new(dns.Msg)
+	for i := 1; i <= 33; i++ {
+		reply.Answer = append(reply.Answer, dnsAnswer("ordinary.test.", 300, fmt.Sprintf("198.51.100.%d", i)).Answer[0])
+	}
+	if route := d.observeDomainReply("ordinary.test.", reply, time.Now()); route.Check == nil || route.Check() || route.Publish != nil {
+		t.Fatal("an over-limit answer was admitted or would wait for publication")
+	}
+	if route := d.observeDomainReply("isolated.test.", dnsAnswer("isolated.test.", 300, "198.51.100.1"), time.Now()); route.Check != nil {
+		t.Fatal("the dedicated scope name acquired an ordinary route check")
 	}
 }

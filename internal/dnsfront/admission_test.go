@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
@@ -29,7 +30,10 @@ func TestAdmissionRejectsLateSocketAnswersAndObservations(t *testing.T) {
 				<-release
 			}
 		},
-		Observe: func(string, *dns.Msg, time.Time) { observations.Add(1) },
+		Observe: func(string, *dns.Msg, time.Time) AnswerRoute {
+			observations.Add(1)
+			return AnswerRoute{}
+		},
 	})
 	released := false
 	defer func() {
@@ -298,7 +302,7 @@ func TestClosingListenerDiscardsQueuedUDPReply(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.writeReply(w, q, reply(q, dns.RcodeSuccess), time.Time{}, nil, 0, s.udp.PacketConn)
+		s.writeReply(w, q, reply(q, dns.RcodeSuccess), time.Time{}, nil, nil, nil, s.udp.PacketConn)
 	}()
 	select {
 	case <-w.ready:
@@ -311,5 +315,119 @@ func TestClosingListenerDiscardsQueuedUDPReply(t *testing.T) {
 	<-done
 	if w.wrote {
 		t.Fatal("queued response wrote after shutdown canceled the listener lifetime")
+	}
+}
+
+func TestLANReplyAwaitsRouteWithoutBlockingUDP(t *testing.T) {
+	var ready atomic.Bool
+	waiting := make(chan struct{})
+	s := startServer(t, Config{
+		Upstreams: []model.Upstream{fakeUpstream(t, "192.0.2.34")},
+		Observe: func(name string, _ *dns.Msg, _ time.Time) AnswerRoute {
+			if name != "routed.test." {
+				return AnswerRoute{}
+			}
+			return AnswerRoute{Check: ready.Load, Publish: func() { close(waiting) }}
+		},
+	})
+	type exchange struct {
+		msg *dns.Msg
+		err error
+	}
+	done := make(chan exchange, 1)
+	go func() {
+		c := &dns.Client{Net: "udp", Timeout: time.Second}
+		msg, _, err := c.Exchange(new(dns.Msg).SetQuestion("routed.test.", dns.TypeA), s.Addr())
+		done <- exchange{msg, err}
+	}()
+	select {
+	case <-waiting:
+	case <-time.After(time.Second):
+		t.Fatal("routed answer never waited for coverage")
+	}
+	if resp := query(t, s.Addr(), "udp", "unmatched.test", dns.TypeA); resp.Rcode != dns.RcodeSuccess || firstA(resp) != "192.0.2.34" {
+		t.Fatalf("unrelated UDP lookup failed while another reply was waiting: %v", resp)
+	}
+	select {
+	case got := <-done:
+		t.Fatalf("routed reply completed before its address was covered: %+v", got)
+	default:
+	}
+	ready.Store(true)
+	got := <-done
+	if got.err != nil || got.msg.Rcode != dns.RcodeSuccess || firstA(got.msg) != "192.0.2.34" {
+		t.Fatalf("loaded route did not release a positive reply: %+v", got)
+	}
+}
+
+func TestLANReplyRechecksCoverageAtWrite(t *testing.T) {
+	var checks atomic.Int32
+	s := startServer(t, Config{
+		Upstreams: []model.Upstream{fakeUpstream(t, "192.0.2.34")},
+		Observe: func(string, *dns.Msg, time.Time) AnswerRoute {
+			// A later reload replaced the snapshot which covered the answer.
+			return AnswerRoute{Check: func() bool { return checks.Add(1) == 1 }}
+		},
+	})
+	if resp := query(t, s.Addr(), "udp", "routed.test", dns.TypeA); resp.Rcode != dns.RcodeServerFailure || len(resp.Answer) != 0 {
+		t.Fatalf("reply escaped after coverage was lost: %v", resp)
+	}
+}
+
+func TestLANReplyWithoutActiveRouteReturnsSERVFAIL(t *testing.T) {
+	s := startServer(t, Config{
+		Upstreams: []model.Upstream{fakeUpstream(t, "192.0.2.34")},
+		Observe: func(string, *dns.Msg, time.Time) AnswerRoute {
+			return AnswerRoute{Check: func() bool { return false }, Publish: func() {}}
+		},
+	})
+	if resp := query(t, s.Addr(), "tcp", "routed.test", dns.TypeA); resp.Rcode != dns.RcodeServerFailure || len(resp.Answer) != 0 {
+		t.Fatalf("coverage timeout returned a successful answer: %v", resp)
+	}
+}
+
+func TestRouteWaitCancellationAndCapacity(t *testing.T) {
+	for _, retire := range []bool{false, true} {
+		name := "listener close"
+		if retire {
+			name = "policy retirement"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var gate Admission
+				gate.Resume()
+				s := New(Config{Observe: func(string, *dns.Msg, time.Time) AnswerRoute { return AnswerRoute{} }})
+				defer s.CloseIdle()
+				_, generation := gate.begin(t.Context(), nil)
+				started := make(chan struct{}, routeWaitSlots)
+				done := make(chan bool, routeWaitSlots)
+				route := AnswerRoute{
+					Check:   func() bool { return false },
+					Publish: func() { started <- struct{}{} },
+				}
+				start := time.Now()
+				for range routeWaitSlots {
+					go func() { done <- s.awaitRoute(route, generation) }()
+					<-started
+				}
+				if s.awaitRoute(route, generation) || !time.Now().Equal(start) {
+					t.Fatal("an extra reply waited with no free route wait slot")
+				}
+				if retire {
+					gate.Suspend()
+					gate.Resume()
+				} else {
+					s.CloseIdle()
+				}
+				for range routeWaitSlots {
+					if <-done {
+						t.Error("canceled wait admitted an uncovered route")
+					}
+				}
+				if !time.Now().Equal(start) {
+					t.Fatal("waiters slept past the cancellation")
+				}
+			})
+		})
 	}
 }

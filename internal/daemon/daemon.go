@@ -77,6 +77,8 @@ type Daemon struct {
 	domainError       string
 	domainWritten     time.Time
 	domainFingerprint []byte
+	domainFirstQueued atomic.Bool // one first-answer wake until the next publication attempt
+	domainFallback    atomic.Pointer[compile.DNSFallbackMatcher]
 	opt               Options
 	log               *slog.Logger
 	tproxyProbe       func(context.Context) netfilter.TProxyReadiness
@@ -504,7 +506,7 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 	cfg := d.dnsConfig(d.cfg.DNS, d.cfg)
 	cfg.Admission = &d.dnsAdmission
 	cfg.IPv4Only = len(d.cfg.LAN.AdditionalInterfaces) != 0
-	cfg.Observe = d.observeDomain
+	cfg.Observe = d.observeDomainReply
 	cfg.StripECH = compile.NewDomainMatcher(d.cfg).Match
 	cfg.DropAAAA = true
 	cfg.Blocked = func(name string) bool { return m.Domain(name) != lists.NoMatch }

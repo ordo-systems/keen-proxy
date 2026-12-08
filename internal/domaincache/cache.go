@@ -4,6 +4,7 @@ package domaincache
 
 import (
 	"encoding/json"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -486,21 +487,15 @@ func (c *Cache) ObserveAtState(name string, m *dns.Msg, source string, receivedA
 	return c.observeLocked(r)
 }
 
-// answerRecord parses one successful reply into a detached attempt record. A
-// chain that cannot be followed becomes an attempt error without addresses.
-// A zero-TTL link anywhere in the chain makes the association from the queried
-// alias transaction-only: the terminal A may be cached under its own owner,
-// never under the alias, while a zero-TTL A itself stays uncacheable.
-func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.Time) Record {
-	r := Record{Name: name, Source: source, CheckedAt: receivedAt, AttemptedAt: receivedAt, Addresses: []Address{}}
-	// Follow only the answer chain belonging to the question, regardless of RR order.
+// answerTerminal follows only the chain of the question, regardless of record
+// order. ttl is the shortest link lifetime, or unlimited without a chain.
+func answerTerminal(name string, m *dns.Msg) (string, uint32, bool) {
 	current := name
-	var chain uint32
-	chainSet := false
+	chain := ^uint32(0)
 	var cnames map[string]*dns.CNAME
 	for _, rr := range m.Answer {
 		cn, ok := rr.(*dns.CNAME)
-		if !ok {
+		if !ok || cn.Hdr.Class != dns.ClassINET {
 			continue
 		}
 		if cnames == nil {
@@ -520,9 +515,7 @@ func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.T
 				break
 			}
 			next := Normalize(cn.Target)
-			if !chainSet || cn.Hdr.Ttl < chain {
-				chain, chainSet = cn.Hdr.Ttl, true
-			}
+			chain = min(chain, cn.Hdr.Ttl)
 			if next == "" {
 				terminal = true
 				break
@@ -530,6 +523,44 @@ func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.T
 			current = next
 		}
 	}
+	return current, chain, terminal
+}
+
+// RouteAddresses returns all distinct terminal IPv4s, including transaction-only
+// addresses that cannot populate the cache. Over-limit replies cannot be held
+// for publication. cacheable reports whether any address can still be added.
+func RouteAddresses(name string, m *dns.Msg, receivedAt, now time.Time) (addresses []netip.Addr, cacheable, overLimit bool) {
+	owner, chain, terminal := answerTerminal(Normalize(name), m)
+	if !terminal {
+		return nil, false, false // the reply TTL check rejects cyclic A answers
+	}
+	for _, rr := range m.Answer {
+		a, ok := rr.(*dns.A)
+		if !ok || a.Hdr.Class != dns.ClassINET || Normalize(a.Hdr.Name) != owner {
+			continue
+		}
+		v4 := a.A.To4()
+		if v4 == nil {
+			continue
+		}
+		ip := netip.AddrFrom4([4]byte(v4))
+		if !slices.Contains(addresses, ip) {
+			if len(addresses) == maxAddresses {
+				return nil, false, true
+			}
+			addresses = append(addresses, ip)
+		}
+		life := min(a.Hdr.Ttl, chain)
+		cacheable = cacheable || life != 0 && receivedAt.Add(time.Duration(life)*time.Second).After(now)
+	}
+	return addresses, cacheable, false
+}
+
+// answerRecord parses one successful reply into a detached attempt record. A
+// zero-TTL link or terminal A stays transaction-only and is never cached.
+func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.Time) Record {
+	r := Record{Name: name, Source: source, CheckedAt: receivedAt, AttemptedAt: receivedAt, Addresses: []Address{}}
+	current, chain, terminal := answerTerminal(name, m)
 	if !terminal {
 		r.Error = "CNAME chain is cyclic"
 		return r
@@ -539,13 +570,10 @@ func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.T
 	hadAnswer := false
 	for _, rr := range m.Answer {
 		a, ok := rr.(*dns.A)
-		if !ok || Normalize(a.Hdr.Name) != current {
+		if !ok || a.Hdr.Class != dns.ClassINET || Normalize(a.Hdr.Name) != current {
 			continue
 		}
-		life := a.Hdr.Ttl
-		if chainSet && chain < life {
-			life = chain
-		}
+		life := min(a.Hdr.Ttl, chain)
 		if life == 0 {
 			continue
 		}

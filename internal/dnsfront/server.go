@@ -24,7 +24,19 @@ import (
 const (
 	blockTTL     = 60
 	downDuration = 30 * time.Second // Cooldown before retrying a failed upstream.
+
+	routeWaitLimit = 500 * time.Millisecond
+	routeWaitPoll  = 25 * time.Millisecond
+	routeWaitSlots = 32
 )
+
+// AnswerRoute checks a device answer against the active fallback rules.
+// Check must be nonblocking and safe under reply admission. A nil Check leaves
+// the answer unrestricted; a nil Publish fails immediately if Check fails.
+type AnswerRoute struct {
+	Check   func() bool
+	Publish func()
+}
 
 // Config fixes resolver routing, bootstrap data, and observation callbacks for one server.
 type Config struct {
@@ -42,7 +54,7 @@ type Config struct {
 	OnRoute          func(string)
 	BlockReason      func(string) string
 	OnBlock          func(name, client, source string)
-	Observe          func(name string, response *dns.Msg, receivedAt time.Time)
+	Observe          func(name string, response *dns.Msg, receivedAt time.Time) AnswerRoute
 	// StripECH identifies names whose ordinary TLS name is needed for routing.
 	// Their HTTPS replies lose ECH. Complete CNAME chains crossing the policy
 	// boundary are replaced by records owned by the question on either side.
@@ -77,6 +89,7 @@ type Server struct {
 	fallback   model.Upstream
 	udp        *dns.Server
 	udpWriteMu sync.Mutex
+	routeWait  chan struct{}
 	tcp        *dns.Server
 }
 
@@ -112,6 +125,9 @@ func New(cfg Config) *Server {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{cfg: cfg, lifetime: ctx, cancel: cancel, clients: map[string]*http.Client{}}
+	if cfg.Observe != nil {
+		s.routeWait = make(chan struct{}, routeWaitSlots)
+	}
 	if cfg.Route == "" && cfg.Fallback != "" {
 		var err error
 		if s.fallback, err = model.ParseDNSFallback(cfg.Fallback); err != nil {
@@ -227,21 +243,24 @@ func (s *Server) Close() error {
 func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketConn) {
 	admission := s.cfg.Admission
 	ctx := context.Background()
-	var generation uint64
+	var generation <-chan struct{}
 	if admission != nil {
-		var ok bool
-		ctx, generation, ok = admission.begin(ctx, s.cfg.SnapshotQuery)
-		if !ok {
-			s.writeReply(w, req, reply(req, dns.RcodeServerFailure), time.Time{}, nil, 0, udpConn)
+		ctx, generation = admission.begin(ctx, s.cfg.SnapshotQuery)
+		if generation == nil {
+			s.writeReply(w, req, reply(req, dns.RcodeServerFailure), time.Time{}, nil, nil, nil, udpConn)
 			return
 		}
 	}
 	ctx = context.WithValue(ctx, clientKey{}, w.RemoteAddr().String())
 	resp, receivedAt := s.resolve(ctx, req)
-	s.writeReply(w, req, resp, receivedAt, admission, generation, udpConn)
+	route := s.observeReply(req, resp, receivedAt, generation)
+	if !s.awaitRoute(route, generation) {
+		resp, receivedAt = reply(req, dns.RcodeServerFailure), time.Time{}
+	}
+	s.writeReply(w, req, resp, receivedAt, route.Check, admission, generation, udpConn)
 }
 
-func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt time.Time, admission *Admission, generation uint64, udpConn net.PacketConn) {
+func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt time.Time, ready func() bool, admission *Admission, generation <-chan struct{}, udpConn net.PacketConn) {
 	_, isUDP := w.RemoteAddr().(*net.UDPAddr)
 	if isUDP {
 		// Wait for the shared socket before acquiring the policy read lock.
@@ -249,9 +268,7 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 		defer s.udpWriteMu.Unlock()
 	}
 	if admission != nil {
-		admission.mu.RLock()
-		if !admission.open || admission.generation != generation {
-			admission.mu.RUnlock()
+		if !admission.admit(generation) {
 			resp, receivedAt = reply(req, dns.RcodeServerFailure), time.Time{}
 		} else {
 			defer admission.mu.RUnlock()
@@ -260,7 +277,6 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 	if s.lifetime.Err() != nil {
 		return
 	}
-	s.observe(req, resp, receivedAt)
 	if !receivedAt.IsZero() {
 		live := finalizeAnswerTTLs(resp, receivedAt, time.Now())
 		if resp.Rcode == dns.RcodeSuccess && !live {
@@ -292,16 +308,79 @@ func (s *Server) writeReply(w dns.ResponseWriter, req, resp *dns.Msg, receivedAt
 			resp = reply(req, dns.RcodeServerFailure)
 		}
 	}
+	// A reload or generation change can invalidate readiness while the reply
+	// waits to write. Never wait here or take the engine/daemon mutexes.
+	if ready != nil && resp.Rcode == dns.RcodeSuccess && !ready() {
+		resp = reply(req, dns.RcodeServerFailure)
+	}
 	_ = w.WriteMsg(resp)
 }
 
-// Resolve applies local blocking and ordered upstream failover under the configured policy.
-// Device A answers reach Config.Observe synchronously from the resolving goroutine and
-// may be observed concurrently with other replies; the message is borrowed read-only,
-// and receivedAt is taken right after the winning exchange, before route journaling.
+func (s *Server) observeReply(req, resp *dns.Msg, receivedAt time.Time, generation <-chan struct{}) AnswerRoute {
+	if !s.shouldObserve(req, resp, receivedAt) {
+		return AnswerRoute{}
+	}
+	if admission := s.cfg.Admission; admission != nil {
+		if !admission.admit(generation) {
+			return AnswerRoute{}
+		}
+		defer admission.mu.RUnlock()
+	}
+	if s.lifetime.Err() != nil {
+		return AnswerRoute{}
+	}
+	return s.cfg.Observe(req.Question[0].Name, resp, receivedAt)
+}
+
+// Only misses sleep; each poll checks a bounded answer against the already
+// loaded sets. Neither the shared UDP writer nor Apply admission is held.
+func (s *Server) awaitRoute(route AnswerRoute, generation <-chan struct{}) bool {
+	if route.Check == nil || route.Check() {
+		return true
+	}
+	if route.Publish == nil {
+		return false
+	}
+	select {
+	case s.routeWait <- struct{}{}:
+	default:
+		return false
+	}
+	defer func() { <-s.routeWait }()
+	until := time.Now().Add(routeWaitLimit)
+	deadline := time.NewTimer(time.Until(until))
+	defer deadline.Stop()
+	poll := time.NewTicker(routeWaitPoll)
+	defer poll.Stop()
+	route.Publish()
+	for {
+		select {
+		case <-s.lifetime.Done():
+			return false
+		case <-generation:
+			return false
+		case <-deadline.C:
+			return false
+		case <-poll.C:
+			if !time.Now().Before(until) {
+				return false
+			}
+			if route.Check() {
+				return true
+			}
+		}
+	}
+}
+
+// Resolve applies the configured policy and observes successful device A
+// answers without waiting for publication. Only socket replies wait.
+// Observe borrows the message read-only, before TTL aging; receivedAt is
+// when the winning exchange completed, before route journaling.
 func (s *Server) Resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
 	resp, receivedAt := s.resolve(ctx, req)
-	s.observe(req, resp, receivedAt)
+	if s.shouldObserve(req, resp, receivedAt) {
+		s.cfg.Observe(req.Question[0].Name, resp, receivedAt)
+	}
 	return resp
 }
 
@@ -349,11 +428,10 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time
 	return resolver.resolveRaw(ctx, req)
 }
 
-func (s *Server) observe(req, resp *dns.Msg, receivedAt time.Time) {
-	if s.cfg.Observe != nil && !receivedAt.IsZero() && req.Question[0].Qtype == dns.TypeA &&
-		resp.Rcode == dns.RcodeSuccess && !resp.Truncated {
-		s.cfg.Observe(req.Question[0].Name, resp, receivedAt)
-	}
+func (s *Server) shouldObserve(req, resp *dns.Msg, receivedAt time.Time) bool {
+	return s.cfg.Observe != nil && !receivedAt.IsZero() && len(req.Question) == 1 &&
+		req.Question[0].Qtype == dns.TypeA && req.Question[0].Qclass == dns.ClassINET &&
+		resp.Rcode == dns.RcodeSuccess && !resp.Truncated
 }
 
 // ResolveRaw uses configured upstreams without local synthetic block responses.

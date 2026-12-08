@@ -53,7 +53,9 @@ To correct the links in the panel:
 1. Use the switch to turn off every affected connection. Do not choose **Apply** yet. Before saving a connection that uses a detour, the panel checks the whole draft, so another enabled malformed link would block the save.
 2. Open each affected connection, replace the link with a correctly encoded copy from your provider (a `;` inside a value is written as `%3B`), and save it.
 3. Turn the connections you switched off back on.
-4. Choose **Apply** once. Interception stays inactive until this Apply succeeds.
+4. Choose **Apply** once. If KeenProxy started in `management-only` mode, interception stays inactive until this Apply succeeds.
+
+If the panel still refuses to save a corrected connection, for example because another saved link contains a space, correct all affected links in a full YAML backup instead. Open **Settings → YAML configuration**, choose **Download full YAML**, and fix every affected link in a private copy of the file. Then use **Import file**, **Validate import**, **Load into draft**, review the draft, and choose **Apply** once. See [Back up and restore settings](user-guide.md#yaml-backups).
 
 ## Why does the watchdog restore interception rules?
 

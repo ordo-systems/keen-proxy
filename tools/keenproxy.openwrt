@@ -29,12 +29,12 @@ keenproxy_lock_standalone() {
     exec 8< "$keenproxy_state/$namespace" || return 1
     "$@" -n 8 || return 1
     [ ! -L "$keenproxy_state/$marker" ] &&
-        mkdir -p "$keenproxy_state/$marker" &&
-        rm -f "$keenproxy_state/$marker/owner" || return 1
+        mkdir -p "$keenproxy_state/$marker" || return 1
     # Preserve trailing newlines in foreign symlink targets.
     if [ "$(readlink -n "$lock" 2>/dev/null && printf ':')" != "$marker:" ]; then
         ln -s "$marker" "$keenproxy_state/" 2>/dev/null || return 1
     fi
+    rm -f "$keenproxy_state/$marker/owner" || return 1
     keenproxy_lock_owned=flock
 }
 

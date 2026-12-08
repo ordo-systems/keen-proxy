@@ -34,13 +34,13 @@ lock_standalone() {
     exec 8< "$state/$action_namespace" || return 1
     "$@" -n 8 || return 1
     [ ! -L "$state/$action_marker" ] &&
-        mkdir -p "$state/$action_marker" &&
-        rm -f "$state/$action_marker/owner" || return 1
+        mkdir -p "$state/$action_marker" || return 1
     # Preserve trailing newlines in foreign symlink targets.
     if [ "$(readlink -n "$lock" 2>/dev/null && printf ':')" != "$action_marker:" ]; then
         ln -s "$action_marker" "$state/" 2>/dev/null || return 1
     fi
     trap 'rm -f "$lock"; exec 8<&-' EXIT
+    rm -f "$state/$action_marker/owner"
 }
 
 owns_pid() {

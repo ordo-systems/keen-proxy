@@ -578,6 +578,19 @@ esac
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(os.readlink(self.lock), foreign)
 
+    def test_controller_preserves_token_on_unrecognized_marker(self):
+        target = './.keenproxy-action-v1/action.lock'
+        marker = self.state / target
+        marker.mkdir(parents=True)
+        owner = marker / 'owner'
+        owner.write_text('installer\n')
+        self.lock.symlink_to(target)
+        result = self.stop_action()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('service action already in progress', result.stderr)
+        self.assertEqual(os.readlink(self.lock), target)
+        self.assertEqual(owner.read_text(), 'installer\n')
+
     def test_controller_rejects_symlinked_lock_directories(self):
         foreign = self.root / 'foreign'
         foreign.mkdir()

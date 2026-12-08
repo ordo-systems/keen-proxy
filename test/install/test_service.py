@@ -172,6 +172,19 @@ esac''')
         self.assertIsNone(self.process_executable(pid))
         self.assertEqual(owner.read_text(), 'installer\n')
 
+    def test_controller_preserves_token_on_unrecognized_marker(self):
+        target = './.keenproxy-action-v1/action.lock'
+        marker = self.state / target
+        marker.mkdir(parents=True)
+        owner = marker / 'owner'
+        owner.write_text('installer\n')
+        self.lock.symlink_to(target)
+        result = self.action('stop')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('service action already in progress', result.stderr)
+        self.assertEqual(os.readlink(self.lock), target)
+        self.assertEqual(owner.read_text(), 'installer\n')
+
     def test_interrupted_start_releases_the_action_lock_with_daemon_still_running(self):
         self.command('sleep', '''
 if [ -n "${FIXTURE_STARTUP_GATE:-}" ]; then

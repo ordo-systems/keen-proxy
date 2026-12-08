@@ -62,8 +62,8 @@ func (d *Daemon) confirmConfigStorageLocked() error {
 	return err
 }
 
-// lockConfigUpgrade shares the directory lock used by the 0.x bootstrap.
-// That bootstrap can roll back the binary, but cannot restore a v2 config.
+// Keep the mkdir path occupied until migration completes, including for old
+// bootstraps that can roll back the binary but cannot restore a v2 config.
 func (d *Daemon) lockConfigUpgrade() (func(), error) {
 	path := filepath.Clean(d.opt.ConfigPath)
 	prefix := filepath.Dir(filepath.Dir(filepath.Dir(path)))
@@ -74,14 +74,36 @@ func (d *Daemon) lockConfigUpgrade() (func(), error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, fmt.Errorf("prepare configuration upgrade lock: %w", err)
 	}
+	const marker = ".keenproxy-install-v1" // Same gate as tools/bootstrap.sh.
+	gate := filepath.Join(dir, marker)
+	if err := os.Mkdir(gate, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return nil, fmt.Errorf("prepare configuration upgrade lock: %w", err)
+	}
+	fd, err := unix.Open(gate, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open configuration upgrade lock: %w", err)
+	}
 	lock := filepath.Join(dir, "keenproxy-install.lock")
-	if err := os.Mkdir(lock, 0o700); err != nil {
+	err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+	if errors.Is(err, unix.EWOULDBLOCK) {
+		err = os.ErrExist
+	}
+	if err == nil {
+		// Recover only our own marker. A retry of the installer, not the
+		// daemon, must resolve a release interrupted before possible rollback.
+		if target, _ := os.Readlink(lock); target != marker {
+			err = os.Symlink(marker, lock)
+		}
+	}
+	if err != nil {
+		unix.Close(fd)
 		return nil, fmt.Errorf("configuration migration pending: could not acquire installer lock: %w", err)
 	}
 	return func() {
 		if err := os.Remove(lock); err != nil {
 			d.log.Warn("could not release configuration upgrade lock", "err", err)
 		}
+		unix.Close(fd)
 	}, nil
 }
 

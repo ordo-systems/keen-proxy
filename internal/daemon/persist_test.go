@@ -83,6 +83,58 @@ func TestPersistConfigRespectsInstallerLockDuringMigration(t *testing.T) {
 	}
 }
 
+func TestConfigMigrationRecoversOnlyItsOwnLock(t *testing.T) {
+	for _, tt := range []struct {
+		name, marker string
+		blocked      bool
+	}{
+		{"interrupted release", ".keenproxy-install-v1/keenproxy-install.lock", true},
+		{"interrupted migration", ".keenproxy-install-v1", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			prefix := t.TempDir()
+			path := filepath.Join(prefix, "etc", "keenproxy", "config.yaml")
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			original := []byte("schema_version: 1\n# retain legacy configuration until installer retry\n")
+			if err := os.WriteFile(path, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			lockDir := filepath.Join(prefix, "var", "lock")
+			if err := os.MkdirAll(filepath.Join(lockDir, tt.marker), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			lock := filepath.Join(lockDir, "keenproxy-install.lock")
+			if err := os.Symlink(tt.marker, lock); err != nil {
+				t.Fatal(err)
+			}
+
+			d := New(Options{ConfigPath: path})
+			cfg, err := configstore.Load(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = d.persistConfig(cfg, false)
+			if tt.blocked {
+				if !errors.Is(err, os.ErrExist) {
+					t.Fatalf("migration raced release recovery: %v", err)
+				}
+				if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, original) {
+					t.Fatalf("migration changed legacy configuration: %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("migration did not recover its lock: %v", err)
+				}
+				if legacy, err := configstore.Legacy(path); err != nil || legacy {
+					t.Fatalf("configuration was not migrated: legacy=%t, error=%v", legacy, err)
+				}
+			}
+		})
+	}
+}
+
 func TestManagedStartupRetriesDurabilityWithoutChangingPrevious(t *testing.T) {
 	prefix := t.TempDir()
 	path := filepath.Join(prefix, "etc", "keenproxy", "config.yaml")

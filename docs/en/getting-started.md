@@ -4,7 +4,7 @@
 
 KeenProxy requires **at least 256 MiB of total RAM** on OpenWrt and Keenetic/Netcraze routers, plus enough storage for the binary and its data. Releases provide full and lite Linux binaries for x86-64 (`amd64`, baseline v1), 32-bit x86 (`386`, requires SSE2), ARM32 (ARMv5 or later, soft float, suffix `armv5`), ARM64 (`arm64`), little-endian MIPS (`mipsle`, soft float), and big-endian MIPS (`mipsbe`, soft float).
 
-Native OpenWrt installation and panel updates use the system shell and procd, without Entware. Both native OpenWrt and Entware support the six release architectures listed above. The native bootstrap installs missing userspace firewall packages from the feeds configured in the firmware: `iptables-nft`, which provides `iptables` and `iptables-restore`; `iptables-mod-tproxy` when the verified candidate plan uses UDP TPROXY and support is missing; and `kmod-nft-nat` when NAT support is missing for an nft-based iptables. Package names follow the OpenWrt 24.10/25.12 family, and the installer refreshes the package index once, only when it has to install something. It does not change firewall4 configuration, replace an existing iptables backend, or modify Entware. The interception runtime still requires kernel Netfilter support. Verify interception with a test client on your firmware, especially on systems using firewall4. This does not add a native nftables backend. [OpenWrt netfilter documentation](https://openwrt.org/docs/guide-user/firewall/netfilter_iptables/netfilter_management)
+Native OpenWrt installation and panel updates use the system shell and procd, without Entware. Both native OpenWrt and Entware support the six release architectures listed above. The native bootstrap installs missing userspace firewall packages from the feeds configured in the firmware: `iptables-nft`, which provides `iptables` and `iptables-restore`; `iptables-mod-tproxy` when the verified candidate plan uses UDP TPROXY and support is missing; and `kmod-nft-nat` when NAT support is missing for an nft-based iptables. Package names follow the OpenWrt 24.10/25.12 family, and the installer only refreshes package indexes when a dependency is missing. It does not change firewall4 configuration, replace an existing iptables backend, or modify Entware. The interception runtime still requires kernel Netfilter support. Verify interception with a test client on your firmware, especially on systems using firewall4. This does not add a native nftables backend. [OpenWrt netfilter documentation](https://openwrt.org/docs/guide-user/firewall/netfilter_iptables/netfilter_management)
 
 The optional NDM netfilter hook is specific to compatible Keenetic/Netcraze firmware and remains unchanged. On OpenWrt without NDM it stays disabled and creates no NDM hook or event files. On a managed native OpenWrt installation, the running daemon can instead subscribe read-only to nftables netlink events for table, chain, and rule additions and deletions in the `inet fw4` table; a firewall start, restart, or reload can produce them. The observer ignores set updates, other tables and families, and KeenProxy's own iptables rules. It only schedules the same serialized rule check as the watchdog. It uses the kernel interface directly, runs no external command, requires no additional package, and does not write rules or configuration, reload the firewall, or restart the engine; no UCI section, firewall include, or script file is installed. If the kernel or permissions do not provide these notifications, the daemon keeps running and the watchdog remains the only trigger. The watchdog continues checking every 30 seconds by default in every case. Even when notifications are available, KeenProxy still uses compatible iptables tools and does not gain a native firewall4/nftables backend. See [firewall recovery](network-flow.md#how-firewall-rules-recover-after-a-firmware-change).
 
@@ -13,6 +13,8 @@ The optional NDM netfilter hook is specific to compatible Keenetic/Netcraze firm
 Keep SSH/LAN recovery access, back up the configuration, and stop competing DNS/traffic interceptors. The service starts LAN DNS interception on its first start. Ensure enough persistent overlay storage for the binary, a staged replacement, and a rollback copy; `/tmp` free space alone is not sufficient.
 
 Install `curl` and CA certificates yourself if they are missing. The bootstrap needs them for its first HTTPS request and does not install them. You do not need to install iptables tools in advance: on native OpenWrt the bootstrap installs the userspace firewall packages it needs from the firmware's configured feeds. It preserves an existing iptables backend. It requests `iptables-nft` when `iptables` or `iptables-restore` is missing, but if an existing non-nft backend is incomplete it stops and asks you to repair that backend instead of replacing it. It requests `iptables-mod-tproxy` when the verified plan uses UDP TPROXY and support is missing, and `kmod-nft-nat` when NAT support is missing for an nft-based iptables. These names apply to the OpenWrt 24.10/25.12 family with `opkg` or `apk`; if your release uses different names, install the equivalent packages before running the bootstrap. Keep the native `opkg` or `apk` package manager and its standard feeds configured and reachable, because the installer cannot add a missing dependency without them. Installing a package does not prove its compatibility with your firmware.
+
+On install or update, the bootstrap uses the system's `flock` if available. If it is missing, the bootstrap installs it from the configured package feeds before downloading a release. This happens before the firewall dependency checks.
 
 Check the native environment before installation:
 
@@ -44,6 +46,8 @@ keenproxy --key -config /etc/keenproxy/config.yaml
 ```
 
 Use the same bootstrap command to update. Append `-s -- --version vX.Y.Z --lite` to `/bin/sh` to choose a release/variant; append `-s -- --uninstall` to stop and disable the native service and remove its binary/init script while retaining settings. Uninstall does not remove packages installed by the bootstrap. Panel updates and scheduling work as described below.
+
+With a local copy of the script, `KEENPROXY_PLATFORM=openwrt /bin/sh ./bootstrap.sh --uninstall` needs no network and installs no packages.
 
 Native release transactions require the checksummed `keenproxy.openwrt` asset. Older releases without it are not valid native installation or rollback targets; rejection leaves the running version unchanged. Release records and update preferences live persistently under `/usr/share/keenproxy/`; rule sets, logs, and derived state under `/var/lib/keenproxy/` are normally volatile on OpenWrt.
 
@@ -100,6 +104,8 @@ Install `curl` and the CA certificates in the Entware root shell if needed.
 ```sh
 opkg update && opkg install curl ca-bundle ca-certificates
 ```
+
+On install or update, the bootstrap uses `flock` from the shell environment, including the BusyBox applet. If it is missing, the bootstrap installs it from the configured Entware feed before downloading a release.
 
 Stop competing traffic or DNS interception services before installation. KeenProxy begins intercepting LAN DNS when the daemon starts, including with the starter configuration. Run the bootstrap from `main`:
 
@@ -193,7 +199,7 @@ Before updating, download a [full YAML backup](user-guide.md#yaml-backups) from 
 
 Upgrading from 0.x to `v1.0.0` changes the on-disk format in one direction only. An automatic installer rollback before migration leaves the original configuration untouched; an intentional downgrade after migration requires restoring legacy files with the service stopped.
 
-Automatic recovery covers errors the installer can handle; it is not a crash-safe transaction. After power loss or a forced kill during replacement, do not assume the files all belong to the same release or that the forwarding guard survived. From the LAN, confirm that no installer or service action is still running, keep any staged recovery files, and reinstall a known-good tag and build variant before relying on client routing. A stale `keenproxy-install.lock` or service `action.lock` can block a retry.
+Automatic rollback covers errors the installer can handle; it is not a crash-safe transaction. After power loss or a forced kill during replacement, do not assume the files all belong to the same release or that the forwarding guard survived. From the LAN, keep any staged recovery files and rerun the current bootstrap with a known-good tag and build variant before relying on client routing. It recovers its own interrupted locks once their processes exit and leaves previous staging files in place. If an [older lock directory](troubleshooting.md#configuration-migration-pending) blocks the retry, the bootstrap leaves it alone because it cannot identify its owner.
 
 ### Manually downgrade to 0.x offline { #offline-downgrade-to-0x }
 
@@ -231,6 +237,8 @@ Run from the Entware root shell:
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | /opt/bin/sh -s -- --uninstall
 ```
+
+With a local copy of the script, `/opt/bin/sh ./bootstrap.sh --uninstall` needs no network and installs no packages. If `flock` is absent, offline uninstall uses the older locking method and does not reclaim any existing installer or service lock.
 
 The command stops the managed service and removes `/opt/bin/keenproxy` and `/opt/etc/init.d/S99keenproxy`. It preserves `/opt/etc/keenproxy/` (including the configuration files and token), `/opt/var/lib/keenproxy/` (logs and derived state), and any previously installed external TrustTunnel client. KeenProxy no longer uses that executable. Run the regular installer again to reuse your settings.
 

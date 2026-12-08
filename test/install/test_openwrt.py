@@ -82,6 +82,9 @@ native_action() {
 
 
 class OpenWrtTest(NativeFixture):
+    def test_interrupted_install_recovers_with_one_owner(self):
+        self.assert_interrupted_install_recovers('usr/share/keenproxy')
+
     def test_incompatible_controller_delegates_before_touching_service(self):
         first = self.release('v1.2.3')
         self.assert_panel_access(self.install())
@@ -118,8 +121,9 @@ touch "$KEENPROXY_PREFIX/fallback"
         self.assertEqual(self.install('--version', 'v1.2.3', '--expect-current', 'v1.2.4').returncode, 0)
         self.assert_installed(first, 'v1.2.3', 'v1.2.4')
         before = self.requests.read_bytes()
+        self.command('curl', 'echo attempted >> "$REQUESTS"; exit 6')
         for _ in range(2):
-            result = self.bootstrap('--uninstall')
+            result = self.install_without_system_flock('--uninstall', packaged='usr/bin/flock')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertFalse(self.binary.exists())
             self.assertFalse(self.service.exists())
@@ -682,6 +686,18 @@ esac'''
 
     def test_apk_at_sbin_installs_missing_native_firewall_tools(self):
         self.assert_missing_firewall_tools_installed('apk', 'sbin/apk')
+
+    def test_provisions_flock_on_native_update(self):
+        self.release('v1.2.3')
+        self.assert_panel_access(self.install())
+        candidate = self.release('v1.2.4')
+        manager = self.package_manager('apk', {'flock': 'ln -s "$FIXTURE_FLOCK" "$PACKAGED_FLOCK"'})
+        result = self.install_without_system_flock(
+            '--version', 'v1.2.4', '--expect-current', 'v1.2.3', '--expect-variant', 'full',
+            packaged='usr/bin/flock')
+        self.assert_panel_access(result)
+        self.assert_installed(candidate, current='v1.2.4', previous='v1.2.3')
+        self.assert_package_transaction('apk', manager, ['flock'])
 
     def test_package_managers_are_not_invoked_when_firewall_tools_work(self):
         for kind in ('opkg', 'apk'):

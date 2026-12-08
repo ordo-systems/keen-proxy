@@ -403,6 +403,9 @@ export interface StatsSnapshot {
 // Selects one of the independent route, audit, or system journals.
 export type JournalKind = 'routes' | 'audit' | 'system'
 
+// The journal transport contract shared by the browser and the static demo.
+export type JournalStream = Pick<EventSource, 'onopen' | 'onmessage' | 'onerror' | 'readyState' | 'CLOSED' | 'close'>
+
 // Failed entry-jump probe. A nonzero exit alone does not identify its cause.
 export interface FirewallCheckFailure {
   table: string

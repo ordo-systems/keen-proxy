@@ -168,6 +168,10 @@ Demo mode replaces imports of the API module with `web/src/demo/api.ts` through 
 
 Journal pages and each SSE JSON payload expose an opaque `generation` for the journal instance. SSE also sends it as the event ID, but an EventSource can retain that ID across reconnects, so clients must read the payload field. An instance can reuse entry IDs after a restart; only combine records or reuse a pagination cursor within the same generation. The SSE ID is not a replay cursor.
 
+At the eight-stream limit, a new journal stream request returns HTTP 503; an EventSource closed by that response needs a new subscription. Fetch the latest journal page after reconnecting to recover retained records. Healthy streams have no maximum lifetime.
+
+On Linux, the panel uses [`TCP_USER_TIMEOUT`](https://man7.org/linux/man-pages/man7/tcp.7.html) (30 seconds) for HTTP and HTTPS connections, including HTTP/2. An idle journal stream sends a heartbeat every 20 seconds. The TCP timeout applies to data the peer does not acknowledge, not to the age of the stream. If the socket option cannot be set, KeenProxy logs a warning and uses the system TCP timeout. Non-Linux builds use the system timeout.
+
 ## GitHub Pages
 
 The **Documentation** workflow builds and checks both outputs on relevant PRs and pushes. It uploads only `site/`, containing generated documentation and the demo. Internal reports, local memories, application source maps, credentials, and Go runtime state are not part of that directory.

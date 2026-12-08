@@ -1,4 +1,4 @@
-import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, LinkPreview, NdmsPolicyStatus, StatsSnapshot, Status, SubscriptionPreview } from './types'
+import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, JournalStream, LinkPreview, NdmsPolicyStatus, StatsSnapshot, Status, SubscriptionPreview } from './types'
 import type { TProxyReadiness, UpdatePreferences, UpdateSelection, UpdateStatus } from './types'
 import type { KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
 import type { NativeRuleSetStatus } from './types'
@@ -148,7 +148,7 @@ export const api = {
     for (const [k, v] of Object.entries(params)) if (v !== undefined && v !== '') qs.set(k, String(v))
     return request<JournalPage>('GET', `/api/journal/${kind}?${qs}`)
   },
-  journalStream: (kind: JournalKind): Pick<EventSource, 'onopen' | 'onmessage' | 'close'> => new EventSource(`/api/journal/${kind}/stream`),
+  journalStream: (kind: JournalKind): JournalStream => new EventSource(`/api/journal/${kind}/stream`),
   journalExportURL: (kind: JournalKind, since: string) => `/api/journal/${kind}/export?since=${since}`,
   configExportURL: (redacted = false) => `/api/config/yaml${redacted ? '?redacted=1' : ''}`,
 }

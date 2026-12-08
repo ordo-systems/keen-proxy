@@ -3,7 +3,7 @@ import { normalizeMAC } from '../mac.ts'
 import { ndmsProfileParticipates, ndmsRoutingProfiles } from '../ndmsPolicy.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
 import { createDemoUpdates, demoRevision } from './updates.ts'
-import type { Config, Connection, Device, JournalKind, LinkPreview, NdmsPolicyStatus, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
+import type { Config, Connection, Device, JournalKind, JournalStream, LinkPreview, NdmsPolicyStatus, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
 import type { FeatureStatus, KernelFeature, KernelModuleDiagnostics, RouterInterface } from '../types'
 import type { NativeRuleSetStatus } from '../types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from '../resourceExchange'
@@ -71,12 +71,22 @@ function redactIdentifiers(config: Config) {
 }
 
 // Poll the local journal and deliver only records added after subscription.
-function journalStream(kind: JournalKind) {
+function journalStream(kind: JournalKind): JournalStream {
   let cursor = demo.journal(kind, { limit: 1 }).entries[0]?.id ?? 0
+  let readyState = 0
   const stream = {
+    CLOSED: 2 as const,
+    get readyState() { return readyState },
     onopen: null as ((event: Event) => void) | null,
     onmessage: null as ((event: MessageEvent) => void) | null,
-    close() { clearInterval(timer); stream.onopen = null; stream.onmessage = null },
+    onerror: null as ((event: Event) => void) | null,
+    close() {
+      readyState = stream.CLOSED
+      clearInterval(timer)
+      stream.onopen = null
+      stream.onmessage = null
+      stream.onerror = null
+    },
   }
   const timer = setInterval(() => {
     const { entries, generation } = demo.journal(kind, { limit: DEMO_JOURNAL_LIMIT })
@@ -86,7 +96,11 @@ function journalStream(kind: JournalKind) {
       stream.onmessage?.(new MessageEvent('message', { data: JSON.stringify({ ...entry, generation }), lastEventId: generation }))
     }
   }, DEMO_TICK_MS)
-  queueMicrotask(() => stream.onopen?.(new Event('open')))
+  queueMicrotask(() => {
+    if (readyState === stream.CLOSED) return
+    readyState = 1
+    stream.onopen?.(new Event('open'))
+  })
   return stream
 }
 

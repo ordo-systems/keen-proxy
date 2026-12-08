@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -277,7 +276,8 @@ func serveAPI(ctx context.Context, cfg model.API, d api.Daemon, updates *update.
 		MaxHeaderBytes:    32 << 10,
 		TLSConfig:         tlsConfig,
 	}
-	ln, err := net.Listen("tcp", srv.Addr)
+	listen := panelListenConfig(log)
+	ln, err := listen.Listen(ctx, "tcp", srv.Addr)
 	if err != nil {
 		return err
 	}

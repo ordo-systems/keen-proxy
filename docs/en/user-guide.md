@@ -430,7 +430,7 @@ Open **Logs**: **Routing** shows decisions, **Audit** shows actions such as Appl
 
 In **Logs → System**, **Hide remote QUIC stream cancellations with code 0** is checked by default. It hides only those specific sing-box records from history and live updates. Clear it to see the original `ERROR` entries. Other errors remain visible, and exports and diagnostic archives still include the hidden records. A code of zero does not prove that a transfer succeeded.
 
-The panel supports up to eight live journal views at a time. If too many tabs are open, close unused journal tabs and reopen **Logs**. The limit does not affect journal history or downloads.
+The panel allows up to eight live journal connections, including paused views. If you see **Live updates unavailable**, close unused log views or wait for the router to detect that a device went offline, then choose **Retry live updates**. Healthy connections do not expire on a timer, and the limit does not affect journal history or downloads.
 
 If the first page fails to load or a burst interrupts pagination, use **Reload latest entries** to restart from the newest records.
 After a rollback, if an open Journal tab reports an older protocol, wait for any in-progress Apply to finish and apply or discard any remaining draft. Then choose **Reload panel** to load the panel that matches the daemon.

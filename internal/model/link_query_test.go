@@ -1,6 +1,8 @@
 package model
 
 import (
+	"bytes"
+	"encoding/base64"
 	"strings"
 	"testing"
 )
@@ -8,8 +10,6 @@ import (
 const (
 	malformedQueryLink = "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=tls&sni=a.example&type=ws&path=/a;b"
 	correctedQueryLink = "vless://11111111-2222-3333-4444-555555555555@203.0.113.10:443?security=tls&sni=a.example&type=ws&path=%2Fa%3Bb"
-	testWGPrivateKey   = "CzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYY="
-	testWGPublicKey    = "BzxxptsQRXqv5BlOg7jtIleMwfYrYJXK/zRpntMIPXI="
 )
 
 // detourCarriers returns a native WireGuard carrier and a router-interface
@@ -17,8 +17,8 @@ const (
 func detourCarriers() map[string]Connection {
 	return map[string]Connection{
 		"native carrier": {ID: "carrier", Type: ConnWireGuard, WireGuard: &WireGuard{
-			PrivateKey: testWGPrivateKey, Address: []string{"10.0.0.2/32"},
-			Peer: WGPeer{Endpoint: "192.0.2.1:51820", PublicKey: testWGPublicKey},
+			PrivateKey: testWGKey(1), Address: []string{"10.0.0.2/32"},
+			Peer: WGPeer{Endpoint: "192.0.2.1:51820", PublicKey: testWGKey(9)},
 		}},
 		"router-interface carrier": {ID: "carrier", Type: ConnSingBox,
 			Outbound: map[string]any{"type": "direct", "bind_interface": "wg0"}},
@@ -67,4 +67,9 @@ func TestDetourChecksStillApplyToParsedLinks(t *testing.T) {
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "IP literal") {
 		t.Fatalf("expected the detour IP literal check, got %v", err)
 	}
+}
+
+// testWGKey returns a synthetic low-entropy WireGuard key.
+func testWGKey(b byte) string {
+	return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32))
 }

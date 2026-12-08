@@ -1,6 +1,8 @@
 package compile
 
 import (
+	"bytes"
+	"encoding/base64"
 	"errors"
 	"strings"
 	"testing"
@@ -16,8 +18,8 @@ func TestMalformedLinkQueryIsNotActivated(t *testing.T) {
 	carriers := map[string]*model.Connection{
 		"standalone": nil,
 		"native carrier": {ID: "carrier", Type: model.ConnWireGuard, WireGuard: &model.WireGuard{
-			PrivateKey: "CzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYY=", Address: []string{"10.0.0.2/32"},
-			Peer: model.WGPeer{Endpoint: "192.0.2.1:51820", PublicKey: "BzxxptsQRXqv5BlOg7jtIleMwfYrYJXK/zRpntMIPXI="},
+			PrivateKey: testWGKey(1), Address: []string{"10.0.0.2/32"},
+			Peer: model.WGPeer{Endpoint: "192.0.2.1:51820", PublicKey: testWGKey(9)},
 		}},
 		"router-interface carrier": {ID: "carrier", Type: model.ConnSingBox,
 			Outbound: map[string]any{"type": "direct", "bind_interface": "wg0"}},
@@ -54,4 +56,9 @@ func TestMalformedLinkQueryIsNotActivated(t *testing.T) {
 			}
 		}
 	}
+}
+
+// testWGKey returns a synthetic low-entropy WireGuard key.
+func testWGKey(b byte) string {
+	return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32))
 }

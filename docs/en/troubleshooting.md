@@ -48,7 +48,12 @@ Earlier releases silently ignored query pairs that contain `;` or an invalid `%`
 - A disabled connection does not block startup, but it cannot be enabled until the link is corrected.
 - A subscription member with such a link blocks activation like other unsupported subscription profiles, with `unsupported or unsafe subscription proxy profile`. Refresh or disable the subscription and choose **Apply**.
 
-Open the connection in the panel, replace the link with a correctly encoded copy from your provider (a `;` inside a value is written as `%3B`), and choose **Apply**.
+To correct the links in the panel:
+
+1. Use the switch to turn off every affected connection. Do not choose **Apply** yet. Before saving a connection that uses a detour, the panel checks the whole draft, so another enabled malformed link would block the save.
+2. Open each affected connection, replace the link with a correctly encoded copy from your provider (a `;` inside a value is written as `%3B`), and save it.
+3. Turn the connections you switched off back on.
+4. Choose **Apply** once. Interception stays inactive until this Apply succeeds.
 
 ## Why does the watchdog restore interception rules?
 

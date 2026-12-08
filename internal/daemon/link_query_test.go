@@ -1,6 +1,8 @@
 package daemon
 
 import (
+	"bytes"
+	"encoding/base64"
 	"fmt"
 	"strings"
 	"testing"
@@ -22,8 +24,8 @@ func TestSavedLinkWithMalformedQueryLeavesManagementAvailable(t *testing.T) {
 	carriers := map[string][]model.Connection{
 		"standalone": nil,
 		"native carrier": {{ID: "carrier", Type: model.ConnWireGuard, WireGuard: &model.WireGuard{
-			PrivateKey: "CzBVep/E6Q4zWH2ix+wRNluApcrvFDleg6jN8hc8YYY=", Address: []string{"10.0.0.2/32"},
-			Peer: model.WGPeer{Endpoint: "192.0.2.1:51820", PublicKey: "BzxxptsQRXqv5BlOg7jtIleMwfYrYJXK/zRpntMIPXI="},
+			PrivateKey: testWGKey(1), Address: []string{"10.0.0.2/32"},
+			Peer: model.WGPeer{Endpoint: "192.0.2.1:51820", PublicKey: testWGKey(9)},
 		}}},
 		"router-interface carrier": {{ID: "carrier", Type: model.ConnSingBox,
 			Outbound: map[string]any{"type": "direct", "bind_interface": "wg0"}}},
@@ -94,4 +96,66 @@ func checkLinkQueryRecovery(t *testing.T, connections []model.Connection, disabl
 	if err != nil || saved.Connections[len(saved.Connections)-1].Link != correctedQueryLink {
 		t.Fatalf("corrected configuration did not persist: %v", err)
 	}
+}
+
+// Two enabled detoured links with malformed queries, one per carrier kind,
+// follow the documented panel flow: the panel stages corrections only while
+// the sources are off, and one Apply restores their switches and detours.
+func TestSeveralMalformedDetouredLinksRecoverWithOneApply(t *testing.T) {
+	holdMemoryLimit(t)
+	cfg := quietConfig(t)
+	cfg.Connections = linkQueryRecoveryConnections(malformedQueryLink)
+	path := writeSavedConfig(t, cfg)
+	d := newMemoryDaemon(t, path, &recoveryFirewall{jumps: make(map[[3]string]bool), chains: make(map[[2]string]bool)})
+	t.Cleanup(d.shutdown)
+	d.mu.Lock()
+	blocked, err := d.startLocked(t.Context(), d.applyLocked)
+	d.mu.Unlock()
+	if err != nil || blocked == nil {
+		t.Fatalf("expected management-only startup, blocked=%t error=%v", blocked != nil, err)
+	}
+	if d.Status(t.Context()).Firewall {
+		t.Fatal("interception is active before the corrections are applied")
+	}
+	draft := d.Config()
+	draft.Connections = linkQueryRecoveryConnections(correctedQueryLink)
+	if err := d.Apply(t.Context(), draft); err != nil {
+		t.Fatalf("one Apply with both corrections failed: %v", err)
+	}
+	select {
+	case <-blocked:
+	default:
+		t.Fatal("successful Apply did not release management-only startup")
+	}
+	if !d.Status(t.Context()).Firewall {
+		t.Fatal("recovery did not activate interception")
+	}
+	saved, err := configstore.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range saved.Connections[2:] {
+		if c.Link != correctedQueryLink || c.Disabled || c.Detour == "" {
+			t.Fatalf("corrected source did not keep its state: %+v", c)
+		}
+	}
+}
+
+// linkQueryRecoveryConnections returns both carrier kinds and an enabled
+// detoured source on each, using the given link for both sources.
+func linkQueryRecoveryConnections(link string) []model.Connection {
+	return []model.Connection{
+		{ID: "native", Type: model.ConnWireGuard, WireGuard: &model.WireGuard{
+			PrivateKey: testWGKey(1), Address: []string{"10.0.0.2/32"},
+			Peer: model.WGPeer{Endpoint: "192.0.2.1:51820", PublicKey: testWGKey(9)},
+		}},
+		{ID: "iface", Type: model.ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "wg0"}},
+		{ID: "via-native", Type: model.ConnLink, Link: link, Detour: "native"},
+		{ID: "via-iface", Type: model.ConnLink, Link: link, Detour: "iface"},
+	}
+}
+
+// testWGKey returns a synthetic low-entropy WireGuard key.
+func testWGKey(b byte) string {
+	return base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{b}, 32))
 }

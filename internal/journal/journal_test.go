@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -801,6 +802,32 @@ func TestHandler(t *testing.T) {
 	p := j.Find(Query{}, nil)
 	if len(p.Entries) != 2 || p.Entries[1].Message != "upstream is unavailable component=dns addr=1.1.1.1:53" || p.Entries[0].Level != "ERROR" {
 		t.Errorf("%+v", p.Entries)
+	}
+}
+
+func TestHandlerEscapesControlCharacters(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  string
+		args []any
+		want string
+	}{
+		{"attribute newline", "database loaded", []any{"id", "x\nERROR forged"}, `database loaded id="x\nERROR forged"`},
+		{"message carriage return", "line\rforged", nil, `"line\rforged"`},
+		{"plain values unchanged", "database loaded", []any{"id", "dbip country"}, "database loaded id=dbip country"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			j := New(Options{})
+			slog.New(NewHandler(slog.NewTextHandler(io.Discard, nil), j)).Info(tt.msg, tt.args...)
+			p := j.Find(Query{}, nil)
+			if len(p.Entries) != 1 || p.Entries[0].Message != tt.want {
+				t.Fatalf("entries = %+v, want message %q", p.Entries, tt.want)
+			}
+			if line := Format(System, p.Entries[0]); strings.ContainsAny(line, "\r\n") {
+				t.Fatalf("export line contains a line break: %q", line)
+			}
+		})
 	}
 }
 

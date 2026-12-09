@@ -32,7 +32,7 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
-import { clientIP, groupRoutes, lowerJournalText, matchesJournalText, type RouteGroup } from '../journal'
+import { clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
 import { observedDevices } from '../deviceIndex'
@@ -51,11 +51,7 @@ const tabs: { value: JournalKind; label: string; icon: typeof Globe }[] = [
   { value: 'audit', label: 'journal.audit', icon: Shield },
   { value: 'system', label: 'journal.system', icon: Server },
 ]
-const kind = ref<JournalKind>(
-  tabs.some((tb) => tb.value === route.query.tab)
-    ? (route.query.tab as JournalKind)
-    : 'routes',
-)
+const kind = ref<JournalKind>(journalKindFromQuery(route.query.tab))
 watch(kind, (k) => router.replace({ query: { tab: k } }))
 
 const search = ref('')

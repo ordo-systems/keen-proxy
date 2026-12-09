@@ -1,4 +1,12 @@
-import type { JournalEntry } from './types'
+import type { JournalEntry, JournalKind } from './types'
+
+const journalKinds: readonly JournalKind[] = ['routes', 'audit', 'system']
+
+// Map an untrusted route query to a known journal. The result always comes
+// from the allow-list, so a crafted ?tab= value never reaches an API path.
+export function journalKindFromQuery(tab: unknown): JournalKind {
+  return journalKinds.find((kind) => kind === tab) ?? 'routes'
+}
 
 // Keep this exact diagnostic in sync with the server's journal query.
 export function isRemoteQUICCancel(entry: JournalEntry): boolean {

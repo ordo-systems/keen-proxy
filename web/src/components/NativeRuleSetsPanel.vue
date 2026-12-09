@@ -6,7 +6,10 @@ import { api } from '../api'
 import { ApiError } from '../apiError'
 import { saveDownload } from '../download'
 import { groupKey } from '../groups'
-import { acceptsNativeRuleSets, addNativeRuleSet, maxNativeRuleSets, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../nativeRuleSets'
+import {
+  acceptsNativeRuleSets, addNativeRuleSet, GeoSiteRequestStale, geoSiteTagsKey, maxNativeRuleSets,
+  removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups, withCurrentGeoSiteRequest,
+} from '../nativeRuleSets'
 import { panelTokenRefusal, store, targetLabel } from '../store'
 import type { NativeRuleSet, NativeRuleSetStatus } from '../types'
 
@@ -23,7 +26,13 @@ const full = computed(() => draftSets.value.length >= maxNativeRuleSets)
 const statuses = shallowRef(new Map<string, NativeRuleSetStatus>())
 const statusError = ref('')
 
-type Action = { kind: 'stage' | 'refresh' | 'download'; id?: string; digest?: string; run: (token?: string) => Promise<void> }
+type Action = {
+  kind: 'stage' | 'refresh' | 'download'
+  id?: string
+  digest?: string
+  geoSiteCurrent?: () => boolean
+  run: (token?: string) => Promise<void>
+}
 const retry = shallowRef<Action>()
 const busy = shallowRef<Action>()
 const available = computed(() => api.nativeRuleSetsAvailable && !props.demo && !unsupported.value)
@@ -58,6 +67,10 @@ function selectedGroups(values: string[]) {
 function attached(id: string) {
   return choices.value.filter(({ group }) => group.native_rule_sets?.includes(id)).map(({ value }) => value)
 }
+function attachedNames(id: string, active = false) {
+  return ((active ? store.applied.value : draft.value)?.groups ?? [])
+    .filter(group => group.native_rule_sets?.includes(id)).map(group => group.name).join(', ')
+}
 function attach(id: string, values: string[]) {
   if (draft.value && !locked.value) setNativeRuleSetGroups(draft.value, id, selectedGroups(values))
 }
@@ -84,6 +97,11 @@ watch(kind, () => { file.value = undefined; importedFileName.value = '' }, { flu
 watch([file, url, kind], () => { digest.value = ''; error.value = '' }, { flush: 'sync' })
 watch(draft, () => { newGroups.value = [] })
 watch(replacementStale, stale => { if (stale) cancelToken() })
+let geoSiteRestoreContext = 0
+watch([draft, () => draft.value?.geosite_url], () => {
+  geoSiteRestoreContext++
+  if (retry.value?.geoSiteCurrent && !retry.value.geoSiteCurrent()) staleGeoSiteRestore()
+}, { flush: 'sync' })
 
 function edit(next?: typeof editor.value, input?: File) {
   editor.value = next
@@ -112,6 +130,11 @@ function cancelToken() {
   error.value = ''
 }
 
+function staleGeoSiteRestore() {
+  cancelToken()
+  error.value = t('geoSite.stale')
+}
+
 function authorize() {
   const credential = token.value.trim()
   if (retry.value && credential) return run(retry.value, credential)
@@ -120,6 +143,10 @@ function authorize() {
 // Retry only the refused operation, never create a new management session.
 async function run(action: Action, credential?: string) {
   if (busy.value || !show.value) return
+  if (action.geoSiteCurrent && !action.geoSiteCurrent()) {
+    staleGeoSiteRestore()
+    return
+  }
   if ((action.kind === 'refresh' && refreshBlocked.value) || (action.kind === 'stage' && replacementStale.value)) {
     cancelToken()
     return
@@ -132,7 +159,9 @@ async function run(action: Action, credential?: string) {
     retry.value = undefined
   } catch (cause) {
     if (!show.value || (action.kind === 'stage' && replacementStale.value)) return
-    if (panelTokenRefusal(cause)) {
+    if (cause instanceof GeoSiteRequestStale || (action.geoSiteCurrent && !action.geoSiteCurrent())) {
+      staleGeoSiteRestore()
+    } else if (panelTokenRefusal(cause)) {
       retry.value = action
       if (credential) error.value = t('nativeSRS.tokenRejected')
     } else {
@@ -159,16 +188,28 @@ function prepare() {
       return
     }
   }
-  return run({ kind: 'stage', async run(credential) {
-    const staged = typeof supplied === 'string' && restore?.geosite_tags
-      ? await api.stageGeoSite(supplied, restore.geosite_tags.split(','), credential)
-      : await api.stageNativeRuleSet(typeof supplied === 'string' ? { url: supplied } : supplied, credential)
+  const initiatingDraft = draft.value
+  const selectionURL = restore?.url
+  const currentEditor = editor.value
+  const context = geoSiteRestoreContext
+  const geoSiteCurrent = restore?.geosite_tags ? () => show.value && editor.value === currentEditor &&
+    context === geoSiteRestoreContext && !store.groupRenameLocked.value &&
+    draft.value === initiatingDraft && draft.value?.geosite_url === selectionURL &&
+    restore.url === selectionURL && !!draft.value?.native_rule_sets?.includes(restore) : undefined
+  function useDigest({ digest: staged }: { digest: string }) {
     if (!show.value) return
-    if (!restore) digest.value = staged.digest
-    else if (staged.digest === restore.digest) {
+    if (!restore) digest.value = staged
+    else if (staged === restore.digest) {
       edit()
       message.success(t('nativeSRS.restored'))
     } else error.value = t('nativeSRS.restoreMismatch')
+  }
+  return run({ kind: 'stage', geoSiteCurrent, async run(credential) {
+    const request = () => typeof supplied === 'string' && restore?.geosite_tags
+      ? api.stageGeoSite(supplied, geoSiteTagsKey(restore.geosite_tags.split(',')).split(','), credential)
+      : api.stageNativeRuleSet(typeof supplied === 'string' ? { url: supplied } : supplied, credential)
+    if (geoSiteCurrent) await withCurrentGeoSiteRequest(geoSiteCurrent, request, useDigest)
+    else useDigest(await request())
   } })
 }
 
@@ -375,11 +416,16 @@ function localTime(seconds: number) {
                   <NAlert v-if="row.status.pending_digest" type="warning" role="status">
                     {{ t('nativeSRS.pending') }} <code class="mono">{{ row.status.pending_digest }}</code>
                   </NAlert>
-                  <NAlert v-if="row.status.error" type="error" role="alert">{{ row.status.error }}</NAlert>
+                  <NAlert v-if="row.status.error" type="error" role="alert">
+                    {{ row.status.error }}
+                    <p v-if="row.applied.geosite_tags && attachedNames(row.applied.id, true)">
+                      {{ t('geoSite.appliedGroups', { names: attachedNames(row.applied.id, true) }) }}
+                    </p>
+                  </NAlert>
                 </template>
                 <p v-else-if="!statusError" class="muted" role="status">{{ t('nativeSRS.readingStatus') }}</p>
               </template>
-              <p v-if="row.source.geosite_tags">{{ attached(row.source.id).map(key => choices.find(choice => choice.value === key)?.group.name).join(', ') }}</p>
+              <p v-if="row.inDraft && row.source.geosite_tags">{{ attachedNames(row.source.id) }}</p>
               <label v-else-if="row.inDraft">{{ t('nativeSRS.groups') }}
                 <NSelect :value="attached(row.source.id)" :options="choices" multiple filterable
                   :disabled="locked || !choices.length" :placeholder="t('nativeSRS.chooseGroups')"

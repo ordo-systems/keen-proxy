@@ -105,6 +105,8 @@ type Daemon struct {
 	// Serialize native SRS downloads/validation separately from Apply.
 	nativeSRSWork       sync.Mutex
 	geoSite             geoSiteDownload            // Access serialized by nativeSRSWork.
+	geoSiteSequence     uint64                     // Increases on successful DAT indexing; protected by nativeSRSWork.
+	geoSiteLastApplied  geoSiteSnapshot            // Keeps newer evidence after eviction; protected by nativeSRSWork.
 	nativeSRSState      map[string]NativeSRSStatus // protected by mu
 	nativeSRSDir        string                     // stable for the configuration's lifetime, even during persistence retries
 	nativeSRSRuleCounts map[string]int             // validated rule counts keyed by digest, protected by mu

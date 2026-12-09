@@ -38,6 +38,10 @@ func NativeRuleSetPath(dir, digest string) string {
 }
 
 func (c *Config) validateNativeRuleSets(add func(string, ...any)) {
+	const invalidURL = "%s: expected an HTTPS URL with a host and valid port, without credentials"
+	if c.GeoSiteURL != "" && !validNativeRuleSetURL(c.GeoSiteURL) {
+		add(invalidURL, "geosite_url")
+	}
 	if len(c.NativeRuleSets) > MaxNativeRuleSets {
 		add("native_rule_sets: at most %d sources", MaxNativeRuleSets)
 		return
@@ -62,20 +66,20 @@ func (c *Config) validateNativeRuleSets(add func(string, ...any)) {
 		}
 		if s.GeoSiteTags != "" {
 			geoSite[s.ID] = true
-			if s.URL == "" {
+			switch {
+			case c.GeoSiteURL == "":
+				add("%s.geosite_tags: GeoSite selection requires geosite_url", where)
+			case s.URL == "":
 				add("%s.url: GeoSite source URL required", where)
+			case s.URL != c.GeoSiteURL:
+				add("%s.url: GeoSite source URL must match geosite_url", where)
 			}
 			if err := ValidateGeoSiteTags(strings.Split(s.GeoSiteTags, ",")); err != nil {
 				add("%s.geosite_tags: %v", where, err)
 			}
 		}
-		if s.URL != "" {
-			// Check URL syntax only. The fetch transport checks the destination
-			// on every dial and redirect. Do not expose URL details in errors.
-			u, _, err := ParseProbeURL(s.URL)
-			if err != nil || u.Scheme != "https" || u.User != nil {
-				add("%s.url: expected an HTTPS URL with a host and valid port, without credentials", where)
-			}
+		if s.URL != "" && !validNativeRuleSetURL(s.URL) {
+			add(invalidURL, where+".url")
 		}
 	}
 	for i := range c.Groups {
@@ -107,4 +111,10 @@ func (c *Config) validateNativeRuleSets(add func(string, ...any)) {
 			add("%s: only one GeoSite selection per group", where)
 		}
 	}
+}
+
+// The fetch transport checks the destination on every dial and redirect.
+func validNativeRuleSetURL(raw string) bool {
+	u, _, err := ParseProbeURL(raw)
+	return err == nil && u.Scheme == "https" && u.User == nil
 }

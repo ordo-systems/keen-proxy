@@ -6,6 +6,7 @@ import {NAlert,NButton,NInput,NSelect,NModal,NCheckbox,useMessage} from 'naive-u
 import {api} from '../api'
 import {store,selectableTargets} from '../store'
 import {entryIdentity,setGroupEnabled} from '../activation'
+import { pruneUnusedGeoSite } from '../nativeRuleSets'
 import { localPresetFits, localPresetID, maxLocalPresets, validLocalPresetName } from '../resourceExchange'
 import ResourceExchangePanel from '../components/ResourceExchangePanel.vue'
 import { bundledPresetMatches, snapshotBundledPreset, stageBundledPreset } from '../presetDraft'
@@ -119,7 +120,9 @@ function accept() {
 }
 function remove(p: Preset) {
   const config = store.state.config
-  if (config && !applying.value) config.groups = (config.groups ?? []).filter(g => g.preset?.id !== p.id)
+  if (!config || applying.value) return
+  config.groups = (config.groups ?? []).filter(g => g.preset?.id !== p.id)
+  pruneUnusedGeoSite(config)
 }
 onMounted(async () => {
   try { catalog.value = (await api.catalog()).presets }

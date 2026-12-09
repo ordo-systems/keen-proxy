@@ -15,7 +15,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 			Listen: "192.0.2.9:8086", TokenFile: "/opt/PRIVATE-token", NoTokenFrom: []string{"192.0.2.0/24"},
 			TLSCertFile: "/opt/PRIVATE-panel-cert", TLSKeyFile: "/opt/PRIVATE-panel-key",
 		},
-		LAN:           model.LAN{Interface: "PRIVATE-lan", WAN: "PRIVATE-wan", AdditionalInterfaces: []string{"PRIVATE-guest", "PRIVATE-tunnel"}},
+		LAN: model.LAN{Interface: "PRIVATE-lan", WAN: "PRIVATE-wan", AdditionalInterfaces: []string{"PRIVATE-guest", "PRIVATE-tunnel"}},
 		DNS: model.DNS{
 			Route: "connection", Connection: "PRIVATE-main", Failure: "strict",
 			Upstreams: []string{"https://PRIVATE-resolver.example:8443/PRIVATE-query?token=PRIVATE-query-token", "198.51.100.8", "PRIVATE-invalid-resolver"},
@@ -39,6 +39,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 			{Name: "PRIVATE-group", Target: "PRIVATE-main", Entries: []string{"*.Private-store.example. # PRIVATE-comment", "203.0.113.12", "203.0.113.0/24", "PRIVATE-invalid-entry"}, Preset: &model.Preset{ID: "PRIVATE-preset", Version: "PRIVATE-revision", Base: []string{"PRIVATE-base"}, AutoUpdate: true}, NativeRuleSets: []string{"PRIVATE-remote"}},
 			{Name: "PRIVATE-geo-group", Target: model.TargetBlock, Countries: []string{"US"}, Categories: []string{"PRIVATE-category"}, Except: true},
 		},
+		GeoSiteURL: "https://PRIVATE-geosite.example/geosite.dat?token=PRIVATE-geosite-token",
 		NativeRuleSets: []model.NativeRuleSet{
 			{ID: "PRIVATE-remote", Name: "PRIVATE-resource", Digest: strings.Repeat("a", 64), URL: "https://PRIVATE-source.example/rules.srs?secret=PRIVATE-token"},
 		},
@@ -91,7 +92,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 		t.Fatal(err)
 	}
 	output := string(raw)
-	for _, private := range []string{"PRIVATE", "private-store.example", "192.0.2.", "198.51.100.", "203.0.113.", "02:00:00:00:00:", strings.Repeat("a", 64)} {
+	for _, private := range []string{"geosite_url", "PRIVATE", "private-store.example", "192.0.2.", "198.51.100.", "203.0.113.", "02:00:00:00:00:", strings.Repeat("a", 64)} {
 		if strings.Contains(output, private) {
 			t.Errorf("projection exposed private value %q: %s", private, output)
 		}

@@ -358,6 +358,24 @@ func TestLocalPresetYAMLBackupAndRedaction(t *testing.T) {
 	}
 }
 
+func TestGeoSiteCatalogYAMLBackupAndRedaction(t *testing.T) {
+	const catalog = "https://lists.example/geosite.dat?token=private-catalog-token"
+	s, d := newServer()
+	d.cfg.GeoSiteURL = catalog
+	h := s.Handler()
+	backup := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
+	if restored := previewYAMLBackup(t, h, backup, s.Token); restored.GeoSiteURL != catalog {
+		t.Fatal("backup lost the GeoSite registration")
+	}
+	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
+	if redacted.Code != http.StatusOK || strings.Contains(redacted.Body.String(), "geosite_url") || strings.Contains(redacted.Body.String(), "private-catalog-token") {
+		t.Fatalf("unexpected redacted export: %d %s", redacted.Code, redacted.Body.String())
+	}
+	if d.cfg.GeoSiteURL != catalog {
+		t.Fatal("redacted export changed the applied catalog")
+	}
+}
+
 func TestLargeLocalPresetConfigEndpoints(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()

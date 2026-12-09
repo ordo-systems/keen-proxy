@@ -8,6 +8,7 @@ import { inspectFakeIPGroup } from '../fakeIP.ts'
 import { isGeoDownloadConnection } from '../geoip.ts'
 import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../groups.ts'
 import { isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
+import { validGeoSiteCatalogURL } from '../nativeRuleSets.ts'
 import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
 // Only synthetic examples are bundled; the demo never imports runtime configuration.
@@ -167,6 +168,15 @@ function validate(config: Config) {
   if (Object.hasOwn(config.dns, 'fake_ip')) {
     throw new Error('dns.fake_ip is no longer supported; enable FakeIP in a group')
   }
+  const geoSiteURL = config.geosite_url
+  if (geoSiteURL != null && (typeof geoSiteURL !== 'string' || (geoSiteURL !== '' && !validGeoSiteCatalogURL(geoSiteURL)))) {
+    throw new Error('geosite_url: expected an HTTPS URL with a host and valid port, without credentials')
+  }
+  for (const [index, source] of config.native_rule_sets?.entries() ?? []) {
+    if (source.geosite_tags && (!geoSiteURL || source.url !== geoSiteURL)) {
+      throw new Error(`native_rule_sets[${index}].url: GeoSite source URL must match geosite_url`)
+    }
+  }
   const ingress = validateIngress(config)
   for (const [index, network] of config.networks?.entries() ?? []) {
     if (!isLANNetworkCIDR(network.cidr)) throw new Error(`networks[${index}].cidr: expected an IPv4 CIDR`)
@@ -302,6 +312,12 @@ export function createDemo(now: () => number = () => Date.now()) {
 
   function save(config: Config) {
     const { primary, listen } = validate(config)
+    for (const source of config.native_rule_sets ?? []) {
+      const prior = saved.native_rule_sets?.find(item => item.id === source.id)
+      if (prior?.geosite_tags && (!source.geosite_tags || source.url !== prior.url)) {
+        throw new Error('converting or retargeting GeoSite selections requires recreating them with new IDs')
+      }
+    }
     telemetry.sync(saved)
     previous = copy(saved)
     saved = copy(config)
@@ -312,6 +328,7 @@ export function createDemo(now: () => number = () => Date.now()) {
     saved.lan.interface = primary
     saved.dns.listen = listen
     if (!saved.lan.additional_interfaces?.length) delete saved.lan.additional_interfaces
+    if (!saved.geosite_url) delete saved.geosite_url
     for (const group of saved.groups ?? []) {
       if (!group.udp_ports?.length) delete group.udp_ports
       if (!group.fake_ip) delete group.fake_ip

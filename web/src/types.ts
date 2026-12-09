@@ -230,6 +230,7 @@ export interface Config {
   connections: Connection[] | null
   subscriptions?: Subscription[] | null
   groups: Group[] | null
+  geosite_url?: string
   native_rule_sets?: NativeRuleSet[]
   local_presets?: LocalPreset[]
   networks: Network[] | null

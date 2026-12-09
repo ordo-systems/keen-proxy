@@ -75,6 +75,8 @@ type Config struct {
 
 	LocalPresets []LocalPreset `yaml:"local_presets,omitempty" json:"local_presets,omitempty"`
 
+	// GeoSiteURL is the optional shared catalog; selections keep their own compiled SRS digest.
+	GeoSiteURL     string          `yaml:"geosite_url,omitempty" json:"geosite_url,omitempty"`
 	NativeRuleSets []NativeRuleSet `yaml:"native_rule_sets,omitempty" json:"native_rule_sets,omitempty"`
 
 	// Revision is an opaque runtime token, never persisted. A PUT may omit

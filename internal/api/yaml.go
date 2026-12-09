@@ -53,6 +53,7 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		cp := c.Clone()
 		cp.API.TLSCertFile, cp.API.TLSKeyFile = "", ""
 		cp.LocalPresets = nil
+		cp.GeoSiteURL = ""
 		cp.NativeRuleSets = nil
 		aliases := make(map[string]string)
 		alias := func(kind, name string) string {

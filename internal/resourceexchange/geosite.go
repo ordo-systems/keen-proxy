@@ -32,6 +32,16 @@ type GeoSite struct {
 
 type geoSiteSpan struct{ offset, size int64 }
 
+// GeoSiteTagUnavailableError identifies an absent or unsupported selection
+// in a successfully indexed catalog.
+type GeoSiteTagUnavailableError struct{ tag, reason string }
+
+func (e *GeoSiteTagUnavailableError) Error() string {
+	return fmt.Sprintf("GeoSite category %q: %s", e.tag, e.reason)
+}
+
+var errGeoSiteDomainMatchUnsupported = errors.New("unsupported GeoSite domain match type")
+
 // ReadGeoSite scans category names and offsets without retaining domain records.
 func ReadGeoSite(data io.ReaderAt, size int64) (*GeoSite, error) {
 	if size <= 0 || size > MaxGeoSiteBytes {
@@ -123,13 +133,15 @@ func (c *GeoSite) Compile(tags []string) ([]byte, error) {
 	if err := model.ValidateGeoSiteTags(tags); err != nil {
 		return nil, err
 	}
+	for _, tag := range tags {
+		if _, ok := c.entries[tag]; !ok {
+			return nil, &GeoSiteTagUnavailableError{tag: tag, reason: "missing or ambiguous in the database"}
+		}
+	}
 	var predicates option.DefaultHeadlessRule
 	budget := maxSRSMatcherKeyBytes * 4
 	for _, tag := range tags {
-		span, ok := c.entries[tag]
-		if !ok {
-			return nil, fmt.Errorf("GeoSite category %q is missing from the database", tag)
-		}
+		span := c.entries[tag]
 		input := newGeoWire(c.data, span.offset, span.size)
 		count := 0
 		for input.remaining > 0 {
@@ -152,6 +164,9 @@ func (c *GeoSite) Compile(tags []string) ([]byte, error) {
 			}
 			used, err := addGeoSiteDomain(&predicates, domain)
 			if err != nil {
+				if errors.Is(err, errGeoSiteDomainMatchUnsupported) {
+					return nil, &GeoSiteTagUnavailableError{tag: tag, reason: errGeoSiteDomainMatchUnsupported.Error()}
+				}
 				return nil, fmt.Errorf("GeoSite category %q: %w", tag, err)
 			}
 			budget -= used
@@ -167,6 +182,20 @@ func (c *GeoSite) Compile(tags []string) ([]byte, error) {
 	for _, values := range []*badoption.Listable[string]{&predicates.Domain, &predicates.DomainSuffix, &predicates.DomainKeyword, &predicates.DomainRegex} {
 		slices.Sort(*values)
 		*values = slices.Compact(*values)
+	}
+	// SRS v2 writes a marker per suffix and omits exact keys with the same
+	// value as a suffix. Bound the writer's trie separately from parsed data.
+	keyBytes := 0
+	for _, value := range predicates.DomainSuffix {
+		keyBytes += len(value) + 1
+	}
+	for _, value := range predicates.Domain {
+		if _, covered := slices.BinarySearch(predicates.DomainSuffix, value); !covered {
+			keyBytes += len(value)
+		}
+	}
+	if keyBytes > maxSRSMatcherKeyBytes {
+		return nil, errors.New("GeoSite selection exceeds the native SRS matcher key size limit")
 	}
 	if len(predicates.DomainKeyword) > maxNativeSRSKeywords || len(predicates.DomainRegex) > maxNativeSRSRegexes {
 		return nil, errors.New("GeoSite selection exceeds the native SRS keyword or regex limit")
@@ -219,7 +248,7 @@ func addGeoSiteDomain(out *option.DefaultHeadlessRule, input []byte) (int, error
 		dst = &out.Domain
 		value = strings.ToLower(value)
 	default:
-		return 0, errors.New("unsupported GeoSite domain match type")
+		return 0, errGeoSiteDomainMatchUnsupported
 	}
 	*dst = append(*dst, value)
 	return len(value) + 1, nil

@@ -246,6 +246,8 @@ In YAML backups, `udp_ports` is a list of strings, for example `udp_ports: ["347
 
 Edit an enabled manual group in **Domain and IP groups**, turn on **FakeIP**, save the draft, and choose **Apply**. List each DNS name you want to use with FakeIP, such as `work.example.com`. Subdomains need separate entries. Do not use wildcard or leading-dot entries for active names in this group. Check the [TPROXY and DNS requirements and the cache warning](routing.md#fake-ip) before enabling it or turning it off for the last group.
 
+A group cannot use **FakeIP** with [Native SRS](#native-srs) or GeoSite categories. Remove those selections before enabling FakeIP, or turn off FakeIP to use them.
+
 ### Group priority { #group-priority }
 
 Open **Group priority** to see all groups, regardless of the current target filter or search. Use the up/down arrows or, on desktop, drag the handle. Within each section, the first matching active group wins. Domain, IP, and UDP port groups share the same split-routing section and can be reordered against each other. Changes stay in the draft until **Apply**; discarding the draft restores the saved order.
@@ -301,11 +303,15 @@ Files are limited to 2 MiB and 20,000 input entries; binary validation also boun
 
 ### GeoSite domain categories
 
-Open **Rules → Whitelist**, then add a domain/IP group or open an existing group by clicking its name. Open the **GeoSite** tab and enter a public HTTPS URL for a V2Ray/Xray `geosite.dat` database. Choose **Load categories**, select tags, save the group, and click **Apply**. The group's route applies to any selected category. The URL field starts empty for new groups. Reopen an existing GeoSite group to see its source and change its selection. [Loyalsoldier database](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat)
+In **Rules → Whitelist**, open **GeoSite source**. Enter a public HTTPS URL to a V2Ray/Xray `geosite.dat` database, such as the [Loyalsoldier database](https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat). Choose **Preview source**, then **Save to draft**. You register the URL once, even if no group uses it yet. In YAML, the source is the optional top-level field `geosite_url`.
 
-KeenProxy stores the temporary database next to the Native SRS store. The download is limited to 32 MiB. KeenProxy compiles the chosen tags into a domain-only Native SRS set. Up to 32 tags fit in a selection, subject to Native SRS validation and size limits. Identical selections from the same URL share one slot. Large categories or combinations may exceed the compiler's domain budget. GeoSite attributes are ignored when selecting whole tags. Unsupported tag names and names that occur more than once, ignoring case, are omitted.
+Add or edit a domain/IP group and select tags on its **GeoSite** tab. Groups can pick different tags from the same catalog; there is no per-group URL. The group's route applies to any selected category. Save each group to the draft, then click **Apply** to activate the source and selections together. Loading the catalog or saving a group does not change live routing.
 
-Applied selections refresh daily. If a selected tag becomes unavailable or a new revision fails, the last verified set stays active and the panel shows the error. A restart can use its stored SRS without the source. Save the original SRS blobs with the YAML for offline restoration. Refer to [Native SRS](#native-srs) for rule precedence and backup behavior.
+To change or remove the source URL, first clear the GeoSite selections in every group that uses it. Existing selections do not switch to a new URL automatically. Groups with identical tag sets share one [Native SRS](#native-srs) slot. When no group uses a tag set anymore, applying the draft frees that slot. Clearing all selections leaves the catalog registered for future use unless you also remove the URL.
+
+The download is limited to 32 MiB. Each group can select up to 32 tags, subject to Native SRS validation and size limits. Large categories or combinations may exceed those limits. Selecting a whole tag includes its domains regardless of GeoSite attributes. Unsupported tag names and names that occur more than once, ignoring case, are omitted.
+
+KeenProxy normally checks applied selections daily, and you can retry the check manually from the Native SRS panel. If a fresh catalog is confirmed to be missing a selected tag, the last working set stays active and the panel warns which applied groups are affected. A restart can use the saved SRS without reaching the catalog. For offline restoration, [back up the derived SRS files separately from the YAML](#yaml-backups).
 
 ### Use a binary rule set without converting it { #native-srs }
 
@@ -491,11 +497,13 @@ Keep the key private and back it up separately. A YAML export includes the paths
 
 Starting with `v1.0.0`, `config.yaml` keeps the non-rule settings and references a managed rules file and an optional complete previous saved snapshot. Routing groups are no longer stored in `config.yaml`. Do not copy just that file as a backup, and do not edit the split files in KeenProxy's configuration directory directly; the daemon manages them. The supported manual workflow is still a full portable export, edit, preview, **Load into draft**, and **Apply**.
 
-Open **Settings → YAML configuration**. **Download full YAML** exports the applied configuration, not the draft. Groups are embedded and the file does not refer to KeenProxy's internal file paths. Native SRS bytes are not embedded. Keep the export private. The **Redacted support YAML** omits connection secrets and is not a restorable backup.
+Open **Settings → YAML configuration**. **Download full YAML** exports the applied configuration, not the draft. Groups are embedded and the file does not refer to KeenProxy's internal file paths. Native SRS bytes are not embedded. Keep the export private. The **Redacted support YAML** omits connection secrets and the GeoSite URL and is not a restorable backup.
 
 To restore, use **Import file** or paste YAML and choose **Validate import**, then **Load into draft**, review, and **Apply**. The same flow accepts a `v1.0.0` portable export and a full YAML backup from a 0.x release without reading other configuration files from the router. **Restore previous YAML** previews the previous successfully saved snapshot, not a live configuration that has not been saved. **Load into draft** replaces the entire shared draft. The static demo uses JSON-compatible export and does not import YAML.
 
-If you use Native SRS, also download the exact binary for each digest listed in the YAML using the Native SRS area, including sets from URLs. Keep the binaries with that export; a new download from an unpinned URL may contain different bytes. For an offline restore, load the YAML into the draft and stage each missing binary by uploading it in Native SRS before **Apply**. The uploaded file must match the digest in the draft; staging it for restore does not require adding a new set or changing group references. With internet access, fetching a URL can supply the missing bytes if they still match. To adopt a different revision instead, explicitly replace the set in the draft and review the change before applying. Missing or invalid bytes prevent Apply from replacing the current policy.
+In the Native SRS panel, download the `.srs` file matching each digest listed in the YAML, including any sets imported from URLs or derived from GeoSite. Keep those files with the YAML export. A catalog URL is not a copy of the derived files, and a new download from an unpinned URL may contain different bytes.
+
+For an offline restore, load the YAML into the draft and stage each missing binary by uploading it in Native SRS before **Apply**. The uploaded file must match the digest in the draft; staging it for restore does not require adding a new set or changing group references. With internet access, fetching a URL can supply the missing bytes if they still match. To adopt a different revision of a manually attached set instead, explicitly replace the set in the draft and review the change before applying. Missing or invalid bytes prevent Apply from replacing the current policy.
 
 If a URL refresh changes the active digest after export, load the exported YAML into the draft without applying it. In Native SRS, choose **Download draft SRS backup** for the original digest while the router still retains that binary. Check the digest in the filename against the YAML and discard the draft when done.
 

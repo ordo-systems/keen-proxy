@@ -4,7 +4,7 @@
 
 ### Features
 
-* **dns:** add opt-in [FakeIP](docs/en/routing.md#fake-ip) for participating IPv4 clients on one ordinary TPROXY LAN. The mode reserves `198.18.0.0/15` and persists DNS mappings across Apply and restart. Turning it off while clients still cache synthetic answers can interrupt their connections.
+* **dns:** add opt-in [FakeIP](docs/en/routing.md#fake-ip) for explicit DNS names in manual routing groups and participating IPv4 clients on one ordinary TPROXY LAN. The mode reserves `198.18.0.0/15` and persists mappings across Apply and restart. Turning it off while clients still cache synthetic answers can interrupt their connections.
 
 ## [1.1.0](https://github.com/ordo-systems/keen-proxy/compare/v1.0.0...v1.1.0) (2026-12-06)
 

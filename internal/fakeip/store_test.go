@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"github.com/sagernet/bbolt"
 )
 
 func TestStore(t *testing.T) {
@@ -38,19 +40,16 @@ func TestStore(t *testing.T) {
 	if s.Contains(netip.MustParseAddr("198.20.0.0")) || !s.Contains(netip.MustParseAddr("198.19.255.254")) {
 		t.Fatal("Contains must identify the pool, not just assigned addresses")
 	}
-	if got, err := s.Create("example.com", true); err == nil || got.IsValid() {
-		t.Fatalf("IPv6 Create = %s, %v", got, err)
-	}
 	for _, invalid := range []string{"", ".", "too..many.dots"} {
-		if got, err := s.Create(invalid, false); err == nil || got.IsValid() {
-			t.Fatalf("Create(%q) = %s, %v", invalid, got, err)
+		if got, err := s.Provision([]string{invalid}); err == nil || len(got) != 0 {
+			t.Fatalf("Provision(%q) = %v, %v", invalid, got, err)
 		}
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := s.Create("example.com", false); err == nil || got.IsValid() {
-		t.Fatalf("Create after Close = %s, %v", got, err)
+	if _, err := s.Provision([]string{"example.com"}); err == nil {
+		t.Fatal("Provision succeeded after Close")
 	}
 	if got, ok := s.Lookup(addr); ok || got != "" {
 		t.Fatalf("Lookup after Close = %q, %t", got, ok)
@@ -109,12 +108,12 @@ func TestStoreExhaustionSurvivesReopen(t *testing.T) {
 	}
 	checkExhausted := func(s *Store) {
 		t.Helper()
-		if addr, err := s.Create("third.example", false); !errors.Is(err, ErrExhausted) || addr.IsValid() {
-			t.Fatalf("Create with exhausted pool = %s, %v", addr, err)
+		if addrs, err := s.Provision([]string{"third.example"}); !errors.Is(err, ErrExhausted) || len(addrs) != 0 {
+			t.Fatalf("Provision with exhausted pool = %v, %v", addrs, err)
 		}
 		for domain, want := range map[string]netip.Addr{"first.example": first, "second.example": second} {
 			if got := createTestAddress(t, s, domain); got != want {
-				t.Fatalf("Create(%q) = %s, want %s", domain, got, want)
+				t.Fatalf("provisioned %q at %s, want %s", domain, got, want)
 			}
 			if got, ok := s.Lookup(want); !ok || got != domain {
 				t.Fatalf("Lookup(%s) = %q, %t", want, got, ok)
@@ -143,18 +142,19 @@ func TestStoreConcurrentBijection(t *testing.T) {
 	for i := range workers {
 		wg.Go(func() {
 			<-start
-			var err error
-			same[i], err = s.Create("shared.example", false)
+			result, err := s.Provision([]string{"shared.example"})
 			if err != nil {
-				t.Errorf("Create(shared.example): %v", err)
+				t.Errorf("Provision(shared.example): %v", err)
 				return
 			}
 			domain := fmt.Sprintf("name-%d.example", i)
-			addr, err := s.Create(domain, false)
+			same[i] = result["shared.example"]
+			result, err = s.Provision([]string{domain})
 			if err != nil {
-				t.Errorf("Create(%q): %v", domain, err)
+				t.Errorf("Provision(%q): %v", domain, err)
 				return
 			}
+			addr := result[domain]
 			addrs[i] = addr
 			if got, ok := s.Lookup(addr); !ok || got != domain {
 				t.Errorf("Lookup(%s) = %q, %t, want %q", addr, got, ok, domain)
@@ -217,9 +217,72 @@ func openTestStore(t *testing.T, path string) *Store {
 
 func createTestAddress(t *testing.T, s *Store, domain string) netip.Addr {
 	t.Helper()
-	addr, err := s.Create(domain, false)
+	addrs, err := s.Provision([]string{domain})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return addr
+	for _, addr := range addrs {
+		return addr
+	}
+	t.Fatal("missing provisioned name")
+	return netip.Addr{}
+}
+
+func TestStoreLifetimeCapAndAtomicProvision(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fakeip.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if s != nil {
+			_ = s.Close()
+		}
+	})
+	names := make([]string, MaxMappings-1)
+	for i := range names {
+		names[len(names)-i-1] = fmt.Sprintf("name-%04d.example", i)
+	}
+	got, err := s.Provision(append(names, "NAME-0000.EXAMPLE."))
+	first := Prefix.Addr().Next()
+	if err != nil || len(got) != MaxMappings-1 || got["name-0000.example"] != first || got["name-0001.example"] != first.Next() {
+		t.Fatalf("provisioned %d names (first = %s): %v", len(got), got["name-0000.example"], err)
+	}
+
+	final := netip.MustParseAddr("198.18.16.0")
+	if got, err := s.Provision([]string{"last.example", "too-many.example"}); !errors.Is(err, ErrExhausted) || len(got) != 0 {
+		t.Fatalf("over-capacity batch = %v, %v", got, err)
+	}
+	if name, ok := s.Lookup(final); ok {
+		t.Fatalf("partial batch assigned final address to %q", name)
+	}
+	if got := createTestAddress(t, s, "fits.example"); got != final {
+		t.Fatalf("last free address = %s, want %s", got, final)
+	}
+
+	// Simulate an existing v1 database that allocated past the product cap.
+	historical := final.Next().As4()
+	domain := []byte("historical.example")
+	if err := s.db.Update(func(tx *bbolt.Tx) error {
+		if err := tx.Bucket(byDomain).Put(domain, historical[:]); err != nil {
+			return err
+		}
+		return tx.Bucket(byAddr).Put(historical[:], domain)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s = nil
+	reopened := openTestStore(t, path)
+	if got := createTestAddress(t, reopened, string(domain)); got != final.Next() {
+		t.Fatalf("existing assignment over the cap changed: %s", got)
+	}
+	if name, ok := reopened.Lookup(final.Next()); !ok || name != string(domain) {
+		t.Fatalf("historical reverse mapping lost: %q, %t", name, ok)
+	}
+	if _, err := reopened.Provision([]string{"new.example"}); !errors.Is(err, ErrExhausted) {
+		t.Fatalf("expected legacy over-capacity store to reject new names, got %v", err)
+	}
 }

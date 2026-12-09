@@ -27,18 +27,23 @@ var ErrFakeIPStore = errors.New("FakeIP address book unavailable")
 type fakeIPRuntimeKey struct{}
 type fakeIPOptions struct{}
 
+type mappingOptions struct {
+	Names []string `json:"names"`
+}
+
 type mappingTransport struct {
 	sbdns.TransportAdapter
 	state       *inboundState
 	path        string
+	names       []string
 	addressBook *fakeip.Store
 }
 
 func registerFakeIP(registry *sbdns.TransportRegistry) {
-	sbdns.RegisterTransport(registry, fakeip.MappingTransport, func(ctx context.Context, _ log.ContextLogger, tag string, _ fakeIPOptions) (adapter.DNSTransport, error) {
+	sbdns.RegisterTransport(registry, fakeip.MappingTransport, func(ctx context.Context, _ log.ContextLogger, tag string, options mappingOptions) (adapter.DNSTransport, error) {
 		runtime, _ := ctx.Value(fakeIPRuntimeKey{}).(FakeIPRuntime)
 		state, _ := ctx.Value(inboundStateKey{}).(*inboundState)
-		return &mappingTransport{TransportAdapter: sbdns.NewTransportAdapter(C.DNSTypeFakeIP, tag, nil), state: state, path: runtime.Path}, nil
+		return &mappingTransport{TransportAdapter: sbdns.NewTransportAdapter(C.DNSTypeFakeIP, tag, nil), state: state, path: runtime.Path, names: options.Names}, nil
 	})
 	sbdns.RegisterTransport(registry, fakeip.ResolveTransport, func(ctx context.Context, _ log.ContextLogger, tag string, _ fakeIPOptions) (adapter.DNSTransport, error) {
 		runtime, _ := ctx.Value(fakeIPRuntimeKey{}).(FakeIPRuntime)
@@ -47,7 +52,8 @@ func registerFakeIP(registry *sbdns.TransportRegistry) {
 	})
 }
 
-// Start opens the address book only after the previous instance released it.
+// Start opens the reverse index after the previous instance released it and
+// checks capacity without spending any slots on an unaccepted generation.
 func (t *mappingTransport) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
@@ -59,8 +65,13 @@ func (t *mappingTransport) Start(stage adapter.StartStage, scope *adapter.Scope)
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrFakeIPStore, err)
 	}
+	if err := store.CheckCapacity(t.names); err != nil {
+		_ = store.Close()
+		return fmt.Errorf("%w: %w", ErrFakeIPStore, err)
+	}
 	t.addressBook = store
 	t.state.fakeIP = store
+	t.state.fakeIPNames = t.names
 	scope.Add(store.Close)
 	return nil
 }
@@ -79,6 +90,9 @@ func (t *mappingTransport) ExchangeAsync(ctx context.Context, msg *dns.Msg, call
 type fakeIPStore struct{ *fakeip.Store }
 
 func (s fakeIPStore) Start() error { return nil }
+func (s fakeIPStore) Create(string, bool) (netip.Addr, error) {
+	return netip.Addr{}, errors.New("FakeIP mappings can only be provisioned by configuration")
+}
 func (s fakeIPStore) Reset() error {
 	return errors.New("FakeIP mappings cannot be reset while in service")
 }
@@ -101,12 +115,44 @@ func (t *realDNSTransport) ExchangeAsync(ctx context.Context, msg *dns.Msg, call
 	callback(t.Exchange(ctx, msg))
 }
 
-// AllocateFakeIP persists a mapping in the captured, active generation.
-func (e *Engine) AllocateFakeIP(g Generation, name string) (netip.Addr, error) {
-	if g.state == nil || e.activeGeneration.Load() != g.state || g.state.fakeIP == nil {
-		return netip.Addr{}, errors.New("FakeIP engine is not active")
+// CheckExistingFakeIPCapacity rejects an oversized draft without disrupting the
+// active core. If no address book is open, transport start performs the check.
+func (e *Engine) CheckExistingFakeIPCapacity(names []string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(names) == 0 || e.inbound == nil || e.inbound.fakeIP == nil {
+		return nil
 	}
-	return g.state.fakeIP.Create(name, false)
+	if err := e.inbound.fakeIP.CheckCapacity(names); err != nil {
+		return fmt.Errorf("%w: %w", ErrFakeIPStore, err)
+	}
+	return nil
+}
+
+// ProvisionFakeIP commits the active engine's checked names only when the
+// daemon has installed interception. The immutable lookup must be used with
+// this generation; historical names remain available for reverse recovery.
+func (e *Engine) ProvisionFakeIP(g Generation) (func(string) (netip.Addr, bool), error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if g.state == nil || g.state != e.inbound || g.state.fakeIP == nil {
+		return nil, ErrFakeIPStore
+	}
+	if g.state.fakeNames == nil {
+		names, err := g.state.fakeIP.Provision(g.state.fakeIPNames)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrFakeIPStore, err)
+		}
+		g.state.fakeNames = names
+	}
+	names := g.state.fakeNames
+	return func(name string) (netip.Addr, bool) {
+		if e.activeGeneration.Load() != g.state {
+			return netip.Addr{}, false
+		}
+		addr, ok := names[name]
+		return addr, ok
+	}, nil
 }
 
 // DNSOutbound reads the captured instance without the engine lock: a DNS

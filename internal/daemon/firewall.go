@@ -35,7 +35,18 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 	if err := d.installFirewallPlan(ctx); err != nil {
 		return err
 	}
-	d.publishFakeIP()
+	if d.plan.FakeIP {
+		if failed := d.opt.Firewall.Check(ctx, d.plan); failed != nil {
+			d.planPending = true
+			return fmt.Errorf("verify FakeIP interception: %s %s → %s (%s)", failed.Table, failed.Chain, failed.Target, failed.Reason)
+		}
+		if d.startupBlocked == nil {
+			if err := d.activateFakeIP(); err != nil {
+				d.planPending = true
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -105,7 +116,12 @@ func (d *Daemon) detachFirewallLocked(ctx context.Context, budget time.Duration)
 	}
 	// The superset of jumps also covers residual TPROXY rules from a crash
 	// or a partially applied mode change.
-	if err := d.opt.Firewall.Detach(ctx, netfilter.Plan{Mode: model.InterceptTProxy}); err != nil {
+	plan := netfilter.Plan{Mode: model.InterceptTProxy}
+	detach := d.opt.Firewall.Detach
+	if d.recoveringFakeIPDNS() {
+		detach = d.opt.Firewall.DetachKeepingFakeIPGuard
+	}
+	if err := detach(ctx, plan); err != nil {
 		return err
 	}
 	d.planOn, d.planDetachPending = false, false
@@ -147,6 +163,7 @@ func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
 		return
 	}
 
+	d.fenceFakeIPRecoveryLocked()
 	event := &journal.FirewallEvent{Trigger: trigger, Before: journalFirewallCheck(before)}
 	d.repairFirewall(ctx, event)
 	if ctx.Err() != nil {
@@ -190,6 +207,18 @@ func (d *Daemon) repairFirewall(ctx context.Context, event *journal.FirewallEven
 func (d *Daemon) applyAndVerifyFirewall(ctx context.Context, event *journal.FirewallEvent) {
 	// Evidence describes the final attempt, which may fail before verification.
 	event.After, event.Restore, event.Insert, event.ApplyError = nil, nil, nil, ""
+	if d.recoveringFakeIPDNS() {
+		if err := d.opt.Firewall.EnsureFakeIPPoolGuard(ctx); err != nil {
+			d.planPending = true
+			event.Outcome, event.ApplyError = "apply_failed", err.Error()
+			return
+		}
+		defer func() {
+			if event.Outcome != "restored" {
+				d.keepFakeIPPoolGuard(ctx)
+			}
+		}()
+	}
 	if err := d.installFirewallPlan(ctx); err != nil {
 		event.Outcome, event.ApplyError = "apply_failed", err.Error()
 		event.Restore = journalRestoreFailure(err)
@@ -209,7 +238,11 @@ func (d *Daemon) applyAndVerifyFirewall(ctx context.Context, event *journal.Fire
 		event.Outcome = "verify_failed"
 		return
 	}
-	d.publishFakeIP()
+	if err := d.activateFakeIP(); err != nil {
+		d.planPending = true
+		event.Outcome, event.ApplyError = "apply_failed", configFailureReason(err)
+		return
+	}
 	event.Outcome = "restored"
 }
 

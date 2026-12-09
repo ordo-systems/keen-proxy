@@ -7,19 +7,18 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/fakeip"
 )
 
-// FakeIPPolicy snapshots the allocator and real-address policy for an admitted LAN client.
+// FakeIPPolicy snapshots exact preprovisioned names and the real-address policy for an admitted LAN client.
 // Current is checked again under admission before writing a modified answer.
 type FakeIPPolicy struct {
-	Allocate  func(string) (netip.Addr, error)
+	Address   func(string) (netip.Addr, bool)
 	AllowReal func(netip.Addr) bool
 	Current   func() bool
 }
 
 func rewriteFakeIP(req, resp *dns.Msg, receivedAt time.Time, policy FakeIPPolicy) (*dns.Msg, bool) {
-	if policy.Allocate == nil || receivedAt.IsZero() || len(req.Question) != 1 || resp.Rcode != dns.RcodeSuccess || resp.Truncated || req.IsTsig() != nil || resp.IsTsig() != nil || (req.AuthenticatedData && resp.AuthenticatedData) {
+	if policy.Address == nil || receivedAt.IsZero() || len(req.Question) != 1 || resp.Rcode != dns.RcodeSuccess || resp.Truncated || req.IsTsig() != nil || resp.IsTsig() != nil || (req.AuthenticatedData && resp.AuthenticatedData) {
 		return resp, false
 	}
 	if opt := req.IsEdns0(); opt != nil && opt.Do() {
@@ -27,6 +26,10 @@ func rewriteFakeIP(req, resp *dns.Msg, receivedAt time.Time, policy FakeIPPolicy
 	}
 	q := req.Question[0]
 	if q.Qclass != dns.ClassINET {
+		return resp, false
+	}
+	addr, selected := policy.Address(normalizeName(q.Name))
+	if !selected {
 		return resp, false
 	}
 	switch q.Qtype {
@@ -38,15 +41,8 @@ func rewriteFakeIP(req, resp *dns.Msg, receivedAt time.Time, policy FakeIPPolicy
 		return resp, false
 	}
 	addresses, ttl := realAnswerA(q, resp, policy.AllowReal)
-	if len(addresses) == 0 || !time.Now().Before(receivedAt.Add(time.Duration(ttl)*time.Second)) {
+	if !addr.Is4() || len(addresses) == 0 || !time.Now().Before(receivedAt.Add(time.Duration(ttl)*time.Second)) {
 		return resp, false
-	}
-	addr, err := policy.Allocate(normalizeName(q.Name))
-	if errors.Is(err, fakeip.ErrExhausted) {
-		return resp, false
-	}
-	if err != nil || !addr.Is4() {
-		return reply(req, dns.RcodeServerFailure), true
 	}
 	result := reply(req, dns.RcodeSuccess)
 	// Use a short TTL and never outlive the winning address or its aliases.

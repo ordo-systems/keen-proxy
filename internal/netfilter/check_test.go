@@ -82,3 +82,21 @@ func TestCheckInspectsEveryRequiredJump(t *testing.T) {
 		t.Fatal("healthy redirect plan rejected")
 	}
 }
+
+func TestFakeIPCheckRequiresExactPoolReject(t *testing.T) {
+	r := &fakeRunner{missing: map[string]bool{"filter/" + ChainQUIC + "/REJECT": true}}
+	f := &Firewall{Run: r, IPTables: "iptables"}
+	p := testPlan(model.InterceptTProxy)
+	p.FakeIP = true
+	got := f.Check(t.Context(), p)
+	if got == nil || got.Table != "filter" || got.Chain != ChainQUIC || got.Target != "REJECT" {
+		t.Fatalf("intact jumps masked the missing pool rejection: %+v", got)
+	}
+	if err := f.EnsureFakeIPPoolGuard(t.Context()); err == nil || len(r.calls) != len(p.Jumps())+2 {
+		t.Fatalf("unexpected check error was treated as proof the rule was absent: %v, %v", err, r.calls)
+	}
+	clear(r.missing)
+	if got := f.Check(t.Context(), p); got != nil {
+		t.Fatalf("verified plan reported unhealthy: %+v", got)
+	}
+}

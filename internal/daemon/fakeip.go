@@ -18,8 +18,10 @@ import (
 // fakeIPState pairs the installed interception policy with its real DNS server.
 // This state is immutable once published and used without the daemon mutex.
 type fakeIPState struct {
-	plan     netfilter.Plan
-	resolver *dnsfront.Server
+	plan       netfilter.Plan
+	resolver   *dnsfront.Server
+	generation engine.Generation
+	address    func(string) (netip.Addr, bool)
 }
 
 type fakeIPGenerationKey struct{}
@@ -39,10 +41,39 @@ func (d *Daemon) invalidateFakeIP() {
 	}
 }
 
-func (d *Daemon) publishFakeIP() {
-	if d.plan.FakeIP && len(d.plan.Interfaces) == 1 && d.dns != nil {
-		d.fakeIP.Store(&fakeIPState{d.plan, d.dns})
+// recoveringFakeIPDNS remains true across socket repair, dependency rebuild,
+// and firewall retries; only verified interception may resume DNS.
+func (d *Daemon) recoveringFakeIPDNS() bool {
+	return d.plan.FakeIP && d.dnsResumeAfterFirewall
+}
+
+func (d *Daemon) fenceFakeIPRecoveryLocked() {
+	if d.plan.FakeIP {
+		d.invalidateFakeIP()
+		if !d.dnsResumeAfterFirewall {
+			d.dnsAdmission.Suspend()
+		}
+		d.dnsResumeAfterFirewall = true
 	}
+}
+
+// activateFakeIP is the last fallible runtime activation step. Call only once
+// the accepted DNS sockets, policy route and verified firewall are in place.
+func (d *Daemon) activateFakeIP() error {
+	if !d.plan.FakeIP {
+		return nil
+	}
+	if len(d.plan.Interfaces) != 1 || d.dns == nil ||
+		d.dnsBoundIfIndex == 0 || d.dnsBoundIfIndex != d.topology.PrimaryIfIndex {
+		return errors.New("FakeIP DNS listener is not bound to the current LAN device")
+	}
+	generation := d.eng.Generation()
+	address, err := d.eng.ProvisionFakeIP(generation)
+	if err != nil {
+		return err
+	}
+	d.fakeIP.Store(&fakeIPState{d.plan, d.dns, generation, address})
+	return nil
 }
 
 func (s *fakeIPState) eligible(peer netip.Addr) bool {
@@ -64,17 +95,16 @@ func (d *Daemon) clientFakeIP(peer netip.Addr) dnsfront.FakeIPPolicy {
 	if state == nil || !state.eligible(peer) {
 		return dnsfront.FakeIPPolicy{}
 	}
-	generation := d.eng.Generation()
 	return dnsfront.FakeIPPolicy{
-		Allocate:  func(name string) (netip.Addr, error) { return d.eng.AllocateFakeIP(generation, name) },
+		Address:   state.address,
 		AllowReal: state.allowReal,
-		Current:   func() bool { return d.fakeIP.Load() == state && d.eng.Generation() == generation },
+		Current:   func() bool { return d.fakeIP.Load() == state && d.eng.Generation() == state.generation },
 	}
 }
 
 func (d *Daemon) resolveFakeIP(ctx context.Context, generation engine.Generation, q *dns.Msg) (*dns.Msg, error) {
 	state := d.fakeIP.Load()
-	if state == nil || d.eng.Generation() != generation {
+	if state == nil || state.generation != generation || d.eng.Generation() != generation {
 		return nil, errors.New("FakeIP DNS policy is not active")
 	}
 	ctx = context.WithValue(ctx, fakeIPGenerationKey{}, generation)

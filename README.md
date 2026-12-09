@@ -43,7 +43,7 @@ The compiler combines configuration and discovered LAN addresses into sing-box r
 
 TCP uses REDIRECT. The `tproxy` mode also enables UDP TPROXY. Client-specific policies take precedence over network policies. In split mode, explicit domain, address, and UDP port rules run in group order, followed by DNS-derived IP fallback, Native SRS, and then country and category rules. Global blocking rules, including country blocks, are evaluated before those policies.
 
-Readable hostnames are the primary routing signal unless opt-in [FakeIP](docs/en/routing.md#fake-ip) has already recovered the name. DNS-derived IP rules are used only when no hostname is available. This fallback depends on observed/resolved answers and TTLs; it cannot reliably recover hidden names from ECH or a device's independent encrypted DNS cache.
+Readable hostnames are the primary routing signal unless [FakeIP](docs/en/routing.md#fake-ip) has already recovered the name. FakeIP is opt-in per routing group and synthesizes DNS answers only for explicitly selected hostnames. DNS-derived IP rules are used only when no hostname is available. This fallback depends on observed/resolved answers and TTLs; it cannot reliably recover hidden names from ECH or a device's independent encrypted DNS cache.
 
 ## Build and try the interface
 

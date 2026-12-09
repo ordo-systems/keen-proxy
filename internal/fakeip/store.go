@@ -2,11 +2,13 @@
 package fakeip
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,8 +19,12 @@ import (
 // Prefix is the fixed FakeIP pool. Callers must not change it.
 var Prefix = netip.MustParsePrefix("198.18.0.0/15")
 
-// ErrExhausted means all usable addresses have been permanently assigned.
-var ErrExhausted = errors.New("FakeIP address pool exhausted")
+// MaxMappings limits lifetime allocations, not the routing prefix. Old
+// databases may contain more entries; their mappings are never reclaimed.
+const MaxMappings = 4096
+
+// ErrExhausted means the requested new names would exceed lifetime capacity.
+var ErrExhausted = fmt.Errorf("FakeIP address book capacity exceeded (%d lifetime names); remove unassigned names from FakeIP groups or turn off FakeIP for those groups, then reapply", MaxMappings)
 
 var (
 	byDomain = []byte("fakeip-domain-v1")
@@ -43,20 +49,25 @@ func open(path string, prefix netip.Prefix) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open FakeIP database: %w", err)
 	}
-	if err := db.Update(func(tx *bbolt.Tx) error {
+	var initialized bool
+	err = db.View(func(tx *bbolt.Tx) error {
 		domains, addresses := tx.Bucket(byDomain), tx.Bucket(byAddr)
-		if domains != nil && addresses != nil {
-			return nil
-		}
-		if domains != nil || addresses != nil {
+		if (domains == nil) != (addresses == nil) {
 			return errors.New("incomplete FakeIP database indexes")
 		}
-		if _, err := tx.CreateBucket(byDomain); err != nil {
+		initialized = domains != nil
+		return nil
+	})
+	if err == nil && !initialized {
+		err = db.Update(func(tx *bbolt.Tx) error {
+			if _, err := tx.CreateBucket(byDomain); err != nil {
+				return err
+			}
+			_, err := tx.CreateBucket(byAddr)
 			return err
-		}
-		_, err := tx.CreateBucket(byAddr)
-		return err
-	}); err != nil {
+		})
+	}
+	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("initialize FakeIP database: %w", err)
 	}
@@ -122,63 +133,113 @@ func (s *Store) Lookup(addr netip.Addr) (string, bool) {
 	return domain, err == nil && domain != ""
 }
 
-// Create returns an existing alias or commits a new IPv4 assignment before
-// returning it. No address is removed or reused by the store.
-func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
-	if isIPv6 {
-		return netip.Addr{}, errors.New("IPv6 FakeIP addresses are not supported")
-	}
-	// DNS presentation escapes may occupy up to four bytes per wire octet.
-	if len(domain) > 4*255 || domain == "." {
-		return netip.Addr{}, errors.New("invalid FakeIP domain name")
-	}
-	if _, ok := dns.IsDomainName(domain); !ok {
-		return netip.Addr{}, errors.New("invalid FakeIP domain name")
-	}
-	name := []byte(strings.TrimSuffix(dns.CanonicalName(domain), "."))
-	var addr netip.Addr
-	// Existing aliases need no write or sync. Recheck under the write lock
-	// in case a concurrent caller allocated this name after the read.
-	if err := s.db.View(func(tx *bbolt.Tx) error {
-		var err error
-		addr, err = readAddress(tx.Bucket(byDomain).Get(name))
-		return err
-	}); err != nil || addr.IsValid() {
-		return addr, err
-	}
-	err := s.db.Update(func(tx *bbolt.Tx) error {
-		domains := tx.Bucket(byDomain)
-		var err error
-		addr, err = readAddress(domains.Get(name))
-		if err != nil || addr.IsValid() {
-			return err
+// CheckCapacity checks a candidate without reserving any durable assignments.
+func (s *Store) CheckCapacity(domains []string) error {
+	_, _, err := s.inspect(domains)
+	return err
+}
+
+func (s *Store) inspect(domains []string) (map[string]netip.Addr, []string, error) {
+	selected := make(map[string]netip.Addr, len(domains))
+	for _, domain := range domains {
+		name := strings.TrimSuffix(dns.CanonicalName(domain), ".")
+		if _, ok := dns.IsDomainName(domain); !ok || name == "" || len(name) > 253 {
+			return nil, nil, errors.New("invalid FakeIP domain name")
 		}
+		selected[name] = netip.Addr{}
+	}
+	var missing []string
+	err := s.db.View(func(tx *bbolt.Tx) error {
+		domains := tx.Bucket(byDomain)
+		for name := range selected {
+			addr, err := readAddress(domains.Get([]byte(name)))
+			if err != nil {
+				return err
+			}
+			if addr.IsValid() {
+				selected[name] = addr
+			} else {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) != 0 {
+			_, count, err := s.watermark(tx.Bucket(byAddr))
+			if err != nil {
+				return err
+			}
+			// Leave the network and broadcast addresses unassigned.
+			slots := uint64(1) << (32 - s.prefix.Bits())
+			limit := min(MaxMappings, max(slots, 2)-2)
+			if uint64(count)+uint64(len(missing)) > limit {
+				return ErrExhausted
+			}
+		}
+		return nil
+	})
+	return selected, missing, err
+}
+
+// Provision commits all missing names in one transaction, or none if the
+// batch does not fit. The returned map contains only this generation's names.
+func (s *Store) Provision(domains []string) (map[string]netip.Addr, error) {
+	selected, missing, err := s.inspect(domains)
+	if err != nil {
+		return nil, err
+	}
+	if len(missing) == 0 {
+		return selected, nil
+	}
+	slices.Sort(missing)
+	err = s.db.Update(func(tx *bbolt.Tx) error {
+		domains := tx.Bucket(byDomain)
 		addresses := tx.Bucket(byAddr)
-		// Network-byte-order keys sort by address. Derive the new address
-		// from the highest committed key rather than a separate counter.
-		lastKey, _ := addresses.Cursor().Last()
-		last, err := readAddress(lastKey)
+		last, count, err := s.watermark(addresses)
 		if err != nil {
 			return err
 		}
-		if !last.IsValid() {
-			last = s.prefix.Addr()
+		for _, name := range missing {
+			// A concurrent provision could have admitted this name after View.
+			addr, err := readAddress(domains.Get([]byte(name)))
+			if err != nil {
+				return err
+			}
+			if !addr.IsValid() {
+				addr = last.Next()
+				if count >= MaxMappings || !s.prefix.Contains(addr.Next()) {
+					return ErrExhausted
+				}
+				key := addr.As4()
+				if err := domains.Put([]byte(name), key[:]); err != nil {
+					return err
+				}
+				if err := addresses.Put(key[:], []byte(name)); err != nil {
+					return err
+				}
+				count++
+				last = addr
+			}
+			selected[name] = addr
 		}
-		addr = last.Next()
-		// Leave the network and broadcast addresses unassigned.
-		if !s.prefix.Contains(addr.Next()) {
-			return ErrExhausted
-		}
-		key := addr.As4()
-		if err := domains.Put(name, key[:]); err != nil {
-			return err
-		}
-		return addresses.Put(key[:], name)
+		return nil
 	})
 	if err != nil {
-		return netip.Addr{}, err
+		return nil, err
 	}
-	return addr, nil
+	return selected, nil
+}
+
+// Both old and new stores allocate consecutively after the network address.
+func (s *Store) watermark(addresses *bbolt.Bucket) (netip.Addr, uint32, error) {
+	key, _ := addresses.Cursor().Last()
+	last, err := readAddress(key)
+	if err != nil {
+		return netip.Addr{}, 0, err
+	}
+	if !last.IsValid() {
+		return s.prefix.Addr(), 0, nil
+	}
+	count := binary.BigEndian.Uint32(last.AsSlice()) - binary.BigEndian.Uint32(s.prefix.Addr().AsSlice())
+	return last, count, nil
 }
 
 func readAddress(raw []byte) (netip.Addr, error) {

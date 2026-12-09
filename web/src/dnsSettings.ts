@@ -2,13 +2,6 @@ import { connectionChain } from './connectionDraft.ts'
 import { canonicalEntry } from './activation.ts'
 import type { Config, Connection, DNSConfig, Subscription } from './types'
 
-// FakeIP requires the ordinary interception path to capture connections to the synthetic pool.
-export function supportsFakeIP({ intercept, lan, dns, openwrt_scope }: Config): boolean {
-  const listen = dns.listen || '0.0.0.0:5354'
-  const port = /^0\.0\.0\.0:(\d+)$/.exec(listen)?.[1]
-  return intercept.mode === 'tproxy' && !lan.additional_interfaces?.length && !openwrt_scope && port !== undefined && Number(port) <= 65535
-}
-
 // Keep in sync with raw tunnel types accepted by internal/model/features.go.
 const rawDNSTunnelTypes = [
   'wireguard', 'socks', 'http', 'shadowsocks', 'vmess', 'vless', 'trojan', 'tuic',

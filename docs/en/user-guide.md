@@ -242,6 +242,10 @@ In **UDP destination ports**, choose **Add UDP group**, then select a connection
 
 In YAML backups, `udp_ports` is a list of strings, for example `udp_ports: ["3478", "50000-50100"]` on a group without domains, IPs, countries, categories, a `preset`, or `native_rule_sets`. If two enabled groups cover the same port, the first applicable group wins.
 
+### Enable FakeIP for a group { #group-fake-ip }
+
+Edit an enabled manual group in **Domain and IP groups**, turn on **FakeIP**, save the draft, and choose **Apply**. List each DNS name you want to use with FakeIP, such as `work.example.com`. Subdomains need separate entries. Do not use wildcard or leading-dot entries for active names in this group. Check the [TPROXY and DNS requirements and the cache warning](routing.md#fake-ip) before enabling it or turning it off for the last group.
+
 ### Group priority { #group-priority }
 
 Open **Group priority** to see all groups, regardless of the current target filter or search. Use the up/down arrows or, on desktop, drag the handle. Within each section, the first matching active group wins. Domain, IP, and UDP port groups share the same split-routing section and can be reordered against each other. Changes stay in the draft until **Apply**; discarding the draft restores the saved order.
@@ -461,8 +465,6 @@ If you clear **Secondary DNS** while additional servers are configured, the firs
 
 If a LAN DNS forwarder's own queries are being redirected back to it, open **Advanced settings → Bypass DNS interception for source IPs**, add the forwarder's own IPv4 address (not its upstream's address), and choose **Apply**. To restore interception, remove the address and Apply again. See [DNS interception exceptions](routing.md#dns) for the YAML key and scope.
 
-To route participating IPv4 clients by domain even when the application does not send a readable hostname, use **Advanced settings → Enable FakeIP** and choose **Apply**. FakeIP is off by default. Check the [single-LAN TPROXY requirements and cache warning](routing.md#fake-ip) before enabling or disabling it.
-
 ### Restrict panel access { #panel-access-settings }
 
 Use **Settings → Panel access** to edit the listener, token path, or **Sign-in without token** networks. Every client from a trusted subnet can use the panel without a token: do not include guest or untrusted subnets. Remove these networks to require a token. Token-free access applies only when the panel is opened by IP address, `localhost`, or a name ending in `.localhost`, `.lan`, `.local`, `.home.arpa`, or `.internal`. Other names, including names without dots, ask for the token; this stops a web page from reaching the panel through DNS rebinding. Changing these settings requires the token, even from a trusted subnet: **Apply** asks for it, uses it for that change only without signing you in, and keeps your edits if you cancel or the attempt fails. Apply your changes; a new listener or token path also needs a service restart. Restrict access in the router firewall and keep an existing LAN or SSH recovery path while changing these settings.
@@ -490,6 +492,10 @@ If you use Native SRS, also download the exact binary for each digest listed in 
 If a URL refresh changes the active digest after export, load the exported YAML into the draft without applying it. In Native SRS, choose **Download draft SRS backup** for the original digest while the router still retains that binary. Check the digest in the filename against the YAML and discard the draft when done.
 
 A router with a valid active copy can restart without reaching the URL. If the required on-disk copy is missing or corrupt at startup, open Native SRS in the management panel, restore the exact bytes for each missing set, and apply the configuration again from the recovery prompt. Restoring bytes alone does not activate routing. KeenProxy does not substitute an empty set or provide a new kill-switch guarantee.
+
+A full YAML export includes the `groups[].fake_ip` settings but not the [FakeIP mapping database](routing.md#fake-ip). To back up both, export the applied configuration after it is saved. Without making further configuration changes, stop KeenProxy and copy `config.yaml.fake-ip.db` from next to `config.yaml`. Keep this copy with the export in a private location. If you need to restore the matching database, put it back in the same location while KeenProxy is stopped, with the original owner and owner-only read/write permissions (`0600`), before starting KeenProxy and applying the YAML.
+
+On the same installation, leave an intact current database in place when restoring YAML. Do not delete it or replace it with an older copy as a way to reset assignments. If the database is missing or the only backup predates assignments clients might still have cached, keep FakeIP disabled in the restored configuration. Before re-enabling it, ensure all affected clients have cleared their cached synthetic addresses or that those entries have expired. If the saved configuration already enables FakeIP, keep KeenProxy stopped until then. Otherwise, a cached synthetic address could point to a different name.
 
 If KeenProxy reports a missing previous snapshot, there is no history to restore. A storage error while reading the previous snapshot is different: keep the current files and use a known-good full YAML backup rather than assuming there is no history.
 

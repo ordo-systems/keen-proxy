@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ordo-systems/keen-proxy/internal/fakeip"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -131,7 +130,7 @@ func (p Plan) Jumps() []Jump {
 	j := []Jump{
 		{"nat", "PREROUTING", ChainTCP},
 		{"nat", "PREROUTING", ChainDNS},
-		{"filter", "FORWARD", ChainQUIC},
+		forwardToQUIC,
 	}
 	// Always present so toggling the guard cannot leave an orphan INPUT jump.
 	j = append(j, Jump{"filter", "INPUT", ChainDNSGuard}, Jump{"filter", "FORWARD", ChainDNSGuard})
@@ -234,7 +233,7 @@ func (p Plan) Render() string {
 	if p.FakeIP {
 		// Successfully intercepted traffic goes to INPUT, not FORWARD. Never
 		// forward stale synthetic destinations from a now-excluded client.
-		w("-A %s -d %s -j REJECT", ChainQUIC, fakeip.Prefix)
+		w("-A %s %s", ChainQUIC, strings.Join(fakeIPPoolReject(), " "))
 	}
 	const originalDNS = "-m conntrack --ctdir ORIGINAL --ctorigdstport 53"
 	if scope := p.OpenWrtScope; scope != nil {

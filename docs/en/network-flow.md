@@ -52,7 +52,7 @@ Try the synthetic hook, timer and failure examples in the [browser demo](browser
 
 [![A LAN device exchanges DNS messages with KeenProxy, which can query an upstream resolver and remember successful IPv4 answers](network-diagrams/dns.svg)](network-diagrams/dns.svg)
 
-The flow below describes ordinary DNS answers. With optional [FakeIP](routing.md#fake-ip), eligible clients may instead receive a synthetic IPv4 address. For a connection to that address, KeenProxy recovers the domain from its stored mapping rather than inferring it from a shared real IPv4 address or TLS SNI.
+The flow below describes ordinary DNS answers. For exact names selected in [FakeIP groups](routing.md#fake-ip), eligible clients may instead receive a synthetic IPv4 address. For a connection to that address, KeenProxy recovers the domain from its stored mapping rather than inferring it from a shared real IPv4 address or TLS SNI.
 
 1. The DNS frontend receives the query. A matching DNS block can produce a local answer before contacting an upstream. When suppression of AAAA answers is enabled, the frontend can also return an empty IPv6 address response.
 2. Otherwise, the frontend tries the configured resolvers in order. UDP, DNS over TLS (DoT), and DNS over HTTPS (DoH) are transports for the **router-to-resolver** leg. The device-to-router leg can still be ordinary DNS. An explicit DNS policy can send upstream queries directly or through a selected connection. The bootstrap IP for a named resolver lets the router connect without first resolving that hostname through another resolver, while TLS still verifies the configured server name.

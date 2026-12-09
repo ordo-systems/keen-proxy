@@ -131,6 +131,7 @@ type Daemon struct {
 	dnsScoped              *dnsfront.Server
 	dnsScopeResolver       *dnsfront.Server
 	dnsPolicy              *model.Config // bound listener policy, not the last Apply attempt
+	dnsBoundIfIndex        int           // device incarnation of both ordinary FakeIP sockets
 	dnsAdmission           dnsfront.Admission
 	dnsResumeAfterFirewall bool // rollback restored the previous dependencies, but not its firewall
 	route                  netfilter.TProxyRoute
@@ -483,8 +484,11 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 }
 
 // startDNS installs runtime matchers and opens both DNS transports before interception.
-func (d *Daemon) startDNS() error {
+func (d *Daemon) startDNS(primaryIfIndex int) error {
 	cfg := d.dnsListenerConfig()
+	if cfg.BindInterface != "" {
+		cfg.BindInterfaceIndex = primaryIfIndex
+	}
 	s := dnsfront.New(cfg)
 	if err := s.Start(); err != nil {
 		s.Close()
@@ -495,6 +499,7 @@ func (d *Daemon) startDNS() error {
 		return err
 	}
 	d.dns, d.dnsPolicy = s, d.cfg
+	d.dnsBoundIfIndex = cfg.BindInterfaceIndex
 	return nil
 }
 
@@ -512,7 +517,7 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 	cfg.Observe = d.observeDomainReply
 	cfg.StripECH = compile.NewDomainMatcher(d.cfg).Match
 	cfg.DropAAAA = true
-	if d.cfg.DNS.FakeIP {
+	if len(d.cfg.FakeIPNames()) != 0 {
 		// The DNS peer's address alone cannot identify its ingress. Bind both
 		// listener transports to the sole LAN that owns this interception plan.
 		cfg.IPv4Only = true

@@ -4,21 +4,11 @@ import { useI18n } from 'vue-i18n'
 import { NAlert, NButton, NCheckbox, NDynamicInput, NForm, NFormItem, NInput, NModal, NSelect } from 'naive-ui'
 import { api } from '../api'
 import { panelTokenRefusal, store, selectableConnections, selectableSubscriptions } from '../store'
-import { dnsTunnelChoices, editDNSResolver, eligibleDoHResolver, selectDNSResolver, supportsFakeIP } from '../dnsSettings'
+import { dnsTunnelChoices, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../dnsSettings'
 import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig } from '../types'
 const { t } = useI18n()
 const cfg = computed(() => store.state.config!)
 const dns = computed(() => cfg.value.dns)
-const fakeIPAvailable = computed(() => supportsFakeIP(cfg.value))
-const fakeIP = computed({
-  get: () => dns.value.fake_ip ?? false,
-  set: (enabled: boolean) => {
-    if (enabled) dns.value.fake_ip = true
-    else delete dns.value.fake_ip
-  },
-})
-const fakeIPDisabled = computed(() => !fakeIPAvailable.value && !fakeIP.value)
-const showFakeIPCacheWarning = computed(() => fakeIP.value || store.applied.value?.dns.fake_ip)
 const clientIPResolver = computed(() => eligibleDoHResolver(dns.value))
 const clientIPTarget = computed(() => dns.value.client_ip_upstream || clientIPResolver.value?.url)
 const invalidUpstreams = store.invalidDNSUpstreams
@@ -296,12 +286,6 @@ onMounted(async () => {
           </NDynamicInput>
           <template #feedback>{{ t('settings.dnsBypassSourcesHint') }}</template>
         </NFormItem>
-        <NCheckbox v-model:checked="fakeIP" :disabled="fakeIPDisabled" :aria-disabled="fakeIPDisabled" aria-describedby="dns-fake-ip-hint">
-          {{ t('settings.dnsFakeIP') }}
-        </NCheckbox>
-        <p id="dns-fake-ip-hint" class="hint">{{ t('settings.dnsFakeIPHint') }}</p>
-        <NAlert v-if="fakeIP && !fakeIPAvailable" type="warning" role="alert">{{ t('settings.dnsFakeIPIncompatible') }}</NAlert>
-        <NAlert v-if="showFakeIPCacheWarning" type="warning">{{ t('settings.dnsFakeIPCacheWarning') }}</NAlert>
         <NAlert v-if="status?.demo" type="info">{{ t('settings.dnsDemo') }}</NAlert>
         <NCheckbox v-model:checked="dns.block_encrypted">{{ t('features.block853') }}</NCheckbox>
         <NCheckbox v-model:checked="dns.firefox_canary">{{ t('features.canary') }}</NCheckbox>

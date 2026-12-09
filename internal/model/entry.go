@@ -43,10 +43,7 @@ var singleDomainLabel = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])
 // IP addresses, and CIDR prefixes in kvas.list format. Country matching belongs
 // in Group.Countries rather than entries.
 func ParseEntry(s string) (Entry, error) {
-	s = strings.TrimSpace(s)
-	if i := strings.IndexByte(s, '#'); i >= 0 {
-		s = strings.TrimSpace(s[:i])
-	}
+	s = entryValue(s)
 	if s == "" {
 		return Entry{}, fmt.Errorf("empty entry")
 	}
@@ -72,6 +69,11 @@ func ParseEntry(s string) (Entry, error) {
 		return Entry{}, fmt.Errorf("not a domain, IP, or subnet: %q", s)
 	}
 	return Entry{Kind: EntryDomain, Domain: ascii}, nil
+}
+
+func entryValue(s string) string {
+	s, _, _ = strings.Cut(s, "#")
+	return strings.TrimSpace(s)
 }
 
 // UpstreamKind selects the supported DNS wire transport.

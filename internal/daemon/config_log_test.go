@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -11,8 +12,48 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/configstore"
+	"github.com/ordo-systems/keen-proxy/internal/dnsfront"
+	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 )
+
+func TestFakeIPSavedRecoveryReportsFailedActivation(t *testing.T) {
+	before := quietConfig(t)
+	before.LAN.Interface = "lan-before"
+	path := writeSavedConfig(t, before)
+	d := newMemoryDaemon(t, path, &gateRunner{})
+	d.cfg = before
+	d.live.Store(before)
+	d.startupBlocked = make(chan struct{})
+	d.plan.FakeIP = true
+	d.plan.Interfaces = []string{"lan-after"}
+	d.dns = dnsfront.New(dnsfront.Config{})
+	t.Cleanup(func() { _ = d.dns.Close() })
+	d.dnsBoundIfIndex, d.topology.PrimaryIfIndex = 42, 42
+	draft := before.Clone()
+	draft.LAN.Interface = "lan-after"
+
+	// At the final recovery step the store's engine generation is unavailable.
+	err := d.finishRecoveryApplyLocked(t.Context(), draft, true)
+	const want = "saved configuration, but activation failed; interception remains inactive: FakeIP address book unavailable"
+	if !errors.Is(err, engine.ErrFakeIPStore) || errors.Is(err, ErrConfigNotSaved) || err.Error() != want || configFailureReason(err) != want {
+		t.Fatalf("unexpected returned/auditable outcome: %v", err)
+	}
+	if err := d.RetrySavedTProxy(t.Context()); !errors.Is(err, errRecoveryConfigStale) {
+		t.Fatalf("could retry the stale retained snapshot: %v", err)
+	}
+	if saved, err := configstore.Load(path); err != nil || saved.LAN.Interface != draft.LAN.Interface ||
+		d.Config().LAN.Interface != before.LAN.Interface {
+		t.Fatalf("saved draft or retained snapshot not preserved: %v", err)
+	}
+
+	const privatePath = "fixture-private-address-book-path"
+	wrapped := &savedRecoveryActivationError{cause: fmt.Errorf("%w: %s", engine.ErrFakeIPStore, privatePath)}
+	if wrapped.Error() != want || configFailureReason(wrapped) != want {
+		t.Fatalf("partial-result error or audit reason disclosed a raw cause: %v", wrapped)
+	}
+}
 
 func assertPrivateConfigLogs(t *testing.T, d *Daemon, private ...string) {
 	t.Helper()

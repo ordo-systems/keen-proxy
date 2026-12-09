@@ -11,36 +11,81 @@ import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts
 import type { Connection } from '../src/types.ts'
 import { isRemoteQUICCancel } from '../src/journal.ts'
 
-test('FakeIP is opt-in and demo Apply accepts it only on a single ordinary TPROXY LAN', async () => {
+test('FakeIP is opt-in by group and demo Apply requires a single ordinary TPROXY LAN for active names', async () => {
   const saved = await api.config()
-  assert.equal(saved.dns.fake_ip, undefined)
+  assert.ok(saved.groups?.every(group => !group.fake_ip))
+  const legacy = { ...saved, dns: { ...saved.dns, fake_ip: true } }
+  await assert.rejects(api.validateConfig(legacy), /dns\.fake_ip/)
   const draft = structuredClone(saved)
-  draft.dns.fake_ip = true
+  const group = draft.groups![0]!
+  group.fake_ip = true
+  group.entries = ['work.example.com', '192.0.2.0/24']
   draft.intercept.mode = 'redirect'
-  await assert.rejects(api.saveConfig(draft), /dns\.fake_ip/)
-  draft.dns.fake_ip = false
+  await assert.rejects(api.saveConfig(draft), /fake_ip/)
+  delete group.fake_ip
   assert.equal((await api.validateConfig(draft)).ok, true)
-  draft.dns.fake_ip = true
+  group.fake_ip = true
+  group.disabled = true
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  delete group.disabled
+  group.disabled_entries = ['WORK.EXAMPLE.COM.']
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  delete group.disabled_entries
+  group.entries = ['192.0.2.0/24']
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  group.entries.unshift('work.example.com')
   draft.intercept.mode = 'tproxy'
   draft.lan.additional_interfaces = ['br-guest']
-  await assert.rejects(api.saveConfig(draft), /dns\.fake_ip/)
+  await assert.rejects(api.saveConfig(draft), /fake_ip/)
   delete draft.lan.additional_interfaces
   draft.openwrt_scope = {
     ingress: draft.lan.interface, group: 'Work', dns_listen: '192.0.2.1:15354',
     dns_upstream: 'udp://192.0.2.53', tcp_port: 18082, reply_mark: 12,
   }
-  await assert.rejects(api.saveConfig(draft), /dns\.fake_ip/)
+  await assert.rejects(api.saveConfig(draft), /fake_ip/)
   delete draft.openwrt_scope
   draft.dns.listen = '127.0.0.1:5354'
-  await assert.rejects(api.saveConfig(draft), /dns\.fake_ip/)
+  await assert.rejects(api.saveConfig(draft), /fake_ip/)
   draft.dns.listen = saved.dns.listen
   assert.deepEqual(await api.config(), saved)
 
   try {
     await api.saveConfig(draft)
-    assert.equal((await api.config()).dns.fake_ip, true)
+    const applied = await api.config()
+    assert.equal(applied.groups![0]!.fake_ip, true)
+    assert.ok(!Object.hasOwn(applied.dns, 'fake_ip'))
   } finally {
     await api.saveConfig(saved)
+  }
+})
+
+test('demo rejects active FakeIP patterns and unsupported group types', async () => {
+  const draft = await api.config()
+  draft.intercept.mode = 'tproxy'
+  const group = draft.groups![0]!
+  group.fake_ip = true
+  group.entries = ['work.example.com']
+  for (const patch of [
+    { target: 'block' },
+    { preset: { id: 'sample-work', version: 'test', base: group.entries, auto_update: false } },
+    { countries: ['US'] },
+    { categories: ['GOOGLE'] },
+    { native_rule_sets: ['sample'] },
+    { entries: [], udp_ports: ['3478'] },
+  ]) {
+    await assert.rejects(api.validateConfig({ ...draft, groups: [{ ...group, ...patch }] }), /fake_ip/)
+  }
+  for (const [raw, disabled] of [
+    [' *.pattern.example # comment', 'PATTERN.EXAMPLE.'],
+    ['.pattern.example', 'PATTERN.EXAMPLE.'],
+    ['-invalid.example', '-invalid.example'],
+  ] as const) {
+    group.entries.push(raw)
+    await assert.rejects(api.validateConfig(draft), /fake_ip/)
+    group.disabled_entries = [disabled]
+    assert.equal((await api.validateConfig(draft)).ok, true)
+    group.entries.pop()
+    delete group.disabled_entries
   }
 })
 

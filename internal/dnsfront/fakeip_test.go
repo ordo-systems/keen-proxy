@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/fakeip"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -23,11 +22,8 @@ func TestFakeIPSocketAnswersAndRealResolution(t *testing.T) {
 			}
 			return FakeIPPolicy{
 				AllowReal: func(ip netip.Addr) bool { return ip == real },
-				Allocate: func(name string) (netip.Addr, error) {
-					if name != "example.test" {
-						t.Errorf("allocated for %q", name)
-					}
-					return synthetic, nil
+				Address: func(name string) (netip.Addr, bool) {
+					return synthetic, name == "example.test"
 				},
 			}
 		},
@@ -40,6 +36,11 @@ func TestFakeIPSocketAnswersAndRealResolution(t *testing.T) {
 		}
 		if ip := firstA(query(t, s.Addr(), network, "blocked.test", dns.TypeA)); ip != "0.0.0.0" {
 			t.Fatalf("block bypassed: %q", ip)
+		}
+		for _, name := range []string{"sub.example.test", "ordinary.test"} {
+			if ip := firstA(query(t, s.Addr(), network, name, dns.TypeA)); ip != real.String() {
+				t.Fatalf("%s %s: got %s, want real address", network, name, ip)
+			}
 		}
 	}
 	req := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
@@ -83,32 +84,33 @@ func TestFakeIPPreservesIneligibleAnswers(t *testing.T) {
 			q := new(dns.Msg).SetQuestion("alias.test.", dns.TypeA)
 			r := new(dns.Msg).SetReply(q)
 			tc.set(q, r)
-			called := 0
-			policy := FakeIPPolicy{Allocate: func(name string) (netip.Addr, error) {
-				called++
-				if name != "alias.test" {
-					t.Fatalf("allocated name %q", name)
-				}
-				return synthetic, nil
+			policy := FakeIPPolicy{Address: func(name string) (netip.Addr, bool) {
+				return synthetic, name == "alias.test"
 			}, AllowReal: func(ip netip.Addr) bool { return ip == real }}
 			got, rewritten := rewriteFakeIP(q, r, time.Now(), policy)
 			if rewritten != tc.rewrite || !rewritten && got != r {
 				t.Fatalf("unexpected result %v: %v", rewritten, got)
 			}
 			if rewritten && q.Question[0].Qtype == dns.TypeA {
-				if called != 1 || firstA(got) != synthetic.String() || got.Answer[0].Header().Ttl > 10 {
+				if firstA(got) != synthetic.String() || got.Answer[0].Header().Ttl > 10 {
 					t.Fatalf("synthetic alias result: %v", got)
 				}
-			} else if called != 0 || rewritten && len(got.Answer) != 0 {
-				t.Fatalf("unintended allocation or hints: %v", got)
+			} else if rewritten && len(got.Answer) != 0 {
+				t.Fatalf("unintended hints: %v", got)
 			}
 		})
 	}
-	q := new(dns.Msg).SetQuestion("alias.test.", dns.TypeA)
-	r := new(dns.Msg).SetReply(q)
-	r.Answer = []dns.RR{a("alias.test.", real)}
-	policy := FakeIPPolicy{Allocate: func(string) (netip.Addr, error) { return netip.Addr{}, fakeip.ErrExhausted }, AllowReal: func(netip.Addr) bool { return true }}
-	if result, ok := rewriteFakeIP(q, r, time.Now(), policy); ok || firstA(result) != real.String() {
-		t.Fatalf("pool exhaustion lost normal DNS: %v", result)
+	for _, rr := range []string{"ordinary.test. 60 IN HTTPS 1 target.test. ipv4hint=203.0.113.11", "ordinary.test. 60 IN SVCB 1 target.test."} {
+		record, err := dns.NewRR(rr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := new(dns.Msg).SetQuestion(record.Header().Name, record.Header().Rrtype)
+		r := new(dns.Msg).SetReply(q)
+		r.Answer = []dns.RR{record}
+		policy := FakeIPPolicy{Address: func(name string) (netip.Addr, bool) { return synthetic, name == "alias.test" }}
+		if result, ok := rewriteFakeIP(q, r, time.Now(), policy); ok || result != r {
+			t.Fatalf("unselected HTTPS/SVCB changed: %v", result)
+		}
 	}
 }

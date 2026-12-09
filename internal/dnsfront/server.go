@@ -62,11 +62,12 @@ type Config struct {
 	// StripECH identifies names whose ordinary TLS name is needed for routing.
 	// Their HTTPS replies lose ECH. Complete CNAME chains crossing the policy
 	// boundary are replaced by records owned by the question on either side.
-	StripECH      func(name string) bool
-	Listen        string
-	IPv4Only      bool   // Limit wildcard listeners, not upstream transports.
-	BindInterface string // Linux listener device; empty leaves both transports unbound.
-	ReplyMark     uint32 // Socket mark for both transports when BindInterface is set.
+	StripECH           func(name string) bool
+	Listen             string
+	IPv4Only           bool   // Limit wildcard listeners, not upstream transports.
+	BindInterface      string // Linux listener device; empty leaves both transports unbound.
+	BindInterfaceIndex int    // when nonzero, both sockets must bind to this device incarnation
+	ReplyMark          uint32 // Socket mark for both transports when BindInterface is set.
 	// SelectResolver receives the DNS question name. A nil result keeps the default resolver.
 	SelectResolver func(name string) *Server
 	Upstreams      []model.Upstream
@@ -156,7 +157,7 @@ func (s *Server) Start() error {
 	}
 	listenPacket, listen := net.ListenPacket, net.Listen
 	if s.cfg.BindInterface != "" {
-		lc, err := boundDNSListenConfig(s.cfg.BindInterface, s.cfg.ReplyMark)
+		lc, err := boundDNSListenConfig(s.cfg.BindInterface, s.cfg.BindInterfaceIndex, s.cfg.ReplyMark)
 		if err != nil {
 			return err
 		}

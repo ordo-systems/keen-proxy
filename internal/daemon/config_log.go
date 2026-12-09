@@ -7,6 +7,8 @@ import (
 	"syscall"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/engine"
+	"github.com/ordo-systems/keen-proxy/internal/fakeip"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
 
@@ -33,10 +35,27 @@ func atConfigStage(err error, reason string) error {
 	return &configStageError{reason: reason, cause: err}
 }
 
+// savedRecoveryActivationError reports the durable save without disclosing
+// raw address-book paths or I/O errors to either the API or audit log.
+type savedRecoveryActivationError struct{ cause error }
+
+func (e *savedRecoveryActivationError) Error() string {
+	return "saved configuration, but activation failed; interception remains inactive: " + configFailureReason(e.cause)
+}
+
+func (e *savedRecoveryActivationError) Unwrap() error { return e.cause }
+
 func configFailureReason(err error) string {
 	var staged *configStageError
+	var savedFailure *savedRecoveryActivationError
 	reason := "apply interception configuration"
 	switch {
+	case errors.As(err, &savedFailure):
+		return savedFailure.Error()
+	case errors.Is(err, fakeip.ErrExhausted):
+		return fakeip.ErrExhausted.Error()
+	case errors.Is(err, engine.ErrFakeIPStore):
+		return engine.ErrFakeIPStore.Error()
 	case errors.Is(err, compile.ErrIngressRuleBudget):
 		return compile.ErrIngressRuleBudget.Error()
 	case errors.Is(err, compile.ErrOpenWrtScopeTopology):

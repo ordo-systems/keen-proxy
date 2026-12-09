@@ -517,7 +517,7 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg) (*dns.Msg, time.T
 		// Keep the fallback deadline visible after the transport cancels its own context.
 		fallbackCtx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 		defer cancel()
-		resp, err := s.exchange(fallbackCtx, s.fallback, req)
+		resp, err := s.exchangeSystem(fallbackCtx, s.fallback, req)
 		if err == nil {
 			receivedAt := time.Now()
 			if s.cfg.OnRoute != nil {

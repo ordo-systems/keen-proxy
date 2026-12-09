@@ -388,6 +388,7 @@ func (j *Journal) openLocked() error {
 }
 
 func (j *Journal) publishLocked(e Entry) {
+	e = shown(e)
 	for ch := range j.subs {
 		select {
 		case ch <- e:
@@ -466,10 +467,7 @@ func (j *Journal) Find(q Query, fields []string) Page {
 			p.HasMore = true
 			continue
 		}
-		// The ring keeps the original text so export redaction matches secrets exactly.
-		shown := *e
-		shown.Message = singleLine(shown.Message)
-		p.Entries = append(p.Entries, shown)
+		p.Entries = append(p.Entries, shown(*e))
 	}
 	for _, v := range p.Facets {
 		slices.Sort(v)
@@ -492,6 +490,14 @@ func (j *Journal) Export(w io.Writer, kind Kind, since time.Time, mask func(stri
 		_, err := io.WriteString(w, singleLine(line)+"\n")
 		return err
 	})
+}
+
+// shown returns the panel copy of an entry, shared by history pages and the
+// live stream. The ring keeps the original text so export redaction matches
+// secrets exactly.
+func shown(e Entry) Entry {
+	e.Message = singleLine(e.Message)
+	return e
 }
 
 // singleLine replaces control characters and Unicode line separators so one

@@ -21,16 +21,20 @@ import (
 // establish a destination exception shared by all sources. Single-ingress
 // configurations protect only router-owned host addresses for native DNAT.
 func ReadTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil)
+	return readTopology(lan, nil, false)
 }
 
 // ReadScopedTopology verifies the dedicated DNS address on the eligible ingress,
 // even on installations with only one configured LAN interface.
 func ReadScopedTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
-	return readTopology(lan, scope)
+	return readTopology(lan, scope, false)
 }
 
-func readTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
+func readFakeIPTopology(lan model.LAN) (Topology, error) {
+	return readTopology(lan, nil, true)
+}
+
+func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary bool) (Topology, error) {
 	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
 	if err != nil {
 		return Topology{}, err
@@ -55,10 +59,21 @@ func readTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
 		if err != nil {
 			return Topology{}, err
 		}
-		return Topology{
+		topology := Topology{
 			ProtectedPrefixes: set.Prefixes(),
 			Ingress:           IngressSelection{Interfaces: lan.IngressInterfaces()},
-		}, nil
+		}
+		if trackPrimary {
+			link, err := h.LinkByName(lan.Interface)
+			var missing netlink.LinkNotFoundError
+			switch {
+			case err == nil:
+				topology.PrimaryIfIndex = link.Attrs().Index
+			case !errors.As(err, &missing):
+				return Topology{}, err
+			}
+		}
+		return topology, nil
 	}
 	links, err := h.LinkList()
 	if err != nil {

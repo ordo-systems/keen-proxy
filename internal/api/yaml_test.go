@@ -242,6 +242,37 @@ func TestDNSBypassSourcesApplyAndExport(t *testing.T) {
 	}
 }
 
+func TestFakeIPGroupApplyAndExport(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	preview := do(t, h, "POST", "/api/config/import", `{"yaml":"intercept: {mode: tproxy}\ngroups: [{name: Work, target: direct, fake_ip: true, entries: [work.example]}]"}`, "secret", lan)
+	if preview.Code != http.StatusOK || d.applied != nil {
+		t.Fatalf("preview: %d %s", preview.Code, preview.Body)
+	}
+	applied := do(t, h, "PUT", "/api/config", preview.Body.String(), "secret", lan)
+	if applied.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", applied.Code, applied.Body)
+	}
+	var response struct {
+		Groups []model.Group              `json:"groups"`
+		DNS    map[string]json.RawMessage `json:"dns"`
+	}
+	if err := json.Unmarshal(applied.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if len(response.Groups) != 1 || !response.Groups[0].FakeIP || response.DNS["fake_ip"] != nil {
+		t.Fatalf("incorrect API FakeIP placement: %s", applied.Body)
+	}
+	full := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
+	if cfg := previewYAMLBackup(t, h, full, s.Token); !slices.Equal(cfg.FakeIPNames(), []string{"work.example"}) {
+		t.Fatalf("backup lost FakeIP selection: %v", cfg.FakeIPNames())
+	}
+	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
+	if redacted.Code != http.StatusOK || !strings.Contains(redacted.Body.String(), "fake_ip: true") {
+		t.Fatalf("redacted export: %d %s", redacted.Code, redacted.Body)
+	}
+}
+
 func TestSupportExportRemovesURLSecrets(t *testing.T) {
 	s, d := newServer()
 	d.cfg.DNS.Upstreams = []string{"https://dns.example/private-token"}

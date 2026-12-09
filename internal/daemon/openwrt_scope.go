@@ -181,4 +181,5 @@ func (d *Daemon) closeDNSLocked() {
 		d.dns.Close()
 	}
 	d.dns, d.dnsPolicy = nil, nil
+	d.dnsBoundIfIndex = 0
 }

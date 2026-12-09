@@ -12,6 +12,7 @@ import (
 type Topology struct {
 	ProtectedPrefixes []netip.Prefix
 	Ingress           IngressSelection
+	PrimaryIfIndex    int    // primary device for ordinary FakeIP DNS; zero if absent
 	ScopeIfIndex      int    // scoped socket device when both ingress and DNS address are eligible
 	ScopeUnavailable  string // scoped DNS address is unavailable on an otherwise eligible ingress
 }
@@ -21,6 +22,9 @@ type Topology struct {
 func ReadConfigTopology(cfg *model.Config) (Topology, error) {
 	if cfg.OpenWrtScope != nil {
 		return ReadScopedTopology(cfg.LAN, cfg.OpenWrtScope)
+	}
+	if len(cfg.FakeIPNames()) != 0 {
+		return readFakeIPTopology(cfg.LAN)
 	}
 	return ReadTopology(cfg.LAN)
 }

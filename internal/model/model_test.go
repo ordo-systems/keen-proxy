@@ -333,3 +333,86 @@ func TestNoTokenFrom(t *testing.T) {
 		t.Errorf("address without a prefix must fail: %v", err)
 	}
 }
+
+func TestFakeIPRequiresSingleIPv4TProxyLAN(t *testing.T) {
+	for _, tt := range []struct {
+		name, listen string
+		mode         InterceptMode
+		additional   lanInterfaceNames
+		scoped       bool
+	}{
+		{name: "default", mode: InterceptTProxy},
+		{name: "redirect", mode: InterceptRedirect},
+		{name: "IPv6 listener", mode: InterceptTProxy, listen: "[::]:5354"},
+		{name: "multiple ingress", mode: InterceptTProxy, additional: lanInterfaceNames{"br1"}},
+		{name: "scoped ingress", mode: InterceptTProxy, scoped: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{DNS: DNS{Listen: tt.listen}, Intercept: Intercept{Mode: tt.mode}, LAN: LAN{AdditionalInterfaces: tt.additional},
+				Groups: []Group{{Name: "Selected", Target: TargetDirect, FakeIP: true, Entries: []string{"example.org"}}}}
+			if tt.scoped {
+				cfg.OpenWrtScope = &OpenWrtScope{}
+			}
+			cfg.Defaults()
+			err := cfg.Validate()
+			if tt.name == "default" && err != nil {
+				t.Fatal(err)
+			}
+			if tt.name != "default" && (err == nil || !strings.Contains(err.Error(), "fake_ip:")) {
+				t.Fatalf("validation: %v", err)
+			}
+		})
+	}
+}
+
+func TestFakeIPGroupSelection(t *testing.T) {
+	cfg, err := Parse([]byte(`
+intercept: {mode: tproxy}
+groups:
+  - name: Selected
+    target: direct
+    fake_ip: true
+    entries: [' Example.COM. # comment', "b\u00fccher.example", '192.0.2.0/24', '*.disabled.example']
+    disabled_entries: [disabled.example]
+  - {name: Duplicate, target: direct, fake_ip: true, entries: [example.com]}
+  - {name: Disabled, target: direct, fake_ip: true, disabled: true, entries: ['*.inactive.example']}
+  - {name: Ordinary, target: direct, entries: [ordinary.example]}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(cfg.Clone().FakeIPNames(), ","); got != "example.com,xn--bcher-kva.example" {
+		t.Fatalf("selected names = %s", got)
+	}
+	cfg.Groups[0].DisabledEntries = append(cfg.Groups[0].DisabledEntries, "example.com", "xn--bcher-kva.example")
+	cfg.Groups[1].Entries = []string{"198.51.100.5"}
+	cfg.Intercept.Mode = InterceptRedirect
+	if err := cfg.Validate(); err != nil || len(cfg.FakeIPNames()) != 0 {
+		t.Fatalf("groups without active exact domains should not require TPROXY: %v", err)
+	}
+}
+
+func TestFakeIPGroupValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		edit func(*Group)
+	}{
+		{"block", func(g *Group) { g.Target = TargetBlock }},
+		{"managed", func(g *Group) { g.Preset = &Preset{ID: "managed"} }},
+		{"native", func(g *Group) { g.NativeRuleSets = []string{"srs"} }},
+		{"UDP", func(g *Group) { g.Entries, g.UDPPorts = nil, []string{"443"} }},
+		{"GeoIP", func(g *Group) { g.Entries, g.Countries = nil, []string{"FI"} }},
+		{"wildcard", func(g *Group) { g.Entries = []string{" *.example.org # comment"} }},
+		{"leading dot", func(g *Group) { g.Entries = []string{".example.org"} }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := Group{Name: "Test", Target: TargetDirect, FakeIP: true, Entries: []string{"example.org"}}
+			tt.edit(&g)
+			cfg := Config{Groups: []Group{g}, Intercept: Intercept{Mode: InterceptTProxy}}
+			cfg.Defaults()
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "fake_ip:") {
+				t.Fatalf("expected FakeIP validation error, got %v", err)
+			}
+		})
+	}
+}

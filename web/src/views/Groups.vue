@@ -29,6 +29,7 @@ import GroupPriority from '../components/GroupPriority.vue'
 import { api } from '../api'
 import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled, showGroupRuleCount } from '../activation'
 import { groupKey, changeGroupTargets, groupAllowsTarget, isUdpPortGroup, udpPortsFromText } from '../groups'
+import { acceptsFakeIP, inspectFakeIPGroup } from '../fakeIP'
 const scopeSettings = { name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }
 const interceptionSettings = { name: 'settings', query: { section: 'network' }, hash: '#interception-settings' }
 const domainStatus = ref<DomainStatus | null>(null)
@@ -254,6 +255,7 @@ const udpName = ref('')
 const udpTarget = ref('direct')
 const udpText = ref('')
 const udpSubmitted = ref(false)
+const udpFakeIP = ref(false)
 const udpPorts = computed(() => udpPortsFromText(udpText.value))
 const udpPortError = computed(() => udpSubmitted.value && !udpPorts.value)
 const udpTargetOptions = computed(() =>
@@ -262,6 +264,7 @@ const udpTargetOptions = computed(() =>
 
 function editUdpGroup(group?: Group & { udp_ports: [string, ...string[]] }) {
   udpGroup.value = group
+  udpFakeIP.value = !!group?.fake_ip
   udpName.value = group?.name ?? t('groups.udpNew')
   udpTarget.value = group?.target ?? (udpTargetOptions.value.some(choice => choice.value === tab.value) ? tab.value : 'direct')
   udpText.value = group?.udp_ports.map(port => port.replace(/\p{White_Space}+/gu, '')).join('\n') ?? ''
@@ -279,6 +282,7 @@ function saveUdpGroup() {
     if (!groups.value.includes(group) || store.renameGroup(group, name) === false) return
     group.udp_ports = ports
     group.target = udpTarget.value
+    if (!udpFakeIP.value) delete group.fake_ip
   } else {
     appendGroup({
       name, target: udpTarget.value, entries: [], udp_ports: ports,
@@ -337,23 +341,49 @@ function removeGroup(g: Group) {
   })
 }
 
-function renameGroup(g: Group) {
+const groupEditor = ref(false)
+const editedGroup = ref<Group>()
+const groupName = ref('')
+const groupFakeIP = ref(false)
+const showFakeIP = computed(() => {
+  const group = editedGroup.value
+  return group && (group.fake_ip || acceptsFakeIP(group))
+})
+const editedFakeIP = computed(() => {
+  const group = editedGroup.value
+  const config = store.state.config
+  return group && config ? inspectFakeIPGroup(group, config) : undefined
+})
+const fakeIPIssue = computed(() => editedFakeIP.value?.problem)
+const fakeIPDisabled = computed(() => !groupFakeIP.value &&
+  (!!fakeIPIssue.value || !editedGroup.value || !acceptsFakeIP(editedGroup.value)))
+const fakeIPBadges = computed(() => {
+  const badges = new Map<Group, string>()
+  const config = store.state.config
+  if (!config) return badges
+  for (const group of config.groups ?? []) {
+    if (!group.fake_ip) continue
+    const { names, problem } = inspectFakeIPGroup(group, config)
+    badges.set(group, t(problem ? 'groups.fakeIPInvalid' : names.length ? 'groups.fakeIP' : 'groups.fakeIPInactive'))
+  }
+  return badges
+})
+
+function editGroup(g: Group) {
   if (store.groupRenameLocked.value) return
-  const name = ref(g.name)
-  dialog.create({
-    title: t('domains.editGroup'),
-    content: () =>
-      h(NInput, {
-        value: name.value,
-        'onUpdate:value': (v: string) => (name.value = v),
-      }),
-    positiveText: t('common.save'),
-    negativeText: t('common.cancel'),
-    onPositiveClick: () => {
-      if (!name.value.trim()) return false
-      return store.renameGroup(g, name.value.trim())
-    },
-  })
+  editedGroup.value = g
+  groupName.value = g.name
+  groupFakeIP.value = !!g.fake_ip
+  groupEditor.value = true
+}
+
+function saveGroup() {
+  const group = editedGroup.value
+  const name = groupName.value.trim()
+  if (!group || !name || !groups.value.includes(group) || store.renameGroup(group, name) === false) return
+  if (groupFakeIP.value) group.fake_ip = true
+  else delete group.fake_ip
+  groupEditor.value = false
 }
 watch(search, (q) => {
   if (q.trim()) expanded.value = rows.value.map((r) => r.key)
@@ -368,8 +398,9 @@ const nameCell = (g: Group) =>
     h('div', { class: 'gname-text' }, [
       h(NButton, {
         text: true, strong: true, disabled: store.groupRenameLocked.value,
-        onClick: () => isUdpPortGroup(g) ? editUdpGroup(g) : renameGroup(g),
+        onClick: () => isUdpPortGroup(g) ? editUdpGroup(g) : editGroup(g),
       }, { default: () => g.name }),
+      fakeIPBadges.value.has(g) ? h('span', { class: 'pill dim' }, fakeIPBadges.value.get(g)) : null,
       scopeBadge(g)
         ? h(RouterLink, { class: 'pill dim', to: scopeSettings }, { default: () => scopeBadge(g) })
         : null,
@@ -607,9 +638,37 @@ const udpColumns = computed(() => explicitColumns(true))
       <template #actions><NativeRuleSetsPanel ref="nativeRuleSetsPanel" :demo="domainStatus?.demo" /></template>
     </ResourceExchangePanel>
 
-    <NModal v-model:show="udpEditor" preset="card" class="udp-editor"
+    <NModal v-model:show="groupEditor" preset="card" class="group-editor"
+      :title="t('domains.editGroup')" :aria-label="t('domains.editGroup')">
+      <form class="group-editor-form" @submit.prevent="saveGroup">
+        <div>
+          <label for="group-name">{{ t('groups.colGroup') }}</label>
+          <NInput v-model:value="groupName" :input-props="{ id: 'group-name', required: true }" />
+        </div>
+        <div v-if="showFakeIP">
+          <NCheckbox v-model:checked="groupFakeIP" :disabled="fakeIPDisabled" :aria-disabled="fakeIPDisabled"
+            aria-describedby="group-fake-ip-hint">{{ t('groups.fakeIPEnable') }}</NCheckbox>
+          <div id="group-fake-ip-hint" class="muted">
+            <p v-if="fakeIPIssue !== 'group'">{{ t('groups.fakeIPHint') }}</p>
+            <p v-if="!fakeIPIssue">{{ t('groups.fakeIPProblem.platform') }}</p>
+            <p v-if="groupFakeIP && !fakeIPIssue && !editedFakeIP?.names.length">{{ t('groups.fakeIPInactiveHint') }}</p>
+            <p v-if="fakeIPIssue" :role="groupFakeIP ? 'alert' : undefined">{{ t(`groups.fakeIPProblem.${fakeIPIssue}`) }}
+              <template v-if="groupFakeIP"> {{ t('groups.fakeIPTurnOff') }}</template>
+            </p>
+          </div>
+        </div>
+        <div class="group-editor-actions">
+          <NButton @click="groupEditor = false">{{ t('common.cancel') }}</NButton>
+          <NButton type="primary" attr-type="submit" :disabled="!groupName.trim() || store.groupRenameLocked.value">
+            {{ t('ui.saveDraft') }}
+          </NButton>
+        </div>
+      </form>
+    </NModal>
+
+    <NModal v-model:show="udpEditor" preset="card" class="group-editor"
       :title="t(udpGroup ? 'groups.udpEdit' : 'groups.udpAdd')" :aria-label="t(udpGroup ? 'groups.udpEdit' : 'groups.udpAdd')">
-      <form class="udp-form" @submit.prevent="saveUdpGroup">
+      <form class="group-editor-form" @submit.prevent="saveUdpGroup">
         <div>
           <label for="udp-group-name">{{ t('groups.colGroup') }}</label>
           <NInput v-model:value="udpName" :input-props="{ id: 'udp-group-name', required: true }" />
@@ -625,8 +684,17 @@ const udpColumns = computed(() => explicitColumns(true))
           <label for="udp-group-target">{{ t('groups.colTarget') }}</label>
           <NSelect v-model:value="udpTarget" :options="udpTargetOptions" :input-props="{ id: 'udp-group-target' }" />
         </div>
+        <div v-if="udpGroup?.fake_ip">
+          <NCheckbox v-model:checked="udpFakeIP" :disabled="!udpFakeIP" aria-describedby="udp-fake-ip-hint">
+            {{ t('groups.fakeIPEnable') }}
+          </NCheckbox>
+          <p id="udp-fake-ip-hint" class="muted">
+            {{ t(udpGroup.disabled ? 'groups.fakeIPInactiveHint' : 'groups.fakeIPProblem.group') }}
+            <template v-if="!udpGroup.disabled && udpFakeIP"> {{ t('groups.fakeIPTurnOff') }}</template>
+          </p>
+        </div>
         <p v-if="!tproxy && !udpGroup" class="muted">{{ t('groups.udpCreatedOff') }}</p>
-        <div class="udp-actions">
+        <div class="group-editor-actions">
           <NButton @click="udpEditor = false">{{ t('common.cancel') }}</NButton>
           <NButton type="primary" attr-type="submit" :disabled="!udpName.trim() || store.groupRenameLocked.value">
             {{ t('ui.saveDraft') }}
@@ -795,6 +863,7 @@ const udpColumns = computed(() => explicitColumns(true))
                 ><small class="muted">
                   <template v-if="showGroupRuleCount(g)">{{ t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) }) }} · </template>{{ targetLabel(g.target) }}
                   <template v-if="g.native_rule_sets?.length"> · {{ t('nativeSRS.groupCount', { n: g.native_rule_sets.length }) }}</template>
+                  <template v-if="fakeIPBadges.has(g)"> · {{ fakeIPBadges.get(g) }}</template>
                 </small>
               </div>
               <RouterLink v-if="scopeBadge(g)" class="pill dim mobile-scope-link" :to="scopeSettings">
@@ -840,7 +909,7 @@ const udpColumns = computed(() => explicitColumns(true))
                   :refreshing="refreshing.has(g)"
                   @refresh="(names) => refresh(g, names)"
                 />
-                <NButton size="small" :disabled="store.groupRenameLocked.value" @click="isUdpPortGroup(g) ? editUdpGroup(g) : renameGroup(g)">{{
+                <NButton size="small" :disabled="store.groupRenameLocked.value" @click="isUdpPortGroup(g) ? editUdpGroup(g) : editGroup(g)">{{
                   t('common.edit')
                 }}</NButton>
                 <NButton size="small" type="error" @click="removeGroup(g)">{{
@@ -889,11 +958,11 @@ const udpColumns = computed(() => explicitColumns(true))
 </template>
 
 <style scoped>
-.udp-editor { width: min(520px, calc(100vw - 24px)); }
-.udp-form { display: grid; gap: 16px; }
-.udp-form label { display: block; margin-bottom: 4px; }
-.udp-form p { margin: 4px 0 0; }
-.udp-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.group-editor { width: min(520px, calc(100vw - 24px)); }
+.group-editor-form { display: grid; gap: 16px; }
+.group-editor-form label { display: block; margin-bottom: 4px; }
+.group-editor-form p { margin: 4px 0 0; }
+.group-editor-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .udp-summary { overflow-wrap: anywhere; }
 .count {
   margin-left: 6px;

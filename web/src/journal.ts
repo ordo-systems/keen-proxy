@@ -6,6 +6,17 @@ export function isRemoteQUICCancel(entry: JournalEntry): boolean {
     /^connection: connection (upload|download) closed: stream [0-9]+ canceled by remote with error code 0(?![\s\S])/.test(entry.message ?? '')
 }
 
+// Mirror singleLine in internal/journal: control characters and Unicode line
+// separators become U+FFFD in delivered messages and in search queries.
+export function singleLineJournalText(text: string): string {
+  return text.replace(/[\p{Cc}\u2028\u2029]/gu, '\uFFFD')
+}
+
+// Normalize a search box value the way the server normalizes history queries.
+export function journalSearchQuery(text: string): string {
+  return lowerJournalText(singleLineJournalText(text.trim()))
+}
+
 // Go lowercases each rune independently and maps dotted capital I to plain i.
 export function lowerJournalText(text: string): string {
   if (/^[\x00-\x7f]*$/.test(text)) return text.toLowerCase()

@@ -448,6 +448,9 @@ func (j *Journal) Find(q Query, fields []string) Page {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	p := Page{Generation: j.generation, Entries: []Entry{}, Facets: map[string][]string{}}
+	// Search the panel copy with the same normalization, so history and the
+	// live view select the same entries for one query.
+	q.Text = singleLine(q.Text)
 	seen := map[string]map[string]bool{}
 	for _, f := range fields {
 		seen[f] = map[string]bool{}
@@ -460,14 +463,18 @@ func (j *Journal) Find(q Query, fields []string) Page {
 				p.Facets[f] = append(p.Facets[f], v)
 			}
 		}
-		if q.Before != 0 && e.ID >= q.Before || !q.match(e) {
+		if q.Before != 0 && e.ID >= q.Before {
+			continue
+		}
+		s := shown(*e)
+		if !q.match(&s) {
 			continue
 		}
 		if len(p.Entries) == q.Limit {
 			p.HasMore = true
 			continue
 		}
-		p.Entries = append(p.Entries, shown(*e))
+		p.Entries = append(p.Entries, s)
 	}
 	for _, v := range p.Facets {
 		slices.Sort(v)

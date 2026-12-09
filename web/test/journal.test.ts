@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendJournalPage, clientIP, groupRoutes, lowerJournalText, matchesJournalText } from '../src/journal.ts'
+import { appendJournalPage, clientIP, groupRoutes, journalSearchQuery, lowerJournalText, matchesJournalText } from '../src/journal.ts'
 import type { JournalEntry } from '../src/types.ts'
 const entry = (
   id: number,
@@ -33,6 +33,15 @@ test('journal search uses Go simple lowercase in both messages and queries', () 
   ] as const) {
     assert.equal(matchesJournalText(entry(1, { message }), lowerJournalText(query)), found)
   }
+})
+
+test('live search matches the single-line message by its displayed or original fragment', () => {
+  // The server delivers "before<TAB>after" as "before\uFFFDafter", in history and live.
+  const row = entry(7, { message: 'Before\uFFFDafter id=x', count: 2 })
+  for (const query of ['before\uFFFDafter', 'Before\tafter', ' before\u2028after ', 'before\u2029AFTER']) {
+    assert.equal(matchesJournalText(row, journalSearchQuery(query)), true, query)
+  }
+  assert.equal(matchesJournalText(row, journalSearchQuery('before after')), false)
 })
 
 test('older journal pages preserve live rows and do not overwrite their repeat counts', () => {

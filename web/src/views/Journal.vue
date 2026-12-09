@@ -32,7 +32,7 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
-import { clientIP, groupRoutes, lowerJournalText, matchesJournalText, type RouteGroup } from '../journal'
+import { clientIP, groupRoutes, journalSearchQuery, matchesJournalText, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
 import { observedDevices } from '../deviceIndex'
@@ -189,7 +189,7 @@ function dateTime(iso: string) {
   return new Date(iso).toLocaleString(locale.value)
 }
 
-const liveSearch = computed(() => lowerJournalText(search.value.trim()))
+const liveSearch = computed(() => journalSearchQuery(search.value))
 
 // Apply the current server-style filters to incoming stream entries.
 function matches(e: JournalEntry) {

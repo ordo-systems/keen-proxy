@@ -741,6 +741,27 @@ func TestTextExportPreservesRecordBoundaries(t *testing.T) {
 	}
 }
 
+func TestFindSearchMatchesDisplayedMessage(t *testing.T) {
+	for _, tt := range []struct{ name, query string }{
+		{"displayed fragment", "Before\uFFFDafter"},
+		{"original fragment", "before\tAfter"},
+		{"other separator", "before\u2028after"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			j := New(Options{Dedup: true})
+			log := slog.New(NewHandler(slog.NewTextHandler(io.Discard, nil), j))
+			log.Info("unrelated event")
+			log.Warn("before\tafter", "id", "x")
+			log.Warn("before\tafter", "id", "x")
+			p := j.Find(Query{Text: tt.query}, nil)
+			if len(p.Entries) != 1 || p.Entries[0].ID != 2 || p.Entries[0].Count != 2 ||
+				p.Entries[0].Message != "before\uFFFDafter id=x" {
+				t.Fatalf("entries = %+v, want event 2 at count 2", p.Entries)
+			}
+		})
+	}
+}
+
 func TestMirroredExportRedactsBeforeJoiningLines(t *testing.T) {
 	const secret = `synthetic"pass\word`
 	cfg := &model.Config{Connections: []model.Connection{{Outbound: map[string]any{"password": secret}}}}

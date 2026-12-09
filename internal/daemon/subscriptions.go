@@ -455,7 +455,7 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	used := make(map[string]bool, len(next.Connections))
 	prefix := subID + "-m-"
 	var hasIntent, hasLegacyJSONIntent bool
-	var kept []model.Connection
+	kept := make([]model.Connection, 0, len(next.Connections))
 	for _, cn := range next.Connections {
 		used[cn.ID] = true
 		if cn.Subscription == subID {
@@ -542,11 +542,8 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	if first := firstMemberIndex(cfg, subID); first >= 0 && first < insert {
 		insert = first
 	}
-	conns := make([]model.Connection, 0, len(kept)+len(fresh))
-	conns = append(conns, kept[:insert]...)
-	conns = append(conns, fresh...)
-	conns = append(conns, kept[insert:]...)
-	next.Connections = conns
+	// slices.Insert sizes the result with an overflow check of its own.
+	next.Connections = slices.Insert(kept, insert, fresh...)
 	changed = *sub != *cfg.SubscriptionByID(subID) || !slices.EqualFunc(cfg.Connections, next.Connections, func(a, b model.Connection) bool {
 		return a.ID == b.ID && a.Name == b.Name && a.Disabled == b.Disabled && a.Subscription == b.Subscription
 	})

@@ -741,6 +741,26 @@ func TestTextExportPreservesRecordBoundaries(t *testing.T) {
 	}
 }
 
+func TestMirroredExportRedactsBeforeJoiningLines(t *testing.T) {
+	const secret = `synthetic"pass\word`
+	cfg := &model.Config{Connections: []model.Connection{{Outbound: map[string]any{"password": secret}}}}
+	j := New(Options{})
+	log := slog.New(NewHandler(slog.NewTextHandler(io.Discard, nil), j))
+	log.Warn("authentication failed", "error", "server rejected "+secret+"\nretrying\u2028later")
+	log.Info("second event")
+
+	var out bytes.Buffer
+	if err := j.Export(&out, System, time.Time{}, Masker(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "server rejected "+masked) ||
+		!strings.HasSuffix(lines[1], "second event") || strings.Contains(got, "synthetic") {
+		t.Fatalf("unexpected text export: %q", got)
+	}
+}
+
 func TestReadSingBox(t *testing.T) {
 	j := New(Options{Dedup: true})
 	in := "+0300 2026-11-05 23:24:50 WARN [3881452 5.1s] outbound/fi: dial tcp: i/o timeout\n" +
@@ -805,27 +825,20 @@ func TestHandler(t *testing.T) {
 	}
 }
 
-func TestHandlerEscapesControlCharacters(t *testing.T) {
-	tests := []struct {
-		name string
-		msg  string
-		args []any
-		want string
-	}{
-		{"attribute newline", "database loaded", []any{"id", "x\nERROR forged"}, `database loaded id="x\nERROR forged"`},
-		{"message carriage return", "line\rforged", nil, `"line\rforged"`},
-		{"plain values unchanged", "database loaded", []any{"id", "dbip country"}, "database loaded id=dbip country"},
-	}
-	for _, tt := range tests {
+func TestFindKeepsMirroredEventsOnOneLine(t *testing.T) {
+	for _, tt := range []struct{ name, sep string }{
+		{"line feed", "\n"},
+		{"carriage return", "\r"},
+		{"line separator", "\u2028"},
+		{"paragraph separator", "\u2029"},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
 			j := New(Options{})
-			slog.New(NewHandler(slog.NewTextHandler(io.Discard, nil), j)).Info(tt.msg, tt.args...)
+			slog.New(NewHandler(slog.NewTextHandler(io.Discard, nil), j)).Info("before"+tt.sep+"after", "id", "x"+tt.sep+"y")
 			p := j.Find(Query{}, nil)
-			if len(p.Entries) != 1 || p.Entries[0].Message != tt.want {
-				t.Fatalf("entries = %+v, want message %q", p.Entries, tt.want)
-			}
-			if line := Format(System, p.Entries[0]); strings.ContainsAny(line, "\r\n") {
-				t.Fatalf("export line contains a line break: %q", line)
+			const want = "before\uFFFDafter id=x\uFFFDy"
+			if len(p.Entries) != 1 || p.Entries[0].Message != want {
+				t.Fatalf("entries = %+v, want one message %q", p.Entries, want)
 			}
 		})
 	}

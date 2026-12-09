@@ -7,10 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
-	"unicode"
 )
 
 // Handler mirrors slog records into the system journal, excluding debug messages.
@@ -30,9 +28,9 @@ func NewHandler(next slog.Handler, j *Journal) *Handler {
 func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 	if r.Level >= slog.LevelInfo {
 		var b strings.Builder
-		b.WriteString(singleLine(r.Message))
+		b.WriteString(r.Message)
 		add := func(a slog.Attr) bool {
-			fmt.Fprintf(&b, " %s%s=%s", h.groups, a.Key, singleLine(a.Value.String()))
+			fmt.Fprintf(&b, " %s%s=%v", h.groups, a.Key, a.Value)
 			return true
 		}
 		for _, a := range h.attrs {
@@ -52,15 +50,6 @@ func (h *Handler) WithAttrs(attrs []slog.Attr) slog.Handler {
 // WithGroup preserves journal mirroring while grouping the wrapped handler's attributes.
 func (h *Handler) WithGroup(name string) slog.Handler {
 	return &Handler{Handler: h.Handler.WithGroup(name), J: h.J, attrs: h.attrs, groups: h.groups + name + "."}
-}
-
-// singleLine quotes text that contains control characters, so a logged value
-// cannot break a journal entry or its export line into forged records.
-func singleLine(s string) string {
-	if strings.ContainsFunc(s, unicode.IsControl) {
-		return strconv.Quote(s)
-	}
-	return s
 }
 
 func levelName(l slog.Level) string {

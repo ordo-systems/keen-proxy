@@ -7,14 +7,9 @@ export function isRemoteQUICCancel(entry: JournalEntry): boolean {
 }
 
 // Mirror singleLine in internal/journal: control characters and Unicode line
-// separators become U+FFFD in delivered messages and in search queries.
-export function singleLineJournalText(text: string): string {
+// separators become U+FFFD in delivered messages.
+function singleLineJournalText(text: string): string {
   return text.replace(/[\p{Cc}\u2028\u2029]/gu, '\uFFFD')
-}
-
-// Normalize a search box value the way the server normalizes history queries.
-export function journalSearchQuery(text: string): string {
-  return lowerJournalText(singleLineJournalText(text.trim()))
 }
 
 // Go lowercases each rune independently and maps dotted capital I to plain i.
@@ -26,12 +21,14 @@ export function lowerJournalText(text: string): string {
 }
 
 // Match the searchable fields in internal/journal.Entry.text, not display metadata.
+// Like Query.match, a fragment with a line break also matches the single-line message.
 export function matchesJournalText(entry: JournalEntry, search: string): boolean {
   return !search || lowerJournalText([
     entry.host, entry.ip, entry.client, entry.outbound, entry.rule, entry.rule_raw,
     entry.actor, entry.action, entry.target, entry.result, entry.details,
     entry.level, entry.source, entry.message,
-  ].join('\0')).includes(search)
+  ].join('\0')).includes(search) ||
+    lowerJournalText(singleLineJournalText(entry.message ?? '')).includes(singleLineJournalText(search))
 }
 
 // Remove a client port or IPv6 brackets while preserving bare IPv6 addresses.

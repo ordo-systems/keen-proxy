@@ -428,7 +428,10 @@ func (q Query) match(e *Entry) bool {
 			return false
 		}
 	}
-	return q.Text == "" || strings.Contains(e.text(), strings.ToLower(q.Text))
+	return q.Text == "" || strings.Contains(e.text(), strings.ToLower(q.Text)) ||
+		// The panel shows the single-line Message, so its displayed or original
+		// fragment both match; other fields are shown and searched as stored.
+		strings.Contains(strings.ToLower(singleLine(e.Message)), strings.ToLower(singleLine(q.Text)))
 }
 
 // Page contains newest-first matches, pagination state, and all-history filter facets.
@@ -448,9 +451,6 @@ func (j *Journal) Find(q Query, fields []string) Page {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	p := Page{Generation: j.generation, Entries: []Entry{}, Facets: map[string][]string{}}
-	// Search the panel copy with the same normalization, so history and the
-	// live view select the same entries for one query.
-	q.Text = singleLine(q.Text)
 	seen := map[string]map[string]bool{}
 	for _, f := range fields {
 		seen[f] = map[string]bool{}
@@ -466,15 +466,14 @@ func (j *Journal) Find(q Query, fields []string) Page {
 		if q.Before != 0 && e.ID >= q.Before {
 			continue
 		}
-		s := shown(*e)
-		if !q.match(&s) {
+		if !q.match(e) {
 			continue
 		}
 		if len(p.Entries) == q.Limit {
 			p.HasMore = true
 			continue
 		}
-		p.Entries = append(p.Entries, s)
+		p.Entries = append(p.Entries, shown(*e))
 	}
 	for _, v := range p.Facets {
 		slices.Sort(v)

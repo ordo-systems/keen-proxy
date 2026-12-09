@@ -762,6 +762,24 @@ func TestFindSearchMatchesDisplayedMessage(t *testing.T) {
 	}
 }
 
+func TestFindKeepsLiteralSearchInUnchangedFields(t *testing.T) {
+	for _, tt := range []struct{ name, sep string }{
+		{"line feed", "\n"},
+		{"tab", "\t"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			details := "iptables: line one" + tt.sep + "line two"
+			j := New(Options{})
+			j.Add(Entry{Action: "Firewall recovery", Details: details})
+			j.Add(Entry{Action: "Firewall recovery", Details: "line one line two"})
+			p := j.Find(Query{Text: "One" + tt.sep + "line"}, nil)
+			if len(p.Entries) != 1 || p.Entries[0].ID != 1 || p.Entries[0].Details != details {
+				t.Fatalf("entries = %+v, want audit event 1 with unchanged details", p.Entries)
+			}
+		})
+	}
+}
+
 func TestMirroredExportRedactsBeforeJoiningLines(t *testing.T) {
 	const secret = `synthetic"pass\word`
 	cfg := &model.Config{Connections: []model.Connection{{Outbound: map[string]any{"password": secret}}}}

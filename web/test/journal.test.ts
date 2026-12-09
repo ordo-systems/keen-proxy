@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendJournalPage, clientIP, groupRoutes, journalSearchQuery, lowerJournalText, matchesJournalText } from '../src/journal.ts'
+import { appendJournalPage, clientIP, groupRoutes, lowerJournalText, matchesJournalText } from '../src/journal.ts'
 import type { JournalEntry } from '../src/types.ts'
 const entry = (
   id: number,
@@ -39,9 +39,19 @@ test('live search matches the single-line message by its displayed or original f
   // The server delivers "before<TAB>after" as "before\uFFFDafter", in history and live.
   const row = entry(7, { message: 'Before\uFFFDafter id=x', count: 2 })
   for (const query of ['before\uFFFDafter', 'Before\tafter', ' before\u2028after ', 'before\u2029AFTER']) {
-    assert.equal(matchesJournalText(row, journalSearchQuery(query)), true, query)
+    assert.equal(matchesJournalText(row, lowerJournalText(query.trim())), true, query)
   }
-  assert.equal(matchesJournalText(row, journalSearchQuery('before after')), false)
+  assert.equal(matchesJournalText(row, lowerJournalText('before after')), false)
+})
+
+test('live search keeps literal line breaks in fields shown unchanged', () => {
+  for (const sep of ['\n', '\t']) {
+    const audit = entry(8, { action: 'Firewall recovery', details: `iptables: line one${sep}line two` })
+    const other = entry(9, { action: 'Firewall recovery', details: 'line one line two' })
+    const query = lowerJournalText(`One${sep}line`)
+    assert.equal(matchesJournalText(audit, query), true, JSON.stringify(sep))
+    assert.equal(matchesJournalText(other, query), false, JSON.stringify(sep))
+  }
 })
 
 test('older journal pages preserve live rows and do not overwrite their repeat counts', () => {

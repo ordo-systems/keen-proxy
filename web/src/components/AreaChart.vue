@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // Lightweight SVG chart with smoothed lines, gradient fills, and hover details.
-import { computed, ref } from 'vue'
+import { computed, ref, useId } from 'vue'
 import { hhmm } from '../format'
 
 export interface Series {
@@ -17,7 +17,8 @@ const props = withDefaults(
 
 const W = 1000 // Internal viewBox width; the SVG scales to its container.
 const PAD = { l: 44, r: 12, t: 12, b: 28 }
-const uid = Math.random().toString(36).slice(2)
+// Scopes gradient ids so several charts on one page do not share fills.
+const uid = useId()
 
 // Downsample dense series to bound SVG path size.
 const data = computed(() => {

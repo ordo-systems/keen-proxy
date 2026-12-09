@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -740,6 +741,65 @@ func TestTextExportPreservesRecordBoundaries(t *testing.T) {
 	}
 }
 
+func TestFindSearchMatchesDisplayedMessage(t *testing.T) {
+	for _, tt := range []struct{ name, query string }{
+		{"displayed fragment", "Before\uFFFDafter"},
+		{"original fragment", "before\tAfter"},
+		{"other separator", "before\u2028after"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			j := New(Options{Dedup: true})
+			log := slog.New(NewHandler(slog.NewTextHandler(io.Discard, nil), j))
+			log.Info("unrelated event")
+			log.Warn("before\tafter", "id", "x")
+			log.Warn("before\tafter", "id", "x")
+			p := j.Find(Query{Text: tt.query}, nil)
+			if len(p.Entries) != 1 || p.Entries[0].ID != 2 || p.Entries[0].Count != 2 ||
+				p.Entries[0].Message != "before\uFFFDafter id=x" {
+				t.Fatalf("entries = %+v, want event 2 at count 2", p.Entries)
+			}
+		})
+	}
+}
+
+func TestFindKeepsLiteralSearchInUnchangedFields(t *testing.T) {
+	for _, tt := range []struct{ name, sep string }{
+		{"line feed", "\n"},
+		{"tab", "\t"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			details := "iptables: line one" + tt.sep + "line two"
+			j := New(Options{})
+			j.Add(Entry{Action: "Firewall recovery", Details: details})
+			j.Add(Entry{Action: "Firewall recovery", Details: "line one line two"})
+			p := j.Find(Query{Text: "One" + tt.sep + "line"}, nil)
+			if len(p.Entries) != 1 || p.Entries[0].ID != 1 || p.Entries[0].Details != details {
+				t.Fatalf("entries = %+v, want audit event 1 with unchanged details", p.Entries)
+			}
+		})
+	}
+}
+
+func TestMirroredExportRedactsBeforeJoiningLines(t *testing.T) {
+	const secret = `synthetic"pass\word`
+	cfg := &model.Config{Connections: []model.Connection{{Outbound: map[string]any{"password": secret}}}}
+	j := New(Options{})
+	log := slog.New(NewHandler(slog.NewTextHandler(io.Discard, nil), j))
+	log.Warn("authentication failed", "error", "server rejected "+secret+"\nretrying\u2028later")
+	log.Info("second event")
+
+	var out bytes.Buffer
+	if err := j.Export(&out, System, time.Time{}, Masker(cfg)); err != nil {
+		t.Fatal(err)
+	}
+	got := out.String()
+	lines := strings.Split(strings.TrimSuffix(got, "\n"), "\n")
+	if len(lines) != 2 || !strings.Contains(lines[0], "server rejected "+masked) ||
+		!strings.HasSuffix(lines[1], "second event") || strings.Contains(got, "synthetic") {
+		t.Fatalf("unexpected text export: %q", got)
+	}
+}
+
 func TestReadSingBox(t *testing.T) {
 	j := New(Options{Dedup: true})
 	in := "+0300 2026-11-05 23:24:50 WARN [3881452 5.1s] outbound/fi: dial tcp: i/o timeout\n" +
@@ -801,6 +861,25 @@ func TestHandler(t *testing.T) {
 	p := j.Find(Query{}, nil)
 	if len(p.Entries) != 2 || p.Entries[1].Message != "upstream is unavailable component=dns addr=1.1.1.1:53" || p.Entries[0].Level != "ERROR" {
 		t.Errorf("%+v", p.Entries)
+	}
+}
+
+func TestFindKeepsMirroredEventsOnOneLine(t *testing.T) {
+	for _, tt := range []struct{ name, sep string }{
+		{"line feed", "\n"},
+		{"carriage return", "\r"},
+		{"line separator", "\u2028"},
+		{"paragraph separator", "\u2029"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			j := New(Options{})
+			slog.New(NewHandler(slog.NewTextHandler(io.Discard, nil), j)).Info("before"+tt.sep+"after", "id", "x"+tt.sep+"y")
+			p := j.Find(Query{}, nil)
+			const want = "before\uFFFDafter id=x\uFFFDy"
+			if len(p.Entries) != 1 || p.Entries[0].Message != want {
+				t.Fatalf("entries = %+v, want one message %q", p.Entries, want)
+			}
+		})
 	}
 }
 

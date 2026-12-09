@@ -3,9 +3,11 @@ package api
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -225,4 +227,86 @@ func TestJournalStreamCap(t *testing.T) {
 		synctest.Wait()
 		checkOpen(start(ctx, "routes"))
 	})
+}
+
+func TestJournalStreamMatchesHistoryOnOneLine(t *testing.T) {
+	for _, tt := range []struct{ name, sep string }{
+		{"line feed", "\n"},
+		{"carriage return", "\r"},
+		{"line separator", "\u2028"},
+		{"paragraph separator", "\u2029"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, d := newServer()
+			h := s.Handler()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.RemoteAddr = lan
+				h.ServeHTTP(w, r)
+			}))
+			defer srv.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/journal/system/stream", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer secret")
+			resp, err := srv.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			stream := bufio.NewReader(resp.Body)
+			if line, err := stream.ReadString('\n'); err != nil || line != ": ok\n" {
+				t.Fatalf("stream start = %q, %v", line, err)
+			}
+
+			// The second identical record is delivered as a Count update of the first.
+			log := slog.New(journal.NewHandler(slog.NewTextHandler(io.Discard, nil), d.journals[journal.System]))
+			log.Warn("before"+tt.sep+"after", "id", "x"+tt.sep+"y")
+			log.Warn("before"+tt.sep+"after", "id", "x"+tt.sep+"y")
+			live := []journal.Entry{readStreamEntry(t, stream), readStreamEntry(t, stream)}
+
+			rec := do(t, h, http.MethodGet, "/api/journal/system", "", "secret", lan)
+			var history journal.Page
+			if err := json.Unmarshal(rec.Body.Bytes(), &history); err != nil || len(history.Entries) != 1 {
+				t.Fatalf("history = %s, %v", rec.Body, err)
+			}
+			const want = "before\uFFFDafter id=x\uFFFDy"
+			if history.Entries[0].Message != want {
+				t.Fatalf("history message = %q, want %q", history.Entries[0].Message, want)
+			}
+			for i, e := range live {
+				if e.Message != want {
+					t.Fatalf("live entry %d message = %q, want %q", i, e.Message, want)
+				}
+			}
+			if live[1].ID != live[0].ID || live[1].Count != 2 {
+				t.Fatalf("repeat was not a count update: %+v", live)
+			}
+			if copied := journal.Format(journal.System, live[1]); strings.ContainsAny(copied, "\r\n\u2028\u2029") {
+				t.Fatalf("updated row copies across lines: %q", copied)
+			}
+		})
+	}
+}
+
+// readStreamEntry decodes the next server-sent journal entry, skipping comments.
+func readStreamEntry(t *testing.T, r *bufio.Reader) journal.Entry {
+	t.Helper()
+	for {
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read stream: %v", err)
+		}
+		data, ok := strings.CutPrefix(line, "data: ")
+		if !ok {
+			continue
+		}
+		var e journal.Entry
+		if err := json.Unmarshal([]byte(data), &e); err != nil {
+			t.Fatalf("decode %q: %v", data, err)
+		}
+		return e
+	}
 }

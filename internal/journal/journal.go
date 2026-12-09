@@ -388,6 +388,7 @@ func (j *Journal) openLocked() error {
 }
 
 func (j *Journal) publishLocked(e Entry) {
+	e = shown(e)
 	for ch := range j.subs {
 		select {
 		case ch <- e:
@@ -427,7 +428,10 @@ func (q Query) match(e *Entry) bool {
 			return false
 		}
 	}
-	return q.Text == "" || strings.Contains(e.text(), strings.ToLower(q.Text))
+	return q.Text == "" || strings.Contains(e.text(), strings.ToLower(q.Text)) ||
+		// The panel shows the single-line Message, so its displayed or original
+		// fragment both match; other fields are shown and searched as stored.
+		strings.Contains(strings.ToLower(singleLine(e.Message)), strings.ToLower(singleLine(q.Text)))
 }
 
 // Page contains newest-first matches, pagination state, and all-history filter facets.
@@ -459,14 +463,17 @@ func (j *Journal) Find(q Query, fields []string) Page {
 				p.Facets[f] = append(p.Facets[f], v)
 			}
 		}
-		if q.Before != 0 && e.ID >= q.Before || !q.match(e) {
+		if q.Before != 0 && e.ID >= q.Before {
+			continue
+		}
+		if !q.match(e) {
 			continue
 		}
 		if len(p.Entries) == q.Limit {
 			p.HasMore = true
 			continue
 		}
-		p.Entries = append(p.Entries, *e)
+		p.Entries = append(p.Entries, shown(*e))
 	}
 	for _, v := range p.Facets {
 		slices.Sort(v)
@@ -486,15 +493,28 @@ func (j *Journal) Export(w io.Writer, kind Kind, since time.Time, mask func(stri
 			line = mask(line)
 		}
 		// Redact first so control characters cannot split a secret before masking.
-		line = strings.Map(func(r rune) rune {
-			if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
-				return unicode.ReplacementChar
-			}
-			return r
-		}, line)
-		_, err := io.WriteString(w, line+"\n")
+		_, err := io.WriteString(w, singleLine(line)+"\n")
 		return err
 	})
+}
+
+// shown returns the panel copy of an entry, shared by history pages and the
+// live stream. The ring keeps the original text so export redaction matches
+// secrets exactly.
+func shown(e Entry) Entry {
+	e.Message = singleLine(e.Message)
+	return e
+}
+
+// singleLine replaces control characters and Unicode line separators so one
+// record stays on one line. It changes the text, so apply it after redaction.
+func singleLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return unicode.ReplacementChar
+		}
+		return r
+	}, s)
 }
 
 // Format renders one journal entry as a single export line.

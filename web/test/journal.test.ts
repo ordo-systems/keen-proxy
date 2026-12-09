@@ -35,6 +35,25 @@ test('journal search uses Go simple lowercase in both messages and queries', () 
   }
 })
 
+test('live search matches the single-line message by its displayed or original fragment', () => {
+  // The server delivers "before<TAB>after" as "before\uFFFDafter", in history and live.
+  const row = entry(7, { message: 'Before\uFFFDafter id=x', count: 2 })
+  for (const query of ['before\uFFFDafter', 'Before\tafter', ' before\u2028after ', 'before\u2029AFTER']) {
+    assert.equal(matchesJournalText(row, lowerJournalText(query.trim())), true, query)
+  }
+  assert.equal(matchesJournalText(row, lowerJournalText('before after')), false)
+})
+
+test('live search keeps literal line breaks in fields shown unchanged', () => {
+  for (const sep of ['\n', '\t']) {
+    const audit = entry(8, { action: 'Firewall recovery', details: `iptables: line one${sep}line two` })
+    const other = entry(9, { action: 'Firewall recovery', details: 'line one line two' })
+    const query = lowerJournalText(`One${sep}line`)
+    assert.equal(matchesJournalText(audit, query), true, JSON.stringify(sep))
+    assert.equal(matchesJournalText(other, query), false, JSON.stringify(sep))
+  }
+})
+
 test('older journal pages preserve live rows and do not overwrite their repeat counts', () => {
   const live = [entry(1), entry(2, { count: 2 }), entry(6), entry(5), entry(4), entry(3)]
   const merged = appendJournalPage(live, [entry(2), entry(1)])

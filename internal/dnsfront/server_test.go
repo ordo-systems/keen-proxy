@@ -255,6 +255,23 @@ func TestSystemFallbackDisabledForExplicitRoutes(t *testing.T) {
 	}
 }
 
+func TestSystemFallbackNeverUsesDoH(t *testing.T) {
+	dials := 0
+	s := New(Config{
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			dials++
+			return nil, io.ErrUnexpectedEOF
+		},
+	})
+	defer s.CloseIdle()
+	// ParseDNSFallback yields UDP only; a DoH value must still fail closed.
+	s.fallback = model.Upstream{Kind: model.UpstreamHTTPS, Host: "198.51.100.53", Port: 443, Path: "/dns-query"}
+	resp, _ := s.ResolveRaw(context.Background(), new(dns.Msg).SetQuestion("example.test.", dns.TypeA))
+	if resp.Rcode != dns.RcodeServerFailure || dials != 0 {
+		t.Fatalf("response code = %d, fallback dials = %d; want SERVFAIL without dialing", resp.Rcode, dials)
+	}
+}
+
 func TestServfailWhenNothingAnswers(t *testing.T) {
 	s := startServer(t, Config{Upstreams: []model.Upstream{deadUpstream(t)}})
 	if rc := query(t, s.Addr(), "udp", "example.com", dns.TypeA).Rcode; rc != dns.RcodeServerFailure {

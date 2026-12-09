@@ -1,6 +1,6 @@
 import { connectionChain } from './connectionDraft.ts'
 import { canonicalEntry } from './activation.ts'
-import type { Connection, DNSConfig, Subscription } from './types'
+import type { Config, Connection, DNSConfig, Subscription } from './types'
 
 // Keep in sync with raw tunnel types accepted by internal/model/features.go.
 const rawDNSTunnelTypes = [

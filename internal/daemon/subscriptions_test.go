@@ -163,6 +163,41 @@ func TestStageRefreshedConfigStableOrder(t *testing.T) {
 	}
 }
 
+// TestStageRefreshedConfigPlacesMembers checks that refreshed members replace
+// the feed where it lived, or follow standalone connections on first refresh.
+func TestStageRefreshedConfigPlacesMembers(t *testing.T) {
+	before := model.Connection{ID: "before", Type: model.ConnLink, Link: "trojan://pw@before.example:443#Before"}
+	after := model.Connection{ID: "after", Type: model.ConnLink, Link: "trojan://pw@after.example:443#After"}
+	member := model.Connection{ID: "feed-m-existing", Type: model.ConnLink, Link: linkA, Subscription: "feed"}
+	tests := []struct {
+		name  string
+		conns []model.Connection
+		want  []string
+	}{
+		{name: "first refresh", conns: []model.Connection{before, after}, want: []string{"before", "after", "*", "*"}},
+		{name: "between standalone", conns: []model.Connection{before, member, after}, want: []string{"before", "*", "*", "after"}},
+		{name: "only members", conns: []model.Connection{member}, want: []string{"*", "*"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := stageConfig()
+			cfg.Connections = tt.conns
+			next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+			got := make([]string, 0, len(next.Connections))
+			for _, cn := range next.Connections {
+				if cn.Subscription == "feed" {
+					got = append(got, "*")
+				} else {
+					got = append(got, cn.ID)
+				}
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("connection order = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestStageRefreshedConfigPreservesDisabled(t *testing.T) {
 	cfg := stageConfig()
 	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))

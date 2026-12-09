@@ -31,6 +31,7 @@ import GroupPriority from '../components/GroupPriority.vue'
 import { api } from '../api'
 import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled, showGroupRuleCount } from '../activation'
 import { groupKey, changeGroupTargets, groupAllowsTarget, isUdpPortGroup, udpPortsFromText } from '../groups'
+import { acceptsFakeIP, inspectFakeIPGroup } from '../fakeIP'
 const scopeSettings = { name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }
 const interceptionSettings = { name: 'settings', query: { section: 'network' }, hash: '#interception-settings' }
 const domainStatus = ref<DomainStatus | null>(null)
@@ -253,6 +254,7 @@ const ordinarySRSOptions = computed(() => (store.state.config?.native_rule_sets 
   .map(source => ({ label: source.name, value: source.id })))
 const editedGroup = ref<Group>()
 const groupName = ref('')
+const groupFakeIP = ref(false)
 const groupTarget = ref('direct')
 const geoSiteURL = ref('')
 const geoSiteTags = ref<string[]>([])
@@ -262,9 +264,46 @@ const geoSiteStatus = ref('')
 const geoSiteBusy = ref(false)
 const geoSiteToken = ref('')
 const geoSiteRetry = ref<(token?: string) => Promise<void>>()
+const groupFieldsLocked = computed(() => geoSiteBusy.value || !!geoSiteRetry.value)
 const groupEditorTargets = computed(() => selectableTargets(undefined, !geoSiteTags.value.length && !groupNativeSets.value.length))
-const supportsGeoSite = computed(() => groupTarget.value !== 'block' && api.nativeRuleSetsAvailable &&
-  !domainStatus.value?.demo && (!editedGroup.value || acceptsNativeRuleSets(editedGroup.value, store.state.config?.openwrt_scope?.group)))
+const supportsGeoSite = computed(() => {
+  const group = editedGroup.value
+  return groupTarget.value !== 'block' && api.nativeRuleSetsAvailable && !domainStatus.value?.demo &&
+    (!group || (!isCountry(group) && !store.scopeGroupState(group.name) &&
+      acceptsNativeRuleSets(group, store.state.config?.openwrt_scope?.group)))
+})
+const hasNativeSelection = computed(() => supportsGeoSite.value
+  ? groupNativeSets.value.length > 0 || geoSiteTags.value.length > 0
+  : !!editedGroup.value?.native_rule_sets?.length)
+const conflictingGroupSelectors = computed(() => groupFakeIP.value && hasNativeSelection.value)
+// Inspect the modal's pending selection without mutating the shared draft.
+const fakeIPGroup = computed(() => {
+  const group = editedGroup.value
+  return group && (supportsGeoSite.value ? { ...group, native_rule_sets: undefined } : group)
+})
+const showFakeIP = computed(() => {
+  const group = fakeIPGroup.value
+  return group && (group.fake_ip || acceptsFakeIP(group))
+})
+const editedFakeIP = computed(() => {
+  const group = fakeIPGroup.value
+  const config = store.state.config
+  return group && config ? inspectFakeIPGroup(group, config) : undefined
+})
+const fakeIPIssue = computed(() => hasNativeSelection.value ? 'group' : editedFakeIP.value?.problem)
+const fakeIPDisabled = computed(() => groupFieldsLocked.value || (!groupFakeIP.value &&
+  (!!fakeIPIssue.value || !fakeIPGroup.value || !acceptsFakeIP(fakeIPGroup.value))))
+const fakeIPBadges = computed(() => {
+  const badges = new Map<Group, string>()
+  const config = store.state.config
+  if (!config) return badges
+  for (const group of config.groups ?? []) {
+    if (!group.fake_ip) continue
+    const { names, problem } = inspectFakeIPGroup(group, config)
+    badges.set(group, t(problem ? 'groups.fakeIPInvalid' : names.length ? 'groups.fakeIP' : 'groups.fakeIPInactive'))
+  }
+  return badges
+})
 const geoSiteOptions = computed(() => {
   const available = geoSiteCatalog.value?.url === geoSiteURL.value.trim() ? geoSiteCatalog.value.tags : undefined
   const known = new Set(available)
@@ -279,7 +318,6 @@ function addGroup() {
 
 function editGroup(group: Group) {
   if (isUdpPortGroup(group)) return editUdpGroup(group)
-  if (isCountry(group) || store.scopeGroupState(group.name)) return renameGroup(group)
   return editDomainGroup(group)
 }
 
@@ -291,6 +329,7 @@ function editDomainGroup(group?: Group) {
   groupEditorTab.value = 'group'
   groupNativeSets.value = ordinarySRSOptions.value.filter(option => group?.native_rule_sets?.includes(option.value)).map(option => option.value)
   groupName.value = group?.name ?? t('groups.newGroup')
+  groupFakeIP.value = !!group?.fake_ip
   groupTarget.value = group?.target ?? allowedTarget(tab.value)
   geoSiteURL.value = source?.url ?? ''
   geoSiteTags.value = source?.geosite_tags?.split(',') ?? []
@@ -299,7 +338,7 @@ function editDomainGroup(group?: Group) {
   geoSiteRetry.value = undefined
   geoSiteToken.value = ''
   groupEditor.value = true
-  if (source) {
+  if (source && supportsGeoSite.value) {
     void api.nativeRuleSetStatuses().then(statuses => {
       if (groupEditor.value && editedGroup.value === group) geoSiteStatus.value = statuses.find(item => item.id === source.id)?.error ?? ''
     }).catch(() => {})
@@ -328,7 +367,7 @@ async function runGeoSite(action: (token?: string) => Promise<void>, token?: str
 
 function loadGeoSite() {
   const url = geoSiteURL.value.trim()
-  if (!url) return
+  if (!url || !supportsGeoSite.value || groupFakeIP.value) return
   return runGeoSite(async token => {
     const { tags } = await api.geoSiteTags(url, token)
     geoSiteCatalog.value = { url, tags }
@@ -347,8 +386,10 @@ function saveDomainGroup() {
   const group = editedGroup.value
   const name = groupName.value.trim()
   const url = geoSiteURL.value.trim()
-  if (!config || !name || store.groupRenameLocked.value || (group && !groups.value.includes(group))) return
-  const tags = [...geoSiteTags.value].sort().join(',')
+  if (!config || !name || store.groupRenameLocked.value || conflictingGroupSelectors.value ||
+      (group && !groups.value.includes(group))) return
+  const editSelectors = supportsGeoSite.value
+  const tags = editSelectors ? [...geoSiteTags.value].sort().join(',') : ''
   const sets = config.native_rule_sets ?? []
   const previous = sets.find(item => item.geosite_tags && group?.native_rule_sets?.includes(item.id))
   const shared = tags && sets.find(item => item.geosite_tags === tags && item.url === url)
@@ -366,12 +407,16 @@ function saveDomainGroup() {
     if (!group) appendGroup(saved)
     // The stored group is a reactive proxy after insertion.
     const current = group ?? groups.value.at(-1)!
-    const ordinary = groupNativeSets.value.filter(id => config.native_rule_sets?.some(item => item.id === id && !item.geosite_tags))
-    if (ordinary.length) current.native_rule_sets = ordinary
-    else delete current.native_rule_sets
-    if (tags || previous) {
-      setGeoSiteSelection(config, current, digest ? { name: 'GeoSite', url, geosite_tags: tags, digest } : undefined)
+    if (!groupFakeIP.value) delete current.fake_ip
+    if (editSelectors) {
+      const ordinary = groupNativeSets.value.filter(id => config.native_rule_sets?.some(item => item.id === id && !item.geosite_tags))
+      if (ordinary.length) current.native_rule_sets = ordinary
+      else delete current.native_rule_sets
+      if (tags || previous) {
+        setGeoSiteSelection(config, current, digest ? { name: 'GeoSite', url, geosite_tags: tags, digest } : undefined)
+      }
     }
+    if (groupFakeIP.value) current.fake_ip = true
     if (!group) expanded.value = [groupKey(current)]
     groupEditor.value = false
   })
@@ -383,6 +428,7 @@ const udpName = ref('')
 const udpTarget = ref('direct')
 const udpText = ref('')
 const udpSubmitted = ref(false)
+const udpFakeIP = ref(false)
 const udpPorts = computed(() => udpPortsFromText(udpText.value))
 const udpPortError = computed(() => udpSubmitted.value && !udpPorts.value)
 const udpTargetOptions = computed(() =>
@@ -391,6 +437,7 @@ const udpTargetOptions = computed(() =>
 
 function editUdpGroup(group?: Group & { udp_ports: [string, ...string[]] }) {
   udpGroup.value = group
+  udpFakeIP.value = !!group?.fake_ip
   udpName.value = group?.name ?? t('groups.udpNew')
   udpTarget.value = group?.target ?? (udpTargetOptions.value.some(choice => choice.value === tab.value) ? tab.value : 'direct')
   udpText.value = group?.udp_ports.map(port => port.replace(/\p{White_Space}+/gu, '')).join('\n') ?? ''
@@ -408,6 +455,7 @@ function saveUdpGroup() {
     if (!groups.value.includes(group) || store.renameGroup(group, name) === false) return
     group.udp_ports = ports
     group.target = udpTarget.value
+    if (!udpFakeIP.value) delete group.fake_ip
   } else {
     appendGroup({
       name, target: udpTarget.value, entries: [], udp_ports: ports,
@@ -467,24 +515,6 @@ function removeGroup(g: Group) {
   })
 }
 
-function renameGroup(g: Group) {
-  if (store.groupRenameLocked.value) return
-  const name = ref(g.name)
-  dialog.create({
-    title: t('domains.editGroup'),
-    content: () =>
-      h(NInput, {
-        value: name.value,
-        'onUpdate:value': (v: string) => (name.value = v),
-      }),
-    positiveText: t('common.save'),
-    negativeText: t('common.cancel'),
-    onPositiveClick: () => {
-      if (!name.value.trim()) return false
-      return store.renameGroup(g, name.value.trim())
-    },
-  })
-}
 watch(search, (q) => {
   if (q.trim()) expanded.value = rows.value.map((r) => r.key)
 })
@@ -500,6 +530,7 @@ const nameCell = (g: Group) =>
         text: true, strong: true, disabled: store.groupRenameLocked.value,
         onClick: () => editGroup(g),
       }, { default: () => g.name }),
+      fakeIPBadges.value.has(g) ? h('span', { class: 'pill dim' }, fakeIPBadges.value.get(g)) : null,
       scopeBadge(g)
         ? h(RouterLink, { class: 'pill dim', to: scopeSettings }, { default: () => scopeBadge(g) })
         : null,
@@ -737,38 +768,63 @@ const udpColumns = computed(() => explicitColumns(true))
       <template #actions><NativeRuleSetsPanel ref="nativeRuleSetsPanel" :demo="domainStatus?.demo" /></template>
     </ResourceExchangePanel>
 
-    <NModal v-model:show="groupEditor" preset="card" style="width: min(560px, calc(100vw - 24px))"
+    <NModal v-model:show="groupEditor" preset="card" class="group-editor"
       :mask-closable="!geoSiteBusy" :close-on-esc="!geoSiteBusy" :closable="!geoSiteBusy"
-      :title="t(editedGroup ? 'domains.editGroup' : 'groups.newGroup')">
-      <form class="udp-form" @submit.prevent="submitDomainGroup">
+      :title="t(editedGroup ? 'domains.editGroup' : 'groups.newGroup')"
+      :aria-label="t(editedGroup ? 'domains.editGroup' : 'groups.newGroup')">
+      <form class="group-editor-form" @submit.prevent="submitDomainGroup">
         <NTabs v-model:value="groupEditorTab" type="line">
           <NTabPane name="group" :tab="t('groups.colGroup')">
-            <div class="udp-form">
-              <label>{{ t('groups.colGroup') }}
-                <NInput v-model:value="groupName" :disabled="geoSiteBusy || !!geoSiteRetry" />
-              </label>
-              <label v-if="!editedGroup">{{ t('groups.colTarget') }}
-                <NSelect v-model:value="groupTarget" :options="groupEditorTargets" :disabled="geoSiteBusy || !!geoSiteRetry" />
-              </label>
-              <label v-if="supportsGeoSite && ordinarySRSOptions.length">{{ t('nativeSRS.title') }}
-                <NSelect v-model:value="groupNativeSets" :options="ordinarySRSOptions" multiple filterable
-                  :aria-label="t('nativeSRS.title')" :disabled="geoSiteBusy || !!geoSiteRetry" />
-              </label>
+            <div class="group-editor-form">
+              <div>
+                <label for="group-name">{{ t('groups.colGroup') }}</label>
+                <NInput v-model:value="groupName" :input-props="{ id: 'group-name', required: true }" :disabled="groupFieldsLocked" />
+              </div>
+              <div v-if="!editedGroup">
+                <label>{{ t('groups.colTarget') }}
+                  <NSelect v-model:value="groupTarget" :options="groupEditorTargets" :aria-label="t('groups.colTarget')" :disabled="groupFieldsLocked" />
+                </label>
+              </div>
+              <div v-if="showFakeIP">
+                <NCheckbox v-model:checked="groupFakeIP" :disabled="fakeIPDisabled" :aria-disabled="fakeIPDisabled"
+                  aria-describedby="group-fake-ip-hint">{{ t('groups.fakeIPEnable') }}</NCheckbox>
+                <div id="group-fake-ip-hint" class="muted">
+                  <p v-if="fakeIPIssue !== 'group'">{{ t('groups.fakeIPHint') }}</p>
+                  <p v-if="!fakeIPIssue">{{ t('groups.fakeIPProblem.platform') }}</p>
+                  <p v-if="groupFakeIP && !fakeIPIssue && !editedFakeIP?.names.length">{{ t('groups.fakeIPInactiveHint') }}</p>
+                  <p v-if="fakeIPIssue" :role="groupFakeIP ? 'alert' : undefined">{{ t(`groups.fakeIPProblem.${fakeIPIssue}`) }}
+                    <template v-if="groupFakeIP"> {{ t('groups.fakeIPTurnOff') }}</template>
+                  </p>
+                </div>
+              </div>
+              <div v-if="supportsGeoSite && ordinarySRSOptions.length">
+                <label>{{ t('nativeSRS.title') }}
+                  <NSelect v-model:value="groupNativeSets" :options="ordinarySRSOptions" multiple filterable
+                    :aria-label="t('nativeSRS.title')" :disabled="groupFieldsLocked || groupFakeIP" />
+                </label>
+                <p v-if="groupFakeIP && fakeIPIssue !== 'group'" class="muted">
+                  {{ t('groups.fakeIPProblem.group') }} {{ t('groups.fakeIPTurnOff') }}
+                </p>
+              </div>
             </div>
           </NTabPane>
           <NTabPane v-if="supportsGeoSite" name="geosite" tab="GeoSite">
-            <div class="udp-form">
+            <div class="group-editor-form">
+              <NAlert v-if="groupFakeIP" type="info">
+                {{ t('groups.fakeIPProblem.group') }}
+                <NButton text @click="groupEditorTab = 'group'">{{ t('groups.colGroup') }}</NButton>
+              </NAlert>
               <label>{{ t('geoSite.url') }}
-                <NInput v-model:value="geoSiteURL" :disabled="geoSiteBusy || !!geoSiteRetry" />
+                <NInput v-model:value="geoSiteURL" :disabled="groupFieldsLocked || groupFakeIP" />
               </label>
               <div>
-                <NButton :disabled="!geoSiteURL.trim() || geoSiteBusy || !!geoSiteRetry" @click="loadGeoSite">
+                <NButton :disabled="!geoSiteURL.trim() || groupFieldsLocked || groupFakeIP" @click="loadGeoSite">
                   {{ t('geoSite.load') }}
                 </NButton>
               </div>
               <label v-if="geoSiteOptions.length">{{ t('geoSite.categories') }}
                 <NSelect v-model:value="geoSiteTags" :options="geoSiteOptions" multiple filterable
-                  :max-selected-count="32" :disabled="geoSiteBusy || !!geoSiteRetry" />
+                  :max-selected-count="32" :disabled="groupFieldsLocked || groupFakeIP" />
               </label>
               <NAlert v-if="geoSiteStatus" type="warning">{{ geoSiteStatus }}</NAlert>
               <p v-if="geoSiteOptions.length" class="muted">{{ t('geoSite.limit') }} {{ t('geoSite.pending') }}</p>
@@ -780,23 +836,24 @@ const udpColumns = computed(() => explicitColumns(true))
           <label>{{ t('login.token') }}
             <NInput v-model:value="geoSiteToken" type="password" :input-props="{ autocomplete: 'off' }" :disabled="geoSiteBusy" />
           </label>
-          <div class="udp-actions">
+          <div class="group-editor-actions">
             <NButton :disabled="geoSiteBusy" @click="geoSiteRetry = undefined; geoSiteToken = ''">{{ t('common.cancel') }}</NButton>
             <NButton type="primary" attr-type="submit" :disabled="!geoSiteToken.trim() || geoSiteBusy" :loading="geoSiteBusy">{{ t('nativeSRS.continueWithToken') }}</NButton>
           </div>
         </template>
-        <div v-else class="udp-actions">
+        <div v-else class="group-editor-actions">
           <NButton :disabled="geoSiteBusy" @click="groupEditor = false">{{ t('common.cancel') }}</NButton>
-          <NButton type="primary" attr-type="submit" :loading="geoSiteBusy" :disabled="!groupName.trim() || geoSiteBusy || store.groupRenameLocked.value">
+          <NButton type="primary" attr-type="submit" :loading="geoSiteBusy"
+            :disabled="!groupName.trim() || geoSiteBusy || store.groupRenameLocked.value || conflictingGroupSelectors">
             {{ t('ui.saveDraft') }}
           </NButton>
         </div>
       </form>
     </NModal>
 
-    <NModal v-model:show="udpEditor" preset="card" class="udp-editor"
+    <NModal v-model:show="udpEditor" preset="card" class="group-editor"
       :title="t(udpGroup ? 'groups.udpEdit' : 'groups.udpAdd')" :aria-label="t(udpGroup ? 'groups.udpEdit' : 'groups.udpAdd')">
-      <form class="udp-form" @submit.prevent="saveUdpGroup">
+      <form class="group-editor-form" @submit.prevent="saveUdpGroup">
         <div>
           <label for="udp-group-name">{{ t('groups.colGroup') }}</label>
           <NInput v-model:value="udpName" :input-props="{ id: 'udp-group-name', required: true }" />
@@ -812,8 +869,17 @@ const udpColumns = computed(() => explicitColumns(true))
           <label for="udp-group-target">{{ t('groups.colTarget') }}</label>
           <NSelect v-model:value="udpTarget" :options="udpTargetOptions" :input-props="{ id: 'udp-group-target' }" />
         </div>
+        <div v-if="udpGroup?.fake_ip">
+          <NCheckbox v-model:checked="udpFakeIP" :disabled="!udpFakeIP" aria-describedby="udp-fake-ip-hint">
+            {{ t('groups.fakeIPEnable') }}
+          </NCheckbox>
+          <p id="udp-fake-ip-hint" class="muted">
+            {{ t(udpGroup.disabled ? 'groups.fakeIPInactiveHint' : 'groups.fakeIPProblem.group') }}
+            <template v-if="!udpGroup.disabled && udpFakeIP"> {{ t('groups.fakeIPTurnOff') }}</template>
+          </p>
+        </div>
         <p v-if="!tproxy && !udpGroup" class="muted">{{ t('groups.udpCreatedOff') }}</p>
-        <div class="udp-actions">
+        <div class="group-editor-actions">
           <NButton @click="udpEditor = false">{{ t('common.cancel') }}</NButton>
           <NButton type="primary" attr-type="submit" :disabled="!udpName.trim() || store.groupRenameLocked.value">
             {{ t('ui.saveDraft') }}
@@ -982,6 +1048,7 @@ const udpColumns = computed(() => explicitColumns(true))
                 ><small class="muted">
                   <template v-if="showGroupRuleCount(g)">{{ t('groups.activeRules', { n: ruleActive(g), total: ruleTotal(g) }) }} · </template>{{ targetLabel(g.target) }}
                   <template v-if="g.native_rule_sets?.length"> · {{ t('nativeSRS.groupCount', { n: g.native_rule_sets.length }) }}</template>
+                  <template v-if="fakeIPBadges.has(g)"> · {{ fakeIPBadges.get(g) }}</template>
                 </small>
               </div>
               <RouterLink v-if="scopeBadge(g)" class="pill dim mobile-scope-link" :to="scopeSettings">
@@ -1076,11 +1143,11 @@ const udpColumns = computed(() => explicitColumns(true))
 </template>
 
 <style scoped>
-.udp-editor { width: min(520px, calc(100vw - 24px)); }
-.udp-form { display: grid; gap: 16px; }
-.udp-form label { display: block; margin-bottom: 4px; }
-.udp-form p { margin: 4px 0 0; }
-.udp-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
+.group-editor { width: min(520px, calc(100vw - 24px)); }
+.group-editor-form { display: grid; gap: 16px; }
+.group-editor-form label { display: block; margin-bottom: 4px; }
+.group-editor-form p { margin: 4px 0 0; }
+.group-editor-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .udp-summary { overflow-wrap: anywhere; }
 .count {
   margin-left: 6px;

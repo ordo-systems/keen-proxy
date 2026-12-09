@@ -111,6 +111,7 @@ export interface Group {
   target: string
   ndms_profiles?: string[]
   entries: string[]
+  fake_ip?: boolean
   native_rule_sets?: string[]
   udp_ports?: string[]
   countries?: string[]

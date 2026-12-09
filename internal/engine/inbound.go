@@ -21,6 +21,8 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 	"github.com/sagernet/sing/service"
+
+	"github.com/ordo-systems/keen-proxy/internal/fakeip"
 )
 
 // The interception inbounds below adapt sing-box's GPLv3 redirect and tproxy
@@ -30,10 +32,15 @@ type inboundStateKey struct{}
 
 // The engine serializes the listener lifecycle, including scope cleanup.
 type inboundState struct {
-	held      bool
-	barrier   *admissionBarrier
-	listeners []*gatedListener
-	router    adapter.Router // immutable once published as an active generation
+	ctx         context.Context
+	outbounds   adapter.OutboundManager
+	fakeIP      *fakeip.Store         // durable reverse lookups; owned by the mapping transport
+	fakeIPNames []string              // candidate names, checked before core start
+	fakeNames   map[string]netip.Addr // committed once under Engine.mu, then immutable
+	held        bool
+	barrier     *admissionBarrier
+	listeners   []*gatedListener
+	router      adapter.Router // immutable once published as an active generation
 }
 
 func newInboundState(held bool) *inboundState {

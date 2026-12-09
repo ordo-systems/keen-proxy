@@ -4,8 +4,8 @@ import (
 	"context"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/miekg/dns"
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 func TestFirefoxCanaryNXDOMAIN(t *testing.T) {
@@ -14,7 +14,7 @@ func TestFirefoxCanaryNXDOMAIN(t *testing.T) {
 	d.cfg.Defaults()
 	d.cfg.DNS.Listen = "127.0.0.1:0"
 	d.cfg.DNS.FirefoxCanary = true
-	if err := d.startDNS(); err != nil {
+	if err := d.startDNS(0); err != nil {
 		t.Fatal(err)
 	}
 	defer d.dns.Close()

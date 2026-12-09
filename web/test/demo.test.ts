@@ -326,10 +326,10 @@ test('demo preset treats equivalent IP entries alike and does not resolve prefix
   const preview = demo.preview(draft, 'sample-work', 'direct', index)
   assert.deepEqual(preview.diff, { added: [], removed: [] })
   demo.save(preview.config)
-  const names = demo.domains().records.map(record => record.name)
-  assert.ok(names.includes('meet.example.com'))
-  assert.ok(names.includes('work.example.com'))
-  assert.ok(!names.includes('192.0.2.20/32'))
+  const names = new Set(demo.domains().records.map(record => record.name))
+  assert.ok(names.has('meet.example.com'))
+  assert.ok(names.has('work.example.com'))
+  assert.ok(!names.has('192.0.2.20/32'))
 })
 
 test('demo routing skips a disabled connection and entry and keeps preset switches', () => {

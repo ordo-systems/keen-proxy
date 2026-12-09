@@ -176,6 +176,7 @@ func downloadNativeSRS(d nativeSRSDaemon, w http.ResponseWriter, r *http.Request
 // Only the typed diagnostics and fixed sentinel texts may cross the API boundary.
 func writeNativeSRSError(w http.ResponseWriter, err error, fallback string) {
 	var diagnostic daemon.NativeSRSDiagnostic
+	var tagUnavailable *resourceexchange.GeoSiteTagUnavailableError
 	switch {
 	case errors.Is(err, daemon.ErrNativeSRSUnknown):
 		writeError(w, http.StatusNotFound, daemon.ErrNativeSRSUnknown.Error())
@@ -191,6 +192,8 @@ func writeNativeSRSError(w http.ResponseWriter, err error, fallback string) {
 		writeError(w, http.StatusGatewayTimeout, "native SRS operation timed out")
 	case errors.As(err, &diagnostic):
 		writeError(w, http.StatusUnprocessableEntity, diagnostic.Error())
+	case errors.As(err, &tagUnavailable):
+		writeError(w, http.StatusUnprocessableEntity, tagUnavailable.Error())
 	default:
 		writeError(w, http.StatusInternalServerError, fallback)
 	}

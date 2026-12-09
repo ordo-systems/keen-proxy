@@ -64,6 +64,16 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		d.audit(by, "Configuration rejected", "config", "error", "validate configuration"+from)
 		return err
 	}
+	// Retained GeoSite IDs must keep their source and parser so existing group
+	// references cannot silently start following an ordinary SRS feed.
+	for _, source := range cfg.NativeRuleSets {
+		if prior, ok := nativeSRSSource(d.cfg, source.ID); ok && prior.GeoSiteTags != "" &&
+			(source.GeoSiteTags == "" || source.URL != prior.URL) {
+			err := errors.New("converting or retargeting GeoSite selections requires recreating them with new IDs")
+			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+			return err
+		}
+	}
 	// Compile first so protocol errors do not disturb the running configuration.
 	plan, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir, NativeRuleSetDir: d.nativeSRSDir})
 	if err != nil {

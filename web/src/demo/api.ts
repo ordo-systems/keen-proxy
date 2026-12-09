@@ -128,6 +128,8 @@ export const api = {
   exportResources: async (_format: ResourceFormat, _list: ResourceList): Promise<ResourceExport> => { throw new Error(resourceFileUnavailable) },
   nativeRuleSetsAvailable: false,
   stageNativeRuleSet: async (_source: Blob | { url: string }, _oneShotToken?: string): Promise<{ digest: string }> => { throw new Error(nativeRuleSetsUnavailable) },
+  geoSiteTags: async (_url: string, _token?: string): Promise<{ tags: string[] }> => { throw new Error(nativeRuleSetsUnavailable) },
+  stageGeoSite: async (_url: string, _tags: string[], _token?: string): Promise<{ digest: string }> => { throw new Error(nativeRuleSetsUnavailable) },
   nativeRuleSetStatuses: async (): Promise<NativeRuleSetStatus[]> => [],
   refreshNativeRuleSet: async (_id: string, _oneShotToken?: string): Promise<void> => { throw new Error(nativeRuleSetsUnavailable) },
   nativeRuleSetBlob: async (_digest: string, _oneShotToken?: string): Promise<Blob> => { throw new Error(nativeRuleSetsUnavailable) },
@@ -223,6 +225,8 @@ export const api = {
     // Match the support-only field policy in internal/api/yaml.go. Copy only
     // connection metadata so new protocol payloads cannot leak by default.
     delete config.local_presets
+    delete config.geosite_url
+    delete config.native_rule_sets
     redactIdentifiers(config)
     delete config.api.tls_cert_file
     delete config.api.tls_key_file
@@ -236,7 +240,10 @@ export const api = {
     if (config.failover) config.failover.url = 'REDACTED'
     for (const source of config.filters?.sources ?? []) source.url = 'REDACTED'
     for (const sub of config.subscriptions ?? []) sub.url = 'REDACTED'
-    for (const group of config.groups ?? []) delete group.disabled_entries
+    for (const group of config.groups ?? []) {
+      delete group.disabled_entries
+      delete group.native_rule_sets
+    }
     config.connections = config.connections?.map(({ id, name, type, disabled, detour, fallback, subscription }) => ({
       id, name, type, disabled, detour, fallback, subscription, link: 'REDACTED',
     })) ?? null

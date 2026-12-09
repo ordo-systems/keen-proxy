@@ -126,6 +126,7 @@ export interface Group {
 
 // Binary rule-set metadata in the shared configuration. File sources omit url.
 export interface NativeRuleSet {
+  geosite_tags?: string
   id: string
   name: string
   digest: string
@@ -229,6 +230,7 @@ export interface Config {
   connections: Connection[] | null
   subscriptions?: Subscription[] | null
   groups: Group[] | null
+  geosite_url?: string
   native_rule_sets?: NativeRuleSet[]
   local_presets?: LocalPreset[]
   networks: Network[] | null

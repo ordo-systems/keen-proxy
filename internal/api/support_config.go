@@ -164,6 +164,9 @@ func (p supportProjection) group(g model.Group) supportFields {
 		"disabled_entry_count":   len(g.DisabledEntries),
 		"disabled_country_count": len(g.DisabledCountries), "disabled_category_count": len(g.DisabledCategories),
 	}
+	if g.FakeIP {
+		out["fake_ip"] = true
+	}
 	if len(g.UDPPorts) != 0 {
 		out["udp_port_selector_count"] = len(g.UDPPorts)
 	}

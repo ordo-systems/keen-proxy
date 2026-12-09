@@ -79,6 +79,7 @@ type Daemon struct {
 	domainFingerprint []byte
 	domainFirstQueued atomic.Bool // one first-answer wake until the next publication attempt
 	domainFallback    atomic.Pointer[compile.DNSFallbackMatcher]
+	fakeIP            atomic.Pointer[fakeIPState]
 	opt               Options
 	log               *slog.Logger
 	tproxyProbe       func(context.Context) netfilter.TProxyReadiness
@@ -103,6 +104,9 @@ type Daemon struct {
 	cfg    *model.Config
 	// Serialize native SRS downloads/validation separately from Apply.
 	nativeSRSWork       sync.Mutex
+	geoSite             geoSiteDownload            // Access serialized by nativeSRSWork.
+	geoSiteSequence     uint64                     // Increases on successful DAT indexing; protected by nativeSRSWork.
+	geoSiteLastApplied  geoSiteSnapshot            // Keeps newer evidence after eviction; protected by nativeSRSWork.
 	nativeSRSState      map[string]NativeSRSStatus // protected by mu
 	nativeSRSDir        string                     // stable for the configuration's lifetime, even during persistence retries
 	nativeSRSRuleCounts map[string]int             // validated rule counts keyed by digest, protected by mu
@@ -130,6 +134,7 @@ type Daemon struct {
 	dnsScoped              *dnsfront.Server
 	dnsScopeResolver       *dnsfront.Server
 	dnsPolicy              *model.Config // bound listener policy, not the last Apply attempt
+	dnsBoundIfIndex        int           // device incarnation of both ordinary FakeIP sockets
 	dnsAdmission           dnsfront.Admission
 	dnsResumeAfterFirewall bool // rollback restored the previous dependencies, but not its firewall
 	route                  netfilter.TProxyRoute
@@ -252,6 +257,7 @@ func New(opt Options) *Daemon {
 	d.stats.OnRoute = d.onRoute
 	d.eng.Tracker = d.stats
 	d.eng.LogOutput = opt.SingBoxLog
+	d.eng.FakeIPRuntime = engine.FakeIPRuntime{Path: fakeIPDatabasePath(opt), Resolve: d.resolveFakeIP}
 	return d
 }
 
@@ -434,6 +440,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 				!errors.Is(err, compile.ErrIngressRuleBudget) &&
 				!errors.Is(err, compile.ErrOpenWrtScopeTopology) &&
 				!errors.Is(err, compile.ErrSubscriptionProfile) &&
+				!errors.Is(err, compile.ErrFakeIPPoolConflict) && !errors.Is(err, engine.ErrFakeIPStore) &&
 				compile.RejectedSavedConnection(err) == nil &&
 				!isScopedBindConflict(err, cfg.OpenWrtScope) &&
 				!(cfg.OpenWrtScope != nil && errors.Is(err, errInstallInterception)) &&
@@ -483,8 +490,11 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 }
 
 // startDNS installs runtime matchers and opens both DNS transports before interception.
-func (d *Daemon) startDNS() error {
+func (d *Daemon) startDNS(primaryIfIndex int) error {
 	cfg := d.dnsListenerConfig()
+	if cfg.BindInterface != "" {
+		cfg.BindInterfaceIndex = primaryIfIndex
+	}
 	s := dnsfront.New(cfg)
 	if err := s.Start(); err != nil {
 		s.Close()
@@ -495,6 +505,7 @@ func (d *Daemon) startDNS() error {
 		return err
 	}
 	d.dns, d.dnsPolicy = s, d.cfg
+	d.dnsBoundIfIndex = cfg.BindInterfaceIndex
 	return nil
 }
 
@@ -515,6 +526,13 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 	cfg.Observe = d.observeDomainReply
 	cfg.StripECH = compile.NewDomainMatcher(d.cfg).Match
 	cfg.DropAAAA = true
+	if len(d.cfg.FakeIPNames()) != 0 {
+		// The DNS peer's address alone cannot identify its ingress. Bind both
+		// listener transports to the sole LAN that owns this interception plan.
+		cfg.IPv4Only = true
+		cfg.BindInterface = d.cfg.LAN.Interface
+		cfg.FakeIP = d.clientFakeIP
+	}
 	cfg.Blocked = func(name string) bool { return m.Domain(name) != lists.NoMatch }
 	canary := d.cfg.DNS.FirefoxCanary
 	cfg.BlockReason = func(name string) string {

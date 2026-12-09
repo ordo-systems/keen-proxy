@@ -184,12 +184,19 @@ test('verified interface-bound profiles carry DNS while unverified ones fail clo
   assert.deepEqual(dnsTunnelChoices(choices, [{ ...bound, outbound: { type: 'direct', bind_interface: longest } }],
     'direct', [], new Set([longest])), choices)
 
-  // Verification applies to every member of a fallback chain.
+  // Verification applies to enabled members, including an unused fallback.
   const server: Connection = {
     id: 'router-server', name: 'Router server', type: 'singbox',
     outbound: { type: 'direct', bind_interface: 'nwg0' },
   }
-  assert.deepEqual(dnsTunnelChoices(choices, [{ ...bound, fallback: server.id }, server], 'direct', [], verified), [])
+  const primary = { ...bound, fallback: server.id }
+  assert.deepEqual(dnsTunnelChoices(choices, [primary, server], 'direct', [], verified), [])
+  const disabled = { ...server, disabled: true }
+  assert.deepEqual(dnsTunnelChoices(choices, [primary, disabled], 'direct', [], verified), choices)
+  assert.match(dnsTunnelError([primary, disabled], primary.id, 'direct', [], verified,
+    { interface: 'br0', wan: 'nwg0' }) ?? '', /configured as LAN or WAN/)
+  assert.match(dnsTunnelError([primary, { ...disabled, outbound: { type: 'direct' } }],
+    primary.id, 'direct', [], verified) ?? '', /raw type "direct"/)
 })
 
 test('DNS VPN eligibility excludes the draft LAN, WAN, and additional ingress', () => {

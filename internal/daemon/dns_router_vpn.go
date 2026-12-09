@@ -9,7 +9,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
-// ValidateDNSRouterVPN checks router-interface members against current topology.
+// ValidateDNSRouterVPN checks enabled router-interface members against current topology.
 // A nil lookup uses kernel evidence; the offline demo supplies synthetic evidence.
 func ValidateDNSRouterVPN(cfg *model.Config, lookup func(string) bool) error {
 	if lookup == nil {
@@ -42,7 +42,11 @@ func dnsRouterVPNs(cfg *model.Config, dns model.DNS) map[string]string {
 	}
 	var devices map[string]string
 	for _, id := range cfg.Chain(dns.Connection) {
-		if device := findDNSProfile(cfg, id).RouterCarrierInterface(); device != "" {
+		profile := findDNSProfile(cfg, id)
+		if profile == nil || profile.Disabled {
+			continue
+		}
+		if device := profile.RouterCarrierInterface(); device != "" {
 			if devices == nil {
 				devices = make(map[string]string)
 			}

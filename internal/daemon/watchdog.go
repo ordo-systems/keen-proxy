@@ -77,7 +77,7 @@ func (d *Daemon) watch(ctx context.Context) {
 		// pick up changes without restarting.
 		if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
 			d.log.Error("restart sing-box", "err", err)
-			if ndmsChanged || out.Plan.OpenWrtScope != nil {
+			if ndmsChanged || out.Plan.OpenWrtScope != nil || out.Plan.FakeIP {
 				d.neighbors = previous
 				d.dependenciesPending = true
 				d.discardUnsafePlanLocked(ctx)
@@ -122,7 +122,11 @@ func (d *Daemon) watch(ctx context.Context) {
 // intercept traffic that is no longer eligible.
 func (d *Daemon) discardUnsafePlanLocked(ctx context.Context) {
 	d.planPending = true
+	d.fenceFakeIPRecoveryLocked()
 	if !d.planOn && !d.planDetachPending {
+		if d.recoveringFakeIPDNS() {
+			d.keepFakeIPPoolGuard(ctx)
+		}
 		return
 	}
 	if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {

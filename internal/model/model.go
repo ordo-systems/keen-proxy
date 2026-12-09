@@ -75,6 +75,8 @@ type Config struct {
 
 	LocalPresets []LocalPreset `yaml:"local_presets,omitempty" json:"local_presets,omitempty"`
 
+	// GeoSiteURL is the optional shared catalog; selections keep their own compiled SRS digest.
+	GeoSiteURL     string          `yaml:"geosite_url,omitempty" json:"geosite_url,omitempty"`
 	NativeRuleSets []NativeRuleSet `yaml:"native_rule_sets,omitempty" json:"native_rule_sets,omitempty"`
 
 	// Revision is an opaque runtime token, never persisted. A PUT may omit
@@ -464,11 +466,13 @@ func (c *Config) NDMSProfileParticipates(p NDMSProfile) bool {
 // selectors, to one target. Countries come from country databases and
 // Categories from category databases; Except negates their union.
 type Group struct {
-	Disabled   bool     `yaml:"disabled,omitempty" json:"disabled,omitempty"`
-	Preset     *Preset  `yaml:"preset,omitempty" json:"preset,omitempty"`
-	Name       string   `yaml:"name" json:"name"`
-	Target     string   `yaml:"target" json:"target"` // connection ID, direct, or block
-	Entries    []string `yaml:"entries,omitempty" json:"entries"`
+	Disabled bool     `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	Preset   *Preset  `yaml:"preset,omitempty" json:"preset,omitempty"`
+	Name     string   `yaml:"name" json:"name"`
+	Target   string   `yaml:"target" json:"target"` // connection ID, direct, or block
+	Entries  []string `yaml:"entries,omitempty" json:"entries"`
+	// FakeIP opts active plain domains into exact DNS question name synthesis.
+	FakeIP     bool     `yaml:"fake_ip,omitempty" json:"fake_ip,omitempty"`
 	UDPPorts   []string `yaml:"udp_ports,omitempty" json:"udp_ports,omitempty"`   // Exclusive destination-port selector.
 	Countries  []string `yaml:"countries,omitempty" json:"countries,omitempty"`   // uppercase ISO country codes
 	Categories []string `yaml:"categories,omitempty" json:"categories,omitempty"` // uppercase category labels
@@ -657,8 +661,14 @@ func (c *Config) Validate() error {
 		// Keenetic BusyBox ip accepts table IDs up to 255; 253–255 are reserved.
 		add("intercept.route_table: %d outside range 1–252", c.Intercept.RouteTable)
 	}
+	fakeIP := len(c.fakeIPNames(add)) != 0
+	if fakeIP && (c.Intercept.Mode != InterceptTProxy || len(c.LAN.AdditionalInterfaces) != 0 || c.OpenWrtScope != nil) {
+		add("fake_ip: requires TPROXY and a single ordinary LAN ingress")
+	}
 	if listen, err := netip.ParseAddrPort(c.DNS.Listen); err != nil {
 		add("dns.listen: %v", err)
+	} else if fakeIP && listen.Addr() != netip.IPv4Unspecified() {
+		add("fake_ip: requires the IPv4 wildcard DNS listen address (0.0.0.0)")
 	} else if len(c.LAN.AdditionalInterfaces) != 0 && listen.Addr() != netip.IPv4Unspecified() {
 		add("dns.listen: multiple LAN interfaces require the IPv4 wildcard address (0.0.0.0)")
 	}

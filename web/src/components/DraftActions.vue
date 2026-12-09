@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { NAlert, NButton, NInput, NModal, useMessage } from 'naive-ui'
 import { Check, Undo2 } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
 import { panelTokenRefusal, store } from '../store'
+import { fakeIPDraftReview } from '../fakeIP'
 
 defineProps<{ settings?: boolean }>()
 const { t } = useI18n()
@@ -11,12 +12,16 @@ const message = useMessage()
 const token = ref('')
 const tokenError = ref('')
 const signingIn = ref(false)
+const fakeIPReview = computed(() => fakeIPDraftReview(store.applied.value, store.state.config))
+const fakeIPPreviewLimit = 3
+const applyBlocked = computed(() => store.invalidOpenWrtScope.value || fakeIPReview.value.problems.length > 0)
 
 function failed(error: unknown) {
   message.error((error as Error).message, { duration: 10000, closable: true })
 }
 
 async function apply() {
+  if (applyBlocked.value) return
   try {
     await store.apply()
     message.success(t('shell.applied'))
@@ -59,7 +64,7 @@ function cancelToken() {
       {{ t('openwrtScope.invalidDraft') }}
     </RouterLink>
     <div class="draft-buttons">
-      <NButton type="primary" :loading="store.state.applying" :disabled="store.invalidOpenWrtScope.value" @click="apply">
+      <NButton type="primary" :loading="store.state.applying" :disabled="applyBlocked" @click="apply">
         <template #icon><Check :size="16" /></template>
         {{ t('common.apply') }}
       </NButton>
@@ -68,6 +73,25 @@ function cancelToken() {
         <template v-if="settings">{{ t('common.discard') }}</template>
       </NButton>
     </div>
+    <NAlert v-if="fakeIPReview.problems.length" class="draft-fake-ip" type="warning" role="alert">
+      {{ t('groups.fakeIPReview') }}
+      <ul>
+        <li v-for="({ name, problem }, index) in fakeIPReview.problems.slice(0, fakeIPPreviewLimit)" :key="index">
+          <strong>{{ name }}:</strong> {{ t(`groups.fakeIPProblem.${problem}`) }}
+        </li>
+      </ul>
+      <p v-if="fakeIPReview.problems.length > fakeIPPreviewLimit">
+        {{ t('groups.fakeIPMore', { n: fakeIPReview.problems.length - fakeIPPreviewLimit }) }}
+      </p>
+      <div class="draft-fake-ip-links">
+        <RouterLink :to="{ name: 'groups' }">{{ t('groups.fakeIPReviewGroups') }}</RouterLink>
+        <RouterLink v-if="fakeIPReview.problems.some(({ problem }) => problem === 'platform')"
+          :to="{ name: 'settings', query: { section: 'network' }, hash: '#interception-settings' }">{{ t('settings.intercept') }}</RouterLink>
+      </div>
+    </NAlert>
+    <NAlert v-else-if="fakeIPReview.warnCache" class="draft-fake-ip" type="warning" role="status">
+      {{ t('groups.fakeIPCacheWarning') }}
+    </NAlert>
   </div>
   <NModal
     :show="store.state.tokenRequired"
@@ -96,6 +120,7 @@ function cancelToken() {
 }
 .draft-strip {
   justify-content: space-between;
+  flex-wrap: wrap;
   padding: 12px 42px;
   background: color-mix(in srgb, var(--warn) 12%, var(--page));
   color: var(--warn);
@@ -114,6 +139,10 @@ function cancelToken() {
   color: var(--muted);
 }
 .settings-draft .draft-buttons { flex-direction: row; }
+.draft-fake-ip { flex: 0 0 100%; min-width: 0; overflow-wrap: anywhere; }
+.draft-fake-ip ul { margin: 4px 0; padding-inline-start: 20px; }
+.draft-fake-ip p { margin: 4px 0; }
+.draft-fake-ip-links { display: flex; flex-wrap: wrap; gap: 4px 12px; }
 .token-form {
   display: grid;
   gap: 12px;

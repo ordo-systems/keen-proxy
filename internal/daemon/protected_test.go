@@ -142,6 +142,38 @@ func TestUnavailableTopologyDetachesResidualStartupJumps(t *testing.T) {
 	}
 }
 
+func TestRouterDNSRequiresTopologyOnlyForEnabledMembers(t *testing.T) {
+	cfg := &model.Config{
+		Connections: []model.Connection{
+			{ID: "proxy", Type: model.ConnSingBox, Fallback: "carrier", Outbound: map[string]any{
+				"type": "socks", "server": "192.0.2.1", "server_port": 1080,
+			}},
+			{ID: "carrier", Type: model.ConnSingBox, Disabled: true, Outbound: map[string]any{
+				"type": "direct", "bind_interface": "wg-test",
+			}},
+		},
+	}
+	cfg.Defaults()
+	cfg.DNS.Route, cfg.DNS.Connection, cfg.DNS.Failure = "connection", "proxy", "strict"
+	cfg.DNS.Upstreams = []string{"tls://192.0.2.53"}
+	missing := func(string) bool { return false }
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateDNSRouterVPN(cfg, missing); err != nil {
+		t.Fatalf("disabled fallback must not require topology: %v", err)
+	}
+	cfg.Connections[1].Disabled = false
+	if err := ValidateDNSRouterVPN(cfg, missing); err == nil {
+		t.Fatal("enabled but unselected fallback must require topology")
+	}
+	cfg.Connections[1].Disabled = true
+	cfg.LAN.WAN = "wg-test"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("disabled fallback must still reject WAN in static validation")
+	}
+}
+
 func TestSavedRouterDNSDistinguishesWrongDeviceFromMissingTunnel(t *testing.T) {
 	holdMemoryLimit(t)
 	links, err := net.Interfaces()

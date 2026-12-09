@@ -19,6 +19,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/stats"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 )
 
 // DNSInfo summarizes the latest DNS route and cumulative fallback and block counts.
@@ -115,6 +116,10 @@ func (d *Daemon) snapshotDNSQuery(ctx context.Context) context.Context {
 // uses the separate explicit resolver policy.
 func (d *Daemon) dnsDial(id, tag string, direct dnsDirectDial) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if generation, ok := ctx.Value(fakeIPGenerationKey{}).(engine.Generation); ok {
+			out, engCtx, found := generation.DNSOutbound(tag)
+			return dialDNSOutbound(ctx, network, address, id, out, engCtx, found, direct)
+		}
 		gen, captured := ctx.Value(dnsQueryGenerationKey{}).(engine.Generation)
 		if !captured {
 			gen = d.eng.Generation()
@@ -131,6 +136,28 @@ func (d *Daemon) scopedDNSDial(tag string, queryGeneration func(context.Context)
 		out, engCtx, ok := d.eng.OutboundAt(tag, queryGeneration(ctx))
 		return dialDNSOutbound(ctx, network, address, tag, out, engCtx, ok, direct)
 	}
+}
+
+// dnsSelectorCanDial checks the fixed membership, not just the current leaf:
+// reselection during a native dial must not reach direct or an opaque group.
+func dnsSelectorCanDial(ctx context.Context, group adapter.OutboundGroup) bool {
+	if group.Type() != "selector" {
+		return false
+	}
+	manager := service.FromContext[adapter.OutboundManager](ctx)
+	if manager == nil {
+		return false
+	}
+	for _, tag := range group.All() {
+		member, ok := manager.Outbound(tag)
+		if !ok || member.Type() == "direct" || member.Tag() == model.TargetDirect {
+			return false
+		}
+		if _, nested := member.(adapter.OutboundGroup); nested {
+			return false
+		}
+	}
+	return true
 }
 
 func dialDNSOutbound(ctx context.Context, network, address, id string, out adapter.Outbound, engCtx context.Context, ok bool, direct dnsDirectDial) (net.Conn, error) {
@@ -164,19 +191,29 @@ func dialDNSOutbound(ctx context.Context, network, address, id string, out adapt
 	stop := context.AfterFunc(ctx, cancel)
 	var conn net.Conn
 	var detach func()
+	group, grouped := out.(adapter.OutboundGroup)
+	nativeSelector := grouped && direct != nil && dnsSelectorCanDial(engCtx, group)
 	if direct != nil {
-		// Dial exactly the leaf we checked. Dialing the selector again can
-		// race a reselection and bypass the interface guard.
-		if leaf.Type() == "direct" {
+		switch {
+		case nativeSelector:
+			// Native selector dialing registers the DNS socket as internal,
+			// so a subscription switch retires it without touching client flows.
+			conn, err = out.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
+		case leaf.Type() == "direct":
 			conn, err = direct(dctx, network, address, leaf.Tag())
-		} else {
+		default:
+			// Dial exactly the checked leaf if reselection could bypass the guard.
 			conn, err = leaf.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
 		}
-		if group, yes := out.(adapter.OutboundGroup); err == nil && yes {
-			detach = group.AttachConnection(conn)
+		if err == nil && grouped {
+			if !nativeSelector {
+				detach = group.AttachConnection(conn)
+			}
 			if stats.Resolve(out) != leaf {
 				_ = conn.Close()
-				detach()
+				if detach != nil {
+					detach()
+				}
 				err = fmt.Errorf("DNS connection %s changed during dial", id)
 			}
 		}

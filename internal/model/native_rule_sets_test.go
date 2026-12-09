@@ -67,8 +67,44 @@ func TestNativeRuleSetsDoNotExpandLegacyConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(rawYAML, []byte("native_rule_sets")) || bytes.Contains(rawJSON, []byte("native_rule_sets")) {
-		t.Fatal("an old configuration must not acquire empty native source fields")
+	for _, field := range []string{"native_rule_sets", "geosite_url"} {
+		if bytes.Contains(rawYAML, []byte(field)) || bytes.Contains(rawJSON, []byte(field)) {
+			t.Fatalf("an old configuration must not acquire an empty %s field", field)
+		}
+	}
+}
+
+func TestGeoSiteCatalogConfig(t *testing.T) {
+	const catalog = "https://lists.example/geosite.dat?token=private-token"
+	base := &Config{GeoSiteURL: catalog}
+	base.Defaults()
+	if err := base.Validate(); err != nil {
+		t.Fatalf("catalog alone should be valid: %v", err)
+	}
+	base.NativeRuleSets = []NativeRuleSet{{ID: "selection", Name: "Selection", Digest: nativeTestDigest, URL: catalog, GeoSiteTags: "github"}}
+	base.Groups = []Group{{Name: "Routes", Target: TargetDirect, NativeRuleSets: []string{"selection"}}}
+	if err := base.Validate(); err != nil {
+		t.Fatalf("selection with matching catalog should be valid: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Config)
+		want   string
+	}{
+		{"orphan selection", func(c *Config) { c.GeoSiteURL = "" }, "requires geosite_url"},
+		{"missing provenance", func(c *Config) { c.NativeRuleSets[0].URL = "" }, "source URL required"},
+		{"mismatched provenance", func(c *Config) { c.NativeRuleSets[0].URL += "&mirror=1" }, "must match geosite_url"},
+		{"invalid registration without selections", func(c *Config) {
+			c.GeoSiteURL, c.NativeRuleSets, c.Groups = "http://lists.example/private-token", nil, nil
+		}, "geosite_url: expected an HTTPS URL"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := base.Clone()
+			tc.change(cfg)
+			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "private-token") {
+				t.Fatalf("validation = %v; want a safe %q error", err, tc.want)
+			}
+		})
 	}
 }
 

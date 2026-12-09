@@ -124,6 +124,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("POST /api/resources/export", s.resourceExchange("application/json", maxResourceExportBytes, exportResources))
 	mux.Handle("GET /api/native-rule-sets", s.auth(s.nativeSRSStatuses))
 	mux.HandleFunc("POST /api/native-rule-sets/stage", s.nativeSRSManagement(s.stageNativeSRS))
+	mux.HandleFunc("POST /api/native-rule-sets/geosite", s.nativeSRSManagement(s.geoSite))
 	mux.HandleFunc("POST /api/native-rule-sets/{id}/refresh", s.nativeSRSManagement(refreshNativeSRS))
 	mux.HandleFunc("GET /api/native-rule-sets/blob/{digest}", s.nativeSRSManagement(downloadNativeSRS))
 	mux.Handle("POST /api/filters/refresh", s.auth(s.refreshFilters))

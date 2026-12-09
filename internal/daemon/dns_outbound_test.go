@@ -9,9 +9,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strconv"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
@@ -19,28 +19,13 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
-func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
-	var upstreamQueries atomic.Int32
-	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamQueries.Add(1)
-		raw, _ := io.ReadAll(r.Body)
-		q := new(dns.Msg)
-		if q.Unpack(raw) != nil {
-			t.Error("bad DNS")
-		}
-		m := new(dns.Msg)
-		m.SetReply(q)
-		raw, _ = m.Pack()
-		w.Header().Set("Content-Type", "application/dns-message")
-		w.Write(raw)
-	}))
-	defer upstream.Close()
+func dnsTestConnectProxy(t *testing.T, upstream net.Addr, connects *atomic.Int32) (net.Listener, int) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
-	var connects atomic.Int32
+	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -57,7 +42,7 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 					return
 				}
 				connects.Add(1)
-				remote, err := net.Dial("tcp", upstream.Listener.Addr().String())
+				remote, err := net.Dial("tcp", upstream.String())
 				if err != nil {
 					return
 				}
@@ -68,9 +53,39 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 			}()
 		}
 	}()
+	return ln, ln.Addr().(*net.TCPAddr).Port
+}
+
+func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
+	t.Run("HTTP1", func(t *testing.T) { testEncryptedDNSThroughEngineOutbound(t, false) })
+	t.Run("HTTP2", func(t *testing.T) { testEncryptedDNSThroughEngineOutbound(t, true) })
+}
+
+func testEncryptedDNSThroughEngineOutbound(t *testing.T, http2 bool) {
+	var upstreamQueries atomic.Int32
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamQueries.Add(1)
+		if (r.ProtoMajor == 2) != http2 {
+			t.Errorf("unexpected DoH protocol %s", r.Proto)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		q := new(dns.Msg)
+		if q.Unpack(raw) != nil {
+			t.Error("bad DNS")
+		}
+		m := new(dns.Msg)
+		m.SetReply(q)
+		raw, _ = m.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		w.Write(raw)
+	}))
+	upstream.EnableHTTP2 = http2
+	upstream.StartTLS()
+	defer upstream.Close()
+	var connects, secondConnects atomic.Int32
+	ln, p := dnsTestConnectProxy(t, upstream.Listener.Addr(), &connects)
+	_, p2 := dnsTestConnectProxy(t, upstream.Listener.Addr(), &secondConnects)
 	d := New(Options{RuleSetDir: t.TempDir()})
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	p, _ := strconv.Atoi(port)
 	cfg := &model.Config{Connections: []model.Connection{{ID: "vpn", Type: model.ConnSingBox, Outbound: map[string]any{"type": "http", "server": "127.0.0.1", "server_port": p}}}}
 	cfg.Defaults()
 	host := upstream.Certificate().DNSNames[0]
@@ -83,7 +98,8 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 	d.live.Store(cfg)
 	raw, _ := json.Marshal(map[string]any{"outbounds": []map[string]any{
 		{"type": "http", "tag": "vpn", "server": "127.0.0.1", "server_port": p},
-		{"type": "selector", "tag": compile.SubscriptionTagPrefix + "feed", "outbounds": []string{"vpn"}},
+		{"type": "http", "tag": "vpn-2", "server": "127.0.0.1", "server_port": p2},
+		{"type": "selector", "tag": compile.SubscriptionTagPrefix + "feed", "outbounds": []string{"vpn", "vpn-2"}, "interrupt_exist_connections": false},
 	}})
 	if _, err := d.eng.Apply(raw); err != nil {
 		t.Fatal(err)
@@ -104,15 +120,41 @@ func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 	next := cfg.Clone()
 	next.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
 	next.Connections[0].Subscription = "feed"
+	next.Connections = append(next.Connections, model.Connection{
+		ID: "vpn-2", Type: model.ConnSingBox, Subscription: "feed",
+		Outbound: map[string]any{"type": "http", "server": "127.0.0.1", "server_port": p2},
+	})
 	next.DNS.Connection = "feed"
-	subDNS := d.dnsConfig(next.DNS, next)
+	d.cfg = next
+	subDNS := d.dnsListenerConfig()
+	subDNS.Listen = "127.0.0.1:0"
 	subDNS.TLSRoots = c.TLSRoots
 	subResolver := dnsfront.New(subDNS)
-	defer subResolver.CloseIdle()
-	if r, _ := subResolver.ResolveRaw(t.Context(), q); r.Rcode != dns.RcodeSuccess || connects.Load() != 2 {
-		t.Fatalf("new DNS frontend did not use its subscription selector: %v, proxy connects=%d", r, connects.Load())
+	defer subResolver.Close()
+	if err := subResolver.Start(); err != nil {
+		t.Fatal(err)
 	}
-	subResolver.CloseIdle()
+	d.dnsAdmission.Resume()
+	queryLive := func(name string) {
+		t.Helper()
+		query := new(dns.Msg).SetQuestion(name, dns.TypeA)
+		resp, _, err := (&dns.Client{Timeout: 2 * time.Second}).ExchangeContext(t.Context(), query, subResolver.Addr())
+		if err != nil || resp.Rcode != dns.RcodeSuccess {
+			t.Fatalf("live DNS query %s: %v, %v", name, resp, err)
+		}
+	}
+	queryLive("selector-first.example.")
+	queryLive("selector-warm.example.")
+	if connects.Load() != 2 || secondConnects.Load() != 0 {
+		t.Fatalf("expected a warm pool on the original subscription member, got CONNECT counts %d/%d", connects.Load(), secondConnects.Load())
+	}
+	if !d.eng.Select(compile.SubscriptionTagPrefix+"feed", "vpn-2") {
+		t.Fatal("could not select the second subscription member")
+	}
+	queryLive("selector-switched.example.")
+	if connects.Load() != 2 || secondConnects.Load() != 1 {
+		t.Fatalf("live DNS did not follow subscription reselection: CONNECT counts %d/%d", connects.Load(), secondConnects.Load())
+	}
 	// With the pool warm, replacing the engine must not reuse the previous
 	// TLS socket or send the new query through an unchecked named direct.
 	pooled := new(dns.Msg).SetQuestion("warm.example.", dns.TypeA)

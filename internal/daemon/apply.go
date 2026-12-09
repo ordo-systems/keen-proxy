@@ -68,6 +68,16 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
 	}
+	// Retained GeoSite IDs must keep their source and parser so existing group
+	// references cannot silently start following an ordinary SRS feed.
+	for _, source := range cfg.NativeRuleSets {
+		if prior, ok := nativeSRSSource(d.cfg, source.ID); ok && prior.GeoSiteTags != "" &&
+			(source.GeoSiteTags == "" || source.URL != prior.URL) {
+			err := errors.New("converting or retargeting GeoSite selections requires recreating them with new IDs")
+			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+			return err
+		}
+	}
 	// Compile first so protocol errors do not disturb the running configuration.
 	plan, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir, NativeRuleSetDir: d.nativeSRSDir})
 	if err != nil {
@@ -148,6 +158,12 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
 		return err
 	}
+	if names := cfg.FakeIPNames(); len(names) != 0 {
+		if err := d.eng.CheckExistingFakeIPCapacity(names); err != nil {
+			d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
+			return err
+		}
+	}
 	prev := d.cfg
 	changes := configChanges(prev, cfg)
 	activation := d.startupBlocked
@@ -227,17 +243,15 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	d.neighborUpdatePending = false
 	var saveErr error
 	if activation != nil {
-		err := d.applyAdmissionLocked(ctx)
-		if err == nil && save {
-			err = d.persistConfig(cfg, true)
-			if err != nil {
-				err = atConfigStage(err, "save configuration: "+configstore.DiagnosticReason(err))
-			}
-		}
-		if err != nil {
+		if err := d.finishRecoveryApplyLocked(ctx, cfg, save); err != nil {
 			d.neighbors = neighbors
 			d.restoreInactiveLocked(prev)
-			d.audit(by, "Configuration apply failed", "config", "error", configFailureReason(err)+"; interception remains inactive"+from)
+			reason := configFailureReason(err)
+			var savedFailure *savedRecoveryActivationError
+			if !errors.As(err, &savedFailure) {
+				reason += "; interception remains inactive"
+			}
+			d.audit(by, "Configuration apply failed", "config", "error", reason+from)
 			return err
 		}
 		d.commitMemoryLimit(cfg)
@@ -287,6 +301,26 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	}
 	d.audit(by, action, "config", "ok", changes+"; "+core+from)
 	return nil
+}
+
+// finishRecoveryApplyLocked saves a management-only recovery before spending
+// FakeIP slots, without advancing the retained snapshot on activation failure.
+func (d *Daemon) finishRecoveryApplyLocked(ctx context.Context, cfg *model.Config, save bool) error {
+	if err := d.applyAdmissionLocked(ctx); err != nil {
+		return err
+	}
+	if save {
+		if err := d.persistConfig(cfg, true); err != nil {
+			return atConfigStage(err, "save configuration: "+configstore.DiagnosticReason(err))
+		}
+	}
+	err := d.activateFakeIP()
+	if err != nil && save {
+		// Disk now holds cfg; saved retry must not use the retained snapshot.
+		d.recoveryConfigStale = true
+		return &savedRecoveryActivationError{cause: err}
+	}
+	return err
 }
 
 var errInstallInterception = errors.New("interception rules")
@@ -345,6 +379,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		}
 		prepared = true
 		d.dnsAdmission.Suspend()
+		d.invalidateFakeIP()
 		d.dnsResumeAfterFirewall = false
 		if rebindScope {
 			// Fence only the scope. Leave the ordinary entry jumps in place across
@@ -406,12 +441,13 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		(cfg.OpenWrtScope != nil && d.dnsScoped == nil) ||
 		!reflect.DeepEqual(d.dnsPolicy.OpenWrtScope, cfg.OpenWrtScope) ||
 		(len(d.dnsPolicy.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
+		(out.Plan.FakeIP && (d.dnsPolicy.LAN.Interface != cfg.LAN.Interface || d.dnsBoundIfIndex != topology.PrimaryIfIndex)) ||
 		dnsFrontendChanged(d.dnsPolicy.DNS, cfg.DNS) || dnsGroupsChanged(d.dnsPolicy.Groups, cfg.Groups) ||
 		!reflect.DeepEqual(dnsRouterVPNs(d.dnsPolicy, d.dnsPolicy.DNS), dnsRouterVPNs(cfg, cfg.DNS)) ||
 		(cfg.DNS.Route == "connection" && dnsOutboundPrefix(d.dnsPolicy, cfg.DNS.Connection) != dnsOutboundPrefix(cfg, cfg.DNS.Connection)) {
 		d.closeDNSLocked()
 		phase = timing.begin("DNS listener")
-		err := d.startDNS()
+		err := d.startDNS(topology.PrimaryIfIndex)
 		timing.end("DNS listener", phase, err == nil)
 		if err != nil {
 			return atConfigStage(fmt.Errorf("DNS: %w", err), "DNS listener")
@@ -448,6 +484,10 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	err = d.installFirewall(ctx)
 	timing.end("firewall", phase, err == nil)
 	if err != nil {
+		if errors.Is(err, engine.ErrFakeIPStore) {
+			d.dependenciesPending = true
+			return atConfigStage(err, "provision FakeIP address book")
+		}
 		if d.startupBlocked == nil && d.plan.OpenWrtScope == nil && !d.scopeMayExist {
 			if cleanupErr := d.removeFirewall(); cleanupErr != nil {
 				err = errors.Join(err, fmt.Errorf("remove failed interception: %w", cleanupErr))

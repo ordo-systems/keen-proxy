@@ -23,6 +23,15 @@ const saving = ref(false)
 const pageSize = 50
 const page = ref(0)
 const applying = computed(() => store.state.applying)
+const attachedSets = computed(() => {
+  const sources = store.state.config?.native_rule_sets ?? []
+  return (props.group.native_rule_sets ?? []).flatMap(id => {
+    const source = sources.find(item => item.id === id)
+    return source ? [source] : []
+  })
+})
+const nativeSets = computed(() => attachedSets.value.filter(source => !source.geosite_tags))
+const geoSiteTags = computed(() => attachedSets.value.flatMap(source => source.geosite_tags?.split(',') ?? []))
 const scoped = computed(() => !!store.scopeGroupState(props.group.name))
 watch([() => props.group, () => props.query], () => { page.value = 0 })
 
@@ -170,7 +179,17 @@ function remove(index: number) {
     </div>
     <div v-if="preview && !scoped" class="hint preview">{{ t('domains.preview') }}</div>
     <p v-if="group.disabled" class="hint">{{ t('groups.parentOff') }}</p>
-    <p v-if="!rows.length" class="hint">{{ t('domains.emptyGroup') }}</p>
+    <ul v-if="attachedSets.length" class="attached-sets" :aria-label="t('nativeSRS.title')">
+      <li v-if="nativeSets.length">
+        <span>{{ t('nativeSRS.title') }}:</span>
+        <strong v-for="source in nativeSets" :key="source.id" class="pill dim">{{ source.name }}</strong>
+      </li>
+      <li v-if="geoSiteTags.length">
+        <span>GeoSite:</span>
+        <strong v-for="tag in geoSiteTags" :key="tag" class="pill dim">{{ tag }}</strong>
+      </li>
+    </ul>
+    <p v-if="!rows.length && !attachedSets.length" class="hint">{{ t('domains.emptyGroup') }}</p>
     <div v-for="row in rows" :key="`${row.index}:${row.entry}`" class="entry" :class="{ off: row.off || group.disabled }">
       <div class="entry-line">
         <NSwitch size="small" :disabled="applying" :value="!row.off" :aria-label="t('groups.toggleEntry', { name: row.entry })" @update:value="(v: boolean) => toggleEntry(row.entry, v)" />
@@ -220,6 +239,9 @@ function remove(index: number) {
 
 <style scoped>
 .domain-entries { padding: 10px 16px 14px; }
+.attached-sets { display: grid; justify-items: start; gap: 6px; margin: 0 0 12px; padding: 0; list-style: none; }
+.attached-sets li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; min-width: 0; font-size: 13px; }
+.attached-sets .pill { display: inline-block; max-width: 100%; font-size: inherit; font-weight: 600; white-space: normal; overflow-wrap: anywhere; }
 .zone-hint { margin: 8px 0 0; overflow-wrap: anywhere; }
 .entries-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
 .entry-pages { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,7 @@ type Config struct {
 	// SnapshotQuery captures lock-free policy state while admitting a request.
 	// It must not acquire locks held by callers of Admission.Suspend.
 	SnapshotQuery    func(context.Context) context.Context
+	FakeIP           func(netip.Addr) FakeIPPolicy // Ordinary socket clients only.
 	TLSRoots         *x509.CertPool
 	DialContext      func(context.Context, string, string) (net.Conn, error)
 	Bootstrap        map[string]string
@@ -60,11 +62,12 @@ type Config struct {
 	// StripECH identifies names whose ordinary TLS name is needed for routing.
 	// Their HTTPS replies lose ECH. Complete CNAME chains crossing the policy
 	// boundary are replaced by records owned by the question on either side.
-	StripECH      func(name string) bool
-	Listen        string
-	IPv4Only      bool   // Limit wildcard listeners, not upstream transports.
-	BindInterface string // Linux listener device; empty leaves both transports unbound.
-	ReplyMark     uint32 // Socket mark for both transports when BindInterface is set.
+	StripECH           func(name string) bool
+	Listen             string
+	IPv4Only           bool   // Limit wildcard listeners, not upstream transports.
+	BindInterface      string // Linux listener device; empty leaves both transports unbound.
+	BindInterfaceIndex int    // when nonzero, both sockets must bind to this device incarnation
+	ReplyMark          uint32 // Socket mark for both transports when BindInterface is set.
 	// SelectResolver receives the DNS question name. A nil result keeps the default resolver.
 	SelectResolver func(name string) *Server
 	Upstreams      []model.Upstream
@@ -154,7 +157,7 @@ func (s *Server) Start() error {
 	}
 	listenPacket, listen := net.ListenPacket, net.Listen
 	if s.cfg.BindInterface != "" {
-		lc, err := boundDNSListenConfig(s.cfg.BindInterface, s.cfg.ReplyMark)
+		lc, err := boundDNSListenConfig(s.cfg.BindInterface, s.cfg.BindInterfaceIndex, s.cfg.ReplyMark)
 		if err != nil {
 			return err
 		}
@@ -257,7 +260,24 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketCon
 		}
 	}
 	ctx = context.WithValue(ctx, clientKey{}, w.RemoteAddr().String())
+	var fake FakeIPPolicy
+	if s.cfg.FakeIP != nil {
+		var peer netip.Addr
+		switch addr := w.RemoteAddr().(type) {
+		case *net.UDPAddr:
+			peer = addr.AddrPort().Addr()
+		case *net.TCPAddr:
+			peer = addr.AddrPort().Addr()
+		}
+		if peer = peer.Unmap(); peer.Is4() {
+			fake = s.cfg.FakeIP(peer)
+		}
+	}
 	resp, receivedAt := s.resolve(ctx, req)
+	if rewritten, ok := rewriteFakeIP(req, resp, receivedAt, fake); ok {
+		s.writeReply(w, req, rewritten, time.Time{}, fake.Current, admission, generation, udpConn)
+		return
+	}
 	route := s.observeReply(req, resp, receivedAt, generation)
 	rejection := s.awaitRoute(route, generation)
 	if rejection != "" {
@@ -517,7 +537,7 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg) (*dns.Msg, time.T
 		// Keep the fallback deadline visible after the transport cancels its own context.
 		fallbackCtx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 		defer cancel()
-		resp, err := s.exchange(fallbackCtx, s.fallback, req)
+		resp, err := s.exchangeSystem(fallbackCtx, s.fallback, req)
 		if err == nil {
 			receivedAt := time.Now()
 			if s.cfg.OnRoute != nil {

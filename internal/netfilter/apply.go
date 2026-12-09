@@ -144,10 +144,23 @@ func restoreRejectsWait(err error) bool {
 // Detach removes only the exact owned entry jumps, leaving their chains and
 // unrelated rules untouched. A missing jump is already detached.
 func (f *Firewall) Detach(ctx context.Context, p Plan) error {
+	return f.detach(ctx, p, false)
+}
+
+// DetachKeepingFakeIPGuard removes stale interception jumps but leaves the
+// existing pool fence in service while ordinary FakeIP DNS is suspended.
+func (f *Firewall) DetachKeepingFakeIPGuard(ctx context.Context, p Plan) error {
+	return errors.Join(f.EnsureFakeIPPoolGuard(ctx), f.detach(ctx, p, true))
+}
+
+func (f *Firewall) detach(ctx context.Context, p Plan, keepFakeIPGuard bool) error {
 	var errs []error
 	jumps := p.Jumps()
 	for i := len(jumps) - 1; i >= 0; i-- {
 		j := jumps[i]
+		if keepFakeIPGuard && j == forwardToQUIC {
+			continue
+		}
 		for {
 			if err := ctx.Err(); err != nil {
 				return errors.Join(append(errs, err)...)

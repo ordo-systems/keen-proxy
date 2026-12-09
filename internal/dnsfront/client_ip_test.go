@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -76,6 +77,14 @@ func TestDoHClientIPUsesSocketPeerOnly(t *testing.T) {
 			if got := firstA(r); got != want {
 				t.Errorf("forwarding=%v transport=%s: %q, want %q", enabled, network, got, want)
 			}
+		}
+		peer := netip.MustParseAddrPort("127.0.0.1:12345")
+		real, err := s.ResolveFakeIP(t.Context(), q, peer, func(addr netip.Addr) bool { return addr.IsGlobalUnicast() })
+		if enabled && err == nil {
+			t.Fatalf("recovery ignored per-device filtering: %v", real)
+		}
+		if !enabled && (err != nil || firstA(real) != "192.0.2.1") {
+			t.Fatalf("recovery sent identity without opt-in: %v (%v)", real, err)
 		}
 		r, _ := s.ResolveRaw(context.Background(), q)
 		if got := firstA(r); got != "192.0.2.1" {

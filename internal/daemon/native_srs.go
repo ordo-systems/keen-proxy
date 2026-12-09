@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/engine"
@@ -20,6 +21,8 @@ var ErrNativeSRSUnknown = errors.New("native SRS URL source no longer exists")
 // live policy while startup recovery or a pending rollback owns activation.
 // Fetching and staging remain available; only activation is refused.
 var ErrNativeSRSActivationBlocked = errors.New("native SRS activation requires completed startup recovery")
+
+const nativeSRSRefreshInterval = 24 * time.Hour
 
 // NativeSRSDiagnostic contains a safe validation or fetch message for the panel.
 type NativeSRSDiagnostic string
@@ -38,8 +41,9 @@ type NativeSRSStatus struct {
 	RecoveryRequired bool   `json:"recovery_required,omitempty"`
 
 	// Only reuse status when it belongs to the applied source generation.
-	source   model.NativeRuleSet
-	failures int
+	source                model.NativeRuleSet
+	failures              int
+	pendingGeoSiteVersion uint64 // DAT snapshot used to stage PendingDigest.
 }
 
 // FetchNativeSRS stages public HTTPS data for the draft, without applying it.
@@ -151,10 +155,23 @@ func (d *Daemon) refreshNativeSRS(ctx context.Context, id string, fetch bool) er
 	}
 
 	digest := state.PendingDigest
+	pendingVersion := state.pendingGeoSiteVersion
+	now := time.Now()
+	isGeoSite := source.GeoSiteTags != ""
 	var err error
-	if fetch || digest == "" {
-		state.CheckedAt = time.Now().Unix()
-		digest, err = d.fetchNativeSRS(ctx, source.URL)
+	if fetch || digest == "" || (isGeoSite && d.geoSitePendingNeedsCheck(now, state)) {
+		state.CheckedAt = now.Unix()
+		if isGeoSite {
+			if fetch {
+				d.closeGeoSite()
+			}
+			digest, err = d.stageGeoSite(ctx, source.URL, strings.Split(source.GeoSiteTags, ","))
+			if err == nil {
+				pendingVersion = d.geoSite.generation
+			}
+		} else {
+			digest, err = d.fetchNativeSRS(ctx, source.URL)
+		}
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -167,18 +184,28 @@ func (d *Daemon) refreshNativeSRS(ctx context.Context, id string, fetch bool) er
 	defer func() { d.nativeSRSState[id] = state }()
 	if err != nil {
 		state.Error = err.Error()
-		state.failures++
+		var unavailable *resourceexchange.GeoSiteTagUnavailableError
+		if errors.As(err, &unavailable) {
+			state.PendingDigest, state.pendingGeoSiteVersion = "", 0
+			state.failures = 0 // This catalog was read successfully; use the regular interval.
+		} else {
+			state.failures++
+		}
 		return err
 	}
 	if digest == source.Digest {
 		state.PendingDigest, state.Error = "", ""
+		state.pendingGeoSiteVersion = 0
 		state.failures = 0
 		return nil
 	}
 	// Recovery may have begun while the candidate was fetched. Keep the staged
 	// digest pending so the next unblocked refresh does not download it again.
 	if d.startupBlocked != nil || d.rollbackPending != nil {
-		state.PendingDigest, state.Error = digest, ""
+		state.PendingDigest, state.pendingGeoSiteVersion, state.Error = digest, pendingVersion, ""
+		if isGeoSite {
+			state.failures = 0
+		}
 		return ErrNativeSRSActivationBlocked
 	}
 	cfg := *d.cfg
@@ -193,10 +220,13 @@ func (d *Daemon) refreshNativeSRS(ctx context.Context, id string, fetch bool) er
 	actx := WithActor(engine.WithRestartGate(ctx, d.stats.Idle), Actor{Who: "native SRS", From: id})
 	err = d.applyConfigLocked(actx, &cfg, true)
 	if errors.Is(err, engine.ErrRestartDeferred) {
-		state.PendingDigest, state.Error = digest, ""
+		state.PendingDigest, state.pendingGeoSiteVersion, state.Error = digest, pendingVersion, ""
+		if isGeoSite {
+			state.failures = 0
+		}
 		return nil
 	}
-	state.PendingDigest = ""
+	state.PendingDigest, state.pendingGeoSiteVersion = "", 0
 	if err != nil && !errors.Is(err, ErrConfigNotSaved) {
 		state.Error = "native SRS activation failed; previous version retained"
 		state.failures++
@@ -211,10 +241,29 @@ func (d *Daemon) refreshNativeSRS(ctx context.Context, id string, fetch bool) er
 	return nil
 }
 
+// A pending candidate can outlive the five-minute cache, but not a full
+// refresh interval or newer evidence from the same catalog.
+func (d *Daemon) geoSitePendingNeedsCheck(now time.Time, state NativeSRSStatus) bool {
+	return state.failures > 0 || state.pendingGeoSiteVersion == 0 ||
+		d.geoSiteGeneration(state.source.URL) > state.pendingGeoSiteVersion ||
+		now.Sub(time.Unix(state.CheckedAt, 0)) >= nativeSRSRefreshInterval
+}
+
 func (d *Daemon) runNativeSRSUpdates(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
+	defer func() {
+		d.nativeSRSWork.Lock()
+		defer d.nativeSRSWork.Unlock()
+		d.closeGeoSite()
+	}()
 	for {
+		if d.nativeSRSWork.TryLock() {
+			if !time.Now().Before(d.geoSite.expires) {
+				d.closeGeoSite()
+			}
+			d.nativeSRSWork.Unlock()
+		}
 		d.mu.Lock()
 		var due []string
 		if d.cfg != nil && d.startupBlocked == nil && d.rollbackPending == nil {
@@ -255,10 +304,10 @@ func (d *Daemon) runNativeSRSUpdates(ctx context.Context) {
 }
 
 func nativeSRSRefreshDue(now time.Time, state NativeSRSStatus) bool {
-	if state.PendingDigest != "" {
+	if state.PendingDigest != "" && (state.source.GeoSiteTags == "" || state.failures == 0) {
 		return true
 	}
-	interval := 24 * time.Hour
+	interval := nativeSRSRefreshInterval
 	if state.failures > 0 {
 		interval = fetchBackoff(state.failures)
 	}

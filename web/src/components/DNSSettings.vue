@@ -15,7 +15,7 @@ const interfaces = ref<RouterInterface[]>([])
 const dnsVPN = computed(() => dnsVPNInterfaces(interfaces.value, cfg.value.lan))
 const inventoryFailed = ref(false)
 const invalidDNSConnection = computed(() => dns.value.route === 'connection' && dnsTunnelError(
-  cfg.value.connections ?? [], dns.value.connection ?? '', dns.value.failure, cfg.value.subscriptions ?? [], dnsVPN.value,
+  cfg.value.connections ?? [], dns.value.connection ?? '', dns.value.failure, cfg.value.subscriptions ?? [], dnsVPN.value, cfg.value.lan,
 ))
 let inventoryRequest = 0
 async function loadInterfaces() {
@@ -107,7 +107,7 @@ watch(dns, () => {
 }, { deep: true })
 const conns = computed(() => dnsTunnelChoices(
   [...selectableConnections(dns.value.connection), ...selectableSubscriptions(dns.value.connection)],
-  cfg.value.connections ?? [], 'direct', cfg.value.subscriptions ?? [], dnsVPN.value))
+  cfg.value.connections ?? [], 'direct', cfg.value.subscriptions ?? [], dnsVPN.value, cfg.value.lan))
 const routes = computed(() => [
   { label: t('features.dnsLegacy'), value: '' },
   { label: t('features.dnsDirect'), value: 'direct' },
@@ -149,7 +149,7 @@ function removeBootstrap(host: string) {
 function changeRoute(route: DNSConfig['route']) {
   editDNSResolver(dns.value, { route })
   if (route === 'connection') {
-    const strictChoices = dnsTunnelChoices(conns.value, cfg.value.connections ?? [], 'strict', cfg.value.subscriptions ?? [], dnsVPN.value)
+    const strictChoices = dnsTunnelChoices(conns.value, cfg.value.connections ?? [], 'strict', cfg.value.subscriptions ?? [], dnsVPN.value, cfg.value.lan)
     dns.value.connection = strictChoices.find(({ value }) => value === dns.value.connection)?.value ?? strictChoices[0]?.value
     dns.value.failure = 'strict'
   } else {

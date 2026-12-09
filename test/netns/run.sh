@@ -50,6 +50,7 @@ ECH_RDATA=$(python3 /work/test/netns/ech-client.py rr)
 ip netns exec wan dnsmasq -k --no-resolv --no-hosts --listen-address=198.51.100.2,198.51.100.3 --bind-interfaces \
 	--local-ttl=5 --address=/fallback.test/198.51.100.5 --address=/unrelated.test/198.51.100.5 \
 	--host-record=first-udp.cold.test,198.51.100.7,30 --host-record=first-tcp.cold.test,198.51.100.8,30 \
+	--host-record=direct.fake.test,tunnel.fake.test,ip-rule.fake.test,203.0.113.80,60 \
 	--dns-rr="fallback.test,65,$ECH_RDATA" --dns-rr="unrelated.test,65,$ECH_RDATA" \
 	--address=/example.test/198.51.100.2 --address=/ads.test/198.51.100.2 --log-queries --log-facility=/tmp/dnsmasq.log &
 ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.3 >/tmp/http.log 2>&1 &
@@ -1478,6 +1479,8 @@ ip route del 198.51.100.2/32 dev veth-w
 echo "$router_rpf" >/proc/sys/net/ipv4/conf/all/rp_filter
 ip netns exec wan sh -c 'echo "$1" >/proc/sys/net/ipv4/conf/all/rp_filter' sh "$wan_rpf"
 ok "router interface carrier transports VLESS and WireGuard and does not fall back to WAN"
+
+sh /work/test/netns/fake-ip.sh "$SS"
 
 # The Off test already gave IPv4 a return route; add one for the IPv6 guard probe.
 ip addr add 2001:db8:1::1/64 dev br0 nodad

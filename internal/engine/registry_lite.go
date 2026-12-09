@@ -63,6 +63,7 @@ func Context(ctx context.Context) context.Context {
 	transport.RegisterHTTPS(dnsReg)
 	hosts.RegisterTransport(dnsReg)
 	local.RegisterTransport(dnsReg)
+	registerFakeIP(dnsReg)
 
 	return box.Context(ctx, in, out, ep, dnsReg, service.NewRegistry(), certificate.NewRegistry())
 }

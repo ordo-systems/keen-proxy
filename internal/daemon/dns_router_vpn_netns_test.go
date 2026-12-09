@@ -4,6 +4,7 @@ package daemon
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/pem"
 	"fmt"
 	"io"
@@ -49,7 +50,7 @@ func TestRouterVPNDNSEgress(t *testing.T) {
 		t.Fatalf("expected the disposable DNS router namespace, got %q", ns)
 	}
 	if resolver := os.Getenv("KEENPROXY_DNS_TEST_RESOLVER"); resolver != "" {
-		checkRouterVPNDNS(t, resolver)
+		checkRouterVPNDNS(t, resolver, os.Getenv("KEENPROXY_DNS_TEST_DOT"))
 		return
 	}
 
@@ -57,6 +58,9 @@ func TestRouterVPNDNSEgress(t *testing.T) {
 	wanListener, vpnListener := routerDNSPeerListeners(t)
 	wan := startRouterDNSPeer(t, wanListener, dnsWANAnswer)
 	vpn := startRouterDNSPeer(t, vpnListener, dnsVPNAnswer)
+	wanTLSListener, vpnTLSListener := routerDNSPeerListeners(t)
+	wanTLS := startRouterDNSPeerTLS(t, wanTLSListener, wan.server.TLS.Certificates, dnsWANAnswer)
+	vpnTLS := startRouterDNSPeerTLS(t, vpnTLSListener, wan.server.TLS.Certificates, dnsVPNAnswer)
 
 	// The production CheckDNS path uses system roots. Set the test trust anchor
 	// before the child starts so process-wide root caching cannot affect the test.
@@ -70,18 +74,21 @@ func TestRouterVPNDNSEgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	endpoint := net.JoinHostPort(cert.DNSNames[0], strconv.Itoa(wanListener.Addr().(*net.TCPAddr).Port))
+	dotEndpoint := net.JoinHostPort(cert.DNSNames[0], strconv.Itoa(wanTLSListener.Addr().(*net.TCPAddr).Port))
 	cmd := exec.CommandContext(t.Context(), exe, "-test.run=^TestRouterVPNDNSEgress$", "-test.v", "-test.timeout=15s")
-	cmd.Env = append(cmd.Environ(), "SSL_CERT_FILE="+caPath, "KEENPROXY_DNS_TEST_RESOLVER="+endpoint)
+	cmd.Env = append(cmd.Environ(), "SSL_CERT_FILE="+caPath, "KEENPROXY_DNS_TEST_RESOLVER="+endpoint, "KEENPROXY_DNS_TEST_DOT="+dotEndpoint)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("DNS client: %v\n%s", err, out)
 	}
 	// The wildcard is the ordinary CheckDNS query. Neither strict failure may
 	// open a TCP connection on WAN, even one that never issues a DNS request.
-	vpn.checkTraffic(t, "WireGuard", "healthy.router-dns.test.", "")
+	vpn.checkTraffic(t, "WireGuard", "healthy.router-dns.test.", "", "healthy-fallback.router-dns.test.")
 	wan.checkTraffic(t, "WAN", "wan-before.router-dns.test.", "wan-during.router-dns.test.", "wan-after.router-dns.test.", "", "fallback.router-dns.test.")
+	vpnTLS.checkTraffic(t, "WireGuard DoT", "healthy-dot.router-dns.test.")
+	wanTLS.checkTraffic(t, "WAN DoT", "wan-dot.router-dns.test.")
 }
 
-func checkRouterVPNDNS(t *testing.T, endpoint string) {
+func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 	t.Helper()
 	host, _, err := net.SplitHostPort(endpoint)
 	if err != nil {
@@ -101,6 +108,9 @@ func checkRouterVPNDNS(t *testing.T, endpoint string) {
 	cfg.Defaults()
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
+	}
+	if err := ValidateDNSRouterVPN(cfg, nil); err != nil {
+		t.Fatalf("admit native WireGuard DNS route: %v", err)
 	}
 	d := New(Options{RuleSetDir: t.TempDir()})
 	d.cfg = cfg
@@ -159,16 +169,28 @@ func checkRouterVPNDNS(t *testing.T, endpoint string) {
 	direct.Route, direct.Connection, direct.Failure = "direct", "", ""
 	wan := dnsfront.New(d.dnsConfig(direct, cfg))
 	defer wan.CloseIdle()
-	controlWAN := func(name string) {
+	controlWAN := func(s *dnsfront.Server, name string) {
 		t.Helper()
 		q := new(dns.Msg).SetQuestion(name, dns.TypeA)
-		r, _ := wan.ResolveRaw(t.Context(), q)
+		r, _ := s.ResolveRaw(t.Context(), q)
 		assertRouterDNSAnswer(t, name, r, dnsWANAnswer)
 	}
 
-	controlWAN("wan-before.router-dns.test.")
+	controlWAN(wan, "wan-before.router-dns.test.")
 	query(frontend, "healthy.router-dns.test.", dnsVPNAnswer)
 	probe(cfg, dns.RcodeSuccess, "connection:router-vpn")
+	fallback := cfg.Clone()
+	fallback.DNS.Failure = "direct"
+	query(startFrontend(fallback), "healthy-fallback.router-dns.test.", dnsVPNAnswer)
+	if info := d.DNSInfo(); info.Route != "connection:router-vpn" || info.Fallbacks != 0 {
+		t.Fatalf("healthy tunnel must take priority over direct fallback: %+v", info)
+	}
+	dot := cfg.Clone()
+	dot.DNS.Upstreams = []string{"tls://" + dotEndpoint}
+	dotFrontend := startFrontend(dot)
+	query(dotFrontend, "healthy-dot.router-dns.test.", dnsVPNAnswer)
+	d.cfg = cfg
+	d.live.Store(cfg)
 
 	// A name outside the scoped group uses ordinary DNS on the scoped
 	// listener. Replace the core after admission but before the dial.
@@ -203,15 +225,18 @@ func checkRouterVPNDNS(t *testing.T, endpoint string) {
 	routerDNSCommand(t, "", "ip", "-n", dnsPeerNS, "link", "set", dnsPeerWG, "down")
 	query(frontend, "unreachable.router-dns.test.", "")
 	probe(cfg, dns.RcodeServerFailure, "")
-	controlWAN("wan-during.router-dns.test.")
+	controlWAN(wan, "wan-during.router-dns.test.")
+	query(dotFrontend, "unreachable-dot.router-dns.test.", "")
+	direct.Upstreams = dot.DNS.Upstreams
+	wanTLS := dnsfront.New(d.dnsConfig(direct, cfg))
+	defer wanTLS.CloseIdle()
+	controlWAN(wanTLS, "wan-dot.router-dns.test.")
 
 	routerDNSCommand(t, "", "ip", "link", "del", dnsWG)
 	query(frontend, "removed.router-dns.test.", "")
 	probe(cfg, dns.RcodeServerFailure, "")
-	controlWAN("wan-after.router-dns.test.")
+	controlWAN(wan, "wan-after.router-dns.test.")
 
-	fallback := cfg.Clone()
-	fallback.DNS.Failure = "direct"
 	probe(fallback, dns.RcodeSuccess, "direct-fallback")
 	if info := d.DNSInfo(); info.Fallbacks != 0 {
 		t.Fatalf("strict DNS or the draft probe changed the applied fallback count: %+v", info)
@@ -391,6 +416,58 @@ func startRouterDNSPeer(t *testing.T, ln net.Listener, answer string) *routerDNS
 	p.server.Config.SetKeepAlivesEnabled(false)
 	p.server.StartTLS()
 	t.Cleanup(p.server.Close)
+	return p
+}
+
+// countedDNSListener records sockets even when TLS fails before DNS is read.
+type countedDNSListener struct {
+	net.Listener
+	peer *routerDNSPeer
+}
+
+func (l countedDNSListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.peer.mu.Lock()
+		l.peer.tcp++
+		l.peer.mu.Unlock()
+	}
+	return conn, err
+}
+
+func startRouterDNSPeerTLS(t *testing.T, ln net.Listener, certs []tls.Certificate, answer string) *routerDNSPeer {
+	t.Helper()
+	p := new(routerDNSPeer)
+	ready, done := make(chan struct{}), make(chan error, 1)
+	s := &dns.Server{
+		Listener:          countedDNSListener{tls.NewListener(ln, &tls.Config{Certificates: certs, MinVersion: tls.VersionTLS12}), p},
+		NotifyStartedFunc: func() { close(ready) },
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+			name := q.Question[0].Name
+			p.mu.Lock()
+			p.names = append(p.names, name)
+			p.mu.Unlock()
+			m := new(dns.Msg).SetReply(q)
+			m.Answer = dnsAnswer(name, 60, answer).Answer
+			if err := w.WriteMsg(m); err != nil {
+				t.Error(err)
+			}
+		}),
+	}
+	go func() { done <- s.ActivateAndServe() }()
+	select {
+	case <-ready:
+	case err := <-done:
+		t.Fatalf("start DoT peer: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Shutdown(); err != nil {
+			t.Error(err)
+		}
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
 	return p
 }
 

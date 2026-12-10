@@ -4,11 +4,36 @@ import { useI18n } from 'vue-i18n'
 import { NAlert, NButton, NCheckbox, NDynamicInput, NForm, NFormItem, NInput, NModal, NSelect } from 'naive-ui'
 import { api } from '../api'
 import { panelTokenRefusal, store, selectableConnections, selectableSubscriptions } from '../store'
-import { dnsTunnelChoices, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../dnsSettings'
-import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig } from '../types'
+import { dnsTunnelChoices, dnsTunnelError, dnsVPNInterfaces, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../dnsSettings'
+import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig, RouterInterface } from '../types'
+const props = defineProps<{ active: boolean }>()
 const { t } = useI18n()
 const cfg = computed(() => store.state.config!)
 const dns = computed(() => cfg.value.dns)
+// The daemon verifies which router interfaces are outbound VPNs that may carry DNS.
+const interfaces = ref<RouterInterface[]>([])
+const dnsVPN = computed(() => dnsVPNInterfaces(interfaces.value, cfg.value.lan))
+const inventoryFailed = ref(false)
+const invalidDNSConnection = computed(() => dns.value.route === 'connection' && dnsTunnelError(
+  cfg.value.connections ?? [], dns.value.connection ?? '', dns.value.failure, cfg.value.subscriptions ?? [], dnsVPN.value, cfg.value.lan,
+))
+let inventoryRequest = 0
+async function loadInterfaces() {
+  const request = ++inventoryRequest
+  try {
+    const inventory = await api.interfaces()
+    if (request !== inventoryRequest) return
+    interfaces.value = inventory
+    inventoryFailed.value = false
+  } catch {
+    if (request !== inventoryRequest) return
+    interfaces.value = []
+    inventoryFailed.value = true
+  }
+}
+watch([() => props.active, store.applied], ([active]) => {
+  if (active) void loadInterfaces()
+}, { immediate: true })
 const clientIPResolver = computed(() => eligibleDoHResolver(dns.value))
 const clientIPTarget = computed(() => dns.value.client_ip_upstream || clientIPResolver.value?.url)
 const invalidUpstreams = store.invalidDNSUpstreams
@@ -82,7 +107,7 @@ watch(dns, () => {
 }, { deep: true })
 const conns = computed(() => dnsTunnelChoices(
   [...selectableConnections(dns.value.connection), ...selectableSubscriptions(dns.value.connection)],
-  cfg.value.connections ?? [], 'direct', cfg.value.subscriptions ?? []))
+  cfg.value.connections ?? [], 'direct', cfg.value.subscriptions ?? [], dnsVPN.value, cfg.value.lan))
 const routes = computed(() => [
   { label: t('features.dnsLegacy'), value: '' },
   { label: t('features.dnsDirect'), value: 'direct' },
@@ -124,7 +149,7 @@ function removeBootstrap(host: string) {
 function changeRoute(route: DNSConfig['route']) {
   editDNSResolver(dns.value, { route })
   if (route === 'connection') {
-    const strictChoices = dnsTunnelChoices(conns.value, cfg.value.connections ?? [], 'strict', cfg.value.subscriptions ?? [])
+    const strictChoices = dnsTunnelChoices(conns.value, cfg.value.connections ?? [], 'strict', cfg.value.subscriptions ?? [], dnsVPN.value, cfg.value.lan)
     dns.value.connection = strictChoices.find(({ value }) => value === dns.value.connection)?.value ?? strictChoices[0]?.value
     dns.value.failure = 'strict'
   } else {
@@ -183,6 +208,7 @@ async function runCheck(snapshot: string, oneShotToken?: string) {
 }
 
 onMounted(async () => {
+  // Resolver metadata is independent of router discovery.
   try {
     profiles.value = (await api.catalog()).dns
     status.value = await api.features()
@@ -230,8 +256,15 @@ onMounted(async () => {
         <NSelect :input-props="{ 'aria-label': t('features.dnsRoute') }" :value="dns.route ?? ''" :options="routes" @update:value="changeRoute" />
       </NFormItem>
       <p class="hint">{{ t(routeHint) }}</p>
+      <NAlert v-if="inventoryFailed" type="warning">
+        {{ t('ui.routerListFailed') }}
+        <NButton text @click="loadInterfaces">{{ t('ui.routerRetry') }}</NButton>
+      </NAlert>
       <template v-if="dns.route === 'connection'">
-        <NFormItem :label="t('features.connection')"><NSelect v-model:value="dns.connection" :options="conns" /></NFormItem>
+        <NFormItem :label="t('features.connection')" :validation-status="invalidDNSConnection ? 'warning' : undefined"
+          :feedback="invalidDNSConnection ? t('settings.dnsConnectionInvalid') : undefined">
+          <NSelect v-model:value="dns.connection" :options="conns" />
+        </NFormItem>
         <NFormItem :label="t('features.onFailure')"><NSelect v-model:value="dns.failure" :options="failures" /></NFormItem>
         <NAlert :type="dns.failure === 'direct' ? 'warning' : 'info'">{{ dns.failure === 'direct' ? t('features.fallbackExplain') : t('features.strictExplain') }}</NAlert>
       </template>

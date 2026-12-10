@@ -83,8 +83,6 @@ func openWrtScopePlanMatches(p *netfilter.OpenWrtScopePlan, s *model.OpenWrtScop
 		p.TCPPort == s.TCPPort && p.ReplyMark == s.ReplyMark
 }
 
-type scopedDNSGenerationKey struct{}
-
 // startScopedDNS uses the same block policy and Apply admission as the ordinary
 // listener. Answers on this inlet must not populate the ordinary route cache.
 func (d *Daemon) startScopedDNS(cfg dnsfront.Config) error {
@@ -99,18 +97,16 @@ func (d *Daemon) startScopedDNS(cfg dnsfront.Config) error {
 		Timeout:   5 * time.Second,
 		Log:       d.log,
 		DialContext: d.scopedDNSDial(group.Target, func(ctx context.Context) engine.Generation {
-			generation, _ := ctx.Value(scopedDNSGenerationKey{}).(engine.Generation)
+			generation, _ := ctx.Value(dnsQueryGenerationKey{}).(engine.Generation)
 			return generation
-		}),
+		}, nil),
 	})
 	domains := scopedDomains(group)
 	cfg.Listen = s.DNSListen
 	cfg.IPv4Only = true
 	cfg.BindInterface = s.Ingress
 	cfg.ReplyMark = s.ReplyMark
-	cfg.SnapshotQuery = func(ctx context.Context) context.Context {
-		return context.WithValue(ctx, scopedDNSGenerationKey{}, d.eng.Generation())
-	}
+	cfg.SnapshotQuery = d.snapshotDNSQuery
 	stripOrdinaryECH := cfg.StripECH
 	cfg.StripECH = func(name string) bool {
 		return matchesScopedDomain(domains, name) || stripOrdinaryECH(name)

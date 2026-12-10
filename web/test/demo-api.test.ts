@@ -206,7 +206,7 @@ test('demo validates then applies an interface profile without altering raw prof
     { name: 'br-guest', label: 'Guest', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.50.0/24'] },
     { name: 'eth3', label: 'Internet', up: true, kind: 'ether', role: 'wan', ipv4_subnets: ['198.51.100.0/24'] },
     { name: 'nwg0', label: 'Home WireGuard', up: true, kind: 'wireguard', role: 'vpn-server', ipv4_subnets: ['10.20.0.0/24'] },
-    { name: 'wg0', up: false, kind: 'wireguard', role: 'vpn-candidate' },
+    { name: 'wg0', up: false, kind: 'wireguard', role: 'vpn-candidate', dns_vpn: true },
   ])
   const labeled = devices.find(device => device.name === 'nwg0')!
   assert.equal(routerInterfaceName(labeled), 'Home WireGuard')
@@ -227,6 +227,38 @@ test('demo validates then applies an interface profile without altering raw prof
   await api.saveConfig(draft)
   assert.deepEqual((await api.config()).connections, draft.connections)
   assert.equal((await api.diagnosticCheck(connection.id)).demo, true)
+})
+
+test('demo DNS routing admits only the verified interface-bound VPN fixture', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected network request') })
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  const bound = (id: string, device: string): Connection => ({
+    id, name: id, type: 'singbox', outbound: { type: 'direct', bind_interface: device },
+  })
+  const tunnel = bound('router-wg', 'wg0')
+  draft.connections = [...(draft.connections ?? []), tunnel, bound('router-server', 'nwg0')]
+  draft.dns.route = 'connection'
+  draft.dns.connection = tunnel.id
+  draft.dns.failure = 'strict'
+  draft.dns.upstreams = ['https://Draft-Resolver.example/dns-query']
+  draft.dns.bootstrap = { 'Draft-Resolver.example': '192.0.2.53' }
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  await api.saveConfig(draft)
+  assert.equal((await api.checkDNS(draft)).route, `simulated: ${tunnel.id}`)
+
+  draft.lan.additional_interfaces = ['wg0']
+  draft.dns.listen = '0.0.0.0:53'
+  await assert.rejects(api.validateConfig(draft), /interface "wg0" is configured as LAN or WAN/)
+  draft.lan.additional_interfaces = []
+
+  draft.dns.connection = 'router-server'
+  await assert.rejects(api.validateConfig(draft), /interface "nwg0" is not a verified outbound VPN/)
+
+  draft.dns.connection = tunnel.id
+  draft.connections![draft.connections!.length - 2] = { ...tunnel, fallback: 'router-server' }
+  await assert.rejects(api.validateConfig(draft), /interface "nwg0" is not a verified outbound VPN/)
 })
 
 test('demo validates, applies and exports additional ingress interfaces in order', async (t) => {
@@ -538,7 +570,7 @@ test('static demo applies a router-interface carrier without inheriting its back
   assert.equal((await api.checkDNS(await api.saveConfig(disabled))).route, 'simulated: de')
 })
 
-test('demo rejects Apply when an existing DNS tunnel gains an interface fallback', async (t) => {
+test('demo rejects Apply when a DNS tunnel gains an unverified interface fallback', async (t) => {
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })
   const config = await api.config()
@@ -552,11 +584,17 @@ test('demo rejects Apply when an existing DNS tunnel gains an interface fallback
   connections.push(manualConnection({
     protocol: 'router-interface', id: 'home-wg', name: 'Home WireGuard', routerDevice: 'nwg0',
   }))
-  const error = /dns\.connection: raw type "direct" does not guarantee a tunnel/
+  const error = /dns\.connection: interface "nwg0" is not a verified outbound VPN/
   await assert.rejects(api.checkDNS(draft), error)
   await assert.rejects(api.validateConfig(draft), error)
   await assert.rejects(api.saveConfig(draft), error)
   assert.deepEqual(await api.config(), saved)
+  connections.find(connection => connection.id === 'home-wg')!.disabled = true
+  await api.validateConfig(draft)
+  const withoutFallback = await api.saveConfig(draft)
+  assert.equal((await api.checkDNS(withoutFallback)).route, 'simulated: fi')
+  const wan = { ...withoutFallback, lan: { ...withoutFallback.lan, wan: 'nwg0' } }
+  await assert.rejects(api.saveConfig(wan), /configured as LAN or WAN/)
 })
 
 test('demo rejects raw selectors in DNS chains and allows built-in Direct only with direct failure policy', async (t) => {

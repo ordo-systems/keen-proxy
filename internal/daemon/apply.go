@@ -64,6 +64,10 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		d.audit(by, "Configuration rejected", "config", "error", "validate configuration"+from)
 		return err
 	}
+	if err := ValidateDNSRouterVPN(cfg, nil); err != nil {
+		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		return err
+	}
 	// Retained GeoSite IDs must keep their source and parser so existing group
 	// references cannot silently start following an ordinary SRS feed.
 	for _, source := range cfg.NativeRuleSets {
@@ -119,6 +123,9 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		return err
 	}
 	if d.startupBlocked != nil {
+		if err := validateSavedDNSRouterVPN(cfg); err != nil {
+			return atConfigStage(err, "validate saved DNS interface")
+		}
 		// Do not activate a new plan over residual rules that no longer have listeners.
 		if err := d.retryInactiveScopeCleanupLocked(ctx); err != nil {
 			return err
@@ -430,11 +437,13 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	d.filters.Configure(cfg.Filters)
 
 	if d.dns == nil || d.rollbackPending != nil || rebindScope ||
+		(restarted && cfg.DNS.Route == "connection") ||
 		(cfg.OpenWrtScope != nil && d.dnsScoped == nil) ||
 		!reflect.DeepEqual(d.dnsPolicy.OpenWrtScope, cfg.OpenWrtScope) ||
 		(len(d.dnsPolicy.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
 		(out.Plan.FakeIP && (d.dnsPolicy.LAN.Interface != cfg.LAN.Interface || d.dnsBoundIfIndex != topology.PrimaryIfIndex)) ||
 		dnsFrontendChanged(d.dnsPolicy.DNS, cfg.DNS) || dnsGroupsChanged(d.dnsPolicy.Groups, cfg.Groups) ||
+		!reflect.DeepEqual(dnsRouterVPNs(d.dnsPolicy, d.dnsPolicy.DNS), dnsRouterVPNs(cfg, cfg.DNS)) ||
 		(cfg.DNS.Route == "connection" && dnsOutboundPrefix(d.dnsPolicy, cfg.DNS.Connection) != dnsOutboundPrefix(cfg, cfg.DNS.Connection)) {
 		d.closeDNSLocked()
 		phase = timing.begin("DNS listener")

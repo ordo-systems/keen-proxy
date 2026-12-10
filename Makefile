@@ -165,7 +165,10 @@ integration: integration-netns-binary integration-adguard
 		ip netns exec policy-route-test /work/keenproxy-daemon-test -test.run "^TestEnrolledTProxyRollbackPreservesExistingPolicyRoute$$" -test.v && \
 		ip netns del policy-route-test && ip netns add firewall-recovery-test && \
 		ip netns exec firewall-recovery-test /work/keenproxy-daemon-test -test.run "^TestFirewallRecoversWhenChainDisappearsBeforeInsert$$" -test.v && \
-		ip netns del firewall-recovery-test && ip netns add srs-egress-test && \
+		ip netns del firewall-recovery-test && \
+		ip netns add dns-router-test && ip netns add dns-peer-test && \
+		ip netns exec dns-router-test env KEENPROXY_DNS_NETNS=1 /work/keenproxy-daemon-test -test.run "^TestRouterVPNDNSEgress$$" -test.v -test.timeout 20s && \
+		ip netns del dns-router-test && ip netns del dns-peer-test && ip netns add srs-egress-test && \
 		ip -n srs-egress-test link set lo up && ip -n srs-egress-test link add srswan type dummy && \
 		ip -n srs-egress-test addr add 192.0.2.2/24 dev srswan && ip -n srs-egress-test link set srswan up && \
 		ip -n srs-egress-test route add default via 192.0.2.1 dev srswan && \

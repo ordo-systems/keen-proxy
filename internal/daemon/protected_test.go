@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -138,6 +139,85 @@ func TestUnavailableTopologyDetachesResidualStartupJumps(t *testing.T) {
 	d.mu.Unlock()
 	if err != nil || blocked == nil || !runner.missing || runner.applyCalls != 0 || d.Status(t.Context()).Firewall {
 		t.Fatalf("startup with unreadable topology did not detach residual rules and park interception: blocked=%t err=%v", blocked != nil, err)
+	}
+}
+
+func TestRouterDNSRequiresTopologyOnlyForEnabledMembers(t *testing.T) {
+	cfg := &model.Config{
+		Connections: []model.Connection{
+			{ID: "proxy", Type: model.ConnSingBox, Fallback: "carrier", Outbound: map[string]any{
+				"type": "socks", "server": "192.0.2.1", "server_port": 1080,
+			}},
+			{ID: "carrier", Type: model.ConnSingBox, Disabled: true, Outbound: map[string]any{
+				"type": "direct", "bind_interface": "wg-test",
+			}},
+		},
+	}
+	cfg.Defaults()
+	cfg.DNS.Route, cfg.DNS.Connection, cfg.DNS.Failure = "connection", "proxy", "strict"
+	cfg.DNS.Upstreams = []string{"tls://192.0.2.53"}
+	missing := func(string) bool { return false }
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateDNSRouterVPN(cfg, missing); err != nil {
+		t.Fatalf("disabled fallback must not require topology: %v", err)
+	}
+	cfg.Connections[1].Disabled = false
+	if err := ValidateDNSRouterVPN(cfg, missing); err == nil {
+		t.Fatal("enabled but unselected fallback must require topology")
+	}
+	cfg.Connections[1].Disabled = true
+	cfg.LAN.WAN = "wg-test"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("disabled fallback must still reject WAN in static validation")
+	}
+}
+
+func TestSavedRouterDNSDistinguishesWrongDeviceFromMissingTunnel(t *testing.T) {
+	holdMemoryLimit(t)
+	links, err := net.Interfaces()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var loopback string
+	for _, link := range links {
+		if link.Flags&net.FlagLoopback != 0 {
+			loopback = link.Name
+			break
+		}
+	}
+	if loopback == "" {
+		t.Fatal("test requires a loopback interface")
+	}
+	for _, tc := range []struct {
+		device string
+		block  bool
+	}{{loopback, true}, {"kp-no-wg-test", false}} {
+		t.Run(tc.device, func(t *testing.T) {
+			cfg := quietConfig(t)
+			cfg.Connections = []model.Connection{{
+				ID: "router-vpn", Name: "Router VPN", Type: model.ConnSingBox,
+				Outbound: map[string]any{"type": "direct", "bind_interface": tc.device},
+			}}
+			cfg.DNS.Route, cfg.DNS.Connection = "connection", "router-vpn"
+			cfg.DNS.Upstreams = []string{"https://192.0.2.53/dns-query"}
+			runner := &watchdogRunner{}
+			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+			t.Cleanup(d.shutdown)
+			d.mu.Lock()
+			blocked, err := d.startLocked(t.Context(), d.applyLocked)
+			d.mu.Unlock()
+			if err != nil || (blocked != nil) != tc.block || d.Status(t.Context()).Firewall == tc.block {
+				t.Fatalf("unexpected startup: rejected=%t, want %t; err=%v", blocked != nil, tc.block, err)
+			}
+			if tc.block {
+				err := d.RetrySavedTProxy(t.Context())
+				if err == nil || !strings.Contains(err.Error(), "not a verified outbound VPN") || d.Status(t.Context()).Firewall {
+					t.Fatalf("recovery activated a known non-VPN interface: %v", err)
+				}
+			}
+		})
 	}
 }
 

@@ -1,6 +1,6 @@
 import { connectionChain } from './connectionDraft.ts'
 import { canonicalEntry } from './activation.ts'
-import type { Config, Connection, DNSConfig, Subscription } from './types'
+import type { Config, Connection, DNSConfig, RouterInterface, Subscription } from './types'
 
 // Keep in sync with raw tunnel types accepted by internal/model/features.go.
 const rawDNSTunnelTypes = [
@@ -8,14 +8,42 @@ const rawDNSTunnelTypes = [
   'hysteria', 'hysteria2', 'ssh', 'naive', 'anytls',
 ]
 
+// Verification is opt-in: an unknown daemon or a failed interface read must not
+// admit any interface-bound outbound into a DNS chain.
+const noDNSVPNInterfaces: ReadonlySet<string> = new Set<string>()
+
+// Mirror model.Connection.RouterCarrierInterface: only the exact standalone
+// direct profile can bind a DNS socket, and the device name must be usable by
+// SO_BINDTODEVICE. Disabled profiles still describe a carrier, but not a dial.
+function dnsCarrierDevice(connection: Connection): string | undefined {
+  if (connection.type !== 'singbox' || connection.endpoint || connection.detour || connection.subscription) return
+  const { outbound } = connection
+  if (!outbound || Object.keys(outbound).length !== 2 || outbound.type !== 'direct') return
+  const device = outbound.bind_interface
+  if (typeof device !== 'string' || !device.trim() || device.includes('\0') || new TextEncoder().encode(device).length > 15) return
+  return device
+}
+
 // A named raw outbound must be a tunnel even when built-in Direct is allowed.
-// Subscription targets expand to their member connections.
-export function dnsTunnelError(connections: Connection[], id: string, failure: DNSConfig['failure'], subscriptions: Subscription[] = []): string | undefined {
+// Subscription targets expand to their member connections. An interface-bound
+// profile carries DNS only when the daemon verified its device as an outbound VPN.
+export function dnsTunnelError(connections: Connection[], id: string, failure: DNSConfig['failure'], subscriptions: Subscription[] = [], verifiedInterfaces: ReadonlySet<string> = noDNSVPNInterfaces, lan?: Config['lan']): string | undefined {
   const sub = subscriptions.find(s => s.id === id)
   const chain = sub ? connections.filter(c => c.subscription === id).map(c => c.id) : connectionChain(connections, id)
+  const excluded = dnsLANWAN(lan)
   for (const member of chain) {
     const connection = connections.find(c => c.id === member)
     if (connection?.type !== 'singbox') continue
+    const device = dnsCarrierDevice(connection)
+    if (device) {
+      if (excluded.has(device)) {
+        return `dns.connection: interface ${JSON.stringify(device)} is configured as LAN or WAN`
+      }
+      if (!connection.disabled && !verifiedInterfaces.has(device)) {
+        return `dns.connection: interface ${JSON.stringify(device)} is not a verified outbound VPN`
+      }
+      continue
+    }
     const rawType = (connection.endpoint ?? connection.outbound)?.type
     const type = typeof rawType === 'string' ? rawType : ''
     if (!rawDNSTunnelTypes.includes(type)) {
@@ -31,8 +59,21 @@ export function dnsTunnelError(connections: Connection[], id: string, failure: D
 }
 
 // The picker permits explicit Direct fallback; automatic defaults can require a stricter policy.
-export function dnsTunnelChoices<T extends { value: string }>(choices: T[], connections: Connection[], failure: DNSConfig['failure'] = 'direct', subscriptions: Subscription[] = []): T[] {
-  return choices.filter(choice => !dnsTunnelError(connections, choice.value, failure, subscriptions))
+export function dnsTunnelChoices<T extends { value: string }>(choices: T[], connections: Connection[], failure: DNSConfig['failure'] = 'direct', subscriptions: Subscription[] = [], verifiedInterfaces: ReadonlySet<string> = noDNSVPNInterfaces, lan?: Config['lan']): T[] {
+  return choices.filter(choice => !dnsTunnelError(connections, choice.value, failure, subscriptions, verifiedInterfaces, lan))
+}
+
+function dnsLANWAN(lan?: Config['lan']) {
+  // The daemon defaults a cleared primary ingress to br0 before validating it.
+  return new Set([lan?.interface || 'br0', lan?.wan, ...(lan?.additional_interfaces ?? [])])
+}
+
+// Devices the daemon verified as outbound VPNs. Its LAN/WAN exclusion uses the
+// applied configuration, so also exclude the draft's own ingress and WAN names,
+// which may differ until the operator applies them.
+export function dnsVPNInterfaces(interfaces: readonly RouterInterface[], lan?: Config['lan']): ReadonlySet<string> {
+  const draftIngress = dnsLANWAN(lan)
+  return new Set(interfaces.filter(device => device.dns_vpn === true && !draftIngress.has(device.name)).map(device => device.name))
 }
 
 // Keep existing resolver lists usable until the operator changes their order or contents.

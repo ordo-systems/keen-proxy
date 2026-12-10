@@ -340,7 +340,7 @@ func TestRouterInterfacesAPI(t *testing.T) {
 				{"name": "br-guest", "label": "Guest", "up": true, "kind": "bridge", "role": "lan", "ipv4_subnets": []any{"192.168.50.0/24"}},
 				{"name": "eth3", "label": "Internet", "up": true, "kind": "ether", "role": "wan", "ipv4_subnets": []any{"198.51.100.0/24"}},
 				{"name": "nwg0", "label": "Home WireGuard", "up": true, "kind": "wireguard", "role": "vpn-server", "ipv4_subnets": []any{"10.20.0.0/24"}},
-				{"name": "wg0", "up": false, "kind": "wireguard", "role": "vpn-candidate"},
+				{"name": "wg0", "up": false, "kind": "wireguard", "role": "vpn-candidate", "dns_vpn": true},
 			}
 			if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || !reflect.DeepEqual(got, want) {
 				t.Fatalf("unexpected interface response: %s (%v)", w.Body, err)
@@ -365,5 +365,40 @@ func TestRouterInterfaceProfileValidateAndApply(t *testing.T) {
 	w = do(t, s.Handler(), "PUT", "/api/config", string(raw), "secret", lan)
 	if w.Code != http.StatusOK || len(d.cfg.Connections) != 1 || !reflect.DeepEqual(d.cfg.Connections[0].Outbound, out) {
 		t.Fatalf("the kernel binding did not survive Apply: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestDNSRouterInterfaceValidation(t *testing.T) {
+	s, d := newServer()
+	s.D = NewDemo(d.cfg)
+	for _, tc := range []struct {
+		name string
+		out  map[string]any
+		code int
+	}{
+		{"verified", map[string]any{"type": "direct", "bind_interface": "wg0"}, http.StatusOK},
+		{"server", map[string]any{"type": "direct", "bind_interface": "nwg0"}, http.StatusUnprocessableEntity},
+		{"LAN", map[string]any{"type": "direct", "bind_interface": "br0"}, http.StatusUnprocessableEntity},
+		{"WAN", map[string]any{"type": "direct", "bind_interface": "eth3"}, http.StatusUnprocessableEntity},
+		{"unknown", map[string]any{"type": "direct", "bind_interface": "wg-missing"}, http.StatusUnprocessableEntity},
+		{"unbound direct", map[string]any{"type": "direct"}, http.StatusUnprocessableEntity},
+		{"direct with extra options", map[string]any{"type": "direct", "bind_interface": "wg0", "routing_mark": 1}, http.StatusUnprocessableEntity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := d.cfg.Clone()
+			cfg.DNS.Route, cfg.DNS.Connection, cfg.DNS.Failure = "connection", "native", "strict"
+			cfg.DNS.Upstreams = []string{"https://192.0.2.53/dns-query"}
+			cfg.Connections = []model.Connection{{ID: "native", Name: "Router tunnel", Type: model.ConnSingBox, Outbound: tc.out}}
+			raw, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, request := range [][2]string{{"POST", "/api/config/validate"}, {"PUT", "/api/config"}} {
+				w := do(t, s.Handler(), request[0], request[1], string(raw), "secret", lan)
+				if w.Code != tc.code {
+					t.Fatalf("%s %s: got %d, want %d: %s", request[0], request[1], w.Code, tc.code, w.Body)
+				}
+			}
+		})
 	}
 }

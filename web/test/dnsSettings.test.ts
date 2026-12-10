@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { dnsTunnelChoices, dnsUpstreamsIncomplete, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../src/dnsSettings.ts'
-import type { Connection, DNSConfig } from '../src/types'
+import { dnsTunnelChoices, dnsTunnelError, dnsVPNInterfaces, dnsUpstreamsIncomplete, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../src/dnsSettings.ts'
+import type { Connection, DNSConfig, RouterInterface } from '../src/types'
 
 const primary = 'https://one.example/dns-query'
 const secondary = 'tls://two.example:853'
@@ -147,4 +147,70 @@ test('strict DNS defaults skip Direct fallbacks without removing them from the m
   assert.deepEqual(dnsTunnelChoices(choices, [viaDirect, strict], 'strict'), [{ value: 'strict' }])
   assert.deepEqual(dnsTunnelChoices(choices.slice(0, 1), [viaDirect], 'strict'), [])
   assert.deepEqual(dnsTunnelChoices(choices, [viaDirect, strict]), choices)
+})
+
+test('verified interface-bound profiles carry DNS while unverified ones fail closed', () => {
+  const bound: Connection = {
+    id: 'router-wg', name: 'Router WG', type: 'singbox',
+    outbound: { type: 'direct', bind_interface: 'wg0' },
+  }
+  const choices = [{ value: bound.id }]
+  const verified = new Set(['wg0'])
+  assert.deepEqual(dnsTunnelChoices(choices, [bound]), [])
+  assert.match(dnsTunnelError([bound], bound.id, 'direct') ?? '', /interface "wg0" is not a verified outbound VPN/)
+  assert.deepEqual(dnsTunnelChoices(choices, [bound], 'direct', [], verified), choices)
+  assert.deepEqual(dnsTunnelChoices(choices, [bound], 'strict', [], verified), choices)
+
+  // Only the exact canonical outbound may claim an interface; extra keys,
+  // other raw types, and carrier-ineligible connections use the raw-type rule.
+  for (const outbound of [
+    { type: 'direct', bind_interface: 'wg0', routing_mark: 7 },
+    { type: 'shadowtls', bind_interface: 'wg0' },
+    { type: 'direct', bind_interface: 'nwg0' },
+  ]) {
+    assert.deepEqual(dnsTunnelChoices(choices, [{ ...bound, outbound }], 'direct', [], verified), [], JSON.stringify(outbound))
+  }
+  for (const ineligible of [
+    { detour: 'carrier' },
+    { subscription: 'feed' },
+    { outbound: { type: 'direct', bind_interface: 'wg12345678901234' } },
+    { outbound: { type: 'direct', bind_interface: '\u044f'.repeat(8) } },
+    { outbound: { type: 'direct', bind_interface: 'wg0\0wg1' } },
+  ]) {
+    const devices = new Set([...verified, String(ineligible.outbound?.bind_interface ?? '')])
+    assert.deepEqual(dnsTunnelChoices(choices, [{ ...bound, ...ineligible }], 'direct', [], devices), [], JSON.stringify(ineligible))
+  }
+  const longest = 'wg1234567890123'
+  assert.deepEqual(dnsTunnelChoices(choices, [{ ...bound, outbound: { type: 'direct', bind_interface: longest } }],
+    'direct', [], new Set([longest])), choices)
+
+  // Verification applies to enabled members, including an unused fallback.
+  const server: Connection = {
+    id: 'router-server', name: 'Router server', type: 'singbox',
+    outbound: { type: 'direct', bind_interface: 'nwg0' },
+  }
+  const primary = { ...bound, fallback: server.id }
+  assert.deepEqual(dnsTunnelChoices(choices, [primary, server], 'direct', [], verified), [])
+  const disabled = { ...server, disabled: true }
+  assert.deepEqual(dnsTunnelChoices(choices, [primary, disabled], 'direct', [], verified), choices)
+  assert.match(dnsTunnelError([primary, disabled], primary.id, 'direct', [], verified,
+    { interface: 'br0', wan: 'nwg0' }) ?? '', /configured as LAN or WAN/)
+  assert.match(dnsTunnelError([primary, { ...disabled, outbound: { type: 'direct' } }],
+    primary.id, 'direct', [], verified) ?? '', /raw type "direct"/)
+})
+
+test('DNS VPN eligibility excludes the draft LAN, WAN, and additional ingress', () => {
+  const devices: RouterInterface[] = [
+    { name: 'wg0', up: true, dns_vpn: true },
+    { name: 'wg1', up: true, dns_vpn: false },
+    { name: 'nwg0', up: true, role: 'vpn-server' },
+    { name: 'br0', up: true, dns_vpn: true },
+    { name: 'eth3', up: true, dns_vpn: true },
+    { name: 'br-guest', up: true, dns_vpn: true },
+  ]
+  assert.deepEqual([...dnsVPNInterfaces(devices, {
+    interface: 'br0', wan: 'eth3', additional_interfaces: ['br-guest'],
+  })], ['wg0'])
+  assert.deepEqual([...dnsVPNInterfaces(devices)], ['wg0', 'eth3', 'br-guest'])
+  assert.deepEqual([...dnsVPNInterfaces(devices, { interface: '', wan: '' })], ['wg0', 'eth3', 'br-guest'])
 })

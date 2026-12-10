@@ -1,4 +1,4 @@
-import { catalog, createDemo } from './model.ts'
+import { catalog, createDemo, demoDNSVPNDevices } from './model.ts'
 import { normalizeMAC } from '../mac.ts'
 import { ndmsProfileParticipates, ndmsRoutingProfiles } from '../ndmsPolicy.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
@@ -202,7 +202,7 @@ export const api = {
     { name: 'br-guest', label: 'Guest', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.50.0/24'] },
     { name: 'eth3', label: 'Internet', up: true, kind: 'ether', role: 'wan', ipv4_subnets: ['198.51.100.0/24'] },
     { name: 'nwg0', label: 'Home WireGuard', up: true, kind: 'wireguard', role: 'vpn-server', ipv4_subnets: ['10.20.0.0/24'] },
-    { name: 'wg0', up: false, kind: 'wireguard', role: 'vpn-candidate' },
+    { name: 'wg0', up: false, kind: 'wireguard', role: 'vpn-candidate', dns_vpn: demoDNSVPNDevices.wg0 === true },
   ],
   parseLink: async (link: string) => parseLink(link),
   subscriptionPreview: async (_url: string, _sendHWID: boolean): Promise<SubscriptionPreview> => { throw new Error('Subscription preview requires the router backend.') },

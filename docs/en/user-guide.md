@@ -43,7 +43,7 @@ If your interface is missing, enable **Advanced mode** in the wizard to show all
 
 **Version:** The router-interface wizard is available since `v0.11.0`.
 
-Profiles created with **VPN on the router** can route client traffic but are not DNS tunnels. DNS eligibility for other profiles depends on their outbound type and fallback chain, not on whether they bind an interface. See [DNS routing](routing.md#dns).
+Profiles created with **VPN on the router** can route client traffic. Verified outbound WireGuard profiles can also carry encrypted DNS. See [DNS routing](routing.md#dns) for eligibility and failure behavior.
 
 The file picker accepts `.conf`, `.txt`, `.json`, and `.vpn` up to 2 MiB. For a sing-box file with multiple profiles, choose the outbound or endpoint to import. Router DNS and routes stay under KeenProxy control. In **Failover**, choose the immediate backup and review the inherited chain. Connection parameters stay hidden until you reveal them. See [how failover works](routing.md#fallback-chains).
 

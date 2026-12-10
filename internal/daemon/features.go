@@ -19,6 +19,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/stats"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 )
 
 // DNSInfo summarizes the latest DNS route and cumulative fallback and block counts.
@@ -69,12 +70,24 @@ func (d *Daemon) runFilterUpdates(ctx context.Context) {
 // managedConn releases dial-context resources exactly once when closed.
 type managedConn struct {
 	net.Conn
-	once sync.Once
-	done func()
+	once           sync.Once
+	done           func()
+	engineLifetime context.Context // nil for transports outside the engine
 }
 
 // Close closes the socket and releases its cancellation bridge on the first call.
 func (c *managedConn) Close() error { err := c.Conn.Close(); c.once.Do(c.done); return err }
+
+// Write prevents an idle TLS connection from sending a new query after its
+// engine generation has been retired, even before its close callback runs.
+func (c *managedConn) Write(p []byte) (int, error) {
+	if c.engineLifetime != nil {
+		if err := c.engineLifetime.Err(); err != nil {
+			return 0, err
+		}
+	}
+	return c.Conn.Write(p)
+}
 
 // dnsOutboundPrefix selects the kind of route tag compiled for this configuration.
 func dnsOutboundPrefix(cfg *model.Config, id string) string {
@@ -91,34 +104,74 @@ func dnsOutboundPrefix(cfg *model.Config, id string) string {
 	return ""
 }
 
+type dnsDirectDial func(context.Context, string, string, string) (net.Conn, error)
+
+type dnsQueryGenerationKey struct{}
+
+func (d *Daemon) snapshotDNSQuery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, dnsQueryGenerationKey{}, d.eng.Generation())
+}
+
 // dnsDial follows a connection selector but rejects direct exits; direct DNS fallback
 // uses the separate explicit resolver policy.
-func (d *Daemon) dnsDial(id, tag string) func(context.Context, string, string) (net.Conn, error) {
+func (d *Daemon) dnsDial(id, tag string, direct dnsDirectDial) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		if generation, ok := ctx.Value(fakeIPGenerationKey{}).(engine.Generation); ok {
 			out, engCtx, found := generation.DNSOutbound(tag)
-			return dialDNSOutbound(ctx, network, address, id, out, engCtx, found)
+			return dialDNSOutbound(ctx, network, address, id, out, engCtx, found, direct)
 		}
-		out, engCtx, ok := d.eng.Outbound(tag)
-		return dialDNSOutbound(ctx, network, address, id, out, engCtx, ok)
+		gen, captured := ctx.Value(dnsQueryGenerationKey{}).(engine.Generation)
+		if !captured {
+			gen = d.eng.Generation()
+		}
+		out, engCtx, ok := d.eng.OutboundAt(tag, gen)
+		return dialDNSOutbound(ctx, network, address, id, out, engCtx, ok, direct)
 	}
 }
 
 // scopedDNSDial uses the query's captured generation on every attempt, including
 // a TCP retry after a truncated UDP reply.
-func (d *Daemon) scopedDNSDial(tag string, queryGeneration func(context.Context) engine.Generation) func(context.Context, string, string) (net.Conn, error) {
+func (d *Daemon) scopedDNSDial(tag string, queryGeneration func(context.Context) engine.Generation, direct dnsDirectDial) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		out, engCtx, ok := d.eng.OutboundAt(tag, queryGeneration(ctx))
-		return dialDNSOutbound(ctx, network, address, tag, out, engCtx, ok)
+		return dialDNSOutbound(ctx, network, address, tag, out, engCtx, ok, direct)
 	}
 }
 
-func dialDNSOutbound(ctx context.Context, network, address, id string, out adapter.Outbound, engCtx context.Context, ok bool) (net.Conn, error) {
+// dnsSelectorCanDial checks the fixed membership, not just the current leaf:
+// reselection during a native dial must not reach direct or an opaque group.
+func dnsSelectorCanDial(ctx context.Context, group adapter.OutboundGroup) bool {
+	if group.Type() != "selector" {
+		return false
+	}
+	manager := service.FromContext[adapter.OutboundManager](ctx)
+	if manager == nil {
+		return false
+	}
+	for _, tag := range group.All() {
+		member, ok := manager.Outbound(tag)
+		if !ok || member.Type() == "direct" || member.Tag() == model.TargetDirect {
+			return false
+		}
+		if _, nested := member.(adapter.OutboundGroup); nested {
+			return false
+		}
+	}
+	return true
+}
+
+func dialDNSOutbound(ctx context.Context, network, address, id string, out adapter.Outbound, engCtx context.Context, ok bool, direct dnsDirectDial) (net.Conn, error) {
 	if !ok {
 		return nil, fmt.Errorf("DNS connection %s is not running", id)
 	}
-	if stats.Resolve(out).Tag() == model.TargetDirect {
+	leaf := stats.Resolve(out)
+	if leaf == nil || leaf.Tag() == model.TargetDirect {
 		return nil, fmt.Errorf("DNS: direct in connection chain, use an explicit fallback")
+	}
+	if direct != nil {
+		if _, unresolved := leaf.(adapter.OutboundGroup); unresolved {
+			return nil, fmt.Errorf("DNS connection %s has no tunnel selected", id)
+		}
 	}
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
@@ -136,13 +189,51 @@ func dialDNSOutbound(ctx context.Context, network, address, id string, out adapt
 		dctx, cancel = context.WithCancel(engCtx)
 	}
 	stop := context.AfterFunc(ctx, cancel)
-	conn, err := out.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
+	var conn net.Conn
+	var detach func()
+	group, grouped := out.(adapter.OutboundGroup)
+	nativeSelector := grouped && direct != nil && dnsSelectorCanDial(engCtx, group)
+	if direct != nil {
+		switch {
+		case nativeSelector:
+			// Native selector dialing registers the DNS socket as internal,
+			// so a subscription switch retires it without touching client flows.
+			conn, err = out.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
+		case leaf.Type() == "direct":
+			conn, err = direct(dctx, network, address, leaf.Tag())
+		default:
+			// Dial exactly the checked leaf if reselection could bypass the guard.
+			conn, err = leaf.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
+		}
+		if err == nil && grouped {
+			if !nativeSelector {
+				detach = group.AttachConnection(conn)
+			}
+			if stats.Resolve(out) != leaf {
+				_ = conn.Close()
+				if detach != nil {
+					detach()
+				}
+				err = fmt.Errorf("DNS connection %s changed during dial", id)
+			}
+		}
+	} else {
+		conn, err = out.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
+	}
 	if err != nil {
 		stop()
 		cancel()
 		return nil, err
 	}
-	return &managedConn{Conn: conn, done: func() { stop(); cancel() }}, nil
+	closeOnEngineStop := context.AfterFunc(engCtx, func() { _ = conn.Close() })
+	return &managedConn{Conn: conn, engineLifetime: engCtx, done: func() {
+		closeOnEngineStop()
+		if detach != nil {
+			detach()
+		}
+		stop()
+		cancel()
+	}}, nil
 }
 
 // dnsConfig translates validated DNS policy into frontend transports and fallback behavior.
@@ -159,7 +250,7 @@ func (d *Daemon) dnsConfig(cfg model.DNS, routes *model.Config) dnsfront.Config 
 		c.Fallback = cfg.Fallback
 	}
 	if cfg.Route == "connection" {
-		c.DialContext = d.dnsDial(cfg.Connection, dnsOutboundPrefix(routes, cfg.Connection)+cfg.Connection)
+		c.DialContext = d.dnsDial(cfg.Connection, dnsOutboundPrefix(routes, cfg.Connection)+cfg.Connection, dnsVPNDialer(routes, cfg))
 		c.Route = "connection:" + cfg.Connection
 		c.DirectFallback = cfg.Failure == "direct"
 	}
@@ -190,7 +281,7 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	c := d.dnsConfig(cfg.DNS, routes)
 	if cfg.DNS.Route == "connection" {
 		id := cfg.DNS.Connection
-		c.DialContext = d.scopedDNSDial(dnsOutboundPrefix(routes, id)+id, func(context.Context) engine.Generation { return gen })
+		c.DialContext = d.scopedDNSDial(dnsOutboundPrefix(routes, id)+id, func(context.Context) engine.Generation { return gen }, dnsVPNDialer(routes, cfg.DNS))
 	}
 	route := ""
 	c.OnRoute = func(r string) { route = r }

@@ -200,6 +200,9 @@ func (s *Server) yamlImport(w http.ResponseWriter, r *http.Request) {
 		raw = []byte(req.YAML)
 	}
 	c, err := parseYAMLBackup(raw)
+	if err == nil {
+		err = s.validateDNSRouterVPN(c)
+	}
 	if err != nil {
 		writeError(w, 400, err.Error())
 		return

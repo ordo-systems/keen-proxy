@@ -15,6 +15,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domaincache"
+	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -336,8 +337,10 @@ const (
 	domainObservedWindow = 10 * time.Minute
 )
 
-// domainQueryContext cancels one query when its configuration generation is replaced.
-func (d *Daemon) domainQueryContext(ctx context.Context, g *domainGeneration) (context.Context, context.CancelFunc) {
+// domainQueryContext cancels obsolete queries and pins every dial to the
+// admitted engine even if cancellation has not propagated yet.
+func domainQueryContext(ctx context.Context, g *domainGeneration, core engine.Generation) (context.Context, context.CancelFunc) {
+	ctx = context.WithValue(ctx, dnsQueryGenerationKey{}, core)
 	if g == nil {
 		return ctx, func() {}
 	}
@@ -429,12 +432,18 @@ func (d *Daemon) commitScheduledDomain(g *domainGeneration, res domaincache.Rese
 	}
 }
 
-// domainState reads the applied configuration and its generation under the
-// Apply lock, so a resolver is never paired with a different refresh lifetime.
-func (d *Daemon) domainState() (*model.Config, *domainGeneration) {
+// domainState pairs the applied DNS policy, refresh lifetime and running core
+// under the Apply lock. An unready core must not carry a connection-route query.
+func (d *Daemon) domainState() (*model.Config, *domainGeneration, engine.Generation) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.live.Load(), d.domainGeneration.Load()
+	cfg := d.live.Load()
+	var core engine.Generation
+	if cfg != nil && cfg.DNS.Route == "connection" && cfg == d.cfg &&
+		d.startupBlocked == nil && d.rollbackPending == nil && !d.dependenciesPending {
+		core = d.eng.Generation()
+	}
+	return cfg, d.domainGeneration.Load(), core
 }
 
 // RefreshDomains resolves up to maxDomainsPerRefresh names with bounded
@@ -444,11 +453,11 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 	if len(names) == 0 || len(names) > maxDomainsPerRefresh {
 		return DomainStatus{}, fmt.Errorf("between 1 and %d domains required", maxDomainsPerRefresh)
 	}
-	cfg, g := d.domainState()
+	cfg, g, core := d.domainState()
 	if cfg == nil {
 		return DomainStatus{}, fmt.Errorf("daemon is not running")
 	}
-	ctx, cancel := d.domainQueryContext(ctx, g)
+	ctx, cancel := domainQueryContext(ctx, g, core)
 	defer cancel()
 	matcher := compile.NewDomainMatcher(cfg)
 	clean := make([]string, 0, len(names))
@@ -524,6 +533,7 @@ func (d *Daemon) runDomains(ctx context.Context) {
 	var wg sync.WaitGroup
 	var resolver *dnsfront.Server
 	var generation *domainGeneration
+	var resolverCore engine.Generation
 	defer func() {
 		wg.Wait()
 		if resolver != nil {
@@ -573,7 +583,7 @@ func (d *Daemon) runDomains(ctx context.Context) {
 		}
 
 		now := time.Now()
-		cfg, gen := d.domainState()
+		cfg, gen, core := d.domainState()
 		free := cap(d.domainSlots) - len(d.domainSlots)
 		var deadlines domaincache.Deadlines
 		var view domainView
@@ -585,14 +595,16 @@ func (d *Daemon) runDomains(ctx context.Context) {
 			retryAt = time.Time{}
 			nextFlush = now.Add(domainFlushInterval)
 		} else {
-			if resolver == nil || gen != generation {
+			// A runtime restart can replace the core without changing the
+			// configuration. Do not share a warm DoH pool across that boundary.
+			if resolver == nil || gen != generation || core != resolverCore {
 				if resolver != nil {
 					resolver.CloseIdle()
 				}
 				dnsCfg := d.dnsConfig(cfg.DNS, cfg)
 				dnsCfg.Timeout = 3 * time.Second
 				resolver = dnsfront.New(dnsCfg)
-				generation = gen
+				generation, resolverCore = gen, core
 				nextReclaim = time.Time{}
 				openingAt, openingUntil = time.Time{}, time.Time{}
 			}
@@ -745,7 +757,7 @@ func (d *Daemon) runDomains(ctx context.Context) {
 			if res.TakesSlot() {
 				lastAdmit = now
 			}
-			qctx, cancel := d.domainQueryContext(ctx, gen)
+			qctx, cancel := domainQueryContext(ctx, gen, core)
 			inflight[name] = domainRefreshRetry(existing[name])
 			if inflight[name] {
 				retriesInFlight++

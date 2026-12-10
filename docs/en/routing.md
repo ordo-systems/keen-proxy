@@ -90,7 +90,11 @@ On a network configured for sign-in without a token, KeenProxy can check and app
 
 Routing DNS through a connection requires DoH or DoT upstreams. For a provider feed, select the [subscription](user-guide.md#subscriptions) rather than an individual server; the selected tunnel can change as the subscription switches servers.
 
-KeenProxy accepts raw sing-box profiles for DNS only when their type is supported as a tunnel. For example, a named `direct` outbound (including a router-interface profile), `selector`, or `shadowtls` is not eligible, and neither is a tunnel with one of these profiles anywhere in its fallback chain. If an edit makes the selected DNS tunnel ineligible, change the DNS route or remove the incompatible fallback before applying. The built-in **Direct** fallback is separate: validation rejects it in strict mode and allows it only when the failure policy permits direct DNS.
+An existing **VPN on the router** profile is eligible when KeenProxy can verify a native WireGuard interface with an IPv4 default route through it. The route can be in a policy table, but the router must be able to reach the resolver with the DNS socket bound to that interface. Interfaces configured as LAN or WAN, server-only WireGuard links without an outbound default route, and other or unverified devices are not selectable. **Check** uses the same binding as live DNS; apply changes to the connection profile before checking it. A named DoH or DoT server still uses its bootstrap IP and verifies TLS against the configured hostname.
+
+Arbitrary `direct`, `selector`, and `shadowtls` outbounds remain ineligible, including in fallback chains. If the selected VPN disappears or cannot reach the resolver, strict mode fails rather than retrying the resolver over WAN. Only the explicit DNS fallback setting permits a direct retry, which is reported as fallback. The built-in **Direct** member of a connection chain does not override this DNS policy.
+
+When you apply settings, each enabled router VPN in the DNS fallback chain must be verifiable. Disabled members are skipped. A previously saved configuration can start before its tunnel comes up; strict DNS still fails until an eligible tunnel can reach the resolver. Loopback and link-local resolver addresses are not supported over a router VPN.
 
 Switching to DNS through a connection starts in strict mode and selects a compatible tunnel if one is available. If the selection stays empty, remove a **Direct** fallback from a tunnel or explicitly allow direct DNS before selecting a tunnel that needs it.
 

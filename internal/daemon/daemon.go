@@ -373,6 +373,9 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		d.scopeMayExist = d.opt.Firewall.HasOpenWrtScope(ctx)
 	}
 	blocked := d.openWrtScopePreflight(ctx, cfg)
+	if blocked == nil {
+		blocked = atConfigStage(validateSavedDNSRouterVPN(cfg), "validate saved DNS interface")
+	}
 	tproxyEnrolled := false
 	if blocked == nil {
 		var autoloadErr error
@@ -516,6 +519,9 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 	m := lists.New(blocks)
 	cfg := d.dnsConfig(d.cfg.DNS, d.cfg)
 	cfg.Admission = &d.dnsAdmission
+	if d.cfg.DNS.Route == "connection" {
+		cfg.SnapshotQuery = d.snapshotDNSQuery
+	}
 	cfg.IPv4Only = len(d.cfg.LAN.AdditionalInterfaces) != 0
 	cfg.Observe = d.observeDomainReply
 	cfg.StripECH = compile.NewDomainMatcher(d.cfg).Match

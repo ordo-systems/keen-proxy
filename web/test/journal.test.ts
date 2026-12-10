@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendJournalPage, clientIP, groupRoutes, lowerJournalText, matchesJournalText } from '../src/journal.ts'
+import { appendJournalPage, clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText } from '../src/journal.ts'
 import type { JournalEntry } from '../src/types.ts'
 const entry = (
   id: number,
@@ -124,4 +124,21 @@ test('destinations are part of identity and a single route has count one', () =>
     ]).length,
     2,
   )
+})
+
+test('journal tab query accepts only known journals', () => {
+  for (const [tab, want] of [
+    ['routes', 'routes'],
+    ['audit', 'audit'],
+    ['system', 'system'],
+    ['../config', 'routes'],
+    ['audit/../../config', 'routes'],
+    ['AUDIT', 'routes'],
+    ['', 'routes'],
+    [undefined, 'routes'],
+    [null, 'routes'],
+    [['audit'], 'routes'],
+  ] as const) {
+    assert.equal(journalKindFromQuery(tab), want, String(tab))
+  }
 })

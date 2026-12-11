@@ -9,6 +9,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/fakeip"
+	"github.com/ordo-systems/keen-proxy/internal/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
 
@@ -62,6 +63,12 @@ func configFailureReason(err error) string {
 		return compile.ErrOpenWrtScopeTopology.Error()
 	case errors.Is(err, compile.ErrSubscriptionProfile):
 		return compile.ErrSubscriptionProfile.Error()
+	case errors.Is(err, geoip.ErrTooManyNetworks):
+		return geoip.ErrTooManyNetworks.Error()
+	case errors.Is(err, geoip.ErrDatabaseTooLarge):
+		return geoip.ErrDatabaseTooLarge.Error()
+	case errors.Is(err, geoip.ErrInvalidTree):
+		return geoip.ErrInvalidTree.Error()
 	case compile.RejectedSavedConnection(err) != nil:
 		return compile.RejectedSavedConnection(err).Error()
 	case errors.As(err, &staged):

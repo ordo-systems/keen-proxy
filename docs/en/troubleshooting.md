@@ -93,6 +93,22 @@ To correct the settings in the panel:
 4. Turn the connections you switched off back on.
 5. Choose **Apply** once. If KeenProxy started in `management-only` mode, interception stays inactive until this Apply succeeds.
 
+## A stored IP database fails search-tree validation { #rejected-ip-database }
+
+KeenProxy validates every enabled MMDB search tree before using it to build country or category rule sets. If an already stored database on disk fails validation (`IP database search tree holds more networks than its node count allows`, `IP database exceeds the supported network or prefix count`, or `IP database search tree is invalid`) and active routing rules depend on it:
+
+- KeenProxy starts in `management-only` mode without activating interception with incomplete rules.
+- The panel stays accessible, **Diagnostics** and **Rules → Country databases** show which database failed validation, and automatic IP database updates keep running whenever an enabled database failed validation at startup.
+- For a downloadable database configured with **Download through** set to **Direct**, automatic updates replace the invalid file without waiting for the normal check interval as soon as the source serves a valid MMDB, then activate the saved configuration automatically once no other startup blocker remains. KeenProxy never silently falls back from a configured proxy download route to direct downloads.
+
+To recover manually:
+
+1. Open **Rules → Country databases** and identify the enabled database reporting the validation error.
+2. For a remote database whose source already serves a valid MMDB over **Direct**, run **Update** (or wait for the automatic retry).
+3. If you must change **Download through** (for example, because the configured proxy connection is stopped while interception is inactive) or change the database URL, **Apply** will reject the draft while the invalid enabled database is still on disk. Instead, temporarily disable the affected database, update **Download through** or the URL, and choose **Apply** (if you are disabling the last enabled category database, you must also disable active category selectors before that intermediate **Apply**; similarly disable dependent country selectors if you do not want interception active without a country database). Then run **Update** for that database, re-enable the database and any disabled selectors, and choose **Apply** again.
+4. For a local MMDB file, replace the file on the router with a valid MMDB, then run **Update** for that database or choose **Apply** in the panel.
+5. Alternatively, disable or remove the affected database (and disable active category selectors if removing or disabling the last enabled category database) and choose **Apply** to activate interception without it.
+
 ## Why does the watchdog restore interception rules?
 
 Older Keenetic Entware builds (such as `iptables 1.4.21-6`) can accept `-w` in `iptables` but reject it in `iptables-restore`. KeenProxy retries once without `-w` only for the known glibc (`invalid option -- 'w'`) or musl (`unrecognized option: w`) diagnostic. It keeps `--noflush` to preserve unrelated firewall rules. Other restore errors are reported as-is. This does not bypass missing Netfilter or TPROXY support.

@@ -213,7 +213,11 @@ func (s *Store) Update(ctx context.Context, id string, src Source, opt UpdateOpt
 	prior := st
 	var staged bool
 	if attemptErr == nil {
-		staged, attemptErr = s.update(ctx, client, tmp, src, &st, valid(s.Path(id)))
+		var have bool
+		have, attemptErr = validTree(ctx, s.Path(id))
+		if attemptErr == nil {
+			staged, attemptErr = s.update(ctx, client, tmp, src, &st, have)
+		}
 	}
 	if staged {
 		defer os.Remove(tmp)
@@ -369,7 +373,14 @@ func (s *Store) receive(ctx context.Context, body io.Reader, digest, path string
 		return fmt.Errorf("file is not MMDB: %w", err)
 	}
 	defer db.Close()
-	if !db.hasCountries() {
+	if err := db.CheckTree(ctx); err != nil {
+		return err
+	}
+	ok, err := db.hasCountries(ctx)
+	if err != nil {
+		return err
+	}
+	if !ok {
 		return errors.New("database has no country.iso_code field")
 	}
 	return nil
@@ -460,6 +471,27 @@ func valid(path string) bool {
 	}
 	db.Close()
 	return true
+}
+
+// validTree reports whether path holds a readable MMDB whose search tree passes
+// CheckTree. Context cancellation is returned as an error instead of treating
+// the file as missing.
+func validTree(ctx context.Context, path string) (bool, error) {
+	if ctx.Err() != nil {
+		return false, context.Cause(ctx)
+	}
+	db, err := Open(path)
+	if err != nil {
+		return false, nil
+	}
+	defer db.Close()
+	if err := db.CheckTree(ctx); err != nil {
+		if ctx.Err() != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	return true, nil
 }
 
 // Prune removes managed files of databases that are no longer configured.

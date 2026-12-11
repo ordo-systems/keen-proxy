@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -90,13 +91,18 @@ type GeoLookupResult struct {
 
 // geoState is owned by Daemon and protected by d.mu.
 type geoState struct {
-	set      *geoip.Set        // enabled country databases that opened, in priority order
-	cats     *geoip.Set        // enabled category databases that opened
-	errs     map[string]string // database ID to load error of the latest reload
-	sets     map[string][]byte // country code to geoip-<code>.json for the current set
-	catSets  map[string][]byte // category label to geocat-<label>.json for the current cats
-	conns    map[string]string // connection ID to server country code
-	resolved map[string]string // cached server hostname to IP mapping
+	set                *geoip.Set        // enabled country databases that opened, in priority order
+	cats               *geoip.Set        // enabled category databases that opened
+	errs               map[string]string // database ID to load error of the latest reload
+	invalid            map[string]bool   // enabled databases whose search tree failed CheckTree
+	countryErr         error             // first tree validation error among enabled country databases
+	categoryErr        error             // first tree validation error among enabled category databases
+	activationFailures int               // consecutive failed recovery activations after DBs became valid
+	activationNext     time.Time         // earliest time for automatic recovery activation retry
+	sets               map[string][]byte // country code to geoip-<code>.json for the current set
+	catSets            map[string][]byte // category label to geocat-<label>.json for the current cats
+	conns              map[string]string // connection ID to server country code
+	resolved           map[string]string // cached server hostname to IP mapping
 }
 
 // geoSource returns the download source of a database, or nil for local files.
@@ -115,6 +121,9 @@ func geoOpenError(db model.GeoIPDatabase, err error) string {
 	if geoSource(db) != nil && errors.Is(err, fs.ErrNotExist) {
 		return "database not downloaded yet"
 	}
+	if errors.Is(err, geoip.ErrInvalidTree) {
+		return "database failed validation: " + err.Error()
+	}
 	return "database failed to open: " + err.Error()
 }
 
@@ -126,10 +135,14 @@ func (d *Daemon) geoFile(db model.GeoIPDatabase) string {
 }
 
 // reloadGeoLocked opens the enabled databases while d.mu is held. Databases
-// that fail to open are skipped; with none open, country rules match nothing.
+// that fail to open are skipped; databases whose search tree fails validation
+// are rejected and recorded so rule compilation does not activate incomplete
+// country or category sets.
 func (d *Daemon) reloadGeoLocked(cfg *model.Config) {
 	var members, cats []geoip.Member
 	errs := map[string]string{}
+	invalid := map[string]bool{}
+	var countryErr, categoryErr error
 	for _, db := range cfg.GeoIP.Databases {
 		if !db.Enabled {
 			continue
@@ -137,6 +150,21 @@ func (d *Daemon) reloadGeoLocked(cfg *model.Config) {
 		g, err := geoip.Open(d.geoFile(db))
 		if err != nil {
 			errs[db.ID] = geoOpenError(db, err)
+			continue
+		}
+		if err := g.CheckTree(context.Background()); err != nil {
+			g.Close()
+			errs[db.ID] = geoOpenError(db, err)
+			if errors.Is(err, geoip.ErrInvalidTree) {
+				invalid[db.ID] = true
+				if db.IsCategory() {
+					if categoryErr == nil {
+						categoryErr = err
+					}
+				} else if countryErr == nil {
+					countryErr = err
+				}
+			}
 			continue
 		}
 		if db.IsCategory() {
@@ -150,11 +178,15 @@ func (d *Daemon) reloadGeoLocked(cfg *model.Config) {
 	d.geo.cats.Close()
 	d.geo.set, d.geo.errs, d.geo.sets = geoip.NewSet(members...), errs, nil
 	d.geo.cats, d.geo.catSets = geoip.NewSet(cats...), nil
+	d.geo.invalid, d.geo.countryErr, d.geo.categoryErr = invalid, countryErr, categoryErr
 }
 
 // writeCountrySetsLocked writes configured geoip-<code>.json files under d.mu.
 // Prefixes are cached per database set to avoid repeated full scans.
 func (d *Daemon) writeCountrySetsLocked(codes []string) error {
+	if len(codes) > 0 && d.geo.countryErr != nil {
+		return d.geo.countryErr
+	}
 	if d.geo.sets == nil {
 		d.geo.sets = map[string][]byte{}
 	}
@@ -185,6 +217,9 @@ func (d *Daemon) writeCountrySetsLocked(codes []string) error {
 // writeCategorySetsLocked writes configured geocat-<label>.json files under d.mu,
 // merging all enabled category databases.
 func (d *Daemon) writeCategorySetsLocked(labels []string) error {
+	if len(labels) > 0 && d.geo.categoryErr != nil {
+		return d.geo.categoryErr
+	}
 	if d.geo.catSets == nil {
 		d.geo.catSets = map[string][]byte{}
 	}
@@ -210,6 +245,40 @@ func (d *Daemon) writeCategorySetsLocked(labels []string) error {
 		}
 	}
 	return nil
+}
+
+func (d *Daemon) geoNow() time.Time {
+	if d.geoStore != nil && d.geoStore.Now != nil {
+		return d.geoStore.Now()
+	}
+	return time.Now()
+}
+
+// geoRecoveryReadyLocked reports whether every GeoIP database kind required by
+// active groups in cfg has passed tree validation.
+func (d *Daemon) geoRecoveryReadyLocked(cfg *model.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	var needCountries, needCategories bool
+	for _, g := range cfg.Groups {
+		if g.Disabled || !g.IsGeo() {
+			continue
+		}
+		if !needCountries {
+			for range g.ActiveCountries() {
+				needCountries = true
+				break
+			}
+		}
+		if !needCategories {
+			for range g.ActiveCategories() {
+				needCategories = true
+				break
+			}
+		}
+	}
+	return (!needCountries || d.geo.countryErr == nil) && (!needCategories || d.geo.categoryErr == nil)
 }
 
 // wakeGeo asks the updater to check databases now, for example after Apply.
@@ -262,6 +331,7 @@ func (d *Daemon) updateGeo(ctx context.Context, id string, manual bool) error {
 	}
 	d.geoUpdate = a
 	cfg := d.cfg
+	invalid := maps.Clone(d.geo.invalid)
 	var stopRun func() bool
 	if d.runCtx != nil {
 		stopRun = context.AfterFunc(d.runCtx, func() { cancel(context.Canceled) })
@@ -326,8 +396,17 @@ func (d *Daemon) updateGeo(ctx context.Context, id string, manual bool) error {
 			reload = reload || manual && db.Enabled
 			continue
 		}
-		if id == "" && !db.Enabled || !manual && !d.geoStore.Due(db.ID, src) {
+		if id == "" && !db.Enabled {
 			continue
+		}
+		if !manual {
+			if invalid[db.ID] {
+				if st := d.geoStore.State(db.ID); st.Failures > 0 && d.geoNow().Before(st.Next(geoip.Interval(src))) {
+					continue
+				}
+			} else if !d.geoStore.Due(db.ID, src) {
+				continue
+			}
 		}
 		d.log.Info("checking IP database", "id", db.ID)
 		changed, err := d.geoStore.Update(ctx, db.ID, src, opt)
@@ -356,14 +435,38 @@ func (d *Daemon) updateGeo(ctx context.Context, id string, manual bool) error {
 	d.mu.Lock()
 	// Check enablement in the current configuration: Apply may have enabled a
 	// database while its download was running.
-	if !d.closed && (d.runCtx == nil || d.runCtx.Err() == nil) &&
-		d.cfg != nil && (reload || geoEnabled(d.cfg, installed)) {
-		d.reloadGeoLocked(d.cfg)
-		if out, err := d.compileLocked(d.plan.ProtectedPrefixes); err != nil {
-			errs = append(errs, fmt.Errorf("routing rule sets: %w", err))
-			d.log.Error("IP rule sets after database update", "err", err)
-		} else {
-			d.log.Info("IP rule sets updated", "countries", out.Countries)
+	if !d.closed && (d.runCtx == nil || d.runCtx.Err() == nil) && d.cfg != nil {
+		reloaded := reload || geoEnabled(d.cfg, installed)
+		if reloaded {
+			d.reloadGeoLocked(d.cfg)
+			d.geo.activationFailures = 0
+			d.geo.activationNext = time.Time{}
+		}
+		if d.startupBlocked != nil {
+			if d.startupGeoRecovery && !d.saveDurabilityUncertain && !d.recoveryConfigStale &&
+				d.geoRecoveryReadyLocked(d.cfg) {
+				now := d.geoNow()
+				if manual || d.geo.activationNext.IsZero() || !now.Before(d.geo.activationNext) {
+					if err := d.applyConfigLocked(ctx, d.cfg, false); err != nil {
+						d.geo.activationFailures++
+						d.geo.activationNext = now.Add(geoip.Backoff(d.geo.activationFailures))
+						d.log.Error("activate saved configuration after IP database recovery", "reason", configFailureReason(err), "failures", d.geo.activationFailures)
+						if manual {
+							errs = append(errs, fmt.Errorf("activate saved configuration: %w", err))
+						}
+					} else {
+						d.geo.activationFailures = 0
+						d.geo.activationNext = time.Time{}
+					}
+				}
+			}
+		} else if reloaded {
+			if out, err := d.compileLocked(d.plan.ProtectedPrefixes); err != nil {
+				errs = append(errs, fmt.Errorf("routing rule sets: %w", err))
+				d.log.Error("IP rule sets after database update", "err", err)
+			} else {
+				d.log.Info("IP rule sets updated", "countries", out.Countries)
+			}
 		}
 	}
 	d.mu.Unlock()

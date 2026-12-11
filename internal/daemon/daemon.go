@@ -97,6 +97,7 @@ type Daemon struct {
 	startupBlocked             chan struct{}
 	startupScopeCleanupPending bool // delay initial readiness until residual scope rules are gone
 	startupNativeSRSRecovery   bool // the saved plan needs missing or damaged native SRS bytes
+	startupGeoRecovery         bool // the saved plan needs an invalid IP database replaced or disabled
 
 	mu     sync.Mutex // serializes apply and protects runtime state below, except atomic live
 	runCtx context.Context
@@ -296,7 +297,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		defer close(watchDone)
 		d.runWatchdog(ctx)
 	}()
+	runGeoDuringBlocked := false
 	if activated != nil {
+		d.mu.Lock()
+		runGeoDuringBlocked = d.startupGeoRecovery || len(d.geo.invalid) > 0
+		d.mu.Unlock()
+		if runGeoDuringBlocked {
+			go d.runGeoUpdates(ctx)
+		}
 		// The API can activate interception by applying a configuration while Run waits.
 		select {
 		case <-activated:
@@ -304,7 +312,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 		}
 	}
 	if ctx.Err() == nil {
-		go d.runGeoUpdates(ctx)
+		if !runGeoDuringBlocked {
+			go d.runGeoUpdates(ctx)
+		}
 		go d.runFailover(ctx)
 		go d.runSubscriptions(ctx)
 		go d.runDomains(ctx)
@@ -441,12 +451,16 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 				!errors.Is(err, compile.ErrOpenWrtScopeTopology) &&
 				!errors.Is(err, compile.ErrSubscriptionProfile) &&
 				!errors.Is(err, compile.ErrFakeIPPoolConflict) && !errors.Is(err, engine.ErrFakeIPStore) &&
+				!errors.Is(err, geoip.ErrInvalidTree) &&
 				compile.RejectedSavedConnection(err) == nil &&
 				!isScopedBindConflict(err, cfg.OpenWrtScope) &&
 				!(cfg.OpenWrtScope != nil && errors.Is(err, errInstallInterception)) &&
 				(!tproxyEnrolled || (!d.planPending && !errors.Is(err, errPolicyRouteAcquisition))) {
 				d.startupTopology = nil
 				return nil, err
+			}
+			if errors.Is(err, geoip.ErrInvalidTree) {
+				d.startupGeoRecovery = true
 			}
 			blocked = err
 		}

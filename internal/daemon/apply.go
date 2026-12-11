@@ -272,6 +272,9 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	if activation != nil {
 		d.startupBlocked = nil
 		d.startupNativeSRSRecovery = false
+		d.startupGeoRecovery = false
+		d.geo.activationFailures = 0
+		d.geo.activationNext = time.Time{}
 		close(activation)
 	}
 	geoChanged := geoDownloadChanged(prev, cfg)
@@ -394,7 +397,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		// Publishing can change the old plan's dependencies before iptables.
 		d.planPending = false
 		d.resetDomainGeneration()
-		if prev != nil && (d.rollbackPending != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
+		if prev != nil && (d.startupBlocked != nil || d.rollbackPending != nil || d.geo.countryErr != nil || d.geo.categoryErr != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
 			d.reloadGeoLocked(cfg)
 		}
 		d.cfg = cfg

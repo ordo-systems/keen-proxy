@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
@@ -322,14 +323,18 @@ func TestSubscriptionEgressRouteAndSocketGuard(t *testing.T) {
 	}
 }
 
-func TestSubscriptionEgressWriteToRechecksRouteEveryCall(t *testing.T) {
+func TestSubscriptionEgressWriteToCachesWithinTTLAndRechecksAfterExpiry(t *testing.T) {
 	dstIP := netip.MustParseAddr("8.8.8.8")
+	otherIP := netip.MustParseAddr("1.1.1.1")
 	dst := M.SocksaddrFrom(dstIP, 443)
+	other := M.SocksaddrFrom(otherIP, 443)
 	base := new(recordingPublicSockets)
 	allowed := true
+	checks := 0
 	guard := &publicSocketDialer{
 		base: base,
 		egressDevice: func(_ context.Context, ip netip.Addr) (string, error) {
+			checks++
 			if allowed && ip.Unmap() == dstIP {
 				return "wan0", nil
 			}
@@ -342,17 +347,40 @@ func TestSubscriptionEgressWriteToRechecksRouteEveryCall(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListenPacket: %v", err)
 	}
+	now := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	pkt.(*publicPacketConn).now = func() time.Time { return now }
+
+	// ListenPacket performed 1 lookup; first WriteTo caches dstIP for packetEgressVerifyTTL.
+	checks = 0
 	if _, err := pkt.WriteTo([]byte("first"), dst); err != nil {
 		t.Fatalf("first WriteTo: %v", err)
 	}
-
-	// Simulate a route or interface address change denying the exact same IP.
-	allowed = false
-	if _, err := pkt.WriteTo([]byte("second"), dst); !errors.Is(err, errSubscriptionDestination) {
-		t.Fatalf("second WriteTo after route denial: got %v, want errSubscriptionDestination", err)
+	if _, err := pkt.WriteTo([]byte("second-cached"), dst); err != nil {
+		t.Fatalf("second WriteTo within TTL: %v", err)
 	}
-	if !slices.Equal(base.packet.writes, []netip.AddrPort{dst.AddrPort()}) {
-		t.Fatalf("socket writes = %v, want only the first write", base.packet.writes)
+	if checks != 1 {
+		t.Fatalf("egressDevice calls within TTL = %d, want 1", checks)
+	}
+
+	// A different destination is never served from dstIP's cache.
+	if _, err := pkt.WriteTo([]byte("other"), other); !errors.Is(err, errSubscriptionDestination) {
+		t.Fatalf("WriteTo different denied IP: got %v, want errSubscriptionDestination", err)
+	}
+	if checks != 2 {
+		t.Fatalf("egressDevice calls after different IP = %d, want 2", checks)
+	}
+
+	// Once TTL expires, a route change denying dstIP is caught immediately.
+	allowed = false
+	now = now.Add(packetEgressVerifyTTL)
+	if _, err := pkt.WriteTo([]byte("after-ttl"), dst); !errors.Is(err, errSubscriptionDestination) {
+		t.Fatalf("WriteTo after TTL expiry and route denial: got %v, want errSubscriptionDestination", err)
+	}
+	if checks != 3 {
+		t.Fatalf("egressDevice calls after TTL expiry = %d, want 3", checks)
+	}
+	if !slices.Equal(base.packet.writes, []netip.AddrPort{dst.AddrPort(), dst.AddrPort()}) {
+		t.Fatalf("socket writes = %v, want only the two admitted writes", base.packet.writes)
 	}
 }
 

@@ -441,7 +441,7 @@ exit 1
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(args) != "--version v0.4.0 --expect-current v0.3.0 --expect-variant lite\n" {
+	if string(args) != "--version v0.4.0 --expect-current v0.3.0 --expect-variant lite --no-pkg-install\n" {
 		t.Fatalf("installer arguments = %q", args)
 	}
 	if _, err := os.Stat(filepath.Join(root, "var/lib/keenproxy/updates/job")); !os.IsNotExist(err) {

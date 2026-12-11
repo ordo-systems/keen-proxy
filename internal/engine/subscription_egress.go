@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync"
 	"syscall"
 	"time"
 
@@ -22,7 +23,10 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/publicip"
 )
 
-const subscriptionEgressType = "subscription-egress"
+const (
+	subscriptionEgressType = "subscription-egress"
+	packetEgressVerifyTTL  = 2 * time.Second
+)
 
 var errSubscriptionDestination = errors.New("subscription proxy destination is not public")
 
@@ -221,6 +225,18 @@ type publicPacketConn struct {
 	net.PacketConn
 	device       string
 	egressDevice func(context.Context, netip.Addr) (string, error)
+	now          func() time.Time
+
+	mu        sync.Mutex
+	cachedIP  netip.Addr
+	expiresAt time.Time
+}
+
+func (c *publicPacketConn) currentTime() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func (c *publicPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -253,6 +269,14 @@ func (c *publicPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (c *publicPacketConn) checkDestinationEgress(ip netip.Addr) error {
+	now := c.currentTime()
+	c.mu.Lock()
+	if c.cachedIP == ip && now.Before(c.expiresAt) {
+		c.mu.Unlock()
+		return nil
+	}
+	c.mu.Unlock()
+
 	check := c.egressDevice
 	if check == nil {
 		check = defaultSubscriptionEgressDevice
@@ -261,7 +285,18 @@ func (c *publicPacketConn) checkDestinationEgress(ip netip.Addr) error {
 	defer cancel()
 	device, err := check(ctx, ip)
 	if err != nil || device == "" || (c.device != "" && device != c.device) {
+		c.mu.Lock()
+		if c.cachedIP == ip {
+			c.cachedIP = netip.Addr{}
+			c.expiresAt = time.Time{}
+		}
+		c.mu.Unlock()
 		return errSubscriptionDestination
 	}
+
+	c.mu.Lock()
+	c.cachedIP = ip
+	c.expiresAt = now.Add(packetEgressVerifyTTL)
+	c.mu.Unlock()
 	return nil
 }

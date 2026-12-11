@@ -262,8 +262,36 @@ func (d *Daemon) resolveProbeHost(ctx context.Context, host string) (netip.Addr,
 	return ips[0], nil
 }
 
+func probeHostKey(host string) string {
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+func (d *Daemon) cacheProbeAddr(host string, addr netip.Addr) {
+	if !addr.IsValid() {
+		return
+	}
+	key := probeHostKey(host)
+	d.mu.Lock()
+	if d.probeAddrs == nil {
+		d.probeAddrs = map[string]netip.Addr{}
+	}
+	d.probeAddrs[key] = addr
+	d.mu.Unlock()
+}
+
+func (d *Daemon) cachedProbeAddr(host string) (netip.Addr, bool) {
+	key := probeHostKey(host)
+	d.mu.Lock()
+	addr, ok := d.probeAddrs[key]
+	d.mu.Unlock()
+	return addr, ok && addr.IsValid()
+}
+
 // resolveProbeTarget parses rawURL and resolves a named host once through the
-// configured protected DNS path.
+// configured protected DNS path. If resolution fails after an earlier success
+// for the same host, it reuses the last resolved address so a failover chain
+// carrying the router's own DNS can still detect a dead active member and
+// switch to a healthy backup instead of deadlocking in unknown state.
 func (d *Daemon) resolveProbeTarget(ctx context.Context, rawURL string) (probeTarget, error) {
 	u, port, err := model.ParseProbeURL(rawURL)
 	if err != nil {
@@ -273,6 +301,17 @@ func (d *Daemon) resolveProbeTarget(ctx context.Context, rawURL string) (probeTa
 	addr, err := netip.ParseAddr(host)
 	if err != nil {
 		addr, err = d.resolveProbeHost(ctx, host)
+		if err != nil {
+			var dnsErr *probeDNSError
+			if errors.As(err, &dnsErr) {
+				if cached, ok := d.cachedProbeAddr(host); ok {
+					addr = cached
+					err = nil
+				}
+			}
+		} else {
+			d.cacheProbeAddr(host, addr)
+		}
 		if err != nil {
 			return probeTarget{}, err
 		}

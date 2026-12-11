@@ -3,11 +3,16 @@ package api
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -165,5 +170,182 @@ func TestConfigValidationSubscriptionHysteria2Ports(t *testing.T) {
 				t.Fatalf("want %d, got %d: %s", want, w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+// Engine validation constructs raw sing-box objects, which can read local files.
+// A tokenless draft check must not do that or return the file content.
+func TestTokenlessValidationRefusesRawProfileFile(t *testing.T) {
+	const content = "local-file-content-marker"
+	path := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	withFile := model.Connection{ID: "raw", Type: model.ConnSingBox, Outbound: map[string]any{
+		"type": "trojan", "server": "192.0.2.1", "server_port": 443, "password": "p",
+		"tls": map[string]any{"enabled": true, "server_name": "example.com", "certificate_path": path},
+	}}
+	manual := model.Connection{ID: "manual", Type: model.ConnSingBox, Outbound: map[string]any{
+		"type": "trojan", "server": "192.0.2.1", "server_port": 443, "password": "p",
+		"tls": map[string]any{"enabled": true, "server_name": "example.com"},
+	}}
+	for _, tc := range []struct {
+		name       string
+		connection model.Connection
+		token      string
+		want       int
+	}{
+		{"tokenless file option", withFile, "", http.StatusForbidden},
+		{"tokenless allowlisted outbound", manual, "", http.StatusOK},
+		{"file option with token", withFile, "secret", http.StatusUnprocessableEntity},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, d := newServer()
+			d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+			draft := d.cfg.Clone()
+			draft.Connections = []model.Connection{tc.connection}
+			raw, err := json.Marshal(draft)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := do(t, s.Handler(), http.MethodPost, "/api/config/validate", string(raw), tc.token, lan)
+			if w.Code != tc.want || strings.Contains(w.Body.String(), content) {
+				t.Fatalf("validation: %d %s", w.Code, w.Body)
+			}
+			var refusal struct{ Code string }
+			if tc.want == http.StatusForbidden && (json.Unmarshal(w.Body.Bytes(), &refusal) != nil || refusal.Code != "panel_token_required") {
+				t.Fatalf("refusal does not carry the token requirement code: %s", w.Body)
+			}
+		})
+	}
+}
+
+func TestTokenlessApplyOmitsRawEngineErrors(t *testing.T) {
+	const marker = "synthetic-engine-secret-marker"
+	body := `{"api":{"listen":"0.0.0.0:8086","token_file":"/opt/etc/keenproxy/token","no_token_from":["192.168.7.0/24"]},"groups":[{"name":"g","target":"direct","entries":["example.com"]}]}`
+
+	engineErr := fmt.Errorf("%w: create sing-box: initialize outbound: parse file: %s", daemon.ErrEngineApply, marker)
+
+	t.Run("masks engine construction error without token", func(t *testing.T) {
+		s, d := newServer()
+		d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+		d.failErr = engineErr
+		w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "", lan)
+		if w.Code != http.StatusUnprocessableEntity {
+			t.Fatalf("tokenless Apply status %d, want %d: %s", w.Code, http.StatusUnprocessableEntity, w.Body)
+		}
+		if strings.Contains(w.Body.String(), marker) {
+			t.Fatalf("tokenless Apply leaked internal engine error marker: %s", w.Body)
+		}
+		var resp struct{ Error string }
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || resp.Error == "" {
+			t.Fatalf("tokenless Apply did not return a neutral error message: %s", w.Body)
+		}
+	})
+
+	t.Run("preserves safe status responses without token", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			err      error
+			wantCode int
+			wantBody string
+		}{
+			{"panel token required", daemon.ErrPanelAccess, http.StatusForbidden, "panel_token_required"},
+			{"stale config", daemon.ErrStaleConfig, http.StatusConflict, daemon.ErrStaleConfig.Error()},
+			{"daemon starting", daemon.ErrConfigStarting, http.StatusServiceUnavailable, daemon.ErrConfigStarting.Error()},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, d := newServer()
+				d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+				d.failErr = tc.err
+				w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "", lan)
+				if w.Code != tc.wantCode || !strings.Contains(w.Body.String(), tc.wantBody) {
+					t.Fatalf("tokenless Apply %s: %d %s", tc.name, w.Code, w.Body)
+				}
+			})
+		}
+	})
+
+	t.Run("shows validation and compile reasons without token", func(t *testing.T) {
+		cycle := &model.Config{Connections: []model.Connection{
+			{ID: "fi", Type: model.ConnLink, Link: "socks5://203.0.113.1:1080", Fallback: "nl"},
+			{ID: "nl", Type: model.ConnLink, Link: "socks5://203.0.113.2:1080", Fallback: "fi"},
+		}}
+		cycle.Defaults()
+		cycleErr := cycle.ValidateDraft()
+		if cycleErr == nil || !strings.Contains(cycleErr.Error(), "fallback cycle") {
+			t.Fatalf("fixture did not produce a fallback cycle error: %v", cycleErr)
+		}
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"draft validation", cycleErr},
+			{"wireguard compile", &compile.WireGuardError{Connection: "wg", Problems: []string{"peer.allowed_ips: invalid prefix"}}},
+			{"link query compile", &compile.LinkQueryError{Connection: "link"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, d := newServer()
+				d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+				d.failErr = tc.err
+				w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "", lan)
+				var resp struct{ Error string }
+				if w.Code != http.StatusUnprocessableEntity || json.Unmarshal(w.Body.Bytes(), &resp) != nil || resp.Error != tc.err.Error() {
+					t.Fatalf("tokenless Apply hid the reason %q: %d %s", tc.err, w.Code, w.Body)
+				}
+			})
+		}
+	})
+
+	t.Run("retains error details with token", func(t *testing.T) {
+		s, d := newServer()
+		d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+		d.failErr = engineErr
+		w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "secret", lan)
+		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), marker) {
+			t.Fatalf("authenticated Apply: %d %s", w.Code, w.Body)
+		}
+	})
+}
+
+func TestTokenlessEnableDisabledRawProfileRejected(t *testing.T) {
+	const content = "disabled-raw-profile-secret-marker"
+	path := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, d := newServer()
+	d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+	d.cfg.Connections = []model.Connection{{
+		ID:       "raw",
+		Name:     "Raw",
+		Type:     model.ConnSingBox,
+		Disabled: true,
+		Outbound: map[string]any{
+			"type": "trojan", "server": "192.0.2.1", "server_port": 443, "password": "p",
+			"tls": map[string]any{"enabled": true, "server_name": "example.com", "certificate_path": path},
+		},
+	}}
+	draft := d.cfg.Clone()
+	draft.Connections[0].Disabled = false
+	raw, err := json.Marshal(draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, req := range []struct{ method, path string }{
+		{http.MethodPost, "/api/config/validate"},
+		{http.MethodPut, "/api/config"},
+	} {
+		w := do(t, s.Handler(), req.method, req.path, string(raw), "", lan)
+		if w.Code != http.StatusForbidden || strings.Contains(w.Body.String(), content) {
+			t.Fatalf("%s %s enabling disabled raw profile without token: %d %s", req.method, req.path, w.Code, w.Body)
+		}
+		var refusal struct{ Code string }
+		if err := json.Unmarshal(w.Body.Bytes(), &refusal); err != nil || refusal.Code != "panel_token_required" {
+			t.Fatalf("%s %s missing panel_token_required: %s", req.method, req.path, w.Body)
+		}
+	}
+	if d.applied != nil || !d.cfg.Connections[0].Disabled {
+		t.Fatalf("saved configuration changed after refused enable: applied=%v disabled=%v", d.applied != nil, d.cfg.Connections[0].Disabled)
 	}
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NButton, NInput, NModal, NAlert, NSwitch, useDialog } from 'naive-ui'
 import { Plus, Pencil, Trash2, RefreshCw, ChevronRight, ChevronDown } from '@lucide/vue'
@@ -8,6 +8,8 @@ import { store } from '../store'
 import { domainName } from '../domain'
 import { useDomainRecordDetails } from '../domainAddresses'
 import { canonicalEntry, dropRemoved, entryIdentity, entryOff, groupDisabledEntryKeys, migrateFlag, setEntryEnabled } from '../activation'
+import { createTokenValidationGate } from '../connectionDraft'
+import PanelTokenModal from './PanelTokenModal.vue'
 
 // Edit group entries in the shared draft and display live or isolated preview DNS records.
 const props = defineProps<{ group: Group; status: DomainStatus | null; query: string; preview: boolean; refreshing: boolean }>()
@@ -20,6 +22,27 @@ const editing = ref<number | null>(null)
 const value = ref('')
 const error = ref('')
 const saving = ref(false)
+const tokenGate = createTokenValidationGate<void>()
+const tokenPromptOpen = ref(false)
+const tokenError = ref('')
+
+let dialogGeneration = 0
+function cancelTokenPrompt() {
+  tokenGate.cancel()
+  tokenPromptOpen.value = false
+  tokenError.value = ''
+}
+
+watch(show, (open) => {
+  if (!open) {
+    dialogGeneration++
+    cancelTokenPrompt()
+  }
+})
+onUnmounted(() => {
+  dialogGeneration++
+  cancelTokenPrompt()
+})
 const pageSize = 50
 const page = ref(0)
 const applying = computed(() => store.state.applying)
@@ -84,6 +107,8 @@ function date(v: string) { return !v || v.startsWith('0001') ? '—' : new Date(
 function toggle(s: string) { if (expanded.value.has(s)) expanded.value.delete(s); else expanded.value.add(s) }
 function open(index: number | null) {
   if (applying.value) return
+  dialogGeneration++
+  cancelTokenPrompt()
   editing.value = index
   value.value = index === null ? '' : props.group.entries[index]!
   error.value = ''
@@ -114,6 +139,7 @@ async function save() {
   const groupIndex = draft?.groups?.indexOf(group) ?? -1
   if (!draft || groupIndex < 0 || applying.value || saving.value) return
   const original = group.entries, originalFlags = group.disabled_entries
+  const attempt = dialogGeneration
   error.value = ''
   const lines = entryLines.value
   if (!lines.length || (editing.value !== null && lines.length !== 1)) { error.value = t('domains.oneOnly'); return }
@@ -142,21 +168,51 @@ async function save() {
     const flags = editing.value === null ? props.group.disabled_entries : migrateFlag(props.group.disabled_entries, previous, next[editing.value]!, entryIdentity)
     cfg.groups![groupIndex]!.entries = next
     cfg.groups![groupIndex]!.disabled_entries = flags
-    await store.validateDraftEdit(cfg)
-    if (applying.value || store.state.config !== draft || props.group !== group ||
-      draft.groups?.[groupIndex] !== group || group.entries !== original || group.disabled_entries !== originalFlags) return
-    group.entries = next
-    group.disabled_entries = flags
-    show.value = false
-    if (scoped.value || group.preset || group.disabled) return
-    const off = groupDisabledEntryKeys(group)
-    const domains = lines.flatMap(line => {
-      const canonical = canonicalEntry(line)
-      return canonical.type === 'domain_suffix' && !off.has(entryIdentity(canonical)) ? [canonical.value] : []
-    })
-    if (domains.length) emit('refresh', domains)
-  } catch (e) { error.value = (e as Error).message || t('domains.saveError') }
-  finally { saving.value = false }
+    const commit = async (oneShotToken?: string) => {
+      await store.validateDraftEdit(cfg, oneShotToken)
+      if (attempt !== dialogGeneration || !show.value || applying.value || store.state.config !== draft || props.group !== group ||
+        draft.groups?.[groupIndex] !== group || group.entries !== original || group.disabled_entries !== originalFlags) return
+      group.entries = next
+      group.disabled_entries = flags
+      show.value = false
+      if (scoped.value || group.preset || group.disabled) return
+      const off = groupDisabledEntryKeys(group)
+      const domains = lines.flatMap(line => {
+        const canonical = canonicalEntry(line)
+        return canonical.type === 'domain_suffix' && !off.has(entryIdentity(canonical)) ? [canonical.value] : []
+      })
+      if (domains.length) emit('refresh', domains)
+    }
+    const result = await tokenGate.run(commit)
+    if (attempt !== dialogGeneration || !show.value || result.status === 'stale') return
+    if (result.status === 'token_required') {
+      tokenError.value = ''
+      tokenPromptOpen.value = true
+    }
+  } catch (e) {
+    if (attempt === dialogGeneration && show.value) error.value = (e as Error).message || t('domains.saveError')
+  } finally { saving.value = false }
+}
+
+async function retryWithToken(credential: string) {
+  if (saving.value || applying.value) return
+  const attempt = dialogGeneration
+  saving.value = true
+  tokenError.value = ''
+  try {
+    const result = await tokenGate.retry(credential)
+    if (attempt !== dialogGeneration || !show.value || result.status === 'stale') return
+    if (result.status === 'token_required') {
+      tokenError.value = t('dialog.tokenRejected')
+      return
+    }
+    tokenPromptOpen.value = false
+  } catch (e) {
+    tokenPromptOpen.value = false
+    if (attempt === dialogGeneration && show.value) error.value = (e as Error).message || t('domains.saveError')
+  } finally {
+    saving.value = false
+  }
 }
 function remove(index: number) {
   if (applying.value) return
@@ -234,6 +290,16 @@ function remove(index: number) {
       <NAlert v-if="error" type="error" style="margin-top: 12px">{{ error }}</NAlert>
       <template #footer><div class="dialog-actions"><NButton @click="show = false">{{ t('common.cancel') }}</NButton><NButton type="primary" :loading="saving" :disabled="applying" @click="save">{{ t('common.save') }}</NButton></div></template>
     </NModal>
+    <PanelTokenModal
+      :show="tokenPromptOpen"
+      :busy="saving"
+      :error="tokenError"
+      :title="t('draftValidation.tokenTitle')"
+      :hint="t('draftValidation.tokenHint')"
+      :submit-label="t('dialog.tokenSubmit')"
+      @submit="retryWithToken"
+      @cancel="cancelTokenPrompt"
+    />
   </div>
 </template>
 

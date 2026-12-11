@@ -6,9 +6,10 @@ import { api } from '../api'
 import { store } from '../store'
 import type { Connection, LinkPreview, RouterInterface } from '../types'
 import { slugify, wireGuardToConf } from '../wgconf'
-import { connectionErrorKey, DRAFT_CHANGED, detourChoices, detourSourceError, editedConnection, hasDetourDependents, importConnections, manualConnection, parseEditedRawProfile, stageConnectionEdit } from '../connectionDraft'
+import { connectionErrorKey, createTokenValidationGate, DRAFT_CHANGED, detourChoices, detourSourceError, editedConnection, hasDetourDependents, importConnections, manualConnection, parseEditedRawProfile, stageConnectionEdit } from '../connectionDraft'
 import { boundRouterInterface, canUseRouterVPN, editRouterInterface } from '../routerInterface'
 import { protocolOf } from '../conn'
+import PanelTokenModal from './PanelTokenModal.vue'
 import RouterInterfaceSelect from './RouterInterfaceSelect.vue'
 
 // Edit a local form copy so cancellation leaves the shared draft unchanged.
@@ -78,9 +79,23 @@ const detourOptions = computed(() => {
 
 let saveGeneration = 0
 let committed = false
-onUnmounted(() => { saveGeneration++ })
+const tokenGate = createTokenValidationGate<void>()
+const tokenPromptOpen = ref(false)
+const tokenError = ref('')
+
+function cancelTokenPrompt() {
+  tokenGate.cancel()
+  tokenPromptOpen.value = false
+  tokenError.value = ''
+}
+
+onUnmounted(() => {
+  saveGeneration++
+  cancelTokenPrompt()
+})
 watch(() => props.show, (open) => {
   routerInventory.value = null
+  cancelTokenPrompt()
   if (!open) {
     saveGeneration++
     return
@@ -174,16 +189,50 @@ async function save() {
       error.value = t('dialog.errDup', { id: conn.id })
       return
     }
-    await stageConnectionEdit(config, edit, conn, store.validateDraftEdit, () =>
+    const isCurrent = () =>
       generation === saveGeneration && props.show && props.edit === edit &&
       store.state.config === config && canUseRouterDevice.value &&
-      formValues().every((value, i) => value === form[i]),
+      formValues().every((value, i) => value === form[i])
+    const result = await tokenGate.run((oneShotToken) =>
+      stageConnectionEdit(config, edit, conn, store.validateDraftEdit, isCurrent, oneShotToken),
     )
-    if (!props.show || generation !== saveGeneration) return
+    if (!props.show || generation !== saveGeneration || result.status === 'stale') return
+    if (result.status === 'token_required') {
+      tokenError.value = ''
+      tokenPromptOpen.value = true
+      return
+    }
     committed = true
     message.info(t('dialog.added'))
     emit('update:show', false)
   } catch (e) {
+    if (props.show && generation === saveGeneration && props.edit === edit) error.value = t(connectionErrorKey(e))
+  } finally {
+    busy.value = false
+  }
+}
+
+async function retryWithToken(credential: string) {
+  if (busy.value || committed) return
+  const generation = saveGeneration
+  const edit = props.edit
+  busy.value = true
+  tokenError.value = ''
+  try {
+    const result = await tokenGate.retry(credential)
+    if (!props.show || generation !== saveGeneration) return
+    if (result.status === 'token_required') {
+      tokenError.value = t('dialog.tokenRejected')
+      return
+    }
+    tokenPromptOpen.value = false
+    if (result.status === 'ok') {
+      committed = true
+      message.info(t('dialog.added'))
+      emit('update:show', false)
+    }
+  } catch (e) {
+    tokenPromptOpen.value = false
     if (props.show && generation === saveGeneration && props.edit === edit) error.value = t(connectionErrorKey(e))
   } finally {
     busy.value = false
@@ -291,6 +340,16 @@ async function save() {
       </template>
     </NCard>
   </NModal>
+  <PanelTokenModal
+    :show="tokenPromptOpen"
+    :busy="busy"
+    :error="tokenError"
+    :title="t('dialog.tokenTitle')"
+    :hint="t('dialog.tokenHint')"
+    :submit-label="t('dialog.tokenSubmit')"
+    @submit="retryWithToken"
+    @cancel="cancelTokenPrompt"
+  />
 </template>
 
 <style scoped>

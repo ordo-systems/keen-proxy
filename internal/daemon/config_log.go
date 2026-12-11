@@ -13,6 +13,15 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
 
+// ErrEngineApply matches failures while sing-box constructs and starts the
+// compiled configuration. Their text can quote local files named by raw
+// profiles, so callers without the panel token must not see it.
+var ErrEngineApply = errors.New("sing-box could not apply the configuration")
+
+// engineApplyStage names the stage in which the engine constructs and starts
+// compiled sing-box objects.
+const engineApplyStage = "sing-box apply"
+
 // configStageError carries an explicit safe stage or reason alongside the
 // original error returned to the caller. Never log the original as a fallback.
 type configStageError struct {
@@ -28,6 +37,12 @@ func (e *configStageError) Error() string {
 }
 
 func (e *configStageError) Unwrap() error { return e.cause }
+
+// Is reports engine-construction failures as ErrEngineApply without changing
+// the message shown to callers holding the panel token.
+func (e *configStageError) Is(target error) bool {
+	return target == ErrEngineApply && e.reason == engineApplyStage
+}
 
 func atConfigStage(err error, reason string) error {
 	if err == nil {

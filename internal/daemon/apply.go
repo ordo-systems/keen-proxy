@@ -427,7 +427,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		if errors.As(err, &staged) {
 			return err
 		}
-		return atConfigStage(err, "sing-box apply")
+		return atConfigStage(err, engineApplyStage)
 	} else if restarted && prev != nil && d.startupBlocked == nil {
 		d.coreRestarted = true
 		d.log.Info("sing-box core restarted with new configuration")

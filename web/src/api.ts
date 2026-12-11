@@ -129,7 +129,7 @@ export const api = {
   config: () => request<Config>('GET', '/api/config'),
   // oneShotToken authorizes this write only; it never creates a session.
   saveConfig: (cfg: Config, oneShotToken?: string) => request<Config>('PUT', '/api/config', cfg, { oneShotToken }),
-  validateConfig: (cfg: Config) => request<{ ok: boolean }>('POST', '/api/config/validate', cfg),
+  validateConfig: (cfg: Config, oneShotToken?: string) => request<{ ok: boolean }>('POST', '/api/config/validate', cfg, { oneShotToken }),
   devices: () => request<Device[]>('GET', '/api/devices'),
   // Read-only NDMS policy catalog and synchronization capability.
   ndmsPolicy: () => request<NdmsPolicyStatus>('GET', '/api/ndms-policy'),

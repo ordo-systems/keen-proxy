@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -117,6 +118,61 @@ func TestTProxyRetryRejectsCrossOriginFromTrustedNetwork(t *testing.T) {
 		want := []int{http.StatusForbidden, http.StatusOK}[i]
 		if w.Code != want || recovery.retries != i {
 			t.Fatalf("origin %q: status=%d (want %d), retry attempts=%d (want %d)", origin, w.Code, want, recovery.retries, i)
+		}
+	}
+}
+
+func TestTProxyRetryOmitsRawEngineErrorsWithoutToken(t *testing.T) {
+	const marker = "synthetic-tproxy-secret-marker"
+	s, fake := newServer()
+	fake.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+	recovery := &tproxyDiagnosticStub{
+		fakeDaemon: fake,
+		result:     daemon.TProxyDiagnostic{StartupBlocked: true},
+		retryErr:   fmt.Errorf("%w: create sing-box: initialize outbound: parse file: %s", daemon.ErrEngineApply, marker),
+	}
+	s.D = recovery
+	h := s.Handler()
+
+	send := func(token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, routerOrigin+tproxyPath+"/retry", nil)
+		r.RemoteAddr = lan
+		r.Header.Set("Origin", routerOrigin)
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	w := send("")
+	if w.Code != http.StatusUnprocessableEntity || strings.Contains(w.Body.String(), marker) ||
+		!strings.Contains(w.Body.String(), "configuration could not be applied") {
+		t.Fatalf("tokenless retry leaked or returned wrong error: %d %s", w.Code, w.Body)
+	}
+
+	w = send("secret")
+	if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), marker) {
+		t.Fatalf("authenticated retry status=%d body=%s", w.Code, w.Body)
+	}
+
+	recovery.retryErr = daemon.ErrStartupNotBlocked
+	w = send("")
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), daemon.ErrStartupNotBlocked.Error()) {
+		t.Fatalf("tokenless retry conflict status=%d body=%s", w.Code, w.Body)
+	}
+
+	// Fixed recovery reasons tell a tokenless user what to do next.
+	for _, reason := range []string{
+		"TPROXY interception is unavailable (module missing)",
+		"saved configuration is not confirmed; apply the draft again or restart to load the saved configuration",
+		"saved configuration may have changed during a failed activation; apply a configuration to recover",
+	} {
+		recovery.retryErr = errors.New(reason)
+		w = send("")
+		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), reason) {
+			t.Fatalf("tokenless retry hid %q: %d %s", reason, w.Code, w.Body)
 		}
 	}
 }

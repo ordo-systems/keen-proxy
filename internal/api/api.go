@@ -362,6 +362,14 @@ func (s *Server) validateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg, err := decodeConfig(w, r)
+	if err == nil && !s.tokenOK(r) {
+		// Engine validation constructs raw profiles, which can read local files.
+		err = daemon.CheckProfileAccess(daemon.RestrictPanelAccess(r.Context()), s.D.Config(), cfg)
+	}
+	if errors.Is(err, daemon.ErrPanelAccess) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error(), "code": "panel_token_required"})
+		return
+	}
 	if err == nil {
 		err = cfg.ValidateDraft()
 	}
@@ -389,7 +397,8 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
 	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
-	if !s.tokenOK(r) {
+	tokenOK := s.tokenOK(r)
+	if !tokenOK {
 		ctx = daemon.RestrictPanelAccess(ctx)
 	}
 	if err := s.D.Apply(ctx, cfg); err != nil {
@@ -412,7 +421,13 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !errors.Is(err, daemon.ErrConfigNotSaved) {
-			writeError(w, http.StatusUnprocessableEntity, err.Error())
+			msg := err.Error()
+			if !tokenOK && errors.Is(err, daemon.ErrEngineApply) {
+				// Engine construction errors can echo bytes of local files referenced
+				// by saved raw profiles. Validation and compile reasons stay visible.
+				msg = "configuration could not be applied"
+			}
+			writeError(w, http.StatusUnprocessableEntity, msg)
 			return
 		}
 		// The configuration is live; /api/status reports the pending save.

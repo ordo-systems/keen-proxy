@@ -1,3 +1,4 @@
+import { ApiError } from './apiError.ts'
 import { boundRouterInterface } from './routerInterface.ts'
 import type { Config, Connection, WireGuard } from './types'
 
@@ -614,13 +615,24 @@ function putConnection(cfg: Config, index: number, c: Connection, from?: string)
   if (cfg.geoip?.download_via === from) cfg.geoip.download_via = c.id
 }
 
+// A raw sing-box payload is parsed by the engine. A rename that keeps the JSON, state,
+// and hop cannot parse differently, so it needs no server round trip.
+function unchangedRawProfile(previous: Connection | null | undefined, next: Connection): boolean {
+  return previous?.type === 'singbox' && next.type === 'singbox' &&
+    !(previous.disabled === true && next.disabled !== true) &&
+    previous.detour === next.detour &&
+    JSON.stringify(previous.outbound) === JSON.stringify(next.outbound) &&
+    JSON.stringify(previous.endpoint) === JSON.stringify(next.endpoint)
+}
+
 // Validate a copy and stage the same change only if the form and draft still match.
 export async function stageConnectionEdit(
   config: Config,
   previous: Connection | null | undefined,
   next: Connection,
-  validate: (cfg: Config) => Promise<unknown>,
+  validate: (cfg: Config, oneShotToken?: string) => Promise<unknown>,
   isCurrent: () => boolean,
+  oneShotToken?: string,
 ): Promise<void> {
   const list = config.connections ?? []
   const index = previous ? list.indexOf(previous) : -1
@@ -629,8 +641,10 @@ export async function stageConnectionEdit(
   if (next.detour && next.detour !== previous?.detour && list.some((c) => c.id === next.detour && c.disabled)) {
     throw new Error(DETOUR_CARRIER)
   }
-  if (next.type === 'amneziawg' || next.type === 'wireguard' || (previous && boundRouterInterface(previous)) ||
-      next.detour || previous?.detour ||
+  const unchangedRaw = unchangedRawProfile(previous, next)
+  if ((next.type === 'singbox' && !unchangedRaw) || next.type === 'amneziawg' || next.type === 'wireguard' ||
+      (previous && boundRouterInterface(previous) && !unchangedRaw) ||
+      ((next.detour || previous?.detour) && !unchangedRaw) ||
       (from !== undefined && (config.geoip?.download_via === from || hasDetourDependents(list, from)))) {
     const snapshot = JSON.stringify(config)
     const candidate = JSON.parse(snapshot) as Config
@@ -641,7 +655,7 @@ export async function stageConnectionEdit(
       if (error) throw new Error(error)
     }
     try {
-      await validate(candidate)
+      await validate(candidate, oneShotToken)
     } finally {
       if (!isCurrent() || (previous && config.connections?.[index] !== previous) ||
           JSON.stringify(config) !== snapshot) throw new Error(DRAFT_CHANGED)
@@ -734,8 +748,86 @@ const wireGuardFieldErrors: [RegExp, string][] = [
   [/\bpeer\.allowed_ips\b/, 'dialog.errWGAllowedIPs'],
 ]
 
+export function isPanelTokenRefusal(cause: unknown): boolean {
+  return cause instanceof ApiError && cause.status === 403 && cause.code === 'panel_token_required'
+}
+
+function redactTokenError(cause: unknown, credential: string): unknown {
+  if (!credential || !(cause instanceof Error) || !cause.message.includes(credential)) return cause
+  const safe = cause.message.replaceAll(credential, '[redacted]')
+  if (cause instanceof ApiError) return new ApiError(cause.status, safe, cause.code)
+  return new Error(safe)
+}
+
+export type TokenValidationResult<T> =
+  | { status: 'ok'; value: T }
+  | { status: 'token_required'; rejected: boolean }
+  | { status: 'stale' }
+
+// Coordinate one-shot panel token verification for draft validation without
+// closing the form, discarding input, re-arming after cancel, or creating a session.
+export function createTokenValidationGate<T>() {
+  let pending: ((oneShotToken?: string) => Promise<T>) | undefined
+  let rejected = false
+  let generation = 0
+
+  return {
+    isOpen: () => pending !== undefined,
+    isRejected: () => rejected,
+    cancel() {
+      generation++
+      pending = undefined
+      rejected = false
+    },
+    async run(action: (oneShotToken?: string) => Promise<T>): Promise<TokenValidationResult<T>> {
+      const attempt = ++generation
+      pending = undefined
+      rejected = false
+      try {
+        const value = await action(undefined)
+        if (attempt !== generation) return { status: 'stale' }
+        return { status: 'ok', value }
+      } catch (cause) {
+        if (attempt !== generation) return { status: 'stale' }
+        if (isPanelTokenRefusal(cause)) {
+          pending = action
+          rejected = false
+          return { status: 'token_required', rejected: false }
+        }
+        throw cause
+      }
+    },
+    async retry(token: string): Promise<TokenValidationResult<T> | { status: 'idle' }> {
+      const credential = token.trim()
+      const action = pending
+      if (!credential || !action) return { status: 'idle' }
+      const attempt = ++generation
+      try {
+        const value = await action(credential)
+        if (attempt !== generation) return { status: 'stale' }
+        pending = undefined
+        rejected = false
+        return { status: 'ok', value }
+      } catch (cause) {
+        if (attempt !== generation) return { status: 'stale' }
+        if (isPanelTokenRefusal(cause)) {
+          // Keep the pending validation so the administrator can retry the same draft.
+          pending = action
+          rejected = true
+          return { status: 'token_required', rejected: true }
+        }
+        pending = undefined
+        rejected = false
+        throw redactTokenError(cause, credential)
+      }
+    },
+  }
+}
+
 // Map stable import failures to translation keys. Never echo parser text; it can contain secrets.
 export function connectionErrorKey(cause: unknown, fallback = 'ui.invalid'): string {
+  // A token-exempt draft check cannot construct raw profiles outside the allowlist.
+  if (isPanelTokenRefusal(cause)) return 'dialog.errTokenRequired'
   const code = cause instanceof Error ? cause.message : ''
   if (code.startsWith('Unsupported WireGuard setting')) return 'ui.unsupportedWG'
   if (code.includes(': detour:')) return 'dialog.errDetourConfig'

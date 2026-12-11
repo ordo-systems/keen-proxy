@@ -3,11 +3,14 @@ package journal
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -68,25 +71,204 @@ var reSingBox = regexp.MustCompile(`^(?:[+-]\d{4} \d{4}-\d\d-\d\d \d\d:\d\d:\d\d
 // Keep this exact diagnostic in sync with isRemoteQUICCancel in the panel.
 var reQUICCancel = regexp.MustCompile(`^connection: connection (upload|download) closed: stream [0-9]+ canceled by remote with error code 0$`)
 
-// ReadSingBox reads sing-box log lines until EOF and appends them to j.
-func ReadSingBox(r io.Reader, j *Journal, mirror io.Writer) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 16<<10), 256<<10)
-	for sc.Scan() {
-		line := sc.Text()
-		if mirror != nil {
-			fmt.Fprintln(mirror, line)
-		}
-		level, msg := "INFO", line
-		if m := reSingBox.FindStringSubmatch(line); m != nil {
-			level, msg = m[1], m[2]
-		}
-		switch level {
-		case "TRACE", "DEBUG":
-			continue
-		case "FATAL", "PANIC":
-			level = "ERROR"
-		}
-		j.Add(Entry{Time: time.Now(), Level: level, Source: "sing-box", Message: msg})
+const (
+	singBoxMaxLineBytes      = 256 << 10
+	singBoxReadBufBytes      = 16 << 10
+	singBoxOversizedWarnRate = time.Minute
+	singBoxMaxReadRetries    = 5
+	singBoxRetryBaseDelay    = 50 * time.Millisecond
+)
+
+type singBoxReaderOptions struct {
+	maxLineBytes         int
+	readBufBytes         int
+	oversizedWarnEvery   time.Duration
+	maxConsecutiveErrors int
+	retryBaseDelay       time.Duration
+	now                  func() time.Time
+	sleep                func(time.Duration)
+}
+
+func defaultSingBoxReaderOptions() singBoxReaderOptions {
+	return singBoxReaderOptions{
+		maxLineBytes:         singBoxMaxLineBytes,
+		readBufBytes:         singBoxReadBufBytes,
+		oversizedWarnEvery:   singBoxOversizedWarnRate,
+		maxConsecutiveErrors: singBoxMaxReadRetries,
+		retryBaseDelay:       singBoxRetryBaseDelay,
+		now:                  time.Now,
+		sleep:                time.Sleep,
 	}
+}
+
+// ReadSingBox reads bounded sing-box log lines until EOF and appends them to j.
+// Lines exceeding 256 KiB are drained without retention or mirroring; terminal
+// read errors emit a system journal error and close r when it implements
+// io.Closer so pipe writers do not block indefinitely.
+func ReadSingBox(r io.Reader, j *Journal, mirror io.Writer) {
+	readSingBox(r, j, mirror, defaultSingBoxReaderOptions())
+}
+
+func readSingBox(r io.Reader, j *Journal, mirror io.Writer, opt singBoxReaderOptions) {
+	if opt.maxLineBytes <= 0 {
+		opt.maxLineBytes = singBoxMaxLineBytes
+	}
+	if opt.readBufBytes <= 0 {
+		opt.readBufBytes = singBoxReadBufBytes
+	}
+	if opt.now == nil {
+		opt.now = time.Now
+	}
+	if opt.sleep == nil {
+		opt.sleep = time.Sleep
+	}
+
+	br := bufio.NewReaderSize(r, opt.readBufBytes)
+	var (
+		buf             []byte
+		discarding      bool
+		consecutiveErrs int
+		lastWarn        time.Time
+		suppressed      int
+	)
+
+	warnOversized := func() {
+		now := opt.now()
+		if !lastWarn.IsZero() && now.Sub(lastWarn) < opt.oversizedWarnEvery {
+			suppressed++
+			return
+		}
+		msg := fmt.Sprintf("sing-box log line exceeded %d bytes and was dropped", opt.maxLineBytes)
+		if suppressed > 0 {
+			msg = fmt.Sprintf("sing-box log line exceeded %d bytes and was dropped (%d earlier oversized lines suppressed)", opt.maxLineBytes, suppressed)
+		}
+		if j != nil {
+			j.Add(Entry{Time: now, Level: "WARN", Source: "keenproxy", Message: msg})
+		}
+		lastWarn = now
+		suppressed = 0
+	}
+
+	appendFragment := func(frag []byte) {
+		if discarding || len(frag) == 0 {
+			return
+		}
+		if len(buf)+len(frag) > opt.maxLineBytes {
+			discarding = true
+			buf = nil
+			warnOversized()
+			return
+		}
+		buf = append(buf, frag...)
+	}
+
+	finishLine := func(frag []byte) {
+		if discarding {
+			discarding = false
+			buf = nil
+			return
+		}
+		var line []byte
+		if len(buf) == 0 {
+			line = trimCR(frag)
+			if len(line) > opt.maxLineBytes {
+				warnOversized()
+				return
+			}
+		} else {
+			if len(frag) == 0 {
+				buf = trimCR(buf)
+			} else {
+				frag = trimCR(frag)
+			}
+			if len(buf)+len(frag) > opt.maxLineBytes {
+				buf = nil
+				warnOversized()
+				return
+			}
+			line = append(buf, frag...)
+			buf = nil
+		}
+		recordSingBoxLine(string(line), j, mirror, opt.now())
+	}
+
+	for {
+		frag, err := br.ReadSlice('\n')
+		if err == nil {
+			consecutiveErrs = 0
+			finishLine(frag[:len(frag)-1])
+			continue
+		}
+
+		if errors.Is(err, bufio.ErrBufferFull) {
+			consecutiveErrs = 0
+			appendFragment(frag)
+			continue
+		}
+
+		if errors.Is(err, io.EOF) {
+			if !discarding {
+				appendFragment(frag)
+				if !discarding && len(buf) > 0 {
+					recordSingBoxLine(string(trimCR(buf)), j, mirror, opt.now())
+				}
+			}
+			return
+		}
+
+		appendFragment(frag)
+		consecutiveErrs++
+		if isTerminalReadError(err) || consecutiveErrs > opt.maxConsecutiveErrors {
+			if j != nil {
+				j.Add(Entry{
+					Time:    opt.now(),
+					Level:   "ERROR",
+					Source:  "keenproxy",
+					Message: fmt.Sprintf("sing-box log collection stopped: %v", err),
+				})
+			}
+			if c, ok := r.(io.Closer); ok {
+				_ = c.Close()
+			}
+			return
+		}
+		if opt.retryBaseDelay > 0 {
+			opt.sleep(opt.retryBaseDelay << min(consecutiveErrs-1, 10))
+		}
+	}
+}
+
+func recordSingBoxLine(line string, j *Journal, mirror io.Writer, now time.Time) {
+	if mirror != nil {
+		fmt.Fprintln(mirror, line)
+	}
+	level, msg := "INFO", line
+	if m := reSingBox.FindStringSubmatch(line); m != nil {
+		level, msg = m[1], m[2]
+	}
+	switch level {
+	case "TRACE", "DEBUG":
+		return
+	case "FATAL", "PANIC":
+		level = "ERROR"
+	}
+	if j != nil {
+		j.Add(Entry{Time: now, Level: level, Source: "sing-box", Message: msg})
+	}
+}
+
+func trimCR(b []byte) []byte {
+	if len(b) > 0 && b[len(b)-1] == '\r' {
+		return b[:len(b)-1]
+	}
+	return b
+}
+
+func isTerminalReadError(err error) bool {
+	return errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, io.ErrNoProgress) ||
+		errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, syscall.EBADF) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.EINVAL)
 }

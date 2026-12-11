@@ -6,6 +6,7 @@ package stats
 import (
 	"context"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
@@ -22,6 +23,11 @@ const (
 	SampleInterval = 2 * time.Second
 	seriesLen      = 900  // 30 minutes at two-second intervals.
 	MaxHosts       = 3000 // Per outbound; evict the oldest hosts first.
+
+	// InvalidHost replaces malformed or oversized observed host names in
+	// statistics and route journals without affecting routing decisions.
+	InvalidHost = "[invalid-host]"
+	maxHostLen  = 253
 )
 
 // Point is one timestamped traffic-history sample.
@@ -111,15 +117,71 @@ func (t *Tracker) outboundLocked(tag string) *outbound {
 	return o
 }
 
-// HostOf returns the sniffed domain, falling back to the destination address.
+// HostOf returns the normalized observed domain, falling back to the
+// destination address. Malformed or oversized host names collapse to
+// InvalidHost so observation tables stay bounded without altering routing.
 func HostOf(m adapter.InboundContext) string {
 	if m.Domain != "" {
-		return strings.ToLower(m.Domain)
+		return normalizeHost(m.Domain)
 	}
 	if m.Destination.Fqdn != "" {
-		return strings.ToLower(m.Destination.Fqdn)
+		return normalizeHost(m.Destination.Fqdn)
 	}
-	return m.Destination.Addr.Unmap().String()
+	if m.Destination.Addr.IsValid() {
+		return m.Destination.Addr.Unmap().String()
+	}
+	return InvalidHost
+}
+
+func normalizeHost(raw string) string {
+	if raw == "" || len(raw) > maxHostLen+1 {
+		return InvalidHost
+	}
+	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		addr, err := netip.ParseAddr(raw[1 : len(raw)-1])
+		if err == nil && addr.Is6() && addr.Zone() == "" {
+			return addr.Unmap().String()
+		}
+		return InvalidHost
+	}
+	if addr, err := netip.ParseAddr(raw); err == nil && addr.Zone() == "" {
+		return addr.Unmap().String()
+	}
+	s := strings.TrimSuffix(raw, ".")
+	if !isValidDNSName(s) {
+		return InvalidHost
+	}
+	return strings.ToLower(s)
+}
+
+func isValidDNSName(s string) bool {
+	if len(s) == 0 || len(s) > maxHostLen {
+		return false
+	}
+	allDigitsOrDots := true
+	labelStart := 0
+	for i := 0; i <= len(s); i++ {
+		if i < len(s) && s[i] != '.' {
+			c := s[i]
+			if !isHostChar(c) {
+				return false
+			}
+			if c < '0' || c > '9' {
+				allDigitsOrDots = false
+			}
+			continue
+		}
+		labelLen := i - labelStart
+		if labelLen == 0 || labelLen > 63 || s[labelStart] == '-' || s[i-1] == '-' {
+			return false
+		}
+		labelStart = i + 1
+	}
+	return !allDigitsOrDots
+}
+
+func isHostChar(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-'
 }
 
 // Resolve unwraps fallback selectors to the outbound currently selected for traffic.

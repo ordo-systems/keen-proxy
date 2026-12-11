@@ -56,7 +56,7 @@ The WireGuard/AWG replacement pins the exact [Leadaxe fork](https://github.com/L
 
 KeenProxy limits WireGuard/AWG socket reads on Linux to 32 datagrams per batch instead of 128. Each receive loop reserves 2 MiB instead of 8 MiB for those slots. The smaller batch disables receive GRO but keeps batched reads and transmit GSO.
 
-Makefile and CI select Go **1.27.4** from the root `go.mod` `go` directive, preserving main's language floor. For direct commands, use `GOTOOLCHAIN=go1.27.4 go …` when your PATH selects a different compiler. Do not copy the entire upstream `LX_TAGS`: KeenProxy owns a smaller full/lite feature set and does not enable the tags requiring `-checklinkname=0`.
+Makefile and CI select Go **1.27.5** from the root `go.mod` `go` directive, preserving main's language floor. For direct commands, use `GOTOOLCHAIN=go1.27.5 go …` when your PATH selects a different compiler. Do not copy the entire upstream `LX_TAGS`: KeenProxy owns a smaller full/lite feature set and does not enable the tags requiring `-checklinkname=0`.
 
 Release source archives contain the module manifests and build scripts. Rebuilding fetches the exact versions verified by `go.sum`; it does not require Git submodule initialization. Do not replace pins with `@latest`.
 

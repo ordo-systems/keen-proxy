@@ -286,6 +286,18 @@ export interface BuildIdentity {
 }
 
 // Applied daemon state, runtime capabilities, and connection observations.
+// Latest HTTP probe through each connection; does not verify HTTPS or DNS.
+export interface ConnHealth {
+  ok: boolean
+  unknown?: boolean
+  checked: string
+  since: string
+  latency_ms: number
+  error?: string
+  probe_error?: string
+  probe_checked?: string
+}
+
 export interface Status {
   build?: BuildIdentity
   started: string
@@ -306,7 +318,7 @@ export interface Status {
   // Maps a connection ID to its applied chain and currently active exit.
   failover?: Record<string, { active: string; chain: string[] }> | null
   // Latest HTTP probe through each connection; does not verify HTTPS or DNS.
-  health?: Record<string, { ok: boolean; checked: string; since: string; latency_ms: number; error?: string }> | null
+  health?: Record<string, ConnHealth> | null
   // Feed state and runtime selection per subscription ID.
   subscriptions?: Record<string, SubscriptionInfo> | null
   config_revision?: string

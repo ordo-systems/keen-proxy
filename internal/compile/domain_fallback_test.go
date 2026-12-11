@@ -3,14 +3,23 @@ package compile
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing-box/route/rule"
+	sjson "github.com/sagernet/sing/common/json"
+	M "github.com/sagernet/sing/common/metadata"
 )
 
 func TestDNSFallbackOnlyWithoutDomain(t *testing.T) {
@@ -102,7 +111,7 @@ func TestDNSFallbackMatchesTopLevelSuffixAtLabelBoundary(t *testing.T) {
 func referenceDNSRuleSets(c *model.Config, records map[string][]string) map[string][]byte {
 	out := map[string][]byte{}
 	for _, g := range c.Groups {
-		if g.Disabled || g.IsGeo() {
+		if g.Disabled || g.IsGeo() || g.Target == model.TargetBlock {
 			continue
 		}
 		seen := map[string]bool{}
@@ -141,7 +150,7 @@ func referenceDNSRuleSets(c *model.Config, records map[string][]string) map[stri
 func TestDNSRuleSetsMatchesReference(t *testing.T) {
 	cfg := &model.Config{Groups: []model.Group{
 		{Name: "overlap", Target: "direct", Entries: []string{"example.com", "*.example.com", "deep.example.com", "*.ru", "10.0.0.0/8"}},
-		{Name: "also", Target: "block", Entries: []string{"example.com", "other.test"}},
+		{Name: "also", Target: "vpn", Entries: []string{"example.com", "other.test"}},
 		{Name: "prefix", Target: "direct", Entries: []string{"192.0.2.0/24"}},
 		{Name: "off", Target: "direct", Disabled: true, Entries: []string{"example.com", "off.test"}},
 		{Name: "geo", Target: "direct", Countries: []string{"RU"}, Entries: []string{"example.com", "geo.test"}},
@@ -222,5 +231,126 @@ func TestDNSRuleSetsEmptyCacheKeepsSentinelAndSkipsDisabledGeo(t *testing.T) {
 	}
 	if !bytes.Equal(DNSRuleSets(cfg, nil)[DomainTag(cfg.Groups[0])+".json"], referenceDNSRuleSets(cfg, nil)[DomainTag(cfg.Groups[0])+".json"]) {
 		t.Fatal("nil cache diverges from reference")
+	}
+}
+
+func TestBlockGroupExcludesDNSDerivedIPRules(t *testing.T) {
+	cfg, err := model.Parse([]byte(`
+lan: {interface: br0, wan: eth0}
+dns: {upstreams: ["https://1.1.1.1/dns-query"]}
+intercept: {mode: tproxy}
+connections:
+  - id: vpn
+    type: singbox
+    outbound: {type: direct}
+groups:
+  - {name: Blocked, target: block, entries: [evil.example, shared.example, "203.0.113.50/32"]}
+  - {name: Routed, target: vpn, entries: [routed.example, shared.example]}
+networks:
+  - {name: Home, cidr: 192.0.2.0/24, mode: split}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	out, err := Compile(Input{Config: cfg, RuleSetDir: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blockTag := DomainTag(cfg.Groups[0])
+	routedTag := DomainTag(cfg.Groups[1])
+
+	if _, ok := out.RuleSets[blockTag+".json"]; ok {
+		t.Fatalf("Block group emitted DNS fallback rule set %s.json", blockTag)
+	}
+	if bytes.Contains(out.SingBox, []byte(`"`+blockTag+`"`)) {
+		t.Fatalf("compiled sing-box references Block group DNS fallback tag %s", blockTag)
+	}
+	if got := DomainNames(cfg); !slices.Equal(got, []string{"routed.example", "shared.example"}) {
+		t.Fatalf("DomainNames = %v, want [routed.example shared.example]", got)
+	}
+	if MatchesDomain(cfg, "sub.evil.example") {
+		t.Fatal("Block-only domain matched DomainMatcher")
+	}
+	fallback := NewDNSFallbackMatcher(cfg)
+	if tags := slices.Collect(fallback.Tags("evil.example")); len(tags) != 0 {
+		t.Fatalf("Block-only domain matched DNSFallbackMatcher: %v", tags)
+	}
+	if tags := slices.Collect(fallback.Tags("shared.example")); !slices.Equal(tags, []string{routedTag}) {
+		t.Fatalf("shared domain fallback tags = %v, want [%s]", tags, routedTag)
+	}
+
+	records := map[string][]string{
+		"evil.example":   {"198.51.100.1"},
+		"shared.example": {"198.51.100.2"},
+		"routed.example": {"198.51.100.3"},
+	}
+	dnsSets := DNSRuleSets(cfg, records)
+	if _, ok := dnsSets[blockTag+".json"]; ok {
+		t.Fatalf("DNSRuleSets emitted set for Block group %s.json", blockTag)
+	}
+	if raw := dnsSets[routedTag+".json"]; !bytes.Contains(raw, []byte("198.51.100.2/32")) ||
+		!bytes.Contains(raw, []byte("198.51.100.3/32")) ||
+		bytes.Contains(raw, []byte("198.51.100.1/32")) {
+		t.Fatalf("unexpected routed DNS rule set: %s", raw)
+	}
+
+	sets := maps.Clone(out.RuleSets)
+	maps.Copy(sets, dnsSets)
+	for name, raw := range sets {
+		if err := os.WriteFile(filepath.Join(dir, name), raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := engine.Context(t.Context())
+	opts, err := sjson.UnmarshalExtendedContext[option.Options](ctx, out.SingBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := box.New(box.Options{Context: ctx, Options: opts})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = instance.Close() })
+	rules := instance.Router().Rules()
+	for _, r := range rules {
+		if err := r.Start(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	const splitClient, otherClient = "192.0.2.10", "198.51.100.10"
+	for _, tc := range []struct{ name, source, dest, host, want string }{
+		{"block DNS answer does not reject another client IP-only", otherClient, "198.51.100.1", "", "direct"},
+		{"block DNS answer does not reject split client IP-only", splitClient, "198.51.100.1", "", "direct"},
+		{"blocked sniffed domain still rejects", splitClient, "198.51.100.1", "sub.evil.example", "reject"},
+		{"shared sniffed domain still rejects globally", splitClient, "198.51.100.2", "shared.example", "reject"},
+		{"explicit blocked IP still rejects", otherClient, "203.0.113.50", "", "reject"},
+		{"routed DNS fallback still routes IP-only", splitClient, "198.51.100.3", "", "vpn"},
+		{"shared DNS fallback still routes IP-only", splitClient, "198.51.100.2", "", "vpn"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := adapter.InboundContext{
+				Source:      M.Socksaddr{Addr: netip.MustParseAddr(tc.source)},
+				Destination: M.Socksaddr{Addr: netip.MustParseAddr(tc.dest)},
+				Domain:      tc.host,
+			}
+			got := opts.Route.Final
+			for _, r := range rules {
+				meta.ResetRuleCache()
+				if !adapter.IsFinalAction(r.Action()) || !r.Match(&meta) {
+					continue
+				}
+				got = r.Action().Type()
+				if action, ok := r.Action().(*rule.RuleActionRoute); ok {
+					got = action.Outbound
+				}
+				break
+			}
+			if got != tc.want {
+				t.Fatalf("route = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

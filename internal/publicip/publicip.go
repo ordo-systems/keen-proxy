@@ -1,7 +1,14 @@
 // Package publicip classifies addresses for egress driven by remote feeds.
 package publicip
 
-import "net/netip"
+import (
+	"errors"
+	"net/netip"
+)
+
+// ErrEgressNotAllowed is returned when a numeric destination fails kernel
+// egress admission or socket device binding. It is intentionally redacted.
+var ErrEgressNotAllowed = errors.New("destination egress is not allowed")
 
 var (
 	globalIPv6 = netip.MustParsePrefix("2000::/3")

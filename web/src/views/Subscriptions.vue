@@ -254,10 +254,16 @@ function serverHealth(id: string) {
 }
 function pingText(id: string): string {
   const h = serverHealth(id)
-  const state = healthState(h)
+  const state = healthState(h, store.state.config?.failover?.interval)
   if (state === 'up') return `${h!.latency_ms} ms`
   if (state === 'down') return t('subs.down')
   return '—'
+}
+function pingTitle(id: string): string {
+  const h = serverHealth(id)
+  if (!h) return ''
+  if (h.unknown) return [t('conn.probeInconclusive'), h.probe_error ?? ''].filter(Boolean).join(' · ')
+  return h.error ?? ''
 }
 function userinfoText(s: Subscription): string {
   const u = info(s)?.userinfo
@@ -350,7 +356,7 @@ function userinfoText(s: Subscription): string {
               <td>{{ protocolOf(c) }}</td>
               <td class="mono">{{ serverOf(c).host }}<span v-if="serverOf(c).port" class="muted">:{{ serverOf(c).port }}</span></td>
               <td>
-                <span :class="{ ok: healthState(serverHealth(c.id)) === 'up', bad: healthState(serverHealth(c.id)) === 'down' }">{{ pingText(c.id) }}</span>
+                <span :class="{ ok: healthState(serverHealth(c.id), store.state.config?.failover?.interval) === 'up', bad: healthState(serverHealth(c.id), store.state.config?.failover?.interval) === 'down' }" :title="pingTitle(c.id) || undefined">{{ pingText(c.id) }}</span>
               </td>
               <td>
                 <NSwitch size="small" :value="!c.disabled" @update:value="(v: boolean) => (c.disabled = !v || undefined)" />

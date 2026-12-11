@@ -498,6 +498,148 @@ esac''')
         self.assert_release('v1.2.4', 'v1.2.3')
         self.assertEqual((self.prefix / 'package-calls').read_text().splitlines(), ['update', 'install flock'])
 
+    def test_standalone_install_provisions_missing_iptables(self):
+        for name in ('iptables', 'iptables-restore'):
+            (self.prefix / 'sbin' / name).unlink()
+        self.executable(self.prefix / 'bin/opkg', '''
+printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
+case "$*" in
+    update) exit 0 ;;
+    'install iptables')
+        for tool in iptables iptables-restore; do
+            printf '#!/bin/sh\\nexit 0\\n' > "$KEENPROXY_PREFIX/sbin/$tool"
+            chmod 755 "$KEENPROXY_PREFIX/sbin/$tool"
+        done ;;
+    *) exit 2 ;;
+esac''')
+        first = self.release('v1.2.3')
+        result = self.install()
+        self.assert_panel_access(result)
+        self.assertEqual(self.binary.read_bytes(), first.read_bytes())
+        self.assertEqual((self.prefix / 'package-calls').read_text().splitlines(), ['update', 'install iptables'])
+
+    def test_managed_update_refuses_to_install_missing_flock(self):
+        first = self.release('v1.2.3', stop='touch "$KEENPROXY_PREFIX/service-stopped"; rm -f "$state"')
+        self.assert_panel_access(self.install())
+        self.release('v1.2.4')
+        self.executable(self.prefix / 'bin/opkg', '''
+printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
+exit 0''')
+        result = self.install_without_system_flock(
+            '--version', 'v1.2.4', '--expect-current', 'v1.2.3', '--expect-variant', 'full',
+            '--no-pkg-install', packaged='bin/flock')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('flock', result.stderr)
+        self.assertIn('opkg install flock', result.stderr)
+        self.assertFalse((self.prefix / 'package-calls').exists())
+        self.assertFalse((self.prefix / 'service-stopped').exists())
+        self.assertTrue((self.prefix / 'running').exists())
+        self.assertEqual(self.binary.read_bytes(), first.read_bytes())
+        self.assert_release('v1.2.3')
+
+    def test_managed_update_refuses_to_install_missing_iptables(self):
+        first = self.release('v1.2.3', stop='touch "$KEENPROXY_PREFIX/service-stopped"; rm -f "$state"')
+        self.assert_panel_access(self.install())
+        (self.prefix / 'sbin/iptables').unlink()
+        self.release('v1.2.4')
+        self.executable(self.prefix / 'bin/opkg', '''
+printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
+exit 0''')
+        result = self.install(
+            '--version', 'v1.2.4', '--expect-current', 'v1.2.3', '--expect-variant', 'full',
+            '--no-pkg-install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('iptables', result.stderr)
+        self.assertIn('opkg install iptables', result.stderr)
+        self.assertFalse((self.prefix / 'package-calls').exists())
+        self.assertFalse((self.prefix / 'service-stopped').exists())
+        self.assertTrue((self.prefix / 'running').exists())
+        self.assertEqual(self.binary.read_bytes(), first.read_bytes())
+        self.assert_release('v1.2.3')
+
+    def test_managed_update_succeeds_with_no_pkg_install_when_prerequisites_present(self):
+        self.release('v1.2.3')
+        self.assert_panel_access(self.install())
+        self.release('v1.2.4')
+        self.executable(self.prefix / 'bin/opkg', '''
+printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
+exit 1''')
+        result = self.install(
+            '--version', 'v1.2.4', '--expect-current', 'v1.2.3', '--expect-variant', 'full',
+            '--no-pkg-install')
+        self.assert_panel_access(result)
+        self.assert_release('v1.2.4', 'v1.2.3')
+        self.assertFalse((self.prefix / 'package-calls').exists())
+
+    def test_uninstall_rejects_no_pkg_install(self):
+        result = self.install('--uninstall', '--no-pkg-install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('--uninstall cannot be combined', result.stderr)
+
+    def test_release_bootstrap_fallback_carries_no_pkg_install_and_refuses_missing_iptables(self):
+        first = self.release('v1.2.3', stop='touch "$KEENPROXY_PREFIX/service-stopped"; rm -f "$state"')
+        self.assert_panel_access(self.install())
+        (self.prefix / 'sbin/iptables').unlink()
+        self.executable(self.prefix / 'bin/opkg', '''
+printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
+exit 0''')
+        folder = self.release('v1.2.4', dry_run='''
+if [ -f "$KEENPROXY_PREFIX/preflight-attempted" ]; then
+    exit 0
+fi
+touch "$KEENPROXY_PREFIX/preflight-attempted"
+exit 1
+''').parent
+        (folder / 'bootstrap.sh').write_bytes(self.bootstrap_script.read_bytes())
+        self.write_checksums(folder)
+        result = self.install(
+            '--version', 'v1.2.4', '--expect-current', 'v1.2.3', '--expect-variant', 'full',
+            '--no-pkg-install')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('retrying with the bootstrap from release v1.2.4', result.stderr)
+        self.assertIn('opkg install iptables', result.stderr)
+        self.assertFalse((self.prefix / 'package-calls').exists())
+        self.assertFalse((self.prefix / 'service-stopped').exists())
+        self.assertTrue((self.prefix / 'running').exists())
+        self.assertEqual(self.binary.read_bytes(), first.read_bytes())
+        self.assert_release('v1.2.3')
+
+    def test_release_bootstrap_fallback_stops_when_old_bootstrap_rejects_no_pkg_install(self):
+        first = self.release('v1.2.3', stop='touch "$KEENPROXY_PREFIX/service-stopped"; rm -f "$state"')
+        self.assert_panel_access(self.install())
+        self.executable(self.prefix / 'bin/opkg', '''
+printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
+exit 0''')
+        folder = self.release('v0.10.2').parent
+        (folder / 'install.sh').write_text('exit 17\n')
+        (folder / 'bootstrap.sh').write_text('''
+set -eu
+printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/fallback-calls"
+for arg do
+    if [ "$arg" = --no-pkg-install ]; then
+        echo 'KeenProxy: unknown option: --no-pkg-install' >&2
+        exit 1
+    fi
+done
+echo 'unexpected retry without --no-pkg-install' >&2
+exit 0
+''')
+        self.write_checksums(folder)
+        result = self.install(
+            '--version', 'v0.10.2', '--expect-current', 'v1.2.3', '--expect-variant', 'full',
+            '--no-pkg-install')
+        self.assertNotEqual(result.returncode, 0)
+        calls = (self.prefix / 'fallback-calls').read_text().splitlines()
+        self.assertEqual(len(calls), 1, calls)
+        self.assertIn('--no-pkg-install', calls[0])
+        self.assertIn('--no-pkg-install', result.stderr)
+        self.assertIn('manually', result.stderr)
+        self.assertFalse((self.prefix / 'package-calls').exists())
+        self.assertFalse((self.prefix / 'service-stopped').exists())
+        self.assertTrue((self.prefix / 'running').exists())
+        self.assertEqual(self.binary.read_bytes(), first.read_bytes())
+        self.assert_release('v1.2.3')
+
     def test_release_bootstrap_recovers_staging_failure_once(self):
         self.release('v1.2.3')
         self.assertEqual(self.install().returncode, 0)

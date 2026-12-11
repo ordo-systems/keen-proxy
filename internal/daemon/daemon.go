@@ -191,10 +191,11 @@ type Daemon struct {
 	memoryActive int64
 	// Fallback chains, selected members, and probe results from the latest
 	// compilation (see failover.go).
-	chains  []compile.FailoverChain
-	active  map[string]string
-	health  map[string]*health
-	allDown map[string]bool
+	chains     []compile.FailoverChain
+	active     map[string]string
+	health     map[string]*health
+	allDown    map[string]bool
+	probeAddrs map[string]netip.Addr
 	// Subscription selectors and feed state (see subscriptions.go).
 	subChains []compile.SubscriptionChain
 	subs      map[string]*subState

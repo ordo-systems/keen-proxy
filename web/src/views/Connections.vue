@@ -35,6 +35,7 @@ import { countryName, flag } from '../countries'
 import type { Connection } from '../types'
 import { useHostTraffic } from '../useHostTraffic'
 import { activeExit, ruleActive, simulatedExit } from '../activation'
+import { hasProbeTime, healthState } from '../health'
 import ConnectionHealth from '../components/ConnectionHealth.vue'
 import AreaChart from '../components/AreaChart.vue'
 import ConnectionDialog from '../components/ConnectionDialog.vue'
@@ -144,9 +145,21 @@ const health = computed(() =>
 const healthText = computed(() => {
   const h = health.value
   if (!h) return ''
-  if (h.ok) return t('conn.healthOk', { ms: h.latency_ms })
+  if (h.unknown) {
+    const last = hasProbeTime(h.checked)
+      ? h.ok
+        ? t('conn.probeLastOk', { ms: h.latency_ms, time: new Date(h.checked).toLocaleTimeString(locale.value) })
+        : t('conn.probeLastDown', { time: new Date(h.checked).toLocaleTimeString(locale.value) })
+      : ''
+    return [t('conn.healthUnknown'), last, h.probe_error ?? ''].filter(Boolean).join(' · ')
+  }
+  const state = healthState(h, store.state.config?.failover?.interval)
+  if (state === 'unknown') return ''
+  if (state === 'stale') return t('conn.probeStale')
+  if (state === 'up') return t('conn.healthOk', { ms: h.latency_ms })
+  const since = hasProbeTime(h.since) ? h.since : h.checked
   return t('conn.healthDown', {
-    time: new Date(h.since).toLocaleTimeString(locale.value),
+    time: new Date(since).toLocaleTimeString(locale.value),
   })
 })
 

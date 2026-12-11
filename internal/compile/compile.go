@@ -813,7 +813,7 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 		}
 	}
 
-	var dnsBlock, dnsRouted []groupSet
+	var dnsRouted []groupSet
 	declaredDNS := map[string]bool{}
 	nativeDigests := make(map[string]string, len(c.NativeRuleSets))
 	for _, s := range c.NativeRuleSets {
@@ -828,12 +828,7 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 			sets = append(sets, obj{"type": "local", "tag": tag, "format": "source", "path": filepath.Join(dir, tag+".json")})
 			declaredDNS[tag] = true
 		}
-		gs := groupSet{tags: []string{tag}, target: g.Target, group: i, dns: true}
-		if g.Target == model.TargetBlock {
-			dnsBlock = append(dnsBlock, gs)
-		} else {
-			dnsRouted = append(dnsRouted, gs)
-		}
+		dnsRouted = append(dnsRouted, groupSet{tags: []string{tag}, target: g.Target, group: i, dns: true})
 		if len(g.NativeRuleSets) != 0 {
 			gs := groupSet{target: g.Target, group: i, native: true, tags: make([]string, 0, len(g.NativeRuleSets))}
 			for _, id := range g.NativeRuleSets {
@@ -853,7 +848,7 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 	sort.Strings(geo.countries)
 	sort.Strings(geo.categories)
 	routed = append(append(append(routed, dnsRouted...), nativeRouted...), countryRouted...)
-	return sets, append(append(block, countryBlock...), dnsBlock...), routed, geo
+	return sets, append(block, countryBlock...), routed, geo
 }
 
 // sourceRules preserves policy order while merging adjacent policies with

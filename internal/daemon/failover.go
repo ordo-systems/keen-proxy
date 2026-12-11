@@ -8,9 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/miekg/dns"
 	M "github.com/sagernet/sing/common/metadata"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
@@ -20,28 +22,51 @@ import (
 type health struct {
 	ok      bool
 	known   bool
-	since   time.Time // start of the current uninterrupted success or failure period
+	unknown bool      // latest probe was inconclusive (for example, probe DNS failed)
+	since   time.Time // start of the current uninterrupted confirmed success or failure period
 	checked time.Time
 	latency time.Duration
 	err     string
+	// probeErr records the latest inconclusive probe diagnostic separately from
+	// the last confirmed health result.
+	probeErr     string
+	probeChecked time.Time
 }
 
-// record updates the latest result, restarting the duration only on status changes.
+// record updates the latest confirmed result, restarting the duration on status
+// changes or after an inconclusive period so unknown time never satisfies
+// failover hysteresis.
 func (h *health) record(ok bool, latency time.Duration, err string, now time.Time) {
-	if !h.known || h.ok != ok {
+	if !h.known || h.unknown || h.ok != ok {
 		h.since = now
 	}
-	h.known, h.ok, h.checked, h.latency, h.err = true, ok, now, latency, err
+	h.known, h.ok, h.unknown, h.checked, h.latency, h.err = true, ok, false, now, latency, err
+	h.probeErr, h.probeChecked = "", time.Time{}
 }
 
-// down reports sustained failure for downAfter; untested connections remain usable.
+// recordUnknown marks the latest probe cycle as inconclusive without altering
+// the last confirmed health result.
+func (h *health) recordUnknown(err string, now time.Time) {
+	h.unknown = true
+	h.probeErr = err
+	h.probeChecked = now
+}
+
+// healthy reports a confirmed responsive connection.
+func (h *health) healthy() bool {
+	return h != nil && h.known && !h.unknown && h.ok
+}
+
+// down reports sustained confirmed failure for downAfter; untested and unknown
+// connections remain usable.
 func (h *health) down(now time.Time, downAfter time.Duration) bool {
-	return h != nil && h.known && !h.ok && now.Sub(h.since) >= downAfter
+	return h != nil && h.known && !h.unknown && !h.ok && now.Sub(h.since) >= downAfter
 }
 
 // pick applies failover hysteresis. A usable active member yields to a higher
-// priority only after upAfter of success. Once active has failed for downAfter,
-// choose the first currently responsive member; keep active if none respond.
+// priority only after upAfter of confirmed success. Once active has failed for
+// downAfter, choose the first currently responsive member; keep active if none
+// respond.
 func pick(chain []string, cur string, hs map[string]*health, now time.Time, downAfter, upAfter time.Duration) string {
 	if len(chain) == 0 {
 		return model.TargetBlock
@@ -57,14 +82,14 @@ func pick(chain []string, cur string, hs map[string]*health, now time.Time, down
 	}
 	if cur == model.TargetDirect || !hs[cur].down(now, downAfter) {
 		for _, m := range chain[:ci] {
-			if h := hs[m]; m == model.TargetDirect || (h != nil && h.known && h.ok && now.Sub(h.since) >= upAfter) {
+			if h := hs[m]; m == model.TargetDirect || (h.healthy() && now.Sub(h.since) >= upAfter) {
 				return m
 			}
 		}
 		return cur
 	}
 	for _, m := range chain {
-		if h := hs[m]; m != cur && (m == model.TargetDirect || (h != nil && h.known && h.ok)) {
+		if h := hs[m]; m != cur && (m == model.TargetDirect || h.healthy()) {
 			return m
 		}
 	}
@@ -92,7 +117,11 @@ func (d *Daemon) runFailover(ctx context.Context) {
 					h = &health{}
 					d.health[id] = h
 				}
-				h.record(r.err == nil, r.latency, errText(r.err), now)
+				if r.unknown {
+					h.recordUnknown(errText(r.err), now)
+				} else {
+					h.record(r.err == nil, r.latency, errText(r.err), now)
+				}
 			}
 			d.switchLocked(now)
 			d.mu.Unlock()
@@ -132,23 +161,66 @@ func connectionEnabled(cfg *model.Config, id string) bool {
 type probeResult struct {
 	latency time.Duration
 	err     error
+	unknown bool
 }
 
-// probeAll probes members concurrently with per-request deadlines derived from the interval.
+// probeDNSError marks an inconclusive probe cycle caused by DNS resolution
+// failure rather than an outbound connectivity failure.
+type probeDNSError struct {
+	host  string
+	cause error
+}
+
+func (e *probeDNSError) Error() string {
+	return fmt.Sprintf("probe address %s did not resolve: %v", e.host, e.cause)
+}
+
+func (e *probeDNSError) Unwrap() error { return e.cause }
+
+// probeTarget is a parsed and address-resolved HTTP probe destination shared
+// across all outbound checks in a single probeAll cycle.
+type probeTarget struct {
+	rawURL string
+	host   string
+	addr   netip.Addr
+	port   uint16
+}
+
+// probeAll resolves a named probe target once per cycle under its own bounded
+// DNS deadline, then probes members concurrently so each outbound check gets a
+// fresh probe deadline.
 func (d *Daemon) probeAll(ctx context.Context, ids []string, f model.Failover) map[string]probeResult {
 	timeout := min(10*time.Second, max(3*time.Second, time.Duration(f.Interval)*time.Second))
+	return d.probeAllWithTimeouts(ctx, ids, f.URL, timeout, timeout)
+}
+
+func (d *Daemon) probeAllWithTimeouts(ctx context.Context, ids []string, rawURL string, dnsTimeout, probeTimeout time.Duration) map[string]probeResult {
 	out := make(map[string]probeResult, len(ids))
+	if len(ids) == 0 {
+		return out
+	}
+	dnsCtx, dnsCancel := context.WithTimeout(ctx, dnsTimeout)
+	target, err := d.resolveProbeTarget(dnsCtx, rawURL)
+	dnsCancel()
+	if err != nil {
+		var dnsErr *probeDNSError
+		unknown := errors.As(err, &dnsErr)
+		for _, id := range ids {
+			out[id] = probeResult{err: err, unknown: unknown}
+		}
+		return out
+	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			pctx, cancel := context.WithTimeout(ctx, timeout)
+			pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 			defer cancel()
-			lat, err := d.probe(pctx, id, f.URL)
+			lat, err := d.probeTarget(pctx, id, target)
 			mu.Lock()
-			out[id] = probeResult{lat, err}
+			out[id] = probeResult{latency: lat, err: err}
 			mu.Unlock()
 		}()
 	}
@@ -156,28 +228,122 @@ func (d *Daemon) probeAll(ctx context.Context, ids []string, f model.Failover) m
 	return out
 }
 
+func sameDNSQuestion(a, b dns.Question) bool {
+	return a.Qtype == b.Qtype && a.Qclass == b.Qclass &&
+		strings.EqualFold(dns.CanonicalName(a.Name), dns.CanonicalName(b.Name))
+}
+
+// resolveProbeHost resolves a named probe host through the configured protected
+// DNS path without falling back to the plaintext system resolver.
+func (d *Daemon) resolveProbeHost(ctx context.Context, host string) (netip.Addr, error) {
+	d.mu.Lock()
+	resolver := d.dns
+	d.mu.Unlock()
+	if resolver == nil {
+		return netip.Addr{}, &probeDNSError{host: host, cause: errors.New("protected DNS is not running")}
+	}
+	q := new(dns.Msg)
+	q.SetQuestion(dns.Fqdn(strings.ToLower(host)), dns.TypeA)
+	r, _ := resolver.ResolveProtected(ctx, q)
+	if err := context.Cause(ctx); err != nil {
+		return netip.Addr{}, &probeDNSError{host: host, cause: err}
+	}
+	if r == nil || r.Rcode != dns.RcodeSuccess || r.Truncated || len(r.Question) != 1 || !sameDNSQuestion(r.Question[0], q.Question[0]) {
+		rcode := "no reply"
+		if r != nil {
+			rcode = dns.RcodeToString[r.Rcode]
+		}
+		return netip.Addr{}, &probeDNSError{host: host, cause: fmt.Errorf("protected DNS returned %s", rcode)}
+	}
+	ips := geoAnswerIPs(q.Question[0], r.Answer)
+	if len(ips) == 0 {
+		return netip.Addr{}, &probeDNSError{host: host, cause: errors.New("protected DNS returned no IPv4 addresses")}
+	}
+	return ips[0], nil
+}
+
+func probeHostKey(host string) string {
+	return strings.ToLower(strings.TrimSuffix(host, "."))
+}
+
+func (d *Daemon) cacheProbeAddr(host string, addr netip.Addr) {
+	if !addr.IsValid() {
+		return
+	}
+	key := probeHostKey(host)
+	d.mu.Lock()
+	if d.probeAddrs == nil {
+		d.probeAddrs = map[string]netip.Addr{}
+	}
+	d.probeAddrs[key] = addr
+	d.mu.Unlock()
+}
+
+func (d *Daemon) cachedProbeAddr(host string) (netip.Addr, bool) {
+	key := probeHostKey(host)
+	d.mu.Lock()
+	addr, ok := d.probeAddrs[key]
+	d.mu.Unlock()
+	return addr, ok && addr.IsValid()
+}
+
+// resolveProbeTarget parses rawURL and resolves a named host once through the
+// configured protected DNS path. If resolution fails after an earlier success
+// for the same host, it reuses the last resolved address so a failover chain
+// carrying the router's own DNS can still detect a dead active member and
+// switch to a healthy backup instead of deadlocking in unknown state.
+func (d *Daemon) resolveProbeTarget(ctx context.Context, rawURL string) (probeTarget, error) {
+	u, port, err := model.ParseProbeURL(rawURL)
+	if err != nil {
+		return probeTarget{}, err
+	}
+	host := u.Hostname()
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		addr, err = d.resolveProbeHost(ctx, host)
+		if err != nil {
+			var dnsErr *probeDNSError
+			if errors.As(err, &dnsErr) {
+				if cached, ok := d.cachedProbeAddr(host); ok {
+					addr = cached
+					err = nil
+				}
+			}
+		} else {
+			d.cacheProbeAddr(host, addr)
+		}
+		if err != nil {
+			return probeTarget{}, err
+		}
+	}
+	return probeTarget{rawURL: rawURL, host: host, addr: addr.Unmap(), port: port}, nil
+}
+
 // probe sends one HTTP request through a connection; any response proves
-// reachability, regardless of content. It resolves the probe host locally
-// because a WireGuard outbound may lack a sing-box DNS resolver.
+// reachability, regardless of content. It resolves a named probe host through
+// the configured protected DNS path because a WireGuard outbound may lack a
+// sing-box DNS resolver, and never falls back to the system resolver.
 func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, error) {
+	if !connectionEnabled(d.live.Load(), id) {
+		return 0, fmt.Errorf("connection is not running")
+	}
+	if _, _, ok := d.eng.Outbound(id); !ok {
+		return 0, fmt.Errorf("connection is not running")
+	}
+	target, err := d.resolveProbeTarget(ctx, rawURL)
+	if err != nil {
+		return 0, err
+	}
+	return d.probeTarget(ctx, id, target)
+}
+
+func (d *Daemon) probeTarget(ctx context.Context, id string, target probeTarget) (time.Duration, error) {
 	if !connectionEnabled(d.live.Load(), id) {
 		return 0, fmt.Errorf("connection is not running")
 	}
 	out, engCtx, ok := d.eng.Outbound(id)
 	if !ok {
 		return 0, fmt.Errorf("connection is not running")
-	}
-	u, port, err := model.ParseProbeURL(rawURL)
-	if err != nil {
-		return 0, err
-	}
-	addr, err := netip.ParseAddr(u.Hostname())
-	if err != nil {
-		ips, lerr := net.DefaultResolver.LookupNetIP(ctx, "ip4", u.Hostname())
-		if lerr != nil || len(ips) == 0 {
-			return 0, fmt.Errorf("probe address %s did not resolve: %v", u.Hostname(), lerr)
-		}
-		addr = ips[0]
 	}
 	// sing-box outbounds need the engine context; cancellation follows our ctx.
 	dctx, cancel := context.WithCancel(engCtx)
@@ -186,7 +352,7 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 	defer stop()
 
 	start := time.Now()
-	conn, err := out.DialContext(dctx, "tcp", M.SocksaddrFrom(addr.Unmap(), port))
+	conn, err := out.DialContext(dctx, "tcp", M.SocksaddrFrom(target.addr, target.port))
 	if err != nil {
 		return 0, err
 	}
@@ -197,11 +363,11 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 			DisableKeepAlives: true,
 			// Probe reachability only: root certificates may be absent,
 			// and the request carries no secrets.
-			TLSClientConfig: &tls.Config{ServerName: u.Hostname(), InsecureSkipVerify: true},
+			TLSClientConfig: &tls.Config{ServerName: target.host, InsecureSkipVerify: true},
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target.rawURL, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -375,11 +541,14 @@ type FailoverInfo struct {
 
 // ConnHealth exposes the latest HTTP reachability probe through a connection.
 type ConnHealth struct {
-	OK      bool      `json:"ok"`
-	Checked time.Time `json:"checked"`
-	Since   time.Time `json:"since"` // start of the current health state
-	Latency int64     `json:"latency_ms"`
-	Error   string    `json:"error,omitempty"`
+	OK           bool      `json:"ok"`
+	Unknown      bool      `json:"unknown,omitempty"`
+	Checked      time.Time `json:"checked"`
+	Since        time.Time `json:"since"` // start of the current health state
+	Latency      int64     `json:"latency_ms"`
+	Error        string    `json:"error,omitempty"`
+	ProbeError   string    `json:"probe_error,omitempty"`
+	ProbeChecked time.Time `json:"probe_checked,omitempty"`
 }
 
 // failoverInfoLocked snapshots chain choices and connection health while d.mu is held.
@@ -400,8 +569,17 @@ func (d *Daemon) failoverInfoLocked() (map[string]FailoverInfo, map[string]ConnH
 			continue
 		}
 		h := d.health[id]
-		if h != nil && h.known {
-			hs[id] = ConnHealth{OK: h.ok, Checked: h.checked, Since: h.since, Latency: h.latency.Milliseconds(), Error: h.err}
+		if h != nil && (h.known || h.unknown) {
+			hs[id] = ConnHealth{
+				OK:           h.ok,
+				Unknown:      h.unknown,
+				Checked:      h.checked,
+				Since:        h.since,
+				Latency:      h.latency.Milliseconds(),
+				Error:        h.err,
+				ProbeError:   h.probeErr,
+				ProbeChecked: h.probeChecked,
+			}
 		}
 	}
 	return fo, hs

@@ -3,7 +3,9 @@ package dnsfront
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +19,18 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
+
+// nextQueryID returns a cryptographically random DNS transaction ID.
+// Tests may override it to make upstream IDs deterministic.
+var nextQueryID = randomQueryID
+
+func randomQueryID() (uint16, error) {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, err
+	}
+	return binary.BigEndian.Uint16(b[:]), nil
+}
 
 // clientKey carries the actual DNS socket peer, not data supplied by the requester.
 type clientKey struct{}
@@ -161,8 +175,17 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 }
 
 // exchangeWire sends DNS over UDP or TLS and retries truncated UDP answers over TCP.
+// Each wire exchange uses a copied message with an independent random ID and
+// validates that the reply matches both that ID and the single question before
+// restoring the client's original ID.
 func (s *Server) exchangeWire(ctx context.Context, u model.Upstream, req *dns.Msg, open dialFunc) (*dns.Msg, error) {
 	exchange := func(network string) (*dns.Msg, error) {
+		id, err := nextQueryID()
+		if err != nil {
+			return nil, err
+		}
+		q := req.Copy()
+		q.Id = id
 		conn, err := open(ctx, network, "")
 		if err != nil {
 			return nil, err
@@ -186,8 +209,15 @@ func (s *Server) exchangeWire(ctx context.Context, u model.Upstream, req *dns.Ms
 			}
 		}
 		c := &dns.Client{Net: network, UDPSize: dns.DefaultMsgSize}
-		resp, _, err := c.ExchangeWithConnContext(ctx, req, &dns.Conn{Conn: conn, UDPSize: dns.DefaultMsgSize})
-		return resp, err
+		resp, _, err := c.ExchangeWithConnContext(ctx, q, &dns.Conn{Conn: conn, UDPSize: dns.DefaultMsgSize})
+		if err != nil {
+			return nil, err
+		}
+		if !validResponse(q, resp) {
+			return nil, errors.New("DNS response mismatch")
+		}
+		resp.Id = req.Id
+		return resp, nil
 	}
 	if u.Kind == model.UpstreamTLS {
 		return exchange("tcp")
@@ -201,8 +231,10 @@ func (s *Server) exchangeWire(ctx context.Context, u model.Upstream, req *dns.Ms
 
 // validResponse binds a DNS response to the requested ID and single question.
 func validResponse(q, r *dns.Msg) bool {
-	if !r.Response || r.Id != q.Id || len(r.Question) != 1 || len(q.Question) != 1 {
+	if q == nil || r == nil || !r.Response || r.Id != q.Id || len(r.Question) != 1 || len(q.Question) != 1 {
 		return false
 	}
-	return r.Question[0] == q.Question[0]
+	rq, qq := r.Question[0], q.Question[0]
+	return rq.Qtype == qq.Qtype && rq.Qclass == qq.Qclass &&
+		dns.CanonicalName(rq.Name) == dns.CanonicalName(qq.Name)
 }

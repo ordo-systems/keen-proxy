@@ -1057,7 +1057,7 @@ func domainConflicts(cfg *model.Config, records []domaincache.Record) map[string
 		if g.Disabled || &cfg.Groups[i] == scoped {
 			continue
 		}
-		if g.IsGeo() || len(g.UDPPorts) != 0 {
+		if g.IsGeo() || len(g.UDPPorts) != 0 || g.Target == model.TargetBlock {
 			continue
 		}
 		m := compile.NewDomainMatcher(&model.Config{Groups: []model.Group{g}})
@@ -1098,7 +1098,7 @@ func dnsRouteNote(cfg *model.Config, records []domaincache.Record, raw, ip strin
 	names := []string{}
 	scoped := cfg.OpenWrtGroup()
 	for i, g := range cfg.Groups {
-		if g.Disabled || &cfg.Groups[i] == scoped {
+		if g.Disabled || &cfg.Groups[i] == scoped || g.Target == model.TargetBlock {
 			continue
 		}
 		if !strings.Contains(raw, compile.DomainTag(g)) {

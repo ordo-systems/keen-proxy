@@ -321,5 +321,12 @@ func (d *Daemon) recordDNSBlock(name, client, source string) {
 	d.featureMu.Lock()
 	d.dnsInfo.Blocked++
 	d.featureMu.Unlock()
-	d.journals[journal.Routes].Add(journal.Entry{Host: name, Client: client, Network: "dns", Outbound: "block", Source: source, Rule: "DNS: " + source})
+	d.journals[journal.Routes].Add(journal.Entry{
+		Host:     stats.HostOf(adapter.InboundContext{Domain: name}),
+		Client:   client,
+		Network:  "dns",
+		Outbound: "block",
+		Source:   source,
+		Rule:     "DNS: " + source,
+	})
 }

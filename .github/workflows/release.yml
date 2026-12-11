@@ -227,15 +227,15 @@ jobs:
         run: |
           version=$(awk '$1 == "go" {print $2}' go.mod)
           echo "version=$version" >> "$GITHUB_OUTPUT"
+      # Tagged-source assets must not restore shared caches: jobs on main can write them.
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7
         with:
           go-version: ${{ steps.go-version.outputs.version }}
-          cache-dependency-path: go.sum
+          cache: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: '22'
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+          package-manager-cache: false
       - name: Verify and build historical source without AWG certification
         if: steps.contract.outputs.historical == 'true'
         env:

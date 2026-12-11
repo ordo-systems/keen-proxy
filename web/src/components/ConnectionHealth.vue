@@ -2,16 +2,34 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { store } from '../store'
-import { useHealthState } from '../health'
+import { hasProbeTime, useHealthState } from '../health'
 const props = defineProps<{ id: string; compact?: boolean }>()
 const { t, locale } = useI18n()
 // Display HTTP probe freshness; a running process alone does not imply connectivity.
 const appliedOff = computed(() => !!store.applied.value?.connections?.find((connection) => connection.id === props.id)?.disabled)
 const health = computed(() => appliedOff.value ? undefined : store.state.status?.health?.[props.id])
+const unknown = computed(() => !!health.value?.unknown)
 const tone = useHealthState(() => health.value, () => store.state.config?.failover?.interval)
-const label = computed(() => appliedOff.value ? t('conn.probesOff') : tone.value === 'up' ? t('conn.probeLatency', { ms: health.value!.latency_ms }) : t(`conn.probe${tone.value === 'down' ? 'Down' : tone.value === 'stale' ? 'Stale' : 'Unknown'}`))
-const checked = computed(() => health.value ? new Date(health.value.checked).toLocaleTimeString(locale.value) : '')
-const title = computed(() => appliedOff.value ? t('conn.probesOff') : [t('conn.probeHint'), label.value, checked.value ? t('conn.probeChecked', { time: checked.value }) : '', health.value?.error ?? ''].filter(Boolean).join(' · '))
+const label = computed(() => {
+  if (appliedOff.value) return t('conn.probesOff')
+  if (unknown.value) return t('conn.probeInconclusive')
+  if (tone.value === 'up') return t('conn.probeLatency', { ms: health.value!.latency_ms })
+  return t(`conn.probe${tone.value === 'down' ? 'Down' : tone.value === 'stale' ? 'Stale' : 'Unknown'}`)
+})
+const checked = computed(() => {
+  const h = health.value
+  if (!h) return ''
+  const raw = h.unknown ? h.probe_checked : h.checked
+  return hasProbeTime(raw) ? new Date(raw!).toLocaleTimeString(locale.value) : ''
+})
+const lastConfirmed = computed(() => {
+  const h = health.value
+  if (!h?.unknown || !hasProbeTime(h.checked)) return ''
+  const time = new Date(h.checked).toLocaleTimeString(locale.value)
+  return h.ok ? t('conn.probeLastOk', { ms: h.latency_ms, time }) : t('conn.probeLastDown', { time })
+})
+const diagnostic = computed(() => health.value?.unknown ? (health.value.probe_error ?? '') : (health.value?.error ?? ''))
+const title = computed(() => appliedOff.value ? t('conn.probesOff') : [t('conn.probeHint'), label.value, checked.value ? t('conn.probeChecked', { time: checked.value }) : '', lastConfirmed.value, diagnostic.value].filter(Boolean).join(' · '))
 </script>
 <template>
   <span :class="['connection-health', appliedOff ? 'off' : tone, { compact }]" :title="title" :aria-label="title">
@@ -20,7 +38,8 @@ const title = computed(() => appliedOff.value ? t('conn.probesOff') : [t('conn.p
     <template v-if="!compact && !appliedOff">
       <small v-if="checked">{{ t('conn.probeChecked', { time: checked }) }}</small>
       <small v-else>{{ t('conn.probeHint') }}</small>
-      <small v-if="health?.error" class="probe-error">{{ health.error }}</small>
+      <small v-if="lastConfirmed">{{ lastConfirmed }}</small>
+      <small v-if="diagnostic" class="probe-error">{{ diagnostic }}</small>
     </template>
   </span>
 </template>

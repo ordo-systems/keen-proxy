@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -79,6 +80,7 @@ type Manager struct {
 	rollbackReady       releaseIdentity
 	checked             time.Time
 	checkFailed         bool
+	prefsWarned         atomic.Bool
 }
 
 func (m *Manager) installed() installState {
@@ -116,19 +118,33 @@ func readInstall(r io.Reader) installState {
 	return s
 }
 
+func defaultSchedule() schedule {
+	return schedule{Preferences: Preferences{Time: defaultTime}}
+}
+
 func (m *Manager) settings() (schedule, error) {
-	s := schedule{Preferences: Preferences{Time: defaultTime}}
-	b, err := os.ReadFile(filepath.Join(m.dir, "preferences.json"))
+	defaults := defaultSchedule()
+	path := filepath.Join(m.dir, "preferences.json")
+	b, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return s, nil
+		m.prefsWarned.Store(false)
+		return defaults, nil
 	}
 	if err != nil {
-		return s, err
+		return defaults, err
 	}
+	var s schedule
 	if err = json.Unmarshal(b, &s); err == nil && !validTime(s.Time) {
 		err = ErrPreferences
 	}
-	return s, err
+	if err != nil {
+		if m.prefsWarned.CompareAndSwap(false, true) && m.log != nil {
+			m.log.Warn("invalid update preferences; falling back to defaults with scheduled installation disabled", "path", path, "err", err)
+		}
+		return defaults, nil
+	}
+	m.prefsWarned.Store(false)
+	return s, nil
 }
 
 func validTime(value string) bool {
@@ -141,7 +157,11 @@ func (m *Manager) save(s schedule) error {
 	if err != nil {
 		return err
 	}
-	return writePrivate(m.dir, "preferences.json", b)
+	if err := writePrivate(m.dir, "preferences.json", b); err != nil {
+		return err
+	}
+	m.prefsWarned.Store(false)
+	return nil
 }
 
 // Status reads persistent job state so a reconnected UI sees the same operation.
@@ -344,16 +364,38 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 }
 
+var (
+	syncFile = (*os.File).Sync
+	syncDir  = (*os.File).Sync
+)
+
 // writePrivate atomically publishes a state file within the private updater directory.
 func writePrivate(dir, name string, b []byte) error {
 	f, err := os.CreateTemp(dir, ".state-")
 	if err != nil {
 		return err
 	}
-	defer os.Remove(f.Name())
-	_, writeErr := f.Write(b)
-	if err := errors.Join(writeErr, f.Close()); err != nil {
+	tmp := f.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmp)
+		}
+	}()
+	_, err = f.Write(b)
+	if err == nil {
+		err = syncFile(f)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
 		return err
 	}
-	return os.Rename(f.Name(), filepath.Join(dir, name))
+	if err := os.Rename(tmp, filepath.Join(dir, name)); err != nil {
+		return err
+	}
+	renamed = true
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	return errors.Join(syncDir(d), d.Close())
 }

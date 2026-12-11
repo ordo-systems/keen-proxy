@@ -471,7 +471,7 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time
 		}
 	}
 
-	return resolver.resolveRaw(ctx, req)
+	return resolver.resolveRaw(ctx, req, true)
 }
 
 func (s *Server) shouldObserve(req, resp *dns.Msg, receivedAt time.Time) bool {
@@ -483,13 +483,19 @@ func (s *Server) shouldObserve(req, resp *dns.Msg, receivedAt time.Time) bool {
 // ResolveRaw uses configured upstreams without local synthetic block responses.
 // It reports the winning upstream receipt time; a synthetic failure has none.
 func (s *Server) ResolveRaw(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
-	return s.resolveRaw(ctx, req)
+	return s.resolveRaw(ctx, req, true)
+}
+
+// ResolveProtected uses only the configured upstream path without falling back
+// to the plaintext system resolver.
+func (s *Server) ResolveProtected(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
+	return s.resolveRaw(ctx, req, false)
 }
 
 // resolveRaw resolves through the configured upstreams and, on success, reports
 // the moment the winning exchange returned. The stamp precedes OnRoute so that
 // synchronous route journaling cannot skew it.
-func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
+func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, allowSystemFallback bool) (*dns.Msg, time.Time) {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(s.lifetime, cancel)
@@ -533,7 +539,7 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg) (*dns.Msg, time.T
 			}
 		}
 	}
-	if s.fallback.Port != 0 {
+	if allowSystemFallback && s.fallback.Port != 0 {
 		// Keep the fallback deadline visible after the transport cancels its own context.
 		fallbackCtx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 		defer cancel()

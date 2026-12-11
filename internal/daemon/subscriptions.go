@@ -223,9 +223,10 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	defer cancel()
 	st.cancelFetch = cancel
 	url, sendHWID := sub.URL, sub.SendHWID
+	lan := d.cfg.LAN.IngressInterfaces()
 	d.mu.Unlock()
 
-	body, userinfo, err := d.FetchSubscription(fetchCtx, url, sendHWID, subscription.AllowLocalLiteral)
+	body, userinfo, err := d.fetchSubscriptionWithLAN(fetchCtx, url, sendHWID, subscription.AllowLocalLiteral, lan)
 	var servers []subscription.Server
 	if err == nil {
 		servers, err = subscription.Parse(body)
@@ -702,7 +703,7 @@ func pickSubscription(sc compile.SubscriptionChain, cur string, hs map[string]*h
 	var bestLatency time.Duration
 	for _, m := range sc.Members {
 		h := hs[m]
-		if h == nil || !h.known || !h.ok {
+		if !h.healthy() {
 			continue
 		}
 		if best == "" || h.latency < bestLatency {
@@ -710,7 +711,7 @@ func pickSubscription(sc compile.SubscriptionChain, cur string, hs map[string]*h
 		}
 	}
 	h := hs[cur]
-	if h != nil && h.known && h.ok {
+	if h.healthy() {
 		// A substantial margin avoids flapping between close servers.
 		if best != "" && best != cur && bestLatency*2 < h.latency && h.latency-bestLatency > 50*time.Millisecond {
 			return best
@@ -903,4 +904,16 @@ func (d *Daemon) trackRemovedConnectionsLocked(prev, next *model.Config) {
 			d.retiredTags[cn.ID] = true
 		}
 	}
+}
+
+func (d *Daemon) fetchSubscriptionWithLAN(ctx context.Context, url string, sendHWID bool, policy subscription.DestinationPolicy, lan []string) ([]byte, *subscription.Userinfo, error) {
+	var secret string
+	if sendHWID {
+		var err error
+		secret, err = d.loadInstallationSecret()
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	return subscription.FetchWithLAN(ctx, url, secret, policy, lan)
 }

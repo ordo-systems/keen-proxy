@@ -180,7 +180,9 @@ integration: integration-netns-binary integration-adguard
 			ip netns add dnat-router && \
 			ip netns exec dnat-router sh /work/test/netns/dnat.sh $$backend && \
 			for ns in dnat-client dnat-server dnat-wan dnat-router; do ip netns del $$ns || exit; done || exit; \
-		done && sh /work/test/netns/run.sh'
+		done && ip netns add listener-router && \
+		ip netns exec listener-router sh /work/test/netns/listener-loop.sh && \
+		ip netns del listener-router && sh /work/test/netns/run.sh'
 
 integration-adguard: integration-netns-binary
 	docker build -t keenproxy-adguard-test -f test/netns/adguard.Dockerfile test/netns

@@ -167,6 +167,20 @@ func tlsOptions(q url.Values, defaultSNI string, forceTLS bool) (map[string]any,
 	return t, nil
 }
 
+// requiredTLSOptions resolves TLS settings for protocols that require TLS
+// (Hysteria2, TUIC, AnyTLS) and rejects explicit security=none rather than
+// returning a nil TLS map.
+func requiredTLSOptions(q url.Values, defaultSNI string) (map[string]any, error) {
+	t, err := tlsOptions(q, defaultSNI, true)
+	if err != nil {
+		return nil, err
+	}
+	if t == nil {
+		return nil, fmt.Errorf("security=%q is not supported: TLS is required", strings.ToLower(q.Get("security")))
+	}
+	return t, nil
+}
+
 // transport maps ws, grpc, http/h2, and httpupgrade; tcp/raw needs no transport.
 func transport(q url.Values) (map[string]any, error) {
 	kind := strings.ToLower(q.Get("type"))
@@ -506,7 +520,7 @@ func parseHysteria2(link string) (Outbound, error) {
 	if down, err := strconv.Atoi(strings.TrimSuffix(q.Get("down"), "mbps")); err == nil && down > 0 {
 		o["down_mbps"] = down
 	}
-	t, err := tlsOptions(q, host, true)
+	t, err := requiredTLSOptions(q, host)
 	if err != nil {
 		return nil, err
 	}
@@ -540,7 +554,7 @@ func parseTUIC(link string) (Outbound, error) {
 	if m := q.Get("udp_relay_mode"); m != "" {
 		o["udp_relay_mode"] = m
 	}
-	t, err := tlsOptions(q, host, true)
+	t, err := requiredTLSOptions(q, host)
 	if err != nil {
 		return nil, err
 	}
@@ -566,7 +580,7 @@ func parseAnyTLS(link string) (Outbound, error) {
 		return nil, err
 	}
 	o := Outbound{"type": "anytls", "server": host, "server_port": port, "password": u.User.Username()}
-	t, err := tlsOptions(q, host, true)
+	t, err := requiredTLSOptions(q, host)
 	if err != nil {
 		return nil, err
 	}

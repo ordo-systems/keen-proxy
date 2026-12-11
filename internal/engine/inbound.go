@@ -40,11 +40,21 @@ type inboundState struct {
 	held        bool
 	barrier     *admissionBarrier
 	listeners   []*gatedListener
+	local       *localDeliveryTracker
 	router      adapter.Router // immutable once published as an active generation
 }
 
 func newInboundState(held bool) *inboundState {
 	return &inboundState{held: held, barrier: &admissionBarrier{udpHeld: held}}
+}
+
+func (s *inboundState) ensureLocal(logger log.ContextLogger, scope *adapter.Scope) *localDeliveryTracker {
+	if s.local == nil {
+		s.local = newPlatformLocalDelivery(logger)
+		s.local.Start()
+		scope.Add(s.local.Close)
+	}
+	return s.local
 }
 
 func (s *inboundState) start(l *gatedListener, scope *adapter.Scope) error {
@@ -113,6 +123,8 @@ type gatedRedirect struct {
 	router   adapter.Router
 	logger   log.ContextLogger
 	listener gatedListener
+	port     uint16 // listen port; a local destination on it is a self-loop
+	local    *localDeliveryTracker
 	state    *inboundState
 }
 
@@ -122,6 +134,7 @@ func newGatedRedirect(ctx context.Context, router adapter.Router, logger log.Con
 		Adapter: inbound.NewAdapter(C.TypeRedirect, tag),
 		router:  router,
 		logger:  logger,
+		port:    options.ListenPort,
 		state:   state,
 	}
 	g.listener = gatedListener{
@@ -141,6 +154,9 @@ func (g *gatedRedirect) Start(stage adapter.StartStage, scope *adapter.Scope) er
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	if g.local == nil {
+		g.local = g.state.ensureLocal(g.logger, scope)
+	}
 	return g.state.start(&g.listener, scope)
 }
 
@@ -154,12 +170,47 @@ func (g *gatedRedirect) NewConnection(ctx context.Context, conn net.Conn, metada
 		g.logger.ErrorContext(ctx, "process connection from ", conn.RemoteAddr(), ": get redirect destination: ", err)
 		return
 	}
+	if redirectSelfLoop(destination, conn.LocalAddr()) || localListenerTarget(destination, g.port, g.local.receives) {
+		rejectSelfLoop(ctx, g.logger, conn, onClose)
+		return
+	}
 	metadata.Inbound = g.Tag()
 	metadata.InboundType = g.Type()
 	metadata.Destination = M.SocksaddrFromNetIP(destination)
 	metadata.OriginDestination = metadata.Destination
 	g.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	g.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+}
+
+// errListenerSelfLoop marks a flow addressed to an interception listener
+// itself. Routing it would reach private-address Direct, which dials the same
+// listener again and repeats until descriptors run out.
+var errListenerSelfLoop = errors.New("direct connection to the interception listener")
+
+// redirectSelfLoop reports whether a REDIRECT connection reached the listener
+// without NAT. Conntrack then reports the accepting socket's own address as
+// the original destination; a redirected connection keeps its remote one.
+func redirectSelfLoop(original netip.AddrPort, local net.Addr) bool {
+	listener := M.AddrPortFromNet(local)
+	return original.Port() == listener.Port() && original.Addr().Unmap() == listener.Addr().Unmap()
+}
+
+// localListenerTarget reports whether a flow on the listener port targets a
+// host local-delivery address. Diverted transit traffic keeps its remote
+// destination, so only this rare port match checks the cached local-delivery
+// snapshot.
+func localListenerTarget(destination netip.AddrPort, port uint16, local func(netip.Addr) bool) bool {
+	return destination.Port() == port && local(destination.Addr().Unmap())
+}
+
+// rejectSelfLoop closes a self-addressed connection quietly. Anyone who can
+// reach the router can trigger it, so it logs at debug level only.
+func rejectSelfLoop(ctx context.Context, logger log.ContextLogger, conn net.Conn, onClose N.CloseHandlerFunc) {
+	logger.DebugContext(ctx, "reject connection from ", conn.RemoteAddr(), ": ", errListenerSelfLoop)
+	conn.Close()
+	if onClose != nil {
+		onClose(errListenerSelfLoop)
+	}
 }
 
 // gatedTProxy intercepts UDP (and optionally TCP) like sing-box's tproxy
@@ -172,6 +223,8 @@ type gatedTProxy struct {
 	listener   gatedListener
 	udpNat     *tun.UDPNat
 	udpTimeout time.Duration
+	port       uint16 // listen port; a local destination on it is a self-loop
+	local      *localDeliveryTracker
 	state      *inboundState
 }
 
@@ -182,6 +235,7 @@ func newGatedTProxy(ctx context.Context, router adapter.Router, logger log.Conte
 		ctx:     ctx,
 		router:  router,
 		logger:  logger,
+		port:    options.ListenPort,
 		state:   state,
 	}
 	t.udpTimeout = time.Duration(options.UDPTimeout)
@@ -217,6 +271,9 @@ func (t *gatedTProxy) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	if t.local == nil {
+		t.local = t.state.ensureLocal(t.logger, scope)
+	}
 	if err := t.udpNat.Start(); err != nil {
 		return err
 	}
@@ -225,6 +282,9 @@ func (t *gatedTProxy) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 }
 
 func (t *gatedTProxy) InterfaceUpdated(ctx context.Context) {
+	if t.local != nil {
+		t.local.Refresh()
+	}
 	t.udpNat.Purge()
 }
 
@@ -232,6 +292,10 @@ func (t *gatedTProxy) NewConnection(ctx context.Context, conn net.Conn, metadata
 	metadata.Inbound = t.Tag()
 	metadata.InboundType = t.Type()
 	metadata.Destination = M.SocksaddrFromNet(conn.LocalAddr()).Unwrap()
+	if localListenerTarget(metadata.Destination.AddrPort(), t.port, t.local.receives) {
+		rejectSelfLoop(ctx, t.logger, conn, onClose)
+		return
+	}
 	t.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	t.router.RouteConnectionEx(ctx, conn, metadata, onClose)
 }
@@ -261,6 +325,10 @@ func (t *gatedTProxy) newPacket(socket *listener.Listener, packet, oob []byte, s
 	destination, err := redir.GetOriginalDestinationFromOOB(oob)
 	if err != nil {
 		t.logger.Warn("process packet from ", source, ": get tproxy destination: ", err)
+		return
+	}
+	if localListenerTarget(destination, t.port, t.local.receives) {
+		t.logger.Debug("drop packet from ", source, ": ", errListenerSelfLoop)
 		return
 	}
 	t.udpNat.NewPacket([][]byte{packet}, source, M.SocksaddrFromNetIP(destination), socket)

@@ -24,10 +24,11 @@ import {
 import { useI18n } from 'vue-i18n'
 import { store } from '../store'
 import { api } from '../api'
-import type { Connection, RouterInterface } from '../types'
+import type { Config, Connection, RouterInterface } from '../types'
 import {
   classifyConnectionImport,
   connectionErrorKey,
+  createTokenValidationGate,
   DRAFT_CHANGED,
   importConnections,
   manualConnection,
@@ -40,6 +41,7 @@ import {
 import { slugify } from '../wgconf'
 import { protocolOf, serverOf } from '../conn'
 import { boundRouterInterface, canUseRouterVPN, routerInterfaceID, routerInterfaceName } from '../routerInterface'
+import PanelTokenModal from './PanelTokenModal.vue'
 import RouterInterfaceSelect from './RouterInterfaceSelect.vue'
 // Owns unsaved input; only a validated selected profile is added to the shared draft.
 const emit = defineEmits<{ close: []; saved: [id: string] }>()
@@ -243,6 +245,7 @@ onMounted(() => window.addEventListener('beforeunload', beforeUnload))
 onUnmounted(() => {
   alive = false
   fileSequence++
+  cancelTokenPrompt()
   window.removeEventListener('beforeunload', beforeUnload)
 })
 function resetFileInput() {
@@ -406,8 +409,23 @@ function report(cause: unknown, fallback = 'ui.invalid') {
   error.value = key === 'duplicate' ? t('ui.duplicate') : t(connectionErrorKey(cause, fallback))
 }
 
-// Validate the profile as a draft edit without saving or starting the engine.
-async function build(): Promise<Connection> {
+const tokenGate = createTokenValidationGate<{ kind: 'validate' | 'save'; connection: Connection }>()
+const tokenPromptOpen = ref(false)
+const tokenError = ref('')
+
+function cancelTokenPrompt() {
+  tokenGate.cancel()
+  tokenPromptOpen.value = false
+  tokenError.value = ''
+}
+
+watch(step, () => {
+  cancelTokenPrompt()
+})
+
+// Decode and build the candidate connection before pinning the draft snapshot
+// for server validation (so async decoders like pastedAmnezia can advance fileSequence).
+async function prepareCandidate(): Promise<Connection> {
   let candidate: Connection
   if (isRouterInterface.value) {
     if (!canUseRouterDevice.value) throw new Error('routerDevice')
@@ -437,37 +455,106 @@ async function build(): Promise<Connection> {
     }
   }
   validateIdentity(candidate)
-  const config = store.state.config
-  if (!config) throw new Error(DRAFT_CHANGED)
-  const seq = fileSequence
-  await store.validateDraftEdit({ ...config, connections: [...(config.connections ?? []), candidate] })
+  return candidate
+}
+
+// Validate the prepared candidate against its pinned draft snapshot without saving or starting the engine.
+async function validatePrepared(
+  candidate: Connection,
+  pinnedConfig: Config,
+  pinnedSnapshot: string,
+  pinnedSeq: number,
+  oneShotToken?: string,
+): Promise<Connection> {
   if (!alive) throw new Error(STALE_IMPORT)
-  if (seq !== fileSequence || store.state.config !== config) throw new Error(DRAFT_CHANGED)
+  if (pinnedSeq !== fileSequence || store.state.config !== pinnedConfig || JSON.stringify(pinnedConfig) !== pinnedSnapshot) {
+    throw new Error(DRAFT_CHANGED)
+  }
+  await store.validateDraftEdit({ ...pinnedConfig, connections: [...(pinnedConfig.connections ?? []), candidate] }, oneShotToken)
+  if (!alive) throw new Error(STALE_IMPORT)
+  if (pinnedSeq !== fileSequence || store.state.config !== pinnedConfig || JSON.stringify(pinnedConfig) !== pinnedSnapshot) {
+    throw new Error(DRAFT_CHANGED)
+  }
   if (isRouterInterface.value && (!canUseRouterDevice.value || routerDevice.value !== boundRouterInterface(candidate))) throw new Error(DRAFT_CHANGED)
   return candidate
 }
-async function validate() {
-  if (busy.value) return
+
+function finishAction(outcome: { kind: 'validate' | 'save'; connection: Connection }) {
+  if (outcome.kind === 'validate') {
+    validated.value = outcome.connection
+    step.value = 2
+    return
+  }
+  store.state.config!.connections!.push(outcome.connection)
+  saved.value = true
+  message.info(t('ui.afterApply'))
+  emit('saved', outcome.connection.id)
+}
+
+function handleActionError(cause: unknown) {
+  if (!alive || (cause as Error).message === STALE_IMPORT) return
+  if ((cause as Error).message === DRAFT_CHANGED) {
+    validated.value = null
+    step.value = 1
+    error.value = t('ui.configChanged')
+    return
+  }
+  report(cause)
+}
+
+async function runAction(kind: 'validate' | 'save') {
   busy.value = true
   error.value = ''
   fieldError.value = ''
   try {
-    const c = await build()
+    const candidate = await prepareCandidate()
     if (!alive) return
-    validated.value = c
-    step.value = 2
-  } catch (e) {
-    if (!alive || (e as Error).message === STALE_IMPORT) return
-    if ((e as Error).message === DRAFT_CHANGED) {
-      validated.value = null
-      step.value = 1
-      error.value = t('ui.configChanged')
+    const pinnedConfig = store.state.config
+    if (!pinnedConfig) throw new Error(DRAFT_CHANGED)
+    const pinnedSnapshot = JSON.stringify(pinnedConfig)
+    const pinnedSeq = fileSequence
+    const result = await tokenGate.run(async (oneShotToken) => ({
+      kind,
+      connection: await validatePrepared(candidate, pinnedConfig, pinnedSnapshot, pinnedSeq, oneShotToken),
+    }))
+    if (!alive || result.status === 'stale') return
+    if (result.status === 'token_required') {
+      tokenError.value = ''
+      tokenPromptOpen.value = true
       return
     }
-    report(e)
+    finishAction(result.value)
+  } catch (cause) {
+    handleActionError(cause)
   } finally {
     busy.value = false
   }
+}
+
+async function retryWithToken(credential: string) {
+  if (busy.value) return
+  busy.value = true
+  tokenError.value = ''
+  try {
+    const result = await tokenGate.retry(credential)
+    if (!alive) return
+    if (result.status === 'token_required') {
+      tokenError.value = t('dialog.tokenRejected')
+      return
+    }
+    tokenPromptOpen.value = false
+    if (result.status === 'ok') finishAction(result.value)
+  } catch (cause) {
+    tokenPromptOpen.value = false
+    handleActionError(cause)
+  } finally {
+    busy.value = false
+  }
+}
+
+async function validate() {
+  if (busy.value) return
+  await runAction('validate')
 }
 // Revalidate against the current draft before adding the profile; Apply remains separate.
 async function save() {
@@ -477,26 +564,7 @@ async function save() {
     step.value = 1
     return
   }
-  busy.value = true
-  try {
-    const c = await build()
-    if (!alive) return
-    store.state.config!.connections!.push(c)
-    saved.value = true
-    message.info(t('ui.afterApply'))
-    emit('saved', c.id)
-  } catch (cause) {
-    if (!alive || (cause as Error).message === STALE_IMPORT) return
-    if ((cause as Error).message === DRAFT_CHANGED) {
-      validated.value = null
-      step.value = 1
-      error.value = t('ui.configChanged')
-      return
-    }
-    report(cause)
-  } finally {
-    busy.value = false
-  }
+  await runAction('save')
 }
 </script>
 <template>
@@ -828,6 +896,16 @@ async function save() {
         <NButton :disabled="busy" @click="step = 1">{{ t('ui.back') }}</NButton>
       </div>
     </div>
+    <PanelTokenModal
+      :show="tokenPromptOpen"
+      :busy="busy"
+      :error="tokenError"
+      :title="t('dialog.tokenTitle')"
+      :hint="t('dialog.tokenHint')"
+      :submit-label="t('dialog.tokenSubmit')"
+      @submit="retryWithToken"
+      @cancel="cancelTokenPrompt"
+    />
   </div>
 </template>
 <style scoped>

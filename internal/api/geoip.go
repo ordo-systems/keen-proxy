@@ -42,6 +42,9 @@ func (s *Server) geoDatabases(w http.ResponseWriter, r *http.Request) {
 // updateGeo downloads one applied database (even a disabled one) or all
 // enabled databases. Download errors are returned with the updated states.
 func (s *Server) updateGeo(w http.ResponseWriter, r *http.Request) {
+	if !requireBrowserJSON(w, r) {
+		return
+	}
 	var req struct {
 		ID string `json:"id"`
 	}

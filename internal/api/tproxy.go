@@ -42,11 +42,21 @@ func (s *Server) retryTProxy(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
 	if err := d.RetrySavedTProxy(ctx); err != nil {
-		status := http.StatusUnprocessableEntity
 		if errors.Is(err, daemon.ErrStartupNotBlocked) {
-			status = http.StatusConflict
+			writeError(w, http.StatusConflict, err.Error())
+			return
 		}
-		writeError(w, status, err.Error())
+		if errors.Is(err, daemon.ErrNativeSRSMissing) {
+			writeError(w, http.StatusUnprocessableEntity, daemon.ErrNativeSRSMissing.Error())
+			return
+		}
+		msg := err.Error()
+		if errors.Is(err, daemon.ErrEngineApply) && !s.tokenOK(r) {
+			// Engine construction errors can echo bytes of local files referenced
+			// by saved raw profiles; fixed recovery reasons stay visible.
+			msg = "configuration could not be applied"
+		}
+		writeError(w, http.StatusUnprocessableEntity, msg)
 		return
 	}
 	s.tproxyReadiness(w, r)

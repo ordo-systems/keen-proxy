@@ -287,11 +287,11 @@ export const store = {
     group.name = name
   },
 
-  validateDraftEdit(candidate: Config) {
+  validateDraftEdit(candidate: Config, oneShotToken?: string) {
     // An unfinished scope must not block staging its tunnel or group rules.
     // The server validates the candidate, and Apply always sends the full draft.
     const unfinished = invalidOpenWrtScope.value && openWrtScopeIssues(candidate).length !== 0
-    return api.validateConfig(unfinished ? { ...candidate, openwrt_scope: undefined } : candidate)
+    return api.validateConfig(unfinished ? { ...candidate, openwrt_scope: undefined } : candidate, oneShotToken)
   },
 
   configureOpenWrtScope() {

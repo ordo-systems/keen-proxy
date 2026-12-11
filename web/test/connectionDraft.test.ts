@@ -10,13 +10,16 @@ import {
   editedConnection,
   connectionDetourError,
   connectionErrorKey,
+  createTokenValidationGate,
   detourChoices,
   detourSourceError,
   hasDetourDependents,
+  isPanelTokenRefusal,
   parseEditedRawProfile,
   removeConnection,
   stageConnectionEdit,
 } from '../src/connectionDraft.ts'
+import { ApiError } from '../src/apiError.ts'
 import { boundRouterInterface, editRouterInterface, routerInterfaceID, routerInterfaceName } from '../src/routerInterface.ts'
 import type { Config, Connection } from '../src/types.ts'
 import { wireGuardToConf } from '../src/wgconf.ts'
@@ -1063,4 +1066,223 @@ test('WireGuard field errors from Add and Edit identify the field and leave the 
     })
     assert.deepEqual(config, before)
   }
+})
+
+test('a draft check refused for the panel token says that the token is needed', () => {
+  const refusal = new ApiError(403, 'panel token required for protected settings', 'panel_token_required')
+  assert.equal(isPanelTokenRefusal(refusal), true)
+  assert.equal(connectionErrorKey(refusal), 'dialog.errTokenRequired')
+  assert.equal(isPanelTokenRefusal(new ApiError(403, 'access restricted to local networks')), false)
+  assert.equal(connectionErrorKey(new ApiError(403, 'access restricted to local networks')), 'ui.invalid')
+})
+
+test('cancelling in-place token verification leaves the shared draft unchanged', async () => {
+  const router = routerCarrier('router')
+  const config = detourConfig(router)
+  const candidate: Connection = {
+    id: 'raw-tls',
+    name: 'Raw TLS',
+    type: 'singbox',
+    ...parseEditedRawProfile('{"outbound":{"type":"trojan","server":"192.0.2.1","server_port":443,"password":"p","tls":{"enabled":true,"certificate_path":"/etc/ssl/ca.pem"}}}'),
+    detour: router.id,
+  }
+  const gate = createTokenValidationGate<void>()
+  const validate = async (_draft: Config, oneShotToken?: string) => {
+    if (!oneShotToken) throw new ApiError(403, 'panel token required for protected settings', 'panel_token_required')
+  }
+
+  const first = await gate.run((token) => stageConnectionEdit(config, null, candidate, validate, () => true, token))
+  assert.deepEqual(first, { status: 'token_required', rejected: false })
+  assert.equal(gate.isOpen(), true)
+  assert.equal(gate.isRejected(), false)
+  assert.deepEqual(config.connections, [router])
+
+  gate.cancel()
+  assert.equal(gate.isOpen(), false)
+  assert.equal(gate.isRejected(), false)
+  assert.deepEqual(await gate.retry('secret'), { status: 'idle' })
+  assert.deepEqual(config.connections, [router])
+})
+
+test('retrying after in-place token verification saves into the shared draft without applying', async () => {
+  const router = routerCarrier('router')
+  const config = detourConfig(router)
+  const candidate: Connection = {
+    id: 'raw-tls',
+    name: 'Raw TLS',
+    type: 'singbox',
+    outbound: {
+      type: 'trojan',
+      server: '192.0.2.1',
+      server_port: 443,
+      password: 'p',
+      tls: { enabled: true, certificate_path: '/etc/ssl/ca.pem' },
+    },
+    detour: router.id,
+  }
+  const seenTokens: (string | undefined)[] = []
+  const validate = async (draft: Config, oneShotToken?: string) => {
+    seenTokens.push(oneShotToken)
+    assert.equal(draft.connections!.length, 2)
+    if (oneShotToken !== 'valid-panel-token') {
+      throw new ApiError(403, 'panel token required for protected settings', 'panel_token_required')
+    }
+  }
+  const gate = createTokenValidationGate<void>()
+
+  const initial = await gate.run((token) => stageConnectionEdit(config, null, candidate, validate, () => true, token))
+  assert.deepEqual(initial, { status: 'token_required', rejected: false })
+  assert.deepEqual(config.connections, [router])
+
+  const wrong = await gate.retry(' wrong-token ')
+  assert.deepEqual(wrong, { status: 'token_required', rejected: true })
+  assert.equal(gate.isOpen(), true)
+  assert.equal(gate.isRejected(), true)
+  assert.deepEqual(config.connections, [router])
+
+  const ok = await gate.retry('  valid-panel-token  ')
+  assert.deepEqual(ok, { status: 'ok', value: undefined })
+  assert.equal(gate.isOpen(), false)
+  assert.equal(gate.isRejected(), false)
+  assert.deepEqual(seenTokens, [undefined, 'wrong-token', 'valid-panel-token'])
+  assert.deepEqual(config.connections, [router, candidate])
+})
+
+test('unexpected retry failure closes the token gate and redacts the submitted credential', async () => {
+  const gate = createTokenValidationGate<void>()
+  const secret = 'one-shot-secret-value'
+  const initial = await gate.run(async (token) => {
+    if (!token) throw new ApiError(403, 'panel token required', 'panel_token_required')
+    throw new Error(`validation failed for ${token}`)
+  })
+  assert.equal(initial.status, 'token_required')
+  await assert.rejects(gate.retry(secret), (error: Error) => {
+    assert.equal(error.message.includes(secret), false)
+    assert.equal(error.message.includes('[redacted]'), true)
+    return true
+  })
+  assert.equal(gate.isOpen(), false)
+})
+
+test('editing a standalone raw sing-box profile without detour runs server validation and retries with a one-shot token', async () => {
+  const original: Connection = {
+    id: 'raw-standalone',
+    name: 'Standalone Raw',
+    type: 'singbox',
+    outbound: {
+      type: 'trojan',
+      server: '192.0.2.1',
+      server_port: 443,
+      password: 'p',
+      tls: { enabled: true, server_name: 'example.com' },
+    },
+  }
+  const config = detourConfig(original)
+  const form = {
+    open: true,
+    sbText: '{"outbound":{"type":"trojan","server":"192.0.2.1","server_port":443,"password":"p","tls":{"enabled":true,"server_name":"example.com","certificate_path":"/etc/ssl/ca.pem"}}}',
+  }
+  const edited: Connection = {
+    id: original.id,
+    name: original.name,
+    type: 'singbox',
+    ...parseEditedRawProfile(form.sbText),
+  }
+  assert.equal(edited.detour, undefined)
+
+  const seenTokens: (string | undefined)[] = []
+  const validate = async (candidate: Config, oneShotToken?: string) => {
+    seenTokens.push(oneShotToken)
+    assert.equal(candidate.connections![0]!.outbound?.tls && (candidate.connections![0]!.outbound.tls as Record<string, unknown>).certificate_path, '/etc/ssl/ca.pem')
+    if (oneShotToken !== 'valid-panel-token') {
+      throw new ApiError(403, 'panel token required for protected settings', 'panel_token_required')
+    }
+  }
+  const gate = createTokenValidationGate<void>()
+
+  // First attempt requires token; cancelling preserves form state and leaves draft unchanged.
+  const first = await gate.run((token) => stageConnectionEdit(config, original, edited, validate, () => form.open, token))
+  assert.deepEqual(first, { status: 'token_required', rejected: false })
+  gate.cancel()
+  assert.equal(form.open, true)
+  assert.deepEqual(config.connections, [original])
+
+  // Second attempt followed by valid one-shot token stages into the shared draft without applying.
+  const second = await gate.run((token) => stageConnectionEdit(config, original, edited, validate, () => form.open, token))
+  assert.deepEqual(second, { status: 'token_required', rejected: false })
+  const retried = await gate.retry('valid-panel-token')
+  assert.deepEqual(retried, { status: 'ok', value: undefined })
+  assert.deepEqual(seenTokens, [undefined, undefined, 'valid-panel-token'])
+  assert.deepEqual(config.connections, [edited])
+})
+
+test('renaming an existing sing-box profile skips server validation until its payload changes', async () => {
+  const router = routerCarrier('router')
+  const original: Connection = {
+    id: 'raw-tls',
+    name: 'Raw TLS',
+    type: 'singbox',
+    outbound: {
+      type: 'trojan',
+      server: '192.0.2.1',
+      server_port: 443,
+      password: 'p',
+      tls: { enabled: true, certificate_path: '/etc/ssl/ca.pem' },
+    },
+    detour: router.id,
+  }
+  const config = detourConfig(router, original)
+  const refuse = async () => assert.fail('A plain rename reached server validation')
+
+  await stageConnectionEdit(config, original, { ...original, name: 'Renamed TLS' }, refuse, () => true)
+  assert.equal(config.connections![1]!.name, 'Renamed TLS')
+  assert.equal(config.connections![1]!.detour, router.id)
+
+  const edited = { ...original, name: 'Renamed TLS', outbound: { ...original.outbound!, tls: { enabled: true, certificate_path: '/etc/ssl/other.pem' } } }
+  let calls = 0
+  await stageConnectionEdit(config, config.connections![1], edited, async () => { calls++ }, () => true)
+  assert.equal(calls, 1)
+  assert.deepEqual(config.connections![1], edited)
+})
+
+test('cancelling a form while validation is in flight ignores a late 403 panel_token_required', async () => {
+  const config = detourConfig()
+  config.groups = [{ name: 'Rules', entries: ['example.com'], target: 'direct' }]
+  const deferred = Promise.withResolvers<void>()
+  const gate = createTokenValidationGate<void>()
+
+  const pending = gate.run(async () => {
+    await deferred.promise
+    config.groups![0]!.entries = ['example.com', 'added.example']
+  })
+  // User cancels/closes the dialog before the server responds.
+  gate.cancel()
+  deferred.reject(new ApiError(403, 'panel token required for protected settings', 'panel_token_required'))
+
+  const result = await pending
+  assert.deepEqual(result, { status: 'stale' })
+  assert.equal(gate.isOpen(), false)
+  assert.deepEqual(config.groups![0]!.entries, ['example.com'])
+})
+
+test('an async import candidate retries validation with the one-shot token', async () => {
+  const config = detourConfig()
+  const candidate: Connection = { id: 'awg-vpn', name: 'AWG VPN', type: 'amneziawg', amneziawg: awgProfile }
+  const seenTokens: (string | undefined)[] = []
+  const validate = async (_draft: Config, oneShotToken?: string) => {
+    seenTokens.push(oneShotToken)
+    if (oneShotToken !== 'valid-panel-token') {
+      throw new ApiError(403, 'panel token required for protected settings', 'panel_token_required')
+    }
+  }
+  const gate = createTokenValidationGate<Connection>()
+
+  const first = await gate.run(async (oneShotToken) => {
+    await validate({ ...config, connections: [...(config.connections ?? []), candidate] }, oneShotToken)
+    return candidate
+  })
+  assert.deepEqual(first, { status: 'token_required', rejected: false })
+  const retried = await gate.retry('valid-panel-token')
+  assert.deepEqual(retried, { status: 'ok', value: candidate })
+  assert.deepEqual(seenTokens, [undefined, 'valid-panel-token'])
 })

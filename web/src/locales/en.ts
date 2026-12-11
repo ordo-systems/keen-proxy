@@ -703,6 +703,15 @@ const en: Messages = {
     noFallback: 'None — this connection only',
     fallbackHint: 'If this connection does not respond for {down} s, traffic automatically moves to the backup, and if that one is down too — to its backup. Once this connection works again for {up} s, traffic comes back. With “Direct” as a backup, blocking bypass is lost while it is in use.',
     errGeoIPDownloadVia: 'This change would make the GeoIP download route invalid. Choose another route on the country databases page first.',
+    errTokenRequired: 'This sing-box profile uses options that need the panel token. Enter the token to validate it.',
+    tokenTitle: 'Confirm with the panel token',
+    tokenHint: 'This sing-box profile uses options that need the panel token for validation, even on a trusted network. The token is used only for this check and is not saved; settings are not applied automatically.',
+    tokenSubmit: 'Verify and continue',
+    tokenRejected: 'The token was not accepted. Your form input is kept.',
+  },
+  draftValidation: {
+    tokenTitle: 'Confirm with the panel token',
+    tokenHint: 'The shared draft contains an unapplied raw sing-box profile with protected settings, so saving this change needs the panel token. The token is used only for this check and is not saved; nothing is applied automatically.',
   },
   clients: {
     discoveredName: '{name} · discovered via {source}',

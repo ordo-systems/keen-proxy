@@ -15,6 +15,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
+	"github.com/ordo-systems/keen-proxy/internal/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 )
 
@@ -52,6 +53,23 @@ func TestFakeIPSavedRecoveryReportsFailedActivation(t *testing.T) {
 	wrapped := &savedRecoveryActivationError{cause: fmt.Errorf("%w: %s", engine.ErrFakeIPStore, privatePath)}
 	if wrapped.Error() != want || configFailureReason(wrapped) != want {
 		t.Fatalf("partial-result error or audit reason disclosed a raw cause: %v", wrapped)
+	}
+}
+
+func TestConfigFailureReasonNamesGeoIPRejection(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"shared search tree", geoip.ErrTooManyNetworks},
+		{"oversized database", geoip.ErrDatabaseTooLarge},
+		{"malformed search tree", geoip.ErrInvalidTree},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := configFailureReason(fmt.Errorf("write country sets: %w", tc.err)); got != tc.err.Error() {
+				t.Fatalf("reason = %q, want %q", got, tc.err.Error())
+			}
+		})
 	}
 }
 

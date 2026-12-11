@@ -89,7 +89,8 @@ var xmuxFields = []string{
 
 // SanitizeOutbound rebuilds a subscription-owned JSON outbound from allowlisted
 // fields only. It rejects unsupported types, malformed endpoints and unsafe
-// transport options. It is not intended for standalone user-owned outbounds.
+// transport options. Panel access also uses it to decide which standalone
+// outbounds a token-exempt editor may add; it does not rewrite those outbounds.
 func SanitizeOutbound(o map[string]any) (map[string]any, bool) {
 	typ, _ := o["type"].(string)
 	fields, ok := proxyFields[typ]

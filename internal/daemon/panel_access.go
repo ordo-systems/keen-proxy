@@ -36,7 +36,8 @@ func CheckPanelAccess(ctx context.Context, current, next *model.Config) error {
 		return nil
 	}
 	if current == nil || !reflect.DeepEqual(current.API, next.API) ||
-		dnsClientIPNeedsToken(current.DNS, next.DNS) || !dnsDestinationsApproved(current, next) {
+		dnsClientIPNeedsToken(current.DNS, next.DNS) || !dnsDestinationsApproved(current, next) ||
+		rawProfilesNeedToken(current, next) {
 		return ErrPanelAccess
 	}
 	for _, feed := range next.Subscriptions {
@@ -48,6 +49,53 @@ func CheckPanelAccess(ctx context.Context, current, next *model.Config) error {
 		return ErrPanelAccess
 	}
 	return nil
+}
+
+// CheckProfileAccess refuses a restricted draft check that would make the engine
+// construct a raw sing-box object the applied configuration does not contain.
+// Construction alone can read local files named by the object.
+func CheckProfileAccess(ctx context.Context, current, next *model.Config) error {
+	if ctx.Value(restrictedKey{}) != nil && rawProfilesNeedToken(current, next) {
+		return ErrPanelAccess
+	}
+	return nil
+}
+
+// rawProfilesNeedToken reports a standalone sing-box object that a tokenless
+// editor may not submit. The compiler passes these objects to the engine as
+// they are, and options such as TLS certificate paths, ECH config paths, or a
+// tor executable make the root daemon read or run local files. A tokenless
+// editor may keep an applied object under the same ID without enabling a
+// previously disabled one, bind a router interface, or add an outbound that
+// the subscription allowlist rebuilds unchanged.
+func rawProfilesNeedToken(current, next *model.Config) bool {
+	for i := range next.Connections {
+		cn := &next.Connections[i]
+		if !standaloneRawProfile(cn) || cn.RouterCarrierInterface() != "" ||
+			cn.Endpoint == nil && allowlistedOutbound(cn.Outbound) {
+			continue
+		}
+		var before *model.Connection
+		if current != nil {
+			before = findDNSProfile(current, cn.ID)
+		}
+		if !standaloneRawProfile(before) || (before.Disabled && !cn.Disabled) ||
+			!sameJSON([2]map[string]any{before.Outbound, before.Endpoint}, [2]map[string]any{cn.Outbound, cn.Endpoint}) {
+			return true
+		}
+	}
+	return false
+}
+
+// standaloneRawProfile reports a sing-box object compiled without the
+// subscription allowlist. Feed members are rebuilt through it at compile time.
+func standaloneRawProfile(cn *model.Connection) bool {
+	return cn != nil && cn.Type == model.ConnSingBox && cn.Subscription == ""
+}
+
+func allowlistedOutbound(o map[string]any) bool {
+	safe, ok := subscription.SanitizeOutbound(o)
+	return ok && sameJSON(safe, o)
 }
 
 // CheckDNSProbeAccess applies the same destination policy as Apply and refuses
@@ -211,13 +259,17 @@ func sameDNSProfile(a, b *model.Connection) bool {
 	}
 	before, after := *a, *b
 	before.Name, after.Name = "", ""
-	if reflect.DeepEqual(before, after) {
+	return sameJSON(before, after)
+}
+
+// sameJSON compares values by their API representation when they differ in Go:
+// the applied YAML and draft JSON can give raw profile numbers different types.
+func sameJSON(a, b any) bool {
+	if reflect.DeepEqual(a, b) {
 		return true
 	}
-	// The applied YAML and draft JSON can represent raw profile numbers with
-	// different Go types. Compare the effective API representation in that case.
-	old, oldErr := json.Marshal(before)
-	new, newErr := json.Marshal(after)
+	old, oldErr := json.Marshal(a)
+	new, newErr := json.Marshal(b)
 	return oldErr == nil && newErr == nil && bytes.Equal(old, new)
 }
 

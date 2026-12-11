@@ -1,6 +1,7 @@
 package update
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -424,4 +425,218 @@ func releaseAssetBody(tag string, names ...string) string {
 	}
 	b.WriteString(`]}`)
 	return b.String()
+}
+
+func TestPreferencesRecoveryFromEmptyCorruptOrInvalidContent(t *testing.T) {
+	cases := []struct {
+		name    string
+		content string
+	}{
+		{name: "empty", content: ""},
+		{name: "malformed JSON", content: "{broken"},
+		{name: "invalid schedule time", content: `{"enabled":true,"time":"25:99"}`},
+		{name: "missing time", content: `{"enabled":true}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := fixtureManager(t)
+			var logs bytes.Buffer
+			m.log = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn}))
+			prefsPath := filepath.Join(m.dir, "preferences.json")
+			if err := os.WriteFile(prefsPath, []byte(tc.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			// Repeated status/scheduler reads return safe defaults and emit one bounded warning.
+			for range 2 {
+				if got := m.Status().Preferences; got != (Preferences{Enabled: false, Time: defaultTime}) {
+					t.Fatalf("Status().Preferences = %+v, want disabled default", got)
+				}
+			}
+			now := time.Date(2026, 11, 7, 4, 0, 0, 0, time.Local)
+			if m.scheduled(context.Background(), func() time.Time { return now }) {
+				t.Fatal("scheduled() requested retry on recovered disabled defaults")
+			}
+			if count := strings.Count(logs.String(), "level=WARN"); count != 1 {
+				t.Fatalf("expected 1 bounded warning, got %d:\n%s", count, logs.String())
+			}
+
+			// Explicit SetPreferences repairs the file.
+			want := Preferences{Enabled: true, Time: "05:30"}
+			if err := m.SetPreferences(want); err != nil {
+				t.Fatalf("SetPreferences failed on corrupt file: %v", err)
+			}
+			if got := m.Status().Preferences; got != want {
+				t.Fatalf("Status().Preferences after repair = %+v, want %+v", got, want)
+			}
+
+			// Re-corrupting the file allows an eligible rollback to proceed and repair state.
+			if err := os.WriteFile(prefsPath, []byte(tc.content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			starts := 0
+			m.start = func(current installState, target releaseIdentity) error {
+				starts++
+				if current.Current != "v0.4.0" || target != (releaseIdentity{tag: "v0.3.0", variant: "full"}) {
+					t.Fatalf("unexpected rollback: %+v to %+v", current, target)
+				}
+				return nil
+			}
+			if err := m.Start("v0.3.0", true); err != nil {
+				t.Fatalf("rollback failed on corrupt preferences: %v", err)
+			}
+			if starts != 1 {
+				t.Fatalf("rollback starts = %d, want 1", starts)
+			}
+			if got := m.Status().Preferences; got != (Preferences{Enabled: false, Time: defaultTime}) {
+				t.Fatalf("Status().Preferences after rollback = %+v, want disabled default", got)
+			}
+			if count := strings.Count(logs.String(), "level=WARN"); count != 2 {
+				t.Fatalf("expected 1 new warning after re-corruption (total 2), got %d:\n%s", count, logs.String())
+			}
+		})
+	}
+}
+
+func TestPreferencesReadFailureNotTreatedAsCorrupt(t *testing.T) {
+	t.Run("directory at path", func(t *testing.T) {
+		m := fixtureManager(t)
+		prefsPath := filepath.Join(m.dir, "preferences.json")
+		if err := os.Mkdir(prefsPath, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := m.settings(); err == nil {
+			t.Fatal("settings() succeeded when preferences.json is a directory")
+		}
+		if err := m.SetPreferences(Preferences{Enabled: true, Time: "05:00"}); err == nil {
+			t.Fatal("SetPreferences() succeeded when preferences.json is a directory")
+		}
+		m.start = func(installState, releaseIdentity) error {
+			t.Fatal("rollback started despite preferences read failure")
+			return nil
+		}
+		if err := m.Start("v0.3.0", true); err == nil {
+			t.Fatal("Start(rollback) succeeded when preferences.json is a directory")
+		}
+	})
+
+	t.Run("permission denied", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses file permission checks")
+		}
+		m := fixtureManager(t)
+		prefsPath := filepath.Join(m.dir, "preferences.json")
+		if err := os.WriteFile(prefsPath, []byte(`{"enabled":false,"time":"04:00"}`), 0000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(prefsPath, 0600) })
+
+		if _, err := m.settings(); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("settings() err = %v, want os.ErrPermission", err)
+		}
+		if err := m.SetPreferences(Preferences{Enabled: true, Time: "05:00"}); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("SetPreferences() err = %v, want os.ErrPermission", err)
+		}
+		m.start = func(installState, releaseIdentity) error {
+			t.Fatal("rollback started despite permission error")
+			return nil
+		}
+		if err := m.Start("v0.3.0", true); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Start(rollback) err = %v, want os.ErrPermission", err)
+		}
+	})
+}
+
+func TestWritePrivateSyncsFileAndDirAndPropagatesErrors(t *testing.T) {
+	restoreSyncHooks := func(t *testing.T) {
+		t.Helper()
+		origFile, origDir := syncFile, syncDir
+		t.Cleanup(func() {
+			syncFile, syncDir = origFile, origDir
+		})
+	}
+
+	assertNoTempFiles := func(t *testing.T, dir string) {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".state-") {
+				t.Fatalf("leftover temp file in %s: %s", dir, e.Name())
+			}
+		}
+	}
+
+	t.Run("syncs temp file and directory with private permissions", func(t *testing.T) {
+		restoreSyncHooks(t)
+		var fileSynced, dirSynced int
+		syncFile = func(f *os.File) error {
+			fileSynced++
+			return f.Sync()
+		}
+		syncDir = func(d *os.File) error {
+			dirSynced++
+			return d.Sync()
+		}
+		dir := t.TempDir()
+		if err := writePrivate(dir, "preferences.json", []byte(`{"enabled":true,"time":"04:30"}`)); err != nil {
+			t.Fatal(err)
+		}
+		if fileSynced != 1 || dirSynced != 1 {
+			t.Fatalf("fileSynced=%d dirSynced=%d, want 1 each", fileSynced, dirSynced)
+		}
+		info, err := os.Stat(filepath.Join(dir, "preferences.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0600 {
+			t.Fatalf("preferences.json perm = %#o, want 0600", perm)
+		}
+		assertNoTempFiles(t, dir)
+	})
+
+	t.Run("temp file sync error preserves existing file and cleans up", func(t *testing.T) {
+		restoreSyncHooks(t)
+		m := fixtureManager(t)
+		initial := Preferences{Enabled: false, Time: "04:00"}
+		if err := m.SetPreferences(initial); err != nil {
+			t.Fatal(err)
+		}
+		beforeBytes, err := os.ReadFile(filepath.Join(m.dir, "preferences.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		syncErr := errors.New("injected file sync failure")
+		syncFile = func(*os.File) error { return syncErr }
+		err = m.SetPreferences(Preferences{Enabled: true, Time: "05:45"})
+		if !errors.Is(err, syncErr) {
+			t.Fatalf("SetPreferences err = %v, want %v", err, syncErr)
+		}
+		afterBytes, err := os.ReadFile(filepath.Join(m.dir, "preferences.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(afterBytes) != string(beforeBytes) {
+			t.Fatalf("existing file changed on sync failure: got %q, want %q", afterBytes, beforeBytes)
+		}
+		if got := m.Status().Preferences; got != initial {
+			t.Fatalf("Status().Preferences = %+v, want %+v", got, initial)
+		}
+		assertNoTempFiles(t, m.dir)
+	})
+
+	t.Run("directory sync error is returned", func(t *testing.T) {
+		restoreSyncHooks(t)
+		m := fixtureManager(t)
+		dirErr := errors.New("injected dir sync failure")
+		syncDir = func(*os.File) error { return dirErr }
+		err := m.SetPreferences(Preferences{Enabled: true, Time: "06:15"})
+		if !errors.Is(err, dirErr) {
+			t.Fatalf("SetPreferences err = %v, want %v", err, dirErr)
+		}
+		assertNoTempFiles(t, m.dir)
+	})
 }

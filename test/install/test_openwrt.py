@@ -1073,3 +1073,102 @@ esac''')
         self.assert_installed(binary)
         self.assert_package_transaction('opkg', manager, ['kmod-nft-nat'])
         self.assertEqual(iptables.read_bytes(), original)
+
+    def test_managed_update_refuses_to_install_missing_flock(self):
+        first = self.release('v1.2.3')
+        self.assertEqual(self.install().returncode, 0)
+        actions = (self.prefix / 'actions').read_bytes()
+        first_record = self.release_record.read_bytes()
+        self.release('v1.2.4')
+
+        for kind, expected_cmd in (('opkg', 'opkg install flock'), ('apk', 'apk add flock')):
+            with self.subTest(manager=kind):
+                manager = self.package_manager(kind, {})
+                log = self.prefix / 'manager.log'
+                log.unlink(missing_ok=True)
+                try:
+                    result = self.install_without_system_flock(
+                        '--version', 'v1.2.4', '--expect-current', 'v1.2.3',
+                        '--expect-variant', 'full', '--no-pkg-install',
+                        packaged='usr/bin/flock')
+                finally:
+                    manager.unlink()
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('flock', result.stderr)
+                self.assertIn(expected_cmd, result.stderr)
+                self.assertFalse(log.exists())
+                self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+                self.assertEqual(self.release_record.read_bytes(), first_record)
+                self.assert_installed(first)
+
+    def test_managed_update_refuses_to_install_missing_firewall_tools(self):
+        first = self.release('v1.2.3')
+        self.assertEqual(self.install().returncode, 0)
+        actions = (self.prefix / 'actions').read_bytes()
+        first_record = self.release_record.read_bytes()
+        self.remove_tools(*self.firewall_tools)
+        self.release('v1.2.4')
+
+        for kind, expected_cmd in (('opkg', 'opkg install iptables-nft'),
+                                   ('apk', 'apk add iptables-nft')):
+            with self.subTest(manager=kind):
+                manager = self.package_manager(kind, {})
+                log = self.prefix / 'manager.log'
+                log.unlink(missing_ok=True)
+                try:
+                    result = self.install(
+                        '--version', 'v1.2.4', '--expect-current', 'v1.2.3',
+                        '--expect-variant', 'full', '--no-pkg-install')
+                finally:
+                    manager.unlink()
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('iptables-nft', result.stderr)
+                self.assertIn(expected_cmd, result.stderr)
+                self.assertFalse(log.exists())
+                self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+                self.assertEqual(self.release_record.read_bytes(), first_record)
+                self.assert_installed(first)
+
+    def test_managed_update_succeeds_with_no_pkg_install_when_prerequisites_present(self):
+        self.release('v1.2.3')
+        self.assert_panel_access(self.install())
+        candidate = self.release('v1.2.4')
+        for kind in ('opkg', 'apk'):
+            self.package_manager(kind, {}, fail_at='update')
+        result = self.install(
+            '--version', 'v1.2.4', '--expect-current', 'v1.2.3',
+            '--expect-variant', 'full', '--no-pkg-install')
+        self.assert_panel_access(result)
+        self.assert_installed(candidate, current='v1.2.4', previous='v1.2.3')
+        self.assertFalse((self.prefix / 'manager.log').exists())
+
+    def test_managed_update_fallback_refuses_missing_firewall_tools(self):
+        first = self.release('v1.2.3')
+        self.assertEqual(self.install().returncode, 0)
+        actions = (self.prefix / 'actions').read_bytes()
+        first_record = self.release_record.read_bytes()
+        self.remove_tools(*self.firewall_tools)
+        self.package_manager('apk', {})
+        folder = self.release('v1.2.4', dry_run='''
+if [ -f "$KEENPROXY_PREFIX/preflight-attempted" ]; then
+    exit 0
+fi
+touch "$KEENPROXY_PREFIX/preflight-attempted"
+exit 1
+''').parent
+        (folder / 'bootstrap.sh').write_bytes(self.bootstrap_script.read_bytes())
+        self.write_checksums(folder)
+
+        result = self.install(
+            '--version', 'v1.2.4', '--expect-current', 'v1.2.3',
+            '--expect-variant', 'full', '--no-pkg-install')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('retrying with the bootstrap from release v1.2.4', result.stderr)
+        self.assertIn('apk add iptables-nft', result.stderr)
+        self.assertFalse((self.prefix / 'manager.log').exists())
+        self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+        self.assertEqual(self.release_record.read_bytes(), first_record)
+        self.assert_installed(first)

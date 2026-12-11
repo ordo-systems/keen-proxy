@@ -235,7 +235,8 @@ func (m *Manager) startWorker(current installState, target releaseIdentity, inst
 	}
 	defer log.Close()
 	args := []string{"-c", worker, "keenproxy-update", m.shell, filepath.Join(m.dir, "job"), target.tag,
-		"--version", target.tag, "--expect-current", current.Current, "--expect-variant", current.Variant}
+		"--version", target.tag, "--expect-current", current.Current, "--expect-variant", current.Variant,
+		"--no-pkg-install"}
 	if target.variant == "lite" {
 		args = append(args, "--lite")
 	}

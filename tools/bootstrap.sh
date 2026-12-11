@@ -10,8 +10,8 @@ unset KEENPROXY_BOOTSTRAP_RETRY
 
 fail() { printf 'KeenProxy: %s\n' "$*" >&2; exit 1; }
 usage() {
-    printf '%s\n' 'Usage: sh -s -- [--version vX.Y.Z] [--lite] [--require-guard]' \
-        '       sh -s -- --version vX.Y.Z --expect-current vX.Y.Z [--expect-variant full|lite] [--lite] [--require-guard]' \
+    printf '%s\n' 'Usage: sh -s -- [--version vX.Y.Z] [--lite] [--require-guard] [--no-pkg-install]' \
+        '       sh -s -- --version vX.Y.Z --expect-current vX.Y.Z [--expect-variant full|lite] [--lite] [--require-guard] [--no-pkg-install]' \
         '       sh -s -- --uninstall'
 }
 
@@ -65,6 +65,7 @@ expected_variant=
 variant=full
 uninstall=0
 require_guard=0
+no_pkg_install=0
 legacy_optout=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -75,6 +76,7 @@ while [ "$#" -gt 0 ]; do
             shift ;;
         --lite) variant=lite ;;
         --require-guard) require_guard=1 ;;
+        --no-pkg-install) no_pkg_install=1 ;;
         # Preserve the old updater/CLI input without installing a separate client.
         --without-trusttunnel) legacy_optout=1 ;;
         --uninstall) uninstall=1 ;;
@@ -84,7 +86,7 @@ while [ "$#" -gt 0 ]; do
     shift
 done
 if [ "$uninstall" = 1 ] && { [ -n "$version$expected_current$expected_variant" ] || [ "$variant" = lite ] ||
-    [ "$legacy_optout" = 1 ] || [ "$require_guard" = 1 ]; }; then
+    [ "$legacy_optout" = 1 ] || [ "$require_guard" = 1 ] || [ "$no_pkg_install" = 1 ]; }; then
     fail '--uninstall cannot be combined with installation options'
 fi
 if [ -n "$expected_current" ] && [ -z "$version" ]; then
@@ -265,11 +267,14 @@ retry_release_bootstrap() {
     if [ -n "$expected_variant" ]; then set -- "$@" --expect-variant "$expected_variant"; fi
     if [ "$variant" = lite ]; then set -- "$@" --lite; fi
     if [ "$require_guard" = 1 ]; then set -- "$@" --require-guard; fi
+    if [ "$no_pkg_install" = 1 ]; then set -- "$@" --no-pkg-install; fi
     if [ "$legacy_optout" = 1 ]; then set -- "$@" --without-trusttunnel; fi
     # The fallback takes its own installer lock and revalidates installed state.
     unlock_installer || fail 'could not release installer lock for fallback'
     if KEENPROXY_BOOTSTRAP_RETRY=1 sh -s -- "$@" < "$work/bootstrap.sh"; then exit 0; fi
-    if [ -n "$expected_variant" ]; then
+    if [ "$no_pkg_install" = 1 ]; then
+        echo 'KeenProxy: managed update fallback requires a bootstrap with --no-pkg-install support; install this release manually from the LAN if the release bootstrap does not recognize it' >&2
+    elif [ -n "$expected_variant" ]; then
         echo 'KeenProxy: panel fallback requires a bootstrap with --expect-variant support; retry from the LAN if the release bootstrap does not recognize it' >&2
     fi
     exit 1
@@ -277,6 +282,15 @@ retry_release_bootstrap() {
 
 # Only use package managers from the validated native OpenWrt root.
 install_openwrt_packages() (
+    if [ "$no_pkg_install" = 1 ]; then
+        if [ -x "$prefix/usr/bin/apk" ] || [ -x "$prefix/sbin/apk" ]; then
+            fail "missing OpenWrt package(s): $*; install manually with: apk update && apk add $*"
+        elif [ -x "$prefix/bin/opkg" ]; then
+            fail "missing OpenWrt package(s): $*; install manually with: opkg update && opkg install $*"
+        else
+            fail "missing OpenWrt package(s): $*; install them manually before retrying"
+        fi
+    fi
     if [ -x "$prefix/usr/bin/apk" ]; then
         manager="$prefix/usr/bin/apk"
         kind=apk
@@ -384,6 +398,9 @@ firewall_probe() {
 }
 
 install_entware_packages() {
+    if [ "$no_pkg_install" = 1 ]; then
+        fail "missing Entware package(s): $*; install manually with: opkg update && opkg install $*"
+    fi
     [ -x "$prefix/bin/opkg" ] || fail "opkg is required to install $*"
     "$prefix/bin/opkg" update && "$prefix/bin/opkg" install "$@" || fail "cannot install Entware $*"
 }

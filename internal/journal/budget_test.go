@@ -211,3 +211,123 @@ func TestRouteJournalCollapsesOversizedHostViaHostOf(t *testing.T) {
 		t.Errorf("entry IP = %q, want 198.51.100.10", p.Entries[0].IP)
 	}
 }
+
+func TestStalledSubscriberBoundedByMemoryBytes(t *testing.T) {
+	sample := Entry{Message: strings.Repeat("s", 1024)}
+	rowCost := entryBytes(&sample)
+	budget := rowCost * 3
+
+	j := New(Options{Memory: 100, MemoryBytes: budget})
+	ch, cancel := j.Subscribe()
+	defer cancel()
+
+	// Publish an over-budget entry first: it must never enter the subscriber queue.
+	oversized := j.Add(Entry{Message: strings.Repeat("x", int(budget)+1024)})
+	select {
+	case got := <-ch:
+		t.Fatalf("over-budget entry was delivered to subscriber: id=%d len=%d", got.ID, len(got.Message))
+	default:
+	}
+
+	// Flood 20 large eligible entries while the subscriber is stalled.
+	// Producers must never block, and retained subscriber bytes must stay within budget.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20 {
+			j.Add(Entry{Message: strings.Repeat("s", 1024)})
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("journal Add blocked on stalled subscriber")
+	}
+
+	j.mu.Lock()
+	var sub *subscriber
+	for s := range j.subs {
+		sub = s
+	}
+	j.mu.Unlock()
+	if sub == nil {
+		t.Fatal("subscriber not registered")
+	}
+
+	sub.mu.Lock()
+	queuedBytes := sub.queuedBytes
+	queuedCount := sub.queuedCount
+	sub.mu.Unlock()
+	if queuedBytes > budget {
+		t.Fatalf("stalled subscriber queuedBytes = %d, exceeds budget %d", queuedBytes, budget)
+	}
+	if queuedCount != 3 {
+		t.Fatalf("stalled subscriber queuedCount = %d, want 3 (budget=%d, rowCost=%d)", queuedCount, budget, rowCost)
+	}
+
+	// Drain the queued entries and verify none of them is the oversized entry.
+	var received []uint64
+	for range 3 {
+		select {
+		case got := <-ch:
+			if got.ID == oversized.ID {
+				t.Fatalf("received oversized entry ID %d", got.ID)
+			}
+			received = append(received, got.ID)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out draining subscriber after %d entries", len(received))
+		}
+	}
+	select {
+	case extra := <-ch:
+		t.Fatalf("unexpected extra queued entry after byte cap: id=%d", extra.ID)
+	default:
+	}
+
+	// After draining, queued bytes are reclaimed and fresh entries are delivered.
+	fresh := j.Add(Entry{Message: "recovered"})
+	select {
+	case got := <-ch:
+		if got.ID != fresh.ID || got.Message != "recovered" {
+			t.Fatalf("after drain received %+v, want ID=%d Message=recovered", got, fresh.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("subscriber did not receive fresh entry after draining")
+	}
+}
+
+func TestDedupDoesNotMergeAcrossSkippedOverBudgetEntry(t *testing.T) {
+	base := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	small := Entry{Time: base, Level: "WARN", Source: "keenproxy", Message: "repeat-me"}
+	budget := entryBytes(&small) * 4
+
+	j := New(Options{Memory: 100, MemoryBytes: budget, Dedup: true})
+
+	first := j.Add(Entry{Time: base, Level: "WARN", Source: "keenproxy", Message: "repeat-me"})
+	oversized := j.Add(Entry{Time: base.Add(time.Second), Level: "WARN", Source: "keenproxy", Message: strings.Repeat("b", int(budget)+1024)})
+	second := j.Add(Entry{Time: base.Add(2 * time.Second), Level: "WARN", Source: "keenproxy", Message: "repeat-me"})
+
+	if first.ID != 1 || oversized.ID != 2 || second.ID != 3 {
+		t.Fatalf("IDs = (%d, %d, %d), want (1, 2, 3)", first.ID, oversized.ID, second.ID)
+	}
+	if second.Count != 0 {
+		t.Fatalf("second entry Count = %d, want 0 (must not merge into first entry)", second.Count)
+	}
+
+	p := j.Find(Query{Limit: 10}, nil)
+	if len(p.Entries) != 2 {
+		t.Fatalf("retained %d entries, want 2: %+v", len(p.Entries), p.Entries)
+	}
+	if p.Entries[0].ID != 3 || p.Entries[0].Count != 0 {
+		t.Fatalf("newest entry = %+v, want ID=3 Count=0", p.Entries[0])
+	}
+	if p.Entries[1].ID != 1 || p.Entries[1].Count != 0 {
+		t.Fatalf("oldest entry = %+v, want ID=1 Count=0", p.Entries[1])
+	}
+
+	// A genuine consecutive repeat after the second A still deduplicates into ID 3.
+	third := j.Add(Entry{Time: base.Add(3 * time.Second), Level: "WARN", Source: "keenproxy", Message: "repeat-me"})
+	if third.ID != 3 || third.Count != 2 {
+		t.Fatalf("consecutive repeat = %+v, want ID=3 Count=2", third)
+	}
+}

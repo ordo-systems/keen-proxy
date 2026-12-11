@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -261,14 +262,225 @@ func closedUDPPort(t *testing.T) uint16 {
 
 func newDirectProbeDaemon(t *testing.T) *Daemon {
 	t.Helper()
-	cfg := &model.Config{
-		Connections: []model.Connection{{ID: "direct", Name: "Direct", Type: model.ConnLink, Link: "socks5://127.0.0.1:1"}},
+	return newMultiDirectProbeDaemon(t, "direct")
+}
+
+func newMultiDirectProbeDaemon(t *testing.T, ids ...string) *Daemon {
+	t.Helper()
+	cfg := &model.Config{}
+	outbounds := make([]string, 0, len(ids))
+	for _, id := range ids {
+		cfg.Connections = append(cfg.Connections, model.Connection{ID: id, Name: id, Type: model.ConnLink, Link: "socks5://127.0.0.1:1"})
+		outbounds = append(outbounds, fmt.Sprintf(`{"type":"direct","tag":%q}`, id))
 	}
 	d := &Daemon{}
-	if _, err := d.eng.Apply([]byte(`{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"direct"}]}`)); err != nil {
+	raw := fmt.Sprintf(`{"log":{"disabled":true},"outbounds":[%s]}`, strings.Join(outbounds, ","))
+	if _, err := d.eng.Apply([]byte(raw)); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.eng.Close() })
 	d.live.Store(cfg)
 	return d
+}
+
+func TestResolveProbeHostAcceptsMixedCaseQuestion(t *testing.T) {
+	dnsAddr := startTestUDPResolver(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		resp := new(dns.Msg).SetReply(r)
+		if len(r.Question) == 1 && r.Question[0].Qtype == dns.TypeA {
+			if strings.EqualFold(r.Question[0].Name, "probe.example.") {
+				resp.Question[0].Name = "PrObE.ExAmPlE."
+				resp.Answer = []dns.RR{&dns.A{
+					Hdr: dns.RR_Header{Name: "PrObE.ExAmPlE.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.IPv4(127, 0, 0, 1),
+				}}
+			} else {
+				resp.Question[0].Name = "other.example."
+				resp.Answer = []dns.RR{&dns.A{
+					Hdr: dns.RR_Header{Name: "other.example.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.IPv4(127, 0, 0, 1),
+				}}
+			}
+		}
+		_ = w.WriteMsg(resp)
+	})
+	pHost, pPort := splitHostPort(t, dnsAddr)
+	d := &Daemon{
+		dns: dnsfront.New(dnsfront.Config{
+			Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: pHost, Port: pPort}},
+			Timeout:   time.Second,
+		}),
+	}
+	t.Cleanup(func() { d.dns.Close() })
+
+	addr, err := d.resolveProbeHost(context.Background(), "probe.example")
+	if err != nil {
+		t.Fatalf("mixed-case question was rejected: %v", err)
+	}
+	if addr != netip.MustParseAddr("127.0.0.1") {
+		t.Fatalf("resolved %v, want 127.0.0.1", addr)
+	}
+
+	_, err = d.resolveProbeHost(context.Background(), "mismatch.example")
+	var dnsErr *probeDNSError
+	if !errors.As(err, &dnsErr) {
+		t.Fatalf("expected probeDNSError for mismatched question name, got %v", err)
+	}
+}
+
+func TestProbeAllResolvesNamedTargetOncePerCycle(t *testing.T) {
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeURL := fmt.Sprintf("http://probe.example:%s/generate_204", portStr)
+	members := []string{"m1", "m2", "m3"}
+	d := newMultiDirectProbeDaemon(t, members...)
+
+	// 1. Healthy DNS resolves once across all members; each member runs its own HTTP probe.
+	var dnsHits atomic.Int32
+	dnsAddr := startTestUDPResolver(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		dnsHits.Add(1)
+		resp := new(dns.Msg).SetReply(r)
+		if len(r.Question) == 1 && r.Question[0].Qtype == dns.TypeA {
+			resp.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.IPv4(127, 0, 0, 1),
+			}}
+		}
+		_ = w.WriteMsg(resp)
+	})
+	dHost, dPort := splitHostPort(t, dnsAddr)
+	d.mu.Lock()
+	d.dns = dnsfront.New(dnsfront.Config{
+		Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: dHost, Port: dPort}},
+		Timeout:   time.Second,
+	})
+	d.mu.Unlock()
+	t.Cleanup(func() { d.dns.Close() })
+
+	results := d.probeAll(context.Background(), members, model.Failover{URL: probeURL, Interval: 5})
+	if got := dnsHits.Load(); got != 1 {
+		t.Fatalf("DNS exchanges = %d, want 1", got)
+	}
+	if got := httpHits.Load(); got != int32(len(members)) {
+		t.Fatalf("HTTP probes = %d, want %d", got, len(members))
+	}
+	for _, id := range members {
+		r, ok := results[id]
+		if !ok || r.err != nil || r.unknown {
+			t.Fatalf("member %s unexpected result: %+v (present=%v)", id, r, ok)
+		}
+	}
+
+	// 2. On DNS failure, all members record unknown without starting outbound HTTP dials.
+	var failDNSHits atomic.Int32
+	httpHits.Store(0)
+	failDNSAddr := startTestUDPResolver(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		failDNSHits.Add(1)
+		resp := new(dns.Msg).SetReply(r)
+		resp.Rcode = dns.RcodeServerFailure
+		_ = w.WriteMsg(resp)
+	})
+	fHost, fPort := splitHostPort(t, failDNSAddr)
+	failDNS := dnsfront.New(dnsfront.Config{
+		Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: fHost, Port: fPort}},
+		Timeout:   time.Second,
+	})
+	t.Cleanup(func() { failDNS.Close() })
+	d.mu.Lock()
+	d.dns = failDNS
+	d.mu.Unlock()
+
+	results = d.probeAll(context.Background(), members, model.Failover{URL: probeURL, Interval: 5})
+	if got := failDNSHits.Load(); got != 1 {
+		t.Fatalf("failed DNS exchanges = %d, want 1", got)
+	}
+	if got := httpHits.Load(); got != 0 {
+		t.Fatalf("HTTP probes started on DNS failure = %d, want 0", got)
+	}
+	for _, id := range members {
+		r, ok := results[id]
+		if !ok || !r.unknown || r.err == nil {
+			t.Fatalf("member %s expected unknown error, got %+v (present=%v)", id, r, ok)
+		}
+	}
+}
+
+func TestProbeAllSeparatesDNSAndOutboundDeadlines(t *testing.T) {
+	var httpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		httpHits.Add(1)
+		time.Sleep(180 * time.Millisecond)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeURL := fmt.Sprintf("http://probe.example:%s/generate_204", portStr)
+
+	dnsAddr := startTestUDPResolver(t, func(w dns.ResponseWriter, r *dns.Msg) {
+		time.Sleep(180 * time.Millisecond)
+		resp := new(dns.Msg).SetReply(r)
+		if len(r.Question) == 1 && r.Question[0].Qtype == dns.TypeA {
+			resp.Answer = []dns.RR{&dns.A{
+				Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+				A:   net.IPv4(127, 0, 0, 1),
+			}}
+		}
+		_ = w.WriteMsg(resp)
+	})
+	dHost, dPort := splitHostPort(t, dnsAddr)
+
+	d := newMultiDirectProbeDaemon(t, "vpn")
+	d.dns = dnsfront.New(dnsfront.Config{
+		Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: dHost, Port: dPort}},
+		Timeout:   time.Second,
+	})
+	t.Cleanup(func() { d.dns.Close() })
+
+	// 1. Slow-but-successful DNS (180ms < 300ms) still leaves the outbound its full
+	// 300ms budget (180ms < 300ms), even though combined time (360ms) exceeds 300ms.
+	res := d.probeAllWithTimeouts(context.Background(), []string{"vpn"}, probeURL, 300*time.Millisecond, 300*time.Millisecond)
+	if r := res["vpn"]; r.err != nil || r.unknown {
+		t.Fatalf("slow-but-successful DNS caused outbound probe failure: %+v", r)
+	}
+	hs := map[string]*health{"vpn": {}}
+	t0 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
+	hs["vpn"].record(res["vpn"].err == nil, res["vpn"].latency, errText(res["vpn"].err), t0)
+	if got := pick([]string{"vpn", model.TargetDirect}, "vpn", hs, t0.Add(time.Minute), 30*time.Second, 60*time.Second); got != "vpn" {
+		t.Fatalf("healthy outbound after slow DNS switched to %q", got)
+	}
+
+	// 2. When DNS exceeds its bounded deadline, record unknown without starting
+	// outbound HTTP dials and never switch the active chain to Direct.
+	httpHits.Store(0)
+	res = d.probeAllWithTimeouts(context.Background(), []string{"vpn"}, probeURL, 60*time.Millisecond, 300*time.Millisecond)
+	if r := res["vpn"]; !r.unknown || r.err == nil {
+		t.Fatalf("DNS timeout expected unknown error, got %+v", r)
+	}
+	if got := httpHits.Load(); got != 0 {
+		t.Fatalf("HTTP probe started after DNS timeout = %d, want 0", got)
+	}
+	hs["vpn"].recordUnknown(errText(res["vpn"].err), t0.Add(10*time.Second))
+	if got := pick([]string{"vpn", model.TargetDirect}, "vpn", hs, t0.Add(5*time.Minute), 30*time.Second, 60*time.Second); got != "vpn" {
+		t.Fatalf("DNS timeout switched active chain to %q", got)
+	}
 }

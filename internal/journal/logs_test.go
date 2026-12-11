@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 func TestReadSingBoxOversizedLineResumesAndSkipsMirror(t *testing.T) {
@@ -261,6 +262,36 @@ func TestReadSingBoxLineLimitBoundary(t *testing.T) {
 	}
 	if got, want := mirror.String(), exact+"\nINFO tail\n"; got != want {
 		t.Fatalf("mirror = %q, want %q", got, want)
+	}
+}
+
+func TestRecordSingBoxLineDetachesParsedSubstrings(t *testing.T) {
+	j := New(Options{})
+	line := "+0300 2026-11-05 23:24:50 WARN [" + strings.Repeat("c", 64<<10) + "] short message"
+	recordSingBoxLine(line, j, nil, time.Now())
+
+	j.mu.Lock()
+	if len(j.ring) != 1 {
+		j.mu.Unlock()
+		t.Fatalf("ring has %d entries, want 1", len(j.ring))
+	}
+	stored := j.ring[0]
+	j.mu.Unlock()
+
+	if stored.Level != "WARN" || stored.Message != "short message" {
+		t.Fatalf("stored entry = %+v, want Level=WARN Message=%q", stored, "short message")
+	}
+
+	lineStart := uintptr(unsafe.Pointer(unsafe.StringData(line)))
+	lineEnd := lineStart + uintptr(len(line))
+	for name, s := range map[string]string{
+		"Level":   stored.Level,
+		"Message": stored.Message,
+	} {
+		ptr := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+		if ptr >= lineStart && ptr < lineEnd {
+			t.Errorf("stored %s shares backing array with input line (ptr=%#x in [%#x, %#x))", name, ptr, lineStart, lineEnd)
+		}
 	}
 }
 

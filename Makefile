@@ -150,10 +150,12 @@ integration: integration-netns-binary integration-adguard
 	CGO_ENABLED=0 GOOS=linux $(GO) build -tags $(TAGS) -o dist/sbserver-test ./test/netns/sbserver
 	CGO_ENABLED=0 GOOS=linux $(GO) build -o dist/mkgeo-test ./test/netns/mkgeo
 	CGO_ENABLED=0 GOOS=linux $(GO) test -c -tags $(TAGS),keenproxy_netns -o dist/keenproxy-daemon-test ./internal/daemon
+	CGO_ENABLED=0 GOOS=linux $(GO) test -c -tags $(TAGS),keenproxy_netns -o dist/keenproxy-engine-test ./internal/engine
 	CGO_ENABLED=0 GOOS=linux $(GO) test -c -tags $(TAGS),keenproxy_netns -o dist/keenproxy-subscription-test ./internal/subscription
 	docker run --rm --privileged -v $(CURDIR)/dist/keenproxy-test:/work/keenproxy:ro \
 		-v $(CURDIR)/dist/sbserver-test:/work/sbserver:ro \
 		-v $(CURDIR)/dist/keenproxy-daemon-test:/work/keenproxy-daemon-test:ro \
+		-v $(CURDIR)/dist/keenproxy-engine-test:/work/keenproxy-engine-test:ro \
 		-v $(CURDIR)/dist/keenproxy-subscription-test:/work/keenproxy-subscription-test:ro \
 		-v $(CURDIR)/dist/mkgeo-test:/work/mkgeo:ro \
 		-v $(CURDIR)/tools:/work/tools:ro \
@@ -174,6 +176,7 @@ integration: integration-netns-binary integration-adguard
 		ip -n srs-egress-test route add default via 192.0.2.1 dev srswan && \
 		ip -n srs-egress-test -6 addr add 2001:db8:1::2/64 dev srswan nodad && \
 		ip -n srs-egress-test -6 route add default via 2001:db8:1::1 dev srswan && \
+		ip netns exec srs-egress-test /work/keenproxy-engine-test -test.run "^TestSubscriptionEgressLinux" -test.v && \
 		ip netns exec srs-egress-test /work/keenproxy-subscription-test -test.run "^TestNativeSRSEgressRoutes$$" -test.v && \
 		ip netns del srs-egress-test && \
 		for backend in legacy nft; do \

@@ -133,6 +133,7 @@ const (
 
 	dedupWindow        = 10 * time.Minute
 	persistenceBackoff = time.Minute
+	maxSubscriberQueue = 256
 )
 
 type entryStorage uint8
@@ -156,7 +157,7 @@ type Journal struct {
 	next      uint64
 	file      *os.File
 	size      int64
-	subs      map[chan Entry]struct{}
+	subs      map[*subscriber]struct{}
 	retryAt   time.Time // Nonzero while persistence is degraded.
 	diskID    uint64    // Highest known persisted ID, including any retained backup.
 	rescan    bool      // Reconcile restored history before appending.
@@ -173,7 +174,7 @@ func New(opt Options) *Journal {
 	if opt.MaxBytes <= 0 {
 		opt.MaxBytes = 1 << 20
 	}
-	j := &Journal{opt: opt, generation: rand.Text(), next: 1, subs: map[chan Entry]struct{}{}}
+	j := &Journal{opt: opt, generation: rand.Text(), next: 1, subs: map[*subscriber]struct{}{}}
 	if opt.File != "" {
 		backupErr, activeErr := j.scanHistory(true)
 		j.rescan = backupErr != nil || activeErr != nil
@@ -342,7 +343,7 @@ func (j *Journal) Add(e Entry) Entry {
 func (j *Journal) addLocked(e Entry) (Entry, error) {
 	if j.opt.Dedup && len(j.ring) > 0 {
 		last := &j.ring[len(j.ring)-1]
-		if last.Level == e.Level && last.Source == e.Source && last.Message == e.Message && e.Time.Sub(last.Time) < dedupWindow {
+		if last.ID+1 == j.next && last.Level == e.Level && last.Source == e.Source && last.Message == e.Message && e.Time.Sub(last.Time) < dedupWindow {
 			last.Count = max(last.Count, 1) + 1
 			last.Time = e.Time
 			err := j.writeLocked(last)
@@ -494,26 +495,168 @@ func (j *Journal) openLocked() error {
 	return nil
 }
 
-func (j *Journal) publishLocked(e Entry) {
-	e = shown(e)
-	for ch := range j.subs {
-		select {
-		case ch <- e:
-		default: // Slow subscribers may miss entries but never block the journal.
+type queuedEntry struct {
+	entry Entry
+	bytes int64
+}
+
+// subscriber bounds queued live entries by both count and retained bytes so
+// slow stream consumers cannot pin unbounded memory or block journal writers.
+type subscriber struct {
+	out      chan Entry
+	notify   chan struct{}
+	done     chan struct{}
+	pumpDone chan struct{}
+	maxBytes int64
+
+	mu           sync.Mutex
+	queue        []queuedEntry
+	outBytes     int64
+	sendingBytes int64
+	sending      bool
+	queuedBytes  int64
+	queuedCount  int
+	closed       bool
+}
+
+func newSubscriber(maxBytes int64) *subscriber {
+	s := &subscriber{
+		out:      make(chan Entry, 1),
+		notify:   make(chan struct{}, 1),
+		done:     make(chan struct{}),
+		pumpDone: make(chan struct{}),
+		maxBytes: maxBytes,
+	}
+	go s.pump()
+	return s
+}
+
+func (s *subscriber) reclaimOutLocked() {
+	if !s.sending && s.outBytes > 0 && len(s.out) == 0 {
+		s.queuedBytes -= s.outBytes
+		s.queuedCount--
+		s.outBytes = 0
+	}
+}
+
+func (s *subscriber) enqueue(e Entry, cost int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	s.reclaimOutLocked()
+	if cost > s.maxBytes || s.queuedCount >= maxSubscriberQueue || s.queuedBytes+cost > s.maxBytes {
+		return
+	}
+	if !s.sending && len(s.queue) == 0 && s.outBytes == 0 {
+		s.out <- e
+		s.outBytes = cost
+		s.queuedBytes += cost
+		s.queuedCount++
+		return
+	}
+	s.queue = append(s.queue, queuedEntry{entry: e, bytes: cost})
+	s.queuedBytes += cost
+	s.queuedCount++
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (s *subscriber) pump() {
+	defer close(s.pumpDone)
+	for {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
 		}
+		if len(s.queue) == 0 {
+			s.mu.Unlock()
+			select {
+			case <-s.notify:
+				continue
+			case <-s.done:
+				return
+			}
+		}
+		item := s.queue[0]
+		s.queue[0] = queuedEntry{}
+		s.queue = s.queue[1:]
+		if len(s.queue) == 0 {
+			s.queue = nil
+		}
+		s.sending = true
+		s.sendingBytes = item.bytes
+		s.mu.Unlock()
+
+		select {
+		case s.out <- item.entry:
+			s.mu.Lock()
+			if s.closed {
+				s.mu.Unlock()
+				return
+			}
+			if s.outBytes > 0 {
+				s.queuedBytes -= s.outBytes
+				s.queuedCount--
+			}
+			s.outBytes = s.sendingBytes
+			s.sendingBytes = 0
+			s.sending = false
+			s.mu.Unlock()
+		case <-s.done:
+			return
+		}
+	}
+}
+
+func (s *subscriber) close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	clear(s.queue)
+	s.queue = nil
+	s.queuedBytes = 0
+	s.queuedCount = 0
+	s.outBytes = 0
+	s.sendingBytes = 0
+	s.sending = false
+	close(s.done)
+	s.mu.Unlock()
+	<-s.pumpDone
+}
+
+func (j *Journal) publishLocked(e Entry) {
+	if len(j.subs) == 0 || entryBytes(&e) > j.opt.MemoryBytes {
+		return
+	}
+	e = shown(e)
+	cost := entryBytes(&e)
+	if cost > j.opt.MemoryBytes {
+		return
+	}
+	for sub := range j.subs {
+		sub.enqueue(e, cost)
 	}
 }
 
 // Subscribe streams new entries and Count updates; callers must invoke cancel.
 func (j *Journal) Subscribe() (<-chan Entry, func()) {
-	ch := make(chan Entry, 256)
+	sub := newSubscriber(j.opt.MemoryBytes)
 	j.mu.Lock()
-	j.subs[ch] = struct{}{}
+	j.subs[sub] = struct{}{}
 	j.mu.Unlock()
-	return ch, func() {
+	return sub.out, func() {
 		j.mu.Lock()
-		delete(j.subs, ch)
+		delete(j.subs, sub)
 		j.mu.Unlock()
+		sub.close()
 	}
 }
 

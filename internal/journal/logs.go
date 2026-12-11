@@ -244,13 +244,17 @@ func recordSingBoxLine(line string, j *Journal, mirror io.Writer, now time.Time)
 	}
 	level, msg := "INFO", line
 	if m := reSingBox.FindStringSubmatch(line); m != nil {
-		level, msg = m[1], m[2]
-	}
-	switch level {
-	case "TRACE", "DEBUG":
-		return
-	case "FATAL", "PANIC":
-		level = "ERROR"
+		switch m[1] {
+		case "TRACE", "DEBUG":
+			return
+		case "INFO":
+			level = "INFO"
+		case "WARN":
+			level = "WARN"
+		case "ERROR", "FATAL", "PANIC":
+			level = "ERROR"
+		}
+		msg = strings.Clone(m[2])
 	}
 	if j != nil {
 		j.Add(Entry{Time: now, Level: level, Source: "sing-box", Message: msg})

@@ -322,6 +322,40 @@ func TestSubscriptionEgressRouteAndSocketGuard(t *testing.T) {
 	}
 }
 
+func TestSubscriptionEgressWriteToRechecksRouteEveryCall(t *testing.T) {
+	dstIP := netip.MustParseAddr("8.8.8.8")
+	dst := M.SocksaddrFrom(dstIP, 443)
+	base := new(recordingPublicSockets)
+	allowed := true
+	guard := &publicSocketDialer{
+		base: base,
+		egressDevice: func(_ context.Context, ip netip.Addr) (string, error) {
+			if allowed && ip.Unmap() == dstIP {
+				return "wan0", nil
+			}
+			return "", publicip.ErrEgressNotAllowed
+		},
+		verifySocket: func(any, string) error { return nil },
+	}
+
+	pkt, err := guard.ListenPacket(t.Context(), dst)
+	if err != nil {
+		t.Fatalf("ListenPacket: %v", err)
+	}
+	if _, err := pkt.WriteTo([]byte("first"), dst); err != nil {
+		t.Fatalf("first WriteTo: %v", err)
+	}
+
+	// Simulate a route or interface address change denying the exact same IP.
+	allowed = false
+	if _, err := pkt.WriteTo([]byte("second"), dst); !errors.Is(err, errSubscriptionDestination) {
+		t.Fatalf("second WriteTo after route denial: got %v, want errSubscriptionDestination", err)
+	}
+	if !slices.Equal(base.packet.writes, []netip.AddrPort{dst.AddrPort()}) {
+		t.Fatalf("socket writes = %v, want only the first write", base.packet.writes)
+	}
+}
+
 type closingPublicSockets struct {
 	onClose func()
 }

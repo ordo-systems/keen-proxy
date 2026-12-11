@@ -177,27 +177,60 @@ func (e *probeDNSError) Error() string {
 
 func (e *probeDNSError) Unwrap() error { return e.cause }
 
-// probeAll probes members concurrently with per-request deadlines derived from the interval.
+// probeTarget is a parsed and address-resolved HTTP probe destination shared
+// across all outbound checks in a single probeAll cycle.
+type probeTarget struct {
+	rawURL string
+	host   string
+	addr   netip.Addr
+	port   uint16
+}
+
+// probeAll resolves a named probe target once per cycle under its own bounded
+// DNS deadline, then probes members concurrently so each outbound check gets a
+// fresh probe deadline.
 func (d *Daemon) probeAll(ctx context.Context, ids []string, f model.Failover) map[string]probeResult {
 	timeout := min(10*time.Second, max(3*time.Second, time.Duration(f.Interval)*time.Second))
+	return d.probeAllWithTimeouts(ctx, ids, f.URL, timeout, timeout)
+}
+
+func (d *Daemon) probeAllWithTimeouts(ctx context.Context, ids []string, rawURL string, dnsTimeout, probeTimeout time.Duration) map[string]probeResult {
 	out := make(map[string]probeResult, len(ids))
+	if len(ids) == 0 {
+		return out
+	}
+	dnsCtx, dnsCancel := context.WithTimeout(ctx, dnsTimeout)
+	target, err := d.resolveProbeTarget(dnsCtx, rawURL)
+	dnsCancel()
+	if err != nil {
+		var dnsErr *probeDNSError
+		unknown := errors.As(err, &dnsErr)
+		for _, id := range ids {
+			out[id] = probeResult{err: err, unknown: unknown}
+		}
+		return out
+	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			pctx, cancel := context.WithTimeout(ctx, timeout)
+			pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 			defer cancel()
-			lat, err := d.probe(pctx, id, f.URL)
-			var dnsErr *probeDNSError
+			lat, err := d.probeTarget(pctx, id, target)
 			mu.Lock()
-			out[id] = probeResult{latency: lat, err: err, unknown: errors.As(err, &dnsErr)}
+			out[id] = probeResult{latency: lat, err: err}
 			mu.Unlock()
 		}()
 	}
 	wg.Wait()
 	return out
+}
+
+func sameDNSQuestion(a, b dns.Question) bool {
+	return a.Qtype == b.Qtype && a.Qclass == b.Qclass &&
+		strings.EqualFold(dns.CanonicalName(a.Name), dns.CanonicalName(b.Name))
 }
 
 // resolveProbeHost resolves a named probe host through the configured protected
@@ -215,7 +248,7 @@ func (d *Daemon) resolveProbeHost(ctx context.Context, host string) (netip.Addr,
 	if err := context.Cause(ctx); err != nil {
 		return netip.Addr{}, &probeDNSError{host: host, cause: err}
 	}
-	if r == nil || r.Rcode != dns.RcodeSuccess || r.Truncated || len(r.Question) != 1 || r.Question[0] != q.Question[0] {
+	if r == nil || r.Rcode != dns.RcodeSuccess || r.Truncated || len(r.Question) != 1 || !sameDNSQuestion(r.Question[0], q.Question[0]) {
 		rcode := "no reply"
 		if r != nil {
 			rcode = dns.RcodeToString[r.Rcode]
@@ -229,6 +262,24 @@ func (d *Daemon) resolveProbeHost(ctx context.Context, host string) (netip.Addr,
 	return ips[0], nil
 }
 
+// resolveProbeTarget parses rawURL and resolves a named host once through the
+// configured protected DNS path.
+func (d *Daemon) resolveProbeTarget(ctx context.Context, rawURL string) (probeTarget, error) {
+	u, port, err := model.ParseProbeURL(rawURL)
+	if err != nil {
+		return probeTarget{}, err
+	}
+	host := u.Hostname()
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		addr, err = d.resolveProbeHost(ctx, host)
+		if err != nil {
+			return probeTarget{}, err
+		}
+	}
+	return probeTarget{rawURL: rawURL, host: host, addr: addr.Unmap(), port: port}, nil
+}
+
 // probe sends one HTTP request through a connection; any response proves
 // reachability, regardless of content. It resolves a named probe host through
 // the configured protected DNS path because a WireGuard outbound may lack a
@@ -237,20 +288,23 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 	if !connectionEnabled(d.live.Load(), id) {
 		return 0, fmt.Errorf("connection is not running")
 	}
-	out, engCtx, ok := d.eng.Outbound(id)
-	if !ok {
+	if _, _, ok := d.eng.Outbound(id); !ok {
 		return 0, fmt.Errorf("connection is not running")
 	}
-	u, port, err := model.ParseProbeURL(rawURL)
+	target, err := d.resolveProbeTarget(ctx, rawURL)
 	if err != nil {
 		return 0, err
 	}
-	addr, err := netip.ParseAddr(u.Hostname())
-	if err != nil {
-		addr, err = d.resolveProbeHost(ctx, u.Hostname())
-		if err != nil {
-			return 0, err
-		}
+	return d.probeTarget(ctx, id, target)
+}
+
+func (d *Daemon) probeTarget(ctx context.Context, id string, target probeTarget) (time.Duration, error) {
+	if !connectionEnabled(d.live.Load(), id) {
+		return 0, fmt.Errorf("connection is not running")
+	}
+	out, engCtx, ok := d.eng.Outbound(id)
+	if !ok {
+		return 0, fmt.Errorf("connection is not running")
 	}
 	// sing-box outbounds need the engine context; cancellation follows our ctx.
 	dctx, cancel := context.WithCancel(engCtx)
@@ -259,7 +313,7 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 	defer stop()
 
 	start := time.Now()
-	conn, err := out.DialContext(dctx, "tcp", M.SocksaddrFrom(addr.Unmap(), port))
+	conn, err := out.DialContext(dctx, "tcp", M.SocksaddrFrom(target.addr, target.port))
 	if err != nil {
 		return 0, err
 	}
@@ -270,11 +324,11 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 			DisableKeepAlives: true,
 			// Probe reachability only: root certificates may be absent,
 			// and the request carries no secrets.
-			TLSClientConfig: &tls.Config{ServerName: u.Hostname(), InsecureSkipVerify: true},
+			TLSClientConfig: &tls.Config{ServerName: target.host, InsecureSkipVerify: true},
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target.rawURL, nil)
 	if err != nil {
 		return 0, err
 	}

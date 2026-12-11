@@ -358,6 +358,9 @@ func decodeConfig(w http.ResponseWriter, r *http.Request) (*model.Config, error)
 
 // validateConfig checks model and engine profile constraints without applying changes.
 func (s *Server) validateConfig(w http.ResponseWriter, r *http.Request) {
+	if !requireBrowserJSON(w, r) {
+		return
+	}
 	cfg, err := decodeConfig(w, r)
 	if err == nil {
 		err = cfg.ValidateDraft()

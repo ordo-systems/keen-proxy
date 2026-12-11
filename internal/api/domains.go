@@ -15,6 +15,9 @@ func (s *Server) domainStatus(w http.ResponseWriter, r *http.Request) {
 
 // resolveDomains validates at most 100 domain names before a bounded live or preview refresh.
 func (s *Server) resolveDomains(w http.ResponseWriter, r *http.Request) {
+	if !requireBrowserJSON(w, r) {
+		return
+	}
 	var req struct {
 		Names   []string `json:"names"`
 		Preview bool     `json:"preview"`

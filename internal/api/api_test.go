@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -654,5 +655,114 @@ func TestJournalQUICCancelFilter(t *testing.T) {
 	w := do(t, h, "GET", "/api/journal/system/export?since=1h&hide_quic_cancel=1", "", "secret", lan)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ERROR  sing-box  "+cancel+"\n") {
 		t.Fatalf("export did not retain the original error: %d %s", w.Code, w.Body)
+	}
+}
+
+// bodyReader counts Read calls so a test can prove a handler never consumed a
+// rejected request body.
+type bodyReader struct {
+	r     io.Reader
+	reads int
+}
+
+func (b *bodyReader) Read(p []byte) (int, error) {
+	b.reads++
+	return b.r.Read(p)
+}
+
+// guardProbe counts the guarded daemon calls so a test can prove a handler
+// either reached its operation or stopped at the browser guard.
+type guardProbe struct {
+	*fakeDaemon
+	calls int
+}
+
+func (p *guardProbe) RefreshDomains(context.Context, []string, bool) (daemon.DomainStatus, error) {
+	p.calls++
+	return daemon.DomainStatus{}, nil
+}
+
+func (p *guardProbe) GeoDatabases() []daemon.GeoDatabaseInfo { return nil }
+
+func (p *guardProbe) UpdateGeo(context.Context, string) error {
+	p.calls++
+	return nil
+}
+
+func (p *guardProbe) LookupGeo(netip.Addr, string) (daemon.GeoLookup, error) {
+	return daemon.GeoLookup{}, nil
+}
+
+func (p *guardProbe) DiagnosticChecks(context.Context, string) (daemon.DiagnosticReport, error) {
+	p.calls++
+	return daemon.DiagnosticReport{}, nil
+}
+
+// TestTokenExemptPostsRequireSameOriginJSON pins the browser guard on POST
+// routes whose body reaches engine construction, network queries, or downloads.
+// A token-exempt peer is admitted by s.auth, so a cross-site page posting a
+// CORS-simple text/plain body must be refused before the body is used and
+// before the route's operation runs.
+func TestTokenExemptPostsRequireSameOriginJSON(t *testing.T) {
+	routes := []struct {
+		path, body string
+		// calls is the number of guarded daemon operations an accepted request
+		// performs. Draft validation is served locally, so it expects none.
+		calls int
+	}{
+		{"/api/config/validate", "{}", 0},
+		{"/api/domains/resolve", `{"names":["example.com"],"preview":true}`, 1},
+		{"/api/geoip/update", `{"id":""}`, 1},
+		{"/api/diagnostics/check", `{"connection":"one"}`, 1},
+	}
+	cases := []struct {
+		name, fetchSite, origin, contentType string
+		status                               int
+	}{
+		{"cross-site fetch metadata", "cross-site", "", "text/plain", http.StatusForbidden},
+		{"foreign origin", "", "https://attacker.example", "text/plain", http.StatusForbidden},
+		{"foreign origin with JSON", "", "https://attacker.example", "application/json", http.StatusForbidden},
+		{"same-origin text body", "same-origin", routerOrigin, "text/plain", http.StatusUnsupportedMediaType},
+		{"missing content type", "", "", "", http.StatusUnsupportedMediaType},
+		{"same-origin JSON", "same-origin", routerOrigin, "application/json", http.StatusOK},
+	}
+	for _, route := range routes {
+		for _, tc := range cases {
+			t.Run(route.path+"/"+tc.name, func(t *testing.T) {
+				s, d := newServer()
+				d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+				d.cfg.Connections = []model.Connection{{ID: "one"}}
+				probe := &guardProbe{fakeDaemon: d}
+				s.D = probe
+				body := &bodyReader{r: strings.NewReader(route.body)}
+				r := httptest.NewRequest(http.MethodPost, route.path, body)
+				r.Host, r.RemoteAddr = routerHost, lan
+				for header, value := range map[string]string{"Sec-Fetch-Site": tc.fetchSite, "Origin": tc.origin, "Content-Type": tc.contentType} {
+					if value != "" {
+						r.Header.Set(header, value)
+					}
+				}
+				w := httptest.NewRecorder()
+				s.Handler().ServeHTTP(w, r)
+				if w.Code != tc.status {
+					t.Fatalf("status = %d, want %d: %s", w.Code, tc.status, w.Body)
+				}
+				wantCalls := 0
+				if tc.status == http.StatusOK {
+					wantCalls = route.calls
+				}
+				if probe.calls != wantCalls {
+					t.Fatalf("operation invocations = %d, want %d", probe.calls, wantCalls)
+				}
+				// A rejected request must stop at the guard: an unread body proves
+				// the handler never decoded or acted on it.
+				if tc.status != http.StatusOK && body.reads != 0 {
+					t.Fatalf("rejected request read the body %d times", body.reads)
+				}
+				if tc.status == http.StatusOK && body.reads == 0 {
+					t.Fatalf("accepted request never read the body")
+				}
+			})
+		}
 	}
 }

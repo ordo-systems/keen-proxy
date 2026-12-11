@@ -17,6 +17,9 @@ type diagnosticDaemon interface {
 
 // diagnosticCheck accepts one bounded request for an applied connection and hides raw errors.
 func (s *Server) diagnosticCheck(w http.ResponseWriter, r *http.Request) {
+	if !requireBrowserJSON(w, r) {
+		return
+	}
 	var input struct {
 		Connection string `json:"connection"`
 	}

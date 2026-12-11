@@ -111,6 +111,30 @@ func TestMalformedQuery(t *testing.T) {
 	}
 }
 
+func TestTLSOnlyProtocolsRejectSecurityNone(t *testing.T) {
+	for _, link := range []string{
+		"tuic://11111111-2222-3333-4444-555555555555:pw@tu.example:443?security=none",
+		"tuic://11111111-2222-3333-4444-555555555555:pw@tu.example:443?security=NONE",
+		"hysteria2://pw@hy.example:443?security=none",
+		"hy2://pw@hy.example:443?security=NONE",
+		"anytls://pw@any.example:443?security=none",
+	} {
+		o, err := Parse(link)
+		if err == nil || o != nil {
+			t.Errorf("%s: got %v, %v; expected error and nil outbound", link, o, err)
+		}
+	}
+
+	// Trojan defaults to TLS but still allows opting out with security=none.
+	o, err := Parse("trojan://pw@tr.example:443?security=none")
+	if err != nil {
+		t.Fatalf("trojan security=none failed: %v", err)
+	}
+	if _, ok := o["tls"]; ok {
+		t.Fatalf("trojan security=none unexpectedly set tls: %#v", o["tls"])
+	}
+}
+
 // vmessLink wraps a v2rayN JSON object in a vmess:// link.
 func vmessLink(body string) string {
 	return "vmess://" + base64.StdEncoding.EncodeToString([]byte(body))

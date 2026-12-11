@@ -31,6 +31,22 @@ func TestParsePlainLinks(t *testing.T) {
 	}
 }
 
+func TestParseSkipsTUICSecurityNone(t *testing.T) {
+	body := strings.Join([]string{
+		"tuic://11111111-2222-3333-4444-555555555555:pw@tu.example:443?security=none#Broken",
+		"hysteria2://pw@hy.example:443?security=none#BrokenHy2",
+		"anytls://pw@any.example:443?security=none#BrokenAnyTLS",
+		vlessLink,
+	}, "\n")
+	servers, err := Parse([]byte(body))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+	if len(servers) != 1 || servers[0].Link != vlessLink {
+		t.Fatalf("expected only valid sibling link, got %+v", servers)
+	}
+}
+
 func TestParseLinksRejectsUnsafeXHTTPAllocationRanges(t *testing.T) {
 	const prefix = "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=xhttp"
 	const safe = prefix + "&xPaddingBytes=0-4096&sessionTable=hex&sessionLength=16-256"

@@ -34,11 +34,14 @@ func IsDNSRuleSetFilename(name string) bool {
 	return isDigestRuleSetFilename(name, dnsTagPrefix, dnsDigestSize)
 }
 
-// DomainNames returns sorted, unique domain roots from ordinary enabled groups.
+// DomainNames returns sorted, unique domain roots from ordinary enabled routing groups.
 func DomainNames(c *model.Config) []string {
 	seen := map[string]bool{}
 	out := []string{}
 	for _, g := range ordinaryGroups(c) {
+		if !hasDNSFallback(g) {
+			continue
+		}
 		for raw := range g.ActiveEntries() {
 			e, err := model.ParseEntry(raw)
 			if err == nil && e.Kind == model.EntryDomain && !seen[e.Domain] {
@@ -133,9 +136,11 @@ func domainSuffixes(name string) iter.Seq[string] {
 	}
 }
 
-func hasDNSFallback(g *model.Group) bool { return !g.IsGeo() && len(g.UDPPorts) == 0 }
+func hasDNSFallback(g *model.Group) bool {
+	return !g.IsGeo() && len(g.UDPPorts) == 0 && g.Target != model.TargetBlock
+}
 
-// DNSRuleSets builds deterministic IPv4 fallback sets for ordinary enabled entry groups.
+// DNSRuleSets builds deterministic IPv4 fallback sets for ordinary enabled routing groups.
 // Records must contain fresh cache addresses indexed by normalized DNS names.
 // Empty sets match nothing.
 func DNSRuleSets(c *model.Config, records map[string][]string) map[string][]byte {

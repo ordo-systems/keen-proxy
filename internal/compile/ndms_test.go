@@ -306,7 +306,7 @@ clients:
 		{"media uses country match", mediaIP, dnsCountryIP, "", "second"},
 		{"web skips country match", webIP, dnsCountryIP, "unrelated.test", "direct"},
 		{"global block applies to web", webIP, otherDest, "ads.test", "reject"},
-		{"global DNS block applies to media", mediaIP, blockIP, "", "reject"},
+		{"block group does not generate DNS IP fallback for media", mediaIP, blockIP, "", "direct"},
 		{"all-groups uses first route", allIP, otherDest, "www.example.com", "first"},
 		{"manual split still uses all groups", manualIP, otherDest, "www.example.com", "first"},
 		{"unknown device follows network split", otherIP, otherDest, "www.example.com", "first"},
@@ -336,7 +336,7 @@ clients:
 		{"explicit domain before UDP wins", allIP, otherDest, "example.com", "udp", "first", 3478},
 		{"UDP before explicit domain wins", allIP, otherDest, "example.ru", "udp", "second", 3478},
 		{"global block still wins", mediaIP, otherDest, "ads.test", "udp", "reject", 3478},
-		{"global DNS block still wins", mediaIP, blockIP, "", "udp", "reject", 3478},
+		{"block group does not generate DNS IP fallback on UDP", mediaIP, blockIP, "", "udp", "second", 3478},
 		{"private destination still bypasses", mediaIP, "10.1.2.3", "", "udp", "direct", 3478},
 	} {
 		checkRoute(tc.name, adapter.InboundContext{

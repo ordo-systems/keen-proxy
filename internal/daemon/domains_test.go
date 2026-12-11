@@ -368,7 +368,7 @@ func TestRefreshStopsUnusedObservedNames(t *testing.T) {
 	}
 }
 func TestSameDomainDifferentGroupsIsConflict(t *testing.T) {
-	cfg := &model.Config{Groups: []model.Group{{Name: "one", Target: "direct", Entries: []string{"example.com"}}, {Name: "two", Target: "block", Entries: []string{"example.com"}}}}
+	cfg := &model.Config{Groups: []model.Group{{Name: "one", Target: "direct", Entries: []string{"example.com"}}, {Name: "two", Target: "vpn", Entries: []string{"example.com"}}}}
 	records := []domaincache.Record{{Name: "example.com", Addresses: []domaincache.Address{{IP: "203.0.113.1"}}}}
 	if len(domainConflicts(cfg, records)["203.0.113.1"]) != 2 {
 		t.Fatal("same name hides group ambiguity")
@@ -377,6 +377,11 @@ func TestSameDomainDifferentGroupsIsConflict(t *testing.T) {
 	if !strings.Contains(note, "example.com") || !strings.Contains(note, "ambiguous") {
 		t.Fatal(note)
 	}
+	cfg.Groups[1].Target = model.TargetBlock
+	if conflicts := domainConflicts(cfg, records); len(conflicts) != 0 {
+		t.Fatalf("block group caused a DNS IP conflict: %v", conflicts)
+	}
+	cfg.Groups[1].Target = "vpn"
 	cfg.OpenWrtScope = &model.OpenWrtScope{Group: "two"}
 	if conflicts := domainConflicts(cfg, records); len(conflicts) != 0 {
 		t.Fatalf("scoped group caused an ordinary DNS conflict: %v", conflicts)

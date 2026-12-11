@@ -183,7 +183,7 @@ func TestOpenWrtScopedTCP(t *testing.T) {
 	if len(rules) < 7 || rules[0]["action"] != "sniff" || !reflect.DeepEqual(rules[0]["inbound"], []any{tagTCPIn, tagUDPIn, tagScopedTCPIn}) {
 		t.Fatalf("unexpected sniff rule or missing routes: %#v", rules)
 	}
-	blocks := []string{"group-1", DomainTag(cfg.Groups[1])}
+	blocks := []string{"group-1"}
 	for i, tag := range blocks {
 		r := rules[i+1]
 		children, ok := r["rules"].([]any)
@@ -213,7 +213,7 @@ func TestOpenWrtScopedTCP(t *testing.T) {
 	if slices.Contains(tags, "group-0") || slices.Contains(tags, scopedTag) || !slices.Contains(tags, "group-2") || !slices.Contains(tags, ordinaryTag) {
 		t.Fatalf("scoped group leaked or ordinary tags changed: %v", tags)
 	}
-	if got := DomainNames(cfg); !slices.Equal(got, []string{"blocked.corp.example", "shared.example"}) || MatchesDomain(cfg, "host.corp.example") || !MatchesDomain(cfg, "host.shared.example") {
+	if got := DomainNames(cfg); !slices.Equal(got, []string{"shared.example"}) || MatchesDomain(cfg, "host.corp.example") || !MatchesDomain(cfg, "host.shared.example") {
 		t.Fatalf("unexpected ordinary DNS matching: roots = %v", got)
 	}
 	cached := DNSRuleSets(cfg, map[string][]string{"host.corp.example": {"10.50.0.10"}, "host.shared.example": {"203.0.113.42"}})

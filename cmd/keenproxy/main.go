@@ -35,6 +35,7 @@ import (
 	// Routers often lack a CA bundle. The Mozilla roots are used only when the
 	// system has none, so HTTPS downloads (country databases, filter lists) work.
 	_ "golang.org/x/crypto/x509roots/fallback"
+	"golang.org/x/net/netutil"
 )
 
 // main selects read-only disclosure, dry-run, synthetic demo, or the live router lifecycle.
@@ -244,9 +245,18 @@ func writeStartupState(path, mode string) error {
 	return os.Rename(f.Name(), path)
 }
 
+// panelMaxConnections bounds simultaneous accepted panel sockets so the
+// management listener cannot exhaust the process file descriptor budget
+// shared with the routing engine.
+const panelMaxConnections = 64
+
 // serveAPI serves management requests using the startup listener and credentials.
 // Load the key pair before binding so an unusable HTTPS panel is never ready.
 func serveAPI(ctx context.Context, cfg model.API, d api.Daemon, updates *update.Manager, log *slog.Logger, onListening func(context.Context)) error {
+	return serveAPIWithLimit(ctx, cfg, d, updates, log, onListening, panelMaxConnections)
+}
+
+func serveAPIWithLimit(ctx context.Context, cfg model.API, d api.Daemon, updates *update.Manager, log *slog.Logger, onListening func(context.Context), maxConnections int) error {
 	scheme := panelScheme(cfg)
 	var tlsConfig *tls.Config
 	if scheme == "https" {
@@ -279,6 +289,9 @@ func serveAPI(ctx context.Context, cfg model.API, d api.Daemon, updates *update.
 	ln, err := listenPanel(ctx, srv.Addr, log)
 	if err != nil {
 		return err
+	}
+	if maxConnections > 0 {
+		ln = netutil.LimitListener(ln, maxConnections)
 	}
 	defer ln.Close()
 	ctx, cancel := context.WithCancel(ctx)

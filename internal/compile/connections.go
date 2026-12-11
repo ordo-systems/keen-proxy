@@ -172,6 +172,9 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 			usedTags[tag] = true
 			member["tag"], member["detour"] = cn.ID, tag
 			egress := obj{"type": "subscription-egress", "tag": tag}
+			if lan := c.LAN.IngressInterfaces(); len(lan) > 0 {
+				egress["lan_interfaces"] = lan
+			}
 			// sing-box does not apply socket options at the proxy when it uses a detour.
 			for _, field := range [...]string{"connect_timeout", "tcp_fast_open", "tcp_multi_path", "udp_fragment", "domain_strategy"} {
 				if value, ok := member[field]; ok {

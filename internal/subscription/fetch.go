@@ -50,7 +50,15 @@ var (
 )
 
 func newFeedClient(origin *url.URL, policy DestinationPolicy) *http.Client {
-	public := newFeedTransport(netip.AddrPort{}, net.Dialer{})
+	return newFeedClientWithLAN(origin, policy, nil)
+}
+
+func newFeedClientWithLAN(origin *url.URL, policy DestinationPolicy, lan []string) *http.Client {
+	return newFeedClientWithDialer(origin, policy, publicFeedDialer(lan))
+}
+
+func newFeedClientWithDialer(origin *url.URL, policy DestinationPolicy, publicDialer net.Dialer) *http.Client {
+	public := newFeedTransport(netip.AddrPort{}, publicDialer)
 	var transport http.RoundTripper = public
 	if policy == AllowLocalLiteral {
 		if endpoint := LocalLiteralEndpoint(origin); endpoint.IsValid() {
@@ -58,6 +66,22 @@ func newFeedClient(origin *url.URL, policy DestinationPolicy) *http.Client {
 		}
 	}
 	return &http.Client{Transport: transport, CheckRedirect: checkFeedRedirect}
+}
+
+func publicFeedDialer(lan []string) net.Dialer {
+	return net.Dialer{
+		ControlContext: func(ctx context.Context, _, address string, raw syscall.RawConn) error {
+			return bindFeedEgress(ctx, address, lan, raw)
+		},
+	}
+}
+
+func bindFeedEgress(ctx context.Context, address string, lan []string, raw syscall.RawConn) error {
+	err := publicip.BindEgressAddress(ctx, address, lan, raw)
+	if errors.Is(err, publicip.ErrEgressNotAllowed) {
+		return errFeedDestination
+	}
+	return err
 }
 
 // Keep the local socket exception and its connection pool confined to the
@@ -241,10 +265,22 @@ func feedHWID(secret string, u *url.URL) string {
 // text can embed the feed URL or a provider-controlled Location header, and
 // these errors reach the status API and the audit journal.
 func Fetch(ctx context.Context, rawURL, installationSecret string, policy DestinationPolicy) ([]byte, *Userinfo, error) {
+	return FetchWithLAN(ctx, rawURL, installationSecret, policy, nil)
+}
+
+// FetchWithLAN behaves like Fetch and also excludes the given LAN interfaces
+// from public egress route admission on Linux.
+func FetchWithLAN(ctx context.Context, rawURL, installationSecret string, policy DestinationPolicy, lan []string) ([]byte, *Userinfo, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, nil, fmt.Errorf("subscription URL must be http:// or https://")
 	}
+	client := newFeedClientWithLAN(u, policy, lan)
+	defer client.CloseIdleConnections()
+	return fetchWithClient(ctx, rawURL, u, installationSecret, client)
+}
+
+func fetchWithClient(ctx context.Context, rawURL string, u *url.URL, installationSecret string, client *http.Client) ([]byte, *Userinfo, error) {
 	ctx, cancel := context.WithTimeout(ctx, feedTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -256,8 +292,6 @@ func Fetch(ctx context.Context, rawURL, installationSecret string, policy Destin
 	if installationSecret != "" {
 		req.Header.Set("X-Hwid", feedHWID(installationSecret, u))
 	}
-	client := newFeedClient(u, policy)
-	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, nil, fetchError(err)
@@ -294,11 +328,7 @@ func DownloadGeoSite(ctx context.Context, rawURL string, maxBytes int64, lan []s
 }
 
 func nativeAssetClient(lan []string) *http.Client {
-	return &http.Client{Transport: newFeedTransport(netip.AddrPort{}, net.Dialer{
-		ControlContext: func(ctx context.Context, _, address string, raw syscall.RawConn) error {
-			return bindNativeSRSEgress(ctx, address, lan, raw)
-		},
-	})}
+	return &http.Client{Transport: newFeedTransport(netip.AddrPort{}, publicFeedDialer(lan))}
 }
 
 func fetchNativeSRS(ctx context.Context, rawURL string, maxBytes int64, client *http.Client) ([]byte, error) {
@@ -386,7 +416,7 @@ func downloadError(err error, source string) error {
 		return errors.New(source + " download timed out")
 	case errors.Is(err, context.Canceled):
 		return errors.New(source + " download canceled")
-	case errors.Is(err, errFeedDestination):
+	case errors.Is(err, errFeedDestination), errors.Is(err, publicip.ErrEgressNotAllowed):
 		if source == "subscription" {
 			return errFeedDestination
 		}

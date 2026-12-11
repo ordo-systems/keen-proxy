@@ -44,6 +44,9 @@ func CheckPanelAccess(ctx context.Context, current, next *model.Config) error {
 			return ErrPanelAccess
 		}
 	}
+	if nativeRuleSetsNeedToken(current, next) {
+		return ErrPanelAccess
+	}
 	return nil
 }
 
@@ -216,4 +219,21 @@ func sameDNSProfile(a, b *model.Connection) bool {
 	old, oldErr := json.Marshal(before)
 	new, newErr := json.Marshal(after)
 	return oldErr == nil && newErr == nil && bytes.Equal(old, new)
+}
+
+// nativeRuleSetsNeedToken requires management credentials to introduce a new
+// native SRS source, change a committed source's URL or GeoSite selection, or
+// set a different shared GeoSite catalog URL. Reordering existing sources or
+// refreshing their digest/metadata stays allowed for trusted peers.
+func nativeRuleSetsNeedToken(current, next *model.Config) bool {
+	if next.GeoSiteURL != "" && (current == nil || next.GeoSiteURL != current.GeoSiteURL) {
+		return true
+	}
+	for _, source := range next.NativeRuleSets {
+		prior, ok := nativeSRSSource(current, source.ID)
+		if !ok || source.URL != prior.URL || source.GeoSiteTags != prior.GeoSiteTags {
+			return true
+		}
+	}
+	return false
 }

@@ -2,6 +2,8 @@
 
 # KeenProxy
 
+**[Join the KeenProxy chat on Telegram](https://t.me/keenproxy)**
+
 <a href="https://boosty.to/ordosystems/donate"><img src="https://img.shields.io/badge/Boosty-Support%20KeenProxy-A63D14?style=for-the-badge&amp;logo=boosty&amp;logoColor=white&amp;labelColor=272B30" alt="Support KeenProxy on Boosty" width="320"></a>
 
 [Russian](docs/ru/readme-ru.md)

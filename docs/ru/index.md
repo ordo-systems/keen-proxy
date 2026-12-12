@@ -19,6 +19,7 @@ hide:
 <div class="kp-actions" markdown>
 [:material-play: Открыть демо](../demo/){ .md-button .md-button--primary }
 [Начать работу](getting-started.md){ .md-button }
+[Чат в Telegram](https://t.me/keenproxy){ .md-button }
 </div>
 
 </div>

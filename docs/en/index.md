@@ -19,6 +19,7 @@ Selective traffic routing for Keenetic and Netcraze routers running Entware. Cho
 <div class="kp-actions" markdown>
 [:material-play: Try the demo](demo/){ .md-button .md-button--primary }
 [Get started](getting-started.md){ .md-button }
+[Telegram chat](https://t.me/keenproxy){ .md-button }
 </div>
 
 </div>

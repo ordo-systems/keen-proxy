@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.1.1](https://github.com/ordo-systems/keen-proxy/compare/v1.1.0...v1.1.1) (2026-12-12)
+
+
+### Features
+
+* **dns:** add group-scoped FakeIP routing ([#203](https://github.com/ordo-systems/keen-proxy/issues/203)) ([2d12b9d](https://github.com/ordo-systems/keen-proxy/commit/2d12b9d9753e0c36f5e38650b9d32c0fb5790b5a))
+* **dns:** support encrypted DNS through verified router VPNs ([#209](https://github.com/ordo-systems/keen-proxy/issues/209)) ([1d1f6e8](https://github.com/ordo-systems/keen-proxy/commit/1d1f6e8abf1572d8c7c2b41babc7b62adc9d1095)), closes [#201](https://github.com/ordo-systems/keen-proxy/issues/201)
+* **routing:** add GeoSite DAT categories for Split groups ([#202](https://github.com/ordo-systems/keen-proxy/issues/202)) ([0a67354](https://github.com/ordo-systems/keen-proxy/commit/0a6735463f2914c98ade3bad8659c8645721bdab))
+
+
+### Bug Fixes
+
+* **api:** return 503 from diagnostics check while starting ([#185](https://github.com/ordo-systems/keen-proxy/issues/185)) ([91a5f50](https://github.com/ordo-systems/keen-proxy/commit/91a5f5040b267f4a4b65aa239d20710f996d8bf7))
+* **config:** validate IPv4 LAN sources before Apply ([#191](https://github.com/ordo-systems/keen-proxy/issues/191)) ([e80b6bf](https://github.com/ordo-systems/keen-proxy/commit/e80b6bf0a97a29e9a7ddbf4f1fe405dbb953bca3))
+* **daemon:** avoid summed slice capacity on subscription refresh ([#205](https://github.com/ordo-systems/keen-proxy/issues/205)) ([6f0a4c2](https://github.com/ordo-systems/keen-proxy/commit/6f0a4c22294bcda9f76ecde2d753478cacf58e5b))
+* **dns:** await loaded routes before releasing new IPv4 answers ([#194](https://github.com/ordo-systems/keen-proxy/issues/194)) ([35f817d](https://github.com/ordo-systems/keen-proxy/commit/35f817d0415a2ce7770c7534faef72651acd28dd))
+* **dns:** keep the system resolver off the DoH client ([#204](https://github.com/ordo-systems/keen-proxy/issues/204)) ([8ab7ada](https://github.com/ordo-systems/keen-proxy/commit/8ab7adad1f3b1a27a2c01e166b5f40322bb25575))
+* **installer:** recover locks after interrupted updates ([#196](https://github.com/ordo-systems/keen-proxy/issues/196)) ([4867249](https://github.com/ordo-systems/keen-proxy/commit/486724916288e9c934cb7138925970ed18a81481))
+* **journal:** quote control characters in mirrored log records ([#208](https://github.com/ordo-systems/keen-proxy/issues/208)) ([2116705](https://github.com/ordo-systems/keen-proxy/commit/21167057d4ea40eb8649c8cf7c1a14a7310f72eb))
+* **journal:** resume persistence after storage failures ([#193](https://github.com/ordo-systems/keen-proxy/issues/193)) ([c415f0a](https://github.com/ordo-systems/keen-proxy/commit/c415f0afe0a874aa07ea28069c44be167fae0a69))
+* **links:** keep vmess gRPC service name and reject malformed queries ([#187](https://github.com/ordo-systems/keen-proxy/issues/187)) ([198263f](https://github.com/ordo-systems/keen-proxy/commit/198263f98248c2922316ce4a79d130a8895fb066))
+* **model:** validate WireGuard peer and DNS upstream ports ([#190](https://github.com/ordo-systems/keen-proxy/issues/190)) ([1922d79](https://github.com/ordo-systems/keen-proxy/commit/1922d79c2f846fca0490d984d1599cd1f577ea3c))
+* **panel:** bound HTTP reads and live journal streams ([#192](https://github.com/ordo-systems/keen-proxy/issues/192)) ([bcb06ef](https://github.com/ordo-systems/keen-proxy/commit/bcb06ef53b3d8bc102b43db69f28c3ee286f3a93))
+* recover VPN failover after DNS expiry and address 1.1.1 review findings ([#226](https://github.com/ordo-systems/keen-proxy/issues/226)) ([e243c80](https://github.com/ordo-systems/keen-proxy/commit/e243c80914451be1b8e420aef735e60f9186b130))
+* **security:** harden DNS, failover, egress, journals, updater, and release builds ([#212](https://github.com/ordo-systems/keen-proxy/issues/212)–[#223](https://github.com/ordo-systems/keen-proxy/issues/223)) ([#225](https://github.com/ordo-systems/keen-proxy/issues/225)) ([17e1d08](https://github.com/ordo-systems/keen-proxy/commit/17e1d0803d6f1f756d556cce7c32d0d9fa290c15))
+* **service:** reclaim action locks after interrupted commands ([#198](https://github.com/ordo-systems/keen-proxy/issues/198)) ([d4d114a](https://github.com/ordo-systems/keen-proxy/commit/d4d114a1eca420e1ef3f6a5deb8e046588b3af31))
+* **web:** scope chart gradient ids with useId ([#206](https://github.com/ordo-systems/keen-proxy/issues/206)) ([904f4d6](https://github.com/ordo-systems/keen-proxy/commit/904f4d61695238aad79fe4112b940ec9750f9abc))
+* **web:** take journal tab from an allow-list ([#211](https://github.com/ordo-systems/keen-proxy/issues/211)) ([0625c02](https://github.com/ordo-systems/keen-proxy/commit/0625c02db007fb87ecfc93dccbe7d4b98f6c97bc))
+
 ## [1.1.0](https://github.com/ordo-systems/keen-proxy/compare/v1.0.0...v1.1.0) (2026-12-06)
 
 

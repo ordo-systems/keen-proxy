@@ -195,8 +195,9 @@ type Daemon struct {
 	active                map[string]string
 	health                map[string]*health
 	allDown               map[string]bool
-	probeAddr             probeAddress // one still-reusable protected DNS answer, never a hostname history
-	probeTargetGeneration uint64       // advances only for a committed probe URL change
+	probeAddr             probeAddress // last protected answer for the current host and policy
+	probeTargetGeneration uint64       // advances on a committed probe URL or DNS trust change
+	dnsRecovery           dnsRecovery
 	// Subscription selectors and feed state (see subscriptions.go).
 	subChains []compile.SubscriptionChain
 	subs      map[string]*subState
@@ -521,7 +522,7 @@ func (d *Daemon) startDNS(primaryIfIndex int) error {
 		return err
 	}
 	d.dns, d.dnsPolicy = s, d.cfg
-	d.probeAddr = probeAddress{}
+	d.probeAddr.resolver = nil // a new resolver never inherits an ordinary cache entry
 	d.dnsBoundIfIndex = cfg.BindInterfaceIndex
 	return nil
 }

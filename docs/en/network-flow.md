@@ -97,7 +97,7 @@ A route can point to a connection with an ordered fallback chain. The rule still
 
 An HTTP probe URL with a hostname needs a usable IPv4 answer from KeenProxy's protected DNS path. The probe never uses the system resolver as a fallback. At startup, there is no previously resolved address to reuse: if only system DNS is configured, or strict DNS goes through a primary connection that is already down, the probe stays **unknown** and cannot trigger switching. Use a reachable probe URL with an operator-approved literal IP address whose server accepts requests by IP, or configure a protected DNS path independent of that primary.
 
-An address cached from protected DNS can keep probes running during a DNS failure only until its TTL expires; if that happens before `down_after` elapses, failover may not complete.
+Ordinary probes reuse cached DNS addresses only within their TTL. If protected DNS depends on the failing VPN chain and cannot resolve the probe hostname, KeenProxy can reuse the last protected DNS address for the same probe target and DNS policy, even if its TTL was zero or has expired. This can switch traffic only to a later VPN in that chain: the active VPN must fail for `down_after` while the backup responds. This evidence can never select **Direct**.
 
 Switching can close existing connections, so clients may need to reconnect. The probe reports reachability and response time for its test URL. It cannot establish that a particular website, UDP application, or DNS resolver works through the same connection.
 

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/sagernet/sing-box/adapter"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/dnsfront"
@@ -890,134 +891,190 @@ func TestFailoverApplyChangesProbeTargetWithoutRestart(t *testing.T) {
 }
 
 func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer srv.Close()
-
-	u, err := url.Parse(srv.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, portStr, err := net.SplitHostPort(u.Host)
-	if err != nil {
-		t.Fatal(err)
-	}
-	probeURL := fmt.Sprintf("http://probe.example:%s/generate_204", portStr)
-
-	// Model a failover chain vpnA -> vpnB where protected DNS is routed through
-	// the same chain selector. While vpnA is active and dead, protected DNS fails.
-	d := newMultiDirectProbeDaemon(t, "vpnA", "vpnB")
-	d.log = slog.New(slog.DiscardHandler)
-	d.journals = journal.NewSet("")
-	d.cfg = &model.Config{
-		Connections: []model.Connection{
-			{ID: "vpnA", Name: "VPN A"},
-			{ID: "vpnB", Name: "VPN B"},
-		},
-		Failover: model.Failover{
-			URL:       probeURL,
-			Interval:  5,
-			DownAfter: 30,
-			UpAfter:   60,
-		},
-	}
-	d.chains = []compile.FailoverChain{{ID: "vpnA", Tag: "fc-vpnA", Chain: []string{"vpnA", "vpnB"}}}
-	d.active = map[string]string{"vpnA": "vpnA"}
-	d.health = map[string]*health{"vpnA": {}, "vpnB": {}}
-	d.allDown = map[string]bool{}
-	initialRaw := `{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"vpnA"},{"type":"direct","tag":"vpnB"},{"type":"selector","tag":"fc-vpnA","outbounds":["vpnA","vpnB"],"default":"vpnA"}]}`
-	if _, err := d.eng.Apply([]byte(initialRaw)); err != nil {
-		t.Fatal(err)
-	}
-
-	var vpnAAlive atomic.Bool
-	vpnAAlive.Store(true)
-	var dnsSuccess atomic.Int32
-	dnsAddr := startTestUDPResolver(t, func(w dns.ResponseWriter, r *dns.Msg) {
-		d.mu.Lock()
-		active := d.active["vpnA"]
-		d.mu.Unlock()
-		resp := new(dns.Msg).SetReply(r)
-		if active == "vpnA" && !vpnAAlive.Load() {
-			resp.Rcode = dns.RcodeServerFailure
-			_ = w.WriteMsg(resp)
-			return
-		}
-		if len(r.Question) == 1 && r.Question[0].Qtype == dns.TypeA {
-			dnsSuccess.Add(1)
-			resp.Answer = []dns.RR{&dns.A{
-				Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-				A:   net.IPv4(127, 0, 0, 1),
-			}}
-		}
-		_ = w.WriteMsg(resp)
-	})
-	dHost, dPort := splitHostPort(t, dnsAddr)
-	d.dns = dnsfront.New(dnsfront.Config{
-		Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: dHost, Port: dPort}},
-		Timeout:   time.Second,
-	})
-	t.Cleanup(func() { d.dns.Close() })
-
-	t0 := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
-	applyResults := func(res map[string]probeResult, now time.Time) {
-		d.mu.Lock()
-		for id, r := range res {
-			h := d.health[id]
-			if r.unknown {
-				h.recordUnknown(errText(r.err), now)
-			} else {
-				h.record(r.err == nil, r.latency, errText(r.err), now)
+	for _, tt := range []struct {
+		name               string
+		ttl                uint32
+		expire, restartDNS bool
+		strict, allDead    bool
+		routerBackup       bool
+	}{
+		{name: "still-valid answer", ttl: 60, strict: true},
+		{name: "expired between confirmed failure and down_after", ttl: 2, expire: true, strict: true},
+		{name: "zero TTL"},
+		{name: "same policy resolver restart", ttl: 60, restartDNS: true},
+		{name: "all VPNs dead never selects Direct", allDead: true},
+		{name: "unavailable router VPN backup", strict: true, routerBackup: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			t.Cleanup(srv.Close)
+			ids := []string{"vpnA", "vpnB", "unrelated"}
+			d := newMultiDirectProbeDaemon(t, ids...)
+			d.log = slog.New(slog.DiscardHandler)
+			d.journals = journal.NewSet("")
+			d.cfg = d.live.Load()
+			d.cfg.Connections[0].Fallback = "vpnB"
+			if tt.routerBackup {
+				// For normal probes the synthetic engine below deliberately has a
+				// reachable ordinary direct outbound under this profile's tag.
+				vpn := &d.cfg.Connections[1]
+				vpn.Type = model.ConnSingBox
+				vpn.Link = ""
+				vpn.Outbound = map[string]any{"type": "direct", "bind_interface": "kp-no-test-vpn"}
 			}
-		}
-		d.switchLocked(now)
-		d.mu.Unlock()
-	}
+			d.cfg.Failover = model.Failover{
+				URL: strings.Replace(srv.URL, "127.0.0.1", "probe.example", 1), Interval: 1, DownAfter: 4, UpAfter: 60,
+			}
+			chain := []string{"vpnA", "vpnB"}
+			failure := "strict"
+			if !tt.strict {
+				chain = append(chain, model.TargetDirect)
+				failure = "direct"
+			}
+			d.chains = []compile.FailoverChain{
+				{ID: "vpnA", Tag: "fc-vpnA", Chain: chain},
+				{ID: "unrelated", Tag: "fc-unrelated", Chain: []string{"unrelated", "vpnA", model.TargetDirect}},
+			}
+			d.active = map[string]string{"vpnA": "vpnA", "unrelated": "vpnA"}
+			d.health = map[string]*health{}
+			d.allDown = map[string]bool{}
+			installOutbounds := func(a, b string) {
+				t.Helper()
+				raw := fmt.Sprintf(`{"log":{"disabled":true},"outbounds":[%s,%s,{"type":"direct","tag":"direct"},{"type":"direct","tag":"unrelated"},{"type":"selector","tag":"fc-vpnA","outbounds":["%s"],"default":"vpnA"},{"type":"selector","tag":"fc-unrelated","outbounds":["unrelated","vpnA","direct"],"default":"vpnA"}]}`, a, b, strings.Join(chain, `","`))
+				if _, err := d.eng.Apply([]byte(raw)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			good := func(id string) string { return fmt.Sprintf(`{"type":"direct","tag":%q}`, id) }
+			bad := func(id string) string {
+				return fmt.Sprintf(`{"type":"socks","tag":%q,"server":"127.0.0.1","server_port":%d}`, id, freeTCPPort(t))
+			}
+			installOutbounds(good("vpnA"), good("vpnB"))
+			selected := func(tag string) string {
+				t.Helper()
+				out, _, ok := d.eng.Outbound(tag)
+				if sel, isSelector := out.(adapter.OutboundGroup); ok && isSelector {
+					return sel.Selected("tcp").Tag()
+				}
+				t.Fatalf("missing selector %s", tag)
+				return ""
+			}
 
-	// 1. Initial healthy cycle resolves and caches probe.example -> 127.0.0.1.
-	res := d.probeAll(context.Background(), []string{"vpnA", "vpnB"}, d.cfg.Failover, 0)
-	if res["vpnA"].err != nil || res["vpnB"].err != nil {
-		t.Fatalf("initial cycle failed: %+v", res)
-	}
-	applyResults(res, t0)
-	if d.active["vpnA"] != "vpnA" {
-		t.Fatalf("expected vpnA active initially, got %q", d.active["vpnA"])
-	}
-
-	// 2. vpnA dies: replace vpnA outbound with a dead local SOCKS5 port and fail DNS through vpnA.
-	deadPort := closedUDPPort(t)
-	vpnAAlive.Store(false)
-	raw := fmt.Sprintf(`{"log":{"disabled":true},"outbounds":[{"type":"socks","tag":"vpnA","server":"127.0.0.1","server_port":%d},{"type":"direct","tag":"vpnB"},{"type":"selector","tag":"fc-vpnA","outbounds":["vpnA","vpnB"],"default":"vpnA"}]}`, deadPort)
-	if _, err := d.eng.Apply([]byte(raw)); err != nil {
-		t.Fatal(err)
-	}
-
-	// Probe cycles while DNS is broken through dead vpnA must reuse the cached IP,
-	// detect vpnA down and vpnB healthy, and switch active to vpnB after DownAfter.
-	res1 := d.probeAll(context.Background(), []string{"vpnA", "vpnB"}, d.cfg.Failover, 0)
-	if res1["vpnA"].unknown || res1["vpnA"].err == nil {
-		t.Fatalf("expected confirmed failure on dead vpnA via cached probe IP, got %+v", res1["vpnA"])
-	}
-	if res1["vpnB"].unknown || res1["vpnB"].err != nil {
-		t.Fatalf("expected confirmed success on healthy vpnB via cached probe IP, got %+v", res1["vpnB"])
-	}
-	applyResults(res1, t0.Add(5*time.Second))
-
-	res2 := d.probeAll(context.Background(), []string{"vpnA", "vpnB"}, d.cfg.Failover, 0)
-	applyResults(res2, t0.Add(40*time.Second))
-
-	d.mu.Lock()
-	gotActive := d.active["vpnA"]
-	d.mu.Unlock()
-	if gotActive != "vpnB" {
-		t.Fatalf("failover deadlocked on %q instead of switching to vpnB", gotActive)
-	}
-
-	// 3. Once switched to vpnB, protected DNS routed through the chain succeeds again.
-	before := dnsSuccess.Load()
-	res3 := d.probeAll(context.Background(), []string{"vpnA", "vpnB"}, d.cfg.Failover, 0)
-	if res3["vpnB"].err != nil || dnsSuccess.Load() <= before {
-		t.Fatalf("DNS did not recover after failover to vpnB: res=%+v dnsSuccess=%d->%d", res3, before, dnsSuccess.Load())
+			var vpnADead atomic.Bool
+			var dnsSuccess atomic.Int32
+			dnsAddr := startTestUDPResolver(t, func(w dns.ResponseWriter, r *dns.Msg) {
+				out, _, _ := d.eng.Outbound("fc-vpnA")
+				active := out.(adapter.OutboundGroup).Selected("tcp").Tag()
+				resp := new(dns.Msg).SetReply(r)
+				if vpnADead.Load() && active != "vpnB" {
+					resp.Rcode = dns.RcodeServerFailure
+				} else {
+					dnsSuccess.Add(1)
+					resp.Answer = []dns.RR{&dns.A{
+						Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: tt.ttl},
+						A:   net.IPv4(127, 0, 0, 1),
+					}}
+				}
+				_ = w.WriteMsg(resp)
+			})
+			// The UDP fixture models reachability via the selected VPN; production
+			// validates that a configured connection route uses encrypted DNS.
+			d.cfg.DNS = model.DNS{
+				Listen: "127.0.0.1:0", Upstreams: []string{"udp://" + dnsAddr},
+				Route: "connection", Connection: "vpnA", Failure: failure,
+			}
+			if tt.restartDNS {
+				if err := d.startDNS(0); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				// The strict fixture simulates VPN transport at the local upstream;
+				// no DNS fallback is configured on this server.
+				host, port := splitHostPort(t, dnsAddr)
+				d.dns = dnsfront.New(dnsfront.Config{
+					Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: host, Port: port}},
+				})
+			}
+			t.Cleanup(func() { d.closeDNSLocked() })
+			probe := func(now time.Time) map[string]probeResult {
+				results := d.probeAll(t.Context(), ids, d.cfg.Failover, d.probeTargetGeneration)
+				d.mu.Lock()
+				if now.IsZero() {
+					now = time.Now()
+				}
+				d.commitProbeResultsLocked(results, now)
+				d.mu.Unlock()
+				return results
+			}
+			if results := probe(time.Now()); results["vpnA"].err != nil || results["vpnB"].err != nil {
+				t.Fatalf("initial protected DNS/HTTP cycle failed: vpnA=%v vpnB=%v", results["vpnA"].err, results["vpnB"].err)
+			}
+			if tt.restartDNS {
+				old := d.dns
+				d.closeDNSLocked()
+				if err := d.startDNS(0); err != nil || d.dns == old {
+					t.Fatalf("same-policy DNS restart failed: %v", err)
+				}
+			}
+			vpnADead.Store(true)
+			b := good("vpnB")
+			if tt.allDead {
+				b = bad("vpnB")
+			}
+			installOutbounds(bad("vpnA"), b)
+			now := time.Now()
+			firstAt := now
+			if tt.expire {
+				firstAt = time.Time{} // the strict expiry case commits with the receipt clock
+			}
+			first := probe(firstAt)
+			if got := selected("fc-vpnA"); got != "vpnA" {
+				t.Fatalf("switched before down_after to %q", got)
+			}
+			threshold, followup := now.Add(4*time.Second), now.Add(5*time.Second)
+			if tt.expire {
+				if first["vpnA"].unknown || first["vpnA"].err == nil || first["vpnB"].err != nil {
+					t.Fatalf("expected a real failure with a still-valid answer: %+v", first)
+				}
+				downAt := d.health["vpnA"].since.Add(time.Duration(d.cfg.Failover.DownAfter) * time.Second)
+				time.Sleep(time.Duration(tt.ttl) * time.Second)
+				probe(time.Time{})
+				if got := selected("fc-vpnA"); got != "vpnA" {
+					t.Fatalf("expired DNS triggered an early switch before down_after: %q", got)
+				}
+				time.Sleep(time.Until(downAt.Add(25 * time.Millisecond)))
+				threshold, followup = time.Time{}, time.Time{}
+			}
+			results := probe(threshold)
+			wantUnrelated := "vpnA"
+			if !tt.expire && tt.ttl > 0 && !tt.restartDNS {
+				wantUnrelated = "unrelated" // ordinary fresh evidence still applies to all chains
+			}
+			if got := selected("fc-unrelated"); got != wantUnrelated {
+				t.Errorf("unrelated shared chain selected %q, want %q", got, wantUnrelated)
+			}
+			if wantUnrelated == "vpnA" {
+				for _, id := range ids {
+					if !d.health[id].unknown {
+						t.Errorf("stale cycle reported confirmed general health for %s", id)
+					}
+				}
+			}
+			if tt.allDead || tt.routerBackup {
+				if got := selected("fc-vpnA"); got != "vpnA" {
+					t.Fatalf("cycle with no eligible VPN backup switched to %q: %+v", got, results)
+				}
+				return
+			}
+			if got := selected("fc-vpnA"); got != "vpnB" {
+				t.Fatalf("failover deadlocked on %q instead of switching to vpnB: %+v", got, results)
+			}
+			before := dnsSuccess.Load()
+			if results := probe(followup); results["vpnB"].err != nil || dnsSuccess.Load() <= before {
+				t.Fatalf("protected DNS did not recover after selecting vpnB: %+v", results)
+			}
+		})
 	}
 }

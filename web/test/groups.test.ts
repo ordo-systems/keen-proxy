@@ -1,8 +1,24 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { groupKey, changeGroupTargets, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/groups.ts'
+import { groupKey, changeGroupTargets, groupDNSMode, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/groups.ts'
 import { ruleActive, ruleTotal, showGroupRuleCount } from '../src/activation.ts'
 import type { Group } from '../src/types.ts'
+
+test('switching a domain group to Block replaces DNS results and refresh with the Block explanation', () => {
+  const group: Group = { name: 'Domains', target: 'direct', entries: ['example.test'] }
+  const selected = new Set([groupKey(group)])
+  const allowed = ['direct', 'block', 'vpn']
+  assert.equal(groupDNSMode(group, false), 'regular')
+  assert.equal(groupDNSMode(group, true), 'scoped')
+
+  changeGroupTargets([group], selected, 'block', allowed)
+  assert.equal(groupDNSMode(group, false), 'block')
+  assert.equal(groupDNSMode(group, true), 'block')
+  assert.deepEqual(group.entries, ['example.test'])
+
+  changeGroupTargets([group], selected, 'vpn', allowed)
+  assert.equal(groupDNSMode(group, false), 'regular')
+})
 test('selection follows identity after deletion, including hidden and disabled groups', () => {
   const first: Group = { name: 'first', target: 'old', entries: [] }
   const hidden: Group = {

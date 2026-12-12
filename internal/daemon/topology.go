@@ -175,6 +175,7 @@ func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter
 		d.discardUnsafePlanLocked(ctx)
 		return netfilter.Topology{}, false
 	}
+	d.fenceFakeIPRecoveryLocked()
 	if err := d.publishCompiledLocked(out); err != nil {
 		d.neighbors = previousNeighbors
 		d.dependenciesPending = true

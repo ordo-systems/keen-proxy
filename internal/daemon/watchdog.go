@@ -65,6 +65,9 @@ func (d *Daemon) watch(ctx context.Context) {
 			return
 		}
 		d.neighborUpdatePending = false
+		// Keep DNS from answering through the old policy after rule-set
+		// publication or a core restart changes that policy's dependencies.
+		d.fenceFakeIPRecoveryLocked()
 		if err := d.publishCompiledLocked(out); err != nil {
 			d.neighbors = previous
 			d.dependenciesPending = true
@@ -104,12 +107,19 @@ func (d *Daemon) watch(ctx context.Context) {
 				d.audit("watchdog", "Device addresses updated", "clients", "info", details)
 			}
 		}
-		if ndmsChanged {
-			return
+		if !ndmsChanged && !d.planPending {
+			if err := d.installFirewall(ctx); err != nil {
+				if ctx.Err() == nil {
+					d.log.Error("rule update", "err", err)
+				}
+				return
+			}
 		}
 		if !d.planPending {
-			if err := d.installFirewall(ctx); err != nil && ctx.Err() == nil {
-				d.log.Error("rule update", "err", err)
+			// A FakeIP install includes verification; other pending DNS
+			// recovery still belongs to the existing firewall checks.
+			if d.recoveringFakeIPDNS() {
+				d.resumeDNSAfterFirewallLocked()
 			}
 			return
 		}

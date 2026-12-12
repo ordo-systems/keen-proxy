@@ -76,12 +76,16 @@ func server(u *url.URL) (string, int, error) {
 // contain these links; callers use it to keep them loadable but inactive.
 var ErrMalformedQuery = errors.New("invalid link query")
 
+// ErrLegacyTLSDisabled identifies an explicit security=none that older
+// releases parsed for Hysteria2 and AnyTLS. It never produces an outbound.
+var ErrLegacyTLSDisabled = errors.New(`security="none" is not supported: TLS is required`)
+
 // query parses a link query strictly. url.URL.Query drops pairs that contain
 // ';' or invalid escapes, which would turn a malformed link into a partial outbound.
 func query(u *url.URL) (url.Values, error) {
 	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrMalformedQuery, err)
+		return nil, ErrMalformedQuery // Query parser errors can quote rejected input.
 	}
 	return q, nil
 }
@@ -169,13 +173,17 @@ func tlsOptions(q url.Values, defaultSNI string, forceTLS bool) (map[string]any,
 
 // requiredTLSOptions resolves TLS settings for protocols that require TLS
 // (Hysteria2, TUIC, AnyTLS) and rejects explicit security=none rather than
-// returning a nil TLS map.
-func requiredTLSOptions(q url.Values, defaultSNI string) (map[string]any, error) {
+// returning a nil TLS map. Only protocols that formerly returned an outbound
+// with TLS disabled can mark it as a legacy value for configuration recovery.
+func requiredTLSOptions(q url.Values, defaultSNI string, legacyNoTLS bool) (map[string]any, error) {
 	t, err := tlsOptions(q, defaultSNI, true)
 	if err != nil {
 		return nil, err
 	}
 	if t == nil {
+		if legacyNoTLS {
+			return nil, ErrLegacyTLSDisabled
+		}
 		return nil, fmt.Errorf("security=%q is not supported: TLS is required", strings.ToLower(q.Get("security")))
 	}
 	return t, nil
@@ -410,7 +418,7 @@ func parseShadowsocks(link string) (Outbound, error) {
 	}
 	q, err := url.ParseQuery(query)
 	if err != nil {
-		return nil, fmt.Errorf("ss: %w: %w", ErrMalformedQuery, err)
+		return nil, fmt.Errorf("ss: %w", ErrMalformedQuery)
 	}
 	if q.Get("plugin") != "" {
 		return nil, fmt.Errorf("ss: plugins (%s) are not supported in links; use type: singbox", q.Get("plugin"))
@@ -520,7 +528,7 @@ func parseHysteria2(link string) (Outbound, error) {
 	if down, err := strconv.Atoi(strings.TrimSuffix(q.Get("down"), "mbps")); err == nil && down > 0 {
 		o["down_mbps"] = down
 	}
-	t, err := requiredTLSOptions(q, host)
+	t, err := requiredTLSOptions(q, host, true)
 	if err != nil {
 		return nil, err
 	}
@@ -554,7 +562,7 @@ func parseTUIC(link string) (Outbound, error) {
 	if m := q.Get("udp_relay_mode"); m != "" {
 		o["udp_relay_mode"] = m
 	}
-	t, err := requiredTLSOptions(q, host)
+	t, err := requiredTLSOptions(q, host, false)
 	if err != nil {
 		return nil, err
 	}
@@ -580,7 +588,7 @@ func parseAnyTLS(link string) (Outbound, error) {
 		return nil, err
 	}
 	o := Outbound{"type": "anytls", "server": host, "server_port": port, "password": u.User.Username()}
-	t, err := requiredTLSOptions(q, host)
+	t, err := requiredTLSOptions(q, host, true)
 	if err != nil {
 		return nil, err
 	}

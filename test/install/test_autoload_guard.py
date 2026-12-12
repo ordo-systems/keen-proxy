@@ -83,8 +83,8 @@ esac
             f'-autoload-update-guard -config {self.config} '
             f'-iptables {self.prefix}/sbin/iptables')
         self.assertTrue(path.endswith('/payload/bin/keenproxy'), path)
-        self.assertTrue(
-            path.startswith(f'{self.prefix}/tmp/keenproxy-release.'), path)
+        work_dir = (self.prefix / 'tmp').resolve()
+        self.assertTrue(path.startswith(f'{work_dir}/keenproxy-release.'), path)
         self.assertNotEqual(path, str(self.binary))
         self.assertFalse(any(line.startswith('old|') for line in lines), lines)
         first_rule = min(index for index, line in enumerate(lines)

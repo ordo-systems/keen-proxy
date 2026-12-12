@@ -60,7 +60,7 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		return err
 	}
 	prepareSubscriptionChanges(d.cfg, cfg)
-	if err := cfg.ValidateDraft(); err != nil {
+	if err := cfg.ValidateDraftAgainst(func() *model.Config { return d.cfg }); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", "validate configuration"+from)
 		return err
 	}
@@ -261,6 +261,14 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	d.unsaved = nil
 	if saveErr != nil {
 		d.unsaved = cfg
+	}
+	// Health and the DNS answer belong to the committed probe target, not a
+	// draft that may still roll back. Keep the currently selected members.
+	if prev != nil && prev.Failover.URL != cfg.Failover.URL {
+		d.probeTargetGeneration++
+		d.probeAddr = probeAddress{}
+		clear(d.health)
+		clear(d.allDown)
 	}
 	cfg.Revision = d.nextRevisionLocked()
 	d.syncSubscriptionSourcesLocked(prev, cfg)

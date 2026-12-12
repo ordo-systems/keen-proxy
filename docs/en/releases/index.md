@@ -4,7 +4,8 @@ User-facing changes, compatibility notes, and upgrade guidance by version. Some 
 
 | Version | Status | Notes |
 | --- | --- | --- |
-| [1.1.0](1.1.0.md) | See release notes | Clash/Mihomo subscriptions, native SRS, UDP port routing, and IPv4 port forwarding fixes. |
+| [1.1.1](1.1.1.md) | See release notes | Group-scoped FakeIP, GeoSite domain categories, and encrypted DNS through a verified router VPN. |
+| [1.1.0](1.1.0.md) | Released on 2026-12-07 | Clash/Mihomo subscriptions, native SRS, UDP port routing, and IPv4 port forwarding fixes. |
 | [1.0.0](https://github.com/ordo-systems/keen-proxy/releases/tag/v1.0.0) | Released on 2026-12-04 | Split configuration storage, revocable panel sessions, optional HTTPS, and scoped OpenWrt ingress. |
 | [0.14.4](0.14.4.md) | Released on 2026-12-02 | The installer retries the IPv4 NAT check when the `xtables` lock is busy. |
 | [0.14.3](0.14.3.md) | Released on 2026-12-02 | More reliable firewall recovery when an interception chain disappears during repair. |

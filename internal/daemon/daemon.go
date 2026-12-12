@@ -191,11 +191,12 @@ type Daemon struct {
 	memoryActive int64
 	// Fallback chains, selected members, and probe results from the latest
 	// compilation (see failover.go).
-	chains     []compile.FailoverChain
-	active     map[string]string
-	health     map[string]*health
-	allDown    map[string]bool
-	probeAddrs map[string]netip.Addr
+	chains                []compile.FailoverChain
+	active                map[string]string
+	health                map[string]*health
+	allDown               map[string]bool
+	probeAddr             probeAddress // one still-reusable protected DNS answer, never a hostname history
+	probeTargetGeneration uint64       // advances only for a committed probe URL change
 	// Subscription selectors and feed state (see subscriptions.go).
 	subChains []compile.SubscriptionChain
 	subs      map[string]*subState
@@ -520,6 +521,7 @@ func (d *Daemon) startDNS(primaryIfIndex int) error {
 		return err
 	}
 	d.dns, d.dnsPolicy = s, d.cfg
+	d.probeAddr = probeAddress{}
 	d.dnsBoundIfIndex = cfg.BindInterfaceIndex
 	return nil
 }

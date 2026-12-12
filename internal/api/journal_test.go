@@ -126,6 +126,15 @@ func TestJournalStreamPeerDisconnect(t *testing.T) {
 			if resp.StatusCode != http.StatusOK || resp.ProtoMajor != proto {
 				t.Fatalf("stream opened with %s %s", resp.Proto, resp.Status)
 			}
+			for name, want := range map[string]string{
+				"Content-Type":      "text/event-stream",
+				"Cache-Control":     "no-cache",
+				"X-Accel-Buffering": "no",
+			} {
+				if got := resp.Header.Get(name); got != want {
+					t.Errorf("%s = %q, want %q", name, got, want)
+				}
+			}
 
 			// A local transport close should release the handler between heartbeats.
 			srv.CloseClientConnections()

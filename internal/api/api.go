@@ -362,16 +362,17 @@ func (s *Server) validateConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg, err := decodeConfig(w, r)
+	current := sync.OnceValue(s.D.Config)
 	if err == nil && !s.tokenOK(r) {
 		// Engine validation constructs raw profiles, which can read local files.
-		err = daemon.CheckProfileAccess(daemon.RestrictPanelAccess(r.Context()), s.D.Config(), cfg)
+		err = daemon.CheckProfileAccess(daemon.RestrictPanelAccess(r.Context()), current(), cfg)
 	}
 	if errors.Is(err, daemon.ErrPanelAccess) {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": err.Error(), "code": "panel_token_required"})
 		return
 	}
 	if err == nil {
-		err = cfg.ValidateDraft()
+		err = cfg.ValidateDraftAgainst(current)
 	}
 	if err == nil {
 		err = s.validateDNSRouterVPN(cfg)

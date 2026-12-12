@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/fakeip"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
@@ -83,6 +84,108 @@ func TestFakeIPWaitsForFirewallRepairVerification(t *testing.T) {
 	}
 	if addr, ok := policy.Address("selected.test"); !ok || !fakeip.Prefix.Contains(addr) {
 		t.Fatalf("verified repair did not activate selected aliases: %s", addr)
+	}
+}
+
+func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
+	for _, update := range []string{"neighbors", "topology"} {
+		t.Run(update, func(t *testing.T) {
+			d, runner := eventDaemon(t, time.Hour)
+			d.opt.RuleSetDir = t.TempDir()
+			d.eng.FakeIPRuntime.Path = filepath.Join(t.TempDir(), "aliases.db")
+			d.cfg = quietConfig(t)
+			// Exercise the real reconcile path with a portable core and DNS
+			// sockets; the runner stands in for Linux TPROXY interception.
+			d.cfg.Intercept.Mode = model.InterceptRedirect
+			d.cfg.Groups = []model.Group{{Name: "selected", Target: model.TargetDirect, FakeIP: true, Entries: []string{"selected.test"}}}
+			d.cfg.Networks = []model.Network{{Name: "LAN", CIDR: "192.168.1.0/24", Mode: model.ModeSplit}}
+			topology := netfilter.Topology{
+				PrimaryIfIndex: 12,
+				Ingress:        netfilter.IngressSelection{Interfaces: d.cfg.LAN.IngressInterfaces()},
+			}
+			d.topology, d.dnsBoundIfIndex = topology, topology.PrimaryIfIndex
+			d.readTopology = func(*model.Config) (netfilter.Topology, error) { return topology, nil }
+			out, err := d.compileLocked(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.plan = out.Plan
+			t.Cleanup(d.shutdown)
+			if _, err := d.applyCoreLocked(t.Context(), out.SingBox); err != nil {
+				t.Fatal(err)
+			}
+			upstream, _ := startTestUDPUpstream(t, map[string]string{"selected.test": "203.0.113.53"})
+			resolver, err := model.ParseUpstream(upstream)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d.dns = dnsfront.New(dnsfront.Config{
+				Listen:    d.cfg.DNS.Listen,
+				Admission: &d.dnsAdmission,
+				Upstreams: []model.Upstream{resolver},
+				FakeIP: func(netip.Addr) dnsfront.FakeIPPolicy {
+					return d.clientFakeIP(netip.MustParseAddr("192.168.1.2"))
+				},
+			})
+			if err := d.dns.Start(); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.installFirewall(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			d.dnsAdmission.Resume()
+			assertDNS := func(phase string, want int) {
+				t.Helper()
+				client := &dns.Client{Timeout: time.Second}
+				resp, _, err := client.ExchangeContext(t.Context(), new(dns.Msg).SetQuestion("selected.test.", dns.TypeA), d.dns.Addr())
+				if err != nil || resp.Rcode != want {
+					t.Errorf("%s: want %s, got %v (%v)", phase, dns.RcodeToString[want], resp, err)
+					return
+				}
+				if want == dns.RcodeSuccess {
+					if len(resp.Answer) == 1 {
+						if a, ok := resp.Answer[0].(*dns.A); ok {
+							if addr, ok := netip.AddrFromSlice(a.A); ok && fakeip.Prefix.Contains(addr.Unmap()) {
+								return
+							}
+						}
+					}
+					t.Errorf("%s: expected one synthetic A answer, got %v", phase, resp.Answer)
+				} else if len(resp.Answer) != 0 {
+					t.Errorf("%s: suspended DNS returned answers: %v", phase, resp.Answer)
+				}
+			}
+			changeSnapshot := func(protected string) {
+				if update == "neighbors" {
+					d.neighbors.Unique = map[string]devices.ARPBinding{"02:00:00:00:00:01": {IP: netip.MustParseAddr("192.168.1.2")}}
+				} else {
+					topology.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix(protected)}
+				}
+			}
+			assertDNS("before update", dns.RcodeSuccess)
+			runner.onRestore = func(context.Context) { assertDNS("during restore", dns.RcodeServerFailure) }
+			runner.applyErr = errors.New("synthetic restore failure")
+			changeSnapshot("192.0.2.0/24")
+			d.watch(t.Context())
+			if runner.applyCalls != 2 {
+				t.Fatalf("watchdog did not attempt the runtime install: %d restores", runner.applyCalls)
+			}
+			assertDNS("after failed restore", dns.RcodeServerFailure)
+
+			runner.applyErr = nil
+			d.watch(t.Context())
+			if runner.applyCalls != 3 {
+				t.Fatalf("watchdog did not retry the runtime install: %d restores", runner.applyCalls)
+			}
+			assertDNS("after verified retry", dns.RcodeSuccess)
+
+			changeSnapshot("198.51.100.0/24")
+			d.watch(t.Context())
+			if runner.applyCalls != 4 {
+				t.Fatalf("watchdog did not apply the next runtime install: %d restores", runner.applyCalls)
+			}
+			assertDNS("after verified update", dns.RcodeSuccess)
+		})
 	}
 }
 

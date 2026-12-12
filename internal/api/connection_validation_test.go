@@ -59,6 +59,54 @@ func TestConfigValidationAllowsStagedWireGuardRepair(t *testing.T) {
 	}
 }
 
+func TestTLSRequiredLinkDraftValidationAndImport(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	const password = "fixture-link-password"
+	const link = "anytls://" + password + "@vpn.example.test:443?security=none"
+	cn := model.Connection{ID: "saved", Type: model.ConnLink, Link: link, Disabled: true}
+	check := func(path, body string, want int) {
+		t.Helper()
+		w := do(t, h, http.MethodPost, path, body, "secret", lan)
+		if w.Code != want {
+			t.Fatalf("%s: status %d, want %d: %s", path, w.Code, want, w.Body)
+		}
+		if want >= 400 && (!strings.Contains(w.Body.String(), "TLS is required") ||
+			strings.Contains(w.Body.String(), password) || strings.Contains(w.Body.String(), "vpn.example.test")) {
+			t.Fatalf("%s did not safely identify the TLS problem: %s", path, w.Body)
+		}
+	}
+	validate := func(c model.Connection, want int) {
+		t.Helper()
+		raw, err := json.Marshal(model.Config{Connections: []model.Connection{c}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		check("/api/config/validate", string(raw), want)
+	}
+
+	validate(cn, http.StatusUnprocessableEntity) // New disabled invalid link.
+	d.cfg.Connections = []model.Connection{cn}
+	validate(cn, http.StatusOK)
+	changed := cn
+	changed.Link += "#different"
+	validate(changed, http.StatusUnprocessableEntity)
+	changed = cn
+	changed.ID = "copy"
+	validate(changed, http.StatusUnprocessableEntity)
+	changed = cn
+	changed.Disabled = false
+	validate(changed, http.StatusUnprocessableEntity)
+	d.cfg.Connections[0].Disabled = false
+	validate(cn, http.StatusOK) // The saved invalid link can be switched off.
+
+	check("/api/links/parse", `{"link":"`+link+`"}`, http.StatusUnprocessableEntity)
+	check("/api/config/import", `{"yaml":"connections: [{id: saved, type: link, disabled: true, link: '`+link+`'}]"}`, http.StatusBadRequest)
+	if d.applied != nil {
+		t.Fatal("validation or import applied the configuration")
+	}
+}
+
 func TestDemoDraftValidationAndApplyRejectZeroDNSPort(t *testing.T) {
 	s, fake := newServer()
 	fake.cfg.DNS.Upstreams = []string{"1.1.1.1", "udp://9.9.9.9:53"}

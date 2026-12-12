@@ -76,7 +76,7 @@ func parseYAMLBackup(raw []byte) (*model.Config, error) {
 		return nil, fmt.Errorf("schema_version: versions 1 and 2 are supported, got %d", c.SchemaVersion)
 	}
 	c.Defaults()
-	if err := c.Validate(); err != nil {
+	if err := c.ValidateImport(); err != nil {
 		return nil, err
 	}
 	return c, nil

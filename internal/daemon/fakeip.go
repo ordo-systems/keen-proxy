@@ -49,10 +49,8 @@ func (d *Daemon) recoveringFakeIPDNS() bool {
 
 func (d *Daemon) fenceFakeIPRecoveryLocked() {
 	if d.plan.FakeIP {
+		d.dnsAdmission.Suspend()
 		d.invalidateFakeIP()
-		if !d.dnsResumeAfterFirewall {
-			d.dnsAdmission.Suspend()
-		}
 		d.dnsResumeAfterFirewall = true
 	}
 }

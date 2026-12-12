@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"github.com/miekg/dns"
 	M "github.com/sagernet/sing/common/metadata"
 
+	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -102,28 +105,18 @@ func (d *Daemon) runFailover(ctx context.Context) {
 		d.mu.Lock()
 		f := d.cfg.Failover
 		members := probeMembers(d.cfg)
+		generation, resolver := d.eng.Generation(), d.dns
+		targetGeneration := d.probeTargetGeneration
 		d.mu.Unlock()
 
 		if len(members) > 0 {
-			results := d.probeAll(ctx, members, f)
+			results := d.probeAll(ctx, members, f, targetGeneration)
 			d.mu.Lock()
-			now := time.Now()
-			for id, r := range results {
-				if !connectionEnabled(d.cfg, id) {
-					continue
-				}
-				h := d.health[id]
-				if h == nil {
-					h = &health{}
-					d.health[id] = h
-				}
-				if r.unknown {
-					h.recordUnknown(errText(r.err), now)
-				} else {
-					h.record(r.err == nil, r.latency, errText(r.err), now)
-				}
+			// A concurrent Apply can change what the completed cycle measured,
+			// even when the engine and resolver did not restart.
+			if d.eng.Generation() == generation && d.dns == resolver && d.probeTargetGeneration == targetGeneration {
+				d.commitProbeResultsLocked(results, time.Now())
 			}
-			d.switchLocked(now)
 			d.mu.Unlock()
 		}
 
@@ -133,6 +126,108 @@ func (d *Daemon) runFailover(ctx context.Context) {
 		case <-time.After(time.Duration(f.Interval) * time.Second):
 		}
 	}
+}
+
+// commitProbeResultsLocked updates health and selects from the same probe cycle.
+func (d *Daemon) commitProbeResultsLocked(results map[string]probeResult, now time.Time) {
+	recovering := false
+	for id, r := range results {
+		if !connectionEnabled(d.cfg, id) {
+			continue
+		}
+		h := d.health[id]
+		if h == nil {
+			h = &health{}
+			d.health[id] = h
+		}
+		if r.unknown {
+			h.recordUnknown(errText(r.err), now)
+		} else {
+			h.record(r.err == nil, r.latency, errText(r.err), now)
+		}
+		recovering = recovering || r.recovery != recoveryNone
+	}
+	if recovering {
+		d.switchDNSRecoveryLocked(results, now)
+		return
+	}
+	d.switchLocked(now)
+	_, chain := d.dnsRecoveryChainLocked()
+	if len(chain) >= 2 {
+		if r, ok := results[chain[0]]; ok && !r.unknown && r.err != nil {
+			d.dnsRecovery.observeFailure(chain[0], now)
+			return
+		}
+	}
+	d.dnsRecovery = dnsRecovery{}
+}
+
+// dnsRecovery times only confirmed failures of the active VPN during recovery.
+// It must never enter global health or count toward a switch to Direct.
+type dnsRecovery struct {
+	active string
+	since  time.Time
+}
+
+func (r *dnsRecovery) observeFailure(active string, now time.Time) {
+	if r.active != active {
+		*r = dnsRecovery{active: active, since: now}
+	}
+}
+
+func dnsRecoveryVPN(cfg *model.Config, id string) bool {
+	return id != model.TargetDirect && id != model.TargetBlock && connectionEnabled(cfg, id)
+}
+
+// dnsRecoveryChainLocked returns only the suffix after and including the
+// selected member of the one chain on which protected DNS depends.
+func (d *Daemon) dnsRecoveryChainLocked() (compile.FailoverChain, []string) {
+	if d.cfg != nil && d.cfg.DNS.Route == "connection" && d.rollbackPending == nil && !d.dependenciesPending {
+		for _, fc := range d.chains {
+			if fc.ID != d.cfg.DNS.Connection || len(fc.Chain) < 2 {
+				continue
+			}
+			active := d.active[fc.ID]
+			if active == "" {
+				active = fc.Chain[0]
+			}
+			if i := index(fc.Chain, active); i >= 0 && dnsRecoveryVPN(d.cfg, active) {
+				return fc, fc.Chain[i:]
+			}
+		}
+	}
+	return compile.FailoverChain{}, nil
+}
+
+func (d *Daemon) switchDNSRecoveryLocked(results map[string]probeResult, now time.Time) {
+	fc, chain := d.dnsRecoveryChainLocked()
+	if len(chain) < 2 || results[chain[0]].recovery != recoveryFailed {
+		d.dnsRecovery = dnsRecovery{}
+		return
+	}
+	cur := chain[0]
+	for _, next := range chain[1:] {
+		if !dnsRecoveryVPN(d.cfg, next) || results[next].recovery != recoveryReached {
+			continue
+		}
+		d.dnsRecovery.observeFailure(cur, now)
+		if now.Sub(d.dnsRecovery.since) < time.Duration(d.cfg.Failover.DownAfter)*time.Second {
+			return
+		}
+		if !d.eng.Select(fc.Tag, next) {
+			d.log.Error("selector did not switch", "connection", fc.ID, "to", next)
+			return
+		}
+		d.active[fc.ID] = next
+		d.allDown[fc.ID] = false
+		d.dnsRecovery = dnsRecovery{}
+		d.log.Warn("protected DNS is unavailable, switching to reachable fallback", "connection", fc.ID, "from", cur, "to", next)
+		d.audit("watchdog", "Switch to fallback", fc.ID, "warn",
+			fmt.Sprintf("Protected DNS unavailable via %s; traffic via %s", d.connName(cur), d.connName(next)))
+		return
+	}
+	// No backup confirmed reachability: the old address could simply be dead.
+	d.dnsRecovery = dnsRecovery{}
 }
 
 // probeMembers includes standalone profiles so UI health does not depend on failover.
@@ -159,10 +254,19 @@ func connectionEnabled(cfg *model.Config, id string) bool {
 
 // probeResult carries one HTTP probe outcome back to serialized health updates.
 type probeResult struct {
-	latency time.Duration
-	err     error
-	unknown bool
+	latency  time.Duration
+	err      error
+	unknown  bool
+	recovery recoveryEvidence
 }
+
+type recoveryEvidence uint8
+
+const (
+	recoveryNone recoveryEvidence = iota
+	recoveryFailed
+	recoveryReached
+)
 
 // probeDNSError marks an inconclusive probe cycle caused by DNS resolution
 // failure rather than an outbound connectivity failure.
@@ -180,35 +284,50 @@ func (e *probeDNSError) Unwrap() error { return e.cause }
 // probeTarget is a parsed and address-resolved HTTP probe destination shared
 // across all outbound checks in a single probeAll cycle.
 type probeTarget struct {
-	rawURL string
-	host   string
-	addr   netip.Addr
-	port   uint16
+	rawURL     string
+	host       string
+	addr       probeAddress
+	port       uint16
+	generation uint64
+	recovery   bool
+}
+
+// probeAddress is one protected DNS answer. Ordinary reuse requires a positive
+// unexpired TTL and the same resolver; only DNS-chain recovery can go beyond it.
+type probeAddress struct {
+	name     string
+	ip       netip.Addr
+	resolver *dnsfront.Server
+	expires  time.Time
 }
 
 // probeAll resolves a named probe target once per cycle under its own bounded
 // DNS deadline, then probes members concurrently so each outbound check gets a
 // fresh probe deadline.
-func (d *Daemon) probeAll(ctx context.Context, ids []string, f model.Failover) map[string]probeResult {
+func (d *Daemon) probeAll(ctx context.Context, ids []string, f model.Failover, targetGeneration uint64) map[string]probeResult {
 	timeout := min(10*time.Second, max(3*time.Second, time.Duration(f.Interval)*time.Second))
-	return d.probeAllWithTimeouts(ctx, ids, f.URL, timeout, timeout)
+	return d.probeAllWithTimeouts(ctx, ids, f.URL, targetGeneration, timeout, timeout)
 }
 
-func (d *Daemon) probeAllWithTimeouts(ctx context.Context, ids []string, rawURL string, dnsTimeout, probeTimeout time.Duration) map[string]probeResult {
+func (d *Daemon) probeAllWithTimeouts(ctx context.Context, ids []string, rawURL string, targetGeneration uint64, dnsTimeout, probeTimeout time.Duration) map[string]probeResult {
 	out := make(map[string]probeResult, len(ids))
 	if len(ids) == 0 {
 		return out
 	}
 	dnsCtx, dnsCancel := context.WithTimeout(ctx, dnsTimeout)
-	target, err := d.resolveProbeTarget(dnsCtx, rawURL)
+	target, err := d.resolveProbeTarget(dnsCtx, rawURL, targetGeneration)
 	dnsCancel()
+	recovering := err != nil
 	if err != nil {
 		var dnsErr *probeDNSError
 		unknown := errors.As(err, &dnsErr)
 		for _, id := range ids {
 			out[id] = probeResult{err: err, unknown: unknown}
 		}
-		return out
+		if !unknown || ctx.Err() != nil {
+			return out
+		}
+		target, ids = d.recoveryProbeTarget(target, ids)
 	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
@@ -219,8 +338,20 @@ func (d *Daemon) probeAllWithTimeouts(ctx context.Context, ids []string, rawURL 
 			pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 			defer cancel()
 			lat, err := d.probeTarget(pctx, id, target)
+			var dnsErr *probeDNSError
 			mu.Lock()
-			out[id] = probeResult{latency: lat, err: err}
+			if recovering {
+				// Keep DNS failure unknown for general selection and status.
+				r := out[id]
+				if err == nil {
+					r.recovery = recoveryReached
+				} else if !errors.As(err, &dnsErr) {
+					r.recovery = recoveryFailed
+				}
+				out[id] = r
+			} else {
+				out[id] = probeResult{latency: lat, err: err, unknown: errors.As(err, &dnsErr)}
+			}
 			mu.Unlock()
 		}()
 	}
@@ -228,95 +359,167 @@ func (d *Daemon) probeAllWithTimeouts(ctx context.Context, ids []string, rawURL 
 	return out
 }
 
+// recoveryProbeTarget admits stale dials only on the active DNS VPN and its
+// configured VPN backups, with the current target generation and resolver.
+func (d *Daemon) recoveryProbeTarget(target probeTarget, ids []string) (probeTarget, []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if target.generation != d.probeTargetGeneration || target.addr.resolver == nil || target.addr.resolver != d.dns ||
+		d.probeAddr.name != dns.CanonicalName(target.host) || !d.probeAddr.ip.IsValid() {
+		return target, nil
+	}
+	_, chain := d.dnsRecoveryChainLocked()
+	if len(chain) < 2 || !slices.Contains(ids, chain[0]) {
+		return target, nil
+	}
+	members := []string{chain[0]}
+	for _, id := range chain[1:] {
+		if dnsRecoveryVPN(d.cfg, id) && slices.Contains(ids, id) {
+			members = append(members, id)
+		}
+	}
+	if len(members) < 2 {
+		return target, nil
+	}
+	// The error path contributes the current resolver but no expiry. Do not
+	// renew the answer or turn this into an ordinary DNS cache hit.
+	target.addr.ip = d.probeAddr.ip
+	target.recovery = true
+	return target, members
+}
+
 func sameDNSQuestion(a, b dns.Question) bool {
 	return a.Qtype == b.Qtype && a.Qclass == b.Qclass &&
 		strings.EqualFold(dns.CanonicalName(a.Name), dns.CanonicalName(b.Name))
 }
 
-// resolveProbeHost resolves a named probe host through the configured protected
-// DNS path without falling back to the plaintext system resolver.
-func (d *Daemon) resolveProbeHost(ctx context.Context, host string) (netip.Addr, error) {
+// resolveProbeHost tries protected DNS first. A failed lookup may reuse the
+// current answer only while its DNS lifetime and resolver generation still hold.
+func (d *Daemon) resolveProbeHost(ctx context.Context, host string, targetGeneration uint64) (probeAddress, error) {
+	name := dns.CanonicalName(host)
 	d.mu.Lock()
+	if d.probeTargetGeneration != targetGeneration {
+		d.mu.Unlock()
+		return probeAddress{}, &probeDNSError{host: host, cause: errors.New("probe target changed")}
+	}
 	resolver := d.dns
+	if d.probeAddr.name != name {
+		d.probeAddr = probeAddress{}
+	}
 	d.mu.Unlock()
 	if resolver == nil {
-		return netip.Addr{}, &probeDNSError{host: host, cause: errors.New("protected DNS is not running")}
+		return probeAddress{}, &probeDNSError{host: host, cause: errors.New("protected DNS is not running")}
 	}
+
+	ip, expires, err := protectedProbeAnswer(ctx, resolver, name)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	now := time.Now()
+	if d.probeTargetGeneration != targetGeneration {
+		return probeAddress{}, &probeDNSError{host: host, cause: errors.New("probe target changed")}
+	}
+	if d.dns != resolver {
+		return probeAddress{}, &probeDNSError{host: host, cause: errors.New("protected DNS resolver changed during lookup")}
+	}
+	if err != nil {
+		if cached := d.probeAddr; cached.name == name && cached.resolver == resolver {
+			if now.Before(cached.expires) {
+				return cached, nil
+			}
+		}
+		return probeAddress{resolver: resolver}, &probeDNSError{host: host, cause: err}
+	}
+
+	// A new reply supersedes the last address even if only recovery can use it.
+	addr := probeAddress{name: name, ip: ip, resolver: resolver, expires: expires}
+	d.probeAddr = addr
+	if !expires.IsZero() && !now.Before(expires) {
+		return probeAddress{resolver: resolver}, &probeDNSError{host: host, cause: errors.New("protected DNS answer expired")}
+	}
+	return addr, nil
+}
+
+// protectedProbeAnswer keeps the upstream receipt time, not the end of DNS
+// processing, as the origin of the answer lifetime.
+func protectedProbeAnswer(ctx context.Context, resolver *dnsfront.Server, name string) (netip.Addr, time.Time, error) {
 	q := new(dns.Msg)
-	q.SetQuestion(dns.Fqdn(strings.ToLower(host)), dns.TypeA)
-	r, _ := resolver.ResolveProtected(ctx, q)
+	q.SetQuestion(name, dns.TypeA)
+	r, receivedAt := resolver.ResolveProtected(ctx, q)
 	if err := context.Cause(ctx); err != nil {
-		return netip.Addr{}, &probeDNSError{host: host, cause: err}
+		return netip.Addr{}, time.Time{}, err
 	}
-	if r == nil || r.Rcode != dns.RcodeSuccess || r.Truncated || len(r.Question) != 1 || !sameDNSQuestion(r.Question[0], q.Question[0]) {
+	if r == nil || receivedAt.IsZero() || r.Rcode != dns.RcodeSuccess || r.Truncated || len(r.Question) != 1 || !sameDNSQuestion(r.Question[0], q.Question[0]) {
 		rcode := "no reply"
 		if r != nil {
 			rcode = dns.RcodeToString[r.Rcode]
 		}
-		return netip.Addr{}, &probeDNSError{host: host, cause: fmt.Errorf("protected DNS returned %s", rcode)}
+		return netip.Addr{}, time.Time{}, fmt.Errorf("protected DNS returned %s", rcode)
 	}
-	ips := geoAnswerIPs(q.Question[0], r.Answer)
-	if len(ips) == 0 {
-		return netip.Addr{}, &probeDNSError{host: host, cause: errors.New("protected DNS returned no IPv4 addresses")}
+	ip, ttl := probeAnswerIP(q.Question[0], r.Answer)
+	if !ip.IsValid() {
+		return netip.Addr{}, time.Time{}, errors.New("protected DNS returned no IPv4 addresses")
 	}
-	return ips[0], nil
+	var expires time.Time
+	if ttl > 0 {
+		expires = receivedAt.Add(time.Duration(ttl) * time.Second)
+	}
+	return ip, expires, nil
 }
 
-func probeHostKey(host string) string {
-	return strings.ToLower(strings.TrimSuffix(host, "."))
-}
-
-func (d *Daemon) cacheProbeAddr(host string, addr netip.Addr) {
-	if !addr.IsValid() {
-		return
+// probeAnswerIP follows only the question's CNAME chain, taking the shortest
+// lifetime from its aliases and A records (including transaction-only TTL zero).
+func probeAnswerIP(q dns.Question, answer []dns.RR) (netip.Addr, uint32) {
+	name, ttl := q.Name, ^uint32(0)
+	for range min(len(answer)+1, 16) {
+		var ip netip.Addr
+		var alias string
+		for _, rr := range answer {
+			h := rr.Header()
+			if h.Class != q.Qclass || !strings.EqualFold(name, h.Name) {
+				continue
+			}
+			switch rr := rr.(type) {
+			case *dns.CNAME:
+				alias = rr.Target
+				ttl = min(ttl, h.Ttl)
+			case *dns.A:
+				if v4 := rr.A.To4(); v4 != nil {
+					if !ip.IsValid() {
+						ip = netip.AddrFrom4([4]byte(v4))
+					}
+					ttl = min(ttl, h.Ttl)
+				}
+			}
+		}
+		if alias == "" {
+			return ip, ttl
+		}
+		name = alias
 	}
-	key := probeHostKey(host)
-	d.mu.Lock()
-	if d.probeAddrs == nil {
-		d.probeAddrs = map[string]netip.Addr{}
-	}
-	d.probeAddrs[key] = addr
-	d.mu.Unlock()
+	return netip.Addr{}, 0
 }
 
-func (d *Daemon) cachedProbeAddr(host string) (netip.Addr, bool) {
-	key := probeHostKey(host)
-	d.mu.Lock()
-	addr, ok := d.probeAddrs[key]
-	d.mu.Unlock()
-	return addr, ok && addr.IsValid()
-}
-
-// resolveProbeTarget parses rawURL and resolves a named host once through the
-// configured protected DNS path. If resolution fails after an earlier success
-// for the same host, it reuses the last resolved address so a failover chain
-// carrying the router's own DNS can still detect a dead active member and
-// switch to a healthy backup instead of deadlocking in unknown state.
-func (d *Daemon) resolveProbeTarget(ctx context.Context, rawURL string) (probeTarget, error) {
+// resolveProbeTarget parses rawURL and resolves a named host once for the cycle.
+func (d *Daemon) resolveProbeTarget(ctx context.Context, rawURL string, generation uint64) (probeTarget, error) {
 	u, port, err := model.ParseProbeURL(rawURL)
 	if err != nil {
 		return probeTarget{}, err
 	}
 	host := u.Hostname()
-	addr, err := netip.ParseAddr(host)
+	ip, err := netip.ParseAddr(host)
+	addr := probeAddress{ip: ip.Unmap()}
 	if err != nil {
-		addr, err = d.resolveProbeHost(ctx, host)
-		if err != nil {
-			var dnsErr *probeDNSError
-			if errors.As(err, &dnsErr) {
-				if cached, ok := d.cachedProbeAddr(host); ok {
-					addr = cached
-					err = nil
-				}
-			}
-		} else {
-			d.cacheProbeAddr(host, addr)
+		addr, err = d.resolveProbeHost(ctx, host, generation)
+	} else {
+		d.mu.Lock()
+		if d.probeTargetGeneration != generation {
+			d.mu.Unlock()
+			return probeTarget{}, &probeDNSError{host: host, cause: errors.New("probe target changed")}
 		}
-		if err != nil {
-			return probeTarget{}, err
-		}
+		d.probeAddr = probeAddress{}
+		d.mu.Unlock()
 	}
-	return probeTarget{rawURL: rawURL, host: host, addr: addr.Unmap(), port: port}, nil
+	return probeTarget{rawURL: rawURL, host: host, addr: addr, port: port, generation: generation}, err
 }
 
 // probe sends one HTTP request through a connection; any response proves
@@ -330,7 +533,10 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 	if _, _, ok := d.eng.Outbound(id); !ok {
 		return 0, fmt.Errorf("connection is not running")
 	}
-	target, err := d.resolveProbeTarget(ctx, rawURL)
+	d.mu.Lock()
+	targetGeneration := d.probeTargetGeneration
+	d.mu.Unlock()
+	target, err := d.resolveProbeTarget(ctx, rawURL, targetGeneration)
 	if err != nil {
 		return 0, err
 	}
@@ -338,7 +544,8 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 }
 
 func (d *Daemon) probeTarget(ctx context.Context, id string, target probeTarget) (time.Duration, error) {
-	if !connectionEnabled(d.live.Load(), id) {
+	cfg := d.live.Load()
+	if !connectionEnabled(cfg, id) {
 		return 0, fmt.Errorf("connection is not running")
 	}
 	out, engCtx, ok := d.eng.Outbound(id)
@@ -351,8 +558,32 @@ func (d *Daemon) probeTarget(ctx context.Context, id string, target probeTarget)
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
 
+	// Fence replacement for all probes and expiry for ordinary answers, even
+	// if the outbound queued after the cycle resolved its target.
+	d.mu.Lock()
+	targetChanged := target.generation != d.probeTargetGeneration
+	resolverChanged := target.addr.resolver != nil && target.addr.resolver != d.dns
+	expired := !target.addr.expires.IsZero() && !time.Now().Before(target.addr.expires)
+	d.mu.Unlock()
+	if targetChanged {
+		return 0, &probeDNSError{host: target.host, cause: errors.New("probe target changed")}
+	}
+	if resolverChanged {
+		return 0, &probeDNSError{host: target.host, cause: errors.New("protected DNS resolver changed before probe")}
+	}
+	if expired {
+		return 0, &probeDNSError{host: target.host, cause: errors.New("protected DNS answer expired")}
+	}
 	start := time.Now()
-	conn, err := out.DialContext(dctx, "tcp", M.SocksaddrFrom(target.addr, target.port))
+	var conn net.Conn
+	var err error
+	if target.recovery && findDNSProfile(cfg, id).RouterCarrierInterface() != "" {
+		// Stale evidence cannot use a router carrier unless the actual socket
+		// is bound to a currently verified outbound VPN.
+		conn, err = dnsVPNDialer(cfg, cfg.DNS)(dctx, "tcp", netip.AddrPortFrom(target.addr.ip, target.port).String(), id)
+	} else {
+		conn, err = out.DialContext(dctx, "tcp", M.SocksaddrFrom(target.addr.ip, target.port))
+	}
 	if err != nil {
 		return 0, err
 	}

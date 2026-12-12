@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"reflect"
 	"runtime/debug"
 	"slices"
@@ -60,7 +61,7 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		return err
 	}
 	prepareSubscriptionChanges(d.cfg, cfg)
-	if err := cfg.ValidateDraft(); err != nil {
+	if err := cfg.ValidateDraftAgainst(func() *model.Config { return d.cfg }); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", "validate configuration"+from)
 		return err
 	}
@@ -262,6 +263,17 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	if saveErr != nil {
 		d.unsaved = cfg
 	}
+	// Evidence belongs to the committed policy, not a draft that may roll back.
+	targetChanged := prev != nil && prev.Failover.URL != cfg.Failover.URL
+	if prev != nil && (targetChanged || probeDNSPolicyChanged(prev, cfg)) {
+		d.probeTargetGeneration++
+		d.probeAddr = probeAddress{}
+		d.dnsRecovery = dnsRecovery{}
+	}
+	if targetChanged {
+		clear(d.health)
+		clear(d.allDown)
+	}
 	cfg.Revision = d.nextRevisionLocked()
 	d.syncSubscriptionSourcesLocked(prev, cfg)
 	d.syncNativeSRSLocked(cfg)
@@ -304,6 +316,18 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	}
 	d.audit(by, action, "config", "ok", changes+"; "+core+from)
 	return nil
+}
+
+// probeDNSPolicyChanged tests resolver and route authority, not listener-only
+// settings that can restart DNS without changing who supplies probe answers.
+func probeDNSPolicyChanged(prev, next *model.Config) bool {
+	a, b := prev.DNS, next.DNS
+	if a.Route != b.Route || a.Connection != b.Connection || a.Failure != b.Failure ||
+		!slices.Equal(a.Upstreams, b.Upstreams) || !maps.Equal(a.Bootstrap, b.Bootstrap) {
+		return true
+	}
+	return b.Route == "connection" && (!dnsRouteMatches(prev, next) ||
+		lanIngressChanged(prev.LAN, next.LAN) || prev.LAN.WAN != next.LAN.WAN)
 }
 
 // finishRecoveryApplyLocked saves a management-only recovery before spending

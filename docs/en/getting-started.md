@@ -14,7 +14,7 @@ Keep SSH/LAN recovery access, back up the configuration, and stop competing DNS/
 
 Install `curl` and CA certificates yourself if they are missing. The bootstrap needs them for its first HTTPS request and does not install them. You do not need to install iptables tools in advance: on native OpenWrt the bootstrap installs the userspace firewall packages it needs from the firmware's configured feeds. It preserves an existing iptables backend. It requests `iptables-nft` when `iptables` or `iptables-restore` is missing, but if an existing non-nft backend is incomplete it stops and asks you to repair that backend instead of replacing it. It requests `iptables-mod-tproxy` when the verified plan uses UDP TPROXY and support is missing, and `kmod-nft-nat` when NAT support is missing for an nft-based iptables. These names apply to the OpenWrt 24.10/25.12 family with `opkg` or `apk`; if your release uses different names, install the equivalent packages before running the bootstrap. Keep the native `opkg` or `apk` package manager and its standard feeds configured and reachable, because the installer cannot add a missing dependency without them. Installing a package does not prove its compatibility with your firmware.
 
-On install or update, the bootstrap uses the system's `flock` if available. If it is missing, the bootstrap installs it from the configured package feeds before downloading a release. This happens before the firewall dependency checks.
+For a command-line install or update, the bootstrap uses the system's `flock` if available. If it is missing, the bootstrap installs it from the configured package feeds before downloading a release, ahead of the firewall dependency checks. [Managed panel updates](#update-from-the-panel) require `flock` to be available already.
 
 Check the native environment before installation:
 
@@ -105,7 +105,7 @@ Install `curl` and the CA certificates in the Entware root shell if needed.
 opkg update && opkg install curl ca-bundle ca-certificates
 ```
 
-On install or update, the bootstrap uses `flock` from the shell environment, including the BusyBox applet. If it is missing, the bootstrap installs it from the configured Entware feed before downloading a release.
+For a command-line install or update, the bootstrap uses `flock` from the shell environment, including the BusyBox applet. If it is missing, the bootstrap installs it from the configured Entware feed before downloading a release. [Managed panel updates](#update-from-the-panel) require `flock` to be available already.
 
 Stop competing traffic or DNS interception services before installation. KeenProxy begins intercepting LAN DNS when the daemon starts, including with the starter configuration. Run the bootstrap from `main`:
 
@@ -160,6 +160,8 @@ Releases that include `keenproxy.spdx.json` also ship an SPDX software bill of m
 On a managed Entware or native OpenWrt installation, **Settings → Updates** shows the installed version, the latest available stable release, and the previous installed version when recorded. Upgrade once with the command-line bootstrap if the current build predates panel updates. To make that older release a rollback target, first rerun the current bootstrap with the exact tag and build variant already installed, then upgrade. Native OpenWrt additionally requires that target release's procd asset. Update actions and schedule changes require the panel token, including on trusted networks.
 
 After `v1.0.0` has migrated the configuration, the panel may still show **Roll back** for the recorded 0.x release. The installer rejects the split configuration before replacing the running version. Use the [manual offline downgrade](#offline-downgrade-to-0x) instead.
+
+The managed updater in 1.1.1 does not install system packages. Before using it for an update or rollback, including a scheduled update, make sure `flock` is available on the router as a command or BusyBox applet. If it is missing, install it first or use the command-line bootstrap.
 
 The `v1.0.0` panel does not accept old sessions that stored the panel token in a cookie. If asked to sign in after updating, use your existing token. [HTTPS is recommended for token sign-in](user-guide.md#panel-https).
 

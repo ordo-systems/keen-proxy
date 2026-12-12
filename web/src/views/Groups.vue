@@ -35,7 +35,7 @@ import SelectorEntries from '../components/SelectorEntries.vue'
 import GroupPriority from '../components/GroupPriority.vue'
 import { api } from '../api'
 import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled, showGroupRuleCount } from '../activation'
-import { groupKey, changeGroupTargets, groupAllowsTarget, isUdpPortGroup, udpPortsFromText } from '../groups'
+import { groupKey, changeGroupTargets, groupAllowsTarget, groupDNSMode, isUdpPortGroup, udpPortsFromText } from '../groups'
 import { acceptsFakeIP, inspectFakeIPGroup } from '../fakeIP'
 const scopeSettings = { name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }
 const interceptionSettings = { name: 'settings', query: { section: 'network' }, hash: '#interception-settings' }
@@ -74,9 +74,13 @@ function isPreview(g: Group) {
     (s: Group) => JSON.stringify(s) === JSON.stringify(g),
   )
 }
+function showsGroupDNS(g: Group) {
+  return groupDNSMode(g, !!store.scopeGroupState(g.name)) === 'regular'
+}
+
 // Resolve at most 100 names per request; merge preview batches separately from live data.
 async function refresh(g: Group, names?: string[]) {
-  if (isUdpPortGroup(g) || store.scopeGroupState(g.name)) return
+  if (isUdpPortGroup(g) || !showsGroupDNS(g)) return
   if (g.disabled || (g.preset && isPreview(g))) {
     domainError.value = t('features.presetApplyFirst')
     return
@@ -93,7 +97,7 @@ async function refresh(g: Group, names?: string[]) {
     const preview = isPreview(g)
     for (let i = 0; i < wanted.length; i += 100) {
       const result = await api.resolveDomains(wanted.slice(i, i + 100), preview)
-      if (store.scopeGroupState(g.name)) return
+      if (!showsGroupDNS(g)) return
       if (preview) {
         const records = new Map(
           (previews.get(g)?.records ?? []).map((r) => [r.name, r]),
@@ -103,7 +107,7 @@ async function refresh(g: Group, names?: string[]) {
       } else domainStatus.value = result
     }
   } catch (e) {
-    if (!store.scopeGroupState(g.name)) domainError.value = (e as Error).message
+    if (showsGroupDNS(g)) domainError.value = (e as Error).message
   } finally {
     refreshing.delete(g)
   }
@@ -855,7 +859,7 @@ const explicitColumns = (udp: boolean): DataTableColumns<{ g: Group; key: string
     width: udp ? 56 : 92,
     render: ({ g }) =>
       h('div', { style: 'display:flex;gap:4px' }, [
-        !udp && !store.scopeGroupState(g.name) && h(
+        !udp && showsGroupDNS(g) && h(
           NButton,
           {
             size: 'small',

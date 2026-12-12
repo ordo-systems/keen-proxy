@@ -633,8 +633,19 @@ func normalizeConnection(cn *Connection) error {
 // ErrIncompletePanelTLS identifies a mismatched TLS file pair without exposing either path.
 var ErrIncompletePanelTLS = errors.New("api.tls_cert_file and api.tls_key_file must be set together")
 
-// Validate checks the complete configuration and aggregates errors.
+// Validate checks a saved configuration and aggregates errors. Earlier
+// releases accepted some links that still load but cannot be activated.
 func (c *Config) Validate() error {
+	return c.validate(func(*Connection) bool { return true })
+}
+
+// ValidateImport checks a portable configuration before staging it. A backup
+// must not introduce rejected legacy links, even when they are switched off.
+func (c *Config) ValidateImport() error {
+	return c.validate(nil)
+}
+
+func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	var errs []string
 	add := func(format string, a ...any) { errs = append(errs, fmt.Sprintf(format, a...)) }
 	errs = append(errs, c.normalizeConnections()...)
@@ -711,7 +722,7 @@ func (c *Config) Validate() error {
 		cn := &c.Connections[i]
 		carrier := conns[cn.Detour]
 		routerCarrier := cn.Detour != "" && carrier.RouterCarrierInterface() != ""
-		validateConnection(cn, detourTargets[cn.ID], routerCarrier, add)
+		validateConnection(cn, detourTargets[cn.ID], routerCarrier, allowRejectedLink, add)
 		where := fmt.Sprintf("connections[%d] %q", i, cn.ID)
 		if cn.Fallback != "" || cn.Disabled || c.FeedDisabled(cn.Subscription) {
 			if tag := "failover-" + cn.ID; conns[tag] != nil {
@@ -909,8 +920,12 @@ func validateMode(where string, m Mode, allowInherit bool, add func(string, ...a
 	}
 }
 
+// MalformedLinkQueryReason is shared by draft and startup rejection; it does
+// not expose the unparseable query, which may contain credentials.
+const MalformedLinkQueryReason = "link has a malformed query; correct the link and apply"
+
 // validateConnection checks that the selected protocol has exactly one valid description.
-func validateConnection(cn *Connection, detourTarget, routerCarrier bool, add func(string, ...any)) {
+func validateConnection(cn *Connection, detourTarget, routerCarrier bool, allowRejectedLink func(*Connection) bool, add func(string, ...any)) {
 	where := fmt.Sprintf("connection %q", cn.ID)
 	set := 0
 	for _, has := range []bool{cn.WireGuard != nil, cn.AmneziaWG != "", cn.Link != "", cn.Outbound != nil, cn.Endpoint != nil, cn.TrustTunnel != nil} {
@@ -941,12 +956,16 @@ func validateConnection(cn *Connection, detourTarget, routerCarrier bool, add fu
 	case ConnLink:
 		if cn.Link == "" {
 			add("%s: missing link", where)
-		} else if parsed, err := links.Parse(cn.Link); errors.Is(err, links.ErrMalformedQuery) {
-			// Earlier releases dropped malformed query pairs, so a saved link
-			// can still contain them. Keep it loadable so the panel can correct
-			// it; compilation refuses to activate it.
-		} else if err != nil {
-			add("%s: link: %v", where, err)
+		} else if parsed, err := links.Parse(cn.Link); err != nil {
+			malformedQuery := errors.Is(err, links.ErrMalformedQuery)
+			if (malformedQuery || errors.Is(err, links.ErrLegacyTLSDisabled)) && allowRejectedLink != nil && allowRejectedLink(cn) {
+				break // A saved link can still be corrected; compilation will not use it.
+			}
+			if malformedQuery {
+				add("%s: %s", where, MalformedLinkQueryReason)
+			} else {
+				add("%s: link: %v", where, err)
+			}
 		} else {
 			outbound = parsed
 		}
@@ -1015,9 +1034,8 @@ func validateDetourSource(cn *Connection, outbound map[string]any, awgEndpoint m
 		}
 	case ConnLink, ConnSingBox:
 		if cn.Type == ConnLink && outbound == nil {
-			// The link parser already reported the failure, or the link is a
-			// saved one with a malformed query that compilation refuses to
-			// activate. Detour fields are checked again once it is corrected.
+			// The parser rejected the link. Detour fields are checked again
+			// once it is corrected; compilation cannot activate it before then.
 			return
 		}
 		if routerCarrier {
@@ -1265,13 +1283,28 @@ func ParseHostPort(s string) (string, uint16, error) {
 	return host, uint16(n), nil
 }
 
-// ValidateDraft runs Validate and then rules added after configurations were
-// already saved: DNS upstream port 0 and WireGuardProblems on enabled
-// connections. Save and Apply use it so no new invalid value is accepted,
-// while Load keeps older files usable for recovery. Disabled connections are
-// never activated, so their saved values stay editable until switched on.
+// ValidateDraft applies draft rules without any saved link to retain.
 func (c *Config) ValidateDraft() error {
-	if err := c.Validate(); err != nil {
+	return c.ValidateDraftAgainst(nil)
+}
+
+// ValidateDraftAgainst allows a rejected legacy link only if its saved
+// link and identity are unchanged and the draft keeps it inactive. The
+// current snapshot is read lazily because ordinary drafts do not need it.
+func (c *Config) ValidateDraftAgainst(current func() *Config) error {
+	var saved *Config
+	allowRejectedLink := func(cn *Connection) bool {
+		if !cn.Disabled && !c.FeedDisabled(cn.Subscription) {
+			return false
+		}
+		if current != nil {
+			saved, current = current(), nil
+		}
+		return saved != nil && slices.ContainsFunc(saved.Connections, func(prior Connection) bool {
+			return prior.ID == cn.ID && prior.Type == cn.Type && prior.Subscription == cn.Subscription && prior.Link == cn.Link
+		})
+	}
+	if err := c.validate(allowRejectedLink); err != nil {
 		return err
 	}
 	var errs []string

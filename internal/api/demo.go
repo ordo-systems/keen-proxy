@@ -52,23 +52,22 @@ func (d *Demo) Config() *model.Config {
 // Apply validates and retains the supplied configuration in memory without network effects.
 func (d *Demo) Apply(ctx context.Context, cfg *model.Config) error {
 	cfg.Defaults()
-	if err := cfg.ValidateDraft(); err != nil {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := cfg.ValidateDraftAgainst(func() *model.Config { return d.cfg }); err != nil {
 		d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Target: "config", Result: "error", Details: err.Error()})
 		return err
 	}
 	if err := daemon.ValidateDNSRouterVPN(cfg, demoDNSVPN); err != nil {
 		return err
 	}
-	d.mu.Lock()
 	if err := daemon.CheckPanelAccess(ctx, d.cfg, cfg); err != nil {
-		d.mu.Unlock()
 		d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Target: "config", Result: "error", Details: err.Error()})
 		return err
 	}
 	d.cfg = cfg
 	_ = d.syncGeoLocked("")
 	demoResolve(d.domainCache, compile.DomainNames(cfg))
-	d.mu.Unlock()
 	d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Apply configuration", Target: "config", Result: "ok", Details: "demo: configuration saved in memory"})
 	return nil
 }

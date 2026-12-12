@@ -17,6 +17,12 @@ export function isUdpPortGroup(group: Group): group is Group & { udp_ports: [str
   return !!group.udp_ports?.length
 }
 
+// Keep DNS actions and address details on the same presentation policy.
+export function groupDNSMode(group: Group, scoped: boolean): 'regular' | 'scoped' | 'block' {
+  if (group.target === 'block') return 'block'
+  return scoped ? 'scoped' : 'regular'
+}
+
 // Match the backend's ASCII decimal bounds and Unicode whitespace handling.
 export function validUdpPort(value: unknown): boolean {
   if (typeof value !== 'string') return false

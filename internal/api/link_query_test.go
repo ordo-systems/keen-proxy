@@ -57,3 +57,51 @@ func TestMalformedDetouredLinksStageWhileSwitchedOff(t *testing.T) {
 		}
 	}
 }
+
+func TestMalformedLinkQueryDraftAndImportRequireExactSavedEntry(t *testing.T) {
+	const (
+		escape = "%QZ"
+		link   = "anytls://fixture-link-password@vpn.example.test:443?security=none&sni=" + escape
+	)
+	for _, auth := range []struct{ name, token string }{{"token", "secret"}, {"trusted LAN", ""}} {
+		t.Run(auth.name, func(t *testing.T) {
+			s, d := newServer()
+			d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+			h := s.Handler()
+			check := func(path, body string, want int, reason string) {
+				t.Helper()
+				w := do(t, h, http.MethodPost, path, body, auth.token, lan)
+				if w.Code != want || !strings.Contains(w.Body.String(), reason) {
+					t.Errorf("%s: expected %d and %q, got %d: %s", path, want, reason, w.Code, w.Body)
+				}
+				if want >= 400 && (strings.Contains(w.Body.String(), escape) ||
+					strings.Contains(w.Body.String(), "fixture-link-password") || strings.Contains(w.Body.String(), "vpn.example.test")) {
+					t.Errorf("%s: response exposed the rejected link or parser details: %s", path, w.Body)
+				}
+			}
+			validate := func(cn model.Connection, want int, reason string) {
+				t.Helper()
+				raw, err := json.Marshal(model.Config{Connections: []model.Connection{cn}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				check("/api/config/validate", string(raw), want, reason)
+			}
+			const reason = `link has a malformed query; correct the link and apply`
+			cn := model.Connection{ID: "saved", Type: model.ConnLink, Link: link, Disabled: true}
+			validate(cn, http.StatusUnprocessableEntity, reason)
+			d.cfg.Connections = []model.Connection{cn}
+			validate(cn, http.StatusOK, "")
+			modified := cn
+			modified.Link += "#changed"
+			validate(modified, http.StatusUnprocessableEntity, reason)
+			modified = cn
+			modified.Disabled = false
+			validate(modified, http.StatusUnprocessableEntity, reason)
+			d.cfg.Connections[0].Disabled = false
+			validate(cn, http.StatusOK, "")
+			check("/api/config/import", `{"yaml":"connections: [{id: saved, type: link, disabled: true, link: '`+link+`'}]"}`, http.StatusBadRequest, reason)
+			check("/api/links/parse", `{"link":"`+link+`"}`, http.StatusUnprocessableEntity, "invalid link query")
+		})
+	}
+}

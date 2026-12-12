@@ -23,10 +23,25 @@ var ErrSubscriptionProfile = errors.New("unsupported or unsafe subscription prox
 type LinkQueryError struct{ Connection string }
 
 func (e *LinkQueryError) Error() string {
-	return fmt.Sprintf("connection %q: link has a malformed query; correct the link and apply", e.Connection)
+	return fmt.Sprintf("connection %q: %s", e.Connection, model.MalformedLinkQueryReason)
 }
 
 func (e *LinkQueryError) Unwrap() error { return links.ErrMalformedQuery }
+
+// linkTLSError reports a saved link that requires TLS but explicitly disables
+// it. It identifies the connection without exposing the link or credentials.
+type linkTLSError struct {
+	connection string
+	feedMember bool
+}
+
+func (e *linkTLSError) Error() string {
+	repair := "correct or disable the link and apply"
+	if e.feedMember {
+		repair = "refresh the subscription or disable it and apply"
+	}
+	return fmt.Sprintf("connection %q: %v; %s", e.connection, links.ErrLegacyTLSDisabled, repair)
+}
 
 // WireGuardError reports an enabled WireGuard connection with peer settings
 // the engine cannot use. Earlier releases saved such values, so the
@@ -47,6 +62,9 @@ func (e *WireGuardError) Error() string {
 func RejectedSavedConnection(err error) error {
 	if linkQuery := (*LinkQueryError)(nil); errors.As(err, &linkQuery) {
 		return linkQuery
+	}
+	if linkTLS := (*linkTLSError)(nil); errors.As(err, &linkTLS) {
+		return linkTLS
 	}
 	if wireGuard := (*WireGuardError)(nil); errors.As(err, &wireGuard) {
 		return wireGuard
@@ -155,6 +173,9 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 		}
 		if cn.Subscription != "" {
 			member, err := subscriptionMember(cn)
+			if errors.Is(err, links.ErrLegacyTLSDisabled) {
+				return out, &linkTLSError{connection: cn.ID, feedMember: true}
+			}
 			if err != nil {
 				return out, fmt.Errorf("connection %q: %w", cn.ID, err)
 			}
@@ -213,6 +234,9 @@ func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
 			if errors.Is(err, links.ErrMalformedQuery) {
 				return out, &LinkQueryError{Connection: cn.ID}
 			}
+			if errors.Is(err, links.ErrLegacyTLSDisabled) {
+				return out, &linkTLSError{connection: cn.ID}
+			}
 			if err != nil {
 				return out, fmt.Errorf("connection %q: %w", cn.ID, err)
 			}
@@ -246,6 +270,9 @@ func subscriptionMember(cn *model.Connection) (obj, error) {
 	switch cn.Type {
 	case model.ConnLink:
 		o, err := links.Parse(cn.Link)
+		if errors.Is(err, links.ErrLegacyTLSDisabled) {
+			return nil, err
+		}
 		if err != nil {
 			return nil, ErrSubscriptionProfile
 		}

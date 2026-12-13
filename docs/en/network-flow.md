@@ -16,6 +16,18 @@ Devices keep their usual LAN gateway and can use ordinary DNS and application co
 | Forwarded UDP to port 443 from a participating source | Rejected in either mode, except for router port forwards. Browsers commonly retry over TCP, but an application that requires QUIC may fail. |
 | Traffic outside the configured scope | Follows the router's usual path. Examples include bypassed local ranges for application traffic and IPv6, which this IPv4 interception does not cover. Traffic switched directly between LAN devices may never reach these firewall rules. |
 
+On Linux, set `KEENPROXY_DIRECT_TCP_WINDOW=1` in the daemon environment before startup to try matching the client's TCP SYN.
+The experiment is off by default.
+For intercepted IPv4 connections to the original address through the built-in `direct` outbound,
+KeenProxy uses the client MSS and window scale to limit the outgoing socket's MSS and receive window.
+This applies when the SYN includes Window Scale, MSS is 1200–1460 bytes and the window is at least 16384 bytes.
+For a scale of zero it also uses the initial window size.
+The kernel still chooses the advertised values, and the two connections adjust their windows independently.
+For a window of 65535 and a default 128 KiB receive buffer, KeenProxy may lower the outgoing MSS to 1285 bytes.
+This lets Linux fit 51 whole segments into the window.
+These limits can reduce throughput.
+If the kernel cannot save the SYN, normal forwarding continues.
+
 The router still decides whether to allow its IPv4 port forwards. Application interception leaves the router's own IPv4 addresses available for hairpin NAT (LAN access to a service through the router's public address), even with just one LAN interface. UDP replies to forwarded connections bypass TPROXY, and UDP/443 on a forwarded connection bypasses KeenProxy's QUIC rejection in both directions. The separate DNS interception and DNS guards still apply.
 
 Rules that match DNAT connections require the IPv4 `conntrack` match and an `iptables-restore` that supports `--test`. This includes the application rules above and DNS guards that need to recognize a DNS redirect. If the firewall rule preflight reports that `conntrack` is unavailable, check the router's packet-filter modules. On OpenWrt using legacy iptables, check `kmod-ipt-conntrack`; on Keenetic or Netcraze, check the firmware's **Kernel modules for Netfilter** component.

@@ -29,6 +29,7 @@ func Context(ctx context.Context) context.Context {
 	registerGatedInbounds(in)
 	direct.RegisterInbound(in)
 	out := include.OutboundRegistry()
+	registerWindowDirect(out)
 	registerSubscriptionEgress(out)
 
 	dnsRegistry := include.DNSTransportRegistry()

@@ -25,6 +25,7 @@ type gatedListener struct {
 	barrier *admissionBarrier
 	packet  func(*listener.Listener, []byte, []byte, M.Socksaddr)
 	tcp     *listener.Listener
+	saveSYN bool
 	accept  tcpAcceptLoop
 	udp     *listener.Listener
 	udpAddr M.Socksaddr
@@ -133,6 +134,7 @@ func (l *gatedListener) start() error {
 		if !ok {
 			return errors.Join(errors.New("interception TCP listener does not support accept deadlines"), socket.Close())
 		}
+		l.saveSYN = !l.options.TProxy && enableSavedSYN(tcpSocket)
 		l.tcp = socket
 		l.accept = newTCPAcceptLoop(tcpSocket)
 		go l.loopTCP(func(conn net.Conn, a *admission) {
@@ -241,6 +243,9 @@ func (l *gatedListener) loopTCP(handoff func(net.Conn, *admission)) {
 
 func (l *gatedListener) routeTCP(conn net.Conn, a *admission) {
 	ctx := context.WithValue(log.ContextWithNewID(l.options.Context), admissionKey{}, a)
+	if l.saveSYN {
+		ctx = withClientWindow(ctx, conn)
+	}
 	metadata := adapter.InboundContext{
 		InboundDetour:     l.options.Listen.Detour,
 		Source:            M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap(),

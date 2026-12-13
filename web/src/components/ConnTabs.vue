@@ -41,9 +41,10 @@ const tabs = computed(() => {
       label: c.disabled ? t('groups.disabledChoice', { name: c.name || c.id }) : (c.name || c.id),
       badge: protocolOf(c),
       kind: 'conn',
+      countryFlag: flag(store.state.status?.conn_countries?.[c.id]),
     }))
-  const out = [...conns, { value: 'direct', label: t('target.direct'), badge: '', kind: 'direct' }]
-  if (props.withBlock) out.push({ value: 'block', label: t('target.block'), badge: '', kind: 'block' })
+  const out = [...conns, { value: 'direct', label: t('target.direct'), badge: '', kind: 'direct', countryFlag: '' }]
+  if (props.withBlock) out.push({ value: 'block', label: t('target.block'), badge: '', kind: 'block', countryFlag: '' })
   return out
 })
 </script>
@@ -63,7 +64,7 @@ const tabs = computed(() => {
       <ArrowRightCircle v-if="t.kind === 'direct'" :size="15" />
       <Ban v-else-if="t.kind === 'block'" :size="15" class="bad" />
       <ConnectionHealth v-else :id="t.value" compact />
-      <span v-if="t.kind === 'conn' && store.state.status?.conn_countries?.[t.value]" class="flag">{{ flag(store.state.status.conn_countries[t.value]) }}</span>
+      <span v-if="t.countryFlag" class="flag">{{ t.countryFlag }}</span>
       <span class="tab-label">{{ t.label }}</span>
       <span v-if="t.badge" class="badge">{{ t.badge }}</span>
     </button>

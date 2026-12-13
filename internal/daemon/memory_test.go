@@ -23,6 +23,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/testutil"
 )
 
 const memoryMiB = 1024 * 1024
@@ -70,12 +71,19 @@ func freeTCPPort(t *testing.T) uint16 {
 	return uint16(port)
 }
 
+func freeRedirectTCPPort(t *testing.T) uint16 {
+	t.Helper()
+	base, sockets := testutil.ReserveTCPRange(t, 32)
+	testutil.CloseTCPRange(sockets)
+	return uint16(base)
+}
+
 func quietConfig(t *testing.T) *model.Config {
 	t.Helper()
 	cfg := &model.Config{}
 	cfg.Defaults()
 	cfg.DNS.Listen = "127.0.0.1:0"
-	cfg.Intercept.TCPPort = freeTCPPort(t)
+	cfg.Intercept.TCPPort = freeRedirectTCPPort(t)
 	for i := range cfg.GeoIP.Databases {
 		cfg.GeoIP.Databases[i].Enabled = false
 	}

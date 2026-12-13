@@ -111,9 +111,10 @@ r=$(probe udp 198.51.100.2 7902)
 [ "$r" = "198.51.100.1" ] || fail "intercepted UDP to a remote port 7902: '$r'"
 echo "ok   intercepted TCP and UDP to remote listener-numbered ports still pass"
 
-for kind in tcp udp; do
-	port=7901
-	[ "$kind" = tcp ] || port=7902
+# Check both ends of the TCP range as well as the separate UDP listener.
+for target in tcp:7901 tcp:7932 udp:7902; do
+	kind=${target%:*}
+	port=${target#*:}
 	sleep 1
 	before=$(fds)
 	r=$(probe "$kind" 192.168.77.1 "$port")
@@ -121,8 +122,8 @@ for kind in tcp udp; do
 	kill -0 "$daemon" || fail "daemon exited after a direct $kind connection"
 	after=$(fds)
 	echo "     direct $kind to 192.168.77.1:$port: reply '$r', daemon fds $before -> $after"
-	[ $((after - before)) -lt 8 ] || fail "direct $kind connection to the listener loops: fds $before -> $after"
-	[ "$kind" = udp ] || [ "$r" = closed ] || fail "direct TCP connection to the listener was not closed: '$r'"
+	[ $((after - before)) -lt 8 ] || fail "direct $kind to port $port loops: fds $before -> $after"
+	[ "$kind" = udp ] || [ "$r" = closed ] || fail "direct TCP to port $port was not closed: '$r'"
 done
 echo "ok   direct TCP and UDP to the interception listeners do not loop"
 
@@ -150,17 +151,17 @@ echo "ok   a directed broadcast or multicast to the UDP listener port does not l
 # also be classified as local via RT_TABLE_LOCAL without breaking transit.
 ip route add local 203.0.113.77/32 dev lo
 sleep 0.5
-for kind in tcp udp; do
-	port=7901
-	[ "$kind" = tcp ] || port=7902
+for target in tcp:7901 tcp:7932 udp:7902; do
+	kind=${target%:*}
+	port=${target#*:}
 	before=$(fds)
 	r=$(probe "$kind" 203.0.113.77 "$port")
 	sleep 1
 	kill -0 "$daemon" || fail "daemon exited after a local-route $kind connection"
 	after=$(fds)
 	echo "     local-route $kind to 203.0.113.77:$port: reply '$r', daemon fds $before -> $after"
-	[ $((after - before)) -lt 8 ] || fail "local-route $kind connection to the listener loops: fds $before -> $after"
-	[ "$kind" = udp ] || [ "$r" = closed ] || fail "local-route TCP connection to the listener was not closed: '$r'"
+	[ $((after - before)) -lt 8 ] || fail "local-route $kind to port $port loops: fds $before -> $after"
+	[ "$kind" = udp ] || [ "$r" = closed ] || fail "local-route TCP to port $port was not closed: '$r'"
 done
 echo "ok   local-route TCP and UDP destinations do not loop"
 

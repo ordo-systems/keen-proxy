@@ -14,6 +14,7 @@ import (
 	"github.com/sagernet/sing-box/adapter/inbound"
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
 )
@@ -32,7 +33,23 @@ func waitForCondition(t *testing.T, timeout time.Duration, desc string, cond fun
 	}
 }
 
-func TestRedirectSelfLoop(t *testing.T) {
+func TestTCPRedirectRangeSelfLoop(t *testing.T) {
+	logger := log.NewNOPFactory().Logger()
+	in, err := newGatedRedirect(t.Context(), nil, logger, "tcp-in", option.RedirectInboundOptions{
+		ListenOptions: option.ListenOptions{ListenPort: 7901},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := in.(*gatedRedirect)
+	snapshot, err := newLocalDeliverySnapshot([]netip.Prefix{netip.MustParsePrefix("203.0.113.77/32")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.local = newLocalDeliveryTracker(logger, func() (*localDeliverySnapshot, error) { return snapshot, nil }, nil)
+	g.local.Start()
+	t.Cleanup(func() { g.local.Close() })
+
 	listener := &net.TCPAddr{IP: net.IPv4(192, 168, 77, 1), Port: 7901}
 	tests := []struct {
 		name     string
@@ -44,11 +61,16 @@ func TestRedirectSelfLoop(t *testing.T) {
 		{"router address on another port", "192.168.77.1:80", false},
 		{"direct connection to the listener", "192.168.77.1:7901", true},
 		{"IPv4-mapped direct connection", "[::ffff:192.168.77.1]:7901", true},
+		{"local route on another range port", "203.0.113.77:7902", true},
+		{"mapped local route on the last range port", "[::ffff:203.0.113.77]:7932", true},
+		{"local route below the range", "203.0.113.77:7900", false},
+		{"local route above the range", "203.0.113.77:7933", false},
+		{"remote route on the last range port", "198.51.100.2:7932", false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := redirectSelfLoop(netip.MustParseAddrPort(tt.original), listener); got != tt.want {
-				t.Errorf("redirectSelfLoop(%s, %s) = %v, want %v", tt.original, listener, got, tt.want)
+			if got := g.targetsListener(netip.MustParseAddrPort(tt.original), listener); got != tt.want {
+				t.Errorf("targetsListener(%s, %s) = %v, want %v", tt.original, listener, got, tt.want)
 			}
 		})
 	}

@@ -5,27 +5,30 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/ordo-systems/keen-proxy/internal/testutil"
+	"github.com/sagernet/sing-box/log"
+	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing/common/json/badoption"
 )
 
 func freePort(t *testing.T) int {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	port := l.Addr().(*net.TCPAddr).Port
-	l.Close()
+	port, sockets := testutil.ReserveTCPRange(t, 32)
+	testutil.CloseTCPRange(sockets)
 	return port
 }
 
 func redirectConfig(port int, extra string) []byte {
 	return []byte(fmt.Sprintf(`{
 		"log":{"disabled":true},
-		"inbounds":[{"type":"redirect","tag":"tcp-in","listen":"127.0.0.1","listen_port":%d}],
+		"inbounds":[{"type":"redirect","tag":"tcp-in","listen":"0.0.0.0","listen_port":%d}],
 		"outbounds":[{"type":"direct","tag":"direct"}],
 		"route":{"rules":[{"action":"reject"}],"final":"direct"}%s
 	}`, port, extra))
@@ -33,9 +36,10 @@ func redirectConfig(port int, extra string) []byte {
 
 // An immediate routing rejection can reset a probe during Dial. Observe socket
 // ownership here; the queued-client tests separately verify actual acceptance.
-func tcpBound(t *testing.T, addr string) bool {
+func tcpBound(t *testing.T, port int) bool {
 	t.Helper()
-	probe, err := net.Listen("tcp", addr)
+	addr := fmt.Sprintf("0.0.0.0:%d", port)
+	probe, err := net.Listen("tcp4", addr)
 	if errors.Is(err, syscall.EADDRINUSE) {
 		return true
 	}
@@ -46,25 +50,117 @@ func tcpBound(t *testing.T, addr string) bool {
 	return false
 }
 
+func TestTCPRedirectRangeBindsAndClosesEveryPort(t *testing.T) {
+	base, sockets := testutil.ReserveTCPRange(t, 33)
+	testutil.CloseTCPRange(sockets[:32])
+	e := &Engine{}
+	t.Cleanup(func() { e.Close() })
+	if _, err := e.Apply(redirectConfig(base, "")); err != nil {
+		t.Fatal(err)
+	}
+	for port := base; port <= base+31; port++ {
+		if !tcpBound(t, port) {
+			t.Errorf("redirect port %d is not bound", port)
+		}
+	}
+	if err := e.Close(); err != nil {
+		t.Fatal(err)
+	}
+	requireTCPRangeUnbound(t, base, base+31)
+}
+
+func TestTCPRedirectRangeRejectsOccupiedPortAndReleasesOthers(t *testing.T) {
+	for _, mode := range []string{"startup", "replacement"} {
+		t.Run(mode, func(t *testing.T) {
+			e := &Engine{}
+			t.Cleanup(func() { e.Close() })
+			if mode == "replacement" {
+				if _, err := e.Apply(redirectConfig(freePort(t), "")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			base, sockets := testutil.ReserveTCPRange(t, 32)
+			occupied := base + 31
+			testutil.CloseTCPRange(sockets[:31])
+			restarted, err := e.Apply(redirectConfig(base, ""))
+			var bindErr *TCPListenerStartError
+			if restarted || !errors.As(err, &bindErr) || bindErr.Port != uint16(occupied) || !errors.Is(err, syscall.EADDRINUSE) {
+				t.Fatalf("occupied TCP port %d: restarted=%t, want address-in-use bind error, got %v", occupied, restarted, err)
+			}
+			if e.Generation() != (Generation{}) {
+				t.Fatal("published a generation after incomplete TCP binding")
+			}
+			requireTCPRangeUnbound(t, base, occupied-1)
+		})
+	}
+}
+
+func TestTCPRedirectRangeBindRollbackReportsCloseErrors(t *testing.T) {
+	base, sockets := testutil.ReserveTCPRange(t, 4)
+	testutil.CloseTCPRange(sockets[:3])
+	addr := badoption.Addr(netip.IPv4Unspecified())
+	in, err := newGatedRedirect(t.Context(), nil, log.NewNOPFactory().Logger(), "tcp-in", option.RedirectInboundOptions{
+		ListenOptions: option.ListenOptions{Listen: &addr, ListenPort: uint16(base)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listeners := in.(*gatedRedirect).listeners[:4]
+	for _, l := range listeners {
+		t.Cleanup(func() { l.close() })
+	}
+	if err := startListeners(listeners[:1]); err != nil {
+		t.Fatal(err)
+	}
+	// Force a real close error on a staged socket without starting its accept loop.
+	if err := listeners[1].bindTCP(); err != nil {
+		t.Fatal(err)
+	}
+	if err := listeners[1].accept.socket.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	err = startListeners(listeners)
+	var bindErr *TCPListenerStartError
+	if !errors.As(err, &bindErr) || bindErr.Port != uint16(base+3) || !errors.Is(err, syscall.EADDRINUSE) {
+		t.Fatalf("want actionable bind error for port %d, got %v", base+3, err)
+	}
+	if !errors.Is(err, net.ErrClosed) || !strings.Contains(err.Error(), fmt.Sprintf("close TCP interception listener on port %d", base+1)) {
+		t.Errorf("want close error and port context alongside bind error, got %v", err)
+	}
+	if !tcpBound(t, base) {
+		t.Error("rollback closed the previously running listener")
+	}
+	requireTCPRangeUnbound(t, base+2, base+2)
+}
+
+func requireTCPRangeUnbound(t *testing.T, first, last int) {
+	t.Helper()
+	for port := first; port <= last; port++ {
+		if tcpBound(t, port) {
+			t.Errorf("redirect port %d is still bound", port)
+		}
+	}
+}
+
 // Parking Accept leaves the socket bound until the replacement takes over.
 // The OS can complete handshakes without handing traffic to the old core.
 func TestGatedSwapKeepsTCPBoundDuringFinalCheck(t *testing.T) {
 	port := freePort(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
 	e := &Engine{}
 	if _, err := e.Apply(redirectConfig(port, "")); err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	if !tcpBound(t, addr) {
-		t.Fatal("initial inbound did not bind its port")
+	if !tcpBound(t, port+31) {
+		t.Fatal("initial inbound did not bind the end of its redirect range")
 	}
 	checks := 0
 	var boundDuringFinalCheck bool
 	gate := func() bool {
 		checks++
 		if checks == 2 {
-			boundDuringFinalCheck = tcpBound(t, addr)
+			boundDuringFinalCheck = tcpBound(t, port+31)
 		}
 		return true
 	}
@@ -78,8 +174,8 @@ func TestGatedSwapKeepsTCPBoundDuringFinalCheck(t *testing.T) {
 	if checks != 2 || !boundDuringFinalCheck {
 		t.Errorf("TCP socket must remain bound through the final idle check, got %d checks", checks)
 	}
-	if !tcpBound(t, addr) {
-		t.Error("replacement inbound did not bind its port")
+	if !tcpBound(t, port+31) {
+		t.Error("replacement inbound did not bind the end of its redirect range")
 	}
 }
 
@@ -87,13 +183,13 @@ func TestGatedSwapKeepsTCPBoundDuringFinalCheck(t *testing.T) {
 // resumes admission instead of staying deaf.
 func TestGatedSwapDeferralResumesAdmission(t *testing.T) {
 	port := freePort(t)
-	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	addr := fmt.Sprintf("127.0.0.1:%d", port+31)
 	e := &Engine{}
 	if _, err := e.Apply(redirectConfig(port, "")); err != nil {
 		t.Fatal(err)
 	}
 	defer e.Close()
-	socket := e.inbound.listeners[0].tcp
+	socket := e.inbound.listeners[31].tcp
 	calls := 0
 	var queued net.Conn
 	var dialErr error
@@ -115,7 +211,7 @@ func TestGatedSwapDeferralResumesAdmission(t *testing.T) {
 	if calls != 2 || dialErr != nil {
 		t.Fatalf("client could not queue on the paused TCP socket: %v (%d checks)", dialErr, calls)
 	}
-	if e.inbound.listeners[0].tcp != socket {
+	if e.inbound.listeners[31].tcp != socket {
 		t.Fatal("deferral replaced the TCP listener instead of resuming it")
 	}
 	if err := queued.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
@@ -186,7 +282,6 @@ func TestPostStartHookRunsBeforeAdmission(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			port := freePort(t)
-			addr := fmt.Sprintf("127.0.0.1:%d", port)
 			e := &Engine{}
 			defer e.Close()
 			if running {
@@ -198,7 +293,7 @@ func TestPostStartHookRunsBeforeAdmission(t *testing.T) {
 			var boundDuringHook bool
 			hook := func(func(string, string) bool) {
 				hookRan = true
-				boundDuringHook = tcpBound(t, addr)
+				boundDuringHook = tcpBound(t, port+31)
 			}
 			if _, err := e.ApplyCtx(WithPostStartHook(context.Background(), hook), redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`)); err != nil {
 				t.Fatal(err)
@@ -206,7 +301,7 @@ func TestPostStartHookRunsBeforeAdmission(t *testing.T) {
 			if !hookRan || boundDuringHook {
 				t.Fatalf("binding must wait for the hook, ran = %v, bound = %v", hookRan, boundDuringHook)
 			}
-			if !tcpBound(t, addr) {
+			if !tcpBound(t, port+31) {
 				t.Error("replacement inbound did not bind after the hook")
 			}
 		})

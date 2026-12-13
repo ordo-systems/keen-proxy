@@ -276,10 +276,14 @@ export function openWrtScopeIssueDetails(config: Config): OpenWrtScopeIssue[] {
   }
 
   // Ordinary listeners get their defaults before Go validates the scoped ports.
+  const redirectBase = uint16(config.intercept.tcp_port || 7901)
   const reserved = new Set([
     listenerPort(config.dns.listen || '0.0.0.0:5354'),
     listenerPort(config.api.listen || '0.0.0.0:8086'),
-    uint16(config.intercept.tcp_port || 7901),
+    ...(redirectBase === null ? [] : Array.from(
+      { length: Math.min(31, 65535 - redirectBase) + 1 },
+      (_, offset) => redirectBase + offset,
+    )),
     uint16(config.intercept.udp_port || 7902),
   ])
   for (const port of reserved) {

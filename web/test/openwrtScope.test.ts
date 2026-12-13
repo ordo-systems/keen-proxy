@@ -225,6 +225,35 @@ test('listener ports stay distinct and outside ordinary listeners', () => {
   assert.ok(!issuesWith((config) => { config.openwrt_scope!.tcp_port = 18083 }).includes('openwrtScope.issues.tcpPort'))
 })
 
+test('scoped TCP ports reserve the configured TCP redirect range', () => {
+  const defaultRange = base()
+  defaultRange.intercept.tcp_port = 0
+  for (const port of [7901, 7917, 7932]) {
+    defaultRange.openwrt_scope!.tcp_port = port
+    assert.ok(openWrtScopeIssueDetails(defaultRange).some((entry) =>
+      entry.field === 'tcpPort' && entry.key === 'openwrtScope.issues.portConflict' && entry.params?.port === port,
+    ), `expected default redirect port ${port} to conflict`)
+  }
+  defaultRange.openwrt_scope!.tcp_port = 7933
+  assert.ok(!openWrtScopeIssues(defaultRange).includes('openwrtScope.issues.portConflict'))
+
+  const customRange = base()
+  customRange.intercept.tcp_port = 16000
+  for (const port of [16000, 16031]) {
+    customRange.openwrt_scope!.tcp_port = port
+    assert.ok(openWrtScopeIssueDetails(customRange).some((entry) =>
+      entry.field === 'tcpPort' && entry.key === 'openwrtScope.issues.portConflict' && entry.params?.port === port,
+    ), `expected custom redirect port ${port} to conflict`)
+  }
+  customRange.openwrt_scope!.tcp_port = 16032
+  assert.ok(!openWrtScopeIssues(customRange).includes('openwrtScope.issues.portConflict'))
+
+  const cappedRange = base()
+  cappedRange.intercept.tcp_port = 65530
+  cappedRange.openwrt_scope!.tcp_port = 65535
+  assert.ok(openWrtScopeIssues(cappedRange).includes('openwrtScope.issues.portConflict'))
+})
+
 test('reply mark uses unsigned arithmetic and the low conntrack zone bits', () => {
   assert.ok(issuesWith((config) => { config.openwrt_scope!.reply_mark = 0 }).includes('openwrtScope.issues.replyMark'))
   assert.ok(issuesWith((config) => { config.openwrt_scope!.reply_mark = 65536 }).includes('openwrtScope.issues.replyMark'))

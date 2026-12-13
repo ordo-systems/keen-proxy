@@ -1,0 +1,20 @@
+{% macro icon(name) %}
+<svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+{% if name == 'search' %}<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/>
+{% elif name == 'sun' %}<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42m0-14.14-1.42 1.42m-11.3 11.3-1.42 1.42"/>
+{% elif name == 'moon' %}<path d="M20.9 13.4a9 9 0 0 1-10.3-10.3A9 9 0 1 0 20.9 13.4Z"/>
+{% elif name == 'play' %}<path d="M8 5v14l11-7z"/>
+{% elif name == 'arrow' %}<path d="M4.5 12h14m-5.5-5.5L18.5 12 13 17.5"/>
+{% elif name == 'back' %}<path d="M19.5 12h-14M11 6.5 5.5 12l5.5 5.5"/>
+{% elif name == 'external' %}<path d="M7 17 17 7M7 7h10v10"/>
+{% elif name == 'download' %}<path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/>
+{% elif name == 'book' %}<path d="M12 6a9 9 0 0 0-9-2v15a9 9 0 0 1 9 2 9 9 0 0 1 9-2V4a9 9 0 0 0-9 2Zm0 0v15"/>
+{% elif name == 'rules' %}<path d="M4 12h5m5 5h6m-6-10h6M9 12c4 0 2-5 5-5m-5 5c4 0 2 5 5 5"/><circle cx="3" cy="12" r="1"/><circle cx="21" cy="7" r="1"/><circle cx="21" cy="17" r="1"/>
+{% elif name == 'plug' %}<path d="M9 3v5m6-5v5M7 8h10v3a5 5 0 0 1-5 5 5 5 0 0 1-5-5zm5 8v5"/>
+{% elif name == 'activity' %}<path d="M2 12h5l3-7 4 14 3-7h5"/>
+{% elif name == 'chevron' %}<path d="m9 6 6 6-6 6"/>
+{% elif name == 'down' %}<path d="m6 9 6 6 6-6"/>
+{% elif name == 'close' %}<path d="m6 6 12 12M18 6 6 18"/>
+{% endif %}
+</svg>
+{% endmacro %}

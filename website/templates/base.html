@@ -1,0 +1,66 @@
+{% from "icons.html" import icon %}
+<!doctype html>
+<html lang="{{ lang }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}KeenProxy{% endblock %}</title>
+  <link rel="icon" type="image/png" href="../assets/logo.png">
+  <link rel="alternate" hreflang="{{ alternate }}" href="../{{ alternate }}/{{ page }}.html">
+  <script src="../assets/theme.js"></script>
+  <link rel="stylesheet" href="../assets/site.css">
+  <script src="../assets/site.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">{{ s.skip }}</a>
+  <header class="header">
+    <div class="shell header-inner">
+      <a class="brand" href="index.html"{% if page == 'index' %} aria-current="page"{% endif %}>
+        <img src="../assets/logo.png" width="34" height="34" alt="">
+        <span>KeenProxy</span>
+      </a>
+      <nav class="primary-nav" aria-label="{{ s.primary_nav }}">
+        <a class="control docs-link" href="docs.html"{% if page == 'docs' %} aria-current="page"{% elif article %} aria-current="true"{% endif %} aria-label="{{ s.docs }}" title="{{ s.docs }}">
+          {{ icon('book') }}<span>{{ s.docs }}</span>
+        </a>
+      </nav>
+      <div class="header-actions">
+        <button class="control search-toggle" type="button" data-search-open hidden aria-haspopup="dialog" aria-label="{{ s.search }}" title="{{ s.search }}">{{ icon('search') }}<span>{{ s.search }}</span></button>
+        <button class="control theme-toggle" type="button" data-theme-toggle hidden aria-pressed="false" aria-label="{{ s.theme }}" title="{{ s.theme }}">
+          <span class="theme-moon">{{ icon('moon') }}</span><span class="theme-sun">{{ icon('sun') }}</span>
+        </button>
+        <a class="control language" href="../{{ alternate }}/{{ page }}.html" lang="{{ alternate }}" hreflang="{{ alternate }}" aria-label="{{ alternate_name }}">{{ alternate|upper }}</a>
+      </div>
+    </div>
+  </header>
+  {% block content %}{% endblock %}
+  <footer class="footer">
+    <div class="shell footer-inner">
+      <div><strong>KeenProxy</strong><small>{{ s.preview }}</small></div>
+      <div class="footer-links">
+        <a href="{{ published }}">{{ s.published_docs }}</a>
+        {% if page != 'index' %}
+          <a href="{{ demo }}">{{ s.open_demo }}</a>
+        {% endif %}
+        <a href="threat-model.html">{{ guides['threat-model'].title }}</a>
+        <a href="releases.html">{{ guides.releases.title }}</a>
+        <a href="{{ source }}">{{ s.source }}</a>
+        <a href="{{ source }}/blob/main/LICENSE">{{ s.license }}</a>
+      </div>
+    </div>
+  </footer>
+  <dialog class="search-dialog" aria-labelledby="search-title" data-search
+    data-empty="{{ s.search_empty }}" data-error="{{ s.search_error }}" data-count="{{ s.search_count }}"
+    data-loading="{{ s.search_loading }}">
+    <div class="search-heading">
+      <h2 id="search-title">{{ s.search }}</h2>
+      <form method="dialog"><button class="control" aria-label="{{ s.close }}" title="{{ s.close }}">{{ icon('close') }}</button></form>
+    </div>
+    <p id="search-hint">{{ s.search_hint }}</p>
+    <input id="search-input" type="search" aria-label="{{ s.search }}" aria-describedby="search-hint"
+      placeholder="{{ s.search_placeholder }}" autocomplete="off" autofocus>
+    <p class="search-status" role="status"></p>
+    <ul class="search-results"></ul>
+  </dialog>
+</body>
+</html>

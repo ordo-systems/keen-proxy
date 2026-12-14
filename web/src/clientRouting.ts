@@ -1,4 +1,5 @@
 import { inNet } from './lanDiscovery.ts'
+import { hasDirectSource } from './directSources.ts'
 import type { Client, Device, Mode, Network } from './types'
 
 export type RoutingMode = 'split' | 'full'
@@ -92,13 +93,14 @@ export function canResetClientOverride(client: Client | undefined, network: Netw
 export function resetClientOverride(clients: Client[], client: Client | undefined, editorOnly: boolean) {
   if (!client || !clientOverridesPolicy(client)) return
   const index = clients.indexOf(client)
-  if (editorOnly) {
+  const hasSource = hasDirectSource(client)
+  if (editorOnly && !hasSource) {
     if (index >= 0) clients.splice(index, 1)
     return
   }
   delete client.mode
   delete client.target
-  if (!client.name && !client.ip && index >= 0) clients.splice(index, 1)
+  if (!client.name && !client.ip && !hasSource && index >= 0) clients.splice(index, 1)
 }
 
 export function selectedRouting({ mode, target }: Policy): RoutingMode {

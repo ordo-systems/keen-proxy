@@ -3,6 +3,7 @@ package api
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -12,11 +13,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 const bundlePath = "/api/diagnostics/bundle"
+
+type bundleStatusFixture struct {
+	Daemon
+	directSources []daemon.DirectSourceStatus
+}
+
+func (d bundleStatusFixture) Status(ctx context.Context) daemon.Status {
+	status := d.Daemon.Status(ctx)
+	status.DirectSources = d.directSources
+	return status
+}
 
 func TestSupportBundleAuthorization(t *testing.T) {
 	s, _ := newServer()
@@ -32,14 +45,23 @@ func TestSupportBundleAuthorization(t *testing.T) {
 func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) {
 	s, d := newServer()
 	s.Token = "private-panel-token"
+	const source4, source6 = "192.0.2.78", "2001:db8::78"
+	s.D = bundleStatusFixture{
+		Daemon: d,
+		directSources: []daemon.DirectSourceStatus{
+			{Address: source4, State: "available"}, {Address: source6, State: "unavailable"},
+		},
+	}
 	d.cfg.API.TokenFile = "/private/router/user/token"
 	d.cfg.DNS.BypassSources = []string{"192.168.37.53"}
-	d.cfg.Clients = []model.Client{{IP: "192.168.7.42", MAC: "aa:bb:cc:dd:ee:ff", Name: "private-device-name"}}
+	d.cfg.Networks = []model.Network{{Name: "LAN", CIDR: "192.168.7.0/24", DirectSourceIPv6: source6}}
+	d.cfg.Clients = []model.Client{{IP: "192.168.7.42", MAC: "aa:bb:cc:dd:ee:ff", Name: "private-device-name", DirectSourceIPv4: source4}}
 	d.cfg.Connections = []model.Connection{{ID: "private-connection", Name: "private-tunnel-name", Type: model.ConnLink, Link: "vless://secret@example.net"}}
 	d.cfg.Groups = []model.Group{{Name: "private rule name", Target: "private-connection", Entries: []string{"private-host.example"}}}
 	path := t.TempDir() + "/routes.jsonl"
 	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 1})
 	e := journal.Entry{Time: time.Now().Add(-72 * time.Hour), Client: "192.168.7.42:4040", Host: "private-host.example", IP: "203.0.113.9", DestinationPort: 443, Network: "tcp", Outbound: "private-connection", Rule: "DNS IP fallback: group «private rule name»"}
+	e.RuleRaw = "outbound=direct-source-" + source4 + "_" + source6
 	d.journals[journal.Routes].Add(e)
 	// Seed retained history in the backup and reopen for current entries.
 	d.journals[journal.Routes].Close()
@@ -99,7 +121,8 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 			t.Errorf("archive missing build identity: %s", files["status.json"])
 		}
 		for name, data := range files {
-			for _, secret := range []string{s.Token, "private", "retired-password", "192.168.7.42", "192.168.37.53", "aa:bb:cc:dd:ee:ff", "203.0.113.9", "vless://", "example.net"} {
+			for _, secret := range []string{s.Token, "private", "retired-password", "192.168.7.42", "192.168.37.53", "aa:bb:cc:dd:ee:ff",
+				"203.0.113.9", "vless://", "example.net", source4, source6} {
 				if strings.Contains(data, secret) {
 					t.Errorf("%s contains raw value %q", name, secret)
 				}

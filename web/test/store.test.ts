@@ -74,6 +74,30 @@ test('the shared draft treats empty and omitted additional ingress interfaces al
   assert.equal(store.dirty.value, false)
 })
 
+test('Direct source edits share Apply and Discard with the rest of the draft', async (t) => {
+  const initial = config()
+  initial.networks = [{ name: 'Home', cidr: '198.51.100.0/24', mode: 'split' }]
+  initial.clients = [{ name: 'Phone', mac: '02:00:00:00:00:10', mode: 'off' }]
+  store.setDraft(initial)
+  store.state.saved = JSON.stringify(store.state.config)
+  const save = t.mock.method(api, 'saveConfig', async (snapshot: Config) => snapshot)
+  t.mock.method(api, 'status', async () => status('applied'))
+  const draft = store.state.config!
+  draft.networks![0].direct_source_ipv4 = '192.0.2.78'
+  draft.clients![0].direct_source_ipv4 = 'system'
+  assert.equal(store.dirty.value, true)
+  assert.equal(store.applied.value?.networks?.[0].direct_source_ipv4, undefined)
+  assert.equal(save.mock.callCount(), 0)
+  await store.apply()
+  assert.equal(save.mock.calls[0]!.arguments[0].networks![0].direct_source_ipv4, '192.0.2.78')
+  assert.equal(save.mock.calls[0]!.arguments[0].clients![0].direct_source_ipv4, 'system')
+  assert.equal(save.mock.calls[0]!.arguments[0].clients![0].mode, 'off')
+  delete store.state.config!.clients![0].direct_source_ipv4
+  store.discard()
+  assert.equal(store.state.config!.clients![0].direct_source_ipv4, 'system')
+  assert.equal(store.dirty.value, false)
+})
+
 test('Apply leaves invalid LAN sources in the editable draft without sending a PUT', async (t) => {
   const baseline = store.state.saved
   const save = t.mock.method(api, 'saveConfig', async (snapshot: Config) => snapshot)

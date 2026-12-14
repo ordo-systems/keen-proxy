@@ -34,7 +34,7 @@ import { boundRouterInterface } from '../routerInterface'
 import { countryName, flag } from '../countries'
 import type { Connection } from '../types'
 import { useHostTraffic } from '../useHostTraffic'
-import { activeExit, ruleActive, simulatedExit } from '../activation'
+import { activeExit, reportedFailoverExit, ruleActive, simulatedExit } from '../activation'
 import { hasProbeTime, healthState } from '../health'
 import ConnectionHealth from '../components/ConnectionHealth.vue'
 import AreaChart from '../components/AreaChart.vue'
@@ -111,16 +111,18 @@ function setConnectionEnabled(enabled: boolean) {
   if (enabled) delete current.disabled
   else current.disabled = true
 }
+const failover = computed(() => conn.value && store.state.status?.failover?.[conn.value.id])
+const reportedExit = computed(() => reportedFailoverExit(failover.value))
 const appliedExit = computed(() => {
   const current = conn.value
   const saved = store.applied.value
   if (!current || !saved || !appliedOff(current.id)) return ''
   if (import.meta.env.MODE === 'demo') return simulatedExit(saved, current.id)
-  const observed = store.state.status?.failover?.[current.id]
   // A blocked selector is authoritative only when it still matches the applied configuration.
-  if (observed?.active === 'block' && observed.chain.length === 1 && observed.chain[0] === 'block' &&
+  const chain = failover.value?.chain
+  if (reportedExit.value === 'block' && chain?.length === 1 && chain[0] === 'block' &&
       simulatedExit(saved, current.id) === 'block') return 'block'
-  return activeExit(saved, current.id, observed?.active)
+  return activeExit(saved, current.id, reportedExit.value ?? undefined)
 })
 
 const connName = (id: string) =>
@@ -130,15 +132,12 @@ const connName = (id: string) =>
       ? t('target.block')
       : list.value.find((c) => c.id === id)?.name || id
 
-// Show the currently active exit in the applied fallback chain.
-const failover = computed(() =>
-  conn.value?.fallback
-    ? store.state.status?.failover?.[conn.value.id]
-    : undefined,
-)
-const onBackup = computed(
-  () => !!failover.value && failover.value.active !== conn.value?.id && !appliedOff(conn.value?.id ?? ''),
-)
+const backupExit = computed(() => {
+  const current = conn.value
+  return current?.fallback && reportedExit.value !== current.id && !appliedOff(current.id)
+    ? reportedExit.value
+    : undefined
+})
 const health = computed(() =>
   conn.value && !appliedOff(conn.value.id) ? store.state.status?.health?.[conn.value.id] : undefined,
 )
@@ -519,14 +518,17 @@ function remove() {
             </div>
           </div>
           <ConnectionHealth v-if="conn" :id="conn.id" />
-          <div v-if="conn && appliedOff(conn.id)" class="off-note">
+          <div v-if="reportedExit === null" class="backup-note" role="status">
+            {{ t('ui.unconfirmedExit') }}
+          </div>
+          <div v-else-if="conn && appliedOff(conn.id)" class="off-note">
             <strong>{{ t('conn.disabledNote') }}</strong>
             <span v-if="appliedExit === 'block'">{{ t('conn.disabledBlocked') }}</span>
             <span v-else-if="appliedExit === 'direct'">{{ t('conn.disabledDirect') }}</span>
             <span v-else>{{ t('conn.disabledFallback', { name: connName(appliedExit) }) }}</span>
           </div>
-          <div v-else-if="onBackup" class="backup-note">
-            {{ t('ui.activeExit') }}: {{ connName(failover!.active) }}
+          <div v-else-if="backupExit" class="backup-note">
+            {{ t('ui.activeExit') }}: {{ connName(backupExit) }}
           </div>
           <div v-for="r in rows" :key="r.label" class="data-row">
             <span class="muted"

@@ -1,4 +1,5 @@
-import { catalog, createDemo, demoDNSVPNDevices } from './model.ts'
+import { catalog, createDemo, demoDirectSources, demoDNSVPNDevices } from './model.ts'
+import { directSourceKeys } from '../directSources.ts'
 import { normalizeMAC } from '../mac.ts'
 import { ndmsProfileParticipates, ndmsRoutingProfiles } from '../ndmsPolicy.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
@@ -163,6 +164,7 @@ export const api = {
   config: async () => demo.config(),
   saveConfig: async (config: Config, _oneShotToken?: string) => demo.save(config),
   validateConfig: async (config: Config) => { demo.validate(config); return { ok: true } },
+  directSources: async () => demoDirectSources.map(source => ({ ...source })),
   // An imported but unknown ID keeps its configuration while the valid catalog
   // stays selectable, like a policy removed from NDMS without an accepted overlay.
   ndmsPolicy: async (): Promise<NdmsPolicyStatus> => {
@@ -228,6 +230,11 @@ export const api = {
     delete config.geosite_url
     delete config.native_rule_sets
     redactIdentifiers(config)
+    for (const list of [config.networks, config.clients]) {
+      for (const entry of list ?? []) {
+        for (const key of directSourceKeys) delete entry[key]
+      }
+    }
     delete config.api.tls_cert_file
     delete config.api.tls_key_file
     config.dns.upstreams = ['REDACTED']

@@ -32,6 +32,7 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 - WireGuard, AmneziaWG 2/3 single-peer `.conf` profiles, supported sing-box connection links, raw sing-box outbounds/endpoints, and embedded TrustTunnel.
 - Connections through a configured router interface, [provider subscriptions](https://ordo-systems.github.io/keen-proxy/user-guide/#subscriptions) (including Clash/Mihomo proxy lists), and standalone VLESS profiles that connect through AmneziaWG.
 - Connection failover with recovery hysteresis and explicit direct fallback where configured.
+- Optional [source address binding for Direct traffic](https://ordo-systems.github.io/keen-proxy/user-guide/#direct-source-address) per network or device.
 - A UDP/TCP DNS frontend, public resolver presets, DoH/DoT, selectable DNS routing, and DNS-only blocklists.
 - Community domain and IP presets with preview and managed updates that preserve manual additions and exclusions.
 - YAML configuration, a shared draft/Apply workflow, import/export, and a previous-configuration backup.
@@ -44,6 +45,8 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 The compiler combines configuration and discovered LAN addresses into sing-box rule sets and a firewall plan. The daemon starts the required services before enabling interception and removes interception first during shutdown.
 
 TCP uses REDIRECT. The `tproxy` mode also enables UDP TPROXY. Client-specific policies take precedence over network policies. In split mode, explicit domain, address, and UDP port rules run in group order, followed by DNS-derived IP fallback, Native SRS, and then country and category rules. Global blocking rules, including country blocks, are evaluated before those policies.
+
+If KeenProxy creates a Direct exit with a bound source address, the shared TPROXY listener [separates UDP sessions by destination IP and port](docs/en/network-flow.md#tproxy-udp-sessions). Otherwise it keeps the existing session mapping.
 
 Readable hostnames are the primary routing signal unless [FakeIP](docs/en/routing.md#fake-ip) has already recovered the name. FakeIP is opt-in per routing group and synthesizes DNS answers only for explicitly selected hostnames. DNS-derived IP rules are used only when no hostname is available. This fallback depends on observed/resolved answers and TTLs; it cannot reliably recover hidden names from ECH or a device's independent encrypted DNS cache.
 
@@ -183,7 +186,7 @@ Run `make integration` separately for real DNS/firewall/tunnel tests in disposab
 - A successful periodic HTTP probe proves only that request. It does not certify HTTPS downloads, all destinations, or the actual DNS route.
 - DNS protection depends on the chosen route and failure policy; configuration alone does not prove the absence of DNS leaks.
 - Country data is approximate, and DNS-based routing may be ambiguous on shared/CDN addresses.
-- Rule-set file updates are reloaded asynchronously. A written file does not prove immediate packet-level application.
+- Watched rule-set files reload asynchronously; a write does not prove immediate packet-level application. With explicit Direct source bindings, client address membership updates can instead restart the routing engine.
 - WireGuard file import accepts the supported single-peer subset. Unsupported options, commands, and multiple peers are rejected.
 - AWG import accepts standalone Amnezia `vpn://` client exports, not subscription/service activation keys or server provisioning profiles. Profile DNS does not change KeenProxy DNS; application UDP needs TPROXY, and forwarded UDP/443 from participating devices is rejected except for IPv4 port forwards handled by the router.
 - Firewall recovery uses a periodic watchdog, an NDM callback on compatible Keenetic/Netcraze installations, and read-only firewall4 notifications on managed native OpenWrt. It does not guarantee zero packet loss or hardware fast-path acceleration.

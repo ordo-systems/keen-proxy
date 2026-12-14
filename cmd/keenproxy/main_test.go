@@ -19,6 +19,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/api"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
+	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
@@ -124,7 +125,7 @@ func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 	protected := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.7/32")}
 	out, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), false, func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{ProtectedPrefixes: protected}, nil
-	})
+	}, daemon.DirectSourceAddresses)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,7 +174,7 @@ groups:
 		t.Helper()
 		out, err := dryRunOutput(path, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), false, func(*model.Config) (netfilter.Topology, error) {
 			return netfilter.Topology{}, nil
-		})
+		}, daemon.DirectSourceAddresses)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -200,14 +201,14 @@ func TestDryRunReportsProtectedPrefixReadFailure(t *testing.T) {
 	readErr := errors.New("route feed unavailable")
 	_, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), true, func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{}, readErr
-	})
+	}, daemon.DirectSourceAddresses)
 	if !errors.Is(err, readErr) {
 		t.Fatalf("dry-run must propagate protected prefix read failures: %v", err)
 	}
 
 	_, err = dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), true, func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{ScopeUnavailable: "configured DNS address is not present"}, nil
-	})
+	}, daemon.DirectSourceAddresses)
 	if err == nil || !strings.Contains(err.Error(), "configured DNS address is not present") {
 		t.Fatalf("dry-run did not reject unavailable scope: %v", err)
 	}
@@ -228,8 +229,36 @@ func TestDryRunRejectsUnverifiedRouterVPNForDNS(t *testing.T) {
 	}
 	_, err := dryRunOutput(path, "", dir, true, func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{}, nil
-	})
+	}, daemon.DirectSourceAddresses)
 	if err == nil || !strings.Contains(err.Error(), "not a verified outbound VPN") {
 		t.Fatalf("dry-run accepted a non-VPN DNS interface: %v", err)
+	}
+}
+
+func TestDryRunRejectsUnassignedDirectSource(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	const address = "192.0.2.78"
+	raw := []byte("networks: [{name: LAN, cidr: 198.51.100.0/24, mode: split, direct_source_ipv4: " + address + "}]\n")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readTopology := func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{}, nil
+	}
+	var local []daemon.DirectSourceAddress
+	inventory := func() ([]daemon.DirectSourceAddress, error) { return local, nil }
+	for _, sensitive := range []bool{false, true} {
+		_, err := dryRunOutput(path, "", dir, sensitive, readTopology, inventory)
+		if err == nil || !strings.Contains(err.Error(), "not assigned") || strings.Contains(err.Error(), address) != sensitive {
+			t.Fatalf("dry-run sensitive=%v returned %v", sensitive, err)
+		}
+	}
+	local = []daemon.DirectSourceAddress{{Address: address, Interface: "eth3"}}
+	if _, err := dryRunOutput(path, "", dir, false, readTopology, inventory); err != nil {
+		t.Fatalf("dry-run rejected assigned source: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(raw) != string(got) {
+		t.Fatalf("dry-run modified configuration: %q, %v", got, err)
 	}
 }

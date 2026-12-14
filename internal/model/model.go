@@ -505,6 +505,9 @@ type Network struct {
 	CIDR   string `yaml:"cidr" json:"cidr"`
 	Mode   Mode   `yaml:"mode" json:"mode"`
 	Target string `yaml:"target,omitempty" json:"target,omitempty"` // connection for full mode and inherited client targets
+	// Empty and "system" both use the system source for the respective family.
+	DirectSourceIPv4 string `yaml:"direct_source_ipv4,omitempty" json:"direct_source_ipv4,omitempty"`
+	DirectSourceIPv6 string `yaml:"direct_source_ipv6,omitempty" json:"direct_source_ipv6,omitempty"`
 }
 
 // Client identifies a device by MAC and optionally overrides its network policy.
@@ -514,6 +517,9 @@ type Client struct {
 	IP     string `yaml:"ip,omitempty" json:"ip,omitempty"` // static IPv4 address; otherwise resolved from ARP/DHCP
 	Mode   Mode   `yaml:"mode,omitempty" json:"mode,omitempty"`
 	Target string `yaml:"target,omitempty" json:"target,omitempty"`
+	// Empty inherits the network's setting; "system" explicitly clears it.
+	DirectSourceIPv4 string `yaml:"direct_source_ipv4,omitempty" json:"direct_source_ipv4,omitempty"`
+	DirectSourceIPv6 string `yaml:"direct_source_ipv6,omitempty" json:"direct_source_ipv6,omitempty"`
 }
 
 // Defaults fills unset fields and normalizes country codes before validation.
@@ -855,6 +861,7 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	}
 	for i, n := range c.Networks {
 		where := fmt.Sprintf("networks[%d] %q", i, n.Name)
+		validateDirectSources(fmt.Sprintf("networks[%d]", i), n.DirectSourceIPv4, n.DirectSourceIPv6, add)
 		if cidr, err := netip.ParsePrefix(n.CIDR); err != nil || !cidr.Addr().Is4() {
 			add("networks[%d].cidr: expected an IPv4 CIDR", i)
 		}
@@ -865,8 +872,10 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 		}
 	}
 	macs := map[string]bool{}
+	pinnedIPs := map[netip.Addr]int{}
 	for i, cl := range c.Clients {
 		where := fmt.Sprintf("clients[%d] %q", i, cl.Name)
+		validateDirectSources(fmt.Sprintf("clients[%d]", i), cl.DirectSourceIPv4, cl.DirectSourceIPv6, add)
 		mac, err := net.ParseMAC(cl.MAC)
 		if err != nil {
 			add("%s: mac: %v", where, err)
@@ -878,6 +887,10 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 		if cl.IP != "" {
 			if ip, err := netip.ParseAddr(cl.IP); err != nil || !ip.Is4() {
 				add("clients[%d].ip: expected an IPv4 address", i)
+			} else if first, ok := pinnedIPs[ip]; !ok {
+				pinnedIPs[ip] = i
+			} else if c.pinnedDirectSourcesConflict(ip, c.Clients[first], cl) {
+				add("clients[%d].ip: shares a pinned IPv4 with clients[%d] but has a different effective Direct source", i, first)
 			}
 		}
 		validateMode(where, cl.Mode, true, add)

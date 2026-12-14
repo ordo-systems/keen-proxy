@@ -18,6 +18,10 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/route/rule"
+	M "github.com/sagernet/sing/common/metadata"
+	"github.com/sagernet/sing/service"
 
 	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
@@ -852,5 +856,512 @@ func TestWatchdogRetriesClientRuleSetWrite(t *testing.T) {
 	d.watch(ctx)
 	if runner.applyCalls != 1 {
 		t.Fatal("reapplied firewall for unchanged neighbors")
+	}
+}
+
+func TestWatchdogDirectSourceConflictConverges(t *testing.T) {
+	holdMemoryLimit(t)
+	const (
+		pin     = "198.51.100.42"
+		learned = "198.51.100.43"
+		mac     = "02:00:00:00:00:02"
+		source  = "192.0.2.78"
+	)
+	runner := &watchdogRunner{missing: true}
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), runner)
+	t.Cleanup(d.shutdown)
+	d.readDirectSources = func() ([]DirectSourceAddress, error) {
+		return []DirectSourceAddress{{Address: source, Interface: "wan0"}}, nil
+	}
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "lan0"
+	cfg.Clients = []model.Client{
+		{MAC: "02:00:00:00:00:01", IP: pin, Mode: model.ModeSplit},
+		{MAC: mac, Mode: model.ModeSplit, DirectSourceIPv4: source},
+	}
+	setARP := func(ip string) {
+		t.Helper()
+		raw := "IP address HW type Flags HW address Mask Device\n" + ip + " 0x1 0x2 " + mac + " * lan0\n"
+		if err := os.WriteFile(d.opt.ARPPath, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	route := func(ip string) string { return watchdogTCPRoute(t, d, ip) }
+	setARP(learned)
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	revision := d.Config().Revision
+	bound := route(learned)
+	if !d.activeRouteMetadata.Load().directLeaves[bound] || route(pin) != "direct" {
+		t.Fatalf("precondition: learned client must use bound Direct and pinned client must use system, learned route: %q", bound)
+	}
+	refresh := func(ip string) {
+		t.Helper()
+		old := d.eng.Generation()
+		setARP(ip)
+		d.watch(t.Context())
+		if d.eng.Generation() == old || d.neighbors.Unique[mac].IP.String() != ip || d.dependenciesPending ||
+			!d.planOn || runner.missing || !strings.Contains(runner.restoreInput, "-s "+pin+"/32 -p tcp -j REDIRECT") ||
+			d.Config().Revision != revision {
+			t.Fatalf("watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
+		}
+	}
+	refresh(pin)
+	if got := route(pin); got != "reject" {
+		t.Errorf("conflicting IPv4 selected %q on the running core, want reject", got)
+	}
+	refresh(learned)
+	if got := route(pin); got != "direct" || route(learned) != bound {
+		t.Fatalf("normal routing did not return after conflict cleared: pinned=%q, learned=%q", got, route(learned))
+	}
+}
+
+// watchdogTCPRoute inspects the route the running core selects for a public destination.
+func watchdogTCPRoute(t *testing.T, d *Daemon, ip string) string {
+	t.Helper()
+	_, ctx, ok := d.eng.Outbound("direct")
+	if !ok {
+		t.Fatal("no running core")
+	}
+	router := service.FromContext[adapter.Router](ctx)
+	if router == nil {
+		t.Fatal("no router on the running core")
+	}
+	md := adapter.InboundContext{
+		Inbound:     "tcp-in",
+		Source:      M.Socksaddr{Addr: netip.MustParseAddr(ip)},
+		Destination: M.Socksaddr{Addr: netip.MustParseAddr("203.0.113.10"), Port: 80},
+		Network:     "tcp",
+	}
+	for _, r := range router.Rules() {
+		md.ResetRuleCache()
+		if adapter.IsFinalAction(r.Action()) && r.Match(&md) {
+			if action, ok := r.Action().(*rule.RuleActionRoute); ok {
+				return action.Outbound
+			}
+			return r.Action().Type()
+		}
+	}
+	return ""
+}
+
+func TestWatchdogBoundMembershipReplacesCoreAndRejectsFailedUpdate(t *testing.T) {
+	const mac, source = "02:00:00:00:00:01", "192.0.2.78"
+	d, runner := eventDaemon(t, time.Hour)
+	t.Cleanup(d.shutdown)
+	d.opt.RuleSetDir = t.TempDir()
+	d.opt.ConfigPath = filepath.Join(t.TempDir(), "config.yaml")
+	d.readDirectSources = func() ([]DirectSourceAddress, error) {
+		return []DirectSourceAddress{{Address: source, Interface: "wan0"}}, nil
+	}
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "lan0"
+	cfg.Networks = []model.Network{{Name: "LAN", CIDR: "198.51.100.0/24", Mode: model.ModeSplit}}
+	cfg.Clients = []model.Client{{MAC: mac}}
+	cfg.NDMSProfiles = []model.NDMSProfile{{ID: "limited"}}
+	cfg.Groups = []model.Group{{Name: "Bank", Target: model.TargetDirect, Entries: []string{"bank.test"}, NDMSProfiles: []string{"limited"}}}
+	snapshot, reason := ndmsSnapshot{}, ndmsRead
+	d.readNDMS = func(context.Context) (ndmsSnapshot, string) { return snapshot, reason }
+	setARP := func(ip string) {
+		t.Helper()
+		raw := "IP address HW type Flags HW address Mask Device\n" + ip + " 0x1 0x2 " + mac + " * lan0\n"
+		if err := os.WriteFile(d.opt.ARPPath, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setARP("198.51.100.33")
+	d.planOn = false
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	watched := filepath.Join(d.opt.RuleSetDir, "clients-split.json")
+	before, err := os.ReadFile(watched)
+	if err != nil || !bytes.Contains(before, []byte("198.51.100.33/32")) {
+		t.Fatalf("ordinary watched class = %s (%v)", before, err)
+	}
+	old := d.eng.Generation()
+	setARP("198.51.100.34")
+	d.neighborUpdatePending = true // make Apply rescan before constructing the inline candidate
+	draft := *cfg
+	draft.Clients = slices.Clone(cfg.Clients)
+	draft.Clients[0].DirectSourceIPv4 = source
+	if err := d.Apply(t.Context(), &draft); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := os.ReadFile(watched); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("enabling binding rewrote the previous generation's watched class: %s (%v)", after, err)
+	}
+	if d.eng.Generation() == old {
+		t.Fatal("enabling source binding did not replace the ordinary core")
+	}
+
+	old = d.eng.Generation()
+	setARP("198.51.100.35")
+	runner.onRestore = func(context.Context) {
+		if d.eng.Generation() == old {
+			t.Error("watchdog started installing the new firewall plan on the old bound core")
+		}
+	}
+	d.watch(t.Context())
+	runner.onRestore = nil
+	if d.eng.Generation() == old || !strings.Contains(runner.restoreInput, "198.51.100.35/32") {
+		t.Fatal("ARP membership did not swap the bound core before accepting the new source plan")
+	}
+	old = d.eng.Generation()
+	reason = ""
+	snapshot = ndmsSnapshot{policies: []NDMSPolicy{{ID: "limited"}}, hosts: map[string]string{mac: "limited"}}
+	d.watch(t.Context())
+	if d.eng.Generation() == old || d.ndms.accepted.members[mac] != "limited" {
+		t.Fatal("NDMS membership did not swap the bound core before accepting the new overlay")
+	}
+
+	// Force the candidate to fail opening its listener after the old
+	// generation has closed. The new ARP address must not be installed.
+	conflict, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conflict.Close()
+	port := d.cfg.Intercept.TCPPort
+	d.cfg.Intercept.TCPPort = uint16(conflict.Addr().(*net.TCPAddr).Port)
+	setARP("198.51.100.36")
+	previous := runner.applyCalls
+	for range 2 { // normal update and topology retry
+		d.watch(t.Context())
+		if _, _, running := d.eng.Outbound("direct"); running {
+			t.Fatal("listener conflict unexpectedly left a running core")
+		}
+		if d.neighbors.Unique[mac].IP.String() != "198.51.100.35" || runner.applyCalls != previous ||
+			d.plan.TCPPort != port || !d.dependenciesPending || !d.planOn || runner.missing ||
+			!d.eng.SourceQuarantined(netip.MustParseAddr("198.51.100.35")) {
+			t.Fatalf("failed bound update advanced plan or stopped interception: neighbor=%v, plan port=%d, applies=%d, pending=%v, on=%v, missing=%v",
+				d.neighbors.Unique[mac], d.plan.TCPPort, runner.applyCalls, d.dependenciesPending, d.planOn, runner.missing)
+		}
+	}
+	d.cfg.Intercept.TCPPort = port
+	runner.onRestore = func(context.Context) {
+		if !d.eng.SourceQuarantined(netip.MustParseAddr("198.51.100.35")) {
+			t.Error("membership quarantine ended before the recovered plan was installed")
+		}
+	}
+	d.watch(t.Context())
+	runner.onRestore = nil
+	if d.dependenciesPending || d.neighbors.Unique[mac].IP.String() != "198.51.100.36" ||
+		!strings.Contains(runner.restoreInput, "198.51.100.36/32") || d.eng.SourceQuarantined(netip.MustParseAddr("198.51.100.35")) {
+		t.Fatal("bound update did not recover and install the new source after the port conflict cleared")
+	}
+}
+
+func TestWatchdogQuarantinesRetiredNDMSBindingUntilLatestOverlayRecovers(t *testing.T) {
+	holdMemoryLimit(t)
+	t.Run("fresh", func(t *testing.T) { testWatchdogQuarantinesRetiredNDMSBinding(t, false) })
+	t.Run("pending_unrelated_update", func(t *testing.T) { testWatchdogQuarantinesRetiredNDMSBinding(t, true) })
+}
+
+func testWatchdogQuarantinesRetiredNDMSBinding(t *testing.T, pending bool) {
+	t.Helper()
+	const owner, other = "02:00:00:00:00:01", "02:00:00:00:00:02"
+	const source, ownerIP, otherIP = "192.0.2.78", "198.51.100.35", "198.51.100.40"
+	runner := &watchdogRunner{missing: true}
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), runner)
+	t.Cleanup(d.shutdown)
+	d.readDirectSources = func() ([]DirectSourceAddress, error) {
+		return []DirectSourceAddress{{Address: source, Interface: "wan0"}}, nil
+	}
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "lan0"
+	cfg.NDMSProfiles = []model.NDMSProfile{{ID: "limited"}}
+	cfg.Groups = []model.Group{{Name: "Bank", Target: model.TargetDirect, Entries: []string{"bank.test"}, NDMSProfiles: []string{"limited"}}}
+	cfg.Clients = []model.Client{
+		{MAC: owner, IP: ownerIP, DirectSourceIPv4: source},
+		{MAC: other, IP: otherIP},
+		{MAC: "02:00:00:00:00:03", Mode: model.ModeSplit},
+	}
+	cfg.Connections = []model.Connection{{
+		ID: "test-outbound", Name: "Test", Type: model.ConnSingBox,
+		Outbound: map[string]any{"type": "socks", "server": "192.0.2.20", "server_port": 1080},
+	}}
+	snapshot := ndmsSnapshot{policies: []NDMSPolicy{{ID: "limited"}}, hosts: map[string]string{owner: "limited"}}
+	reason := ""
+	d.readNDMS = func(context.Context) (ndmsSnapshot, string) { return snapshot, reason }
+	d.ndms.observe(snapshot, reason)
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	old := d.eng.Generation()
+	applies := runner.applyCalls
+	if !d.activeRouteMetadata.Load().directLeaves[watchdogTCPRoute(t, d, ownerIP)] {
+		t.Fatal("precondition: accepted NDMS policy must bind the owner")
+	}
+	if pending {
+		raw := d.cfg.Connections[0].Outbound
+		raw["type"] = "invalid-test-outbound"
+		arp := "IP address HW type Flags HW address Mask Device\n198.51.100.41 0x1 0x2 02:00:00:00:00:03 * lan0\n"
+		if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0600); err != nil {
+			t.Fatal(err)
+		}
+		d.watch(t.Context())
+		if !d.dependenciesPending || d.eng.Generation() != old || d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) ||
+			runner.applyCalls != applies || runner.missing {
+			t.Fatal("precondition: unrelated address update must leave only dependency retry pending")
+		}
+	}
+	// The invalid binding is dormant in the accepted overlay. Only the
+	// latest overlay activates it, thus only that core fails construction.
+	d.cfg.Clients[1].DirectSourceIPv4 = "invalid-test-address"
+	snapshot.hosts = map[string]string{other: "limited"}
+	d.watch(t.Context())
+	if !d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) || d.ndms.accepted.members[owner] != "limited" {
+		t.Fatal("failed replacement did not fence the polled withdrawal without accepting it")
+	}
+	reason = ndmsRead // subsequent polls are unavailable, not a return to the accepted policy
+	d.watch(t.Context())
+	reason = ""
+	snapshot = ndmsSnapshot{policies: []NDMSPolicy{{ID: "different"}}, hosts: map[string]string{owner: "different"}}
+	d.watch(t.Context())
+	if d.eng.Generation() != old || !d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) ||
+		d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)) || !d.dependenciesPending ||
+		d.ndms.accepted.members[owner] != "limited" || runner.applyCalls != applies || runner.missing {
+		t.Fatal("retry reopened the stale binding rather than retaining the active core and quarantine")
+	}
+	d.cfg.Clients[1].DirectSourceIPv4 = source
+	d.cfg.Connections[0].Outbound["type"] = "socks"
+	runner.onRestore = func(context.Context) {
+		if d.ndms.accepted.members[owner] != "limited" || !d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) {
+			t.Error("NDMS withdrawal promoted or quarantine removed before firewall installation")
+		}
+	}
+	if pending {
+		runner.applyErr = errors.New("synthetic NDMS firewall restore failure")
+		d.watch(t.Context())
+		applies++
+		if d.ndms.accepted.members[owner] != "limited" || !d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) {
+			t.Fatal("failed firewall installation accepted the overlay or reopened the retired address")
+		}
+		runner.applyErr = nil
+	}
+	d.watch(t.Context())
+	runner.onRestore = nil
+	if d.eng.Generation() == old || d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)) || d.dependenciesPending ||
+		d.ndms.accepted.members[other] != "limited" || d.ndms.accepted.members[owner] != "" ||
+		runner.applyCalls != applies+1 || runner.missing {
+		t.Fatal("recovery did not install the most recent complete NDMS overlay")
+	}
+}
+
+func TestWatchdogQuarantinesStaleBindingWhenFirewallBudgetRejectsCandidate(t *testing.T) {
+	holdMemoryLimit(t)
+	t.Run("bound_client", func(t *testing.T) { testWatchdogQuarantinesBudgetRejection(t, false) })
+	t.Run("system_override", func(t *testing.T) { testWatchdogQuarantinesBudgetRejection(t, true) })
+}
+
+func testWatchdogQuarantinesBudgetRejection(t *testing.T, systemOverride bool) {
+	t.Helper()
+	const owner, stable, replacement = "02:00:00:00:00:02", "02:00:00:00:00:03", "02:00:00:00:00:04"
+	const source, oldIP, newIP, stableIP = "192.0.2.78", "198.19.100.35", "198.19.100.36", "198.19.100.38"
+	runner := &watchdogRunner{missing: true}
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), runner)
+	t.Cleanup(d.shutdown)
+	d.readDirectSources = func() ([]DirectSourceAddress, error) {
+		return []DirectSourceAddress{{Address: source, Interface: "wan0"}}, nil
+	}
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "br0"
+	cfg.LAN.AdditionalInterfaces = []string{"br1"}
+	cfg.DNS.Listen = "0.0.0.0:0"
+	cfg.Networks = []model.Network{{Name: "LAN", CIDR: "198.18.0.0/15", Mode: model.ModeSplit}}
+	cfg.Clients = []model.Client{
+		{MAC: budgetClientMAC, Mode: model.ModeOff},
+		{MAC: owner, Mode: model.ModeSplit, DirectSourceIPv4: source},
+		{MAC: stable, Mode: model.ModeSplit, DirectSourceIPv4: source},
+	}
+	if systemOverride {
+		cfg.Networks = append([]model.Network{{Name: "Bound", CIDR: "198.19.100.32/29", Mode: model.ModeSplit, DirectSourceIPv4: source}}, cfg.Networks...)
+		cfg.Clients[1].DirectSourceIPv4, cfg.Clients[2].DirectSourceIPv4 = "system", "system"
+	}
+	budgetARP, err := os.ReadFile(oversizedIngressARP(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	setARP := func(ip string, oversized bool) {
+		t.Helper()
+		base := "IP address HW type Flags HW address Mask Device\n"
+		if oversized {
+			base = string(budgetARP)
+		}
+		base += ip + " 0x1 0x2 " + owner + " * br0\n" + stableIP + " 0x1 0x2 " + stable + " * br0\n"
+		if ip != oldIP {
+			base += oldIP + " 0x1 0x2 " + replacement + " * br0\n"
+		}
+		if err := os.WriteFile(d.opt.ARPPath, []byte(base), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setARP(oldIP, false)
+	if err := d.Apply(t.Context(), cfg); err != nil {
+		t.Fatal(err)
+	}
+	if systemOverride && (watchdogTCPRoute(t, d, oldIP) != "direct" ||
+		!d.activeRouteMetadata.Load().directLeaves[watchdogTCPRoute(t, d, newIP)]) {
+		t.Fatal("precondition: source override must suppress the bound subnet at the old address only")
+	}
+	original, applies := d.eng.Generation(), runner.applyCalls
+	accepted := d.plan.Render()
+	assertRejected := func(wantFence bool) {
+		t.Helper()
+		d.watch(t.Context())
+		if d.eng.Generation() != original || !d.neighborUpdatePending || !d.planOn || runner.missing ||
+			runner.applyCalls != applies || d.plan.Render() != accepted ||
+			d.eng.SourceQuarantined(netip.MustParseAddr(oldIP)) != wantFence ||
+			d.eng.SourceQuarantined(netip.MustParseAddr(stableIP)) {
+			t.Fatalf("budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
+		}
+	}
+	setARP(oldIP, true)
+	assertRejected(false)
+	setARP(newIP, true)
+	assertRejected(true) // normal neighbor update rejects before applying the core
+	assertRejected(true) // topology retry must not detach the accepted firewall
+	setARP(newIP, false)
+	d.watch(t.Context())
+	route := watchdogTCPRoute(t, d, oldIP)
+	correctRoute := route == "direct"
+	if systemOverride {
+		correctRoute = d.activeRouteMetadata.Load().directLeaves[route]
+	}
+	if d.eng.Generation() == original || d.eng.SourceQuarantined(netip.MustParseAddr(oldIP)) ||
+		!correctRoute || d.dependenciesPending || runner.missing || runner.applyCalls != applies+1 {
+		t.Fatal("repair did not install the new ownership and clear its quarantine")
+	}
+}
+
+func TestWatchdogFailsClosedOnStaleBoundMembershipBeforeCoreSwap(t *testing.T) {
+	holdMemoryLimit(t)
+	const (
+		owner       = "02:00:00:00:00:01"
+		other       = "02:00:00:00:00:02"
+		source      = "192.0.2.78"
+		acceptedIP  = "198.51.100.35"
+		reassigned  = "198.51.100.36"
+		otherIP     = "198.51.100.40"
+		nextOtherIP = "198.51.100.41"
+	)
+	for _, tc := range []struct {
+		name           string
+		pending        bool
+		systemOverride bool
+	}{
+		{name: "watchdog"},
+		{name: "topology_retry", pending: true},
+		{name: "system_override", systemOverride: true},
+		{name: "system_override_topology_retry", pending: true, systemOverride: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			runner := &watchdogRunner{missing: true}
+			d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), runner)
+			d.log = slog.New(slog.NewTextHandler(&logs, nil))
+			t.Cleanup(d.shutdown)
+			d.readDirectSources = func() ([]DirectSourceAddress, error) {
+				return []DirectSourceAddress{{Address: source, Interface: "wan0"}}, nil
+			}
+			cfg := quietConfig(t)
+			cfg.LAN.Interface = "lan0"
+			cfg.Clients = []model.Client{
+				{MAC: owner, Mode: model.ModeSplit, DirectSourceIPv4: source},
+				{MAC: other, Mode: model.ModeSplit},
+			}
+			if tc.systemOverride {
+				cfg.Networks = []model.Network{{Name: "Bound", CIDR: "198.51.100.32/29", Mode: model.ModeSplit, DirectSourceIPv4: source}}
+				cfg.Clients[0].DirectSourceIPv4 = "system"
+			}
+			cfg.Connections = []model.Connection{{
+				ID: "test-outbound", Name: "Test", Type: model.ConnSingBox,
+				Outbound: map[string]any{"type": "socks", "server": "192.0.2.20", "server_port": 1080},
+			}}
+			setARP := func(ownerIP, otherIP string) {
+				t.Helper()
+				raw := "IP address HW type Flags HW address Mask Device\n" +
+					ownerIP + " 0x1 0x2 " + owner + " * lan0\n" +
+					otherIP + " 0x1 0x2 " + other + " * lan0\n"
+				if err := os.WriteFile(d.opt.ARPPath, []byte(raw), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setARP(acceptedIP, otherIP)
+			if err := d.Apply(t.Context(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			oldRoute := watchdogTCPRoute(t, d, acceptedIP)
+			bound := oldRoute
+			if tc.systemOverride {
+				bound = watchdogTCPRoute(t, d, reassigned)
+				if oldRoute != "direct" {
+					t.Fatal("precondition: explicit system override must suppress the subnet binding")
+				}
+			}
+			if !d.activeRouteMetadata.Load().directLeaves[bound] || watchdogTCPRoute(t, d, otherIP) != "direct" {
+				t.Fatalf("precondition: bound and ordinary clients did not have distinct routes, bound=%q", bound)
+			}
+			old := d.eng.Generation()
+			applies := runner.applyCalls
+			// Inject a construction error after compilation, before sing-box
+			// closes the old listener. A port conflict fails too late.
+			raw := d.cfg.Connections[0].Outbound
+			raw["type"] = "invalid-test-outbound"
+			assertFailedUpdate := func() {
+				t.Helper()
+				logs.Reset()
+				d.watch(t.Context())
+				if !strings.Contains(logs.String(), "sing-box configuration:") ||
+					!strings.Contains(logs.String(), "invalid-test-outbound") {
+					t.Fatalf("candidate did not fail before the core swap: %s", logs.String())
+				}
+				if !d.dependenciesPending || d.neighbors.Unique[owner].IP.String() != acceptedIP ||
+					!d.planOn || runner.missing || runner.applyCalls != applies {
+					t.Fatalf("failed update did not keep accepted interception pending retry: applied=%d pending=%v on=%v missing=%v",
+						runner.applyCalls, d.dependenciesPending, d.planOn, runner.missing)
+				}
+			}
+			if tc.pending {
+				setARP(acceptedIP, nextOtherIP)
+				assertFailedUpdate()
+				if d.eng.Generation() != old || watchdogTCPRoute(t, d, acceptedIP) != oldRoute ||
+					d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)) || d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)) {
+					t.Fatal("an unrelated failed address update disrupted the bound client")
+				}
+			}
+			setARP(reassigned, acceptedIP)
+			for range 2 {
+				assertFailedUpdate()
+				if d.eng.Generation() != old || !d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)) ||
+					d.eng.SourceQuarantined(netip.MustParseAddr(reassigned)) || d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)) {
+					t.Fatal("failed replacement did not quarantine only the reassigned address on the running core")
+				}
+			}
+			runner.missing = true
+			d.checkFirewallEvent(t.Context(), "netfilter_hook")
+			if runner.missing || runner.applyCalls != applies+1 ||
+				strings.Contains(runner.restoreInput, reassigned+"/32") || d.eng.Generation() != old ||
+				!d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)) {
+				t.Fatal("firewall reload did not repair the accepted plan while retaining the source fence")
+			}
+			applies++
+			raw["type"] = "socks"
+			d.watch(t.Context())
+			if d.dependenciesPending || d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)) ||
+				!d.planOn || runner.missing || runner.applyCalls != applies+1 ||
+				d.neighbors.Unique[owner].IP.String() != reassigned || d.neighbors.Unique[other].IP.String() != acceptedIP {
+				t.Fatal("retry did not recover and install the new ownership")
+			}
+			wantAtOld, wantAtNew := "direct", bound
+			if tc.systemOverride {
+				wantAtOld, wantAtNew = bound, "direct"
+			}
+			if gotOld, gotNew := watchdogTCPRoute(t, d, acceptedIP), watchdogTCPRoute(t, d, reassigned); gotOld != wantAtOld || gotNew != wantAtNew {
+				t.Fatalf("source routes after recovery = %q, %q; want %q, %q", gotOld, gotNew, wantAtOld, wantAtNew)
+			}
+		})
 	}
 }

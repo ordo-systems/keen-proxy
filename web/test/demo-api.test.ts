@@ -11,6 +11,51 @@ import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts
 import type { Connection } from '../src/types.ts'
 import { isRemoteQUICCancel } from '../src/journal.ts'
 
+test('demo validates and applies Direct sources for each family without changing routing policy', async () => {
+  const saved = await api.config()
+  const draft = structuredClone(saved)
+  const network = draft.networks![0]!
+  const client = draft.clients![0]!
+  const options = await api.directSources()
+  const ipv4 = options.find(source => !source.address.includes(':'))!
+  const ipv6 = options.find(source => source.address.includes(':'))!
+  assert.ok(ipv4.interface && ipv6.interface)
+  network.direct_source_ipv4 = ipv4.address
+  network.direct_source_ipv6 = ipv6.address
+  client.direct_source_ipv4 = 'system'
+  client.direct_source_ipv6 = ''
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  client.direct_source_ipv6 = ipv4.address
+  await assert.rejects(api.saveConfig(draft), /clients\[0\]\.direct_source_ipv6/)
+  client.direct_source_ipv6 = ''
+  network.direct_source_ipv4 = '192.0.2.222'
+  await assert.rejects(api.saveConfig(draft), /networks\[0\]\.direct_source_ipv4/)
+  assert.deepEqual(await api.config(), saved)
+  network.direct_source_ipv4 = ipv4.address
+  try {
+    const applied = await api.saveConfig(draft)
+    assert.deepEqual(applied.networks![0], network)
+    assert.deepEqual(applied.clients![0], { ...saved.clients![0], direct_source_ipv4: 'system' })
+
+    // Both configured addresses and explicit system resets are private in support exports.
+    client.direct_source_ipv6 = ipv6.address
+    await api.saveConfig(draft)
+    const backup = await readConfigExport()
+    assert.equal(backup.networks[0].direct_source_ipv4, ipv4.address)
+    assert.equal(backup.networks[0].direct_source_ipv6, ipv6.address)
+    assert.equal(backup.clients[0].direct_source_ipv4, 'system')
+    assert.equal(backup.clients[0].direct_source_ipv6, ipv6.address)
+    const support = await readConfigExport(true)
+    for (const row of [support.networks[0], support.clients[0]]) {
+      assert.equal(Object.hasOwn(row, 'direct_source_ipv4'), false)
+      assert.equal(Object.hasOwn(row, 'direct_source_ipv6'), false)
+    }
+    assert.deepEqual(await readConfigExport(), backup)
+  } finally {
+    await api.saveConfig(saved)
+  }
+})
+
 test('FakeIP is opt-in by group and demo Apply requires a single ordinary TPROXY LAN for active names', async () => {
   const saved = await api.config()
   assert.ok(saved.groups?.every(group => !group.fake_ip))
@@ -342,6 +387,35 @@ test('demo validates IPv4 LAN sources without restricting IPv6 destinations or u
   const saved = await api.saveConfig(draft)
   assert.deepEqual(saved.networks, draft.networks)
   assert.deepEqual(saved.clients, draft.clients)
+})
+
+test('demo rejects conflicting pinned Direct sources and applies equivalent sources', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = structuredClone(original)
+  draft.networks = [
+    { name: 'First match', cidr: '192.168.7.0/24', mode: 'split', direct_source_ipv4: '192.168.7.1' },
+    { name: 'Later match', cidr: '192.168.7.0/24', mode: 'split', direct_source_ipv4: '198.51.100.78' },
+  ]
+  draft.clients = [
+    { name: 'First', mac: '02:00:00:00:00:21', ip: '192.168.7.21', direct_source_ipv6: '2001:0db8:0:0::90' },
+    { name: 'Second', mac: '02:00:00:00:00:22', ip: '192.168.7.21', direct_source_ipv6: '2001:db8::90' },
+  ]
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  const applied = await api.saveConfig(draft)
+  assert.equal(applied.clients![1]!.direct_source_ipv6, '2001:db8::90')
+
+  draft.clients[1]!.direct_source_ipv4 = '198.51.100.78'
+  await assert.rejects(api.validateConfig(draft), /clients\[1\]\.ip: shares a pinned IPv4/)
+  await assert.rejects(api.saveConfig(draft), /clients\[1\]\.ip: shares a pinned IPv4/)
+  assert.deepEqual(await api.config(), applied)
+
+  draft.clients[0]!.direct_source_ipv6 = 'system'
+  draft.clients[1]!.direct_source_ipv6 = ''
+  delete draft.clients[1]!.direct_source_ipv4
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  assert.equal((await api.saveConfig(draft)).clients![0]!.direct_source_ipv6, 'system')
+  assert.equal((await api.config()).clients![1]!.direct_source_ipv6, undefined)
 })
 
 test('demo DNS Check previews draft DNS but only uses applied connection profiles', async (t) => {

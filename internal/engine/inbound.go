@@ -42,6 +42,7 @@ type inboundState struct {
 	listeners   []*gatedListener
 	local       *localDeliveryTracker
 	router      adapter.Router // immutable once published as an active generation
+	sourceFence *sourceFence
 }
 
 func newInboundState(held bool) *inboundState {
@@ -146,6 +147,7 @@ func newGatedRedirect(ctx context.Context, router adapter.Router, logger log.Con
 			ConnectionHandler: g,
 		},
 		barrier: state.barrier,
+		fence:   state.sourceFence,
 	}
 	return g, nil
 }
@@ -263,6 +265,7 @@ func newGatedTProxy(ctx context.Context, router adapter.Router, logger log.Conte
 		},
 		barrier: state.barrier,
 		packet:  t.newPacket,
+		fence:   state.sourceFence,
 	}
 	return t, nil
 }
@@ -310,6 +313,10 @@ func (t *gatedTProxy) NewPacketConnectionEx(ctx context.Context, conn N.PacketCo
 		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
 		return
 	}
+	if t.state.sourceFence.quarantined(source.Addr.Unmap()) {
+		N.CloseOnHandshakeFailure(conn, onClose, errQuarantinedSource)
+		return
+	}
 	t.logger.InfoContext(ctx, "inbound packet connection from ", source)
 	t.logger.InfoContext(ctx, "inbound packet connection to ", destination)
 	var metadata adapter.InboundContext
@@ -331,7 +338,15 @@ func (t *gatedTProxy) newPacket(socket *listener.Listener, packet, oob []byte, s
 		t.logger.Debug("drop packet from ", source, ": ", errListenerSelfLoop)
 		return
 	}
-	t.udpNat.NewPacket([][]byte{packet}, source, M.SocksaddrFromNetIP(destination), socket)
+	t.deliverPacket(socket, packet, source, M.SocksaddrFromNetIP(destination))
+}
+
+// deliverPacket fences the datagram before looking up even an existing NAT mapping.
+func (t *gatedTProxy) deliverPacket(socket *listener.Listener, packet []byte, source, destination M.Socksaddr) {
+	if t.state.sourceFence.quarantined(source.Addr.Unmap()) {
+		return
+	}
+	t.udpNat.NewPacket([][]byte{packet}, source, destination, socket)
 }
 
 func (t *gatedTProxy) preparePacketConnection(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
@@ -347,6 +362,7 @@ func (t *gatedTProxy) preparePacketConnection(source M.Socksaddr, destination M.
 		source:      source.AddrPort(),
 		destination: destination,
 		admission:   a,
+		fence:       t.state.sourceFence,
 	}
 	return true, context.WithValue(ctx, admissionKey{}, a), writer, writer.close
 }
@@ -359,6 +375,7 @@ type tproxyPacketWriter struct {
 	source      netip.AddrPort
 	destination M.Socksaddr
 	admission   *admission
+	fence       *sourceFence
 	access      sync.Mutex
 	conn        *net.UDPConn
 	closed      bool
@@ -366,18 +383,27 @@ type tproxyPacketWriter struct {
 
 func (w *tproxyPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	defer buffer.Release()
+	source := w.source.Addr().Unmap()
+	if w.fence.quarantined(source) {
+		return errQuarantinedSource
+	}
+	var conn *net.UDPConn
+	var err error
 	if destination != w.destination {
-		conn, err := w.listenPacket(destination)
+		conn, err = w.listenPacket(destination)
 		if err != nil {
 			return err
 		}
 		defer conn.Close()
-		_, err = conn.WriteToUDPAddrPort(buffer.Bytes(), w.source)
-		return err
+	} else {
+		conn, err = w.cachedConn()
+		if err != nil {
+			return err
+		}
 	}
-	conn, err := w.cachedConn()
-	if err != nil {
-		return err
+	// Socket acquisition may have blocked since the first policy check.
+	if w.fence.quarantined(source) {
+		return errQuarantinedSource
 	}
 	_, err = conn.WriteToUDPAddrPort(buffer.Bytes(), w.source)
 	return err

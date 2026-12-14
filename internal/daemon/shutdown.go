@@ -39,6 +39,7 @@ func (d *Daemon) stopInterceptionLocked() {
 	d.removeRouteLocked()
 	d.closeDNSLocked()
 	d.eng.Close()
+	d.clearBoundClientFenceLocked()
 	d.scopeBoundIfIndex = 0
 }
 

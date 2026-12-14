@@ -35,12 +35,16 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 	if err := d.installFirewallPlan(ctx); err != nil {
 		return err
 	}
-	if d.plan.FakeIP {
+	if d.plan.FakeIP || d.boundClientFencePending {
 		if failed := d.opt.Firewall.Check(ctx, d.plan); failed != nil {
 			d.planPending = true
-			return fmt.Errorf("verify FakeIP interception: %s %s → %s (%s)", failed.Table, failed.Chain, failed.Target, failed.Reason)
+			label := "interception"
+			if d.plan.FakeIP {
+				label = "FakeIP interception"
+			}
+			return fmt.Errorf("verify %s: %s %s → %s (%s)", label, failed.Table, failed.Chain, failed.Target, failed.Reason)
 		}
-		if d.startupBlocked == nil {
+		if d.plan.FakeIP && d.startupBlocked == nil {
 			if err := d.activateFakeIP(); err != nil {
 				d.planPending = true
 				return err
@@ -149,8 +153,16 @@ func (d *Daemon) ensureDetachedScopeGuard(ctx context.Context) bool {
 // checkFirewall runs under d.mu. An installed or pending plan can be repaired;
 // a pending plan must be applied even if residual entry jumps pass inspection.
 func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
-	if ctx.Err() != nil || d.planDetachPending || d.rollbackPending != nil ||
-		d.dependenciesPending || (!d.planOn && !d.planPending) {
+	if d.dependenciesPending {
+		return
+	}
+	d.checkAcceptedFirewall(ctx, trigger)
+}
+
+// checkAcceptedFirewall also repairs the unchanged plan during a quarantined
+// client replacement, when no candidate may be promoted.
+func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
+	if ctx.Err() != nil || d.planDetachPending || d.rollbackPending != nil || (!d.planOn && !d.planPending) {
 		return
 	}
 	started := time.Now()

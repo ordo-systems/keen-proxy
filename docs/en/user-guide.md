@@ -236,7 +236,7 @@ For destination IP rules backed by a database, choose **Add country rule** or **
 Use `ru`, `.ru`, or `*.ru` to match the entire `.ru` domain suffix. All three match `ru` itself and names such as `example.ru`, but not `guru` or `example.ru.com`. This matches domain names, not the country of an IP address.
 The entry editor shows which entire zones will match before you save the draft. A single label consisting only of digits (such as `10`) is not a valid suffix; enter a full IP address or CIDR prefix to match by address.
 
-In **UDP destination ports**, choose **Add UDP group**, then select a connection that supports UDP, a subscription, or **Direct**. Enter one destination port or inclusive range per line, such as `3478` and `50000-50100`. Selectors must fit within `1–65535` and must not include `53` or `443`. Enabled groups require **TPROXY** in **Settings → Network**; turn the groups off before applying **REDIRECT**. The rule matches any intercepted IPv4 UDP flow using that destination port, regardless of the application. It does not change TCP, IPv6, DNS, or QUIC handling.
+In **UDP destination ports**, choose **Add UDP group**, then select a connection that supports UDP, a subscription, or **Direct**. Enter one destination port or inclusive range per line, such as `3478` and `50000-50100`. Selectors must fit within `1–65535` and must not include `53` or `443`. Enabled groups require **TPROXY** in **Settings → Network**; turn the groups off before applying **REDIRECT**. When the engine selects a route for an intercepted IPv4 UDP session, it matches the destination port, not the application. See [how TPROXY groups UDP sessions](network-flow.md#tproxy-udp-sessions). This setting does not change TCP, IPv6, DNS, or QUIC handling.
 
 ![Enabled UDP group routing port 3478 and range 50000–50100 through Finland WG](../assets/screenshots/en-udp-groups.png)
 
@@ -346,6 +346,47 @@ Changing only a device's connection leaves its routing mode inherited. If the sa
 
 ![Networks and individual client policies](../assets/screenshots/en-clients.png)
 
+### Choose the source address for Direct traffic { #direct-source-address }
+
+This setting selects the router-side source address for connections KeenProxy sends **Direct**. It does not select a route or change the client's own IP.
+
+If two devices have the same static LAN IPv4 address, their effective Direct source settings must match after inheritance. Otherwise, Apply rejects the configuration because the router cannot distinguish the devices by IP.
+
+Address discovery can also reveal a conflict after Apply. For example, DHCP may give another device an IP still pinned to a client. If the two active client policies require different Direct sources, KeenProxy rejects traffic that reaches client routing for that IP, including proxy destinations. Check the DHCP leases and remove the stale pin. Routing resumes when the updated rules no longer contain the conflict.
+
+1. Open **Connections → Clients**. Select **Direct source addresses** in the configured network's header to set its defaults. For a device override, expand its group and select **Direct source addresses** in the device row.
+2. Set **IPv4 source** and **IPv6 source** independently. The panel lists eligible router addresses with their interface names. Select **Refresh addresses** to check the list again.
+3. On a network, choose an address or **System default**. On a device, **Inherit from network** uses the matching network's setting, or the system default if there is no matching network. Choose **System default** on the device to override a network binding for that family. Review the draft and select **Apply**.
+
+In YAML, the equivalent optional string fields are `direct_source_ipv4` and `direct_source_ipv6` on individual `networks` and `clients` entries:
+
+| Value | Network | Client |
+| --- | --- | --- |
+| Omitted or empty | Let the system select the source address. | Inherit from the matching network; if none matches, let the system select. |
+| `system` | Let the system select the source address. | Explicitly use system selection instead of inheriting the network's address. |
+| An IP address | Bind to that address. | Bind to that address instead of inheriting. |
+
+Use a locally assigned unicast IP of the corresponding family, without a prefix length or an interface zone. Loopback, link-local, and IPv4-mapped IPv6 addresses are not accepted. For example, `direct_source_ipv4: system` on a client resets only IPv4 and leaves any inherited IPv6 setting in place. Import YAML into the draft and choose **Apply**. Apply rejects an address that is not assigned to the router.
+
+The binding applies to intercepted application traffic routed **Direct** by a group, the Split default, or an explicitly allowed Direct fallback. With **Full tunnel → Direct** and a source binding, eligible traffic is intercepted so KeenProxy can open the bound connection. **Not included**, destination bypasses, and the engine's private-destination handling are unchanged. The binding does not affect tunnel or proxy exits or DNS resolver policy. The IPv6 field controls outbound binding; it does not add IPv6 LAN interception.
+
+A bound Direct exit changes [UDP session grouping for the shared TPROXY listener](network-flow.md#tproxy-udp-sessions), including for traffic that does not use the bound exit.
+
+With an explicit Direct source binding configured, changes to client address membership in routing rule sets through **Apply**, ARP discovery, or NDMS sync can restart the embedded routing engine. This updates client source policies together instead of reloading separate watched files. Configurations without explicit bindings still use watched-file reloads for these membership updates.
+
+If the router loses the address used for a binding, affected Direct connections fail rather than falling back to system source selection. When the same address is assigned to the router again, new flows can use the binding without another **Apply**. A bind does not configure the router's NAT or guarantee what address a remote site sees: router or upstream SNAT can still rewrite it.
+
+#### Recovering after a client address or NDMS change { #bound-client-membership-recovery }
+
+Before replacing the engine, KeenProxy quarantines LAN IPv4 addresses that no longer belong to their previous bound client policy or explicit **System default** override of a network binding. For example, an IP reassigned from a device set to **System default** to a device that inherits the same network's binding can be quarantined even though the previous device used no bound exit.
+
+The engine closes tracked TCP connections from quarantined addresses, refuses new TCP connections, and drops TPROXY UDP datagrams and replies at its admission checks, including for existing UDP sessions. Traffic already past the checks can still be in flight. Unrelated addresses are not quarantined.
+
+- If replacement fails **before** the old engine closes, the old engine can still serve unaffected traffic under the last applied interception rules, where those rules remain usable. The quarantined addresses cannot use the old policy through that engine.
+- If replacement fails **after** the old engine closes, there is no old engine to serve traffic. Existing interception rules may still be present, but redirected traffic can fail until the engine and rules recover.
+
+KeenProxy lifts the quarantine once recovery has put the current policy and interception rules in effect. This is a restriction at the engine listeners, not a network-wide firewall block or a DNS rule. Traffic from a newly learned IP outside the existing interception rules can still bypass KeenProxy until the update succeeds. When the device must keep a specific Direct source, reserve its LAN IP in DHCP and set `clients[].ip` to that address in YAML.
+
 ### Sync devices with NDMS policies
 
 On Keenetic routers with NDMS, open **Clients → NDMS profile sync**. Add a profile and choose **All rule groups** or **Selected rule groups** from **Whitelist**. Each group keeps its own connection and follows the order in Whitelist. Global block rules are configured separately and cannot be assigned to an individual profile. The mappings are part of the shared draft and take effect with **Apply**. KeenProxy reads NDMS but never changes router policies or device assignments.
@@ -356,7 +397,9 @@ Removing the last mapping in the panel also clears the subnet inheritance option
 
 Devices unknown to NDMS keep their network or device settings. An explicit device mode or connection overrides NDMS; a name or pinned address alone does not. Resetting the device override retains the name and pinned address and returns the device to its current NDMS or network settings.
 
-If NDMS becomes temporarily unreadable, the panel shows the retained policy list and the last accepted membership continues to apply to the existing mappings. Device addresses still come from local discovery or explicit pins. If no membership was accepted, including after a restart, devices keep their normal network and device settings until a successful NDMS read. The panel reports missing policies without deleting their mappings. NDMS participation does not turn off DNS interception and is not a kill switch.
+If NDMS becomes temporarily unreadable, the panel shows the retained policy list. Normally the last accepted membership continues to apply to the existing mappings. Device addresses still come from local discovery or explicit pins. If no membership was accepted, including after a restart, devices keep their normal network and device settings until a successful NDMS read. The panel reports missing policies without deleting their mappings. NDMS participation does not turn off DNS interception and is not a kill switch.
+
+If a usable NDMS read shows that a device has left its previous policy, KeenProxy can [quarantine the address](#bound-client-membership-recovery) even while retrying an earlier update. Once quarantine is in place, an unreadable poll does not reinstate the old client policy: KeenProxy retries with the last usable observation.
 
 Availability depends on the platform and read access to NDMS, not on a specific firmware version. On other platforms, the section is hidden unless saved mappings need to remain visible and removable. A working NDMS without policies is reported separately from an unreachable NDMS endpoint.
 

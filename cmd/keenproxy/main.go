@@ -320,7 +320,7 @@ func serveAPIWithLimit(ctx context.Context, cfg model.API, d api.Daemon, updates
 
 // printDryRun compiles the candidate without enabling interception or publishing files.
 func printDryRun(configPath, arpPath, ruleSetDir string, showSensitive bool) error {
-	out, err := dryRunOutput(configPath, arpPath, ruleSetDir, showSensitive, netfilter.ReadConfigTopology, daemon.DirectSourceAddresses)
+	out, err := dryRunOutput(configPath, arpPath, ruleSetDir, showSensitive, netfilter.ReadConfigTopology)
 	if err != nil {
 		return err
 	}
@@ -350,10 +350,10 @@ func writeDryRun(w io.Writer, out compile.Output, ruleSetDir string, showSensiti
 	}
 }
 
-// dryRunOutput resolves the same runtime inputs as the daemon. A protected
-// destination read failure aborts so dry-run never prints a plan that differs
-// from the one the daemon would install.
-func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, readTopology func(*model.Config) (netfilter.Topology, error), directSources func() ([]daemon.DirectSourceAddress, error)) (compile.Output, error) {
+// dryRunOutput validates saved configurations for the installer as well as the
+// CLI. Like startup, it preserves Direct bindings while a WAN address is absent.
+// Only Apply checks current assignment. Protected destinations remain required.
+func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, readTopology func(*model.Config) (netfilter.Topology, error)) (compile.Output, error) {
 	reject := func(err error, reason string) (compile.Output, error) {
 		if showSensitive {
 			return compile.Output{}, err
@@ -363,13 +363,6 @@ func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, re
 	cfg, err := configstore.Load(configPath)
 	if err != nil {
 		return reject(err, "load configuration: "+configstore.DiagnosticReason(err))
-	}
-	if err := daemon.ValidateDirectSources(cfg, directSources); err != nil {
-		reason := daemon.ErrDirectSourceInventory
-		if errors.Is(err, daemon.ErrDirectSourceUnavailable) {
-			reason = daemon.ErrDirectSourceUnavailable
-		}
-		return reject(err, reason.Error())
 	}
 	if err := daemon.ValidateDNSRouterVPN(cfg, nil); err != nil {
 		return reject(err, "validate outbound VPN interface for DNS failed")

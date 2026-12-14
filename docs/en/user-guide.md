@@ -368,6 +368,8 @@ In YAML, the equivalent optional string fields are `direct_source_ipv4` and `dir
 
 Use a locally assigned unicast IP of the corresponding family, without a prefix length or an interface zone. Loopback, link-local, and IPv4-mapped IPv6 addresses are not accepted. For example, `direct_source_ipv4: system` on a client resets only IPv4 and leaves any inherited IPv6 setting in place. Import YAML into the draft and choose **Apply**. Apply rejects an address that is not assigned to the router.
 
+The installer and updater use `-dry-run` to check the saved configuration. This check validates the address format but keeps the binding even if the WAN address is temporarily absent, just as the daemon does at startup.
+
 The binding applies to intercepted application traffic routed **Direct** by a group, the Split default, or an explicitly allowed Direct fallback. With **Full tunnel → Direct** and a source binding, eligible traffic is intercepted so KeenProxy can open the bound connection. **Not included**, destination bypasses, and the engine's private-destination handling are unchanged. The binding does not affect tunnel or proxy exits or DNS resolver policy. The IPv6 field controls outbound binding; it does not add IPv6 LAN interception.
 
 A bound Direct exit changes [UDP session grouping for the shared TPROXY listener](network-flow.md#tproxy-udp-sessions), including for traffic that does not use the bound exit.

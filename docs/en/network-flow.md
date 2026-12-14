@@ -39,6 +39,16 @@ With the [native nftables backend](getting-started.md#openwrt-firewall-backend),
 | `dns_guard_input` (encrypted DNS blocking enabled) | Filter input | `-5` |
 | `dns_guard_forward` (encrypted DNS blocking enabled) | Filter forward | `-6` |
 
+### TCP REDIRECT ports { #tcp-redirect-ports }
+
+In both interception modes, ordinary TCP REDIRECT uses the inclusive range from `intercept.tcp_port` (the base port) through `min(base + 31, 65535)`. The default is TCP `7901–7932`. KeenProxy must bind every TCP port in the range; if another service occupies any of them, the bind fails. UDP TPROXY is unchanged and still uses `intercept.udp_port` (UDP `7902` by default).
+
+Keep the TCP range clear of the listener ports configured in `dns.listen` and `api.listen`. Exclude TCP port `853` when `dns.block_encrypted` is enabled, and TCP port `53` when `openwrt_scope` is enabled.
+
+Before upgrading, check that the adjacent TCP ports required by the expanded range are free. If any required port is in use by another service, choose a different base (`intercept.tcp_port`) with no conflicts.
+
+On older kernels, concurrent connections from the same client IPv4 address and source port to different destinations compete for the same local REDIRECT ports. The range gives those connections more room than a single port, but capacity for that source address and port is still limited. New connections can fail if the kernel cannot find a free mapping for them.
+
 ## How firewall rules recover after a firmware change
 
 Router firmware may rebuild its firewall when port mappings, interfaces, or other network settings change. KeenProxy does not prevent that rebuild; it checks its own interception and attempts to repair it when necessary.

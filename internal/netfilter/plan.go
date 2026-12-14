@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
@@ -203,8 +204,12 @@ func (p Plan) Render() string {
 		writeSourceReturns(ChainTCP)
 		// Port 53 belongs to the DNS chain even if TCP's PREROUTING jump comes first.
 		w("-A %s -p tcp -m tcp --dport 53 -j RETURN", ChainTCP)
+		ports := strconv.Itoa(int(p.TCPPort))
+		if last := model.TCPRedirectLastPort(p.TCPPort); last != p.TCPPort {
+			ports += "-" + strconv.Itoa(int(last))
+		}
 		forEachSource(func(in, source string) {
-			w("-A %s -i %s -s %s -p tcp -j REDIRECT --to-ports %d", ChainTCP, in, source, p.TCPPort)
+			w("-A %s -i %s -s %s -p tcp -j REDIRECT --to-ports %s", ChainTCP, in, source, ports)
 		})
 	}
 	w("COMMIT")

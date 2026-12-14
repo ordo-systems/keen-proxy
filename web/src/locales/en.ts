@@ -580,6 +580,7 @@ const en: Messages = {
   subs: {
     intro: 'VPN provider feeds: servers download from a URL and refresh automatically. Choose a server by best ping or manually. Installed presets can use a specific server independently.',
     wholeFeed: 'Whole subscription',
+    pinUnavailable: 'Server unavailable',
     pinBlocked: 'Server unavailable · blocked',
     pinWarning: 'This preset blocks matching traffic. Choose another server or the whole subscription, then Apply.',
     add: 'Add subscription',

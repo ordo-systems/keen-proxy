@@ -12,7 +12,9 @@ const feed = computed(() => store.state.config?.subscriptions?.find(s => s.id ==
 const unavailable = computed(() => props.group.subscription_member && !pinnedMember(store.state.config, props.group))
 const options = computed(() => {
   const choices = [{ value: '', label: t('subs.wholeFeed') }]
-  if (unavailable.value && props.group.subscription_member) choices.push({ value: props.group.subscription_member, label: t('subs.pinBlocked') })
+  if (unavailable.value && props.group.subscription_member) {
+    choices.push({ value: props.group.subscription_member, label: t(props.group.disabled ? 'subs.pinUnavailable' : 'subs.pinBlocked') })
+  }
   if (!feed.value?.disabled) {
     for (const c of store.state.config?.connections ?? []) {
       if (c.subscription === props.group.target && !c.disabled) {
@@ -33,6 +35,6 @@ function select(id: string) {
   <div v-if="feed">
     <NSelect filterable size="small" :disabled="store.state.applying" :aria-label="t('subs.mode')"
       :value="group.subscription_member ?? ''" :options="options" @update:value="select" />
-    <small v-if="unavailable" role="alert">{{ t('subs.pinWarning') }}</small>
+    <small v-if="unavailable && !group.disabled" role="alert">{{ t('subs.pinWarning') }}</small>
   </div>
 </template>

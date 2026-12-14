@@ -1,4 +1,4 @@
-import type { Config, Connection, FailoverInfo, Group } from './types'
+import type { Config, Connection, FailoverInfo, Group, Subscription } from './types'
 import { connectionChain } from './connectionDraft.ts'
 import { groupPriority, isUdpPortGroup, pinnedMember } from './groups.ts'
 import { computed, isReactive, type ComputedRef } from 'vue'
@@ -245,9 +245,21 @@ export function activeExit(config: Config, target: string, observed?: string): s
   return observed && chain.includes(observed) ? observed : chain[0] ?? 'block'
 }
 
+// Demo status and simulated routes must agree on the whole feed's exit.
+export function simulatedSubscription(config: Config, feed: Subscription) {
+  const connections = config.connections ?? []
+  const members = connections.filter(c => c.subscription === feed.id && connectionAvailable(connections, c)).map(c => c.id)
+  const active = feed.disabled || feed.selection_required ? 'block'
+    : feed.mode === 'manual' ? (feed.selected && members.includes(feed.selected) ? feed.selected : 'block')
+      : members[0] ?? 'block'
+  return { active, members: active === 'block' ? ['block'] : members }
+}
+
 // The demo has no live selector; skip profiles whose typed carrier is off.
 export function simulatedExit(config: Config, target: string): string {
   if (target === 'direct' || target === 'block') return target
+  const feed = config.subscriptions?.find(s => s.id === target)
+  if (feed) return simulatedSubscription(config, feed).active
   const connections = config.connections ?? []
   return connectionChain(connections, target).find(member => member === 'direct' ||
     connections.some(connection => connection.id === member && connectionAvailable(connections, connection))) ?? 'block'

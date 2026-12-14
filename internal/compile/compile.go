@@ -747,6 +747,12 @@ func connectionOutbounds(c *model.Config, conns connOut, chains []FailoverChain,
 			blockAdded = true
 		}
 	}
+	for _, g := range ordinaryGroups(c) {
+		if g.SubscriptionMember != "" && c.GroupTarget(g) == model.TargetBlock {
+			addBlock()
+			break
+		}
+	}
 	for _, fc := range chains {
 		if fc.Chain[0] == model.TargetBlock {
 			addBlock()
@@ -934,6 +940,11 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 	sort.Strings(geo.countries)
 	sort.Strings(geo.categories)
 	routed = append(append(append(routed, dnsRouted...), nativeRouted...), countryRouted...)
+	// Resolve pins after classification: a missing member blocks only this
+	// route's sources, never the global blocking tier.
+	for i := range routed {
+		routed[i].target = c.GroupTarget(&c.Groups[routed[i].group])
+	}
 	return sets, append(block, countryBlock...), routed, geo
 }
 

@@ -578,7 +578,10 @@ const en: Messages = {
     disabledChoice: '{name} · disabled',
   },
   subs: {
-    intro: 'VPN provider feeds: servers download from a URL and refresh automatically. Routing rules target the whole subscription; the active server is chosen by best ping or manually.',
+    intro: 'VPN provider feeds: servers download from a URL and refresh automatically. Choose a server by best ping or manually. Installed presets can use a specific server independently.',
+    wholeFeed: 'Whole subscription',
+    pinBlocked: 'Server unavailable · blocked',
+    pinWarning: 'This preset blocks matching traffic. Choose another server or the whole subscription, then Apply.',
     add: 'Add subscription',
     empty: 'No subscriptions yet',
     name: 'Name',

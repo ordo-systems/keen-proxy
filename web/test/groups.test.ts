@@ -1,8 +1,21 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { groupKey, changeGroupTargets, groupDNSMode, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/groups.ts'
-import { ruleActive, ruleTotal, showGroupRuleCount } from '../src/activation.ts'
+import { ruleActive, ruleTotal, showGroupRuleCount, simulatedRoute } from '../src/activation.ts'
 import type { Group } from '../src/types.ts'
+
+test('a pinned preset never follows another feed and retargeting clears the pin', () => {
+  const group: Group = { name: 'Video', entries: ['example.test'], target: 'feed', subscription_member: 'node',
+    preset: { id: 'video', version: 'v1', base: [], auto_update: false } }
+  const member = { id: 'node', name: 'Server', subscription: 'feed', type: 'link' as const }
+  const config = { groups: [group], subscriptions: [{ id: 'feed' }], connections: [member] } as import('../src/types.ts').Config
+  assert.equal(simulatedRoute(config, 'example.test')?.outbound, 'node')
+  member.subscription = 'other'
+  assert.equal(simulatedRoute(config, 'example.test')?.outbound, 'block')
+  changeGroupTargets([group], new Set([groupKey(group)]), 'direct', ['direct'])
+  assert.equal(group.subscription_member, undefined)
+  assert.equal(simulatedRoute(config, 'example.test')?.outbound, 'direct')
+})
 
 test('switching a domain group to Block replaces DNS results and refresh with the Block explanation', () => {
   const group: Group = { name: 'Domains', target: 'direct', entries: ['example.test'] }

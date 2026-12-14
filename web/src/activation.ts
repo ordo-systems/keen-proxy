@@ -1,6 +1,6 @@
 import type { Config, Connection, FailoverInfo, Group } from './types'
 import { connectionChain } from './connectionDraft.ts'
-import { groupPriority, isUdpPortGroup } from './groups.ts'
+import { groupPriority, isUdpPortGroup, pinnedMember } from './groups.ts'
 import { computed, isReactive, type ComputedRef } from 'vue'
 
 export type CanonicalEntry = { type: 'domain_suffix' | 'ip_cidr' | 'invalid'; value: string }
@@ -304,8 +304,10 @@ export function simulatedRoute(
 ): { outbound: string; rule: string } | null {
   const groups = [...(config.groups ?? [])].sort((a, b) => groupPriority(a) - groupPriority(b))
   for (const group of groups) {
-    if (groupMatches(group, host, country, categories, address))
-      return { outbound: simulatedExit(config, group.target), rule: group.name }
+    if (groupMatches(group, host, country, categories, address)) {
+      const outbound = group.subscription_member ? pinnedMember(config, group)?.id ?? 'block' : simulatedExit(config, group.target)
+      return { outbound, rule: group.name }
+    }
   }
   return null
 }

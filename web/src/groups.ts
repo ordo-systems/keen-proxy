@@ -1,4 +1,15 @@
-import type { Group } from './types'
+import type { Config, Group } from './types'
+
+// Keep a stale pin visible, but never resolve it outside its original feed.
+export function pinnedMember(config: Config | null, group: Group) {
+  if (!group.subscription_member || !config?.subscriptions?.some(s => s.id === group.target && !s.disabled)) return
+  return config.connections?.find(c => c.subscription === group.target && c.id === group.subscription_member && !c.disabled)
+}
+
+export function setGroupTarget(group: Group, target: string) {
+  if (group.target !== target) delete group.subscription_member
+  group.target = target
+}
 
 // Session identity deliberately stays out of the persisted configuration.
 const keys = new WeakMap<Group, string>()
@@ -59,7 +70,7 @@ export function changeGroupTargets(
   if (changed.some(group => !groupAllowsTarget(group, target))) {
     throw new Error('Invalid target for selected groups')
   }
-  for (const group of changed) group.target = target
+  for (const group of changed) setGroupTarget(group, target)
 }
 
 // Match the compiler's tiers, including its length-based GeoIP check.

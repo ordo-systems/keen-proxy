@@ -251,6 +251,9 @@ function validate(config: Config) {
   }
   for (const group of config.groups ?? []) {
     if (!targets.has(group.target)) throw new Error('Unknown group target')
+    if (group.subscription_member && (!group.preset || !subIds.includes(group.target))) {
+      throw new Error('subscription_member requires a preset with a subscription target')
+    }
     if (group.fake_ip != null && typeof group.fake_ip !== 'boolean') throw new Error('fake_ip: expected a boolean')
     if (group.fake_ip) {
       const { problem } = inspectFakeIPGroup(group, config)
@@ -518,7 +521,8 @@ function preview(config: Config, id: string, target: string, index?: number) {
   }
   const group = retainPresetActivation(previous, {
     name: preset.name,
-    target,
+    target: previous?.target ?? target,
+    subscription_member: previous?.subscription_member,
     entries: [...entries.values()].sort(),
     preset: { id, version: 'demo', base: [...nextBase.values()].sort(), auto_update: managed?.auto_update ?? false },
   })

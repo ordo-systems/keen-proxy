@@ -69,6 +69,58 @@ func outboundByTag(t *testing.T, doc map[string]any, tag string) map[string]any 
 	return nil
 }
 
+func TestPresetSubscriptionMember(t *testing.T) {
+	for _, tc := range []struct {
+		name, member, want string
+		change             func(*model.Config)
+	}{
+		{"manual picks B but preset pins A", "feed-aaa", "feed-aaa", nil},
+		{"removed", "gone", "block", nil},
+		{"disabled", "feed-aaa", "block", func(c *model.Config) { c.Connections[0].Disabled = true }},
+		{"feed off", "feed-aaa", "block", func(c *model.Config) { c.Subscriptions[0].Disabled = true }},
+		{"wrong owner", "feed-aaa", "block", func(c *model.Config) { c.Connections[0].Subscription = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Replace(subscriptionYAML("manual"), "target: feed, entries", "target: feed, preset: {id: youtube, version: v1}, subscription_member: "+tc.member+", entries", 1)
+			cfg, err := model.Parse([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != nil {
+				tc.change(cfg)
+			}
+			out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(out.SingBox, &doc); err != nil {
+				t.Fatal(err)
+			}
+			outboundByTag(t, doc, tc.want)
+			hits := 0
+			full := false
+			for _, rule := range doc["route"].(map[string]any)["rules"].([]any) {
+				r := rule.(map[string]any)
+				if r["outbound"] == "subscription-feed" {
+					full = true
+				}
+				rawRule, _ := json.Marshal(r)
+				if !strings.Contains(string(rawRule), `"group-0"`) && !strings.Contains(string(rawRule), `"dns-`) {
+					continue
+				}
+				if r["outbound"] != tc.want || (r["source_ip_cidr"] == nil && r["type"] != "logical") {
+					t.Fatalf("want scoped route via %s: %v", tc.want, r)
+				}
+				hits++
+			}
+			if hits != 4 || !full {
+				t.Fatalf("expected client and network split routes (including DNS fallback) via %s and a separate full selector: %v", tc.want, doc["route"])
+			}
+		})
+	}
+}
+
 func TestSubscriptionSelectorAuto(t *testing.T) {
 	out, doc := compileSubscription(t, "auto")
 	sel := outboundByTag(t, doc, "subscription-feed")

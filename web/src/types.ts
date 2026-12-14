@@ -109,6 +109,7 @@ export interface Group {
  preset?: { id:string; version:string; base:string[]; auto_update:boolean }
   name: string
   target: string
+  subscription_member?: string
   ndms_profiles?: string[]
   entries: string[]
   fake_ip?: boolean

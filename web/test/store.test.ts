@@ -31,6 +31,18 @@ function config(): Config {
   }
 }
 
+test('restoring the saved preset server clears the dirty draft', async () => {
+  const { setPresetServer } = await import('../src/groups.ts')
+  store.state.config!.groups = [{ name: 'Video', target: 'feed', subscription_member: 'a', entries: ['example.test'],
+    preset: { id: 'video', version: 'v1', base: [], auto_update: false } }]
+  store.state.saved = JSON.stringify(store.state.config)
+  const group = store.state.config!.groups[0]!
+  setPresetServer(group, '')
+  assert.equal(store.dirty.value, true)
+  setPresetServer(group, 'a')
+  assert.equal(store.dirty.value, false)
+})
+
 function scopedConfig(): Config {
   const c = config()
   c.intercept.mode = 'tproxy'

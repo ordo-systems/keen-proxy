@@ -349,7 +349,7 @@ In [issue #39](https://github.com/ordo-systems/keen-proxy/issues/39), the target
 | File | What it contains |
 | --- | --- |
 | `README.txt` | Archive format and a summary of the privacy rules |
-| `config.json` | A sanitized summary of applied settings, including routing, connections, and DNS policies |
+| `config.json` | A sanitized summary of applied settings, including routing, connections, and DNS policies. A preset pinned to a subscription server has `pinned: true`. `pin_blocked` is true only when the rule is enabled and the server is missing from that feed or the server or feed is disabled. This flag does not measure connectivity. The member ID is omitted. |
 | `status.json` | Runtime state at export time, including build identity, interception, connection health, and active fallbacks |
 | `journals/routes.jsonl`, `journals/audit.jsonl`, `journals/system.jsonl` | All readable records still retained by KeenProxy, with one event per line |
 

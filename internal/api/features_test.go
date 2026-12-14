@@ -41,6 +41,26 @@ func TestCatalogAndPresetPreview(t *testing.T) {
 	}
 }
 
+func TestPresetPreviewPreservesMissingMember(t *testing.T) {
+	s, d := newServer()
+	cfg := d.cfg.Clone()
+	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/list", Mode: model.SubscriptionAuto}}
+	cfg.Groups = []model.Group{{Name: "Steam", Target: "feed", SubscriptionMember: "gone", Preset: &model.Preset{ID: "steam", Version: "old"}}}
+	raw, err := json.Marshal(map[string]any{"config": cfg, "id": "steam", "target": "direct", "index": 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := do(t, s.Handler(), "POST", "/api/presets/preview", string(raw), "secret", lan)
+	var got struct{ Config model.Config }
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &got) != nil || len(got.Config.Groups) != 1 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	g := got.Config.Groups[0]
+	if g.Target != "feed" || g.SubscriptionMember != "gone" || d.applied != nil {
+		t.Fatal("preview lost the pin or applied the draft")
+	}
+}
+
 func TestPresetPreviewIncludesCatalogPrefixes(t *testing.T) {
 	original := catalog.Presets
 	t.Cleanup(func() { catalog.Presets = original })

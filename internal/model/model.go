@@ -470,11 +470,13 @@ func (c *Config) NDMSProfileParticipates(p NDMSProfile) bool {
 // selectors, to one target. Countries come from country databases and
 // Categories from category databases; Except negates their union.
 type Group struct {
-	Disabled bool     `yaml:"disabled,omitempty" json:"disabled,omitempty"`
-	Preset   *Preset  `yaml:"preset,omitempty" json:"preset,omitempty"`
-	Name     string   `yaml:"name" json:"name"`
-	Target   string   `yaml:"target" json:"target"` // connection ID, direct, or block
-	Entries  []string `yaml:"entries,omitempty" json:"entries"`
+	Disabled bool    `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	Preset   *Preset `yaml:"preset,omitempty" json:"preset,omitempty"`
+	Name     string  `yaml:"name" json:"name"`
+	Target   string  `yaml:"target" json:"target"` // connection or subscription ID, direct, or block
+	// SubscriptionMember pins this preset to an exact member of Target across refreshes.
+	SubscriptionMember string   `yaml:"subscription_member,omitempty" json:"subscription_member,omitempty"`
+	Entries            []string `yaml:"entries,omitempty" json:"entries"`
 	// FakeIP opts active plain domains into exact DNS question name synthesis.
 	FakeIP     bool     `yaml:"fake_ip,omitempty" json:"fake_ip,omitempty"`
 	UDPPorts   []string `yaml:"udp_ports,omitempty" json:"udp_ports,omitempty"`   // Exclusive destination-port selector.
@@ -835,6 +837,9 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	for i, g := range c.Groups {
 		where := fmt.Sprintf("groups[%d] %q", i, g.Name)
 		target(where, g.Target, false)
+		if g.SubscriptionMember != "" && (g.Preset == nil || !c.subscriptionTarget(g.Target)) {
+			add("%s: subscription_member requires a preset with a subscription target", where)
+		}
 		for j, id := range g.NDMSProfiles {
 			if !profiles[id] {
 				add("%s ndms_profiles[%d]: unknown policy ID", where, j)

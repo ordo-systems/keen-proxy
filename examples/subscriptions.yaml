@@ -2,7 +2,9 @@
 # A subscription accepts plain or base64 link lists, sing-box JSON outbounds,
 # and plain or base64 Clash/Mihomo YAML with a root proxies list. It creates
 # member connections; groups, networks, clients, and DNS use the subscription
-# ID as a target. The daemon picks the active server at runtime.
+# ID as a target. The daemon picks the active server at runtime unless an
+# installed preset group also sets subscription_member to a member ID.
+# A missing or disabled pin blocks that group's matches; omit it to unpin.
 subscriptions:
   - id: provider
     name: My VPN provider

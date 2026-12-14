@@ -225,6 +225,19 @@ test('listener ports stay distinct and outside ordinary listeners', () => {
   assert.ok(!issuesWith((config) => { config.openwrt_scope!.tcp_port = 18083 }).includes('openwrtScope.issues.tcpPort'))
 })
 
+test('OpenWrt scope excludes DNS port 53 from the ordinary TCP redirect range', () => {
+  const config = base()
+  for (const port of [22, 40, 53]) {
+    config.intercept.tcp_port = port
+    assert.deepEqual(openWrtScopeIssues(config), ['openwrtScope.issues.redirectRange53'])
+    assert.deepEqual(openWrtScopeIssues({ ...config, openwrt_scope: undefined }), [])
+  }
+  for (const port of [21, 54]) {
+    config.intercept.tcp_port = port
+    assert.deepEqual(openWrtScopeIssues(config), [])
+  }
+})
+
 test('scoped TCP ports reserve the configured TCP redirect range', () => {
   const defaultRange = base()
   defaultRange.intercept.tcp_port = 0

@@ -349,27 +349,42 @@ func selectorNow(t *testing.T, d *Daemon, tag string) string {
 }
 
 func TestManualBackupsRefresh(t *testing.T) {
+	const linkC = "trojan://pw@c.example:443#C"
+	const rotated = "trojan://new@b.example:443#B"
 	cfg := stageConfig()
 	cfg.Subscriptions[0].Mode = model.SubscriptionManual
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
-	s := &cfg.Subscriptions[0]
-	for _, cn := range cfg.Connections {
-		if cn.Link == linkB {
-			s.ManualBackups = []string{cn.ID}
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkC, linkB))
+	members := membersByLink(t, cfg)
+	primary, first, second := members[linkA].ID, members[linkB].ID, members[linkC].ID
+	cfg.Subscriptions[0].ManualBackups = []string{first, second}
+	check := func(next *model.Config, want ...string) {
+		t.Helper()
+		sub := next.Subscriptions[0]
+		if sub.Selected != primary || sub.SelectionRequired || !reflect.DeepEqual(sub.ManualBackups, want) {
+			t.Fatalf("primary = %q, selection required = %t, backups = %v; want primary %q and backups %v",
+				sub.Selected, sub.SelectionRequired, sub.ManualBackups, primary, want)
+		}
+		if err := next.Validate(); err != nil {
+			t.Fatal(err)
 		}
 	}
-	rotated := "trojan://new@b.example:443#B"
-	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, rotated, linkA))
-	backups := next.Subscriptions[0].ManualBackups
-	if len(backups) != 1 || backups[0] == s.ManualBackups[0] {
-		t.Fatalf("backup did not follow credential rotation: %v", backups)
+	shuffled, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, linkC, linkB, linkA))
+	if changed {
+		t.Error("provider reshuffle changed config")
 	}
-	if err := next.Validate(); err != nil {
-		t.Fatal(err)
+	check(shuffled, first, second)
+
+	next, changed := stageRefreshedConfig(shuffled, "feed", parseServers(t, linkC, linkA, rotated))
+	replacement := membersByLink(t, next)[rotated].ID
+	if !changed || replacement == "" || replacement == first {
+		t.Fatalf("rotated profile did not get a new ID: %q, previous %q", replacement, first)
 	}
-	if _, changed := stageRefreshedConfig(next, "feed", parseServers(t, linkA, rotated)); changed {
-		t.Fatal("provider reshuffle changed order")
-	}
+	check(next, replacement, second)
+
+	ambiguous, _ := stageRefreshedConfig(next, "feed", parseServers(t, linkC, linkA,
+		"trojan://two@b.example:443#B2", "trojan://three@b.example:443#B3"))
+	check(ambiguous, second)
+
 	for _, remaining := range []string{linkA, rotated} {
 		dropped, _ := stageRefreshedConfig(next, "feed", parseServers(t, remaining))
 		sub := dropped.Subscriptions[0]
@@ -382,7 +397,7 @@ func TestManualBackupsRefresh(t *testing.T) {
 	if !dnsRouteMatches(next, draft) {
 		t.Fatal("identical DNS route rejected")
 	}
-	draft.Subscriptions[0].ManualBackups = nil
+	draft.Subscriptions[0].ManualBackups = []string{second, replacement}
 	if dnsRouteMatches(next, draft) {
 		t.Fatal("DNS route comparison ignored changed manual order")
 	}
@@ -475,18 +490,44 @@ func TestManualBackupApply(t *testing.T) {
 }
 
 func TestManualBackupOrder(t *testing.T) {
-	d := New(Options{RuleSetDir: t.TempDir()})
-	defer d.eng.Close()
-	cfg, _ := stageRefreshedConfig(stageConfig(), "feed", parseServers(t, linkA, linkB,
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := quietConfig(t)
+	cfg.Subscriptions = stageConfig().Subscriptions
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB,
 		"trojan://pw@c.example:443#C", "trojan://pw@d.example:443#D"))
 	m := cfg.SubscriptionMembers("feed")
 	s := &cfg.Subscriptions[0]
 	s.Mode, s.Selected = model.SubscriptionManual, m[0]
-	d.cfg = cfg
-	applySubscriptionOutbounds(t, d)
-	s.ManualBackups = []string{m[3], m[2]}
-	if applySubscriptionOutbounds(t, d) {
-		t.Fatal("adding backups restarted the engine")
+	const tag = compile.SubscriptionTagPrefix + "feed"
+	if !t.Run("save", func(t *testing.T) {
+		d := newMemoryDaemon(t, path, &gateRunner{})
+		t.Cleanup(d.shutdown)
+		if err := d.Apply(t.Context(), cfg); err != nil {
+			t.Fatal(err)
+		}
+		_, core, ok := d.eng.Outbound(tag)
+		if !ok {
+			t.Fatal("selector is not running")
+		}
+		draft := d.Config()
+		draft.Subscriptions[0].ManualBackups = []string{m[3], m[2]}
+		if err := d.Apply(t.Context(), draft); err != nil {
+			t.Fatal(err)
+		}
+		if core.Err() != nil {
+			t.Fatal("adding backups restarted the engine")
+		}
+	}) {
+		return
+	}
+
+	d := newMemoryDaemon(t, path, &gateRunner{})
+	t.Cleanup(d.shutdown)
+	if blocked, err := d.startLocked(t.Context(), d.applyLocked); err != nil || blocked != nil {
+		t.Fatalf("reload saved configuration: blocked=%t, err=%v", blocked != nil, err)
+	}
+	if got, want := d.Config().Subscriptions[0].ManualBackups, []string{m[3], m[2]}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("reloaded backups = %v, want %v", got, want)
 	}
 	now := time.Now()
 	down := time.Duration(cfg.Failover.DownAfter) * time.Second
@@ -498,8 +539,9 @@ func TestManualBackupOrder(t *testing.T) {
 	check := func(at time.Time, want string) {
 		t.Helper()
 		d.switchSubscriptionsLocked(at)
-		if got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed"); got != want || d.active["feed"] != want {
-			t.Fatalf("selector %q, status %q, want %q", got, d.active["feed"], want)
+		active := d.Status(t.Context()).Subscriptions["feed"].Active
+		if got := selectorNow(t, d, tag); got != want || active != want {
+			t.Fatalf("selector %q, status %q, want %q", got, active, want)
 		}
 	}
 	check(now, m[0])
@@ -510,17 +552,26 @@ func TestManualBackupOrder(t *testing.T) {
 	d.reselectLocked()
 	check(now.Add(2*down), m[2])
 	check(now.Add(2*down+up), m[0])
-	for i := range cfg.Connections {
-		if cfg.Connections[i].ID == m[3] {
-			cfg.Connections[i].Disabled = true
+	disable := func(id string) {
+		t.Helper()
+		draft := d.Config()
+		for i := range draft.Connections {
+			if draft.Connections[i].ID == id {
+				draft.Connections[i].Disabled = true
+			}
+		}
+		if err := d.Apply(t.Context(), draft); err != nil {
+			t.Fatal(err)
 		}
 	}
-	applySubscriptionOutbounds(t, d)
-	if !reflect.DeepEqual(d.subChains[0].ManualOrder, []string{m[0], m[2]}) {
-		t.Fatal("disabled backup retained in the failover order")
-	}
+	disable(m[3])
+	// Even a successful probe result must not make a disabled backup eligible.
+	d.health[m[3]] = &health{}
+	d.health[m[3]].record(true, time.Millisecond, "", now.Add(2*down+up))
 	d.health[m[0]].record(false, 0, "", now.Add(2*down+up))
 	check(now.Add(3*down+up), m[2])
+	disable(m[0])
+	check(now.Add(3*down+up), model.TargetBlock)
 }
 
 func TestManualSelectionSwitchesBackToFirstMember(t *testing.T) {

@@ -40,6 +40,8 @@ func TestSubscriptionValid(t *testing.T) {
 
 func TestSubscriptionManualBackups(t *testing.T) {
 	c := subscriptionConfig()
+	c.Subscriptions = append(c.Subscriptions, Subscription{ID: "other", URL: "https://other.example/sub", Mode: SubscriptionAuto})
+	c.Connections = append(c.Connections, Connection{ID: "other-bbb", Name: "C", Type: ConnLink, Link: "trojan://pw@c.example:443#C", Subscription: "other"})
 	s := &c.Subscriptions[0]
 	s.ManualBackups = []string{"feed-bbb"}
 	if err := c.Validate(); err == nil {
@@ -52,7 +54,7 @@ func TestSubscriptionManualBackups(t *testing.T) {
 	if got := c.Clone().Subscriptions[0].ManualBackups; len(got) != 1 || got[0] != "feed-bbb" {
 		t.Fatalf("lost backups in YAML: %v", got)
 	}
-	for _, invalid := range []string{"feed-aaa", "feed-bbb", "direct", "missing"} {
+	for _, invalid := range []string{"feed-aaa", "feed-bbb", "direct", "missing", "other-bbb"} {
 		s.ManualBackups = []string{"feed-bbb", invalid}
 		if err := c.Validate(); err == nil {
 			t.Errorf("accepted backup %q", invalid)
@@ -162,6 +164,11 @@ func TestSubscriptionLostPinValidation(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("a blocked manual feed must remain editable: %v", err)
 	}
+	sub.ManualBackups = []string{"feed-bbb"}
+	if err := c.Validate(); err == nil {
+		t.Fatal("selection_required without a primary cannot retain backups")
+	}
+	sub.ManualBackups = nil
 	sub.Selected = "feed-aaa"
 	if err := c.Validate(); err == nil {
 		t.Fatal("selection_required cannot coexist with a selected member")

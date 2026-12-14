@@ -540,7 +540,9 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.log.Info("sing-box core restarted with new configuration")
 	} else if !restarted {
 		// A manual pick may change even when the compiled bytes do not.
-		d.reselectLocked()
+		if err := d.reselectLocked(); err != nil {
+			return atConfigStage(err, engineApplyStage)
+		}
 		d.publishRouteMetadataLocked()
 	}
 	d.dependenciesPending = false

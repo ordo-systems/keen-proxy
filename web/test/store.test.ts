@@ -162,6 +162,48 @@ test('a bundled preset preview preserves the original identity of a renamed grou
   assert.equal(store.review.value.find(s => s.section === 'groups')?.changed, 0)
 })
 
+test('review distinguishes unnamed and ambiguous route references across both snapshots', () => {
+  for (const name of ['', '   ', 'Office']) {
+    const c = scopedConfig()
+    c.connections!.push({ id: 'east', name, type: 'link' })
+    c.groups![0]!.target = 'east'
+    c.connections![0]!.fallback = 'east'
+    c.dns.connection = 'east'
+    store.setDraft(c)
+    store.state.saved = JSON.stringify(c)
+    const draft = store.state.config!
+    // Neither side alone contains duplicate names.
+    draft.connections!.pop()
+    draft.subscriptions = [{ id: 'west', name: name.trim(), mode: 'auto', url: 'https://SECRET-feed', auto_update: false }]
+    draft.groups![0]!.target = 'west'
+    draft.connections![0]!.fallback = 'west'
+    draft.dns.connection = 'west'
+    const snapshot = JSON.stringify(draft)
+    for (const section of ['groups', 'connections', 'dns']) {
+      const details = store.review.value.find(s => s.section === section)!.rows[0]!.details
+      assert.match(details.join(), /east → west/)
+    }
+    assert.equal(JSON.stringify(draft), snapshot)
+    assert.doesNotMatch(JSON.stringify(store.review.value), /SECRET/)
+  }
+})
+
+test('review disambiguates names shared within a draft but never displays unsafe fallback IDs', () => {
+  const c = scopedConfig()
+  c.connections!.push({ id: 'east', name: 'Office', type: 'link' }, { id: 'west', name: ' Office ', type: 'link' })
+  c.groups![0]!.target = 'east'
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  draft.groups![0]!.target = 'west'
+  assert.match(JSON.stringify(store.review.value), /east → west/)
+  draft.connections![2]!.id = 'PresharedKey = SECRET-id'
+  draft.connections![2]!.name = ''
+  draft.groups![0]!.target = draft.connections![2]!.id
+  draft.dns.connection = 'ss://SECRET-unknown'
+  assert.doesNotMatch(JSON.stringify(store.review.value), /SECRET/)
+})
+
 test('review conceals secret assignments in imported names, route labels and short lists', () => {
   const c = scopedConfig()
   const profiles = importConnections(JSON.stringify({ type: 'socks', tag: 'PresharedKey = SYNTHETIC' }), 'profile.json')

@@ -45,16 +45,44 @@ function label(value: unknown): string {
   return value
 }
 
-function display(config: Config, field: string, value: unknown): string {
+// An old connection and its replacement subscription can share a name even
+// when each snapshot alone has unique names. Compare the labels users see.
+function routeLabels(saved: Config, draft: Config) {
+  const owners = new Map<string, string | null>()
+  function reserve(name: string, id: string) {
+    owners.set(name, owners.has(name) && owners.get(name) !== id ? null : id)
+  }
+  function snapshot(config: Config) {
+    const names = new Map([['direct', t('target.direct')], ['block', t('target.block')]])
+    for (const { id, name } of [...(config.connections ?? []), ...(config.subscriptions ?? [])]) {
+      const text = label(name).trim().replace(/\s+/g, ' ')
+      names.set(id, !text || text === '…' ? label(id) : text)
+    }
+    for (const [id, name] of names) {
+      reserve(name, id)
+      // Disambiguating another name must not create a new collision.
+      reserve(label(id), id)
+    }
+    return names
+  }
+  const before = snapshot(saved)
+  const after = snapshot(draft)
+  for (const names of [before, after]) {
+    for (const [id, name] of names) {
+      if (owners.get(name) === null) names.set(id, label(id))
+    }
+  }
+  return { before, after }
+}
+
+function display(routes: Map<string, string>, field: string, value: unknown): string {
   if (value == null || value === '') return '—'
   if (typeof value === 'boolean') return t(value ? 'review.on' : 'review.off')
   if (typeof value === 'number') return String(value)
   if (Array.isArray(value)) return value.length > 4 ? t('review.items', { n: value.length }) : value.map(label).join(', ') || '—'
   if (field === 'mode' && (value === 'split' || value === 'full' || value === 'off')) return t(`mode.${value}`)
-  if (['target', 'connection', 'fallback', 'detour', 'subscription', 'selected', 'download_via'].includes(field)) {
-    if (value === 'direct' || value === 'block') return t(`target.${value}`)
-    const target = config.connections?.find(c => c.id === value) ?? config.subscriptions?.find(s => s.id === value)
-    if (target) return label(target.name)
+  if (typeof value === 'string' && ['target', 'connection', 'fallback', 'detour', 'subscription', 'selected', 'download_via'].includes(field)) {
+    return routes.get(value) ?? label(value)
   }
   return label(value)
 }
@@ -92,6 +120,7 @@ function index(items: object[], key?: string) {
 export function draftReview(saved: Config | null, draft: Config | null, originalName: (group: Group) => string): ReviewSection[] {
   if (!saved || !draft) return []
   const sections: ReviewSection[] = []
+  const routes = routeLabels(saved, draft)
 
   function compare(section: Section, before: object[], after: object[], key?: string) {
     const old = index(before, key)
@@ -113,8 +142,8 @@ export function draftReview(saved: Config | null, draft: Config | null, original
           hidden = true
           continue
         }
-        const left = display(saved!, field, from)
-        const right = display(draft!, field, to)
+        const left = display(routes.before, field, from)
+        const right = display(routes.after, field, to)
         const text = left === right ? `${right} (${t('review.changed')})` : `${left} → ${right}`
         details.push(`${t(`review.fields.${field}`)}: ${text}`)
       }
@@ -122,6 +151,9 @@ export function draftReview(saved: Config | null, draft: Config | null, original
       if (!details.length && change === 'changed') continue
       const item = b ?? a!
       let name = key ? label(Reflect.get(item, 'name') || Reflect.get(item, key)) : ''
+      if (section === 'connections' || section === 'subscriptions') {
+        name = (b ? routes.after : routes.before).get(Reflect.get(item, 'id')) ?? name
+      }
       if ((key === 'mac' || key === 'cidr') && Reflect.get(item, 'name') && Reflect.get(item, key)) {
         name += ` (${label(Reflect.get(item, key))})`
       }

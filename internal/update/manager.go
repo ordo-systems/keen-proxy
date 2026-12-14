@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -206,9 +207,18 @@ func (m *Manager) Check(ctx context.Context, manual bool) {
 	latest, err := fetchLatest(ctx, m.client, current.Variant, m.arch, m.platform)
 	m.latest, m.variant, m.checked, m.checkFailed = latest, current.Variant, time.Now(), err != nil
 	if err != nil {
-		m.log.Debug("release check failed", "err", err)
+		m.log.Debug("release check failed", "err", releaseDiagnostic(err))
 	}
 	m.confirmRollback(ctx, current)
+}
+
+// Client errors can embed a signed Location header even when redirects are disabled.
+func releaseDiagnostic(err error) string {
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		return "release request failed"
+	}
+	return err.Error()
 }
 
 func (m *Manager) confirmRollback(ctx context.Context, current installState) {
@@ -219,7 +229,7 @@ func (m *Manager) confirmRollback(ctx context.Context, current installState) {
 	}
 	tag, err := fetchTagged(ctx, m.client, previous.tag, previous.variant, m.arch, m.platform)
 	if err != nil {
-		m.log.Debug("previous release is not a native rollback target", "err", err)
+		m.log.Debug("previous release is not a native rollback target", "err", releaseDiagnostic(err))
 		return
 	}
 	if tag == previous.tag {

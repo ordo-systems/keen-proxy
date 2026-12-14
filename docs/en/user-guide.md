@@ -588,6 +588,10 @@ In **Settings → System**, choose **Log level for journal files** and click **A
 
 Choose `error` or `silent` to avoid writing every connection to flash. Existing files stay in place. Recent events remain in bounded memory, visible in **Logs** and exports. Events kept only in memory are lost on restart. The setting does not control standard error, the router's own logs or configuration saves.
 
+The new level also applies to the audit event for the change itself. At `silent` that event stays in memory. If Apply succeeds but saving the configuration fails, the new level is already active. Until the save retry succeeds, a restart can restore the old level.
+
+After a write failure, KeenProxy pauses writes to that journal for one minute. Changing the level does not cancel the pause. The next eligible event after the pause triggers a retry. KeenProxy does not copy the backlog from memory to disk.
+
 The default directory is `/opt/var/lib/keenproxy/journal/` on Entware and `/var/lib/keenproxy/journal/` on native OpenWrt. Each file keeps one rotated backup: `routes.jsonl` (4 MiB per file), `audit.jsonl` (1 MiB) and `system.jsonl` (2 MiB).
 
 ### Soft memory limit

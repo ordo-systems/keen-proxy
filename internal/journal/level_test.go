@@ -1,13 +1,54 @@
 package journal
 
 import (
+	"encoding/json"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
+
+func TestLogLevelOutageAndRotation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "system.jsonl")
+	synctest.Test(t, func(t *testing.T) {
+		j := New(Options{File: path, MaxBytes: 180, Dedup: true})
+		defer j.Close()
+		set := Set{System: j}
+		if err := os.Mkdir(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+		j.Add(Entry{Level: "ERROR", Message: "failed write"})
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		set.SetLogLevel("silent")
+		j.Add(Entry{Level: "ERROR", Message: "silent"})
+		set.SetLogLevel("error")
+		time.Sleep(59 * time.Second)
+		j.Add(Entry{Level: "ERROR", Message: "during backoff"})
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("level switch bypassed backoff: %v", err)
+		}
+		time.Sleep(time.Second)
+		j.Add(Entry{Level: "INFO", Message: "filtered"})
+		first := j.Add(Entry{Level: "ERROR", Message: strings.Repeat("a", 60)})
+		if _, err := os.Stat(path + ".1"); !os.IsNotExist(err) {
+			t.Fatalf("unexpected rotation before second eligible event: %v", err)
+		}
+		second := j.Add(Entry{Level: "ERROR", Message: strings.Repeat("b", 60)})
+		for file, want := range map[string]Entry{path + ".1": first, path: second} {
+			raw, err := os.ReadFile(file)
+			var got Entry
+			if err != nil || json.Unmarshal(raw, &got) != nil || got.ID != want.ID || got.Message != want.Message {
+				t.Fatalf("unexpected JSONL in %s: %s (%v)", file, raw, err)
+			}
+		}
+	})
+}
 
 func TestLogLevelFiles(t *testing.T) {
 	for _, tc := range []struct {

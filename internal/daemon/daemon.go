@@ -86,8 +86,9 @@ type Daemon struct {
 	moduleDiagnostics func(context.Context) netfilter.KernelModules
 	moduleAutoload    func(context.Context, string) (bool, error)
 
-	readTopology func(*model.Config) (netfilter.Topology, error)
-	readNDMS     func(context.Context) (ndmsSnapshot, string)
+	readTopology      func(*model.Config) (netfilter.Topology, error)
+	readNDMS          func(context.Context) (ndmsSnapshot, string)
+	readDirectSources func() ([]DirectSourceAddress, error)
 	// startupTopology is the single snapshot consumed by the first activation.
 	startupTopology *netfilter.Topology
 	// Set only around startup activation while mu is held, even if Apply ran first.
@@ -149,6 +150,9 @@ type Daemon struct {
 	// dependenciesPending marks rule-set files or engine state that may be
 	// partially updated. Jumps stay detached until a full republish succeeds.
 	dependenciesPending bool
+	// Quarantine survives firewall reloads and core swaps until a fresh plan commits.
+	boundClientFencePending bool
+	boundClientNDMS         ndmsSnapshot // last usable NDMS observation during quarantine
 	// topology is the accepted runtime snapshot used by later recompiles.
 	topology          netfilter.Topology
 	scopeBoundIfIndex int // device bound by the scoped TCP inlet, including when guarded
@@ -179,8 +183,11 @@ type Daemon struct {
 	// serverHosts maps connection IDs to server hosts from the latest compilation.
 	serverHosts map[string]string
 	journals    journal.Set
-	// live publishes the current configuration to route logging without d.mu.
+	// live publishes the accepted configuration for lock-free runtime reads.
 	live atomic.Pointer[model.Config]
+	// Route metadata is staged under mu, then activated at core admission.
+	stagedRouteMetadata *routeMetadata
+	activeRouteMetadata atomic.Pointer[routeMetadata]
 	// coreRestarted records whether the latest applyLocked restarted the engine.
 	coreRestarted bool
 	// memoryBaseline is the process limit captured before configuration is applied.
@@ -193,6 +200,7 @@ type Daemon struct {
 	// compilation (see failover.go).
 	chains                []compile.FailoverChain
 	active                map[string]string
+	failoverErrors        map[string]error // failed rollbacks awaiting selector reconciliation
 	health                map[string]*health
 	allDown               map[string]bool
 	probeAddr             probeAddress // last protected answer for the current host and policy
@@ -250,6 +258,7 @@ func New(opt Options) *Daemon {
 	d.moduleAutoload = opt.Firewall.AutoloadKernelModule
 	d.readTopology = netfilter.ReadConfigTopology
 	d.readNDMS = newNDMSReader()
+	d.readDirectSources = DirectSourceAddresses
 	d.memoryBaseline = baseline
 	d.memoryDefault = memoryDefault
 	d.memoryActive = baseline

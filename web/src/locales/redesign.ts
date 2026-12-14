@@ -26,6 +26,7 @@ export const redesignRu = {
   main: 'Основное',
   backup: 'Резерв',
   activeExit: 'Фактический выход',
+  unconfirmedExit: 'Не удалось подтвердить, по какому маршруту идёт трафик.',
   noDirect: 'Прямой выход не выбран',
   allDown:
     'При отказе всей цепочки остаётся текущий выход. Автоматического перехода напрямую нет.',
@@ -189,6 +190,7 @@ export const redesignEn: Record<keyof typeof redesignRu, string> = {
   main: 'Primary',
   backup: 'Backup',
   activeExit: 'Active exit',
+  unconfirmedExit: 'Could not confirm which route traffic is using.',
   noDirect: 'Direct exit is not selected',
   allDown:
     'If the whole chain fails, the current exit remains selected. No automatic direct fallback.',

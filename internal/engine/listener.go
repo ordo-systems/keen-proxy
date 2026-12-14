@@ -24,6 +24,7 @@ type gatedListener struct {
 	options listener.Options
 	barrier *admissionBarrier
 	packet  func(*listener.Listener, []byte, []byte, M.Socksaddr)
+	fence   *sourceFence
 	tcp     *listener.Listener
 	accept  tcpAcceptLoop
 	udp     *listener.Listener
@@ -259,8 +260,13 @@ func (l *gatedListener) routeTCP(conn net.Conn, a *admission) {
 		Source:            M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap(),
 		OriginDestination: M.SocksaddrFromNet(conn.LocalAddr()).Unwrap(),
 	}
+	onClose, allowed := l.fence.tcp(metadata.Source.Addr, conn, a.closed)
+	if !allowed {
+		N.CloseOnHandshakeFailure(conn, onClose, errQuarantinedSource)
+		return
+	}
 	l.options.Logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
-	l.options.ConnectionHandler.NewConnection(ctx, conn, metadata, a.closed)
+	l.options.ConnectionHandler.NewConnection(ctx, conn, metadata, onClose)
 }
 
 func (l *gatedListener) loopUDP(socket *listener.Listener, done chan<- struct{}) {

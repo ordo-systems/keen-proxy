@@ -36,6 +36,10 @@ Run `CGO_ENABLED=0 make coverage` to generate `coverage.out` with the same Go ve
 
 The separate **Go coverage** workflow uploads the report to [Codecov](https://app.codecov.io/gh/ordo-systems/keen-proxy) using GitHub OIDC on pushes to `main` and manual runs on `main`. Enable the repository in Codecov before the first upload; no upload secret is required. The README badge tracks `main`. Coverage has no merge threshold and is not a release gate.
 
+## Direct source address discovery
+
+`GET /api/direct-sources` uses the panel's access and authorization rules. It returns a JSON array of objects with two string fields: `address` is a locally assigned IP address and `interface` is the name of the interface that has it. An empty inventory returns `[]`; failure to read the inventory returns HTTP 503. The list supplies candidates for [Direct source binding](user-guide.md#direct-source-address); it does not verify reachability or predict any NAT rewrite.
+
 ## Preset catalog
 
 Manage presets in [keenproxy-presets](https://github.com/ordo-systems/keenproxy-presets). KeenProxy embeds the complete catalog at `internal/catalog/presets.json`, pinned by `presets.version` and `presets.sha256` alongside it. Builds and routers do not download it. `make check-presets` verifies the vendored files offline.

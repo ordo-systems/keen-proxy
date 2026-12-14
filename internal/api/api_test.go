@@ -26,16 +26,18 @@ import (
 )
 
 type fakeDaemon struct {
-	cfg             *model.Config
-	applied         *model.Config
-	applyCalls      int
-	failErr         error
-	afterApply      func(*model.Config) error
-	journals        journal.Set
-	limits          []int
-	pendingApply    string
-	pendingRevision string
-	feedDaemon      *daemon.Daemon
+	cfg              *model.Config
+	applied          *model.Config
+	applyCalls       int
+	failErr          error
+	afterApply       func(*model.Config) error
+	journals         journal.Set
+	limits           []int
+	pendingApply     string
+	pendingRevision  string
+	feedDaemon       *daemon.Daemon
+	directSources    []daemon.DirectSourceAddress
+	directSourcesErr error
 }
 
 func (f *fakeDaemon) Journal(k journal.Kind) *journal.Journal { return f.journals[k] }
@@ -67,6 +69,9 @@ func (f *fakeDaemon) Apply(ctx context.Context, c *model.Config) error {
 	return nil
 }
 func (f *fakeDaemon) Status(context.Context) daemon.Status { return daemon.Status{Mode: "redirect"} }
+func (f *fakeDaemon) DirectSources() ([]daemon.DirectSourceAddress, error) {
+	return f.directSources, f.directSourcesErr
+}
 func (f *fakeDaemon) FetchSubscription(ctx context.Context, url string, sendHWID bool, policy subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error) {
 	if f.feedDaemon == nil {
 		if sendHWID {

@@ -55,6 +55,7 @@ type Daemon interface {
 	// without re-downloading the feed, only for the displayed config and list.
 	ApplyPendingSubscription(ctx context.Context, id, configRevision, pendingRevision string) error
 	Status(ctx context.Context) daemon.Status
+	DirectSources() ([]daemon.DirectSourceAddress, error)
 	Devices() []daemon.Device
 	NDMSPolicy() daemon.NDMSPolicyStatus
 	Stats(withSeries bool) stats.Snapshot
@@ -147,6 +148,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/devices", s.auth(s.devices))
 	mux.Handle("GET /api/ndms-policy", s.auth(s.ndmsPolicy))
 	mux.Handle("GET /api/interfaces", s.auth(s.interfaces))
+	mux.Handle("GET /api/direct-sources", s.auth(s.directSources))
 	mux.Handle("POST /api/links/parse", s.auth(s.parseLink))
 	mux.Handle("POST /api/subscriptions/preview", s.auth(s.subscriptionPreview))
 	mux.Handle("POST /api/subscriptions/refresh", s.auth(s.subscriptionRefresh))
@@ -327,6 +329,7 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, struct {
 		daemon.Status
 		Build buildIdentity `json:"build"`
@@ -373,6 +376,9 @@ func (s *Server) validateConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil {
 		err = cfg.ValidateDraftAgainst(current)
+	}
+	if err == nil {
+		err = daemon.ValidateDirectSources(cfg, s.D.DirectSources)
 	}
 	if err == nil {
 		err = s.validateDNSRouterVPN(cfg)
@@ -445,6 +451,19 @@ func (s *Server) devices(w http.ResponseWriter, r *http.Request) {
 		list = []daemon.Device{}
 	}
 	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) directSources(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	rows, err := s.D.DirectSources()
+	if err != nil {
+		writeError(w, http.StatusServiceUnavailable, daemon.ErrDirectSourceInventory.Error())
+		return
+	}
+	if rows == nil {
+		rows = []daemon.DirectSourceAddress{}
+	}
+	writeJSON(w, http.StatusOK, rows)
 }
 
 func (s *Server) ndmsPolicy(w http.ResponseWriter, _ *http.Request) {

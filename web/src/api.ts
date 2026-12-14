@@ -1,6 +1,6 @@
 import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, JournalStream, LinkPreview, NdmsPolicyStatus, StatsSnapshot, Status, SubscriptionPreview } from './types'
 import type { TProxyReadiness, UpdatePreferences, UpdateSelection, UpdateStatus } from './types'
-import type { KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
+import type { DirectSourceAddress, KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
 import type { NativeRuleSetStatus } from './types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from './resourceExchange'
 import { ApiError } from './apiError.ts'
@@ -131,6 +131,7 @@ export const api = {
   saveConfig: (cfg: Config, oneShotToken?: string) => request<Config>('PUT', '/api/config', cfg, { oneShotToken }),
   validateConfig: (cfg: Config, oneShotToken?: string) => request<{ ok: boolean }>('POST', '/api/config/validate', cfg, { oneShotToken }),
   devices: () => request<Device[]>('GET', '/api/devices'),
+  directSources: () => request<DirectSourceAddress[]>('GET', '/api/direct-sources'),
   // Read-only NDMS policy catalog and synchronization capability.
   ndmsPolicy: () => request<NdmsPolicyStatus>('GET', '/api/ndms-policy'),
   interfaces: () => request<RouterInterface[]>('GET', '/api/interfaces'),

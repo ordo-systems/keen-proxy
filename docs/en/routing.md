@@ -8,7 +8,7 @@ For diagrams of interception, DNS, and route selection, see [How traffic flows](
 | --- | --- |
 | Connection | A named tunnel, proxy, or router-interface profile that can be selected as a target |
 | Group | A domain/address list or country selector with a target |
-| Direct | Connect without a configured tunnel |
+| Direct | Connect without a configured tunnel, with optional [source address binding](user-guide.md#direct-source-address) |
 | Block | Reject matching traffic |
 | Network | Default policy for a subnet |
 | Client | Per-device policy identified by MAC address |
@@ -81,6 +81,10 @@ A connection can point to another connection or Direct as its immediate fallback
 Disabling a connection keeps its incoming group, client, network, and DNS references. Disabled chain members are skipped in favor of enabled configured backups, but the referring rule itself is not skipped. If none remain, traffic is blocked. There is no implicit Direct fallback. A disabled profile is not started or health-probed. Re-enable it and Apply to restore its saved settings. DNS remains subject to its separate strict/direct failure policy.
 
 Periodic health checks measure HTTP requests, not ICMP ping. They are separate from the manual HTTPS and transfer checks in Diagnostics.
+
+If a live failover switch fails and KeenProxy cannot restore a selector that already changed, the chain keeps its previous selection in status. Some traffic may still use the attempted exit, so the recorded selection is not confirmation of the live route. The connection details, **Failover** editor, and **Diagnostics** show **Could not confirm which route traffic is using.** instead of naming an active exit.
+
+As subsequent probe results arrive, KeenProxy retries aligning the chain's selectors with the recorded choice, even if the probes do not call for a new switch. The warning clears once the selectors agree again, for example after a successful retry or engine replacement. For the switch failure, see `selector did not switch` in **Logs → System**; use the [routing journal and a test request](network-flow.md#how-to-trace-one-request) to check the affected traffic separately.
 
 ## DNS
 

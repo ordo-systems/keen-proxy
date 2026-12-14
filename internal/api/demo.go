@@ -65,11 +65,25 @@ func (d *Demo) Apply(ctx context.Context, cfg *model.Config) error {
 		d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Target: "config", Result: "error", Details: err.Error()})
 		return err
 	}
+	if err := daemon.ValidateDirectSources(cfg, d.DirectSources); err != nil {
+		return err
+	}
 	d.cfg = cfg
 	_ = d.syncGeoLocked("")
 	demoResolve(d.domainCache, compile.DomainNames(cfg))
 	d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Apply configuration", Target: "config", Result: "ok", Details: "demo: configuration saved in memory"})
 	return nil
+}
+
+// DirectSources exposes an offline fixture and never discloses host addresses in demo mode.
+func (d *Demo) DirectSources() ([]daemon.DirectSourceAddress, error) {
+	return []daemon.DirectSourceAddress{
+		{Address: "192.168.7.1", Interface: "br0"},
+		{Address: "192.168.50.1", Interface: "br-guest"},
+		{Address: "198.51.100.78", Interface: "eth3"},
+		{Address: "198.51.100.90", Interface: "eth3"},
+		{Address: "2001:db8::90", Interface: "eth3"},
+	}, nil
 }
 
 // NoTokenFrom returns the trusted-network policy of the current demo configuration.

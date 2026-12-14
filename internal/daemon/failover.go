@@ -200,6 +200,7 @@ func (d *Daemon) dnsRecoveryChainLocked() (compile.FailoverChain, []string) {
 }
 
 func (d *Daemon) switchDNSRecoveryLocked(results map[string]probeResult, now time.Time) {
+	d.reconcileFailoverLocked()
 	fc, chain := d.dnsRecoveryChainLocked()
 	if len(chain) < 2 || results[chain[0]].recovery != recoveryFailed {
 		d.dnsRecovery = dnsRecovery{}
@@ -214,8 +215,7 @@ func (d *Daemon) switchDNSRecoveryLocked(results map[string]probeResult, now tim
 		if now.Sub(d.dnsRecovery.since) < time.Duration(d.cfg.Failover.DownAfter)*time.Second {
 			return
 		}
-		if !d.eng.Select(fc.Tag, next) {
-			d.log.Error("selector did not switch", "connection", fc.ID, "to", next)
+		if !d.switchFailoverSelectorsLocked(fc, cur, next) {
 			return
 		}
 		d.active[fc.ID] = next
@@ -623,6 +623,7 @@ func errText(err error) string {
 
 // switchLocked selects each chain's active member and updates selectors under d.mu.
 func (d *Daemon) switchLocked(now time.Time) {
+	d.reconcileFailoverLocked()
 	f := d.cfg.Failover
 	downAfter := time.Duration(f.DownAfter) * time.Second
 	upAfter := time.Duration(f.UpAfter) * time.Second
@@ -641,8 +642,7 @@ func (d *Daemon) switchLocked(now time.Time) {
 			}
 			continue
 		}
-		if !d.eng.Select(fc.Tag, next) {
-			d.log.Error("selector did not switch", "connection", fc.ID, "to", next)
+		if !d.switchFailoverSelectorsLocked(fc, cur, next) {
 			continue
 		}
 		d.active[fc.ID] = next
@@ -665,15 +665,117 @@ func (d *Daemon) switchLocked(now time.Time) {
 	d.switchSubscriptionsLocked(now)
 }
 
-// reselectLocked restores selections after engine restarts, which reset to the
-// first enabled member, and discards state for removed chains. Requires d.mu.
+var errFailoverRollback = errors.New("cannot restore selector")
+
+// switchFailoverSelectorsLocked remembers uncertain selector state without
+// changing the chain's logical member on a failed switch.
+func (d *Daemon) switchFailoverSelectorsLocked(fc compile.FailoverChain, cur, next string) bool {
+	if err := selectFailover(d.eng.Select, fc, cur, next); err != nil {
+		failed := errors.Is(err, errFailoverRollback)
+		if failed {
+			if d.failoverErrors == nil {
+				d.failoverErrors = make(map[string]error)
+			}
+			d.failoverErrors[fc.ID] = err
+		}
+		d.log.Error("selector did not switch", "connection", fc.ID, "to", next, "rollback_failed", failed, "err", err)
+		return false
+	}
+	if !d.dependenciesPending && d.rollbackPending == nil {
+		delete(d.failoverErrors, fc.ID)
+	}
+	return true
+}
+
+// reconcileFailoverLocked retries every selector for a degraded chain, even
+// when the next probe does not call for a logical switch. A pending
+// configuration rollback or publication may describe a different core.
+func (d *Daemon) reconcileFailoverLocked() {
+	if len(d.failoverErrors) == 0 || d.dependenciesPending || d.rollbackPending != nil {
+		return
+	}
+	for _, fc := range d.chains {
+		if d.failoverErrors[fc.ID] == nil {
+			continue
+		}
+		cur := d.active[fc.ID]
+		if cur == "" {
+			cur = fc.Chain[0]
+		}
+		restored := true
+		for _, variant := range fc.BoundDirect {
+			if !d.eng.Select(variant.Tag, failoverMember(variant, cur)) {
+				restored = false
+			}
+		}
+		if d.eng.Select(fc.Tag, cur) && restored {
+			delete(d.failoverErrors, fc.ID)
+		}
+	}
+}
+
+func failoverMember(variant compile.BoundDirectSelector, id string) string {
+	if id == model.TargetDirect {
+		return variant.Direct
+	}
+	return id
+}
+
+// selectFailover switches the shared selector and its bound policy selectors
+// using the same logical member. Roll back changes already made if the live
+// engine unexpectedly lacks a selector or member.
+func selectFailover(sel func(group, tag string) bool, fc compile.FailoverChain, cur, next string) error {
+	rollback := func(selected int, failed string) error {
+		err := fmt.Errorf("cannot switch selector %q", failed)
+		for _, variant := range fc.BoundDirect[:selected] {
+			if !sel(variant.Tag, failoverMember(variant, cur)) {
+				err = errors.Join(err, fmt.Errorf("%w %q", errFailoverRollback, variant.Tag))
+			}
+		}
+		return err
+	}
+	for i, variant := range fc.BoundDirect {
+		if !sel(variant.Tag, failoverMember(variant, next)) {
+			return rollback(i, variant.Tag)
+		}
+	}
+	if sel(fc.Tag, next) {
+		return nil
+	}
+	return rollback(len(fc.BoundDirect), fc.Tag)
+}
+
+// reselectLocked updates selections after an unchanged-core Apply or discards
+// stale state after stopping the core. Requires d.mu.
 func (d *Daemon) reselectLocked() {
 	d.reselectWith(d.eng.Select)
 }
 
-// reselectWith is reselectLocked with an explicit selector switch, so the
-// engine can seed selections through a post-start hook while its own mutex is
-// held and Select would deadlock. Requires d.mu.
+// reselectBeforeAdmission first seeds the new core's bound chains. A failure
+// must leave the previous logical selections intact for configuration rollback.
+func (d *Daemon) reselectBeforeAdmission(sel func(group, tag string) bool) error {
+	for _, fc := range d.chains {
+		if len(fc.BoundDirect) == 0 {
+			continue
+		}
+		cur := d.active[fc.ID]
+		if index(fc.Chain, cur) < 0 {
+			cur = fc.Chain[0]
+		}
+		if err := selectFailover(sel, fc, fc.Chain[0], cur); err != nil {
+			d.log.Error("selector did not restore", "connection", fc.ID, "to", cur, "rollback_failed", errors.Is(err, errFailoverRollback), "err", err)
+			return fmt.Errorf("restore failover %q: %w", fc.ID, err)
+		}
+	}
+	d.reselectWith(sel)
+	clear(d.failoverErrors)
+	d.publishRouteMetadataLocked()
+	return nil
+}
+
+// reselectWith reconciles unbound failover and subscriptions, then drops
+// obsolete state. Bound chains have either been seeded before admission or
+// still run in the unchanged core, so they need no new switch here.
 func (d *Daemon) reselectWith(sel func(group, tag string) bool) {
 	keep := map[string]bool{}
 	for _, fc := range d.chains {
@@ -683,7 +785,7 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) {
 			cur = fc.Chain[0]
 			delete(d.allDown, fc.ID)
 		}
-		if cur != fc.Chain[0] && !sel(fc.Tag, cur) {
+		if len(fc.BoundDirect) == 0 && cur != fc.Chain[0] && !sel(fc.Tag, cur) {
 			cur = fc.Chain[0]
 		}
 		d.active[fc.ID] = cur
@@ -766,8 +868,9 @@ func (d *Daemon) chainNames(chain []string) string {
 
 // FailoverInfo exposes fallback chain selection to the UI.
 type FailoverInfo struct {
-	Active string   `json:"active"` // currently selected chain member
+	Active string   `json:"active"` // logical selection, not necessarily used by every selector when Error is set
 	Chain  []string `json:"chain"`
+	Error  string   `json:"error,omitempty"`
 }
 
 // ConnHealth exposes the latest HTTP reachability probe through a connection.
@@ -790,7 +893,7 @@ func (d *Daemon) failoverInfoLocked() (map[string]FailoverInfo, map[string]ConnH
 		if active == "" {
 			active = fc.Chain[0]
 		}
-		fo[fc.ID] = FailoverInfo{Active: active, Chain: fc.Chain}
+		fo[fc.ID] = FailoverInfo{Active: active, Chain: fc.Chain, Error: errText(d.failoverErrors[fc.ID])}
 	}
 	hs := map[string]ConnHealth{}
 	for _, c := range d.cfg.Connections {

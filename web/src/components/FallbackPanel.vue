@@ -4,6 +4,7 @@ import { NSelect, NButton, NAlert } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { store, targetLabel } from '../store'
 import { canFallback, connectionChain } from '../connectionDraft'
+import { reportedFailoverExit } from '../activation'
 import type { Connection } from '../types'
 // Edit only the immediate fallback; inherited links and global timing are read-only here.
 const props = defineProps<{ connection: Connection }>()
@@ -32,7 +33,7 @@ const inherited = computed(() =>
   target.value ? connectionChain(list.value, target.value) : [],
 )
 const active = computed(
-  () => store.state.status?.failover?.[props.connection.id]?.active,
+  () => reportedFailoverExit(store.state.status?.failover?.[props.connection.id]),
 )
 const timing = computed(
   () =>
@@ -60,7 +61,8 @@ function save() {
 <template>
   <section class="fallback-panel">
     <h2>{{ t('ui.fallback') }} · {{ connection.name }}</h2>
-    <p v-if="active" class="muted">
+    <NAlert v-if="active === null" type="warning">{{ t('ui.unconfirmedExit') }}</NAlert>
+    <p v-else-if="active" class="muted">
       {{ t('ui.activeExit') }}: <b>{{ targetLabel(active) }}</b>
     </p>
     <div class="data-row">

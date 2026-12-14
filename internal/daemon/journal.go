@@ -10,7 +10,6 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 
-	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
@@ -54,15 +53,15 @@ func (d *Daemon) auditEntry(entry journal.Entry) {
 	d.journals[journal.Audit].Add(entry)
 }
 
-// onRoute journals each sing-box connection using the atomic configuration
-// snapshot to avoid taking d.mu on the routing path.
-func (d *Daemon) onRoute(m adapter.InboundContext, rule adapter.Rule, out adapter.Outbound) {
+// onRoute journals each connection and returns the same logical exit for
+// traffic counters, without taking d.mu on the routing path.
+func (d *Daemon) onRoute(m adapter.InboundContext, rule adapter.Rule, selection stats.RouteSelection) string {
 	e := journal.Entry{
 		DestinationPort: m.Destination.Port,
 		Host:            stats.HostOf(m),
 		Client:          m.Source.String(),
 		Network:         m.Network,
-		Outbound:        "direct",
+		Outbound:        selection.Leaf,
 	}
 	if m.Destination.Addr.IsValid() {
 		e.IP = m.Destination.Addr.Unmap().String()
@@ -71,22 +70,34 @@ func (d *Daemon) onRoute(m adapter.InboundContext, rule adapter.Rule, out adapte
 	}
 	cfg := d.live.Load()
 	var note string
-	if out != nil {
-		real := stats.Resolve(out)
-		e.Outbound = real.Tag()
-		// The fallback selector chose a non-primary connection.
-		if head, ok := strings.CutPrefix(out.Tag(), compile.FailoverTagPrefix); ok && head != real.Tag() {
-			note = " · fallback: «" + connLabel(cfg, head) + "» is unavailable"
+	var classBases map[string]string
+	if meta := d.activeRouteMetadata.Load(); meta != nil {
+		if meta.cfg != nil {
+			cfg = meta.cfg
+		}
+		classBases = meta.classBases
+		if meta.directLeaves[selection.Leaf] {
+			e.Outbound = model.TargetDirect
+		}
+		if head, known := meta.heads[selection.Routed]; known {
+			switch {
+			case selection.Routed == selection.Member:
+				// No leaf was available from the selector.
+				e.Outbound = head
+			case head != selection.Member:
+				note = " · fallback: «" + connLabel(cfg, head) + "» is unavailable"
+			}
 		}
 	}
 	if rule != nil {
 		e.RuleRaw = rule.String()
 	}
-	e.Rule = journal.DescribeRule(cfg, e.RuleRaw) + note
+	e.Rule = journal.DescribeRuleWithClientClasses(cfg, e.RuleRaw, classBases) + note
 	if strings.Contains(e.RuleRaw, "dns-") {
 		e.Rule += dnsRouteNote(cfg, d.domainRecords(), e.RuleRaw, e.IP)
 	}
 	d.journals[journal.Routes].Add(e)
+	return e.Outbound
 }
 
 func connLabel(cfg *model.Config, id string) string {

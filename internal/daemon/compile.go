@@ -3,6 +3,7 @@ package daemon
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"os"
 
@@ -67,8 +68,58 @@ func (d *Daemon) publishCompiledLocked(out compile.Output) error {
 	d.serverHosts = out.ServerHosts
 	d.chains = out.Failover
 	d.subChains = out.Subscriptions
+	d.stageRouteMetadataLocked(out)
 	d.pruneClientClassFiles(out.RuleSets)
 	return nil
+}
+
+// routeMetadata represents one engine generation. Matching and accounting use
+// the same immutable snapshot without taking the daemon lock.
+type routeMetadata struct {
+	cfg                *model.Config
+	directLeaves       map[string]bool
+	heads              map[string]string
+	classBases         map[string]string
+	boundClientMembers map[string][]string
+}
+
+func (d *Daemon) stageRouteMetadataLocked(out compile.Output) {
+	meta := &routeMetadata{
+		cfg: d.cfg, classBases: maps.Clone(out.DirectClassBases),
+		boundClientMembers: out.BoundClientMembers,
+	}
+	if len(out.DirectSourceTags) > 0 {
+		meta.directLeaves = make(map[string]bool, len(out.DirectSourceTags))
+		for tag := range out.DirectSourceTags {
+			meta.directLeaves[tag] = true
+		}
+	}
+	if len(out.Failover)+len(out.DirectSelectorHeads) > 0 {
+		meta.heads = make(map[string]string, len(out.Failover)+len(out.DirectSelectorHeads))
+		maps.Copy(meta.heads, out.DirectSelectorHeads)
+		for _, chain := range out.Failover {
+			meta.heads[chain.Tag] = chain.ID
+		}
+	}
+	d.stagedRouteMetadata = meta
+}
+
+// publishRouteMetadataLocked makes prepared metadata visible only after a core
+// replacement has retired the old instance, or when the graph did not change.
+func (d *Daemon) publishRouteMetadataLocked() {
+	var sources map[netip.Addr]struct{}
+	if meta := d.stagedRouteMetadata; meta != nil {
+		for _, members := range meta.boundClientMembers {
+			for _, prefix := range members {
+				if sources == nil {
+					sources = make(map[netip.Addr]struct{})
+				}
+				sources[netip.MustParsePrefix(prefix).Addr()] = struct{}{}
+			}
+		}
+	}
+	d.eng.TrackBoundSources(sources)
+	d.activeRouteMetadata.Store(d.stagedRouteMetadata)
 }
 
 func (d *Daemon) pruneClientClassFiles(ruleSets map[string][]byte) {

@@ -15,6 +15,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -37,12 +38,15 @@ func TestAWGProfileTCPUDPInterop(t *testing.T) {
 	for _, version := range []int{2, 3} {
 		t.Run(fmt.Sprintf("AWG%d", version), func(t *testing.T) {
 			stack, profile, _ := officialAWGServer(t, version)
+			var echo sync.WaitGroup
+			// Close the echo sockets, then join their senders before device cleanup.
+			defer echo.Wait()
 			tcp, err := stack.ListenTCPAddrPort(netip.MustParseAddrPort("10.77.0.1:8080"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { tcp.Close() })
-			go func() {
+			defer tcp.Close()
+			echo.Go(func() {
 				c, err := tcp.Accept()
 				if err != nil {
 					return
@@ -50,13 +54,13 @@ func TestAWGProfileTCPUDPInterop(t *testing.T) {
 				defer c.Close()
 				c.SetDeadline(time.Now().Add(10 * time.Second))
 				io.Copy(c, c)
-			}()
+			})
 			udp, err := stack.ListenUDPAddrPort(netip.MustParseAddrPort("10.77.0.1:443"))
 			if err != nil {
 				t.Fatal(err)
 			}
-			t.Cleanup(func() { udp.Close() })
-			go func() {
+			defer udp.Close()
+			echo.Go(func() {
 				var b [2048]byte
 				for {
 					n, addr, err := udp.ReadFrom(b[:])
@@ -67,7 +71,7 @@ func TestAWGProfileTCPUDPInterop(t *testing.T) {
 						return
 					}
 				}
-			}()
+			})
 			cfg := &model.Config{Connections: []model.Connection{{ID: "awg", Type: model.ConnAmneziaWG, AmneziaWG: profile}}}
 			cfg.Defaults()
 			if err := cfg.Validate(); err != nil {

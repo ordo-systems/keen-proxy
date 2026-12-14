@@ -90,12 +90,20 @@ type outbound struct {
 	hosts            map[string]*hostStat
 }
 
+// RouteSelection records the matched outbound, its immediate selection, and
+// the terminal routing handoff (which can still pick its exit while dialing).
+type RouteSelection struct {
+	Routed string
+	Member string
+	Leaf   string
+}
+
 // Tracker implements adapter.ConnectionTracker and lives for the daemon
 // lifetime so engine restarts preserve accumulated statistics.
 type Tracker struct {
-	// OnRoute receives each new connection and its matched rule (nil when no
-	// rule matched). Set it before starting the engine.
-	OnRoute func(m adapter.InboundContext, rule adapter.Rule, out adapter.Outbound)
+	// OnRoute observes the routed tag and selected leaf, and returns the
+	// logical tag to account for. Set it before starting the engine.
+	OnRoute func(m adapter.InboundContext, rule adapter.Rule, selection RouteSelection) string
 
 	mu     sync.Mutex
 	outs   map[string]*outbound
@@ -186,27 +194,54 @@ func isHostChar(c byte) bool {
 
 // Resolve unwraps fallback selectors to the outbound currently selected for traffic.
 func Resolve(out adapter.Outbound) adapter.Outbound {
+	leaf, _ := resolve(out, "tcp")
+	return leaf
+}
+
+func resolve(out adapter.Outbound, network string) (leaf, member adapter.Outbound) {
+	member = out
 	for i := 0; i < 4 && out != nil; i++ {
 		g, ok := out.(adapter.OutboundGroup)
 		if !ok {
 			break
 		}
-		next := g.Selected("tcp")
+		next := g.Selected(network)
 		if next == nil {
 			break
 		}
+		if i == 0 {
+			member = next
+		}
 		out = next
 	}
-	return out
+	return out, member
 }
 
-// open resolves the active outbound, bounds retained hosts, and registers a new active connection.
-// It owns t.mu while updating shared host and connection maps.
-func (t *Tracker) open(m adapter.InboundContext, out adapter.Outbound) *conn {
-	tag := "direct"
-	if out = Resolve(out); out != nil {
-		tag = out.Tag()
+// route uses the core's captured routing handoff for both accounting and logs.
+// lx.37 records nested selectors but not dialer detours, and can stop at a
+// group that picks during dialing. Do not chase live selections past that cut.
+func (t *Tracker) route(m adapter.InboundContext, rule adapter.Rule, out adapter.Outbound, network string) *conn {
+	selection := RouteSelection{Routed: "direct", Member: "direct", Leaf: "direct"}
+	if chain := m.OutboundChain; len(chain) > 0 {
+		routed := chain[0].Tag()
+		selection = RouteSelection{Routed: routed, Member: routed, Leaf: chain[len(chain)-1].Tag()}
+		if len(chain) > 1 {
+			selection.Member = chain[1].Tag()
+		}
+	} else if out != nil {
+		leaf, member := resolve(out, network)
+		selection = RouteSelection{Routed: out.Tag(), Member: member.Tag(), Leaf: leaf.Tag()}
 	}
+	tag := selection.Leaf
+	if t.OnRoute != nil {
+		tag = t.OnRoute(m, rule, selection)
+	}
+	return t.open(m, tag)
+}
+
+// open bounds retained hosts and registers a new active connection.
+// It owns t.mu while updating shared host and connection maps.
+func (t *Tracker) open(m adapter.InboundContext, tag string) *conn {
 	name := HostOf(m)
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -256,20 +291,14 @@ func (c *conn) counters() (read, write []N.CountFunc) {
 
 // RoutedConnection wraps a routed TCP stream with upload/download and lifetime accounting.
 func (t *Tracker) RoutedConnection(_ context.Context, nc net.Conn, m adapter.InboundContext, rule adapter.Rule, out adapter.Outbound) net.Conn {
-	if t.OnRoute != nil {
-		t.OnRoute(m, rule, out)
-	}
-	c := t.open(m, out)
+	c := t.route(m, rule, out, "tcp")
 	r, w := c.counters()
 	return &trackedConn{CounterConn: bufio.NewCounterConn(nc, r, w), done: func() { t.close(c) }}
 }
 
 // RoutedPacketConnection wraps a routed packet stream with traffic and lifetime accounting.
 func (t *Tracker) RoutedPacketConnection(_ context.Context, pc N.PacketConn, m adapter.InboundContext, rule adapter.Rule, out adapter.Outbound) N.PacketConn {
-	if t.OnRoute != nil {
-		t.OnRoute(m, rule, out)
-	}
-	c := t.open(m, out)
+	c := t.route(m, rule, out, "udp")
 	r, w := c.counters()
 	return &trackedPacketConn{CounterPacketConn: bufio.NewCounterPacketConn(pc, r, w), done: func() { t.close(c) }}
 }

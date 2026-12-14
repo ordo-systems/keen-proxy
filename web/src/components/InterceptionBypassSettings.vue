@@ -2,13 +2,14 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NButton, NCard, NCheckbox, NDynamicInput, NFormItem, NInput, NSelect } from 'naive-ui'
+import { primaryIngress } from '../openwrtScope'
 import type { Config } from '../types'
 
 const props = defineProps<{ config: Config }>()
 const { t } = useI18n()
 const interfaces = computed(() => {
   const lan = props.config.lan
-  return [lan.interface, ...(lan.additional_interfaces ?? [])].map(value => ({ value, label: value }))
+  return [primaryIngress(lan), ...(lan.additional_interfaces ?? [])].map(value => ({ value, label: value }))
 })
 const protocols = [{ value: 'tcp', label: 'TCP' }, { value: 'udp', label: 'UDP' }]
 

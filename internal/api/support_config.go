@@ -32,6 +32,10 @@ func supportConfig(c *model.Config, alias func(kind, value string) string) any {
 			"tcp_port": c.Intercept.TCPPort, "udp_port": c.Intercept.UDPPort,
 			"fwmark": c.Intercept.FWMark, "route_table": c.Intercept.RouteTable,
 		},
+		"interception_bypass": supportFields{
+			"rule_count": len(c.InterceptionBypass),
+			"rules":      supportList(c.InterceptionBypass, p.interceptionBypass),
+		},
 		"failover": supportFields{
 			"interval": c.Failover.Interval, "down_after": c.Failover.DownAfter, "up_after": c.Failover.UpAfter,
 		},
@@ -95,6 +99,17 @@ func (p supportProjection) target(value string) string {
 	default:
 		return p("connection", value)
 	}
+}
+
+// interceptionBypass summarizes configured rules without exporting selectors or labels.
+func (p supportProjection) interceptionBypass(r model.InterceptionBypass) supportFields {
+	protocols := []string{}
+	for _, protocol := range r.Protocols {
+		if protocol == "tcp" || protocol == "udp" {
+			protocols = append(protocols, protocol)
+		}
+	}
+	return supportFields{"enabled": r.Enabled, "interface": p("interface", r.Interface), "protocols": protocols}
 }
 
 func (p supportProjection) dns(d model.DNS) supportFields {

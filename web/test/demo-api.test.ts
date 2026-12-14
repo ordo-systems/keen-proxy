@@ -8,7 +8,7 @@ import { manualConnection } from '../src/connectionDraft.ts'
 import { ndmsSelectable } from '../src/ndmsPolicy.ts'
 import { routerInterfaceName } from '../src/routerInterface.ts'
 import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts'
-import type { Connection } from '../src/types.ts'
+import type { Config, Connection } from '../src/types.ts'
 import { isRemoteQUICCancel } from '../src/journal.ts'
 
 test('demo validates and applies Direct sources for each family without changing routing policy', async () => {
@@ -355,6 +355,58 @@ test('demo validates, applies and exports additional ingress interfaces in order
   draft.dns.listen = original.dns.listen
   assert.equal(Object.hasOwn((await api.saveConfig(draft)).lan, 'additional_interfaces'), false)
   assert.deepEqual((await api.previousConfig()).lan.additional_interfaces, names)
+})
+
+test('demo rejects incomplete bypass rules even when disabled and saves valid LAN scopes', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = structuredClone(original)
+  draft.lan.interface = ''
+  draft.lan.additional_interfaces = ['br-guest']
+  const rule = {
+    name: 'Example bypass', enabled: false, interface: 'br0',
+    sources: ['192.0.2.0/28'], destinations: ['198.51.100.27'], protocols: ['udp', 'tcp'],
+  } satisfies NonNullable<Config['interception_bypass']>[number]
+  for (const [field, value] of [
+    ['name', ' \t'], ['name', undefined],
+    ['enabled', 'false'],
+    ['sources', []], ['sources', ['192.0.2.1', ' ']],
+    ['destinations', []], ['destinations', ['\t']],
+    ['protocols', []], ['protocols', ['TCP']], ['protocols', ['tcp', 'tcp']],
+    ['interface', 'br-missing'], ['interface', ' '],
+  ] as const) {
+    draft.interception_bypass = [{ ...rule, [field]: value }]
+    await assert.rejects(api.saveConfig(draft), new RegExp(`interception_bypass\\[0\\]\\.${field}:`), `${field}: ${JSON.stringify(value)}`)
+    assert.deepEqual(await api.config(), original)
+  }
+  const rules = [rule, { ...rule, enabled: true, interface: 'br-guest' }, { ...rule, interface: '' }]
+  draft.interception_bypass = rules
+  const applied = await api.saveConfig(draft)
+  assert.equal(applied.lan.interface, 'br0')
+  assert.deepEqual(applied.interception_bypass, rules)
+  assert.deepEqual((await api.config()).interception_bypass, rules)
+})
+
+test('demo omits bypass rules from support YAML without changing the full backup', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = structuredClone(original)
+  const iface = 'br-private'
+  const name = 'Private bypass'
+  const source = '192.0.2.0/28'
+  const destination = '198.51.100.27'
+  draft.lan.additional_interfaces = [iface]
+  draft.interception_bypass = [{ name, enabled: true, interface: iface, sources: [source], destinations: [destination], protocols: ['tcp'] }]
+  const applied = await api.saveConfig(draft)
+  const backup = await readConfigExport()
+  assert.deepEqual(backup.interception_bypass, draft.interception_bypass)
+  const support = await readConfigExport(true)
+  assert.equal(Object.hasOwn(support, 'interception_bypass'), false)
+  for (const privateValue of [iface, name, source, destination]) {
+    assert.ok(!JSON.stringify(support).includes(privateValue), `support export leaked ${privateValue}`)
+  }
+  assert.deepEqual(await readConfigExport(), backup)
+  assert.deepEqual(await api.config(), applied)
 })
 
 test('demo validates IPv4 LAN sources without restricting IPv6 destinations or upstreams', async (t) => {

@@ -7,6 +7,7 @@ No production diagnostics, runtime GC requests, or external endpoints are used.
 """
 import argparse
 import base64
+from collections import deque
 import json
 import os
 from pathlib import Path
@@ -25,10 +26,9 @@ import uuid
 TAGS = ("wg1", "wg2")
 TARGETS = ("203.0.113.81", "203.0.113.82")
 PORT = 18080
-# The echo server closes a connection after this much blocked I/O. Stress
-# diagnostics read the recorded timeouts to tell fixture shutdown from a stall.
+# The echo server closes a connection after this much blocked I/O.
 ECHO_IDLE_TIMEOUT = 5
-ECHO_TIMEOUT_EVENTS = 64
+ECHO_CLOSE_EVENTS = 64
 
 
 class ScenarioError(RuntimeError):
@@ -209,6 +209,9 @@ class ProcSampler:
 
 
 class Fixture:
+    # Only the stress workload assigns stream identities to payload bytes.
+    echo_stream_bytes = b""
+
     def __init__(self, args, directory, cleanup):
         self.args, self.directory, self.cleanup = args, directory, cleanup
         token = uuid.uuid4().hex[:10]
@@ -284,7 +287,8 @@ class Fixture:
         if not Path("/dev/net/tun").exists():
             Path("/dev/net").mkdir(parents=True, exist_ok=True)
             os.mknod("/dev/net/tun", 0o20666, os.makedev(10, 200))
-        self.launch(self.wan, "echo", sys.executable, self.script, "_echo", self.directory / "server-active.json")
+        self.launch(self.wan, "echo", sys.executable, self.script, "_echo",
+                    self.directory / "server-active.json", self.echo_stream_bytes.hex())
         # Explicit unreachable host routes override the synthetic default.
         for target in TARGETS:
             result = subprocess.run(["ip", "-n", self.router, "route", "get", target], capture_output=True, text=True, timeout=5)
@@ -470,45 +474,72 @@ class Fixture:
         save_json(self.directory / "failure-topology.json", snapshots)
 
 
-def echo_server(active_path):
+def echo_server(active_path, stream_bytes=b""):
+    """Persist bounded TCP close observations at connection boundaries only."""
+    # First-byte mapping is a best-effort hint for isolated stress traffic.
+    stream_indexes = {marker: index for index, marker in enumerate(stream_bytes)}
+    if len(stream_indexes) != len(stream_bytes):
+        raise ScenarioError("duplicate echo stream marker")
+
     lock = threading.Lock()
     active = 0
+    closures = deque(maxlen=ECHO_CLOSE_EVENTS)
     timeouts = []
     count = 0
-    def save():
-        save_json(active_path, {"tcp_connections": active, "timeout_count": count, "timeouts": list(timeouts)})
-    def update(delta):
-        nonlocal active
+
+    def update(delta, event=None):
+        nonlocal active, count
         with lock:
             active += delta
-            save()
-    def timed_out(peer):
-        # CLOCK_MONOTONIC is shared across network namespaces, so the stress
-        # runner can compare this time with its own observations.
-        nonlocal count
-        with lock:
-            count += 1
-            if len(timeouts) < ECHO_TIMEOUT_EVENTS:
-                timeouts.append({"at": time.monotonic(), "peer_port": peer[1]})
-            save()
+            if event is not None:
+                closures.append(event)
+                if event["reason"] == "timeout":
+                    count += 1
+                    if len(timeouts) < ECHO_CLOSE_EVENTS:
+                        timeouts.append(event)
+            save_json(active_path, {"tcp_connections": active, "timeout_count": count,
+                                    "timeouts": timeouts, "closures": list(closures)})
+
     update(0)
     class TCP(socketserver.BaseRequestHandler):
         def handle(self):
             update(1)
+            operation, reason, error_number = "settimeout", None, None
+            stream_index = last_recv_at = last_send_at = None
+            recv_bytes = sent_bytes = 0
             try:
                 self.request.settimeout(ECHO_IDLE_TIMEOUT)
                 while True:
+                    operation = "recv"
                     data = self.request.recv(65536)
                     if not data:
-                        return
+                        reason = "eof"
+                        break
+                    if recv_bytes == 0:
+                        stream_index = stream_indexes.get(data[0])
+                    recv_bytes += len(data)
+                    last_recv_at = time.monotonic()
+                    operation = "sendall"
                     self.request.sendall(data)
-            except socket.timeout:
-                timed_out(self.client_address)
-                return
-            except OSError:
-                return
+                    # A failed sendall may write partially; only count calls
+                    # that are known to have sent the entire chunk.
+                    sent_bytes += len(data)
+                    last_send_at = time.monotonic()
+            except OSError as exc:
+                reason = "timeout" if isinstance(exc, socket.timeout) else "os_error"
+                error_number = exc.errno
             finally:
-                update(-1)
+                event = None
+                if reason is not None:
+                    # The error/EOF is observed before the handler closes the socket.
+                    event = {
+                        "reason": reason, "operation": operation, "errno": error_number,
+                        "at": time.monotonic(), "unix_seconds": time.time(),
+                        "peer_port": self.client_address[1],
+                        "stream_index": stream_index, "recv_bytes": recv_bytes, "sent_bytes": sent_bytes,
+                        "last_recv_at": last_recv_at, "last_send_at": last_send_at,
+                    }
+                update(-1, event)
     class UDP(socketserver.BaseRequestHandler):
         def handle(self):
             data, sock = self.request
@@ -710,7 +741,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1].startswith("_"):
         mode = sys.argv[1]
         if mode == "_echo":
-            echo_server(sys.argv[2])
+            echo_server(sys.argv[2], bytes.fromhex(sys.argv[3]) if len(sys.argv) > 3 else b"")
         elif mode == "_traffic":
             return traffic_worker(sys.argv[2], sys.argv[3])
         elif mode == "_probe":

@@ -45,6 +45,8 @@ func main() {
 	ruleSetDir := flag.String("rule-sets", "/opt/var/lib/keenproxy/rule-sets", "derived rule-set directory")
 	watch := flag.Duration("watch", 30*time.Second, "watchdog interval for firewall and device discovery")
 	dryRun := flag.Bool("dry-run", false, "print the firewall plan without applying it")
+	checkNFT := flag.Bool("check-nft", false, "validate a native nftables plan without applying it")
+	verifyNFT := flag.Bool("verify-nft", false, "verify native nftables hooks and the TPROXY route without changing them")
 	showSensitive := flag.Bool("show-sensitive", false, "include engine settings and rule sets in -dry-run output (may contain secrets)")
 	iptables := flag.String("iptables", "/opt/sbin/iptables", "Entware iptables executable")
 	restore := flag.String("iptables-restore", "/opt/sbin/iptables-restore", "Entware iptables-restore executable")
@@ -56,6 +58,10 @@ func main() {
 
 	flag.Parse()
 
+	if (*checkNFT || *verifyNFT) && ((*checkNFT && *verifyNFT) || *startupProtocol || *key || *showURL || *dryRun || *uiDemo || *autoloadUpdateGuard) {
+		fmt.Fprintln(os.Stderr, "-check-nft and -verify-nft cannot be combined with other operation modes")
+		os.Exit(1)
+	}
 	if *showSensitive && !*dryRun {
 		fmt.Fprintln(os.Stderr, "-show-sensitive requires -dry-run")
 		os.Exit(1)
@@ -84,6 +90,15 @@ func main() {
 
 	if *dryRun {
 		if err := printDryRun(*configPath, *arpPath, *ruleSetDir, *showSensitive); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if *checkNFT || *verifyNFT {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := inspectNFT(ctx, *configPath, *arpPath, *ruleSetDir, *verifyNFT, netfilter.ReadConfigTopology); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -162,8 +177,9 @@ func main() {
 		log.Info("netfilter event hook enabled; polling remains active")
 	}
 	defer hook.Close()
-	// Only the native OpenWrt controller opts in; do not compete with the NDM hook.
-	if hook == nil && nativeOpenWrt {
+	// Use fw4 events for the OpenWrt controller or explicit native backend;
+	// do not compete with an installed NDM hook.
+	if hook == nil && (nativeOpenWrt || cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables) {
 		closeWatch, err := fw4watch.Start(d.NotifyFW4Change, log)
 		if err != nil {
 			log.Warn("firewall4 events unavailable; polling remains active", "err", err)
@@ -324,12 +340,22 @@ func printDryRun(configPath, arpPath, ruleSetDir string, showSensitive bool) err
 	if err != nil {
 		return err
 	}
-	writeDryRun(os.Stdout, out, ruleSetDir, showSensitive)
-	return nil
+	return writeDryRun(os.Stdout, out, ruleSetDir, showSensitive)
 }
 
 // writeDryRun keeps ordinary validation output free of raw connection profiles.
-func writeDryRun(w io.Writer, out compile.Output, ruleSetDir string, showSensitive bool) {
+func writeDryRun(w io.Writer, out compile.Output, ruleSetDir string, showSensitive bool) error {
+	var batch string
+	if out.Plan.Backend == model.FirewallBackendNFTables {
+		var err error
+		batch, err = out.Plan.NFTBatch()
+		if err != nil {
+			if showSensitive {
+				return err
+			}
+			return errors.New("render native nftables firewall plan failed")
+		}
+	}
 	if showSensitive {
 		fmt.Fprintln(w, "# sing-box")
 		fmt.Fprintln(w, string(out.SingBox))
@@ -342,12 +368,18 @@ func writeDryRun(w io.Writer, out compile.Output, ruleSetDir string, showSensiti
 			fmt.Fprintf(w, "\n# %s/%s\n%s\n", ruleSetDir, name, out.RuleSets[name])
 		}
 	}
+	if batch != "" {
+		// The installer consumes the raw transaction up to EOF.
+		_, err := fmt.Fprintf(w, "# nft -f -\n%s", batch)
+		return err
+	}
 	fmt.Fprintln(w, "\n# iptables-restore --noflush")
 	fmt.Fprint(w, out.Plan.Render())
 	fmt.Fprintln(w, "\n# jumps")
 	for _, j := range out.Plan.Jumps() {
 		fmt.Fprintf(w, "iptables -t %s -I %s 1 -j %s\n", j.Table, j.From, j.To)
 	}
+	return nil
 }
 
 // dryRunOutput validates saved configurations for the installer as well as the
@@ -364,6 +396,10 @@ func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, re
 	if err != nil {
 		return reject(err, "load configuration: "+configstore.DiagnosticReason(err))
 	}
+	return compileDryRun(cfg, configPath, arpPath, ruleSetDir, reject, readTopology)
+}
+
+func compileDryRun(cfg *model.Config, configPath, arpPath, ruleSetDir string, reject func(error, string) (compile.Output, error), readTopology func(*model.Config) (netfilter.Topology, error)) (compile.Output, error) {
 	if err := daemon.ValidateDNSRouterVPN(cfg, nil); err != nil {
 		return reject(err, "validate outbound VPN interface for DNS failed")
 	}
@@ -379,7 +415,10 @@ func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, re
 	if topology.Ingress.Interfaces == nil {
 		topology.Ingress.Interfaces = cfg.LAN.IngressInterfaces()
 	}
-	neighbors, _ := devices.ReadARP(arpPath, topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
+	var neighbors devices.Neighbors
+	if arpPath != "" {
+		neighbors, _ = devices.ReadARP(arpPath, topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
+	}
 	out, err := compile.Compile(compile.Input{
 		Config: cfg, Neighbors: neighbors, RuleSetDir: ruleSetDir,
 		NativeRuleSetDir:  model.NativeRuleSetDir(configPath),

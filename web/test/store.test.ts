@@ -74,6 +74,25 @@ test('the shared draft treats empty and omitted additional ingress interfaces al
   assert.equal(store.dirty.value, false)
 })
 
+test('the shared draft preserves optional firewall backend through Apply', async (t) => {
+  const saved = config()
+  saved.firewall = { backend: 'nftables' }
+  store.setDraft(saved)
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  draft.firewall!.backend = 'iptables'
+  assert.equal(store.dirty.value, true)
+
+  const save = t.mock.method(api, 'saveConfig', async (snapshot: Config) => snapshot)
+  t.mock.method(api, 'status', async () => status('now'))
+  await store.apply()
+
+  assert.equal(save.mock.calls.length, 1)
+  assert.deepEqual(save.mock.calls[0].arguments[0].firewall, { backend: 'iptables' })
+  assert.deepEqual(store.applied.value?.firewall, { backend: 'iptables' })
+  assert.equal(store.dirty.value, false)
+})
+
 test('Direct source edits share Apply and Discard with the rest of the draft', async (t) => {
   const initial = config()
   initial.networks = [{ name: 'Home', cidr: '198.51.100.0/24', mode: 'split' }]

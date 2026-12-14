@@ -1,10 +1,10 @@
 #!/bin/sh
 # Run inside an isolated router namespace; the outer container owns cleanup.
 set -eu
-ipt=/usr/sbin/iptables-$1
-restore=/usr/sbin/iptables-$1-restore
+backend=$1
 work=$(mktemp -d)
-fail() { echo "FAIL ($1)" >&2; cat "$work/keenproxy.log" >&2; exit 1; }
+fail() { echo "FAIL ($backend: $*)" >&2; cat "$work/keenproxy.log" >&2; exit 1; }
+: >"$work/keenproxy.log"
 echo 1 >/proc/sys/net/ipv4/ip_forward
 if [ -e /proc/sys/net/bridge/bridge-nf-call-iptables ]; then
 	echo 0 >/proc/sys/net/bridge/bridge-nf-call-iptables
@@ -33,13 +33,6 @@ for host in dnat-client dnat-server dnat-wan; do
 done
 ip route add default via 198.51.100.2 dev dnat-wan
 
-for port in 443 5201; do
-	for proto in tcp udp; do
-		"$ipt" -t nat -A PREROUTING -d 198.51.100.1 -p "$proto" --dport "$port" -j DNAT --to-destination 192.168.77.20
-		"$ipt" -t nat -A POSTROUTING -s 192.168.77.0/24 -d 192.168.77.20 -p "$proto" --dport "$port" -j SNAT --to-source 192.168.77.1
-	done
-done
-
 # The peer IP in the response distinguishes native forwarding from the proxy.
 cat >"$work/echo.py" <<'PY'
 import selectors
@@ -47,13 +40,14 @@ import socket
 import sys
 
 selector = selectors.DefaultSelector()
-for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
-    for port in (443, 5201):
-        sock = socket.socket(socket.AF_INET, kind)
-        sock.bind((sys.argv[1], port))
-        if kind == socket.SOCK_STREAM:
-            sock.listen()
-        selector.register(sock, selectors.EVENT_READ)
+for addr in sys.argv[1:]:
+    for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+        for port in (443, 5201):
+            sock = socket.socket(socket.AF_INET, kind)
+            sock.bind((addr, port))
+            if kind == socket.SOCK_STREAM:
+                sock.listen()
+            selector.register(sock, selectors.EVENT_READ)
 print("ready", flush=True)
 while True:
     for key, _ in selector.select():
@@ -68,9 +62,15 @@ while True:
 PY
 ip netns exec dnat-server python3 "$work/echo.py" 192.168.77.20 >"$work/server.log" &
 server=$!
-ip netns exec dnat-wan python3 "$work/echo.py" 198.51.100.2 >"$work/wan.log" &
+if [ "$backend" = native ]; then
+	private_wan=10.77.0.2
+	ip -n dnat-wan link set lo up
+	ip -n dnat-wan addr add "$private_wan/32" dev lo
+	ip route add "$private_wan/32" via 198.51.100.2
+fi
+ip netns exec dnat-wan python3 "$work/echo.py" 198.51.100.2 ${private_wan:+"$private_wan"} >"$work/wan.log" &
 wan=$!
-trap 'kill ${daemon:+"$daemon"} "$server" "$wan" 2>/dev/null || true; wait' EXIT
+trap 'kill ${daemon:+"$daemon"} ${router_echo:+"$router_echo"} ${dns_server:+"$dns_server"} "$server" "$wan" 2>/dev/null || true; wait' EXIT
 
 probe() {
 	ip netns exec "$1" python3 - "$2" "$3" "$4" "$5" "$6" <<'PY' || fail "probe: $*"
@@ -82,8 +82,8 @@ source_addr, source_port = source.split(":")
 with socket.socket(socket.AF_INET, socket.SOCK_STREAM if kind == "tcp" else socket.SOCK_DGRAM) as sock:
     sock.settimeout(2)
     sock.bind((source_addr, int(source_port)))
-    sock.connect((addr, int(port)))
     try:
+        sock.connect((addr, int(port)))
         if kind == "udp":
             sock.send(b"nat")
         response = sock.recv(1024).decode()
@@ -96,6 +96,20 @@ PY
 # 443 is occupied by the WAN echo server, so originate the reply-direction
 # probe from a second address without a listener on that port.
 ip -n dnat-wan addr add 198.51.100.3/24 dev eth0
+if [ "$backend" = native ]; then
+	. /work/test/netns/nftables.sh
+	exit
+fi
+
+ipt=/usr/sbin/iptables-$backend
+restore=/usr/sbin/iptables-$backend-restore
+for port in 443 5201; do
+	for proto in tcp udp; do
+		"$ipt" -t nat -A PREROUTING -d 198.51.100.1 -p "$proto" --dport "$port" -j DNAT --to-destination 192.168.77.20
+		"$ipt" -t nat -A POSTROUTING -s 192.168.77.0/24 -d 192.168.77.20 -p "$proto" --dport "$port" -j SNAT --to-source 192.168.77.1
+	done
+done
+
 for mode in tproxy redirect; do
 	cat >"$work/config.yaml" <<YAML
 lan: {interface: br-dnat}
@@ -112,7 +126,7 @@ YAML
 			grep -qx ready "$work/server.log" && grep -qx ready "$work/wan.log"; then
 			break
 		fi
-		kill -0 "$daemon" && [ "$attempt" -lt 50 ] || fail "startup: $1/$mode"
+		kill -0 "$daemon" && [ "$attempt" -lt 50 ] || fail "startup: $mode"
 		sleep 0.1
 	done
 	probe dnat-client tcp 198.51.100.1 5201 :0 '192.168.77.1'
@@ -135,5 +149,5 @@ YAML
 	kill "$daemon"
 	wait "$daemon"
 	unset daemon
-	echo "ok   $1/$mode: hairpin TCP and UDP, WAN DNAT replies, ordinary QUIC reject"
+	echo "ok   $backend/$mode: hairpin TCP and UDP, WAN DNAT replies, ordinary QUIC reject"
 done

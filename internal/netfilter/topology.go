@@ -18,13 +18,16 @@ type Topology struct {
 }
 
 // ReadConfigTopology uses the same snapshot policy for activation and dry-run.
-// A scope needs the kernel view even on a single configured LAN.
+// A scope or the native backend needs the kernel view even on a single LAN.
 func ReadConfigTopology(cfg *model.Config) (Topology, error) {
 	if cfg.OpenWrtScope != nil {
 		return ReadScopedTopology(cfg.LAN, cfg.OpenWrtScope)
 	}
 	if len(cfg.FakeIPNames()) != 0 {
 		return readFakeIPTopology(cfg.LAN)
+	}
+	if cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables {
+		return readNativeTopology(cfg.LAN)
 	}
 	return ReadTopology(cfg.LAN)
 }

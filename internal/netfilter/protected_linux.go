@@ -21,20 +21,24 @@ import (
 // establish a destination exception shared by all sources. Single-ingress
 // configurations protect only router-owned host addresses for native DNAT.
 func ReadTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, false)
+	return readTopology(lan, nil, false, false)
 }
 
 // ReadScopedTopology verifies the dedicated DNS address on the eligible ingress,
 // even on installations with only one configured LAN interface.
 func ReadScopedTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
-	return readTopology(lan, scope, false)
+	return readTopology(lan, scope, false, false)
 }
 
 func readFakeIPTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, true)
+	return readTopology(lan, nil, true, false)
 }
 
-func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary bool) (Topology, error) {
+func readNativeTopology(lan model.LAN) (Topology, error) {
+	return readTopology(lan, nil, false, true)
+}
+
+func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary, verifySingleIngress bool) (Topology, error) {
 	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
 	if err != nil {
 		return Topology{}, err
@@ -43,13 +47,12 @@ func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary bool) (
 	if err := h.SetSocketTimeout(time.Second); err != nil {
 		return Topology{}, err
 	}
-	if scope == nil && len(lan.AdditionalInterfaces) == 0 {
+	singleIngress := scope == nil && len(lan.AdditionalInterfaces) == 0
+	if singleIngress && !verifySingleIngress {
 		filter := netlink.Route{Table: unix.RT_TABLE_LOCAL}
 		var local netipx.IPSetBuilder
 		err := h.RouteListFilteredIter(netlink.FAMILY_V4, &filter, netlink.RT_FILTER_TABLE, func(route netlink.Route) bool {
-			if p := ipv4RoutePrefix(route); route.Type == unix.RTN_LOCAL && p.Bits() == 32 {
-				local.AddPrefix(p)
-			}
+			addLocalHostPrefix(&local, route)
 			return true
 		})
 		if err != nil {
@@ -93,7 +96,7 @@ func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary bool) (
 	filter := netlink.Route{Table: unix.RT_TABLE_UNSPEC}
 	var routes []netlink.Route
 	err = h.RouteListFilteredIter(netlink.FAMILY_V4, &filter, netlink.RT_FILTER_TABLE, func(route netlink.Route) bool {
-		if route.Table == unix.RT_TABLE_LOCAL || route.Table == unix.RT_TABLE_MAIN ||
+		if route.Table == unix.RT_TABLE_LOCAL || !singleIngress && route.Table == unix.RT_TABLE_MAIN ||
 			route.Type == unix.RTN_UNICAST && isIPv4Default(route) {
 			routes = append(routes, route)
 		}
@@ -102,7 +105,31 @@ func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary bool) (
 	if err != nil {
 		return Topology{}, err
 	}
+	if singleIngress {
+		// Native single-ingress requires live eligibility without treating the
+		// whole LAN subnet or adjacent main-table routes as protected.
+		var local netipx.IPSetBuilder
+		for _, route := range routes {
+			if route.Table == unix.RT_TABLE_LOCAL {
+				addLocalHostPrefix(&local, route)
+			}
+		}
+		set, err := local.IPSet()
+		if err != nil {
+			return Topology{}, err
+		}
+		return Topology{
+			ProtectedPrefixes: set.Prefixes(),
+			Ingress:           ingressSelection(links, routes, addrs, addrErr, lan),
+		}, nil
+	}
 	return topologyFromSnapshot(links, routes, addrs, addrErr, lan, scope)
+}
+
+func addLocalHostPrefix(local *netipx.IPSetBuilder, route netlink.Route) {
+	if p := ipv4RoutePrefix(route); route.Type == unix.RTN_LOCAL && p.Bits() == 32 {
+		local.AddPrefix(p)
+	}
 }
 
 func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error, lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {

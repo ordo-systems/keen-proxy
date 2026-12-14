@@ -149,6 +149,9 @@ func configChanges(prev, cfg *model.Config) string {
 	if !reflect.DeepEqual(prev.Intercept, cfg.Intercept) {
 		parts = append(parts, "interception changed")
 	}
+	if before, after := prev.Firewall.EffectiveBackend(), cfg.Firewall.EffectiveBackend(); before != after {
+		parts = append(parts, fmt.Sprintf("firewall backend: %s → %s", before, after))
+	}
 	if !reflect.DeepEqual(prev.API.NoTokenFrom, cfg.API.NoTokenFrom) {
 		if len(cfg.API.NoTokenFrom) == 0 {
 			parts = append(parts, "tokenless login disabled")

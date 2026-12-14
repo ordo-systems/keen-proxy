@@ -291,6 +291,23 @@ func TestTokenlessApplyOmitsRawEngineErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("reports rollback failure without exposing the underlying error", func(t *testing.T) {
+		for _, authenticated := range []bool{false, true} {
+			s, d := newServer()
+			d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+			d.failErr = fmt.Errorf("%w: %w", &daemon.ApplyRollbackError{}, engineErr)
+			var token string
+			if authenticated {
+				token = s.Token
+			}
+			w := do(t, s.Handler(), http.MethodPut, "/api/config", body, token, lan)
+			if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "rollback failed") ||
+				strings.Contains(w.Body.String(), marker) {
+				t.Errorf("Apply (authenticated=%t) gave an unsafe or incomplete rollback response: %d %s", authenticated, w.Code, w.Body)
+			}
+		}
+	})
+
 	t.Run("preserves safe status responses without token", func(t *testing.T) {
 		for _, tc := range []struct {
 			name     string

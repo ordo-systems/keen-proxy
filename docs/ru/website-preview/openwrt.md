@@ -33,6 +33,8 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 ## Проверьте запуск и при необходимости восстановите доступ
 
+По умолчанию для перехвата используется iptables. Если включаете [нативный перехват nftables](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#openwrt-firewall-backend), не удаляйте утилиты iptables: они нужны для защищённых обновлений.
+
 Установщик выводит адрес панели, если может его определить. В той же оболочке проверьте службу:
 
 ```sh

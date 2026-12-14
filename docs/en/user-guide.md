@@ -510,6 +510,8 @@ Open **Settings** with the gear icon. On narrow screens, choose a section from t
 
 **Country databases** summarizes GeoIP and links to [database management and address checks](routing.md#country-databases). **Language and theme** uses browser-local preferences, not Apply. **Updates** has its [own controls](#9-install-or-roll-back-a-release) and **System** contains the [soft memory setting](#soft-memory-limit).
 
+The interception mode is separate from the firewall backend. On OpenWrt, use the [YAML workflow for native nftables](getting-started.md#openwrt-firewall-backend) to change the backend.
+
 ### Configure DNS { #configure-dns }
 
 ![DNS settings with upstream resolvers, DNS route, and the settings navigation](../assets/screenshots/en-settings.png)

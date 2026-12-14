@@ -135,7 +135,9 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 Replace `vX.Y.Z` with a real release tag. The release must contain the binary, `install.sh`, `S99keenproxy`, and `SHA256SUMS`. If assets are still publishing, retry when they are available. Check or stop the service with `/opt/etc/init.d/S99keenproxy status` or `/opt/etc/init.d/S99keenproxy stop`.
 
-For **native OpenWrt without Entware**, install `curl` and CA certificates if they are missing, then run the bootstrap with `/bin/sh`; see the [native installation guide](docs/en/getting-started.md#native-openwrt-installation). It installs `/usr/bin/keenproxy`, enables `/etc/init.d/keenproxy` under procd, and supports panel updates on all six release architectures. On install or update, a missing `flock` is installed from the configured feeds before downloading the release. On native OpenWrt the bootstrap also installs missing userspace firewall packages from the firmware's feeds: `iptables-nft`, `iptables-mod-tproxy` when the verified plan uses UDP TPROXY and support is missing, and `kmod-nft-nat` when NAT support is missing for an nft-based iptables. Package names follow the OpenWrt 24.10/25.12 family. The bootstrap preserves an existing iptables backend, does not change firewall4 configuration, and does not modify Entware. Firewall packages are added after candidate validation and before taking the service lock or stopping a running service. A package failure replaces nothing. Rollback and uninstall leave installed packages in place.
+For **native OpenWrt without Entware**, install `curl` and CA certificates if they are missing, then run the bootstrap with `/bin/sh`; see the [native installation guide](docs/en/getting-started.md#native-openwrt-installation). It installs `/usr/bin/keenproxy`, enables `/etc/init.d/keenproxy` under procd, and supports panel updates on all six release architectures. On install or update, a missing `flock` is installed from the configured feeds before downloading the release. With the default `iptables` backend, the bootstrap installs missing compatible firewall packages as needed. It preserves an existing iptables backend, does not change firewall4 configuration, and does not modify Entware. Rollback and uninstall leave installed packages in place.
+
+On firewall4-based OpenWrt, [native nftables interception](docs/en/getting-started.md#openwrt-firewall-backend) is opt-in. Keep the iptables tools for protected updates even when using the native backend.
 
 Native releases must also contain the checksummed `keenproxy.openwrt` service asset. A release predating that asset cannot be installed or selected as a native rollback target.
 
@@ -144,6 +146,8 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 ```
 
 Use `keenproxy --key -config /etc/keenproxy/config.yaml` and `keenproxy --url -config /etc/keenproxy/config.yaml` for native configuration; the standalone CLI's default configuration path remains the Entware path. Service commands are `/etc/init.d/keenproxy status`, `start`, `stop`, and `restart`. To uninstall, rerun the native command with `/bin/sh -s -- --uninstall`; settings, tokens, and updater preferences are retained. Existing managed Entware installations on OpenWrt are not automatically migrated.
+
+Native OpenWrt uninstall requires executable `/usr/sbin/nft` to check for a leftover table, even with the `iptables` backend.
 
 To remove an installation managed by the bootstrap:
 
@@ -168,7 +172,7 @@ Enabling interception changes live LAN traffic. Back up the router configuration
 ./bin/keenproxy -dry-run -config /path/to/config.yaml
 ```
 
-By default, dry run prints the firewall plan, which can include local addresses. Add `-show-sensitive` to inspect the generated engine settings and rule sets. This expanded output can contain connection secrets; do not share it.
+By default, dry run prints the firewall plan, which can include local addresses. With the [native OpenWrt nftables backend](docs/en/getting-started.md#openwrt-firewall-backend), the `# nft -f -` section shows table and rule creation only; it is not a live replacement script. Add `-show-sensitive` to inspect the generated engine settings and rule sets. This expanded output can contain connection secrets; do not share it.
 
 ## Validation
 

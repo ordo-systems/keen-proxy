@@ -154,6 +154,68 @@ func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 	}
 }
 
+func TestNFTCLIReadOnlyModesRejectLegacyConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"-check-nft", "-verify-nft"} {
+		t.Run(mode, func(t *testing.T) {
+			stdout, stderr, code := runKeenproxy(t, mode, "-config", path, "-rule-sets", filepath.Join(dir, "rules"))
+			if code != 1 || stdout != "" || !strings.Contains(stderr, "requires firewall.backend: nftables") {
+				t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+			}
+			if _, err := os.Stat(filepath.Join(dir, "rules")); !os.IsNotExist(err) {
+				t.Fatalf("read-only command touched rule-set directory: %v", err)
+			}
+		})
+	}
+}
+
+func TestNFTVerifyRejectsZeroEligibleIngress(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("firewall: {backend: nftables}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// No command runner is needed: the compiled plan already proves that
+	// installed hooks could not admit LAN traffic.
+	t.Setenv("PATH", dir)
+	err := inspectNFT(t.Context(), path, filepath.Join(dir, "arp"), filepath.Join(dir, "rules"), true,
+		func(*model.Config) (netfilter.Topology, error) {
+			return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{}}}, nil
+		})
+	if err == nil || !strings.Contains(err.Error(), "no eligible LAN ingress") {
+		t.Fatalf("verify with zero eligible interfaces: %v", err)
+	}
+}
+
+func TestNativeDryRunEmitsRawBatchToEOF(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	if err := os.WriteFile(path, []byte("firewall: {backend: nftables}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := dryRunOutput(path, filepath.Join(dir, "arp"), filepath.Join(dir, "rules"), false,
+		func(*model.Config) (netfilter.Topology, error) { return netfilter.Topology{}, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got strings.Builder
+	if err := writeDryRun(&got, out, dir, false); err != nil {
+		t.Fatal(err)
+	}
+	before, batch, found := strings.Cut(got.String(), "# nft -f -\n")
+	if !found || before != "" || !strings.HasPrefix(batch, "create table ip keenproxy ") ||
+		!strings.Contains(batch, "hook prerouting priority -99;") ||
+		!strings.Contains(batch, "hook prerouting priority -98;") ||
+		!strings.Contains(batch, "hook forward priority -5;") ||
+		strings.Contains(batch, "iptables") || !strings.HasSuffix(batch, "\n") {
+		t.Fatalf("invalid native dry-run framing or missing hook priorities:\n%s", got.String())
+	}
+}
+
 func TestDryRunPreservesRoutingAcrossConfigMigration(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yaml")

@@ -113,6 +113,31 @@ func loadPrevious(t *testing.T, path string) *model.Config {
 	return cfg
 }
 
+func TestFirewallBackendSaveLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	putFile(t, path, []byte("firewall: {backend: nftables}\n"))
+	if err := Migrate(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadCurrent(t, path)
+	if got := cfg.Firewall.Backend; got != "nftables" {
+		t.Fatalf("backend after migration = %q, want nftables", got)
+	}
+
+	cfg.Firewall.Backend = "iptables"
+	saveConfig(t, path, cfg)
+	cfg.Firewall.Backend = "iptables-nft"
+	if err := Save(path, cfg); err == nil || !strings.Contains(err.Error(), "firewall.backend:") {
+		t.Fatalf("saving unsupported backend: %v", err)
+	}
+	if got := loadCurrent(t, path).Firewall.Backend; got != "iptables" {
+		t.Fatalf("current backend = %q, want iptables", got)
+	}
+	if got := loadPrevious(t, path).Firewall.Backend; got != "nftables" {
+		t.Fatalf("previous backend = %q, want nftables", got)
+	}
+}
+
 func saveConfig(t *testing.T, path string, cfg *model.Config) {
 	t.Helper()
 	if err := Save(path, cfg); err != nil {

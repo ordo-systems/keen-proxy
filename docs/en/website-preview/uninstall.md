@@ -39,4 +39,6 @@ The configuration and token remain under `/opt/etc/keenproxy/` on Entware or `/e
 
 ## If removal fails
 
+On native OpenWrt, uninstall stops before shutting down KeenProxy if `/usr/sbin/nft` is missing or not executable. Even with the `iptables` backend, the uninstaller needs it to check whether a previous run left a KeenProxy nftables table. Restore the executable for your firmware and retry from the LAN. Normal startup with `iptables` does not need `nft`.
+
 If the installer cannot remove a retained update guard, it reports an error and attempts to restore the previous installation and service state. If firewall tools also fail to restore protection, traffic can bypass interception. Keep sensitive clients isolated until you verify the result. Fix the reported problem from the LAN before retrying. Do not flush firewall rules or force-remove locks: keep the exact error and [ask for help](support.html) if the next step is unclear.

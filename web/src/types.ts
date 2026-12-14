@@ -219,6 +219,7 @@ export const maxMemoryLimitMiB = 8_796_093_022_207
 export interface Config {
  schema_version?: number
  filters?: {sources: FilterSource[]; exceptions:string[]}
+ firewall?: { backend?: 'iptables' | 'nftables' }
   api: {
     listen: string
     token_file: string

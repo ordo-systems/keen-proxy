@@ -55,6 +55,7 @@ type Daemon interface {
 	// without re-downloading the feed, only for the displayed config and list.
 	ApplyPendingSubscription(ctx context.Context, id, configRevision, pendingRevision string) error
 	Status(ctx context.Context) daemon.Status
+	FirewallStatus(ctx context.Context) daemon.FirewallStatus
 	Devices() []daemon.Device
 	NDMSPolicy() daemon.NDMSPolicyStatus
 	Stats(withSeries bool) stats.Snapshot
@@ -138,6 +139,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/domains", s.auth(s.domainStatus))
 	mux.Handle("POST /api/domains/resolve", s.auth(s.resolveDomains))
 	mux.Handle("GET /api/status", s.auth(s.status))
+	mux.Handle("GET /api/firewall/status", s.auth(s.firewallStatus))
 	mux.Handle("GET /api/config", s.auth(s.getConfig))
 	mux.Handle("GET /api/config/yaml", s.auth(s.yamlExport))
 	mux.Handle("POST /api/config/import", s.auth(s.yamlImport))
@@ -333,6 +335,11 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	}{s.D.Status(r.Context()), runningBuild})
 }
 
+func (s *Server) firewallStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, s.D.FirewallStatus(r.Context()))
+}
+
 func (s *Server) getConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	cfg := s.D.Config()
@@ -423,7 +430,10 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if !errors.Is(err, daemon.ErrConfigNotSaved) {
 			msg := err.Error()
-			if !tokenOK && errors.Is(err, daemon.ErrEngineApply) {
+			var rollback *daemon.ApplyRollbackError
+			if errors.As(err, &rollback) {
+				msg = rollback.Error()
+			} else if !tokenOK && errors.Is(err, daemon.ErrEngineApply) {
 				// Engine construction errors can echo bytes of local files referenced
 				// by saved raw profiles. Validation and compile reasons stay visible.
 				msg = "configuration could not be applied"

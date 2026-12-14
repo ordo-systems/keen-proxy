@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 // Runner executes external commands and permits recording substitutes in tests.
@@ -54,7 +56,7 @@ func runFirewallCommand(ctx context.Context, stdin, name string, args []string, 
 	return stdout.Bytes(), nil
 }
 
-// Firewall installs and removes rules through Entware iptables.
+// Firewall installs and removes the selected backend's owned rules.
 type Firewall struct {
 	Run      Runner
 	IPTables string // iptables executable name or path
@@ -66,9 +68,11 @@ func NewFirewall() *Firewall {
 	return &Firewall{Run: ExecRunner{}, IPTables: "iptables", Restore: "iptables-restore"}
 }
 
-// Apply loads owned chains and installs jumps idempotently, restoring rules
-// after an NDM firewall rebuild when needed.
+// Apply installs the selected backend's interception rules idempotently.
 func (f *Firewall) Apply(ctx context.Context, p Plan) error {
+	if p.Backend == model.FirewallBackendNFTables {
+		return f.applyNFT(ctx, p)
+	}
 	rules := p.Render()
 	if strings.Contains(rules, " --ctstate DNAT ") {
 		// Check the DNAT conntrack match before committing any table. Legacy
@@ -87,6 +91,30 @@ func (f *Firewall) Apply(ctx context.Context, p Plan) error {
 		if err := f.Run.Run(ctx, "", f.IPTables, "-w", "-t", j.Table, "-I", j.From, "1", "-j", j.To); err != nil {
 			return describeJumpInsertFailure(ctx, j, err)
 		}
+	}
+	return nil
+}
+
+// PreflightIPTables checks that the legacy tools can read the hooks and
+// validate the candidate rules without applying them during a backend switch.
+func (f *Firewall) PreflightIPTables(ctx context.Context, p Plan) error {
+	probed := map[[2]string]bool{}
+	for _, j := range p.Jumps() {
+		key := [2]string{j.Table, j.From}
+		if probed[key] {
+			continue
+		}
+		if err := f.Run.Run(ctx, "", f.IPTables, "-w", "-t", j.Table, "-S", j.From); err != nil {
+			return fmt.Errorf("inspect iptables %s/%s: %w", j.Table, j.From, err)
+		}
+		probed[key] = true
+	}
+	if p.DNSPort == 0 {
+		// The production plan gets the actual port after binding the sockets.
+		p.DNSPort = 1
+	}
+	if err := f.restore(ctx, p.Render(), "--test"); err != nil {
+		return fmt.Errorf("validate iptables firewall: %w", err)
 	}
 	return nil
 }
@@ -141,9 +169,12 @@ func restoreRejectsWait(err error) bool {
 		bytes.HasSuffix(firstLine, []byte(": unrecognized option: w"))
 }
 
-// Detach removes only the exact owned entry jumps, leaving their chains and
-// unrelated rules untouched. A missing jump is already detached.
+// Detach disables interception by removing the owned native table or the exact
+// iptables entry jumps, leaving unrelated rules untouched.
 func (f *Firewall) Detach(ctx context.Context, p Plan) error {
+	if p.Backend == model.FirewallBackendNFTables {
+		return f.RemoveNFT(ctx)
+	}
 	return f.detach(ctx, p, false)
 }
 
@@ -194,11 +225,13 @@ func missingJumpTarget(stderr []byte, target string) bool {
 	return bytes.Contains(stderr, []byte("Couldn't load target `"+target+"':No such file or directory"))
 }
 
-// Remove detaches jumps before flushing and deleting owned chains so client
-// DNS immediately returns to the router resolver (fail-open).
+// Remove removes owned rules so clients return to the router resolver.
 func (f *Firewall) Remove(ctx context.Context, p Plan) error {
 	if err := f.Detach(ctx, p); err != nil {
 		return err
+	}
+	if p.Backend == model.FirewallBackendNFTables {
+		return nil
 	}
 	var errs []error
 	jumps := p.Jumps()
@@ -220,8 +253,7 @@ func (f *Firewall) Remove(ctx context.Context, p Plan) error {
 	return errors.Join(errs...)
 }
 
-// Healthy checks that all required jumps exist; owned chains without their
-// entry jumps do not count as healthy.
+// Healthy checks that all required interception hooks are active.
 func (f *Firewall) Healthy(ctx context.Context, p Plan) bool {
 	return f.Check(ctx, p) == nil
 }

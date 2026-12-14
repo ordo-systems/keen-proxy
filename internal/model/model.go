@@ -58,6 +58,7 @@ type Config struct {
 	LAN           LAN            `yaml:"lan" json:"lan"`
 	DNS           DNS            `yaml:"dns" json:"dns"`
 	Intercept     Intercept      `yaml:"intercept" json:"intercept"`
+	Firewall      Firewall       `yaml:"firewall,omitempty" json:"firewall,omitzero"`
 	OpenWrtScope  *OpenWrtScope  `yaml:"openwrt_scope,omitempty" json:"openwrt_scope,omitempty"`
 	GeoIP         GeoIP          `yaml:"geoip" json:"geoip"`
 	Failover      Failover       `yaml:"failover" json:"failover"`
@@ -659,6 +660,15 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	c.LAN.validate(add)
 	c.boundMultiLANRules(add)
 	c.validateOpenWrtScope(add)
+	switch backend := c.Firewall.EffectiveBackend(); backend {
+	case FirewallBackendIPTables:
+	case FirewallBackendNFTables:
+		if c.OpenWrtScope != nil {
+			add("openwrt_scope: cannot be combined with firewall.backend nftables")
+		}
+	default:
+		add("firewall.backend: unknown backend %q", backend)
+	}
 	if mib := c.System.MemoryLimitMiB; mib != nil && (*mib < 1 || *mib > maxMemoryLimitMiB) {
 		add("system.memory_limit_mib: must be a positive integer no greater than %d", maxMemoryLimitMiB)
 	}
@@ -673,11 +683,16 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 		add("intercept.route_table: %d outside range 1–252", c.Intercept.RouteTable)
 	}
 	fakeIP := len(c.fakeIPNames(add)) != 0
+	if fakeIP && c.Firewall.Backend == FirewallBackendNFTables {
+		add("fake_ip: cannot be combined with firewall.backend nftables")
+	}
 	if fakeIP && (c.Intercept.Mode != InterceptTProxy || len(c.LAN.AdditionalInterfaces) != 0 || c.OpenWrtScope != nil) {
 		add("fake_ip: requires TPROXY and a single ordinary LAN ingress")
 	}
 	if listen, err := netip.ParseAddrPort(c.DNS.Listen); err != nil {
 		add("dns.listen: %v", err)
+	} else if c.Firewall.Backend == FirewallBackendNFTables && listen.Port() == 0 {
+		add("dns.listen: firewall.backend nftables requires a fixed nonzero port")
 	} else if fakeIP && listen.Addr() != netip.IPv4Unspecified() {
 		add("fake_ip: requires the IPv4 wildcard DNS listen address (0.0.0.0)")
 	} else if len(c.LAN.AdditionalInterfaces) != 0 && listen.Addr() != netip.IPv4Unspecified() {

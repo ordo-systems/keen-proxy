@@ -367,15 +367,14 @@ ensure_openwrt_firewall_tools() {
             set -- "$@" kmod-nft-nat
         fi
     fi
-    if [ "$planned_udp" = 1 ] && ! native_tproxy_tools_ready; then
+    if [ "$planned_firewall" = iptables-tproxy ] && ! native_tproxy_tools_ready; then
         set -- "$@" iptables-mod-tproxy
     fi
     if [ "$#" -ne 0 ]; then install_openwrt_packages "$@"; fi
-    verify_openwrt_tproxy_tools
 }
 
 verify_openwrt_tproxy_tools() {
-    if [ "$planned_udp" = 1 ]; then
+    if [ "$planned_firewall" = iptables-tproxy ]; then
         native_tproxy_tools_ready || fail 'OpenWrt TPROXY tools unavailable; check the firmware and its packet-filter modules'
     fi
 }
@@ -405,12 +404,16 @@ install_entware_packages() {
     "$prefix/bin/opkg" update && "$prefix/bin/opkg" install "$@" || fail "cannot install Entware $*"
 }
 
-ensure_firewall_tools() {
+provision_iptables_tools() {
     if [ "$platform" = openwrt ]; then
         ensure_openwrt_firewall_tools
     elif [ ! -x "$prefix/sbin/iptables" ] || [ ! -x "$prefix/sbin/iptables-restore" ]; then
         install_entware_packages iptables
     fi
+}
+
+verify_iptables_tools() {
+    if [ "$platform" = openwrt ]; then verify_openwrt_tproxy_tools; fi
     [ -x "$prefix/$firewall_path/iptables" ] && [ -x "$prefix/$firewall_path/iptables-restore" ] || fail 'iptables tools are missing'
     if firewall_probe /dev/null "$prefix/$firewall_path/iptables" -t nat -S; then
         if [ -n "$firewall_error" ]; then printf '%s\n' "$firewall_error" >&2; fi
@@ -560,7 +563,7 @@ hold_forwarding() {
         fi
     fi
     if [ "$held4" = 0 ]; then
-        if guard_rule "$guard4" -I; then
+        if [ -x "$guard4" ] && guard_rule "$guard4" -I; then
             held4=1
         elif [ "$require_guard" = 1 ]; then
             # Undo only the IPv6 guard installed by this attempt.
@@ -629,11 +632,65 @@ release_forwarding() {
     return "$release_result"
 }
 
-start_release() {
-    service_action start || return 1
-    [ "$check_routing$held4$held6" != 000 ] || return 0
-    wait_for_interception "${1:-previous}"
+candidate_plan() {
+    # Older dry-runs can print credentials. Retain only the required legacy
+    # conntrack test input; native candidates check their own batch in place.
+    { "$1" -dry-run -config "$2" 2>/dev/null && printf '\n# KeenProxy validation complete\n'; } |
+        awk -v file="${3:-$work/candidate-firewall}" '
+            BEGIN { printf "%s", "" > file }
+            $0 == "# nft -f -" { nft = 1 }
+            nft { next }
+            $0 == "# iptables-restore --noflush" { firewall = 1; next }
+            $0 == "# jumps" { firewall = 0; jumps = 1 }
+            firewall && /^(\*(nat|mangle|filter)$|:|-A |COMMIT$)/ {
+                print > file
+                if ($0 ~ / --ctstate DNAT /) dnat = 1
+            }
+            jumps && /^iptables[[:space:]].*[[:space:]]-j[[:space:]]+KEENPROXY_UDP[[:space:]]*$/ { udp = 1 }
+            END {
+                if ($0 != "# KeenProxy validation complete") exit 1
+                if (!dnat) {
+                    close(file)
+                    printf "%s", "" > file
+                }
+                if (nft) print "nftables"
+                else if (udp) print "iptables-tproxy"
+                else if (jumps) print "iptables"
+                else print "unknown"
+            }'
 }
+
+record_previous_firewall() {
+    [ "$platform" = openwrt ] || return 0
+    previous_config_sha=$(checksum "$config" 2>/dev/null || :)
+    previous_firewall=$(candidate_plan "$prefix/$binary_path" "$config" /dev/null) ||
+        previous_firewall=unverified
+}
+
+start_release() (
+    start_mode=${1:-previous}
+    start_firewall=$planned_firewall
+    # Rollback readiness belongs to the restored release, not to the failed
+    # candidate. In particular, do not release an xtables guard based on the
+    # old jumps when the restored backend is native nftables.
+    if [ "$start_mode" = previous ]; then
+        start_firewall=$previous_firewall
+        if [ "$platform" = openwrt ] &&
+            { [ "$start_firewall" = unverified ] || [ "$previous_config_sha" != "$(checksum "$config" 2>/dev/null || :)" ]; }; then
+            start_firewall=$(candidate_plan "$prefix/$binary_path" "$config" /dev/null) ||
+                start_firewall=unverified
+        fi
+    fi
+    if [ "$start_firewall" = unverified ]; then require_nft_cleanup_tool || return 1; fi
+    if [ "$start_firewall" != nftables ]; then cleanup_nft_table || return 1; fi
+    service_action start || return 1
+    if [ "$start_firewall" = unverified ]; then
+        echo 'KeenProxy: previous service started, but its firewall backend could not be verified' >&2
+        return 1
+    fi
+    if [ "$check_routing$held4$held6" = 000 ] && [ "$start_firewall" != nftables ]; then return 0; fi
+    wait_for_interception "$start_mode" "$start_firewall"
+)
 
 wait_for_interception() {
     attempts=5
@@ -642,16 +699,18 @@ wait_for_interception() {
         if [ "${1:-}" != running ] && [ -r "$state/startup-state" ]; then
             case "$(cat "$state/startup-state")" in 'management-only '*) break ;; esac
         fi
+        if [ "$2" = nftables ]; then
+            "$prefix/$binary_path" -verify-nft -config "$config" >/dev/null 2>&1 && return 0
         # Older controllers return at the DNS jump. The daemon restores the
         # UDP chain before attaching any jumps, and attaches its jump last.
-        if "$guard4" -w -t nat -C PREROUTING -j KEENPROXY_DNS >/dev/null 2>&1 &&
+        elif "$guard4" -w -t nat -C PREROUTING -j KEENPROXY_DNS >/dev/null 2>&1 &&
             "$guard4" -w -t nat -C PREROUTING -j KEENPROXY_TCP >/dev/null 2>&1; then
-            if [ "${1:-}" != previous ] && [ "$planned_udp" = 0 ]; then return 0; fi
+            if [ "$1" != previous ] && [ "$2" = iptables ]; then return 0; fi
             if mangle=$("$guard4" -w -t mangle -S 2>/dev/null); then
                 if printf '%s\n' "$mangle" | grep -Fxq -- '-A PREROUTING -j KEENPROXY_UDP'; then
                     return 0
                 fi
-                if { [ "${1:-}" = previous ] || [ "$planned_udp" = unknown ]; } &&
+                if { [ "$1" = previous ] || [ "$2" = unknown ]; } &&
                     ! printf '%s\n' "$mangle" | grep -Fxq -- '-N KEENPROXY_UDP'; then
                     return 0
                 fi
@@ -661,6 +720,9 @@ wait_for_interception() {
         if [ "$attempts" -gt 0 ]; then sleep 1; fi
     done
     echo 'KeenProxy: traffic interception is not active' >&2
+    if [ "$2" = nftables ]; then
+        echo 'KeenProxy: run the installed binary with -verify-nft -config <settings path> for details' >&2
+    fi
     return 1
 }
 
@@ -818,11 +880,48 @@ owned_netfilter_hook() {
     } < "$1"
 }
 
+require_nft_cleanup_tool() {
+    if [ "$platform" = openwrt ] && [ ! -x "$nft" ]; then
+        echo 'KeenProxy: cannot verify nftables cleanup; restore /usr/sbin/nft and retry from the LAN' >&2
+        return 1
+    fi
+}
+
+# A stopped or interrupted installation can leave its table behind. Never
+# target a name for deletion: it could have been replaced after inspection.
+cleanup_nft_table() (
+    [ "$platform" = openwrt ] && [ -x "$nft" ] || return 0
+    tables=$(LC_ALL=C "$nft" list tables) || return 1
+    printf '%s\n' "$tables" | grep -Fxq 'table ip keenproxy' || return 0
+    listing=$(LC_ALL=C "$nft" -a -t list table ip keenproxy) || return 1
+    handle=$(printf '%s\n' "$listing" | awk '
+        NR == 1 {
+            if ($0 ~ /^table ip keenproxy \{ # handle [1-9][0-9]*$/) handle = $NF
+            next
+        }
+        /^[[:space:]]*$/ { next }
+        !body && /^\tflags (dormant|owner|persist)(, ?(dormant|owner|persist))*$/ { next }
+        !body && /^\tcomment "keenproxy-managed-v1"$/ { owned = 1 }
+        { body = 1 }
+        END {
+            if (!handle || $0 != "}") exit 1
+            if (owned) print handle
+        }') || return 1
+    [ -n "$handle" ] || return 0
+    if pidof keenproxy >/dev/null 2>&1; then
+        echo 'KeenProxy: process is running; not removing the nftables table' >&2
+        return 1
+    fi
+    "$nft" delete table ip handle "$handle"
+)
+
 uninstall_release() {
     lock_service
+    require_nft_cleanup_tool || return 1
     hook=etc/ndm/netfilter.d/99-keenproxy.sh
     if [ ! -e "$service" ] && [ ! -L "$service" ] &&
         [ ! -e "$prefix/$binary_path" ] && [ ! -L "$prefix/$binary_path" ]; then
+        cleanup_nft_table || fail 'could not clean up the KeenProxy nftables table'
         if owned_netfilter_hook "$prefix/$hook"; then
             if pidof keenproxy >/dev/null 2>&1; then
                 fail 'unmanaged process is running; no files removed'
@@ -840,11 +939,13 @@ uninstall_release() {
     for path in $payload; do backup_file "$path"; done
     save_autostart
     if service_action check; then
+        record_previous_firewall
         restart_previous=1
         service_action stop || fail 'service did not stop cleanly; no files removed'
     elif pidof keenproxy >/dev/null 2>&1; then
         fail 'unmanaged process is running; no files removed'
     fi
+    cleanup_nft_table || fail 'could not clean up the KeenProxy nftables table'
     # Clean shutdown normally removed the hook. Include any owned leftover in
     # the transaction so uninstall rollback also restores it.
     if owned_netfilter_hook "$prefix/$hook"; then
@@ -861,6 +962,7 @@ uninstall_release() {
 }
 
 service="$prefix/$service_path"
+config="$prefix/etc/keenproxy/config.yaml"
 payload="$binary_path $service_path $release_record"
 # Reject linked ancestors too: an isolated root must never redirect writes.
 for path in $payload etc/keenproxy/config.yaml; do
@@ -890,10 +992,13 @@ autostart_saved=0
 was_enabled=0
 guard4="$prefix/$firewall_path/iptables"
 guard6="$prefix/$firewall_path/ip6tables"
+nft="$prefix/$firewall_path/nft"
 held4=0
 held6=0
 check_routing=0
-planned_udp=unknown
+planned_firewall=unknown
+previous_firewall=unknown
+previous_config_sha=
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 lock_installer
@@ -951,7 +1056,6 @@ for name in $names; do
 done
 grep -Fxq "$marker" "$work/$controller" || retry_release_bootstrap 'release controller is not managed by this installer'
 
-config="$prefix/etc/keenproxy/config.yaml"
 config_source="$config"
 if [ ! -f "$config" ]; then
     if [ "$platform" = openwrt ]; then
@@ -962,31 +1066,14 @@ if [ ! -f "$config" ]; then
     config_source="$work/config.yaml"
 fi
 chmod 755 "$work/$asset"
-candidate_plan() {
-    # Older dry-runs can print credentials. Retain only the firewall section
-    # for candidates that require the DNAT conntrack match.
-    { "$1" -dry-run -config "$2" 2>/dev/null && printf '\n# KeenProxy validation complete\n'; } |
-        awk -v file="$work/candidate-firewall" '
-            BEGIN { printf "%s", "" > file }
-            $0 == "# iptables-restore --noflush" { firewall = 1; next }
-            $0 == "# jumps" { firewall = 0; jumps = 1 }
-            firewall && /^(\*(nat|mangle|filter)$|:|-A |COMMIT$)/ {
-                print > file
-                if ($0 ~ / --ctstate DNAT /) dnat = 1
-            }
-            jumps && /^iptables[[:space:]].*[[:space:]]-j[[:space:]]+KEENPROXY_UDP[[:space:]]*$/ { udp = 1 }
-            END {
-                if ($0 != "# KeenProxy validation complete") exit 1
-                if (!dnat) {
-                    close(file)
-                    printf "%s", "" > file
-                }
-                if (jumps) print udp + 0
-                else print "unknown"
-            }'
-}
-
 verify_candidate_firewall() {
+    if [ "$planned_firewall" = nftables ]; then
+        [ "$platform" = openwrt ] || fail 'native nftables requires OpenWrt firewall4'
+        "$staged_binary" -check-nft -config "$1" >/dev/null 2>&1 ||
+            fail 'candidate nftables preflight failed; run the candidate with -check-nft -config <settings path> for details'
+        return 0
+    fi
+    verify_iptables_tools
     [ -s "$work/candidate-firewall" ] || return 0
     firewall_probe "$work/candidate-firewall" "$prefix/$firewall_path/iptables-restore" --noflush --test && return 0
     [ "$?" -ne 2 ] || fail 'xtables lock remained busy during candidate firewall preflight; retry the update'
@@ -997,13 +1084,13 @@ refresh_candidate_plan() {
     # A concurrent Apply may have changed the config before the old daemon stopped.
     current_sha=$(checksum "$config") || return 1
     if [ "$current_sha" != "$config_sha" ]; then
-        planned_udp=$(candidate_plan "$staged_binary" "$config") || return 1
+        planned_firewall=$(candidate_plan "$staged_binary" "$config") || return 1
         config_sha=$current_sha
     fi
 }
 
 config_sha=$(checksum "$config_source") || fail 'could not read configuration for validation'
-planned_udp=$(candidate_plan "$work/$asset" "$config_source") ||
+planned_firewall=$(candidate_plan "$work/$asset" "$config_source") ||
     retry_release_bootstrap 'candidate binary or configuration failed validation'
 
 if [ -e "$service" ] || [ -L "$service" ]; then
@@ -1029,13 +1116,12 @@ cp -p "$work/$controller" "$work/payload/$service_path"
 [ "$(checksum "$work/payload/$service_path")" = "$controller_sha" ] ||
     fail 'staged controller differs from the verified release'
 
-ensure_firewall_tools
+if [ "$planned_firewall" != nftables ]; then provision_iptables_tools; fi
 lock_service
 if [ "$config_source" = "$config" ]; then
     refresh_candidate_plan || fail 'configuration changed and failed candidate validation'
-    if [ "$platform" = openwrt ]; then verify_openwrt_tproxy_tools; fi
 fi
-verify_candidate_firewall
+verify_candidate_firewall "$config_source"
 if [ -f "$service" ]; then save_autostart; fi
 if [ -f "$service" ] && service_action check; then was_running=1; fi
 if [ "$was_running" = 0 ] && pidof keenproxy >/dev/null 2>&1; then
@@ -1065,6 +1151,7 @@ if [ -f "$service" ]; then
     if [ "$guard_needed" = 1 ]; then hold_forwarding; fi
 fi
 if [ "$changed" = 1 ] && [ "$was_running" = 1 ]; then
+    record_previous_firewall
     restart_previous=1
     service_action stop || fail 'previous service did not stop cleanly'
 fi
@@ -1073,7 +1160,7 @@ refresh_candidate_plan || fail 'configuration changed and failed candidate valid
 # Apply can still race the shutdown. Recheck without running a package manager
 # while the old service is stopped; failure restarts it without replacing files.
 if [ "$platform" = openwrt ]; then verify_openwrt_tproxy_tools; fi
-if [ "$validated_sha" != "$config_sha" ]; then verify_candidate_firewall; fi
+if [ "$validated_sha" != "$config_sha" ]; then verify_candidate_firewall "$config"; fi
 if [ "$changed" = 1 ]; then
     replacing=1
     install_payload || fail 'could not install staged files'
@@ -1087,7 +1174,7 @@ if [ "$changed" = 1 ]; then
 elif [ "$was_running" = 0 ]; then
     start_release candidate || fail 'service failed to start with routing'
 else
-    wait_for_interception running || fail 'running service does not have active routing'
+    wait_for_interception running "$planned_firewall" || fail 'running service does not have active routing'
 fi
 release_forwarding routed || fail 'could not release forwarding guard'
 printf 'KeenProxy %s (%s) installed. Configuration: %s\n' "$tag" "$asset" "$config"

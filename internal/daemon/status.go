@@ -94,7 +94,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	if d.dns != nil {
 		st.DNS = d.dns.Addr()
 	}
-	st.Firewall = d.planOn && !d.planPending && !d.planDetachPending && !d.dependenciesPending && d.opt.Firewall.Healthy(ctx, d.plan)
+	st.Firewall = d.firewallPlanReadyLocked() && d.opt.Firewall.Healthy(ctx, d.plan) && d.nativeRouteHealthyLocked()
 	// A pending rollback keeps the previous snapshot even if d.cfg was briefly
 	// replaced while preparing a rejected draft.
 	scopeCfg := d.cfg

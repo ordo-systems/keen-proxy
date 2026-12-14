@@ -25,6 +25,7 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		edit func(*Config)
 		want string
 	}{
+		{"native firewall", func(c *Config) { c.Firewall.Backend = "nftables" }, "openwrt_scope: cannot be combined with firewall.backend nftables"},
 		{"wrong inlet", func(c *Config) { c.OpenWrtScope.Ingress = "not-lan" }, "openwrt_scope.ingress"},
 		{"WAN inlet", func(c *Config) { c.LAN.WAN = c.OpenWrtScope.Ingress }, "openwrt_scope.ingress"},
 		{"legacy NDMS", func(c *Config) { c.NDMSPolicy = "Policy0" }, "cannot be combined with Keenetic NDMS"},

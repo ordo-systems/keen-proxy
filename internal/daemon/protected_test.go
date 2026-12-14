@@ -18,22 +18,28 @@ import (
 )
 
 func TestTopologyReadFailureQueuesSameIngressRollback(t *testing.T) {
+	t.Run("detach confirmed", func(t *testing.T) { testTopologyReadFailureQueuesSameIngressRollback(t, false) })
+	t.Run("detach failed", func(t *testing.T) { testTopologyReadFailureQueuesSameIngressRollback(t, true) })
+}
+
+func testTopologyReadFailureQueuesSameIngressRollback(t *testing.T, denyDetach bool) {
 	holdMemoryLimit(t)
 	ctx := t.Context()
 	cfg := quietConfig(t)
 	cfg.Networks = []model.Network{{Name: "LAN", CIDR: "192.168.7.0/24", Mode: model.ModeSplit}}
-	runner := &watchdogRunner{missing: true}
+	runner := &topologyDetachRunner{watchdogRunner: &watchdogRunner{missing: true}}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
 
+	rollbackErr := errors.New("rollback route dump interrupted")
 	reads := 0
 	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		reads++
-		switch reads {
-		case 2:
+		switch {
+		case reads == 2:
 			return netfilter.Topology{ProtectedPrefixes: []netip.Prefix{netip.MustParsePrefix("198.18.0.0/24")}}, nil
-		case 3:
-			return netfilter.Topology{}, errors.New("rollback route dump interrupted")
+		case reads == 3 && !denyDetach:
+			return netfilter.Topology{}, rollbackErr
 		default:
 			return netfilter.Topology{ProtectedPrefixes: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}}, nil
 		}
@@ -44,12 +50,24 @@ func TestTopologyReadFailureQueuesSameIngressRollback(t *testing.T) {
 	draft := d.Config()
 	draft.DNS.BypassSources = []string{"192.168.7.53"}
 	runner.applyErr, runner.applyErrAt = errors.New("reject draft firewall"), 2
-	if err := d.Apply(ctx, draft); !errors.Is(err, runner.applyErr) {
-		t.Fatalf("draft Apply returned %v", err)
+	runner.denyDetach = denyDetach
+	err := d.Apply(ctx, draft)
+	if !errors.Is(err, runner.applyErr) || !errors.Is(err, errInstallInterception) ||
+		!strings.Contains(err.Error(), "rollback failed") ||
+		strings.Contains(err.Error(), "detach failed") != denyDetach ||
+		strings.Contains(err.Error(), runner.applyErr.Error()) || strings.Contains(err.Error(), rollbackErr.Error()) ||
+		strings.Contains(err.Error(), "xtables lock is busy") {
+		t.Errorf("draft Apply returned unexpected rollback error: %v", err)
 	}
-	if reads != 3 || d.rollbackPending == nil || d.planOn || d.planPending || !runner.missing || len(d.Config().DNS.BypassSources) != 0 {
-		t.Fatal("failed rollback read did not retain the previous configuration with its hooks detached")
+	wantReads := 3
+	if denyDetach {
+		wantReads = 2 // Rollback stops at the still-failing detach before reading topology.
 	}
+	if reads != wantReads || d.rollbackPending == nil || d.planOn != denyDetach || d.planPending ||
+		d.planDetachPending != denyDetach || runner.missing == denyDetach || len(d.Config().DNS.BypassSources) != 0 {
+		t.Fatal("failed rollback read did not retain previous configuration and correct detach state")
+	}
+	runner.denyDetach = false
 	d.checkFirewallEvent(ctx, "netfilter_hook")
 	if runner.applyCalls != 2 {
 		t.Fatal("firewall hook retried an unprepared draft")
@@ -254,7 +272,7 @@ func TestIngressBudgetKeepsManagementAvailableOnStartup(t *testing.T) {
 
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), func(ctx context.Context, cfg *model.Config) error {
-		err := d.applyProtectedLocked(ctx, cfg, netfilter.Topology{}, ndmsRouting{})
+		err := d.applyProtectedLocked(ctx, cfg, netfilter.Topology{}, ndmsRouting{}, true)
 		if !errors.Is(err, compile.ErrIngressRuleBudget) {
 			t.Errorf("startup activation returned %v, want budget rejection", err)
 		}

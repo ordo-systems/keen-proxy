@@ -24,6 +24,9 @@ class NativeFixture(BootstrapFixture):
         self.executable(self.prefix / 'sbin/procd', 'exit 0')
         for name in ('iptables', 'iptables-restore', 'ip6tables'):
             self.executable(self.prefix / 'usr/sbin' / name, 'exit 0')
+        self.executable(self.prefix / 'usr/sbin/nft', '''
+case "$*" in 'list tables') exit 0 ;; *) exit 1 ;; esac
+''')
         # rc.common is an external OpenWrt boundary, not an alternative installer.
         self.executable(self.prefix / 'etc/rc.common', '''
 service=$1
@@ -388,6 +391,194 @@ exec /usr/bin/mktemp "$@"''')
         result = self.install('--version', 'v1.2.3', '--expect-current', 'v1.2.2')
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.requests.exists())
+
+
+class NativeNFTTest(NativeFixture):
+    def nft_release(self, tag):
+        return self.release(tag, dry_run='''
+case "$1" in
+    -dry-run)
+        printf '%s\\n' 'synthetic-password' '# nft -f -' \\
+            'create table ip keenproxy { comment "keenproxy-managed-v1"; }' ;;
+    -check-nft|-verify-nft)
+        [ "$#" -eq 3 ] && [ "$2" = -config ] && [ -f "$3" ] || exit 99
+        printf '%s\\n' "$1" >> "$KEENPROXY_PREFIX/actions"
+        case "$1" in
+            -check-nft)
+                if [ -f "$KEENPROXY_PREFIX/reject-nft-preflight" ]; then
+                    echo synthetic-password >&2
+                    exit 1
+                fi ;;
+            -verify-nft)
+                [ -f "$KEENPROXY_PREFIX/running" ] &&
+                    [ ! -f "$KEENPROXY_PREFIX/reject-nft-readiness" ] ;;
+        esac ;;
+    *) exit 99 ;;
+esac
+''')
+
+    def test_native_install_uses_preflight_and_live_verification_without_xtables(self):
+        candidate = self.nft_release('v1.2.3')
+        for name in ('iptables', 'iptables-restore', 'ip6tables'):
+            (self.prefix / 'usr/sbin' / name).unlink()
+
+        result = self.install('--no-pkg-install')
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_installed(candidate)
+        self.assertEqual((self.prefix / 'actions').read_text().splitlines(), [
+            '-check-nft', f'{self.service} start', '-verify-nft', f'{self.service} enable',
+        ])
+        self.assertNotIn('synthetic-password', result.stdout + result.stderr)
+
+    def test_native_preflight_failure_leaves_previous_service_running(self):
+        first = self.release('v1.2.3')
+        self.assert_panel_access(self.install())
+        actions = self.prefix / 'actions'
+        before = actions.read_text()
+        self.nft_release('v1.2.4')
+        (self.prefix / 'reject-nft-preflight').touch()
+
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('candidate nftables preflight failed', result.stderr)
+        self.assertNotIn('synthetic-password', result.stdout + result.stderr)
+        self.assertEqual(actions.read_text(), before + '-check-nft\n')
+        self.assert_installed(first)
+
+    def test_failed_live_verification_rolls_back_to_previous_native_release(self):
+        first = self.nft_release('v1.2.3')
+        self.assert_panel_access(self.install())
+        next_release = self.nft_release('v1.2.4')
+        next_release.write_text(next_release.read_text().replace(
+            '[ ! -f "$KEENPROXY_PREFIX/reject-nft-readiness" ]', 'false'))
+        self.write_checksums(next_release.parent)
+        self.command('sleep', 'exit 0')
+        actions = self.prefix / 'actions'
+        actions.write_text('')
+
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_installed(first)
+        observed = actions.read_text().splitlines()
+        self.assertLess(observed.index('-check-nft'), observed.index(f'{self.service} stop'))
+        self.assertIn('-verify-nft', observed[observed.index(f'{self.service} start') + 1:])
+        self.assertEqual(observed[-2:], [f'{self.service} start', '-verify-nft'])
+
+    def test_failed_previous_dry_run_does_not_prevent_service_rollback(self):
+        first = self.release('v1.2.3', dry_run='''
+if [ -f "$KEENPROXY_PREFIX/reject-previous-dry-run" ]; then
+    echo synthetic-password
+    exit 1
+fi
+''')
+        self.assert_panel_access(self.install())
+        (self.prefix / 'reject-previous-dry-run').touch()
+        self.release('v1.2.4', start=False)
+        self.executable(self.prefix / 'usr/sbin/iptables', '''
+case "$*" in
+    *'-D FORWARD'*) touch "$KEENPROXY_PREFIX/guard-released" ;;
+esac
+exit 0
+''')
+
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assert_installed(first)
+        self.assertIn('firewall backend could not be verified', result.stderr)
+        self.assertNotIn('synthetic-password', result.stdout + result.stderr)
+        self.assertFalse((self.prefix / 'guard-released').exists())
+
+    def install_nft_boundary(self):
+        self.executable(self.prefix / 'usr/sbin/nft', '''
+table="$KEENPROXY_PREFIX/nft-table"
+case "$*" in
+    'list tables')
+        cat "$KEENPROXY_PREFIX/other-nft-tables"
+        if [ -f "$table" ]; then printf '%s\\n' 'table ip keenproxy'; fi ;;
+    '-a -t list table ip keenproxy')
+        [ ! -f "$KEENPROXY_PREFIX/nft-unreadable" ] && cat "$table" ;;
+    'delete table ip handle 17') rm "$table" ;;
+    *) exit 99 ;;
+esac
+''')
+        unrelated = self.prefix / 'other-nft-tables'
+        unrelated.write_text('table inet fw4\ntable inet keenproxy\ntable ip unrelated\n')
+        return self.prefix / 'nft-table', unrelated
+
+    def test_uninstall_cleans_only_owned_nft_table_even_without_payload(self):
+        table, unrelated = self.install_nft_boundary()
+        listing = ('table ip keenproxy { # handle 17\n\n'
+                   '\tflags dormant\n\tcomment "keenproxy-managed-v1"\n'
+                   '\tchain prerouting { # handle 9\n\t}\n}\n')
+        other_tables = unrelated.read_text()
+        for managed in (True, False):
+            with self.subTest(managed=managed):
+                if managed:
+                    self.nft_release('v1.2.3')
+                    self.assert_panel_access(self.install())
+                table.write_text(listing)
+
+                result = self.install('--uninstall')
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse(table.exists())
+                self.assertFalse(self.binary.exists())
+                self.assertEqual(unrelated.read_text(), other_tables)
+
+    def test_uninstall_does_not_take_ownership_from_late_comment(self):
+        table, _ = self.install_nft_boundary()
+        for body in ('\tchain prerouting { # handle 9\n'
+                     '\t\tcomment "keenproxy-managed-v1"\n\t}\n',
+                     '\tcomment "foreign-owned"\n'
+                     '\tcomment "keenproxy-managed-v1"\n'):
+            with self.subTest(body=body):
+                listing = f'table ip keenproxy {{ # handle 17\n{body}}}\n'
+                table.write_text(listing)
+
+                result = self.install('--uninstall')
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(table.read_text(), listing)
+
+    def test_uninstall_fails_closed_when_ownership_cannot_be_read(self):
+        table, _ = self.install_nft_boundary()
+        for unreadable in (True, False):
+            with self.subTest(unreadable=unreadable):
+                table.write_text('table ip keenproxy { # handle -17\n'
+                                 '\tcomment "keenproxy-managed-v1"\n}\n')
+                flag = self.prefix / 'nft-unreadable'
+                if unreadable:
+                    flag.touch()
+                else:
+                    flag.unlink()
+
+                result = self.install('--uninstall')
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(table.exists())
+
+    def test_uninstall_without_executable_nft_leaves_previous_service_running(self):
+        first = self.nft_release('v1.2.3')
+        self.assert_panel_access(self.install())
+        actions = self.prefix / 'actions'
+        before = actions.read_bytes()
+        nft = self.prefix / 'usr/sbin/nft'
+        nft.unlink()
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                if not missing:
+                    nft.write_text('#!/bin/sh\nexit 0\n')
+
+                result = self.install('--uninstall')
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('restore /usr/sbin/nft', result.stderr)
+                self.assertEqual(actions.read_bytes(), before)
+                self.assert_installed(first)
 
 
 class NativeSafetyTest(NativeFixture):

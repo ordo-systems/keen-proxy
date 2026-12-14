@@ -23,7 +23,9 @@ func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config) (
 	if err := ctx.Err(); err != nil {
 		return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 	}
-	if d.planDetachPending {
+	// A reverse migration must validate tools and rules before attempting
+	// any pending native detach. applyProtectedLocked will detach after validation.
+	if d.planDetachPending && !d.switchingToIPTablesLocked(cfg) {
 		if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
 			return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 		}
@@ -158,7 +160,7 @@ func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter
 	}
 	// Legacy single-ingress does not depend on the runtime interface snapshot.
 	multiLAN := len(d.cfg.LAN.AdditionalInterfaces) != 0
-	ingressChanged := (multiLAN || d.cfg.OpenWrtScope != nil) && !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
+	ingressChanged := (multiLAN || d.cfg.OpenWrtScope != nil || isNativeNFT(d.plan)) && !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
 	guardChanged := (scope.guard != compile.ScopeGuardNone) != d.plan.ScopeGuardOnly ||
 		(scope.guard == compile.ScopeGuardDropTCP && d.scopeBoundIfIndex != 0)
 	if !d.dependenciesPending && !protectedChanged && !ingressChanged && !guardChanged && !scope.dnsReopened {

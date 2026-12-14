@@ -211,6 +211,7 @@ func Compile(in Input) (Output, error) {
 		interfaces = in.IngressInterfaces
 	}
 	plan := netfilter.Plan{
+		Backend:           c.Firewall.EffectiveBackend(),
 		FakeIP:            len(fakeIPNames) != 0,
 		BlockEncryptedDNS: c.DNS.BlockEncrypted,
 		DNSBypassSources:  dnsBypass,

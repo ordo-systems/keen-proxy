@@ -67,6 +67,9 @@ func (f *fakeDaemon) Apply(ctx context.Context, c *model.Config) error {
 	return nil
 }
 func (f *fakeDaemon) Status(context.Context) daemon.Status { return daemon.Status{Mode: "redirect"} }
+func (f *fakeDaemon) FirewallStatus(context.Context) daemon.FirewallStatus {
+	return daemon.FirewallStatus{State: "unknown"}
+}
 func (f *fakeDaemon) FetchSubscription(ctx context.Context, url string, sendHWID bool, policy subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error) {
 	if f.feedDaemon == nil {
 		if sendHWID {

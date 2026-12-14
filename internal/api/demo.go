@@ -79,6 +79,13 @@ func (d *Demo) NoTokenFrom() []netip.Prefix {
 	return d.cfg.API.NoTokenPrefixes()
 }
 
+// FirewallStatus does not present demo policy as installed kernel state.
+func (d *Demo) FirewallStatus(context.Context) daemon.FirewallStatus {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return daemon.FirewallStatus{Backend: d.cfg.Firewall.EffectiveBackend(), State: "unknown", Hooks: map[string]bool{}}
+}
+
 // Status synthesizes runtime observations for the configured connections.
 func (d *Demo) Status(context.Context) daemon.Status {
 	d.mu.Lock()

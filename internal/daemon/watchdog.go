@@ -20,7 +20,7 @@ func (d *Daemon) watch(ctx context.Context) {
 	}
 	d.ndms.observe(snapshot, reason)
 	if d.startupBlocked != nil {
-		_ = d.retryInactiveScopeCleanupLocked(ctx)
+		_ = d.retryInactiveFirewallCleanupLocked(ctx)
 		return // discovery is still useful in management-only mode
 	}
 	if prev := d.rollbackPending; prev != nil {

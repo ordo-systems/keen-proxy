@@ -162,7 +162,7 @@ integration: integration-netns-binary integration-adguard
 		-v $(CURDIR)/test/install:/work/test/install:ro \
 		-v $(CURDIR)/test/netns:/work/test/netns:ro debian:bookworm-slim sh -c '\
 		apt-get -qq update >/dev/null && apt-get -qq install -y --no-install-recommends \
-		iptables iproute2 iputils-ping dnsmasq-base curl dnsutils python3 wireguard-tools >/dev/null 2>&1 && \
+		iptables nftables iproute2 iputils-ping dnsmasq-base curl dnsutils python3 wireguard-tools >/dev/null 2>&1 && \
 		ip netns add policy-route-test && ip -n policy-route-test link set lo up && \
 		ip netns exec policy-route-test /work/keenproxy-daemon-test -test.run "^TestEnrolledTProxyRollbackPreservesExistingPolicyRoute$$" -test.v && \
 		ip netns del policy-route-test && ip netns add firewall-recovery-test && \
@@ -179,7 +179,7 @@ integration: integration-netns-binary integration-adguard
 		ip netns exec srs-egress-test /work/keenproxy-engine-test -test.run "^TestSubscriptionEgressLinux" -test.v && \
 		ip netns exec srs-egress-test /work/keenproxy-subscription-test -test.run "^TestNativeSRSEgressRoutes$$" -test.v && \
 		ip netns del srs-egress-test && \
-		for backend in legacy nft; do \
+		for backend in legacy nft native; do \
 			ip netns add dnat-router && \
 			ip netns exec dnat-router sh /work/test/netns/dnat.sh $$backend && \
 			for ns in dnat-client dnat-server dnat-wan dnat-router; do ip netns del $$ns || exit; done || exit; \

@@ -24,6 +24,7 @@ const (
 
 // Plan contains interception inputs produced by internal/compile.
 type Plan struct {
+	Backend           string
 	FakeIP            bool // Reserve the synthetic pool from ordinary forwarding.
 	BlockEncryptedDNS bool
 	Mode              model.InterceptMode

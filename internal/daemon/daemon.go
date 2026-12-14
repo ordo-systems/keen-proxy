@@ -94,10 +94,10 @@ type Daemon struct {
 	startingInterception bool
 
 	// startupBlocked is protected by mu and closed on first successful activation.
-	startupBlocked             chan struct{}
-	startupScopeCleanupPending bool // delay initial readiness until residual scope rules are gone
-	startupNativeSRSRecovery   bool // the saved plan needs missing or damaged native SRS bytes
-	startupGeoRecovery         bool // the saved plan needs an invalid IP database replaced or disabled
+	startupBlocked                chan struct{}
+	startupFirewallCleanupPending bool // delay initial readiness until residual state is removed
+	startupNativeSRSRecovery      bool // the saved plan needs missing or damaged native SRS bytes
+	startupGeoRecovery            bool // the saved plan needs an invalid IP database replaced or disabled
 
 	mu     sync.Mutex // serializes apply and protects runtime state below, except atomic live
 	runCtx context.Context
@@ -139,13 +139,19 @@ type Daemon struct {
 	dnsAdmission           dnsfront.Admission
 	dnsResumeAfterFirewall bool // rollback restored the previous dependencies, but not its firewall
 	route                  netfilter.TProxyRoute
-	routeRelease           func() error // non-nil while a TPROXY policy route is acquired
+	routeLease             *netfilter.TProxyRouteLease // ownership, only consulted while routeRelease is held
+	routeRelease           func() error                // non-nil while a TPROXY policy route is acquired
+	routeReleasePending    bool                        // a failed release may have removed only part of the lease
+	acquireTProxyRoute     func(netfilter.TProxyRoute) (func() error, error)
+	checkTProxyRoute       func(netfilter.TProxyRoute) (bool, error)
+	preflightTProxyRoute   func(netfilter.TProxyRoute) error
 
 	plan           netfilter.Plan
 	planOn         bool           // entry jumps may be installed (also after a partial install)
 	planPending    bool           // installation failed after the plan and its dependencies were prepared
 	installedScope netfilter.Plan // last committed nft scope, independent of legacy plan rollback
 	scopeMayExist  bool           // includes startup orphans and transactions with uncertain completion
+	firewallRun    firewallReconciliation
 	// dependenciesPending marks rule-set files or engine state that may be
 	// partially updated. Jumps stay detached until a full republish succeeds.
 	dependenciesPending bool
@@ -245,6 +251,9 @@ func New(opt Options) *Daemon {
 	}
 	d.confirmManagedConfig = configstore.ConfirmManaged
 	d.saveConfig = configstore.Save
+	d.acquireTProxyRoute = d.acquireRouteLease
+	d.checkTProxyRoute = netfilter.TProxyRoute.Ready
+	d.preflightTProxyRoute = d.inspectCandidateRoute
 	d.tproxyProbe = opt.Firewall.TProxyReadiness
 	d.moduleDiagnostics = opt.Firewall.KernelModuleDiagnostics
 	d.moduleAutoload = opt.Firewall.AutoloadKernelModule
@@ -265,9 +274,9 @@ func New(opt Options) *Daemon {
 	return d
 }
 
-// Run serves until ctx is canceled. Interception starts last and stops first
-// so clients retain access to a DNS resolver during lifecycle transitions.
-func (d *Daemon) Run(ctx context.Context) error {
+// Run serves until ctx is canceled and reports startup or interception cleanup
+// failures. Interception starts last and stops first to protect client DNS.
+func (d *Daemon) Run(ctx context.Context) (runErr error) {
 	snapshot, reason := d.pollNDMS(ctx)
 	d.mu.Lock()
 	if d.runCtx != nil || d.closed {
@@ -278,7 +287,16 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	d.runCtx = ctx
 	d.ndms.observe(snapshot, reason)
-	defer d.shutdown()
+	defer func() {
+		if err := d.shutdownRuntime(); err != nil {
+			const reason = "interception cleanup failed"
+			d.log.Error("keenProxy stopped with an error", "reason", reason)
+			d.audit("system", "Stop keenProxy", "core", "error", reason)
+			runErr = errors.Join(runErr, err)
+		} else if runErr == nil {
+			d.audit("system", "Stop keenProxy", "core", "info", "interception cleanup completed")
+		}
+	}()
 	activated, err := func() (<-chan struct{}, error) {
 		defer d.mu.Unlock()
 		activated, err := d.startLocked(ctx, d.applyLocked)
@@ -327,7 +345,6 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 	<-watchDone
 	d.log.Info("stopping keenProxy")
-	d.audit("system", "Stop keenProxy", "core", "info", "interception rules removed, network uses direct routing")
 	return nil
 }
 
@@ -368,7 +385,8 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	}
 	d.confirmConfigStorageLocked()
 	catalog.AutoUpdate(cfg)
-	if cfg.OpenWrtScope != nil {
+	nativeNFT := cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables
+	if cfg.OpenWrtScope != nil || nativeNFT {
 		if err := cfg.Validate(); err != nil {
 			timing.end("configuration", phase, false)
 			return nil, atConfigStage(err, "validate configuration")
@@ -378,11 +396,11 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	timing.end("configuration", phase, true)
 	d.started = time.Now()
 	phase = timing.begin("interception preflight")
-	if d.opt.NativeOpenWrt {
-		// Native fw4 startup can clean an orphan idempotently; do not make
-		// cleanup depend on a one-off probe succeeding.
+	if !nativeNFT && d.opt.NativeOpenWrt {
+		// Keep legacy scoped cleanup independent of a one-off probe. The
+		// native interception backend never takes ownership of that table.
 		d.scopeMayExist = true
-	} else if cfg.OpenWrtScope != nil {
+	} else if !nativeNFT && cfg.OpenWrtScope != nil {
 		d.scopeMayExist = d.opt.Firewall.HasOpenWrtScope(ctx)
 	}
 	blocked := d.openWrtScopePreflight(ctx, cfg)
@@ -390,7 +408,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		blocked = atConfigStage(validateSavedDNSRouterVPN(cfg), "validate saved DNS interface")
 	}
 	tproxyEnrolled := false
-	if blocked == nil {
+	if blocked == nil && !nativeNFT {
 		var autoloadErr error
 		tproxyEnrolled, autoloadErr = d.autoloadKernelModulesLocked(ctx, cfg.Intercept.Mode == model.InterceptTProxy)
 		blocked = d.tproxyPreflight(ctx, cfg, autoloadErr)
@@ -437,7 +455,12 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 			blocked = atConfigStage(err, "native SRS recovery")
 		}
 	}
-	if blocked == nil && d.opt.NativeOpenWrt && cfg.Intercept.Mode == model.InterceptRedirect {
+	if d.opt.NativeOpenWrt && !nativeNFT {
+		if err := d.removeResidualNFTLocked(ctx); err != nil {
+			return nil, err
+		}
+	}
+	if blocked == nil && d.opt.NativeOpenWrt && !nativeNFT && cfg.Intercept.Mode == model.InterceptRedirect {
 		// A previous scoped process used TPROXY. Remove stale entry jumps
 		// before publishing REDIRECT, which would not overwrite mangle.
 		blocked = atConfigStage(d.detachFirewallLocked(ctx, firewallStartupDetachTimeout), "detach residual interception rules")
@@ -457,7 +480,8 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 				!errors.Is(err, geoip.ErrInvalidTree) &&
 				compile.RejectedSavedConnection(err) == nil &&
 				!isScopedBindConflict(err, cfg.OpenWrtScope) &&
-				!(cfg.OpenWrtScope != nil && errors.Is(err, errInstallInterception)) &&
+				!((cfg.OpenWrtScope != nil || nativeNFT) && errors.Is(err, errInstallInterception)) &&
+				!(nativeNFT && (errors.Is(err, errNFTPreflight) || errors.Is(err, errPolicyRouteAcquisition))) &&
 				(!tproxyEnrolled || (!d.planPending && !errors.Is(err, errPolicyRouteAcquisition))) {
 				d.startupTopology = nil
 				return nil, err
@@ -471,8 +495,18 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	d.startupTopology = nil
 	if blocked != nil {
 		d.stopInterceptionLocked()
-		if err := d.detachFirewallLocked(context.Background(), firewallStartupDetachTimeout); err != nil {
-			return nil, atConfigStage(fmt.Errorf("detach residual interception rules: %w", err), "detach residual interception rules")
+		var detachErr error
+		if nativeNFT {
+			// Startup can follow an unclean stop of either backend. This is
+			// separate from rejecting a draft over a running configuration.
+			detachErr = errors.Join(d.removeResidualNFTLocked(context.Background()),
+				d.detachResidualLegacyLocked(context.Background()))
+			d.firewallRun.failed("startup_failed")
+		} else {
+			detachErr = d.detachFirewallLocked(context.Background(), firewallStartupDetachTimeout)
+		}
+		if detachErr != nil {
+			return nil, atConfigStage(fmt.Errorf("detach residual interception rules: %w", detachErr), "detach residual interception rules")
 		}
 		d.planPending = false
 		if ctx.Err() != nil {
@@ -482,9 +516,9 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 		d.cfg = cfg
 		d.live.Store(cfg)
 		reason := configFailureReason(blocked)
-		if d.scopeMayExist {
-			d.startupScopeCleanupPending = true
-			d.log.Warn("management-only startup waiting for residual OpenWrt scope firewall cleanup", "reason", reason)
+		if d.scopeMayExist || d.routeReleasePending {
+			d.startupFirewallCleanupPending = true
+			d.log.Warn("management-only startup waiting for residual firewall cleanup", "reason", reason)
 			d.audit("system", "Start keenProxy with pending firewall cleanup", "core", "warn", reason)
 			// Retry promptly, then let periodic checks continue if nft is still unavailable.
 			d.notifyFirewallChange("startup_cleanup")

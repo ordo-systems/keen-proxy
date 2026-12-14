@@ -25,7 +25,7 @@ The main code boundaries are:
 | `internal/model` | Configuration shape, defaults, parsing, and validation |
 | `internal/compile` | Deterministic sing-box/rule-set/firewall-plan generation |
 | `internal/daemon` | Runtime lifecycle, applying changes, recovery, and health |
-| `internal/netfilter` | Owned iptables chains and policy-routing lifecycle |
+| `internal/netfilter` | Owned iptables chains and nftables tables; policy-routing lifecycle |
 | `internal/dnsfront`, `domaincache`, `filterlist` | DNS transport, bounded observations, and DNS-only filtering |
 | `internal/engine`, `links`, `trusttunnel` | Embedded engine and protocol/client adaptation |
 | `internal/api`, `journal`, `stats` | Authenticated management, journals, and telemetry |

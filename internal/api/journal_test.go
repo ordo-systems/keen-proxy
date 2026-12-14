@@ -42,11 +42,11 @@ func TestClientNameOnlyInLivePanel(t *testing.T) {
 		}
 	}
 	export := do(t, h, "GET", "/api/journal/routes/export", "", "secret", lan)
-	if export.Code != 200 || strings.Contains(export.Body.String(), "Desk phone") || !strings.Contains(export.Body.String(), "example.org") {
+	if export.Code != 200 || strings.Contains(export.Body.String(), "Desk phone") || strings.Contains(export.Body.String(), `"client_name"`) || !strings.Contains(export.Body.String(), "example.org") {
 		t.Fatal(export.Body.String())
 	}
 	raw, err := os.ReadFile(file)
-	if err != nil || !strings.Contains(string(raw), "example.org") || strings.Contains(string(raw), "Desk phone") {
+	if err != nil || !strings.Contains(string(raw), "example.org") || strings.Contains(string(raw), "Desk phone") || strings.Contains(string(raw), `"client_name"`) {
 		t.Fatal(err, string(raw))
 	}
 	if w := do(t, h, "GET", "/api/devices", "", "secret", lan); w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {

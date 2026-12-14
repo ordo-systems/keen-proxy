@@ -27,6 +27,8 @@ service=/etc/init.d/keenproxy
 share=/usr/share/keenproxy
 config=/etc/keenproxy/config.yaml
 token=/etc/keenproxy/token
+stock=$work/openwrt-fixture
+prereqs=(coreutils-stat iptables-nft ip6tables-nft kmod-ipt-nat-extra kmod-nft-nat)
 
 # The only fakes are router boundaries and the GitHub download transport.
 # APK maintainer scripts clear environment variables, so use a fixed container path.
@@ -150,7 +152,8 @@ printf '#!/bin/sh\nexec sh "$@"\n' > /etc/rc.common
 printf '#!/bin/sh\nexit 0\n' > /sbin/procd
 printf '#!/bin/sh\nexit 1\n' > /usr/sbin/uci
 cp /usr/sbin/uci /usr/sbin/nft
-cat > /usr/sbin/iptables <<'EOF'
+mkdir router-tools
+cat > router-tools/iptables <<'EOF'
 #!/bin/sh
 set -eu
 cd /tmp/keenproxy-package-e2e
@@ -170,7 +173,7 @@ case "$*" in
     *) exit 2 ;;
 esac
 EOF
-cat > /usr/sbin/iptables-restore <<'EOF'
+cat > router-tools/iptables-restore <<'EOF'
 #!/bin/sh
 set -eu
 case "$*" in
@@ -182,12 +185,18 @@ case "$*" in
     *) exit 2 ;;
 esac
 EOF
-chmod +x /sbin/procd /usr/sbin/{iptables,iptables-restore,uci,nft}
+sed 's/iptables v/ip6tables v/' router-tools/iptables > router-tools/ip6tables
+sed 's/iptables-restore v/ip6tables-restore v/' router-tools/iptables-restore > router-tools/ip6tables-restore
+bash /src/test/packages/dependencies.sh "$stock" "$arch" router-tools
+chmod +x /sbin/procd /usr/sbin/{uci,nft}
 printf '*nat\nCOMMIT\n' > restore.expected
-mkdir -p /etc/apk
+mkdir -p /etc/apk/keys /etc/apk/repositories.d
+install -m 644 "$stock/keys/openwrt.pem" /etc/apk/keys/openwrt.pem
+printf '%s\n' "$stock/feed/packages-$arch.adb" > /etc/apk/repositories.d/openwrt-fixture.list
 printf '%s\n' "$arch" > /etc/apk/arch
 printf "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.0'\n" > /etc/openwrt_release
 apk --repositories-file /dev/null add --initdb
+apk add "${prereqs[@]}"
 
 installer() { sh -s -- --version "$tag" "$@" < /src/tools/package-install.sh; }
 migrate() { installer --migrate --expect-current v1.2.3 --expect-variant full; }
@@ -262,6 +271,7 @@ grep -Fx "$url/latest/download/$index" /etc/apk/repositories.d/keenproxy.list
 echo 'OpenWrt 25.12 APK migration passed'
 
 apk --repositories-file /dev/null del keenproxy
+apk --repositories-file /dev/null del "${prereqs[@]}"
 rm "$config" "$token" /etc/apk/repositories.d/keenproxy.list /etc/apk/keys/keenproxy.pem
 # The migration above uses /usr/bin/apk; fresh install must find /sbin/apk alone.
 mv /usr/local/bin/apk /sbin/apk
@@ -276,6 +286,7 @@ active keenproxy-lite lite
 grep -Fx 'schema_version: 1' "$config"
 cmp restore.expected restore-probe
 printf 'start:package\nenable\n' | cmp - actions
+for dependency in "${prereqs[@]}"; do apk info -e "$dependency"; done
 echo 'OpenWrt 25.12 APK fresh lite install passed using only /sbin/apk'
 apk --repositories-file /dev/null del keenproxy-lite
 rm /etc/apk/repositories.d/keenproxy.list /etc/apk/keys/keenproxy.pem
@@ -296,15 +307,23 @@ reject_migration apk-wrong-arch 'cannot fetch requested signed APK|APK preflight
 test ! -e /etc/apk/keys/keenproxy.pem
 test ! -e /etc/apk/repositories.d/keenproxy.list
 test -z "$(apk list --installed keenproxy)"
+apk --repositories-file /dev/null del "${prereqs[@]}"
 
 printf "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='24.10.5'\n" > /etc/openwrt_release
+mkdir -p /etc/opkg/keys
+install -m 644 "$stock/keys/openwrt.pub" \
+    "/etc/opkg/keys/$(usign -F -p "$stock/keys/openwrt.pub")"
+install -m 755 /src/test/packages/opkg-key.sh /usr/sbin/opkg-key
 cat > /etc/opkg.conf <<EOF
 dest root /
 lists_dir ext /usr/lib/opkg/lists
 arch all 1
 arch $arch 10
 option check_signature
+src/gz openwrt_fixture file://$stock/feed
 EOF
+opkg update
+opkg install "${prereqs[@]}"
 cp -al release ipk-tamper
 rm ipk-tamper/Packages.gz
 { gzip -dc release/Packages.gz; printf '\n'; } | gzip > ipk-tamper/Packages.gz
@@ -312,6 +331,7 @@ reject_migration ipk-tamper 'OpenWrt index signature verification failed'
 migrate > ipk-migration.log 2>&1
 opkg status keenproxy | grep -Fx 'Version: 1.2.4-1'
 opkg status keenproxy | grep -E '^Status: .* installed$'
+for dependency in "${prereqs[@]}"; do opkg list-installed "$dependency" | grep -F "$dependency - "; done
 active keenproxy full
 retained
 printf 'barrier-up\nstop:old\nstart:package\nbarrier-down\n' | cmp - actions

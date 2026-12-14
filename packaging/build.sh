@@ -15,6 +15,7 @@ repo_url=https://github.com/ordo-systems/keen-proxy
 upstream_version=${tag#v}
 ipk_version=$upstream_version-1
 apk_version=$upstream_version-r1
+openwrt_dependencies=(coreutils-stat kmod-ipt-nat-extra kmod-nft-nat)
 
 [[ ! -e $output && ! -L $output ]] || fail 'output directory must not exist'
 output=$(realpath -m -- "$output")
@@ -83,7 +84,7 @@ archive() {
 }
 
 build_ipk() {
-    local payload_dir=$work/data control=$work/control ipk=$work/ipk binary controller share file
+    local payload_dir=$work/data control=$work/control ipk=$work/ipk binary controller share file depends
     mkdir -- "$payload_dir" "$control" "$ipk"
     if [[ $platform = entware ]]; then
         binary=$payload_dir/opt/bin/keenproxy
@@ -109,6 +110,11 @@ Source: $repo_url/tree/$tag
 Installed-Size: $(du -sb -- "$payload_dir" | cut -f 1)
 Description: Selective traffic routing for routers ($variant)
 EOF
+    if [[ $platform = openwrt ]]; then
+        # opkg otherwise selects legacy on a clean system with both providers.
+        printf -v depends ', %s' "${openwrt_dependencies[@]}" 'iptables-nft | iptables' 'ip6tables-nft | ip6tables'
+        printf 'Depends: %s\n' "${depends:2}" >> "$control/control"
+    fi
     make_hook "$control/preinst" ipk-preinst
     make_hook "$control/postinst" ipk-postinst
     make_hook "$control/prerm" ipk-prerm
@@ -137,7 +143,7 @@ build_apk() {
     make_hook "$scripts/remove" apk-remove
     fakeroot apk mkpkg --sign-key "$KEENPROXY_APK_PRIVATE_KEY" \
         --info "name:$pkg" --info "version:$apk_version" --info "arch:$arch" \
-        --info "depends:!$other" --info 'license:GPL-3.0-only' \
+        --info "depends:${openwrt_dependencies[*]} iptables ip6tables !$other" --info 'license:GPL-3.0-only' \
         --info "url:$repo_url" --info 'maintainer:Ordo Systems' \
         --info "description:Selective traffic routing for routers ($variant)" \
         --script "post-install:$scripts/activate" --script "post-upgrade:$scripts/activate" \

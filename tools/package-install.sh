@@ -110,7 +110,7 @@ migration="$root/$share_path/migration-in-progress"
 fresh_barrier="$root/$share_path/package-install-in-progress"
 config="$root/etc/keenproxy/config.yaml"
 state="$root/var/run/keenproxy"
-if [ "$root" = /opt ]; then state=/var/run/keenproxy; fi
+if [ "$platform:$root" = entware:/opt ]; then state=/var/run/keenproxy; fi
 installer_lock="$root/var/lock/keenproxy-install.lock"
 action_lock="$state/action.lock"
 guard4="$root/$firewall_path/iptables"
@@ -149,12 +149,23 @@ else
     esac
 fi
 regular "$manager" && [ -x "$manager" ] || fail "missing package manager: $manager"
+if [ "$platform" = openwrt ] && [ -n "$root" ]; then
+    safe_path "${manager#"$root"/}" || fail 'unsafe native package manager path'
+    if [ "$kind" = opkg ]; then
+        safe_path etc/opkg.conf && safe_path etc/opkg && safe_path etc/opkg/keys ||
+            fail 'unsafe native opkg configuration path'
+    else
+        for path in etc/apk/repositories etc/apk/repositories.d etc/apk/keys; do
+            safe_path "$path" || fail 'unsafe native APK configuration path'
+        done
+    fi
+fi
 
 package_command() (
     # The waiting installer owns the legacy-compatible lock directories.
     # Close stdin so a nested script cannot read the rest of a pipe install.
     if [ "$kind" = apk ] && [ -n "$root" ]; then set -- --root "$root" "$@"; fi
-    if [ "$kind" = opkg ] && [ -n "$root" ] && [ "$root" != /opt ]; then
+    if [ "$kind" = opkg ] && [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
         if regular "$root/etc/opkg.conf"; then set -- -f "$root/etc/opkg.conf" "$@"; fi
         set -- -o "$root" "$@"
     fi
@@ -171,6 +182,165 @@ db_version() {
         printf '%s\n' "$db" | awk '$1 == "Version:" && NF == 2 {print $2}'
     fi
 }
+
+# Verify installed native packages rather than treating a successful add as proof.
+native_package_installed() {
+    if [ "$kind" = apk ]; then
+        installed=$(package_command list --installed "$1") || fail 'could not query OpenWrt APK packages'
+    else
+        installed=$(package_command list-installed "$1") || fail 'could not query OpenWrt opkg packages'
+    fi
+    match=$(printf '%s\n' "$installed" | awk -v package="$1" -v kind="$kind" '
+        kind == "opkg" && $1 == package && $2 == "-" { print "installed"; exit }
+        kind == "apk" && index($1, package "-") == 1 && substr($1, length(package)+2, 1) ~ /[0-9]/ {
+            print "installed"; exit
+        }') || fail "could not parse OpenWrt $kind installed packages"
+    [ "$match" = installed ]
+}
+
+# Local archives depend on virtual iptables/ip6tables. Check the installed
+# providers without asking the resolver to replace working tools.
+native_firewall_providers() {
+    if [ "$kind" = apk ]; then
+        package_command info -e iptables >/dev/null 2>&1 && package_command info -e ip6tables >/dev/null 2>&1
+    else
+        statuses=$(package_command status) || fail 'could not query OpenWrt opkg package providers'
+        printf '%s\n' "$statuses" | awk '
+            BEGIN { RS=""; FS="\n" }
+            {
+                installed=v4=v6=0
+                for (i=1; i<=NF; i++) {
+                    if ($i ~ /^Status: .* installed$/) installed=1
+                    if ($i ~ /^(Package|Provides): /) {
+                        n=split($i, words, /[[:space:],]+/)
+                        for (j=2; j<=n; j++) {
+                            if (words[j] == "iptables") v4=1
+                            if (words[j] == "ip6tables") v6=1
+                        }
+                    }
+                }
+                if (installed && v4) ipv4=1
+                if (installed && v6) ipv6=1
+            } END { exit !(ipv4 && ipv6) }'
+    fi
+}
+
+# Alternatives can be symlinks, but in an isolated installation they must
+# resolve inside the native root, not to the host firewall or stat.
+native_tool() {
+    [ -f "$1" ] && [ -x "$1" ] || return 1
+    [ -n "$native_root" ] || return 0
+    target=$(readlink -f "$1") || return 1
+    case "$target" in "$native_root/"*) return 0 ;; *) return 1 ;; esac
+}
+
+native_backend() (
+    native_tool "$1" && version=$("$1" --version 2>/dev/null) ||
+        fail "cannot identify the OpenWrt firewall backend for ${1##*/}; repair it before retrying"
+    case "$version" in
+        *' (nf_tables)') backend=nft; version=${version% *} ;;
+        *' (legacy)') backend=legacy; version=${version% *} ;;
+        *) backend=legacy ;;
+    esac
+    case "$version" in
+        "${1##*/} v"[0-9]*) case "${version##* v}" in *[!0-9.]*) exit 1 ;; esac ;;
+        *) exit 1 ;;
+    esac
+    printf '%s\n' "$backend"
+)
+
+ensure_openwrt_prerequisites() (
+    native_root=
+    if [ -n "$root" ]; then native_root=$(cd -P "$root" && pwd -P) || fail 'cannot resolve the native root'; fi
+    restore="$root/$firewall_path/iptables-restore"
+    ipv4=missing
+    if exists "$guard4" || exists "$restore"; then
+        ipv4=$(native_backend "$guard4") && restore_backend=$(native_backend "$restore") &&
+            [ "$ipv4" = "$restore_backend" ] ||
+            fail 'OpenWrt iptables and iptables-restore backends are missing or inconsistent; repair them manually'
+    fi
+    ipv6=missing
+    if exists "$guard6"; then
+        ipv6=$(native_backend "$guard6") ||
+            fail 'cannot verify the OpenWrt ip6tables backend; repair it manually'
+    fi
+    case "$ipv4:$ipv6" in
+        legacy:legacy|nft:nft|missing:missing|nft:missing|missing:nft) ;;
+        *) fail 'OpenWrt IPv4 and IPv6 firewall backends are missing or inconsistent; repair them manually' ;;
+    esac
+
+    set -- coreutils-stat kmod-ipt-nat-extra kmod-nft-nat
+    [ "$ipv4" != missing ] || set -- "$@" iptables-nft
+    [ "$ipv6" != missing ] || set -- "$@" ip6tables-nft
+    missing=
+    for dependency do
+        if ! native_package_installed "$dependency"; then missing="$missing $dependency"; fi
+    done
+    if [ -n "$missing" ]; then
+        refresh_status=0
+        refresh_output=$(package_command update 2>&1) || refresh_status=$?
+        [ -z "$refresh_output" ] || printf '%s\n' "$refresh_output" >&2
+        if [ "$kind" = opkg ]; then
+            case "$refresh_output" in
+                *'Signature check failed'*|*'Remove wrong Signature file'*)
+                    fail 'could not refresh OpenWrt opkg package indexes: signature verification failed' ;;
+            esac
+        fi
+        [ "$refresh_status" = 0 ] || fail "could not refresh OpenWrt $kind package indexes"
+        # All names in this list are literal dependencies selected above.
+        if [ "$kind" = apk ]; then
+            package_command add $missing || fail "could not install OpenWrt packages:$missing"
+        else
+            package_command install $missing || fail "could not install OpenWrt packages:$missing"
+        fi
+        for dependency do
+            native_package_installed "$dependency" || fail "OpenWrt prerequisite not installed: $dependency"
+        done
+    fi
+
+    native_firewall_providers || fail 'OpenWrt package database lacks an installed iptables or ip6tables provider'
+    expected_backend=nft
+    if [ "$ipv4" = legacy ]; then expected_backend=legacy; fi
+    for tool in "$guard4" "$restore" "$guard6"; do
+        [ "$(native_backend "$tool")" = "$expected_backend" ] ||
+            fail 'OpenWrt firewall backend is missing or changed; repair it manually'
+    done
+    stat_tool="$root/usr/bin/stat"
+    [ -x "$stat_tool" ] || stat_tool="$root/bin/stat"
+    native_tool "$stat_tool" && stat_info=$("$stat_tool" -c '%u %a' "$work" 2>/dev/null) &&
+        printf '%s\n' "$stat_info" | grep -Eq '^[0-9]+ [0-7]{1,4}$' ||
+        fail 'OpenWrt coreutils-stat did not provide a usable stat command'
+    "$guard4" -w -t nat -S >/dev/null 2>&1 &&
+        printf '*nat\nCOMMIT\n' | "$restore" --noflush --test >/dev/null 2>&1 ||
+        fail 'OpenWrt iptables NAT or restore probe failed; check the current backend and firewall modules'
+)
+
+# opkg status can omit a failed install that info still exposes as preferred.
+reject_opkg_variant_conflict() (
+    if [ "$package" = keenproxy ]; then opposite=keenproxy-lite; else opposite=keenproxy; fi
+    info=$(package_command info "$opposite") || fail "cannot query opkg info for $opposite"
+    conflict=$(printf '%s\n' "$info" | awk -v name="$opposite" -v requested="$package" '
+        BEGIN { RS=""; FS="\n" }
+        {
+            exact=stale=conflict=0
+            for (i=1; i<=NF; i++) {
+                if ($i == "Package: " name) exact=1
+                if ($i == "Status: install prefer,user not-installed") stale=1
+                if ($i ~ /^Conflicts: /) {
+                    n=split($i, words, /[[:space:],]+/)
+                    for (j=2; j<=n; j++) if (words[j] == requested) conflict=1
+                }
+            }
+            if (exact && stale && conflict) found=1
+        } END { if (found) print "conflict"; else print "clear" }') ||
+        fail "cannot parse opkg info for $opposite"
+    case "$conflict" in
+        clear) ;;
+        conflict)
+            fail "opkg has a stale conflicting $opposite record; inspect 'opkg info $opposite' and repair the package state before retrying" ;;
+        *) fail "cannot parse opkg info for $opposite" ;;
+    esac
+)
 
 fetch() {
     curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 \
@@ -446,7 +616,7 @@ trap 'exit 1' HUP INT TERM
 
 # Match the bootstrap's legacy mkdir barrier. Its flock-based implementation
 # also requires creating the path, so neither installer can enter twice.
-if [ -n "$root" ] && [ "$root" != /opt ]; then
+if [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
     safe_path var/lock && safe_path var/run/keenproxy || fail 'unsafe installer or service state path'
 fi
 [ ! -L "$state" ] || fail 'unsafe service state path'
@@ -496,7 +666,7 @@ required pidof
 if [ "$migrate$updating" = 00 ] && pidof keenproxy >/dev/null 2>&1; then
     fail 'stop the existing unmanaged KeenProxy process before installing'
 fi
-if [ "$migrate$updating" = 00 ]; then
+if [ "$platform" = entware ] && [ "$migrate$updating" = 00 ]; then
     for tool in iptables iptables-restore; do
         [ -x "$root/$firewall_path/$tool" ] || fail "install the platform's $tool before running the package installer"
     done
@@ -517,6 +687,8 @@ package=keenproxy
 if [ "$variant" = lite ]; then package=keenproxy-lite; fi
 base="$release_page/download/$tag"
 pkg_version="${tag#v}-1"
+arch=
+arch_list=
 if [ "$kind" = apk ]; then
     # --print-arch can report the compiled-in machine architecture, not
     # OpenWrt's configured package ABI (e.g. aarch64 vs aarch64_generic).
@@ -529,13 +701,17 @@ if [ "$kind" = apk ]; then
     pkg_version="${tag#v}-r1"
 else
     arch_list=$(package_command print-architecture) || fail 'cannot determine opkg architecture'
-    arch=$(printf '%s\n' "$arch_list" | awk '
-        $1 == "arch" && NF == 3 && $2 != "all" && $2 != "noarch" && $3 ~ /^[0-9]+$/ {
-            if (!count || $3+0 > best) { best=$3+0; selected=$2; count=1 }
-            else if ($3+0 == best) count++
-        } END { if (count == 1) print selected; else exit 1 }') || fail 'ambiguous opkg architecture'
+    if [ "$platform" = openwrt ]; then
+        arch=$(printf '%s\n' "$arch_list" | awk '
+            $1 == "arch" && NF == 3 && $2 != "all" && $2 != "noarch" && $3 ~ /^[0-9]+$/ {
+                if (!count || $3+0 > best) { best=$3+0; selected=$2; count=1 }
+                else if ($3+0 == best) count++
+            } END { if (count == 1) print selected; else exit 1 }') || fail 'ambiguous opkg architecture'
+    fi
 fi
-case "$arch" in ''|*[!a-zA-Z0-9_.-]*) fail 'invalid package architecture' ;; esac
+if [ "$platform" = openwrt ]; then
+    case "$arch" in ''|*[!a-zA-Z0-9_.-]*) fail 'invalid package architecture' ;; esac
+fi
 if [ "$updating" = 1 ]; then
     if [ "$active_version" = "$pkg_version" ]; then printf 'KeenProxy %s already installed.\n' "$tag"; exit 0; fi
     package_command compare-versions "$pkg_version" '>>' "$active_version" ||
@@ -589,24 +765,66 @@ else
         feed_dest="$root/etc/opkg/keenproxy.conf"
         printf 'src/gz keenproxy %s/latest/download\n' "$release_page" > "$work/feed"
     fi
-    filename="${package}_${pkg_version}_${arch}.ipk"
-    digest=$(awk -v want="$package" -v ver="$pkg_version" -v arch="$arch" -v file="$filename" '
-        BEGIN { RS=""; FS="\n" }
+    # The feed mixes Entware and OpenWrt records. Entware may register an ABI
+    # that the feed does not ship, so rank only exact Entware index matches.
+    selection=$(OPKG_ARCH_LIST="$arch_list" awk -v want="$package" -v ver="$pkg_version" -v arch="$arch" '
+        BEGIN {
+            if (arch != "") {
+                priority[arch] = 0
+            } else {
+                # Entware rows from packaging/architectures.txt.
+                n = split("x64-3.2 armv5-3.2 armv7-3.2 aarch64-3.10 mipsel-3.4 mips-3.4", abis)
+                for (i=1; i<=n; i++) supported[abis[i]] = 1
+                n = split(ENVIRON["OPKG_ARCH_LIST"], rows, "\n")
+                for (i=1; i<=n; i++) {
+                    fields = split(rows[i], reg)
+                    if (reg[1] != "arch" || !(reg[2] in supported)) continue
+                    if (fields != 3 || reg[3] !~ /^[0-9]+$/) { invalid=1; exit }
+                    cpu = reg[2]
+                    p = reg[3]+0
+                    if ((cpu in priority) && priority[cpu] != p) conflict[cpu] = 1
+                    priority[cpu] = p
+                }
+            }
+            RS=""; FS="\n"
+        }
         {
-            name=version=cpu=filename=sum=""; fields=0
+            for (key in entry) delete entry[key]
+            fields=0
             for (i=1; i<=NF; i++) {
-                if ($i ~ /^Package: /) { name=substr($i, 10); fields++ }
-                if ($i ~ /^Version: /) { version=substr($i, 10); fields++ }
-                if ($i ~ /^Architecture: /) { cpu=substr($i, 15); fields++ }
-                if ($i ~ /^Filename: /) { filename=substr($i, 11); fields++ }
-                if ($i ~ /^SHA256sum: /) { sum=substr($i, 12); fields++ }
+                if ($i !~ /^(Package|Version|Architecture|Filename|SHA256sum):/) continue
+                colon=index($i, ":")
+                key=substr($i, 1, colon-1)
+                if (arch == "" && ((key in entry) || $i !~ /^[^:]+: [^[:space:]]+$/)) { invalid=1; exit }
+                if (substr($i, colon+1, 1) != " ") continue
+                entry[key]=substr($i, colon+2)
+                fields++
             }
-            if (name == want && version == ver && cpu == arch) {
-                count++
-                if (fields == 5 && filename == file) digest=sum
+            name=entry["Package"]; version=entry["Version"]; cpu=entry["Architecture"]
+            # A malformed Entware stanza cannot be classified as unrelated.
+            if (arch == "" && (fields != 5 || name !~ /^[a-z0-9][a-z0-9+.-]*$/ ||
+                version !~ /^[0-9]+\.[0-9]+\.[0-9]+-1$/ || cpu !~ /^[a-zA-Z0-9_.-]+$/)) {
+                invalid=1; exit
             }
-        } END { if (count == 1 && digest != "") print digest; else exit 1 }' "$work/Packages") ||
-        fail "requested $package $pkg_version for $arch is not unique in the signed index"
+            if (name == want && version == ver && (cpu in priority)) {
+                count[cpu]++
+                if (fields == 5 && entry["Filename"] == want "_" ver "_" cpu ".ipk") digest[cpu]=entry["SHA256sum"]
+            }
+        } END {
+            if (invalid) exit 1
+            for (cpu in count) {
+                if (cpu in conflict) exit 1
+                if (selected == "" || priority[cpu] > priority[selected]) {
+                    selected=cpu; tied=0
+                } else if (priority[cpu] == priority[selected]) tied=1
+            }
+            if (selected == "" || tied || count[selected] != 1 || digest[selected] == "") exit 1
+            print selected, digest[selected]
+        }' "$work/Packages") ||
+        fail "requested $package $pkg_version${arch:+ for $arch} is not unique in the signed index"
+    arch=${selection%% *}
+    digest=${selection#* }
+    filename="${package}_${pkg_version}_${arch}.ipk"
     archive="$work/$filename"
     fetch "$base/$filename" "$archive"
     verify_digest "$archive" "$digest"
@@ -632,6 +850,10 @@ if [ -n "$feed_dest" ]; then
     for path in "$key_dest" "$feed_dest"; do
         safe_path "${path#"$root"/}" || fail "unsafe feed destination: $path"
     done
+fi
+if [ "$kind" = opkg ]; then reject_opkg_variant_conflict; fi
+if [ "$platform" = openwrt ]; then ensure_openwrt_prerequisites; fi
+if [ -n "$feed_dest" ]; then
     publish_file "$work/$keyname" "$key_dest"
     publish_file "$work/feed" "$feed_dest"
 fi

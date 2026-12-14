@@ -26,6 +26,20 @@ For native OpenWrt opkg, install the usign key at
 `/etc/apk/keys/keenproxy.pem`. Obtain trusted public keys out of band before
 enabling a feed.
 
+For native OpenWrt opkg, diagnostics matter: `opkg update` can return
+success after rejecting a feed signature. Do not proceed with an install
+or upgrade from that feed until verification succeeds. Check the actual
+installed version and activation after the package operation.
+
+On OpenWrt 25.12, a local APK install (including migration) pins the
+package identity. With the target feed's independently trusted public
+key installed, run `apk --cache-max-age 0 update` and check for a
+successful, trusted refresh. Then run `apk add --upgrade keenproxy` or
+`apk add --upgrade keenproxy-lite`, matching the installed variant. This
+replaces the local pin and lets APK select a newer signed feed package. Plain
+`apk -U add` is only a fresh, unpinned installation command; its success
+does not prove an upgrade took place.
+
 ## Feed layout
 
 `OUTPUT_DIR/feed/` is flat. Publish its files as GitHub Release assets
@@ -67,6 +81,26 @@ and release publisher. Each line contains three space-separated fields:
 (IPK), `openwrt` (IPK and APK), `openwrt24` (IPK only), or `openwrt25`
 (APK only). Blank lines and lines starting with `#` are ignored.
 
+## Router dependencies
+
+Native OpenWrt packages declare `coreutils-stat`, `kmod-ipt-nat-extra`,
+and `kmod-nft-nat`. OpenWrt 24.10 IPKs also declare
+`iptables-nft | iptables` and `ip6tables-nft | ip6tables`: opkg can use
+the nft packages when no provider is installed and preserves an existing
+compatible provider. OpenWrt 25.12 APKs declare the plain virtual
+dependencies `iptables` and `ip6tables`.
+
+On native OpenWrt, `package-install.sh` installs missing prerequisites
+before attempting local package installation. It selects nft tools when
+needed and rejects an incomplete legacy or mixed backend rather than
+switching it. The dependencies support ownership and mode checks, IPv4
+NAT with `REDIRECT`, and the IPv4 and conditional IPv6 forwarding guards.
+TPROXY support is separate; these dependencies do not make an
+incompatible kernel usable.
+Keep the firmware's standard feeds available and matched to its kernel.
+Entware IPK metadata does not declare these dependencies; provide
+compatible firewall tools and kernel support separately on Entware.
+
 ## Installed files and lifecycle
 
 The mutually conflicting packages `keenproxy` (full) and `keenproxy-lite`
@@ -96,17 +130,31 @@ reports a missing rule and a fresh listing confirms no barrier is visible.
 If the barrier remains, recover from the LAN. For an IPK that unpacked
 but failed to configure, fix the service or
 firewall prerequisites and retry `opkg configure keenproxy` (or
-`opkg configure keenproxy-lite`). Do not use `opkg --force-reinstall` for
+`opkg configure keenproxy-lite`). A failed install can instead leave
+`install prefer,user not-installed`, visible in `opkg info` but not in
+`opkg status` or `opkg list-installed`. This is not an unpacked package.
+See [updates and recovery](../docs/en/getting-started.md#updates-and-recovery)
+before retrying; do not edit the package database or remove user files.
+Do not use `opkg --force-reinstall` for
 an upgrade: opkg implements it as an uninstall followed by a fresh
 install, not as a guarded upgrade. For APK, inspect the active `release`
 record and resolve any retained guard from the LAN before retrying
 `apk fix keenproxy` (or `apk fix keenproxy-lite`). An upgrade of a stopped service leaves it
 stopped. Uninstall stops the service and disables OpenWrt boot startup,
-leaving settings in place. Before direct activation, hooks require
-compatible `iptables` and `iptables-restore` in the platform's normal
-location and test NAT and restore without committing firewall changes.
-Install compatible tools and kernel support separately; the packages
-do not change the router's firewall backend.
+leaving settings in place.
+
+The firewall checks require compatible `iptables` and `iptables-restore`
+in the platform's normal location and test NAT and restore without
+committing firewall changes. On a fresh native OpenWrt IPK install with
+no matching package owner or pending upgrade state, `preinst` still
+checks ownership and destinations, but `postinst` checks the firewall
+tools before activating the service. This lets opkg configure the
+firewall dependencies and their alternatives after `preinst`. For a
+native IPK upgrade, `preinst` still checks the firewall tools before
+guarding forwarding or stopping a running service. The hooks do not
+change the router's firewall backend. If path validation fails, check
+that the ownership and mode probe is available and inspect the reported
+path; do not weaken package path permissions.
 
 The pre-install guard rejects an existing binary, controller, or
 release record without matching package ownership. For explicit

@@ -19,16 +19,19 @@ cfg=/etc/keenproxy/config.yaml
 actions=/tmp/keenproxy-fixture-actions
 running=/tmp/keenproxy-fixture-running
 marker=$state/migration-in-progress
+helpers=$(cd -- "$(dirname -- "$0")" && pwd)
+mkdir router-tools
+stock=$PWD/openwrt-fixture
+prereqs=(coreutils-stat iptables ip6tables kmod-ipt-nat-extra kmod-nft-nat)
 mkdir -p /etc/keenproxy /etc/apk /etc/rc.d "$state"
 printf 'x86_64\n' > /etc/apk/arch
 printf 'personal settings\n' > "$cfg"
 printf 'private token\n' > /etc/keenproxy/token
-printf 'unmanaged binary\n' > "$target"
 cat > /etc/rc.common <<'EOF'
 #!/bin/sh
 exec sh "$@"
 EOF
-cat > /usr/sbin/iptables <<'EOF'
+cat > router-tools/iptables <<'EOF'
 #!/bin/sh
 set -eu
 actions=/tmp/keenproxy-fixture-actions
@@ -64,8 +67,7 @@ case "$*" in
     *) exit 2 ;;
 esac
 EOF
-chmod +x /usr/sbin/iptables
-cat > /usr/sbin/iptables-restore <<'EOF'
+cat > router-tools/iptables-restore <<'EOF'
 #!/bin/sh
 case "$*" in
     --version)
@@ -78,7 +80,12 @@ case "$*" in
     *) exit 2 ;;
 esac
 EOF
-chmod +x /usr/sbin/iptables-restore
+sed 's/iptables v/ip6tables v/' router-tools/iptables > router-tools/ip6tables
+sed 's/iptables-restore v/ip6tables-restore v/' router-tools/iptables-restore > router-tools/ip6tables-restore
+bash "$helpers/dependencies.sh" "$stock" x86_64 router-tools
+mkdir apk-keys
+cp "$fixtures/keys/keenproxy.pem" "$stock/keys/openwrt.pem" apk-keys/
+apk_keys=$PWD/apk-keys
 mkdir -p /opt/sbin
 ln -s /usr/sbin/iptables /opt/sbin/iptables
 ln -s /usr/sbin/iptables-restore /opt/sbin/iptables-restore
@@ -103,7 +110,8 @@ apk_from() {
     local source=$1
     shift
     apk --no-cache --repositories-file /dev/null \
-        --keys-dir "$fixtures/keys" --repository "$source/packages-x86_64.adb" "$@"
+        --keys-dir "$apk_keys" --repository "$source/packages-x86_64.adb" \
+        --repository "$stock/feed/packages-x86_64.adb" "$@"
 }
 
 # Verify the signed flat index using the native resolver, not adbdump alone.
@@ -115,6 +123,32 @@ if apk --arch x86_64 --root "$PWD/unsigned" --initdb \
     exit 1
 fi
 grep -Ei 'untrusted signature' unsigned.log
+apk_from "$oldfeed" add --initdb
+if apk --no-cache --repositories-file /dev/null --keys-dir "$apk_keys" \
+    --repository "$oldfeed/packages-x86_64.adb" add --simulate keenproxy > apk-unresolved.log 2>&1; then
+    echo 'APK resolved KeenProxy without the stock prerequisite repository' >&2
+    exit 1
+fi
+grep -F 'coreutils-stat (no such package)' apk-unresolved.log
+apk_from "$oldfeed" add --simulate keenproxy > apk-plan.log
+grep -F 'Installing iptables-nft ' apk-plan.log
+grep -F 'Installing ip6tables-nft ' apk-plan.log
+[[ ! -e $target && ! -e /usr/sbin/iptables && ! -e /usr/sbin/ip6tables ]]
+apk_from "$oldfeed" add iptables-zz-legacy ip6tables-zz-legacy
+apk_from "$oldfeed" add --simulate keenproxy > apk-legacy-plan.log
+grep -F 'Installing keenproxy ' apk-legacy-plan.log
+if grep -E 'Installing ip6?tables-nft ' apk-legacy-plan.log; then exit 1; fi
+apk_from "$oldfeed" del iptables-zz-legacy ip6tables-zz-legacy
+apk_from "$oldfeed" add keenproxy
+test -f "$running"
+for dependency in coreutils-stat iptables-nft ip6tables-nft kmod-ipt-nat-extra kmod-nft-nat; do
+    apk info -e "$dependency"
+done
+apk_from "$oldfeed" del keenproxy
+rm "$actions"
+apk_from "$oldfeed" add "${prereqs[@]}"
+
+printf 'unmanaged binary\n' > "$target"
 if apk_from "$oldfeed" --initdb add keenproxy > apk-foreign.log 2>&1; then
     echo 'APK reported successful activation over an unmanaged binary' >&2
     exit 1
@@ -242,19 +276,14 @@ grep -Fx disable "$actions"
 grep -Fx 'personal settings' "$cfg"
 grep -Fx 'private token' /etc/keenproxy/token
 echo 'Native APK signed repository, conflict, takeover rejection, autostart, migration and guarded upgrade/recovery passed'
+apk_from "$oldfeed" del "${prereqs[@]}"
 
 # The target opkg reads its actual signed lists through OpenWrt's key-helper
 # calling convention. Pin architecture separately for each platform.
 mkdir -p /etc/opkg/keys /usr/lib/opkg/lists /opt/bin /opt/etc/keenproxy
 install -m 644 "$fixtures/keys/keenproxy.pub" \
     "/etc/opkg/keys/$(usign -F -p "$fixtures/keys/keenproxy.pub")"
-cat > /usr/sbin/opkg-key <<'EOF'
-#!/bin/sh
-set -eu
-[ "$1" = verify ]
-(gzip -dc "$3" 2>/dev/null || cat "$3") | usign -V -P /etc/opkg/keys -q -x "$2" -m -
-EOF
-chmod +x /usr/sbin/opkg-key
+install -m 755 "$helpers/opkg-key.sh" /usr/sbin/opkg-key
 opkg_from() {
     local url=$1 arch=$2
     shift 2
@@ -266,6 +295,9 @@ arch $arch 10
 option check_signature
 src/gz fixtures file://$url
 EOF
+    if [[ $arch = x86_64 && ${opkg_stock:-1} = 1 ]]; then
+        printf 'src/gz openwrt_fixture file://%s/feed\n' "$stock" >> opkg-fixture.conf
+    fi
     opkg -f opkg-fixture.conf "$@"
 }
 
@@ -279,7 +311,47 @@ if opkg_from "$oldfeed" x86_64 install keenproxy > ipk-untrusted.log 2>&1; then
 fi
 grep -F 'Unknown package' ipk-untrusted.log
 mv opkg-fixture.pub "/etc/opkg/keys/$(usign -F -p "$fixtures/keys/keenproxy.pub")"
+install -m 644 "$stock/keys/openwrt.pub" \
+    "/etc/opkg/keys/$(usign -F -p "$stock/keys/openwrt.pub")"
+opkg_stock=0 opkg_from "$oldfeed" x86_64 update
+if opkg_stock=0 opkg_from "$oldfeed" x86_64 --noaction install keenproxy > ipk-unresolved.log 2>&1; then
+    echo 'opkg resolved KeenProxy without the stock prerequisite repository' >&2
+    exit 1
+fi
+grep -F 'cannot find dependency coreutils-stat' ipk-unresolved.log
 opkg_from "$oldfeed" x86_64 update
+opkg_from "$oldfeed" x86_64 --noaction install keenproxy > ipk-plan.log
+grep -F 'Installing iptables-nft ' ipk-plan.log
+grep -F 'Installing ip6tables-nft ' ipk-plan.log
+[[ ! -e $target && ! -e /usr/sbin/iptables && ! -e /usr/sbin/ip6tables ]]
+opkg_from "$oldfeed" x86_64 install keenproxy
+test -f "$running"
+for dependency in coreutils-stat iptables-nft ip6tables-nft kmod-ipt-nat-extra kmod-nft-nat; do
+    opkg_from "$oldfeed" x86_64 list-installed "$dependency" | grep -F "$dependency - "
+done
+opkg_from "$oldfeed" x86_64 remove keenproxy
+opkg_from "$oldfeed" x86_64 remove iptables-nft ip6tables-nft
+opkg_from "$oldfeed" x86_64 install iptables-zz-legacy ip6tables-zz-legacy
+opkg_from "$oldfeed" x86_64 --noaction install keenproxy > ipk-legacy-plan.log
+grep -F 'Installing keenproxy ' ipk-legacy-plan.log
+if grep -E 'Installing ip6?tables-nft ' ipk-legacy-plan.log; then exit 1; fi
+opkg_from "$oldfeed" x86_64 install keenproxy
+test -f "$running"
+/usr/sbin/iptables --version | grep -F '(legacy)'
+/usr/sbin/ip6tables --version | grep -F '(legacy)'
+opkg_from "$oldfeed" x86_64 remove keenproxy
+opkg_from "$oldfeed" x86_64 remove iptables-zz-legacy ip6tables-zz-legacy
+opkg_from "$oldfeed" x86_64 install iptables-nft ip6tables-nft
+mv "$state" "$state.real"
+ln -s "$state.real" "$state"
+if opkg_from "$oldfeed" x86_64 install keenproxy > ipk-state.log 2>&1; then
+    echo 'opkg accepted a symlinked state directory on a fresh install' >&2
+    exit 1
+fi
+grep -F 'unsafe package state directory' ipk-state.log
+[[ ! -e $target && ! -e $running ]]
+rm "$state"
+mv "$state.real" "$state"
 printf 'unmanaged binary\n' > "$target"
 if opkg_from "$oldfeed" x86_64 install keenproxy > ipk-foreign.log 2>&1; then
     echo 'opkg accepted takeover of an unmanaged binary' >&2
@@ -296,12 +368,16 @@ grep -F 'unsafe or stale installer migration marker' ipk-env-only.log
 [[ ! -e $target && ! -e $actions ]]
 mv /usr/sbin/iptables /usr/sbin/iptables.fixture
 if opkg_from "$oldfeed" x86_64 install keenproxy > ipk-missing-tools.log 2>&1; then
-    echo 'opkg unpacked over a missing iptables prerequisite' >&2
+    echo 'opkg configured KeenProxy despite a missing iptables prerequisite' >&2
     exit 1
 fi
 grep -F 'install compatible openwrt iptables and iptables-restore' ipk-missing-tools.log
-[[ ! -e $target && ! -e $state/package-owner && ! -e $actions ]]
+[[ -f $target && -f $state/package-owner && ! -e $actions && ! -e $running ]]
 mv /usr/sbin/iptables.fixture /usr/sbin/iptables
+opkg_from "$oldfeed" x86_64 configure keenproxy
+test -f "$running"
+opkg_from "$oldfeed" x86_64 remove keenproxy
+rm "$actions"
 
 migration_start "$$"
 ln -s ../init.d/keenproxy /etc/rc.d/S99keenproxy
@@ -319,6 +395,15 @@ mv "$cfg.saved" "$cfg"
 opkg_from "$oldfeed" x86_64 install keenproxy
 opkg_from "$newfeed" x86_64 update
 : > "$actions"
+mv /usr/sbin/iptables /usr/sbin/iptables.fixture
+if opkg_from "$newfeed" x86_64 upgrade keenproxy > ipk-upgrade-tools.log 2>&1; then
+    echo 'opkg accepted a running upgrade without its firewall tools' >&2
+    exit 1
+fi
+grep -F 'install compatible openwrt iptables and iptables-restore' ipk-upgrade-tools.log
+grep -Fx 'current v1.2.3' "$state/release"
+[[ -f $running && ! -e $barrier && ! -s $actions ]]
+mv /usr/sbin/iptables.fixture /usr/sbin/iptables
 touch /tmp/keenproxy-fixture-reject-barrier
 if opkg_from "$newfeed" x86_64 upgrade keenproxy > ipk-guard.log 2>&1; then
     echo 'opkg accepted a running upgrade without a forwarding barrier' >&2
@@ -373,6 +458,53 @@ rm /tmp/keenproxy-fixture-tproxy /tmp/keenproxy-fixture-udp-jump
 
 printf 'entware settings\n' > /opt/etc/keenproxy/config.yaml
 opkg_from "$oldfeed" aarch64-3.10 update
+
+# Model the router's BusyBox stat: no -c support and 14 terse fields after the
+# pathname. Keep the actual file's ownership and mode in the fixture output.
+mkdir entware-bin
+cat > entware-bin/stat <<'EOF'
+#!/bin/sh
+case "$1" in
+    -t)
+        if [ -e /tmp/keenproxy-fixture-bad-stat ]; then
+            printf '%s 4096 8 41cz 0 0 802 260442 2 0 0 0 1797256692 1797256692 4096\n' "$2"
+        else
+            exec /usr/bin/stat -c '%n %s %b %f %u %g %D %i %h %t %T %X %Y %Z %o' "$2"
+        fi ;;
+    *) exit 1 ;;
+esac
+EOF
+chmod +x entware-bin/stat
+old_path=$PATH
+export PATH="$PWD/entware-bin:$PATH"
+share=/opt/share/keenproxy
+mkdir -p "$share"
+: > "$actions"
+reject_entware_install() {
+    if opkg_from "$oldfeed" aarch64-3.10 install keenproxy-lite > entware-rejected.log 2>&1; then
+        echo "Entware installation accepted $1" >&2
+        exit 1
+    fi
+    grep -F 'unsafe package state directory' entware-rejected.log
+    [[ ! -e /opt/bin/keenproxy && ! -s $actions ]]
+    printf 'Entware install rejected %s\n' "$1"
+}
+chmod 770 "$share"
+reject_entware_install 'group-writable state'
+chmod 702 "$share"
+reject_entware_install 'world-writable state'
+chmod 700 "$share"
+chown 1000 "$share"
+reject_entware_install 'non-root state'
+chown 0 "$share"
+touch /tmp/keenproxy-fixture-bad-stat
+reject_entware_install 'malformed metadata'
+rm /tmp/keenproxy-fixture-bad-stat
+mv "$share" "$share.real"
+ln -s "$share.real" "$share"
+reject_entware_install 'symlinked state'
+rm "$share"
+mv "$share.real" "$share"
 opkg_from "$oldfeed" aarch64-3.10 install keenproxy-lite
 grep -Fx '# fixture: keenproxy-lite arm64' /opt/bin/keenproxy
 grep -Fx keenproxy-lite /opt/share/keenproxy/package-owner
@@ -383,14 +515,80 @@ if opkg_from "$oldfeed" aarch64-3.10 install keenproxy > ipk-conflict.log 2>&1; 
 fi
 grep -Ei 'conflict' ipk-conflict.log
 opkg_from "$newfeed" aarch64-3.10 update
+
+cat > /opt/sbin/xtables-multi <<'EOF'
+#!/bin/sh
+case "${0##*/}:$*" in
+    'iptables:--version')
+        if [ -e /tmp/keenproxy-fixture-nft-tables ]; then
+            echo 'iptables v1.8.11 (nf_tables)'
+        else
+            echo 'iptables v1.4.21'
+        fi ;;
+    'iptables-restore:--version')
+        case "$(cat /tmp/keenproxy-fixture-restore-version 2>/dev/null)" in
+            mismatch) echo 'iptables-restore v1.8.11 (nf_tables)' ;;
+            unrelated) echo "$0: could not initialize table (legacy)" >&2 ;;
+            version-error) echo 'iptables-restore v1.4.21: could not initialize table (legacy)' >&2 ;;
+            empty) exit 0 ;;
+            crash) echo "$0: unrecognized option '--version'" >&2; exit 139 ;;
+            basename) echo "iptables-restore: unrecognized option '--version'" >&2; exit 1 ;;
+            *) echo "$0: unrecognized option '--version'" >&2 ;;
+        esac ;;
+    'iptables-restore:--noflush --test')
+        test ! -e /tmp/keenproxy-fixture-reject-restore-test || exit 1
+        exec /usr/sbin/iptables-restore "$@" ;;
+    iptables:*) exec /usr/sbin/iptables "$@" ;;
+    *) exit 2 ;;
+esac
+EOF
+chmod +x /opt/sbin/xtables-multi
+ln -sfn xtables-multi /opt/sbin/iptables
+ln -sfn xtables-multi /opt/sbin/iptables-restore
+next_ipk=$newfeed/keenproxy-lite_1.2.4-1_aarch64-3.10.ipk
 : > "$actions"
-opkg_from "$newfeed" aarch64-3.10 install "$newfeed/keenproxy-lite_1.2.4-1_aarch64-3.10.ipk"
+reject_entware_upgrade() {
+    if opkg_from "$newfeed" aarch64-3.10 install "$next_ipk" > entware-upgrade-rejected.log 2>&1; then
+        echo "Entware upgrade accepted $1" >&2
+        exit 1
+    fi
+    grep -F "$2" entware-upgrade-rejected.log
+    grep -Fx 'current v1.2.3' "$share/release"
+    [[ -f $running && ! -e $barrier && ! -s $actions ]]
+    printf 'Entware upgrade rejected %s\n' "$1"
+}
+printf 'mismatch\n' > /tmp/keenproxy-fixture-restore-version
+reject_entware_upgrade 'conflicting backend reports from the same target' 'different or unknown backends'
+for version_case in unrelated version-error empty crash; do
+    printf '%s\n' "$version_case" > /tmp/keenproxy-fixture-restore-version
+    reject_entware_upgrade "restore version result: $version_case" 'could not identify the iptables-restore backend'
+done
+rm /tmp/keenproxy-fixture-restore-version
+mkdir /opt/sbin/other
+cp /opt/sbin/xtables-multi /opt/sbin/other/xtables-multi
+ln -sfn other/xtables-multi /opt/sbin/iptables-restore
+reject_entware_upgrade 'different canonical targets missing a restore version' 'could not identify the iptables-restore backend'
+ln -sfn xtables-multi /opt/sbin/iptables-restore
+touch /tmp/keenproxy-fixture-nft-tables
+reject_entware_upgrade 'nftables without a restore version' 'could not identify the iptables-restore backend'
+rm /tmp/keenproxy-fixture-nft-tables
+touch /tmp/keenproxy-fixture-reject-restore-test
+reject_entware_upgrade 'a failing restore test' 'iptables NAT or iptables-restore test failed'
+rm /tmp/keenproxy-fixture-reject-restore-test
+
+opkg_from "$newfeed" aarch64-3.10 install "$next_ipk"
 printf 'check\nbarrier-up\nstop\nstart\nbarrier-down\n' > entware-upgrade.actions
 cmp "$actions" entware-upgrade.actions
 : > "$actions"
-opkg_from "$newfeed" aarch64-3.10 install "$newfeed/keenproxy-lite_1.2.4-1_aarch64-3.10.ipk"
+opkg_from "$newfeed" aarch64-3.10 install "$next_ipk"
 [[ ! -s $actions ]]
 opkg_from "$newfeed" aarch64-3.10 remove keenproxy-lite
 [[ ! -e /opt/bin/keenproxy && ! -e $running ]]
 grep -Fx 'entware settings' /opt/etc/keenproxy/config.yaml
+printf 'basename\n' > /tmp/keenproxy-fixture-restore-version
+opkg_from "$newfeed" aarch64-3.10 install keenproxy-lite
+test -f "$running"
+opkg_from "$newfeed" aarch64-3.10 remove keenproxy-lite
+rm /tmp/keenproxy-fixture-restore-version
+export PATH="$old_path"
 echo 'Native opkg signed repository, architecture selection, conflict, preinst veto, guarded upgrade and migration passed'

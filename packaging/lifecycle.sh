@@ -40,9 +40,22 @@ owned() { regular "$owner" && [ "$(cat "$owner")" = "$package" ]; }
 
 root_protected() {
     [ ! -L "$1" ] || return 1
-    attributes=$(stat -c '%u %a' "$1") || return 1
-    case "$attributes" in '0 '*) ;; *) return 1 ;; esac
-    [ "$((0${attributes#* } & 022))" -eq 0 ]
+    if attributes=$(stat -c '%u %a' "$1" 2>/dev/null); then
+        case "$attributes" in '0 '*) mode=${attributes#* } ;; *) return 1 ;; esac
+        case "$mode" in ''|*[!0-7]*|?????*) return 1 ;; esac
+        mode=0$mode
+    else
+        # Entware BusyBox may only provide terse output with a hex file mode.
+        attributes=$(stat -t "$1" 2>/dev/null) || return 1
+        case "$attributes" in "$1 "*) ;; *) return 1 ;; esac
+        mode=$(printf '%s\n' "${attributes#"$1 "}" | awk '
+            NR == 1 && NF == 14 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ &&
+                $3 ~ /^[48][[:xdigit:]][[:xdigit:]][[:xdigit:]]$/ && $4 ~ /^0$/ { mode = $3 }
+            END { if (NR != 1 || mode == "") exit 1; print mode }
+        ') || return 1
+        mode=0x$mode
+    fi
+    [ "$((mode & 022))" -eq 0 ]
 }
 
 protected_line() (
@@ -141,15 +154,29 @@ runtime_tools() {
         fail "install compatible $platform iptables and iptables-restore in $firewall before retrying"
     version=$("$table_tool" --version 2>/dev/null) && backend=$(firewall_backend "$version") ||
         fail "could not identify the $platform iptables backend; repair the installed firewall tools"
-    if version=$("$restore_tool" --version 2>/dev/null); then
-        [ "$(firewall_backend "$version")" = "$backend" ] ||
-            fail 'iptables and iptables-restore use different or unknown backends; repair the installed firewall tools'
-    else
-        # Older Entware xtables-multi accepts --version only for iptables.
-        [ "$backend" = legacy ] && table_target=$(readlink -f "$table_tool") &&
-            [ "$(readlink -f "$restore_tool")" = "$table_target" ] ||
-            fail 'could not identify the iptables-restore backend; repair the installed firewall tools'
-    fi
+    restore_status=0
+    version=$(LC_ALL=C "$restore_tool" --version </dev/null 2>&1) || restore_status=$?
+    unsupported_option="unrecognized option '--version'"
+    case "$restore_status:$version" in
+        [01]:"$restore_tool: $unsupported_option"|[01]:"iptables-restore: $unsupported_option")
+            # Older Entware xtables-multi can return success for this option error.
+            [ "$platform" = entware ] && [ "$backend" = legacy ] &&
+                table_target=$(readlink -f "$table_tool") && [ "${table_target##*/}" = xtables-multi ] &&
+                [ "$(readlink -f "$restore_tool")" = "$table_target" ] ||
+                fail 'could not identify the iptables-restore backend; repair the installed firewall tools' ;;
+        '0:iptables-restore v'[0-9]*)
+            # The combined output must be a version line, not a backend-looking error.
+            restore_release=${version#iptables-restore v}
+            case "$restore_release" in
+                *' (legacy)'|*' (nf_tables)') restore_release=${restore_release% *} ;;
+            esac
+            case "$restore_release" in
+                *[!0-9.]*) fail 'could not identify the iptables-restore backend; repair the installed firewall tools' ;;
+            esac
+            [ "$(firewall_backend "$version")" = "$backend" ] ||
+                fail 'iptables and iptables-restore use different or unknown backends; repair the installed firewall tools' ;;
+        *) fail 'could not identify the iptables-restore backend; repair the installed firewall tools' ;;
+    esac
     "$table_tool" -w -t nat -S >/dev/null 2>&1 &&
         printf '*nat\nCOMMIT\n' | "$restore_tool" --noflush --test >/dev/null 2>&1 ||
         fail 'iptables NAT or iptables-restore test failed; check the current backend and the firmware firewall modules'
@@ -260,6 +287,9 @@ ipk_preinst() {
     path=$share/keenproxy-notices.tar.gz
     if present "$path"; then regular "$path" && owned || fail "refusing to replace unmanaged file: $path"; fi
     [ "$runtime" = 1 ] || return 0
+    # opkg configures newly pulled firewall dependencies after preinst. On a
+    # fresh OpenWrt install, postinst checks them before starting the service.
+    if [ "$platform" = openwrt ] && ! owned && ! present "$upgrade"; then return 0; fi
     runtime_tools
     owned || return 0
     if present "$upgrade"; then regular "$upgrade" || fail "unsafe upgrade state: $upgrade"; fi

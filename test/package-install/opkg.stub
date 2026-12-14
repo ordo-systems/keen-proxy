@@ -1,19 +1,43 @@
 set -eu
 cd "$KEENPROXY_PREFIX"
+if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
+    test "$1 $2 $3 $4" = "-o $KEENPROXY_PREFIX -f $KEENPROXY_PREFIX/etc/opkg.conf"
+fi
 if [ "$1" = -o ]; then shift 2; fi
 if [ "$1" = -f ]; then shift 2; fi
 printf '%s\n' "$*" >> manager-actions
 case "$1" in
-    print-architecture) printf 'arch all 100\narch %s 160\n' "$PACKAGE_ARCH" ;;
+    print-architecture)
+        if [ -n "${OPKG_ARCHITECTURES:-}" ]; then printf '%s\n' "$OPKG_ARCHITECTURES"
+        else printf 'arch all 100\narch %s 160\n' "$PACKAGE_ARCH"
+        fi ;;
     status)
+        if [ "$#" = 1 ]; then
+            while IFS= read -r provider; do
+                case "$provider" in
+                    iptables-nft|iptables-zz-legacy) virtual=iptables ;;
+                    ip6tables-nft|ip6tables-zz-legacy) virtual=ip6tables ;;
+                    *) continue ;;
+                esac
+                printf 'Package: %s\nProvides: %s\nStatus: install ok installed\n\n' "$provider" "$virtual"
+            done < native-installed
+            exit 0
+        fi
         [ -f "$DB_PATH" ] || exit 0
         read -r name version < "$DB_PATH"
         [ "$name" != "$2" ] || printf 'Package: %s\nVersion: %s\nStatus: install user installed\n' "$name" "$version"
         ;;
+    info)
+        if [ -f "$FIXTURES/opkg-info-$2" ]; then cat "$FIXTURES/opkg-info-$2"; fi ;;
+    update|list-installed) exec sh "$FIXTURES/prereqs.stub" opkg "$@" ;;
     --noaction) test "$2" = install && test -f "$3" ;;
     compare-versions) test "$3" = '>>' && test "$2" != "$4" ;;
     install)
         path=$2
+        case "$path" in
+            /*) ;;
+            *) exec sh "$FIXTURES/prereqs.stub" opkg "$@" ;;
+        esac
         [ -f "$path" ]
         name=${path##*/}
         version=${name#*_}

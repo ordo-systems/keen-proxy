@@ -5,8 +5,13 @@ shift 2
 printf '%s\n' "$*" >> manager-actions
 case "$1" in
     --print-arch) echo aarch64 ;;
+    info|update) exec sh "$FIXTURES/prereqs.stub" apk "$@" ;;
     list)
         test "$2" = --installed
+        case "$3" in
+            keenproxy|keenproxy-lite) ;;
+            *) exec sh "$FIXTURES/prereqs.stub" apk "$@" ;;
+        esac
         [ -f "$DB_PATH" ] || exit 0
         read -r name version < "$DB_PATH"
         [ "$name" != "$3" ] || printf '%s-%s %s {fixture} [installed]\n' "$name" "$version" "$PACKAGE_ARCH"
@@ -41,6 +46,10 @@ case "$1" in
         ;;
     add)
         if [ "$2" = --simulate ]; then shift; cmp "$2" "$FIXTURES/fixture.apk"; exit 0; fi
+        case "$2" in
+            /*) ;;
+            *) exec sh "$FIXTURES/prereqs.stub" apk "$@" ;;
+        esac
         cmp "$2" "$FIXTURES/fixture.apk"
         test -f "$FRESH_BARRIER"
         mkdir -p "${DB_PATH%/*}"

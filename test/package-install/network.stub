@@ -16,6 +16,4 @@ else:
     github = 'https://github.com/ordo-systems/keen-proxy/releases'
     assert url.startswith(f'{github}/download/v')
     assert url.count('/') == f'{github}/download/vX.Y.Z/{name}'.count('/')
-    if name.endswith('.ipk'):
-        assert name.endswith(f'_{os.environ["PACKAGE_ARCH"]}.ipk')
     shutil.copyfile(Path(os.environ['FIXTURES']) / name, args[args.index('-o') + 1])

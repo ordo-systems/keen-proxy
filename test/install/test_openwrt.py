@@ -702,6 +702,16 @@ start_service && service_started && service_stopped
 
 class NativeDependenciesTest(NativeFixture):
     firewall_tools = ('iptables', 'iptables-restore')
+    load_redirect = 'touch "$KEENPROXY_PREFIX/redirect-ready"'
+    restore_requiring_redirect = '''
+[ "$*" = '--noflush --test' ] || exit 99
+case "$(cat)" in
+    '*nat'*'-j REDIRECT --to-ports '*)
+        if [ ! -f "$KEENPROXY_PREFIX/redirect-ready" ]; then
+            echo 'Warning: Extension REDIRECT revision 0 not supported, missing kernel module?' >&2
+        fi ;;
+esac
+'''
 
     def remove_tools(self, *names):
         for name in names:
@@ -714,7 +724,7 @@ class NativeDependenciesTest(NativeFixture):
         return (f'cp {shlex.quote(str(source))} {shlex.quote(str(target))} && '
                 f'chmod 755 {shlex.quote(str(target))}')
 
-    def package_manager(self, kind, packages, location=None, *, fail_at=None):
+    def package_manager(self, kind, packages, location=None, *, fail_at=None, update_output=''):
         if location is None:
             location = 'bin/opkg' if kind == 'opkg' else 'usr/bin/apk'
         path = self.prefix / location
@@ -730,7 +740,7 @@ class NativeDependenciesTest(NativeFixture):
 shift 4
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
-    update) exit {int(fail_at == 'update')} ;;
+    update) {update_output or ':'}; exit {int(fail_at == 'update')} ;;
     list-installed)
         test -f "$KEENPROXY_PREFIX/installed-$2" || exit 0
         printf '%s - 1.0\\n' "$2" ;;
@@ -750,8 +760,11 @@ shift 2
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
     update) exit {int(fail_at == 'update')} ;;
-    info)
-        test -f "$KEENPROXY_PREFIX/installed-$3" ;;
+    list)
+        [ "$2" = --installed ] && [ "$3" = --manifest ] || exit 99
+        { 'exit 2' if fail_at == 'query' else ':' }
+        test -f "$KEENPROXY_PREFIX/installed-$4" || exit 0
+        printf '%s 1.0-r0\\n' "$4" ;;
     add)
         { 'exit 1' if fail_at == 'install' else ':' }
         shift
@@ -770,7 +783,7 @@ esac'''
         self.assertTrue(log.exists(), 'the package manager was not invoked')
         return [line.split('|', 1) for line in log.read_text().splitlines()]
 
-    def assert_package_transaction(self, kind, manager, packages, allowed=()):
+    def assert_package_transaction(self, kind, manager, packages):
         calls = self.manager_transactions()
         self.assertEqual({program for program, _ in calls}, {str(manager)})
         arguments = [arguments for _, arguments in calls]
@@ -778,30 +791,33 @@ esac'''
         update = arguments.index('update')
         for package in packages:
             check = (f'list-installed {package}' if kind == 'opkg'
-                     else f'info -e {package}')
+                     else f'list --installed --manifest {package}')
             self.assertIn(check, arguments)
             self.assertLess(arguments.index(check), update)
         install = arguments[update + 1]
         command = 'install' if kind == 'opkg' else 'add'
         self.assertEqual(install.split()[0], command, arguments)
         requested = install.split()[1:]
-        self.assertTrue(set(packages) <= set(requested), requested)
-        self.assertFalse(set(requested) - set(packages) - set(allowed), requested)
+        self.assertCountEqual(requested, packages)
 
     def assert_missing_firewall_tools_installed(self, kind, location=None):
         self.remove_tools(*self.firewall_tools)
         action = ' && '.join((self.install_tool('iptables'),
-                              self.install_tool('iptables-restore')))
-        manager = self.package_manager(
-            kind, {'iptables-nft': action, 'kmod-nft-nat': ':'}, location)
+                              self.install_tool('iptables-restore',
+                                                self.restore_requiring_redirect)))
+        manager = self.package_manager(kind, {
+            'iptables-nft': action, 'kmod-nft-nat': ':',
+            'kmod-ipt-nat-extra': self.load_redirect,
+        }, location)
         binary = self.release('v1.2.3')
 
         result = self.install()
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_installed(binary)
+        self.assertTrue((self.prefix / 'redirect-ready').exists())
         self.assert_package_transaction(
-            kind, manager, ['iptables-nft'], allowed=('kmod-nft-nat',))
+            kind, manager, ['iptables-nft', 'kmod-nft-nat', 'kmod-ipt-nat-extra'])
 
     def test_opkg_installs_missing_native_firewall_tools(self):
         self.assert_missing_firewall_tools_installed('opkg')
@@ -875,15 +891,81 @@ exit 1''')
                         self.assertEqual(len(transactions), 1)
                         self.assertIn('iptables-nft', transactions[0].split())
 
+    def assert_opkg_rejects_bad_signature(self, marker, stream):
+        first = self.release('v1.2.3')
+        self.assertEqual(self.install().returncode, 0)
+        actions = (self.prefix / 'actions').read_bytes()
+        self.remove_tools(*self.firewall_tools)
+        action = ' && '.join(self.install_tool(name) for name in self.firewall_tools)
+        self.release('v1.2.4')
+        self.package_manager('opkg', {'iptables-nft': action},
+                             update_output=f'echo {shlex.quote(marker)} >&{stream}')
+
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(marker, result.stdout + result.stderr)
+        self.assertIn('could not refresh OpenWrt opkg package indexes', result.stderr)
+        self.assertEqual(self.manager_transactions()[-1][1], 'update')
+        self.assertFalse((self.prefix / 'installed-iptables-nft').exists())
+        self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+        self.assert_installed(first)
+
+    def test_opkg_zero_exit_with_failed_signature_stops_before_install(self):
+        self.assert_opkg_rejects_bad_signature('Signature check failed.', '1')
+
+    def test_opkg_zero_exit_with_wrong_signature_file_stops_before_install(self):
+        self.assert_opkg_rejects_bad_signature('Remove wrong Signature file.', '2')
+
+    def test_native_opkg_requires_signature_checking_only_when_installing(self):
+        first = self.release('v1.2.3')
+        (self.prefix / 'etc/opkg.conf').write_text('# option check_signature\n')
+        manager = self.package_manager('opkg', {})
+        self.assert_panel_access(self.install())
+        actions = (self.prefix / 'actions').read_bytes()
+        self.release('v1.2.4')
+        self.remove_tools(*self.firewall_tools)
+        log = self.prefix / 'manager.log'
+        self.assertFalse(log.exists())
+
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertNotEqual(result.returncode, 0)
+        calls = self.manager_transactions()
+        self.assertTrue(all(path == str(manager) and args.startswith('list-installed ')
+                            for path, args in calls), calls)
+        self.assertIn('opkg signature checking must be enabled', result.stderr)
+        self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+        self.assert_installed(first)
+
+    def test_apk_database_failure_is_not_treated_as_missing_packages(self):
+        first = self.release('v1.2.3')
+        self.assert_panel_access(self.install())
+        actions = (self.prefix / 'actions').read_bytes()
+        self.release('v1.2.4')
+        self.remove_tools(*self.firewall_tools)
+        self.package_manager('apk', {}, fail_at='query')
+
+        result = self.install('--version', 'v1.2.4')
+
+        self.assertNotEqual(result.returncode, 0)
+        calls = [args for _, args in self.manager_transactions()]
+        self.assertEqual(calls, ['list --installed --manifest iptables-nft'])
+        self.assertIn('could not query OpenWrt apk packages', result.stderr)
+        self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+        self.assert_installed(first)
+
     def test_registered_package_with_missing_tool_fails_before_service_actions(self):
         first = self.release('v1.2.3')
         self.assertEqual(self.install().returncode, 0)
         actions = (self.prefix / 'actions').read_bytes()
         self.remove_tools('iptables-restore')
         self.executable(self.prefix / 'usr/sbin/iptables', '''
-case "$1" in --version) echo 'iptables v1.8.9 (nf_tables)' ;; esac
+        case "$1" in --version) echo 'iptables v1.8.9 (nf_tables)' ;; esac
 ''')
         (self.prefix / 'installed-iptables-nft').touch()
+        (self.prefix / 'installed-kmod-ipt-nat-extra').touch()
+        (self.prefix / 'etc/opkg.conf').write_text('# option check_signature\n')
         self.package_manager('opkg', {})
         self.release('v1.2.4')
 
@@ -893,7 +975,7 @@ case "$1" in --version) echo 'iptables v1.8.9 (nf_tables)' ;; esac
         self.assertIn('iptables tools are missing', result.stderr)
         self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
         self.assertEqual([args for _, args in self.manager_transactions()],
-                         ['list-installed iptables-nft'])
+                         ['list-installed iptables-nft', 'list-installed kmod-ipt-nat-extra'])
         self.assert_installed(first)
 
     def test_nft_backend_without_restore_installs_the_tool_package(self):
@@ -903,6 +985,7 @@ case "$*" in
     *) exit 0 ;;
 esac''')
         self.remove_tools('iptables-restore')
+        (self.prefix / 'installed-kmod-ipt-nat-extra').touch()
         manager = self.package_manager(
             'apk', {'iptables-nft': self.install_tool('iptables-restore')})
         binary = self.release('v1.2.3')
@@ -984,7 +1067,9 @@ printf '%s\\n' 'synthetic-password' '# iptables-restore --noflush' '*filter' \\
         probe = self.prefix / 'restore-probe'
         self.executable(self.prefix / 'usr/sbin/iptables-restore', '''
 [ "$*" = '--noflush --test' ] || exit 99
-cat > "$KEENPROXY_PREFIX/restore-probe"
+rules=$(cat)
+case "$rules" in '*nat'*) exit 0 ;; esac
+printf '%s\\n' "$rules" > "$KEENPROXY_PREFIX/restore-probe"
 exit 1
 ''')
 
@@ -1000,13 +1085,14 @@ exit 1
         self.command('sleep', 'exit 0')
         self.executable(self.prefix / 'usr/sbin/iptables-restore', '''
 [ "$*" = '--noflush --test' ] || exit 99
+read -r first
+[ "$first" != '*nat' ] || exit 0
 if [ ! -f "$KEENPROXY_PREFIX/lock-seen" ]; then
-    read -r first
     touch "$KEENPROXY_PREFIX/lock-seen"
     printf '%s\\n' 'Another app is currently holding the xtables lock.' >&2
     exit 1
 fi
-[ "$(head -n 1)" = '*filter' ]
+[ "$first" = '*filter' ]
 ''')
         result = self.install('--version', 'v1.2.4')
 
@@ -1054,17 +1140,27 @@ esac''')
         self.assert_installed(binary)
         self.assertFalse((self.prefix / 'manager.log').exists())
 
+    def modular_nftables(self):
+        self.command('uname', '''
+case "$1" in -r) echo 6.6.119 ;; *) echo "$CPU" ;; esac
+''')
+        modules = self.prefix / 'lib/modules/6.6.119'
+        modules.mkdir(parents=True)
+        (modules / 'nf_tables.ko').touch()
+        return modules
+
     def test_missing_nat_with_nft_tools_requests_only_the_kernel_module(self):
         iptables = self.prefix / 'usr/sbin/iptables'
         self.executable(iptables, '''
 case "$*" in
-    *'-t nat -S') test -f "$KEENPROXY_PREFIX/nat-ready" ;;
+    *'-t nat -S') exit 0 ;;
     *'--version'|*'-V') echo 'iptables v1.8.9 (nf_tables)' ;;
     *) exit 0 ;;
 esac''')
+        modules = self.modular_nftables()
         original = iptables.read_bytes()
         manager = self.package_manager(
-            'opkg', {'kmod-nft-nat': 'touch "$KEENPROXY_PREFIX/nat-ready"'})
+            'opkg', {'kmod-nft-nat': 'touch "$KEENPROXY_PREFIX/lib/modules/6.6.119/nft_chain_nat.ko"'})
         binary = self.release('v1.2.3')
 
         result = self.install()
@@ -1072,7 +1168,106 @@ esac''')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_installed(binary)
         self.assert_package_transaction('opkg', manager, ['kmod-nft-nat'])
+        self.assertTrue((modules / 'nft_chain_nat.ko').exists())
         self.assertEqual(iptables.read_bytes(), original)
+
+    def test_firewall_probe_errors_do_not_start_package_transactions(self):
+        first = self.release('v1.2.3')
+        self.assert_panel_access(self.install())
+        actions = (self.prefix / 'actions').read_bytes()
+        self.package_manager('opkg', {})
+        self.release('v1.2.4')
+        self.command('sleep', 'exit 0')
+        self.modular_nftables()
+        log = self.prefix / 'manager.log'
+
+        for tool, args, error in (
+                ('iptables', '-t nat -S', 'Could not fetch rule set generation id: Permission denied'),
+                ('iptables', '-t nat -S', 'Another app is currently holding the xtables lock.'),
+                ('iptables-restore', '--noflush --test', 'Unknown restore error'),
+                ('iptables-restore', '--noflush --test', 'Permission denied')):
+            with self.subTest(tool=tool, error=error):
+                log.unlink(missing_ok=True)
+                path = self.prefix / 'usr/sbin' / tool
+                original = path.read_bytes()
+                self.executable(path, f'''
+case "$*" in
+    '--version') echo 'iptables v1.8.10 (nf_tables)' ;;
+    {shlex.quote(args)}) echo {shlex.quote(error)} >&2; exit 1 ;;
+esac''')
+                try:
+                    result = self.install('--version', 'v1.2.4')
+                finally:
+                    path.write_bytes(original)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(log.exists(), log.read_text() if log.exists() else '')
+                message = 'xtables lock remained busy' if 'xtables lock' in error else error
+                self.assertIn(message, result.stderr)
+                self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+                self.assert_installed(first)
+
+    def test_redirect_is_provisioned_even_when_nat_listing_succeeds(self):
+        iptables = self.prefix / 'usr/sbin/iptables'
+        restore = self.prefix / 'usr/sbin/iptables-restore'
+        self.executable(iptables, '''
+case "$*" in
+    '-t nat -S') exit 0 ;;
+    '-w -t nat -C PREROUTING -j KEENPROXY_DNS'|'-w -t nat -C PREROUTING -j KEENPROXY_TCP') exit 0 ;;
+    '-w -t mangle -S') exit 0 ;;
+    '--version') echo 'iptables v1.8.10 (nf_tables)' ;;
+    *) exit 99 ;;
+esac''')
+        self.executable(restore, self.restore_requiring_redirect)
+        original_tools = [tool.read_bytes() for tool in (iptables, restore)]
+        manager = self.package_manager('opkg', {'kmod-ipt-nat-extra': self.load_redirect})
+        binary = self.release('v1.2.3')
+
+        result = self.install('--no-pkg-install')
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('opkg install kmod-ipt-nat-extra', result.stderr)
+        log = self.prefix / 'manager.log'
+        self.assertFalse(log.exists())
+        self.assertFalse(self.binary.exists())
+
+        self.assert_panel_access(self.install())
+        self.assert_installed(binary)
+        self.assertTrue((self.prefix / 'redirect-ready').exists())
+        self.assert_package_transaction('opkg', manager, ['kmod-ipt-nat-extra'])
+        self.assertEqual([tool.read_bytes() for tool in (iptables, restore)], original_tools)
+
+        log.unlink()
+        self.assert_panel_access(self.install())
+        self.assertFalse(log.exists())
+
+    def test_redirect_must_work_even_if_package_install_succeeds_or_is_registered(self):
+        first = self.release('v1.2.3')
+        self.assert_panel_access(self.install())
+        actions = (self.prefix / 'actions').read_bytes()
+        self.executable(self.prefix / 'usr/sbin/iptables-restore', self.restore_requiring_redirect)
+        manager = self.package_manager('opkg', {'kmod-ipt-nat-extra': ':'})
+        self.release('v1.2.4')
+        log = self.prefix / 'manager.log'
+
+        for registered in (False, True):
+            with self.subTest(registered=registered):
+                log.unlink(missing_ok=True)
+                if registered:
+                    (self.prefix / 'installed-kmod-ipt-nat-extra').touch()
+
+                result = self.install('--version', 'v1.2.4')
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('IPv4 REDIRECT unavailable', result.stderr)
+                self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
+                self.assert_installed(first)
+                if registered:
+                    self.assertEqual(self.manager_transactions(),
+                                     [[str(manager), 'list-installed kmod-ipt-nat-extra']])
+                else:
+                    self.assert_package_transaction('opkg', manager, ['kmod-ipt-nat-extra'])
+                    self.assertTrue((self.prefix / 'installed-kmod-ipt-nat-extra').exists())
 
     def test_managed_update_refuses_to_install_missing_flock(self):
         first = self.release('v1.2.3')

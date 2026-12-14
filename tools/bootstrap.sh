@@ -303,6 +303,10 @@ install_openwrt_packages() (
     else
         fail "missing OpenWrt dependencies ($*); no native apk or opkg found"
     fi
+    regular_opkg_conf() {
+        [ ! -L "$prefix/etc" ] &&
+            [ -f "$prefix/etc/opkg.conf" ] && [ ! -L "$prefix/etc/opkg.conf" ]
+    }
     # Never resolve an isolated installation's manager to the host via a symlink.
     if [ "$prefix" != / ]; then
         path=${manager#"$prefix"/}
@@ -311,8 +315,7 @@ install_openwrt_packages() (
             case "$path" in */*) path=${path%/*} ;; *) path=. ;; esac
         done
         if [ "$kind" = opkg ]; then
-            [ -f "$prefix/etc/opkg.conf" ] && [ ! -L "$prefix/etc/opkg.conf" ] ||
-                fail 'isolated OpenWrt opkg needs its own etc/opkg.conf'
+            regular_opkg_conf || fail 'isolated OpenWrt opkg needs its own etc/opkg.conf'
         fi
     fi
     package_command() {
@@ -328,7 +331,8 @@ install_openwrt_packages() (
     missing=
     for package do
         if [ "$kind" = apk ]; then
-            package_command info -e "$package" >/dev/null 2>&1 && continue
+            installed=$(package_command list --installed --manifest "$package") || fail 'could not query OpenWrt apk packages'
+            printf '%s\n' "$installed" | grep -q "^$package " && continue
         else
             installed=$(package_command list-installed "$package") || fail 'could not query OpenWrt opkg packages'
             printf '%s\n' "$installed" | grep -q "^$package - " && continue
@@ -336,12 +340,24 @@ install_openwrt_packages() (
         missing="$missing $package"
     done
     [ -n "$missing" ] || return 0
-    package_command update || fail "could not refresh OpenWrt $kind package indexes"
     # Package names come only from the fixed lists below.
     set -- $missing
     if [ "$kind" = apk ]; then
+        package_command update || fail 'could not refresh OpenWrt apk package indexes'
         package_command add "$@" || fail "could not install OpenWrt packages: $*"
     else
+        regular_opkg_conf &&
+            grep -Eq '^[[:space:]]*option[[:space:]]+check_signature([[:space:]]*(#.*)?)$' "$prefix/etc/opkg.conf" ||
+            fail 'OpenWrt opkg signature checking must be enabled in /etc/opkg.conf'
+        # opkg can return success when a feed fails signature verification.
+        update_status=0
+        update_output=$(LC_ALL=C package_command update 2>&1) || update_status=$?
+        if [ -n "$update_output" ]; then printf '%s\n' "$update_output" >&2; fi
+        case "$update_output" in
+            *'Signature check failed'*|*'Remove wrong Signature file'*)
+                fail 'could not refresh OpenWrt opkg package indexes: signature verification failed' ;;
+        esac
+        [ "$update_status" -eq 0 ] || fail 'could not refresh OpenWrt opkg package indexes'
         package_command install "$@" || fail "could not install OpenWrt packages: $*"
     fi
 )
@@ -349,6 +365,28 @@ install_openwrt_packages() (
 native_tproxy_tools_ready() {
     "$guard4" -t mangle -S >/dev/null 2>&1 &&
         "$guard4" -t mangle -j TPROXY -h 2>&1 | grep -q -- '--on-port'
+}
+
+native_redirect_tools_ready() {
+    [ -x "$restore" ] || return 1
+    if firewall_probe "$work/redirect-probe" "$restore" --noflush --test; then
+        # nft-based iptables can warn about a missing kernel target but exit zero.
+        case "$firewall_error" in *'Extension REDIRECT revision '*' not supported'*) return 1 ;; esac
+    else
+        [ "$?" -ne 2 ] || fail 'xtables lock remained busy during the IPv4 REDIRECT check; retry the update'
+        if [ -n "$firewall_error" ]; then printf '%s\n' "$firewall_error" >&2; fi
+        fail 'could not test the OpenWrt IPv4 REDIRECT rule'
+    fi
+}
+
+native_nft_nat_module_missing() {
+    "$guard4" --version | grep -q '(nf_tables)' || return 1
+    kernel_release=$(uname -r) || return 1
+    modules="$prefix/lib/modules/$kernel_release"
+    # On OpenWrt a modular nf_tables needs its separate NAT chain module.
+    # Don't assume modules are missing on kernels with built-in nftables.
+    [ -f "$modules/nf_tables.ko" ] && [ ! -f "$modules/nft_chain_nat.ko" ] &&
+        [ ! -d "$prefix/sys/module/nft_chain_nat" ]
 }
 
 ensure_openwrt_firewall_tools() {
@@ -362,10 +400,23 @@ ensure_openwrt_firewall_tools() {
         done
         set -- iptables-nft
     fi
-    if ! "$guard4" -t nat -S >/dev/null 2>&1; then
-        if [ ! -x "$guard4" ] || "$guard4" --version | grep -q '(nf_tables)'; then
+    if [ -x "$guard4" ]; then
+        verify_ipv4_nat
+        if native_nft_nat_module_missing; then
             set -- "$@" kmod-nft-nat
         fi
+    else
+        set -- "$@" kmod-nft-nat
+    fi
+    # Test a NAT rule without committing a chain or changing firewall4.
+    cat > "$work/redirect-probe" <<'EOF'
+*nat
+:KEENPROXY_REDIRECT_PROBE - [0:0]
+-A KEENPROXY_REDIRECT_PROBE -p udp -m udp --dport 53 -j REDIRECT --to-ports 5354
+COMMIT
+EOF
+    if ! native_redirect_tools_ready; then
+        set -- "$@" kmod-ipt-nat-extra
     fi
     if [ "$planned_udp" = 1 ] && ! native_tproxy_tools_ready; then
         set -- "$@" iptables-mod-tproxy
@@ -405,19 +456,32 @@ install_entware_packages() {
     "$prefix/bin/opkg" update && "$prefix/bin/opkg" install "$@" || fail "cannot install Entware $*"
 }
 
+verify_ipv4_nat() {
+    if firewall_probe /dev/null "$guard4" -t nat -S; then
+        if [ -n "$firewall_error" ]; then printf '%s\n' "$firewall_error" >&2; fi
+    else
+        [ "$?" -ne 2 ] || fail 'xtables lock remained busy during the IPv4 NAT check; retry the update'
+        if [ -n "$firewall_error" ]; then printf '%s\n' "$firewall_error" >&2; fi
+        fail 'IPv4 NAT unavailable; check the firmware Netfilter component'
+    fi
+}
+
 ensure_firewall_tools() {
     if [ "$platform" = openwrt ]; then
         ensure_openwrt_firewall_tools
     elif [ ! -x "$prefix/sbin/iptables" ] || [ ! -x "$prefix/sbin/iptables-restore" ]; then
         install_entware_packages iptables
     fi
-    [ -x "$prefix/$firewall_path/iptables" ] && [ -x "$prefix/$firewall_path/iptables-restore" ] || fail 'iptables tools are missing'
-    if firewall_probe /dev/null "$prefix/$firewall_path/iptables" -t nat -S; then
-        if [ -n "$firewall_error" ]; then printf '%s\n' "$firewall_error" >&2; fi
-    else
-        [ "$?" -ne 2 ] || fail 'xtables lock remained busy during the IPv4 NAT check; retry the update'
-        if [ -n "$firewall_error" ]; then printf '%s\n' "$firewall_error" >&2; fi
-        fail 'IPv4 NAT unavailable; check the firmware Netfilter component'
+    [ -x "$guard4" ] && [ -x "$prefix/$firewall_path/iptables-restore" ] || fail 'iptables tools are missing'
+    verify_ipv4_nat
+    if [ "$platform" = openwrt ]; then
+        if native_nft_nat_module_missing; then
+            fail 'IPv4 nftables NAT module unavailable; check the OpenWrt kmod-nft-nat package'
+        fi
+        if ! native_redirect_tools_ready; then
+            if [ -n "$firewall_error" ]; then printf '%s\n' "$firewall_error" >&2; fi
+            fail 'IPv4 REDIRECT unavailable; check the OpenWrt kmod-ipt-nat-extra package and its kernel modules'
+        fi
     fi
 }
 

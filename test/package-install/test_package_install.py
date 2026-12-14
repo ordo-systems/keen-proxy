@@ -4,6 +4,7 @@ import gzip
 import io
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -49,6 +50,11 @@ cmp "$7" "$FIXTURES/Packages"
         self.firewall = '''#!/bin/sh
 set -eu
 case "$*" in
+    '--version')
+        name=${0##*/}
+        if [ "${NATIVE_WRONG_TOOL_VERSION:-}" = "$name" ]; then name=unrelated; fi
+        printf '%s v1.8.9 (%s)\\n' "$name" "${IPTABLES_BACKEND:-nf_tables}" ;;
+    '-w -t nat -S') test "${NATIVE_NAT_FAIL:-}" != 1 ;;
     *" -I FORWARD "*) touch "$KEENPROXY_PREFIX/forwarding-guard" ;;
     *" -D FORWARD "*) rm "$KEENPROXY_PREFIX/forwarding-guard" ;;
     *" -C FORWARD "*) test -f "$KEENPROXY_PREFIX/forwarding-guard" ;;
@@ -119,7 +125,7 @@ esac
         if running:
             self.write('running', 'original\n')
 
-    def native(self, version='24.10.5'):
+    def native(self, version='24.10.5', *, clean=False):
         self.platform = 'openwrt'
         self.arch = 'aarch64_cortex-a53'
         self.binary = 'usr/bin/keenproxy'
@@ -132,8 +138,35 @@ esac
         self.write('etc/opkg.conf', 'option check_signature\n')
         self.write('sbin/procd', '#!/bin/sh\nexit 0\n', executable=True)
         self.write('etc/rc.common', '#!/bin/sh\nexec sh "$@"\n', executable=True)
-        self.write('usr/sbin/iptables', self.firewall, executable=True)
-        self.write('usr/sbin/iptables-restore', '#!/bin/sh\nexit 0\n', executable=True)
+        restore = '''#!/bin/sh
+set -eu
+case "$*" in
+    '--version')
+        printf '%s v1.8.9 (%s)\\n' "${0##*/}" "${RESTORE_BACKEND:-${IPTABLES_BACKEND:-nf_tables}}" ;;
+    '--noflush --test') test "$(cat)" = "$(printf '*nat\\nCOMMIT\\n')" ;;
+    *) exit 1 ;;
+esac
+'''
+        stat = '''#!/bin/sh
+set -eu
+test "$1 $2" = '-c %u %a' && test -d "$3"
+printf '0 700\\n'
+'''
+        shutil.copyfile(Path(__file__).parent / 'native-prereqs.stub', self.fixtures / 'prereqs.stub')
+        (self.fixtures / 'iptables').write_text(self.firewall)
+        (self.fixtures / 'ip6tables').write_text(self.firewall.replace(
+            'forwarding-guard', 'forwarding-guard6'))
+        (self.fixtures / 'restore').write_text(restore)
+        (self.fixtures / 'stat').write_text(stat)
+        (self.prefix / 'usr/bin').mkdir(parents=True, exist_ok=True)
+        (self.prefix / 'usr/sbin').mkdir(parents=True, exist_ok=True)
+        self.write('native-installed', '' if clean else
+                   'coreutils-stat\nkmod-ipt-nat-extra\nkmod-nft-nat\niptables-nft\nip6tables-nft\n')
+        if not clean:
+            self.write('usr/bin/stat', stat, executable=True)
+            for name in ('iptables', 'ip6tables'):
+                self.write(f'usr/sbin/{name}', (self.fixtures / name).read_text(), executable=True)
+                self.write(f'usr/sbin/{name}-restore', restore, executable=True)
         self.command('uci', 'exit 1')
         self.command('nft', 'exit 1')
         self.command('usign', '''
@@ -144,8 +177,28 @@ test "$(cat "$5")" = 'matching detached signature'
 cmp "$7" "$FIXTURES/Packages"
 ''')
 
-    def publish(self, version='1.2.4', package='keenproxy', rejects_config=False, udp=False):
-        ipk = f'{package}_{version}-1_{self.arch}.ipk'
+    def native_apk(self, *, clean=False):
+        self.native('25.12.3', clean=clean)
+        self.arch = 'aarch64_generic'
+        self.write('etc/apk/arch', f'{self.arch}\n')
+        self.write('sbin/apk', '#!/bin/sh\n' + (Path(__file__).parent / 'apk.stub').read_text(),
+                   executable=True)
+        self.publish()
+        (self.fixtures / 'fixture.apk').write_text('signed fixture contents\n')
+
+    def native_bootstrap(self):
+        self.old_release()
+        controller = self.prefix / self.service
+        controller.write_text(controller.read_text().replace(
+            'KeenProxy Entware service', 'KeenProxy OpenWrt service'))
+
+    def manager_actions(self):
+        return (self.prefix / 'manager-actions').read_text().splitlines()
+
+    def publish(self, version='1.2.4', package='keenproxy', rejects_config=False, udp=False,
+                *, arch=None):
+        arch = arch or self.arch
+        ipk = f'{package}_{version}-1_{arch}.ipk'
         binary = (b'#!/bin/sh\n[ "$1" != -dry-run ] || exit 59\nexit 0\n' if rejects_config
                   else self.binary_fixture('packaged binary', udp).encode())
         (self.fixtures / 'candidate').write_bytes(binary)
@@ -171,12 +224,9 @@ cmp "$7" "$FIXTURES/Packages"
         payload = pack([('data.tar.gz', 0o644, data)])
         (self.fixtures / ipk).write_bytes(payload)
         digest = hashlib.sha256(payload).hexdigest()
-        pkgs = (f'Package: {package}\nArchitecture: x86_64\nVersion: {version}-1\n'
-                'Filename: wrong-arch.ipk\nSHA256sum: wrong-arch\n\n'
-                f'Package: {package}\nArchitecture: {self.arch}\nVersion: {version}-1\n'
-                f'Filename: {ipk}\nSHA256sum: {digest}\n\n')
-        (self.fixtures / 'Packages').write_text(pkgs)
-        (self.fixtures / 'Packages.gz').write_bytes(gzip.compress(pkgs.encode()))
+        entry = (f'Package: {package}\nArchitecture: {arch}\nVersion: {version}-1\n'
+                 f'Filename: {ipk}\nSHA256sum: {digest}\n\n')
+        self.write_index(entry)
         (self.fixtures / 'Packages.rsa').write_text('matching detached signature\n')
         (self.fixtures / 'Packages.sig').write_text('matching detached signature\n')
         key = b'pinned RSA key\n'
@@ -187,6 +237,26 @@ cmp "$7" "$FIXTURES/Packages"
         usign_digest = hashlib.sha256(usign).hexdigest()
         (self.fixtures / 'SHA256SUMS').write_text(
             f'{key_digest}  keenproxy.pem\n{usign_digest}  keenproxy.pub\n')
+        return entry
+
+    def write_index(self, *entries):
+        index = ''.join(entries)
+        (self.fixtures / 'Packages').write_text(index)
+        (self.fixtures / 'Packages.gz').write_bytes(gzip.compress(index.encode()))
+
+    def assert_installed_ipk(self, filename):
+        actions = (self.prefix / 'manager-actions').read_text().splitlines()
+        self.assertEqual([Path(action.split(' ', 1)[1]).name
+                          for action in actions if action.startswith('install ')], [filename])
+
+    def assert_no_ipk_preflight(self):
+        result = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('signed index', result.stderr)
+        actions = (self.prefix / 'manager-actions').read_text().splitlines()
+        self.assertFalse(any(action.startswith(('--noaction ', 'install ')) for action in actions))
+        self.assertFalse((self.prefix / self.installed).exists())
+        self.assertFalse((self.prefix / self.fresh_barrier).exists())
 
     def migrate(self, *args):
         return self.run_script(INSTALLER, '--migrate', '--version', 'v1.2.4',
@@ -213,6 +283,94 @@ cmp "$7" "$FIXTURES/Packages"
         self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.4-1\n')
         self.assertFalse((self.prefix / self.migration).exists())
         self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+
+    def test_entware_install_uses_shipped_arm64_abi_with_keenetic_opkg(self):
+        self.manager_env['OPKG_ARCHITECTURES'] = (
+            'arch all 100\narch aarch64-3.10 150\narch aarch64-3.10_kn 200')
+        self.publish()
+        result = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_installed_ipk('keenproxy_1.2.4-1_aarch64-3.10.ipk')
+        self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.4-1\n')
+
+    def test_entware_install_ranks_shipped_exact_abis_by_registered_priority(self):
+        archs = [arch for _, arch, platform in (
+            line.split() for line in (ROOT / 'packaging/architectures.txt').read_text().splitlines()
+            if line and not line.startswith('#')) if platform == 'entware']
+        self.assertTrue(archs)
+        self.write_index(*(self.publish(arch=arch) for arch in archs))
+        clean_prefix = self.prefix
+        for preferred in archs:
+            with self.subTest(preferred=preferred):
+                self.prefix = self.root / preferred
+                shutil.copytree(clean_prefix, self.prefix)
+                self.manager_env['OPKG_ARCHITECTURES'] = '\n'.join(
+                    f'arch {arch} {200 if arch == preferred else 150}' for arch in archs)
+                result = self.run_script(INSTALLER, '--version', 'v1.2.4')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_installed_ipk(f'keenproxy_1.2.4-1_{preferred}.ipk')
+
+    def test_entware_install_ranks_only_requested_package_version(self):
+        self.manager_env['OPKG_ARCHITECTURES'] = (
+            'arch armv5-3.2 150\narch armv7-3.2 200\narch aarch64-3.10_kn ignored extra')
+        self.write_index(self.publish(version='1.2.5', arch='armv7-3.2'),
+                         self.publish(package='keenproxy-lite', arch='armv7-3.2'),
+                         self.publish(arch='armv5-3.2'))
+        result = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_installed_ipk('keenproxy_1.2.4-1_armv5-3.2.ipk')
+
+    def test_entware_install_requires_exact_registered_shipped_entware_abi(self):
+        self.manager_env['OPKG_ARCHITECTURES'] = (
+            'arch aarch64-3.10_kn 200\narch aarch64_cortex-a53 150\narch all 100')
+        self.write_index(self.publish(), self.publish(arch='aarch64-3.10_kn'),
+                         self.publish(arch='aarch64_cortex-a53'), self.publish(arch='all'))
+        self.assert_no_ipk_preflight()
+
+    def test_entware_install_rejects_ambiguous_or_malformed_top_abi(self):
+        lower = self.publish(arch='armv5-3.2')
+        higher = self.publish(arch='armv7-3.2')
+        normal = 'arch armv5-3.2 150\narch armv7-3.2 200'
+        for case, registry, entries in (
+                ('tie', 'arch armv5-3.2 200\narch armv7-3.2 200', [lower, higher]),
+                ('conflicting priorities', normal + '\narch armv7-3.2 140', [lower, higher]),
+                ('duplicate index record', normal, [lower, higher, higher]),
+                ('invalid basename', normal, [lower, higher.replace(
+                    'keenproxy_1.2.4-1_armv7-3.2.ipk', 'other.ipk')])):
+            with self.subTest(case=case):
+                self.manager_env['OPKG_ARCHITECTURES'] = registry
+                self.write_index(*entries)
+                self.assert_no_ipk_preflight()
+
+    def test_entware_install_rejects_malformed_index_fields_before_fallback(self):
+        self.manager_env['OPKG_ARCHITECTURES'] = 'arch armv5-3.2 150\narch armv7-3.2 200'
+        lower = self.publish(arch='armv5-3.2')
+        higher = self.publish(arch='armv7-3.2')
+        cases = {f'duplicate {line.split(":")[0]}': higher.rstrip('\n') + f'\n{line}\n\n'
+                 for line in ('Package: keenproxy-lite', 'Version: 1.2.5-1',
+                              'Architecture: aarch64-3.10_kn', 'Filename: other.ipk',
+                              f'SHA256sum: {"0" * 64}')}
+        cases['missing Architecture'] = higher.replace('Architecture: armv7-3.2\n', '')
+        cases['malformed Architecture'] = higher.replace('Architecture: armv7-3.2\n',
+                                                         'Architecture: armv7-3.2:\n')
+        clean_prefix = self.prefix
+        for i, (case, malformed) in enumerate(cases.items()):
+            with self.subTest(case=case):
+                self.prefix = self.root / str(i)
+                shutil.copytree(clean_prefix, self.prefix)
+                self.write_index(lower, malformed)
+                self.assert_no_ipk_preflight()
+
+    def test_entware_install_rejects_malformed_registration_before_fallback(self):
+        self.write_index(self.publish(arch='armv5-3.2'), self.publish(arch='armv7-3.2'))
+        clean_prefix = self.prefix
+        for i, malformed in enumerate(('arch armv7-3.2 200 extra',
+                                       'arch armv7-3.2', 'arch armv7-3.2 high')):
+            with self.subTest(malformed=malformed):
+                self.prefix = self.root / str(i)
+                shutil.copytree(clean_prefix, self.prefix)
+                self.manager_env['OPKG_ARCHITECTURES'] = f'arch armv5-3.2 150\n{malformed}'
+                self.assert_no_ipk_preflight()
 
     def test_migration_protects_config_and_transfers_service(self):
         self.old_release()
@@ -303,13 +461,7 @@ esac
         self.assertFalse((self.prefix / self.installed).exists())
 
     def test_native_apk_uses_configured_abi_and_verifies_activation(self):
-        self.native('25.12.3')
-        self.arch = 'aarch64_generic'
-        self.write('etc/apk/arch', f'{self.arch}\n')
-        self.write('sbin/apk', '#!/bin/sh\n' + (Path(__file__).parent / 'apk.stub').read_text(),
-                   executable=True)
-        self.publish()
-        (self.fixtures / 'fixture.apk').write_text('signed fixture contents\n')
+        self.native_apk()
         self.manager_env['FAIL_NO_OWNER'] = '1'
         failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
         self.assertNotEqual(failed.returncode, 0)
@@ -325,6 +477,182 @@ esac
         self.assertEqual((self.prefix / 'etc/apk/repositories.d/keenproxy.list').read_text(),
                          'https://github.com/ordo-systems/keen-proxy/releases/latest/download/'
                          'packages-aarch64_generic.adb\n')
+
+    def assert_native_prerequisites_precede_preflight(self, manager, preflight):
+        actions = self.manager_actions()
+        refresh = actions.index('update')
+        install = next(i for i, action in enumerate(actions) if action.startswith(f'{manager} coreutils-stat '))
+        simulate = next(i for i, action in enumerate(actions) if action.startswith(preflight))
+        self.assertLess(refresh, install)
+        self.assertLess(install, simulate)
+        self.assertEqual(set(actions[install].split()[1:]),
+                         {'coreutils-stat', 'kmod-ipt-nat-extra', 'kmod-nft-nat',
+                          'iptables-nft', 'ip6tables-nft'})
+        self.assertTrue((self.prefix / 'bin/stat').exists())
+
+    def test_native_prerequisites_install_from_stock_apk_before_fresh_preflight(self):
+        self.native_apk(clean=True)
+        result = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.4-r1\n')
+        self.assert_native_prerequisites_precede_preflight('add', 'add --simulate ')
+
+    def test_native_prerequisites_install_from_signed_opkg_before_migration(self):
+        self.native(clean=True)
+        self.native_bootstrap()
+        self.publish()
+        result = self.migrate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+        self.assertEqual((self.prefix / self.config).read_text(), 'user configuration\n')
+        self.assert_native_prerequisites_precede_preflight('install', '--noaction install ')
+
+    def test_native_prerequisites_stop_on_opkg_signature_diagnostic_with_zero_exit(self):
+        self.native(clean=True)
+        self.native_bootstrap()
+        self.publish()
+        self.manager_env['NATIVE_UPDATE_DIAGNOSTIC'] = 'Signature check failed.\nRemove wrong Signature file.'
+        result = self.migrate()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('could not refresh OpenWrt opkg package indexes: signature verification failed', result.stderr)
+        self.assertIn('update', self.manager_actions())
+        self.assertFalse(any(action.startswith('install ') for action in self.manager_actions()))
+        self.assertFalse((self.prefix / 'service-actions').exists())
+        self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+
+    def test_native_prerequisites_verify_effects_before_kp_preflight(self):
+        self.native_apk(clean=True)
+        self.manager_env['NATIVE_STAT_MISSING'] = '1'
+        result = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('coreutils-stat', result.stderr)
+        self.assertFalse(any(action.startswith('add --simulate ') for action in self.manager_actions()))
+        self.assertFalse((self.prefix / self.installed).exists())
+        self.assertFalse((self.prefix / 'etc/apk/repositories.d/keenproxy.list').exists())
+
+    def test_native_prerequisites_do_not_switch_legacy_or_repair_mixed_backends(self):
+        self.native()
+        self.write('native-installed', 'coreutils-stat\nkmod-ipt-nat-extra\niptables-zz-legacy\nip6tables-zz-legacy\n')
+        self.publish()
+        self.manager_env.update(IPTABLES_BACKEND='legacy', RESTORE_BACKEND='nf_tables')
+        mixed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertNotEqual(mixed.returncode, 0)
+        self.assertIn('backend', mixed.stderr)
+        self.assertNotIn('update', self.manager_actions())
+        self.assertFalse((self.prefix / self.installed).exists())
+        self.manager_env['RESTORE_BACKEND'] = 'legacy'
+        legacy = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertEqual(legacy.returncode, 0, legacy.stderr)
+        self.assertIn('install kmod-nft-nat', self.manager_actions())
+        self.assertFalse(any(action.startswith('install iptables-') for action in self.manager_actions()))
+
+    def test_native_prerequisites_leave_stock_repos_untouched_on_bad_candidate_signature(self):
+        self.native(clean=True)
+        self.publish()
+        (self.fixtures / 'Packages.sig').write_text('invalid signature\n')
+        failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('OpenWrt index signature verification failed', failed.stderr)
+        self.assertNotIn('update', self.manager_actions())
+        self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+
+    def test_native_opkg_stale_opposite_variant_conflict_leaves_bootstrap_untouched(self):
+        self.native()
+        self.native_bootstrap()
+        self.publish()
+        (self.fixtures / 'opkg-info-keenproxy-lite').write_text(
+            'Package: keenproxy-lite\nVersion: 1.2.4-1\nConflicts: keenproxy\n'
+            'Status: install prefer,user not-installed\n')
+        failed = self.migrate()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('opkg info keenproxy-lite', failed.stderr)
+        self.assertIn('stale conflicting', failed.stderr)
+        self.assertEqual((self.prefix / 'running').read_text(), 'original\n')
+        self.assertFalse((self.prefix / 'service-actions').exists())
+        self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+        self.assertFalse((self.prefix / self.installed).exists())
+
+    def test_native_opkg_stale_same_variant_and_available_opposite_allow_recovery(self):
+        self.native(clean=True)
+        self.native_bootstrap()
+        self.publish()
+        (self.fixtures / 'opkg-info-keenproxy').write_text(
+            'Package: keenproxy\nVersion: 1.2.4-1\nConflicts: keenproxy-lite\n'
+            'Status: install prefer,user not-installed\n')
+        (self.fixtures / 'opkg-info-keenproxy-lite').write_text(
+            'Package: keenproxy-lite\nVersion: 1.2.4-1\nConflicts: keenproxy\n'
+            'Status: unknown ok not-installed\n')
+        result = self.migrate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.4-1\n')
+
+    def test_entware_opkg_stale_opposite_variant_blocks_but_same_variant_can_recover(self):
+        self.old_release()
+        self.publish()
+        opposite = self.fixtures / 'opkg-info-keenproxy-lite'
+        opposite.write_text('Package: keenproxy-lite\nVersion: 1.2.4-1\nConflicts: keenproxy\n'
+                            'Status: install prefer,user not-installed\n')
+        failed = self.migrate()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('opkg info keenproxy-lite', failed.stderr)
+        self.assertEqual((self.prefix / 'running').read_text(), 'original\n')
+        self.assertFalse((self.prefix / 'service-actions').exists())
+        self.assertFalse((self.prefix / self.installed).exists())
+        opposite.unlink()
+        (self.fixtures / 'opkg-info-keenproxy').write_text(
+            'Package: keenproxy\nVersion: 1.2.4-1\nConflicts: keenproxy-lite\n'
+            'Status: install prefer,user not-installed\n')
+        result = self.migrate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.4-1\n')
+        self.assertNotIn('update', self.manager_actions())
+
+    def test_native_hunter_awk_failure_is_not_an_absent_opkg_conflict(self):
+        self.native(clean=True)
+        self.native_bootstrap()
+        self.publish()
+        self.command('awk', '''
+if [ "$1 ${2:-} ${3:-} ${4:-}" = '-v name=keenproxy-lite -v requested=keenproxy' ]; then exit 34; fi
+exec /usr/bin/awk "$@"
+''')
+        failed = self.migrate()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('cannot parse opkg info', failed.stderr)
+        self.assertNotIn('update', self.manager_actions())
+        self.assertFalse((self.prefix / 'service-actions').exists())
+
+    def test_native_hunter_failed_apk_query_is_not_an_absent_package(self):
+        self.native_apk(clean=True)
+        self.manager_env['NATIVE_QUERY_FAIL'] = 'coreutils-stat'
+        failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('could not query OpenWrt APK packages', failed.stderr)
+        self.assertNotIn('update', self.manager_actions())
+        self.assertFalse((self.prefix / self.installed).exists())
+
+    def test_native_hunter_unrelated_version_cannot_identify_backend(self):
+        self.native()
+        self.native_bootstrap()
+        self.publish()
+        self.manager_env['NATIVE_WRONG_TOOL_VERSION'] = 'ip6tables'
+        failed = self.migrate()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('ip6tables backend', failed.stderr)
+        self.assertNotIn('update', self.manager_actions())
+        self.assertFalse((self.prefix / 'service-actions').exists())
+
+    def test_native_hunter_signature_diagnostic_does_not_depend_on_grep(self):
+        self.native(clean=True)
+        self.publish()
+        self.manager_env['NATIVE_UPDATE_DIAGNOSTIC'] = 'Remove wrong Signature file.'
+        self.command('grep', '''
+if [ "$1" = -Fiq ]; then exit 2; fi
+exec /usr/bin/grep "$@"
+''')
+        failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('could not refresh OpenWrt opkg package indexes: signature verification failed', failed.stderr)
+        self.assertFalse(any(action.startswith('install ') for action in self.manager_actions()))
 
     def test_entware_update_never_claims_success_with_lifecycle_guard_held(self):
         self.publish()

@@ -784,6 +784,9 @@ const en: Messages = {
   },
   clients: {
     discoveredName: '{name} · discovered via {source}',
+    routerLabel: '{name} · router label',
+    sort: 'Sort clients within each network',
+    defaultOrder: 'Default order',
     intro: 'Manage routing for local networks and override it for individual devices.',
     removeTitle: 'Remove the device from clients?',
     removeText: 'It will follow the rules of its network.',

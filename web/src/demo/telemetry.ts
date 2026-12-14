@@ -1,4 +1,5 @@
 import { firewallAudit } from './firewall.ts'
+import { normalizeMAC } from '../mac.ts'
 import type { Config, GeoLookup, JournalEntry, JournalKind, JournalPage, StatPoint, StatsSnapshot } from '../types'
 import { connectionAvailable, simulatedExit, simulatedRoute } from '../activation.ts'
 import { isRemoteQUICCancel, lowerJournalText, matchesJournalText } from '../journal.ts'
@@ -91,6 +92,7 @@ function routeEntry(frame: number, epoch: number, config: Config, lookupGeo: (ip
   return {
     id: frame + 1, time: new Date(epoch + frame * DEMO_TICK_MS).toISOString(),
     host: destination.host, ip: destination.ip, client: '192.168.7.10',
+    client_name: config.clients?.find(c => normalizeMAC(c.mac) === '02:00:00:00:00:10')?.name || 'Office phone',
     outbound: routed?.outbound ?? simulatedExit(config, preferred),
     rule: routed?.rule || 'Simulated traffic',
     network: 'tcp', destination_port: 443,

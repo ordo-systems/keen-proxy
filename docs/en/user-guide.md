@@ -348,7 +348,15 @@ Apply or discard unsaved changes before requesting a manual URL check. A backgro
 
 ## 5. Choose devices and networks
 
-Open **Connections → Clients**. Set the default policy for a subnet and override it for individual devices. **Split** follows rule groups; **Full tunnel** uses the selected connection or subscription; **Not included** turns off participation in application interception. Use the add buttons to configure a network or a device manually, or refresh discovery to see more candidates. A discovered DHCP/DNS hostname is shown when available. A name assigned by you takes priority, and search matches either name. Discovery does not save names to the configuration.
+Open **Connections → Clients**. Set the default policy for a subnet and override it for individual devices. **Split** follows rule groups; **Full tunnel** uses the selected connection or subscription; **Not included** turns off participation in application interception. Use the add buttons to configure a network or a device manually, or refresh discovery to see more candidates.
+
+The panel first uses the name you set in KeenProxy, then the router label if available, then a DHCP or local DNS hostname, IP address or MAC address. Search matches all these fields. Router labels are optional, matched by MAC and refreshed in the background. OpenWrt skips the router label lookup. Discovered names never change routing or the saved configuration.
+
+Click a column heading or use the sort menu to order devices within each network by name, IP, MAC, connection or online status. Missing IPs appear last. The browser remembers the order; **Default order** restores the original view. Sorting requires no Apply.
+
+While focus is inside a device row, the row stays in place as long as its original section is still present. Network counts reflect current membership, not where the focused row is shown.
+
+In the routes journal, connections and blocked DNS requests show the source IP and, when known, the name at the time of the event. You can search by either. Only applied names and discovered metadata for a unique, recently observed address owner are used. Ambiguous entries and history restored from disk show only the address. Names are not added to journal files, exports or support bundles.
 
 For a manually configured network, use an IPv4 CIDR such as `192.168.7.0/24` (`networks[].cidr` in YAML). A static device IP set in YAML (`clients[].ip`) must be a single IPv4 address, such as `192.168.7.10`, without a prefix. Omit it to use discovery. These source fields do not accept IPv6, including addresses with interface zones or IPv4-mapped IPv6 addresses. This does not change the formats accepted for destination rules or DNS upstreams.
 

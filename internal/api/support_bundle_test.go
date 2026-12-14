@@ -166,13 +166,14 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	if err := os.Rename(path, path+".1"); err != nil {
 		t.Fatal(err)
 	}
-	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 1})
+	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 2})
 	defer d.journals[journal.Routes].Close()
 	e.Time = time.Now()
 	e.Client = "192.168.7.42:5050"
+	e.ClientName = "private-route-label"
 	e.Rule = "group «private rule name»"
 	d.journals[journal.Routes].Add(e)
-	d.journals[journal.Routes].Add(journal.Entry{Client: e.Client, Host: e.Host, Network: "dns", Outbound: "block", Rule: "DNS: private-list-name"})
+	d.journals[journal.Routes].Add(journal.Entry{Client: e.Client, ClientName: "private-dns-label", Host: e.Host, Network: "dns", Outbound: "block", Rule: "DNS: private-list-name"})
 	// System/audit fields can contain arbitrary text from an old configuration.
 	d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Result: "error", Target: "config", Details: "retired-password https://private-url.example"})
 	d.journals[journal.System].Add(journal.Entry{Source: "sing-box", Level: "WARN", Message: "connect failed: private-host.example: i/o timeout", Count: 4})
@@ -199,7 +200,7 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 		}
 		for name, data := range files {
 			for _, secret := range []string{s.Token, "private", "retired-password", "192.168.7.42", "192.168.37.53", "aa:bb:cc:dd:ee:ff",
-				"203.0.113.9", "vless://", "example.net", source4, source6, "192.0.2.10", "certificate error"} {
+				"203.0.113.9", "vless://", "example.net", `"client_name"`, source4, source6, "192.0.2.10", "certificate error"} {
 				if strings.Contains(data, secret) {
 					t.Errorf("%s contains raw value %q", name, secret)
 				}

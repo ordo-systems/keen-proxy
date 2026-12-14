@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -19,6 +21,39 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 )
+
+func TestClientNameOnlyInLivePanel(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	file := filepath.Join(t.TempDir(), "routes.jsonl")
+	j := journal.New(journal.Options{File: file, Memory: 20, MaxBytes: 1 << 16})
+	defer j.Close()
+	d.journals[journal.Routes] = j
+	for _, network := range []string{"tcp", "dns"} {
+		entry := j.Add(journal.Entry{Network: network, Client: "192.0.2.10:123", ClientName: "Desk phone", Host: "example.org"})
+		if masked := supportEntry(journal.Routes, entry, archiveAliases()); masked.ClientName != "" || masked.Client == entry.Client {
+			t.Fatal(masked)
+		}
+	}
+	j.Add(journal.Entry{Client: "192.0.2.10:456"})
+	for _, q := range []string{"desk", "192.0.2.10"} {
+		w := do(t, h, "GET", "/api/journal/routes?q="+q, "", "secret", lan)
+		if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || strings.Count(w.Body.String(), `"client_name":"Desk phone"`) != 2 || !strings.Contains(w.Body.String(), "192.0.2.10:123") {
+			t.Fatal(w.Body.String())
+		}
+	}
+	export := do(t, h, "GET", "/api/journal/routes/export", "", "secret", lan)
+	if export.Code != 200 || strings.Contains(export.Body.String(), "Desk phone") || strings.Contains(export.Body.String(), `"client_name"`) || !strings.Contains(export.Body.String(), "example.org") {
+		t.Fatal(export.Body.String())
+	}
+	raw, err := os.ReadFile(file)
+	if err != nil || !strings.Contains(string(raw), "example.org") || strings.Contains(string(raw), "Desk phone") || strings.Contains(string(raw), `"client_name"`) {
+		t.Fatal(err, string(raw))
+	}
+	if w := do(t, h, "GET", "/api/devices", "", "secret", lan); w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatal(w.Code, w.Header())
+	}
+}
 
 // A pipe has no kernel buffer: a response flush stalls until its peer reads.
 type journalPipeListener struct{ conns chan net.Conn }
@@ -96,7 +131,7 @@ func TestJournalStreamStalledWrite(t *testing.T) {
 func TestJournalStreamPeerDisconnect(t *testing.T) {
 	for _, proto := range []int{1, 2} {
 		t.Run(fmt.Sprintf("HTTP/%d", proto), func(t *testing.T) {
-			s, _ := newServer()
+			s, d := newServer()
 			h := s.Handler()
 			done := make(chan struct{})
 			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -114,7 +149,7 @@ func TestJournalStreamPeerDisconnect(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/journal/system/stream", nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/journal/routes/stream", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -135,6 +170,11 @@ func TestJournalStreamPeerDisconnect(t *testing.T) {
 				if got := resp.Header.Get(name); got != want {
 					t.Errorf("%s = %q, want %q", name, got, want)
 				}
+			}
+
+			d.journals[journal.Routes].Add(journal.Entry{Network: "dns", Client: "192.0.2.2:53", ClientName: "Desk phone"})
+			if e := readStreamEntry(t, bufio.NewReader(resp.Body)); e.ClientName != "Desk phone" || e.Client != "192.0.2.2:53" {
+				t.Fatal(e)
 			}
 
 			// A local transport close should release the handler between heartbeats.
@@ -378,10 +418,14 @@ func readStreamEntry(t *testing.T, r *bufio.Reader) journal.Entry {
 		if !ok {
 			continue
 		}
-		var e journal.Entry
+		var e struct {
+			journal.Entry
+			Name string `json:"client_name"`
+		}
 		if err := json.Unmarshal([]byte(data), &e); err != nil {
 			t.Fatalf("decode %q: %v", data, err)
 		}
-		return e
+		e.Entry.ClientName = e.Name
+		return e.Entry
 	}
 }

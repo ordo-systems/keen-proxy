@@ -108,6 +108,12 @@ export function selectedRouting({ mode, target }: Policy): RoutingMode {
   return mode === 'full' || (mode === 'off' && target) ? 'full' : 'split'
 }
 
+// The connection column shows a planned full tunnel even while participation is off.
+export function displayedClientTarget(policy: ClientRoutingPolicy) {
+  const { mode, editableTarget } = policy
+  return selectedRouting({ mode, target: editableTarget }) === 'full' ? editableTarget : undefined
+}
+
 export function routingPolicy(mode: RoutingMode, on: boolean, target?: string): Policy | undefined {
   if (mode === 'full' && (!target || target === 'block')) return
   return { mode: on ? mode : 'off', target: mode === 'full' ? target : undefined }

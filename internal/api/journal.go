@@ -47,6 +47,12 @@ func (s *Server) journalOf(w http.ResponseWriter, r *http.Request) (journal.Kind
 	return k, j, true
 }
 
+// Only the authenticated panel receives volatile client names.
+type panelEntry struct {
+	journal.Entry
+	ClientName string `json:"client_name,omitempty"`
+}
+
 // journalPage returns newest-first entries with q, before, limit, and
 // field-name filters such as outbound or level.
 func (s *Server) journalPage(w http.ResponseWriter, r *http.Request) {
@@ -64,15 +70,21 @@ func (s *Server) journalPage(w http.ResponseWriter, r *http.Request) {
 			q.Filters[f] = x
 		}
 	}
-	if k == journal.System {
-		w.Header().Set("Cache-Control", "no-store")
+	page := j.Find(q, journal.Fields[k])
+	w.Header().Set("Cache-Control", "no-store")
+	entries := make([]panelEntry, len(page.Entries))
+	for i, entry := range page.Entries {
+		entries[i] = panelEntry{entry, entry.ClientName}
 	}
-	writeJSON(w, http.StatusOK, j.Find(q, journal.Fields[k]))
+	writeJSON(w, http.StatusOK, struct {
+		journal.Page
+		Entries []panelEntry `json:"entries"`
+	}{page, entries})
 }
 
 // journalStream delivers new journal entries as server-sent events.
 func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
-	k, j, ok := s.journalOf(w, r)
+	_, j, ok := s.journalOf(w, r)
 	if !ok {
 		return
 	}
@@ -104,10 +116,7 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	if k == journal.System {
-		w.Header().Set("Cache-Control", "no-cache, no-store")
-	}
+	w.Header().Set("Cache-Control", "no-cache, no-store")
 	w.Header().Set("X-Accel-Buffering", "no")
 	ch, cancel := j.Subscribe()
 	defer cancel()
@@ -119,9 +128,9 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	// EventSource can retain an earlier ID across reconnects. Tag each payload too.
 	writeEntry := func(entry journal.Entry) error {
 		raw, _ := json.Marshal(struct {
-			journal.Entry
+			panelEntry
 			Generation string `json:"generation"`
-		}{entry, generation})
+		}{panelEntry{entry, entry.ClientName}, generation})
 		_, err := fmt.Fprintf(w, "%s%s\n\n", eventPrefix, raw)
 		return err
 	}

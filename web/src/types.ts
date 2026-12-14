@@ -374,6 +374,7 @@ export interface Device {
   client?: string
   mode?: Mode
   hostname?: string
+  router_label?: string
   hostname_source?: 'dhcp' | 'dns'
   // Different MACs were observed at this address in multi-LAN mode, so the
   // compiler ignores a positive learned-MAC policy here.
@@ -490,6 +491,7 @@ export interface JournalEntry {
   host?: string
   ip?: string
   client?: string
+  client_name?: string
   network?: string
   outbound?: string
   rule?: string

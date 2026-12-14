@@ -950,7 +950,7 @@ const en: Messages = {
     panelVersionMismatch: 'The daemon is using an older journal protocol. Reload the panel to continue.',
     reloadPanel: 'Reload panel',
     reloadBlocked: 'Wait for Apply to finish, then apply or discard any remaining changes before reloading.',
-    storage: 'Logs are stored on the router’s drive: routing up to 8 MB, system up to 4 MB, audit up to 2 MB; old entries are removed automatically. In exports, keys, passwords, connection links and the panel token are replaced with “•••”.',
+    storage: 'The log level determines which events are written to disk. The silent level stops new writes without deleting existing entries. Limits: routing 8 MB, system 4 MB, audit 2 MB. Old entries are removed automatically as logs fill up. In exports, keys, passwords, connection links and the panel token are replaced with “•••”.',
   },
   geoip: {
     intro: 'Data sources for country and category groups and connection flags. Country databases are ordered by priority: the first enabled one that knows an address decides its country. Category databases (labels such as RU-BLOCKED) serve category groups only and are combined.',

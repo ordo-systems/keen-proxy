@@ -179,8 +179,8 @@ func dnsRecoveryVPN(cfg *model.Config, id string) bool {
 	return id != model.TargetDirect && id != model.TargetBlock && connectionEnabled(cfg, id)
 }
 
-// dnsRecoveryChainLocked returns only the suffix after and including the
-// selected member of the one chain on which protected DNS depends.
+// dnsRecoveryChainLocked puts the active DNS exit first, followed by eligible
+// recovery targets. Never expand a manual order to the whole provider feed.
 func (d *Daemon) dnsRecoveryChainLocked() (compile.FailoverChain, []string) {
 	if d.cfg != nil && d.cfg.DNS.Route == "connection" && d.rollbackPending == nil && !d.dependenciesPending {
 		for _, fc := range d.chains {
@@ -194,6 +194,24 @@ func (d *Daemon) dnsRecoveryChainLocked() (compile.FailoverChain, []string) {
 			if i := index(fc.Chain, active); i >= 0 && dnsRecoveryVPN(d.cfg, active) {
 				return fc, fc.Chain[i:]
 			}
+		}
+		for _, sc := range d.subChains {
+			if sc.ID != d.cfg.DNS.Connection || len(sc.ManualOrder) < 2 {
+				continue
+			}
+			active := d.active[sc.ID]
+			i := index(sc.ManualOrder, active)
+			if i < 0 || !dnsRecoveryVPN(d.cfg, active) {
+				break
+			}
+			order := sc.ManualOrder
+			if i > 0 {
+				// A failed backup may recover via a higher priority member.
+				order = slices.Clone(order)
+				copy(order[1:i+1], order[:i])
+				order[0] = active
+			}
+			return compile.FailoverChain{ID: sc.ID, Tag: sc.Tag, Chain: order}, order
 		}
 	}
 	return compile.FailoverChain{}, nil
@@ -747,8 +765,8 @@ func selectFailover(sel func(group, tag string) bool, fc compile.FailoverChain, 
 
 // reselectLocked updates selections after an unchanged-core Apply or discards
 // stale state after stopping the core. Requires d.mu.
-func (d *Daemon) reselectLocked() {
-	d.reselectWith(d.eng.Select)
+func (d *Daemon) reselectLocked() error {
+	return d.reselectWith(d.eng.Select)
 }
 
 // reselectBeforeAdmission first seeds the new core's bound chains. A failure
@@ -767,7 +785,9 @@ func (d *Daemon) reselectBeforeAdmission(sel func(group, tag string) bool) error
 			return fmt.Errorf("restore failover %q: %w", fc.ID, err)
 		}
 	}
-	d.reselectWith(sel)
+	if err := d.reselectWith(sel); err != nil {
+		return err
+	}
 	clear(d.failoverErrors)
 	d.publishRouteMetadataLocked()
 	return nil
@@ -776,7 +796,7 @@ func (d *Daemon) reselectBeforeAdmission(sel func(group, tag string) bool) error
 // reselectWith reconciles unbound failover and subscriptions, then drops
 // obsolete state. Bound chains have either been seeded before admission or
 // still run in the unchanged core, so they need no new switch here.
-func (d *Daemon) reselectWith(sel func(group, tag string) bool) {
+func (d *Daemon) reselectWith(sel func(group, tag string) bool) error {
 	keep := map[string]bool{}
 	for _, fc := range d.chains {
 		keep[fc.ID] = true
@@ -794,8 +814,11 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) {
 		keep[sc.ID] = true
 		cur := d.active[sc.ID]
 		if sc.Mode == model.SubscriptionManual {
-			// Manual selection applies immediately, without an engine restart.
-			cur = sc.DefaultMember()
+			// Restore an allowed backup without evaluating probes from a
+			// potentially different target. The next probe cycle owns switching.
+			if index(sc.ManualOrder, cur) < 0 {
+				cur = sc.DefaultMember()
+			}
 		} else if index(sc.Members, cur) < 0 {
 			cur = sc.Members[0]
 		}
@@ -804,7 +827,7 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) {
 		// with identical bytes, so skipping Select here would leave the live
 		// selector on the old server while status reports the new one.
 		if !sel(sc.Tag, cur) {
-			cur = sc.Members[0]
+			return fmt.Errorf("restore subscription %q to member %q: selector rejected selection", sc.ID, cur)
 		}
 		d.active[sc.ID] = cur
 	}
@@ -825,6 +848,7 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) {
 			delete(d.health, id)
 		}
 	}
+	return nil
 }
 
 func index(chain []string, id string) int {

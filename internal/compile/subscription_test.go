@@ -2,6 +2,7 @@ package compile
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -67,6 +68,72 @@ func outboundByTag(t *testing.T, doc map[string]any, tag string) map[string]any 
 	}
 	t.Fatalf("outbound %q not found", tag)
 	return nil
+}
+
+func TestPresetSubscriptionMember(t *testing.T) {
+	for _, tc := range []struct {
+		name, member, want string
+		change             func(*model.Config)
+	}{
+		{"manual picks B but preset pins A", "feed-aaa", "feed-aaa", nil},
+		{"removed", "gone", "block", nil},
+		{"disabled", "feed-aaa", "block", func(c *model.Config) { c.Connections[0].Disabled = true }},
+		{"feed off", "feed-aaa", "block", func(c *model.Config) { c.Subscriptions[0].Disabled = true }},
+		{"wrong owner", "feed-aaa", "block", func(c *model.Config) { c.Connections[0].Subscription = "" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := strings.Replace(subscriptionYAML("manual"), "target: feed, entries", "target: feed, preset: {id: youtube, version: v1}, subscription_member: "+tc.member+", entries", 1)
+			cfg, err := model.Parse([]byte(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.change != nil {
+				tc.change(cfg)
+			}
+			out, err := Compile(Input{Config: cfg, RuleSetDir: "/var/keenproxy"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(out.SingBox, &doc); err != nil {
+				t.Fatal(err)
+			}
+			outboundByTag(t, doc, tc.want)
+			clientHits, networkHits := 0, 0
+			full := false
+			for _, rule := range doc["route"].(map[string]any)["rules"].([]any) {
+				r := rule.(map[string]any)
+				if r["outbound"] == "subscription-feed" {
+					full = true
+				}
+				rawRule, _ := json.Marshal(r)
+				if !strings.Contains(string(rawRule), `"group-0"`) && !strings.Contains(string(rawRule), `"dns-`) {
+					continue
+				}
+				if r["outbound"] != tc.want {
+					t.Fatalf("want route via %s: %v", tc.want, r)
+				}
+				source := r
+				if r["type"] == "logical" {
+					if r["mode"] != "and" {
+						t.Fatalf("source must be required: %v", r)
+					}
+					source = r["rules"].([]any)[0].(map[string]any)
+				}
+				switch {
+				case reflect.DeepEqual(source["rule_set"], []any{"clients-split"}):
+					clientHits++
+				case reflect.DeepEqual(source["source_ip_cidr"], []any{"192.168.7.0/24"}):
+					networkHits++
+				default:
+					t.Fatalf("missing split source: %v", r)
+				}
+			}
+			if clientHits != 2 || networkHits != 2 || !full {
+				t.Fatalf("expected client and network split routes (including DNS fallback) via %s and a separate full selector: %v", tc.want, doc["route"])
+			}
+		})
+	}
 }
 
 func TestSubscriptionSelectorAuto(t *testing.T) {

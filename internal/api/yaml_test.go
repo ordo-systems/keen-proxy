@@ -291,6 +291,36 @@ func TestSupportExportRemovesURLSecrets(t *testing.T) {
 	}
 }
 
+func TestInterceptionBypassYAMLBackupAndRedaction(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	const name, iface = "Private bypass", "br-private"
+	const source, destination = "192.0.2.0/28", "198.51.100.27"
+	d.cfg.LAN.AdditionalInterfaces = []string{iface}
+	want := []model.InterceptionBypass{{
+		Name: name, Enabled: true, Interface: iface, Sources: []string{source}, Destinations: []string{destination}, Protocols: []string{"udp", "tcp"},
+	}}
+	d.cfg.InterceptionBypass = want
+	full := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
+	if restored := previewYAMLBackup(t, h, full, s.Token); !reflect.DeepEqual(restored.InterceptionBypass, want) {
+		t.Errorf("backup bypass rules = %+v; want %+v", restored.InterceptionBypass, want)
+	}
+
+	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
+	if redacted.Code != http.StatusOK {
+		t.Fatalf("redacted export: %d %s", redacted.Code, redacted.Body)
+	}
+	for _, private := range []string{"interception_bypass", name, iface, source, destination} {
+		if strings.Contains(redacted.Body.String(), private) {
+			t.Errorf("redacted export contains %q", private)
+		}
+	}
+	after := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
+	if after.Code != http.StatusOK || !bytes.Equal(after.Body.Bytes(), full.Body.Bytes()) {
+		t.Fatal("redacted export changed the restorable backup")
+	}
+}
+
 func TestRedactedYAMLOmitsAmneziaWGSecrets(t *testing.T) {
 	s, d := newServer()
 	const (

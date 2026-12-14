@@ -32,11 +32,17 @@ func supportConfig(c *model.Config, alias func(kind, value string) string) any {
 			"tcp_port": c.Intercept.TCPPort, "udp_port": c.Intercept.UDPPort,
 			"fwmark": c.Intercept.FWMark, "route_table": c.Intercept.RouteTable,
 		},
+		"interception_bypass": supportFields{
+			"rule_count": len(c.InterceptionBypass),
+			"rules":      supportList(c.InterceptionBypass, p.interceptionBypass),
+		},
 		"failover": supportFields{
 			"interval": c.Failover.Interval, "down_after": c.Failover.DownAfter, "up_after": c.Failover.UpAfter,
 		},
-		"connections":          supportList(c.Connections, p.connection),
-		"groups":               supportList(c.Groups, p.group),
+		"connections": supportList(c.Connections, p.connection),
+		"groups": supportList(c.Groups, func(g model.Group) supportFields {
+			return p.group(c, g)
+		}),
 		"networks":             supportList(c.Networks, p.network),
 		"clients":              supportList(c.Clients, p.client),
 		"ndms_policy_selected": c.NDMSPolicy != "" || len(c.NDMSProfiles) != 0,
@@ -97,6 +103,17 @@ func (p supportProjection) target(value string) string {
 	}
 }
 
+// interceptionBypass summarizes configured rules without exporting selectors or labels.
+func (p supportProjection) interceptionBypass(r model.InterceptionBypass) supportFields {
+	protocols := []string{}
+	for _, protocol := range r.Protocols {
+		if protocol == "tcp" || protocol == "udp" {
+			protocols = append(protocols, protocol)
+		}
+	}
+	return supportFields{"enabled": r.Enabled, "interface": p("interface", r.Interface), "protocols": protocols}
+}
+
 func (p supportProjection) dns(d model.DNS) supportFields {
 	return supportFields{
 		"route": supportEnum(d.Route, "", "direct", "connection"), "connection": p.target(d.Connection),
@@ -155,7 +172,7 @@ func supportProtocol(c model.Connection, kind string) string {
 	}
 }
 
-func (p supportProjection) group(g model.Group) supportFields {
+func (p supportProjection) group(c *model.Config, g model.Group) supportFields {
 	out := supportFields{
 		"id": p("group", g.Name), "target": p.target(g.Target),
 		"disabled": g.Disabled, "except": g.Except,
@@ -178,6 +195,10 @@ func (p supportProjection) group(g model.Group) supportFields {
 	}
 	if g.Preset != nil {
 		out["preset"] = supportFields{"id": p("preset", g.Preset.ID), "auto_update": g.Preset.AutoUpdate}
+	}
+	if g.SubscriptionMember != "" {
+		out["pinned"] = true
+		out["pin_blocked"] = !g.Disabled && c.GroupTarget(&g) == model.TargetBlock
 	}
 	return out
 }

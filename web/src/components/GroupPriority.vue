@@ -110,7 +110,7 @@ watch(show, () => {
 </template>
 
 <style scoped>
-.priority-dialog { width: min(620px, calc(100vw - 24px)); }
+:global(.n-modal.priority-dialog) { width: min(620px, calc(100vw - 24px)); }
 .priority-intro { margin: 0 0 16px; }
 .priority-lanes { display: grid; gap: 16px; max-height: 52dvh; overflow-y: auto; }
 h3 { margin: 0 0 4px; font-size: 14px; }

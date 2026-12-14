@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -890,6 +891,24 @@ func TestFailoverApplyChangesProbeTargetWithoutRestart(t *testing.T) {
 	}
 }
 
+func TestManualDNSRecoveryFromBackup(t *testing.T) {
+	d := New(Options{})
+	d.cfg = &model.Config{DNS: model.DNS{Route: "connection", Connection: "feed"}}
+	for _, id := range []string{"a", "b", "c", "other"} {
+		d.cfg.Connections = append(d.cfg.Connections, model.Connection{ID: id, Subscription: "feed"})
+	}
+	d.cfg.Subscriptions = []model.Subscription{{ID: "feed", Mode: model.SubscriptionManual}}
+	d.subChains = []compile.SubscriptionChain{{
+		ID: "feed", Tag: "subscription-feed", Mode: model.SubscriptionManual,
+		ManualOrder: []string{"a", "c", "b"}, Members: []string{"a", "b", "c", "other"},
+	}}
+	d.active["feed"] = "b"
+	_, targets := d.dnsRecoveryChainLocked()
+	if !slices.Equal(targets, []string{"b", "a", "c"}) || !slices.Equal(d.subChains[0].ManualOrder, []string{"a", "c", "b"}) {
+		t.Fatalf("recovery targets %v, configured order %v", targets, d.subChains[0].ManualOrder)
+	}
+}
+
 func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 	for _, tt := range []struct {
 		name               string
@@ -897,9 +916,11 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 		expire, restartDNS bool
 		strict, allDead    bool
 		routerBackup       bool
+		manualFeed         bool
 	}{
 		{name: "still-valid answer", ttl: 60, strict: true},
 		{name: "expired between confirmed failure and down_after", ttl: 2, expire: true, strict: true},
+		{name: "manual feed with expired answer", ttl: 2, expire: true, strict: true, manualFeed: true},
 		{name: "zero TTL"},
 		{name: "same policy resolver restart", ttl: 60, restartDNS: true},
 		{name: "all VPNs dead never selects Direct", allDead: true},
@@ -938,6 +959,15 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 				{ID: "unrelated", Tag: "fc-unrelated", Chain: []string{"unrelated", "vpnA", model.TargetDirect}},
 			}
 			d.active = map[string]string{"vpnA": "vpnA", "unrelated": "vpnA"}
+			if tt.manualFeed {
+				d.chains = d.chains[1:]
+				delete(d.active, "vpnA")
+				d.active["feed"] = "vpnA"
+				d.subChains = []compile.SubscriptionChain{{
+					ID: "feed", Tag: "fc-vpnA", Mode: model.SubscriptionManual,
+					Selected: "vpnA", Members: ids, ManualOrder: chain,
+				}}
+			}
 			d.health = map[string]*health{}
 			d.allDown = map[string]bool{}
 			installOutbounds := func(a, b string) {
@@ -984,6 +1014,9 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 			d.cfg.DNS = model.DNS{
 				Listen: "127.0.0.1:0", Upstreams: []string{"udp://" + dnsAddr},
 				Route: "connection", Connection: "vpnA", Failure: failure,
+			}
+			if tt.manualFeed {
+				d.cfg.DNS.Connection = "feed"
 			}
 			if tt.restartDNS {
 				if err := d.startDNS(0); err != nil {
@@ -1048,6 +1081,9 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 				threshold, followup = time.Time{}, time.Time{}
 			}
 			results := probe(threshold)
+			if tt.manualFeed && results["unrelated"].recovery != recoveryNone {
+				t.Fatal("recovery probed a member outside the manual order")
+			}
 			wantUnrelated := "vpnA"
 			if !tt.expire && tt.ttl > 0 && !tt.restartDNS {
 				wantUnrelated = "unrelated" // ordinary fresh evidence still applies to all chains

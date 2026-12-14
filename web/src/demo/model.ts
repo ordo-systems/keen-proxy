@@ -1,7 +1,7 @@
 import dnsProfiles from '../../../internal/catalog/dns.json' with { type: 'json' }
 import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
-import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit } from '../activation.ts'
+import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit, simulatedSubscription } from '../activation.ts'
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
 import { dnsTunnelError, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
 import { inspectFakeIPGroup } from '../fakeIP.ts'
@@ -148,7 +148,29 @@ function validateIngress({ lan, dns, networks, clients }: Config) {
       throw new Error('dns.listen: multiple LAN interfaces require the IPv4 wildcard address (0.0.0.0) and a valid port')
     }
   }
-  return { primary, listen }
+  return { primary, listen, interfaces: seen }
+}
+
+// Check the editable rule fields, leaving prefix and firewall semantics to the router.
+function validateInterceptionBypass(rules: Config['interception_bypass'], interfaces: ReadonlySet<string>) {
+  if (rules != null && !Array.isArray(rules)) throw new Error('interception_bypass: expected a list of rules')
+  for (const [index, rule] of rules?.entries() ?? []) {
+    const path = `interception_bypass[${index}]`
+    if (typeof rule?.name !== 'string' || !rule.name.trim()) throw new Error(`${path}.name: required`)
+    const { enabled, interface: name, protocols } = rule
+    if (enabled != null && typeof enabled !== 'boolean') throw new Error(`${path}.enabled: expected a boolean`)
+    if (name != null && name !== '' && !interfaces.has(name)) throw new Error(`${path}.interface: must be a configured LAN interface`)
+    for (const field of ['sources', 'destinations'] as const) {
+      const entries = rule[field]
+      if (!Array.isArray(entries) || !entries.length || entries.some(value => typeof value !== 'string' || !value.trim())) {
+        throw new Error(`${path}.${field}: expected at least one address or network, with no blank entries`)
+      }
+    }
+    if (!Array.isArray(protocols) || !protocols.length || protocols.some(value => value !== 'tcp' && value !== 'udp') ||
+      new Set(protocols).size !== protocols.length) {
+      throw new Error(`${path}.protocols: expected tcp, udp or both without duplicates`)
+    }
+  }
 }
 
 const wireGuardKey = /^[A-Za-z0-9+/]{43}=$/
@@ -202,6 +224,7 @@ function validate(config: Config) {
     }
   }
   const ingress = validateIngress(config)
+  validateInterceptionBypass(config.interception_bypass, ingress.interfaces)
   for (const [index, network] of config.networks?.entries() ?? []) {
     if (!isLANNetworkCIDR(network.cidr)) throw new Error(`networks[${index}].cidr: expected an IPv4 CIDR`)
     validateDirectSources(network, `networks[${index}]`)
@@ -251,6 +274,9 @@ function validate(config: Config) {
   }
   for (const group of config.groups ?? []) {
     if (!targets.has(group.target)) throw new Error('Unknown group target')
+    if (group.subscription_member && (!group.preset || !subIds.includes(group.target))) {
+      throw new Error('subscription_member requires a preset with a subscription target')
+    }
     if (group.fake_ip != null && typeof group.fake_ip !== 'boolean') throw new Error('fake_ip: expected a boolean')
     if (group.fake_ip) {
       const { problem } = inspectFakeIPGroup(group, config)
@@ -518,7 +544,8 @@ function preview(config: Config, id: string, target: string, index?: number) {
   }
   const group = retainPresetActivation(previous, {
     name: preset.name,
-    target,
+    target: previous?.target ?? target,
+    subscription_member: previous?.subscription_member,
     entries: [...entries.values()].sort(),
     preset: { id, version: 'demo', base: [...nextBase.values()].sort(), auto_update: managed?.auto_update ?? false },
   })
@@ -582,15 +609,9 @@ function failover(saved: Config): Status['failover'] {
 // Derive summary counts and health from the synthetic applied configuration.
 function status(saved: Config, started: string, fetched: ReadonlySet<string>): Omit<Status, 'online_devices'> {
   const connections = saved.connections ?? []
-  const active = connections.filter(connection => connectionAvailable(connections, connection))
   const subscriptions = Object.fromEntries((saved.subscriptions ?? []).map(s => {
-    const members = active.filter(c => c.subscription === s.id).map(c => c.id)
-    const exit = s.disabled ? 'block'
-      : s.mode === 'manual' ? (s.selected && members.includes(s.selected) ? s.selected : 'block')
-        : members[0] ?? 'block'
     return [s.id, {
-      active: exit,
-      members: exit === 'block' ? ['block'] : members,
+      ...simulatedSubscription(saved, s),
       last_check: started, last_updated: started, pending: false,
       next_check: s.auto_update && !s.disabled ? new Date(Date.now() + (s.refresh_interval ?? 600) * 1000).toISOString() : undefined,
       userinfo: { upload: 12 * 2 ** 30, download: 47 * 2 ** 30, total: 200 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 30 * 86400 },

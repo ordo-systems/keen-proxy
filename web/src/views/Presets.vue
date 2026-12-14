@@ -4,7 +4,9 @@ import {useI18n} from 'vue-i18n'
 import { ChevronDown, Search } from '@lucide/vue'
 import {NAlert,NButton,NInput,NSelect,NModal,NCheckbox,useMessage} from 'naive-ui'
 import {api} from '../api'
-import {store,selectableTargets} from '../store'
+import {store,selectableTargets,targetLabel} from '../store'
+import { appliedPinBlocked, pinnedMember, setGroupTarget } from '../groups'
+import PresetServer from '../components/PresetServer.vue'
 import {entryIdentity,setGroupEnabled} from '../activation'
 import { pruneUnusedGeoSite } from '../nativeRuleSets'
 import { localPresetFits, localPresetID, maxLocalPresets, validLocalPresetName } from '../resourceExchange'
@@ -17,7 +19,7 @@ const {t}=useI18n();const message=useMessage()
 const catalog=ref<Preset[]>([]),q=ref(''),category=ref(''),target=ref('direct'),error=ref('')
 const pendingPreview = ref<string>()
 const myPresets = 'local'
-const categoryOrder = new Map(['AI', 'Video', 'Games', 'Messengers', 'Work', 'Development', 'Russia', 'Smart home', 'Other']
+const categoryOrder = new Map(['AI', 'Video', 'Games', 'Messengers', 'Social', 'Work', 'Development', 'Russia', 'Smart home', 'Other']
   .map((value, index) => [value, index]))
 const expanded = ref<string>()
 const loadingCatalog = ref(true)
@@ -79,14 +81,17 @@ const rows = computed(() => {
   for (const group of store.state.config?.groups ?? []) {
     if (group.preset && !installed.has(group.preset.id)) installed.set(group.preset.id, group)
   }
-  return filterCatalog(catalog.value, category.value, q.value).map(preset => ({ preset, group: installed.get(preset.id) }))
+  return filterCatalog(catalog.value, category.value, q.value).map(preset => {
+    const group = installed.get(preset.id)
+    return { preset, group, blocked: group && appliedPinBlocked(store.applied.value, group) }
+  })
 })
 const targets = computed(() => selectableTargets(target.value))
-const targetNames = computed(() => new Map([
-  ...(store.state.config?.connections ?? []).map(c => [c.id, c.name || c.id] as const),
-  ['direct', t('target.direct')],
-  ['block', t('target.block')],
-]))
+function routeLabel(group: Group) {
+  if (!group.subscription_member) return targetLabel(group.target)
+  const member = pinnedMember(store.state.config, group)
+  return member ? `${targetLabel(group.target)} · ${member.name || member.id}` : t('subs.pinUnavailable')
+}
 
 function selectSection(value: string) {
   category.value = value
@@ -185,21 +190,22 @@ onMounted(async () => {
      </tr>
     </thead>
     <tbody>
-     <template v-for="{ preset, group } in rows" :key="preset.id">
+     <template v-for="{ preset, group, blocked } in rows" :key="preset.id">
       <tr>
        <td>
         <button type="button" class="preset-name" :aria-expanded="expanded === preset.id" @click="toggleDetails(preset.id)">
          <ChevronDown :size="14" aria-hidden="true" />{{ preset.name }}
         </button>
         <small>{{ preset.description }}</small>
+        <small v-if="blocked" role="status">{{ t('subs.pinAppliedBlock') }}</small>
         <small class="mobile-summary">
          {{ t('features.domains') }}: {{ preset.domains.length }} ·
-         {{ !group ? t('features.presetNotAdded') : group.disabled ? t('resources.disabled') : (targetNames.get(group.target) ?? group.target) }}
+         {{ !group ? t('features.presetNotAdded') : group.disabled ? t('resources.disabled') : routeLabel(group) }}
         </small>
        </td>
        <td class="metric">{{ preset.domains.length }}</td>
        <td class="rule-status">
-        <span v-if="group && !group.disabled" class="configured">{{ targetNames.get(group.target) ?? group.target }}</span>
+        <span v-if="group && !group.disabled" :class="{ configured: !blocked && (!group.subscription_member || pinnedMember(store.state.config, group)) }">{{ routeLabel(group) }}</span>
         <span v-else class="muted">{{ group ? t('resources.disabled') : t('features.presetNotAdded') }}</span>
        </td>
        <td class="row-action">
@@ -217,7 +223,8 @@ onMounted(async () => {
          <div v-if="group" class="preset-options">
           <NCheckbox :disabled="applying" :checked="!group.disabled" @update:checked="value => setGroupEnabled(group, value)">{{ t('features.enabled') }}</NCheckbox>
           <NCheckbox :disabled="applying" :checked="group.preset?.auto_update" @update:checked="value => { if (group.preset) group.preset.auto_update = value }">{{ t('features.presetAuto') }}</NCheckbox>
-          <NSelect :disabled="applying" :value="group.target" :options="selectableTargets(group.target, !group.native_rule_sets?.length)" :aria-label="t('features.target')" @update:value="value => { group.target = value }" />
+          <NSelect :disabled="applying" :value="group.target" :options="selectableTargets(group.target, !group.native_rule_sets?.length)" :aria-label="t('features.target')" @update:value="value => setGroupTarget(group, value)" />
+          <PresetServer :group="group" />
          </div>
          <h3>{{ t('features.composition') }}</h3>
          <pre>{{ preset.domains.join('\n') }}</pre>

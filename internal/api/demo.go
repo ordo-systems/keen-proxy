@@ -266,7 +266,7 @@ func (d *Demo) demoHosts(tag string) []string {
 	}
 	var out []string
 	for _, g := range d.cfg.Groups {
-		if !g.Disabled && demoActive(d.cfg, g.Target) == tag {
+		if !g.Disabled && demoActive(d.cfg, d.cfg.GroupTarget(&g)) == tag {
 			for e := range g.ActiveEntries() {
 				out = append(out, strings.TrimPrefix(e, "*."), "www."+strings.TrimPrefix(e, "*."))
 			}

@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	box "github.com/sagernet/sing-box"
 	"github.com/sagernet/sing-box/adapter"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 )
 
@@ -75,8 +77,10 @@ type Engine struct {
 	// Tracker receives every routed connection for UI statistics.
 	Tracker adapter.ConnectionTracker
 	// LogOutput redirects sing-box logs from stderr to a file or /dev/fd/N.
-	LogOutput     string
-	FakeIPRuntime FakeIPRuntime
+	LogOutput string
+	// OnConnectionError receives diagnostics for verified intercepted client flows.
+	OnConnectionError func(netip.Addr, string)
+	FakeIPRuntime     FakeIPRuntime
 
 	mu      sync.Mutex
 	ctx     context.Context
@@ -157,6 +161,12 @@ func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare f
 		return false, fmt.Errorf("create sing-box: %w", err)
 	}
 	state.ctx, state.outbounds = ctx, instance.Outbound()
+	if e.OnConnectionError != nil && (opts.Log == nil || !opts.Log.Disabled) {
+		state.connectionLogLevel = instance.LogFactory().Level()
+		if state.connectionLogLevel >= log.LevelError {
+			state.onConnectionError = e.OnConnectionError
+		}
+	}
 	if e.Tracker != nil {
 		instance.Router().AppendTracker(&drainTracker{ConnectionTracker: e.Tracker})
 	}

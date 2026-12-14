@@ -58,6 +58,8 @@ export interface Subscription {
   mode: SubscriptionMode
   // Member connection ID used in manual mode.
   selected?: string
+  // Additional allowed members, in failover order after the selected primary.
+  manual_backups?: string[]
   // Manual selection was lost; no member is selected until the operator picks one.
   selection_required?: boolean
   auto_update: boolean
@@ -109,6 +111,7 @@ export interface Group {
  preset?: { id:string; version:string; base:string[]; auto_update:boolean }
   name: string
   target: string
+  subscription_member?: string
   ndms_profiles?: string[]
   entries: string[]
   fake_ip?: boolean
@@ -230,6 +233,14 @@ export interface Config {
   lan: { interface: string; wan: string; additional_interfaces?: string[] }
   dns: DNSConfig
   intercept: { mode: InterceptMode; tcp_port: number; udp_port: number; fwmark: number; route_table: number }
+  interception_bypass?: {
+    name: string
+    enabled: boolean
+    interface?: string
+    sources: string[]
+    destinations: string[]
+    protocols: ('tcp' | 'udp')[]
+  }[]
   openwrt_scope?: {
     ingress: string
     group: string

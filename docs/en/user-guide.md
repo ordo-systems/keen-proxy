@@ -25,6 +25,12 @@ keenproxy --url --config /path/to/config.yaml
 
 The URL follows `api.listen`; wildcard listeners use an address from the primary LAN interface. If that interface has no usable address, no address is guessed. A loopback listener remains accessible only from the router or through a suitable SSH tunnel. See [Entware installation and updates](getting-started.md#install-or-update-from-github), [native OpenWrt installation](getting-started.md#native-openwrt-installation), and [panel access settings](#panel-access-settings).
 
+## Review pending changes
+
+Choose **Review changes** next to **Apply**, including at the bottom of **Settings**. Expand a section to see what was added, changed or removed across all screens. The arrow points from the saved value to the draft. Rule priorities are positions within each tier. Networks and GeoIP databases show their positions in the corresponding list. Long lists show counts, and protected values such as keys, subscription URLs and raw profiles stay hidden.
+
+The review uses the browser's last saved snapshot and makes no router request. Closing it leaves the draft intact. **Apply** still works without a review and may require a token. If the router configuration has changed, reviewing does not resolve the conflict. **Discard** returns to the last saved snapshot.
+
 ## 1. Read the overview
 
 Open **Overview** to see connection health, recent traffic, and CPU and memory usage. The first resource row covers the whole router. The **KeenProxy** row shows its share of total router CPU time and its resident memory (RSS), including embedded sing-box and native TrustTunnel. Health indicators come from periodic HTTP checks, not ICMP ping. When a new release is available, follow its notice to **Settings**. Traffic graphs show observed activity; they cannot establish whether traffic leaks.
@@ -188,12 +194,18 @@ When using **Sign-in without token**, you can preview public feeds only and cann
 
 The secret is generated on first use and survives restarts and upgrades. A YAML export includes the `send_hwid` setting, not the secret. When transferring an installation, separately back up and restore its `config.yaml.installation-secret` file (named after the active configuration), with mode `0600` and owned by the daemon user. Do not copy it when cloning a setup to another router. If the file is damaged, restore it from a backup; as a last resort, remove it and restart KeenProxy to generate a new secret on the next opted-in download. Providers may count the new IDs as another device.
 
-Use the subscription itself as the target for routing groups, full-tunnel networks or devices, or the DNS route. Manage individual members on the subscription card; their switches and server selection change the draft and need **Apply**. Members cannot have their own backup or be targeted individually. Disabling the subscription preserves its configuration but stops downloads and members. A disabled or empty feed blocks routed application traffic; DNS follows its separate failure policy. To delete a feed, first change any references to it.
+Use the subscription itself as the target for routing groups, full-tunnel networks or devices, or the DNS route. Manage individual members on the subscription card; their switches and server selection change the draft and need **Apply**. Members cannot have their own backup. Disabling the subscription preserves its configuration but stops downloads and members. A disabled or empty feed blocks routed application traffic; DNS follows its separate failure policy. To delete a feed, first change any references to it.
+
+To use one server for an installed preset, open **Presets → Open rule**, choose the subscription, then choose a server instead of **Whole subscription** and **Apply**. The rule stores the feed ID in `target` and the member ID in `subscription_member`. Reordering or renaming a server keeps the pin if its ID stays the same. If the ID disappears (including after a profile change), leaves that feed, or the server or feed is disabled, the rule shows a warning and blocks only matching traffic. It never switches to another server or direct access. Choose a new server or **Whole subscription** and apply. If the feed is disabled, enable it or choose another target. Changing the rule target clears the pin.
 
 Server selection has two modes:
 
 - **Automatic · best ping** uses HTTP probe latency, not ICMP. The selector keeps a responding server unless the alternative is more than twice as fast and improves latency by more than 50 ms. When the active server fails beyond the configured `down_after`, new connections use the best responsive member if there is one.
-- **Manual** uses the selected member only. A new feed starts with its first server selected; change it using the radio button in the server list and choose **Apply**. Switching only the selected server does not restart the core or interrupt existing flows. If the selected member is disabled or disappears without an unambiguous replacement, the route stays blocked until you select and apply another member or change the mode.
+- **Manual** starts with one primary (the first server for a new feed). Select it with the radio button. For optional failover, choose **Add backup** on each preferred server, use ↑ and ↓ to set the order or × to remove a backup, then choose **Apply**. Changing only the selection or order does not restart the core or interrupt existing flows.
+
+Each subscription has its own `manual_backups` list of member IDs after `selected`. Without backups the primary stays pinned. After `down_after` of failed HTTP checks, new connections use the first responding server in priority order, regardless of latency. If none respond, the current server stays selected. A healthy backup yields to a higher priority after `up_after` of successful checks. Disabled backups are skipped.
+
+Refresh drops unmatched backups and never adds new ones automatically. Disabling the primary blocks the route but retains the list. Losing the primary without a clear replacement blocks the route **and clears all backups**. Choose a new primary and rebuild the list or switch to automatic mode, which also clears the order. Before downgrading to a version without `manual_backups`, remove all backups and apply.
 
 **Auto-update** fetches the feed periodically (10 minutes by default, minimum one minute) and when all enabled members of an in-use feed stay down. The first fetch for an enabled feed works even with auto-update off. To fetch on demand, apply or discard any pending changes, then choose **Refresh**. Changing the URL drops the old server list and invalidates pending downloads and updates from it; the subscription blocks until a usable list from the new source is applied.
 
@@ -223,7 +235,7 @@ subscriptions:
     refresh_interval: 600
 ```
 
-See [`examples/subscriptions.yaml`](https://github.com/ordo-systems/keen-proxy/blob/v0.13.0/examples/subscriptions.yaml) for a manual-mode example with saved members. The subscription URL is visible on the card and may contain a provider token. Use synthetic URLs in screenshots and keep full backups private.
+See [`examples/subscriptions.yaml`](https://github.com/ordo-systems/keen-proxy/blob/main/examples/subscriptions.yaml) for a manual-mode example with a primary and a backup. The subscription URL is visible on the card and may contain a provider token. Use synthetic URLs in screenshots and keep full backups private.
 
 ![Saved demo subscription showing automatic mode, refresh status, and two servers](../assets/screenshots/en-subscriptions.png)
 
@@ -495,10 +507,14 @@ The Audit tab records firewall recovery attempts and their verification results.
 
 Open **Logs**: **Routing** shows decisions, **Audit** shows actions such as Apply and watchdog recovery, and **System** shows daemon and engine messages. Use search and column filters to narrow the view. **Pause** stops live updates in the view without stopping logging; **Show more** loads older records. In **Routing**, **Group repeats** combines matching loaded records in 30-second windows. Expand a group or clear the checkbox for individual entries. The outbound and rule explain the selection, not whether the transfer succeeded. The client column shows the source address KeenProxy received: the IP is the device's, but the port can differ from the device's socket. TCP interception sends every connection to one local port, so when a device reuses the source port of another intercepted connection that the kernel still tracks, the kernel assigns the redirected connection a new source port. For a DNS block from a filter list, **Allow domain** adds a list exception to the draft; it does not override manual block groups.
 
-If a device marked **Not included** appears in **Routing**, expand the entry and check the protocol:
+If a device marked **Not included** appears in **Routing**, expand the entry and check **Protocol** and **Connection**:
 
-- **DNS → Block** means KeenProxy blocked a DNS query. DNS interception is separate from device participation. This entry does not mean the device used a tunnel.
+- If **Protocol** shows `DNS` and **Connection** shows **Block**, KeenProxy blocked a DNS query. DNS interception is separate from device participation. This entry does not mean the device used a tunnel. For source IPv4 addresses listed under [DNS interception exceptions](routing.md#dns) in **Settings → DNS → Advanced settings** (`dns.bypass_sources`), queries to TCP or UDP port 53 bypass KeenProxy’s DNS blocklists.
 - **TCP** or **UDP** with a tunnel or block decision means KeenProxy intercepted application traffic. If the source matches a device exclusion, traffic bypasses interception before KeenProxy checks [group priority](#group-priority). For an unexpected entry, compare the source IP and timestamp with the device and network settings in effect at the time. After **Apply**, test with a new connection.
+
+TCP destination port 22 alone does not establish that the connection used SSH or identify where it originated. An address or port in an engine error can refer to the router's outbound socket or its peer. If the source is unknown, don't infer the client from the error text or a nearby routing entry.
+
+For a recent dial failure on intercepted TCP, **Logs → System** can show a separate panel-only row with the client IP, destination, and error. KeenProxy uses the client IP only when it is known from the flow itself. If KeenProxy cannot reliably determine the router's own addresses, it omits the extra row rather than guessing. If there is not enough room in memory alongside ordinary journal records, the extra row may be skipped or removed to make room for those records. The original engine error can also appear: the two rows describe the same attempt, not two attempts. The extra row is not written to disk or included in text log downloads or the diagnostic ZIP. Copying that row to the clipboard can include the client IP.
 
 In **Logs → System**, **Hide remote QUIC stream cancellations with code 0** is checked by default. It hides only those specific sing-box records from history and live updates. Clear it to see the original `ERROR` entries. Other errors remain visible, and exports and diagnostic archives still include the hidden records. A code of zero does not prove that a transfer succeeded.
 
@@ -516,6 +532,24 @@ Open **Settings** with the gear icon. On narrow screens, choose a section from t
 **Country databases** summarizes GeoIP and links to [database management and address checks](routing.md#country-databases). **Language and theme** uses browser-local preferences, not Apply. **Updates** has its [own controls](#9-install-or-roll-back-a-release) and **System** contains the [soft memory setting](#soft-memory-limit).
 
 The interception mode is separate from the firewall backend. On OpenWrt, use the [YAML workflow for native nftables](getting-started.md#openwrt-firewall-backend) to change the backend.
+
+### Leave selected connections to the router { #interception-bypass }
+
+Use **Settings → Network and interception → Native routing exceptions → Add exception** when one client needs native access to a server but should keep Split routing elsewhere. Enter a name, source and destination IPv4 addresses or networks, choose TCP, UDP or both, and select **Apply**. Use a fixed client address or DHCP reservation. Test with a new connection: existing connections can retain their NAT state.
+
+Unlike **Direct**, matching traffic skips the proxy, including its application routing and block rules. The router still controls forwarding, firewall, DNAT, hairpin NAT and SNAT. UDP exceptions affect only TPROXY. Port 53 still follows DNS settings (`dns.bypass_sources`); QUIC rejection, encrypted DNS protection and the separate OpenWrt scope remain in force. With FakeIP active, an enabled exception cannot overlap the synthetic destination pool `198.18.0.0/15`.
+
+The same optional top-level list is available in YAML and the full `/api/config` document. Each enabled rule matches every combination of its sources, destinations and protocols. Omit `interface` for all configured LAN interfaces. Use network addresses for CIDRs (`/1`–`/32`). The total limit is 1,024 combinations including disabled rules.
+
+```yaml
+interception_bypass:
+  - name: Directory
+    enabled: true
+    interface: br0
+    sources: [192.168.7.10]
+    destinations: [203.0.113.8]
+    protocols: [tcp, udp]
+```
 
 ### Configure DNS { #configure-dns }
 
@@ -549,7 +583,7 @@ Keep the key private and back it up separately. A YAML export includes the paths
 
 Starting with `v1.0.0`, `config.yaml` keeps the non-rule settings and references a managed rules file and an optional complete previous saved snapshot. Routing groups are no longer stored in `config.yaml`. Do not copy just that file as a backup, and do not edit the split files in KeenProxy's configuration directory directly; the daemon manages them. The supported manual workflow is still a full portable export, edit, preview, **Load into draft**, and **Apply**.
 
-Open **Settings → YAML configuration**. **Download full YAML** exports the applied configuration, not the draft. Groups are embedded and the file does not refer to KeenProxy's internal file paths. Native SRS bytes are not embedded. Keep the export private. The **Redacted support YAML** omits connection secrets and the GeoSite URL and is not a restorable backup.
+Open **Settings → YAML configuration**. **Download full YAML** exports the applied configuration, including `interception_bypass` rules, not the draft. Groups are embedded and the file does not refer to KeenProxy's internal file paths. Native SRS bytes are not embedded. Keep the export private. The **Redacted support YAML** omits connection secrets, the GeoSite URL, and the entire `interception_bypass` list. It is not a restorable backup.
 
 To restore, use **Import file** or paste YAML and choose **Validate import**, then **Load into draft**, review, and **Apply**. The same flow accepts a `v1.0.0` portable export and a full YAML backup from a 0.x release without reading other configuration files from the router. **Restore previous YAML** previews the previous successfully saved snapshot, not a live configuration that has not been saved. **Load into draft** replaces the entire shared draft. The static demo uses JSON-compatible export and does not import YAML.
 

@@ -10,6 +10,10 @@ Use Logs to see which route KeenProxy chose, whether an Apply or firewall recove
 - **Audit** shows actions such as Apply and firewall recovery. Start here if a problem began right after a change.
 - **System** shows daemon and engine messages. **Hide remote QUIC stream cancellations with code 0** defaults to on. Untick it to see those entries; they are still included in exports, and code 0 does not prove a transfer succeeded.
 
+TCP destination port 22 alone does not establish that the connection used SSH or identify where it originated. Don't infer the client from the error text or a nearby routing entry.
+
+For a recent failed dial on an intercepted TCP connection, **System** can show a separate panel-only row with the client IP, destination, and error. The client IP comes from the flow itself, when known. The original engine error can also appear: both rows describe the same attempt. The extra row isn't written to disk or included in log downloads or the diagnostic ZIP. Copying it to the clipboard can include the client IP.
+
 **Pause** freezes live updates in the view, not logging. **Show more** loads older records. On **Routing**, **Group repeats** combines matching loaded events in 30-second windows. Expand the row or turn grouping off to see individual entries. If live updates are unavailable, close unused log views and choose **Retry live updates**; history and downloads can still work.
 
 ## Example: one laptop seems to be using the wrong exit

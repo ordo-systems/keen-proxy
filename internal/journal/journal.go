@@ -287,10 +287,18 @@ func (j *Journal) pushPanelLocked(e Entry, cost int64) bool {
 	return true
 }
 
-// reclaimPanelLocked removes oldest optional rows before ordinary eviction.
+// reclaimPanelLocked batches eviction of older optional rows before ordinary
+// eviction. Make headroom only in the budgets that triggered compaction.
 func (j *Journal) reclaimPanelLocked(cost int64) {
 	if j.panelCount == 0 || (len(j.ring) < j.opt.Memory && j.ringBytes+cost <= j.opt.MemoryBytes) {
 		return
+	}
+	rows, bytes := j.opt.Memory, j.opt.MemoryBytes
+	if len(j.ring) >= rows {
+		rows -= rows / 4
+	}
+	if j.ringBytes+cost > bytes {
+		bytes -= bytes / 4
 	}
 	tailStart := len(j.ring) - j.panelTail
 	read, kept := 0, 0
@@ -298,7 +306,7 @@ func (j *Journal) reclaimPanelLocked(cost int64) {
 		read, kept = tailStart, tailStart
 	}
 	remaining := len(j.ring)
-	for j.panelCount > 0 && (remaining >= j.opt.Memory || j.ringBytes+cost > j.opt.MemoryBytes) {
+	for j.panelCount > 0 && (remaining >= rows || j.ringBytes+cost > bytes) {
 		row := &j.ring[read]
 		if row.connectionSource.IsValid() {
 			size := entryBytes(row)
@@ -310,7 +318,9 @@ func (j *Journal) reclaimPanelLocked(cost int64) {
 				j.panelTail--
 			}
 		} else {
-			j.ring[kept] = *row
+			if kept != read {
+				j.ring[kept] = *row
+			}
 			kept++
 		}
 		read++

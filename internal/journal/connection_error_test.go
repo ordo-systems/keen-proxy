@@ -2,9 +2,11 @@ package journal
 
 import (
 	"bytes"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -223,5 +225,113 @@ func TestNativeAppendUsesOrdinaryEvictionAfterReclaimingPanelRows(t *testing.T) 
 	j.Add(large)
 	if rows := j.Find(Query{}, Fields[System]).Entries; len(rows) != 1 || rows[0].Message != large.Message {
 		t.Fatalf("oversized combination did not fall back to ordinary retention: %+v", rows)
+	}
+}
+
+func TestFullJournalBatchesPanelReclamation(t *testing.T) {
+	const capacity = 8
+	source := netip.MustParseAddr("192.0.2.10")
+	entry := Entry{Level: "ERROR", Source: "sing-box", Message: "error 00"}
+	for _, limit := range []struct {
+		name string
+		opt  Options
+	}{
+		{"count", Options{Memory: capacity, Dedup: true}},
+		{"bytes", Options{Memory: 2 * capacity, MemoryBytes: capacity * entryBytes(&entry), Dedup: true}},
+	} {
+		for _, panel := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/incoming-panel=%t", limit.name, panel), func(t *testing.T) {
+				j := New(limit.opt)
+				defer j.Close()
+				add := func(i int, panel bool) {
+					message := fmt.Sprintf("error %02d", i)
+					if panel {
+						j.AddConnectionError(source, message)
+					} else {
+						native := entry
+						native.Message = message
+						j.Add(native)
+					}
+				}
+				assertIDs := func(want ...uint64) {
+					t.Helper()
+					rows := j.Find(Query{}, Fields[System]).Entries
+					ids := make([]uint64, 0, len(rows))
+					for _, row := range rows {
+						ids = append(ids, row.ID)
+					}
+					if !slices.Equal(ids, want) {
+						t.Fatalf("newest-first history IDs = %v, want %v", ids, want)
+					}
+				}
+				for i := range capacity {
+					add(i, i%2 == 1)
+				}
+				add(8, panel)
+				// Keep every ordinary row and the newest old companion,
+				// leaving two slots free for the next burst.
+				assertIDs(9, 8, 7, 5, 3, 1)
+				add(9, true)
+				add(10, false)
+				assertIDs(11, 10, 9, 8, 7, 5, 3, 1)
+			})
+		}
+	}
+}
+
+func TestPanelByteReclamationKeepsNewerCompanionsWhenOneLargeRowIsEnough(t *testing.T) {
+	first := Entry{Level: "ERROR", Source: "sing-box", Message: "first native error"}
+	second := Entry{Level: "ERROR", Source: "sing-box", Message: "later native error"}
+	const older = "older companion "
+	const newer = "newer companion"
+	const incoming = "incoming companion"
+	large := Entry{Level: "ERROR", Source: "sing-box", Message: older + strings.Repeat("x", 2048)}
+	small := Entry{Level: "ERROR", Source: "sing-box", Message: newer}
+	budget := entryBytes(&first) + entryBytes(&second) + entryBytes(&large) + entryBytes(&small)
+	j := New(Options{Memory: 20, MemoryBytes: budget, Dedup: true})
+	defer j.Close()
+	source := netip.MustParseAddr("192.0.2.10")
+	j.Add(first)
+	j.AddConnectionError(source, large.Message)
+	j.Add(second)
+	j.AddConnectionError(source, newer)
+	j.AddConnectionError(source, incoming)
+
+	var got []uint64
+	for _, row := range j.Find(Query{}, Fields[System]).Entries {
+		got = append(got, row.ID)
+	}
+	if want := []uint64{5, 4, 3, 1}; !slices.Equal(got, want) {
+		t.Fatalf("newest-first history IDs = %v, want %v", got, want)
+	}
+	if j.ringBytes > budget-budget/4 {
+		t.Fatalf("one eviction did not leave the target byte headroom: %d bytes retained of %d", j.ringBytes, budget)
+	}
+}
+
+func TestPanelReclamationHonorsBothHeadroomTargets(t *testing.T) {
+	const capacity = 8
+	entry := Entry{Level: "ERROR", Source: "sing-box", Message: "error 00"}
+	j := New(Options{Memory: capacity, MemoryBytes: capacity * entryBytes(&entry), Dedup: true})
+	defer j.Close()
+	source := netip.MustParseAddr("192.0.2.10")
+	for i := range capacity {
+		entry.Message = fmt.Sprintf("error %02d", i)
+		if i%3 == 0 {
+			j.Add(entry)
+		} else {
+			j.AddConnectionError(source, entry.Message)
+		}
+	}
+
+	// Both budgets are full. Count headroom requires three evictions, but the
+	// larger incoming row needs a fourth to also meet the byte target.
+	j.AddConnectionError(source, "error 08 with more detail")
+	var got []uint64
+	for _, row := range j.Find(Query{}, Fields[System]).Entries {
+		got = append(got, row.ID)
+	}
+	if want := []uint64{9, 8, 7, 4, 1}; !slices.Equal(got, want) {
+		t.Fatalf("newest-first history IDs = %v, want %v", got, want)
 	}
 }

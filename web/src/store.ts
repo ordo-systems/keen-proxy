@@ -2,6 +2,7 @@ import { computed, reactive, ref, shallowRef, toRaw, watch } from 'vue'
 import { api } from './api'
 import { ApiError } from './apiError'
 import { dnsUpstreamsIncomplete } from './dnsSettings'
+import { draftReview } from './draftReview'
 import { isLANClientIP, isLANNetworkCIDR } from './lanDiscovery'
 import { openWrtScopeIssues } from './openwrtScope'
 import { t } from './i18n'
@@ -20,6 +21,12 @@ const state = reactive({
   tokenRequired: false,
 })
 const appliedConfig = computed(() => (state.saved ? (JSON.parse(state.saved) as Config) : null))
+// Names are the only persisted group identity. Track explicit renames only
+// for the lifetime of their saved baseline, never in the Apply payload.
+const originalNames = computed(() => {
+  const names = new Set(appliedConfig.value?.groups?.map(group => group.name))
+  return { names, renamed: new WeakMap<Group, string>() }
+})
 let statusRequest = 0
 let statusSettled = 0
 let devicesRequest = 0
@@ -253,6 +260,8 @@ export const store = {
   state,
   dirty: computed(() => state.config !== null && JSON.stringify(state.config) !== state.saved),
   applied: appliedConfig,
+  review: computed(() => draftReview(appliedConfig.value, state.config,
+    group => originalNames.value.renamed.get(toRaw(group)) ?? group.name)),
   invalidDNSUpstreams,
   invalidOpenWrtScope,
   groupRenameLocked,
@@ -275,6 +284,8 @@ export const store = {
     const config = state.config
     if (!config?.groups?.includes(group) || group.name === name) return
     const previous = group.name
+    const { names, renamed } = originalNames.value
+    if (names.has(previous) && !renamed.has(toRaw(group))) renamed.set(toRaw(group), previous)
     const scope = config.openwrt_scope
     const undo = removedOpenWrtScope.value
     const saved = appliedConfig.value?.openwrt_scope?.group

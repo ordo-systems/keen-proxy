@@ -25,6 +25,12 @@ keenproxy --url --config /path/to/config.yaml
 
 The URL follows `api.listen`; wildcard listeners use an address from the primary LAN interface. If that interface has no usable address, no address is guessed. A loopback listener remains accessible only from the router or through a suitable SSH tunnel. See [Entware installation and updates](getting-started.md#install-or-update-from-github), [native OpenWrt installation](getting-started.md#native-openwrt-installation), and [panel access settings](#panel-access-settings).
 
+## Review pending changes
+
+Choose **Review changes** next to **Apply**, including at the bottom of **Settings**. Expand a section to see what was added, changed or removed across all screens. The arrow points from the saved value to the draft. Rule priorities are positions within each tier. Long lists show counts, and protected values such as keys, subscription URLs and raw profiles stay hidden.
+
+The review uses the browser's last saved snapshot and makes no router request. Closing it leaves the draft intact. **Apply** still works without a review and may require a token. If the router configuration has changed, reviewing does not resolve the conflict. **Discard** returns to the last saved snapshot.
+
 ## 1. Read the overview
 
 Open **Overview** to see connection health, recent traffic, and CPU and memory usage. The first resource row covers the whole router. The **KeenProxy** row shows its share of total router CPU time and its resident memory (RSS), including embedded sing-box and native TrustTunnel. Health indicators come from periodic HTTP checks, not ICMP ping. When a new release is available, follow its notice to **Settings**. Traffic graphs show observed activity; they cannot establish whether traffic leaks.

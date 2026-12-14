@@ -4,6 +4,7 @@ import { beforeEach, test } from 'node:test'
 import 'naive-ui'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
+import { createDemo } from '../src/demo/model.ts'
 import { moveGroup, udpPortsFromText } from '../src/groups.ts'
 import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
 import type { Client, Config, Device, Session, Status } from '../src/types.ts'
@@ -56,6 +57,77 @@ beforeEach(() => {
   store.state.status = null
   store.state.statusError = ''
   store.state.devices = []
+})
+
+test('browser demo reviews multiple screens locally and clears them on Apply', async (t) => {
+  const demo = createDemo()
+  store.setDraft(demo.config())
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  draft.groups!.find(g => g.name === 'AI services')!.target = 'direct'
+  draft.dns.bypass_sources = []
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('review must run offline'))
+  assert.deepEqual(store.review.value.map(s => s.section), ['groups', 'dns'])
+  assert.equal(fetch.mock.callCount(), 0)
+  t.mock.method(api, 'saveConfig', async (c: Config) => demo.save(c))
+  t.mock.method(api, 'status', async () => status('2026-11-30T21:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  await store.apply()
+  assert.deepEqual(store.review.value, [])
+  assert.equal(store.dirty.value, false)
+})
+
+test('review compares the saved snapshot by identity without discovery, revision or sort noise', () => {
+  const c = scopedConfig()
+  c.groups!.push({ name: 'Books', target: 'direct', entries: ['books.example'] })
+  c.clients = ['01', '02'].map(mac => ({ mac, name: mac }))
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  draft.clients!.reverse()
+  draft.revision = 'old'
+  assert.deepEqual(store.review.value, [])
+  draft.firewall = { backend: 'nftables' }
+  draft.openwrt_scope!.ingress = 'br-test'
+  draft.groups!.reverse()
+  draft.groups![0]!.target = 'work'
+  const snapshot = JSON.stringify(draft)
+  const review = store.review.value
+  assert.equal(review.find(s => s.section === 'groups')?.changed, 2)
+  const text = JSON.stringify(review)
+  for (const value of ['Books', 'Direct', 'Work VPN', '1 → 2', '2 → 1', 'br0 → br-test', 'nftables']) {
+    assert.ok(text.includes(value), value)
+  }
+  assert.equal(JSON.stringify(draft), snapshot)
+  store.renameGroup(draft.groups![0]!, 'Reading')
+  assert.match(JSON.stringify(store.review.value), /Books → Reading/)
+  draft.clients!.push({ name: 'First', mac: '' }, { name: 'Second', mac: '' })
+  assert.equal(store.review.value.find(s => s.section === 'clients')?.added, 2)
+  store.discard()
+  assert.deepEqual(store.review.value, [])
+})
+
+test('review never includes private values, even on insertion and deletion', () => {
+  const c = scopedConfig()
+  c.connections![0]!.outbound = { password: 'SECRET-old' }
+  c.connections!.push({ id: 'gone', name: 'Gone', type: 'link', link: 'ss://SECRET-link' })
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  draft.connections![0]!.outbound = { password: 'SECRET-new' }
+  draft.connections![1] = { id: 'new', name: 'New', type: 'amneziawg', amneziawg: 'SECRET-key' }
+  draft.subscriptions = [{ id: 'sub', name: 'Feed', mode: 'auto', url: 'https://SECRET-feed', auto_update: true }]
+  draft.api.token_file = 'SECRET-file'
+  draft.dns.upstreams = ['https://SECRET-dns']
+  draft.groups![0]!.entries = Array.from({ length: 10000 }, (_, i) => `${i}.example`)
+  const review = store.review.value
+  const profiles = review.find(s => s.section === 'connections')!
+  assert.deepEqual([profiles.added, profiles.changed, profiles.removed], [1, 1, 1])
+  const text = JSON.stringify(review)
+  assert.doesNotMatch(text, /SECRET|9999\.example/)
+  assert.match(text, /10000/)
+  draft.api.token_file = 'panel.token'
+  assert.ok(!store.review.value.some(s => s.section === 'api'))
 })
 
 test('the shared draft treats empty and omitted additional ingress interfaces alike', () => {
@@ -889,9 +961,10 @@ test('loading advances the saved baseline without rebasing a dirty draft', async
   t.mock.method(api, 'status', async () => status('2026-11-29T10:00:00Z'))
   t.mock.method(api, 'devices', async () => [])
   await store.load()
-  assert.equal(store.state.config!.revision, 'base:z')
   assert.equal(store.state.config!.lan.interface, 'br-edited')
   assert.equal(store.applied.value?.revision, 'rotation:a')
+  assert.match(JSON.stringify(store.review.value), /br0 → br-edited/)
+  assert.equal(store.state.config!.revision, 'base:z')
   assert.equal(store.dirty.value, true)
 })
 
@@ -1281,6 +1354,8 @@ test('the token retry sends the refused snapshot and keeps later edits dirty', a
   draft.api.no_token_from = ['0.0.0.0/0']
   firstReply.resolve(tokenRefusal())
   await assert.rejects(apply)
+  assert.match(JSON.stringify(store.review.value), /0\.0\.0\.0\/0/)
+  assert.equal(store.state.tokenRequired, true)
   await store.applyWithToken('secret')
   assert.equal(sent.length, 2)
   assert.equal(sent[1].body, sent[0].body)

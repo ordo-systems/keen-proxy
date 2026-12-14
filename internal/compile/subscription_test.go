@@ -2,6 +2,7 @@ package compile
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -98,7 +99,7 @@ func TestPresetSubscriptionMember(t *testing.T) {
 				t.Fatal(err)
 			}
 			outboundByTag(t, doc, tc.want)
-			hits := 0
+			clientHits, networkHits := 0, 0
 			full := false
 			for _, rule := range doc["route"].(map[string]any)["rules"].([]any) {
 				r := rule.(map[string]any)
@@ -109,12 +110,26 @@ func TestPresetSubscriptionMember(t *testing.T) {
 				if !strings.Contains(string(rawRule), `"group-0"`) && !strings.Contains(string(rawRule), `"dns-`) {
 					continue
 				}
-				if r["outbound"] != tc.want || (r["source_ip_cidr"] == nil && r["type"] != "logical") {
-					t.Fatalf("want scoped route via %s: %v", tc.want, r)
+				if r["outbound"] != tc.want {
+					t.Fatalf("want route via %s: %v", tc.want, r)
 				}
-				hits++
+				source := r
+				if r["type"] == "logical" {
+					if r["mode"] != "and" {
+						t.Fatalf("source must be required: %v", r)
+					}
+					source = r["rules"].([]any)[0].(map[string]any)
+				}
+				switch {
+				case reflect.DeepEqual(source["rule_set"], []any{"clients-split"}):
+					clientHits++
+				case reflect.DeepEqual(source["source_ip_cidr"], []any{"192.168.7.0/24"}):
+					networkHits++
+				default:
+					t.Fatalf("missing split source: %v", r)
+				}
 			}
-			if hits != 4 || !full {
+			if clientHits != 2 || networkHits != 2 || !full {
 				t.Fatalf("expected client and network split routes (including DNS fallback) via %s and a separate full selector: %v", tc.want, doc["route"])
 			}
 		})

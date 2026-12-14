@@ -5,7 +5,7 @@ import { ChevronDown, Search } from '@lucide/vue'
 import {NAlert,NButton,NInput,NSelect,NModal,NCheckbox,useMessage} from 'naive-ui'
 import {api} from '../api'
 import {store,selectableTargets,targetLabel} from '../store'
-import { pinnedMember, setGroupTarget } from '../groups'
+import { appliedPinBlocked, pinnedMember, setGroupTarget } from '../groups'
 import PresetServer from '../components/PresetServer.vue'
 import {entryIdentity,setGroupEnabled} from '../activation'
 import { pruneUnusedGeoSite } from '../nativeRuleSets'
@@ -81,7 +81,10 @@ const rows = computed(() => {
   for (const group of store.state.config?.groups ?? []) {
     if (group.preset && !installed.has(group.preset.id)) installed.set(group.preset.id, group)
   }
-  return filterCatalog(catalog.value, category.value, q.value).map(preset => ({ preset, group: installed.get(preset.id) }))
+  return filterCatalog(catalog.value, category.value, q.value).map(preset => {
+    const group = installed.get(preset.id)
+    return { preset, group, blocked: group && appliedPinBlocked(store.applied.value, group) }
+  })
 })
 const targets = computed(() => selectableTargets(target.value))
 function routeLabel(group: Group) {
@@ -187,13 +190,14 @@ onMounted(async () => {
      </tr>
     </thead>
     <tbody>
-     <template v-for="{ preset, group } in rows" :key="preset.id">
+     <template v-for="{ preset, group, blocked } in rows" :key="preset.id">
       <tr>
        <td>
         <button type="button" class="preset-name" :aria-expanded="expanded === preset.id" @click="toggleDetails(preset.id)">
          <ChevronDown :size="14" aria-hidden="true" />{{ preset.name }}
         </button>
         <small>{{ preset.description }}</small>
+        <small v-if="blocked" role="status">{{ t('subs.pinAppliedBlock') }}</small>
         <small class="mobile-summary">
          {{ t('features.domains') }}: {{ preset.domains.length }} ·
          {{ !group ? t('features.presetNotAdded') : group.disabled ? t('resources.disabled') : routeLabel(group) }}
@@ -201,7 +205,7 @@ onMounted(async () => {
        </td>
        <td class="metric">{{ preset.domains.length }}</td>
        <td class="rule-status">
-        <span v-if="group && !group.disabled" :class="{ configured: !group.subscription_member || pinnedMember(store.state.config, group) }">{{ routeLabel(group) }}</span>
+        <span v-if="group && !group.disabled" :class="{ configured: !blocked && (!group.subscription_member || pinnedMember(store.state.config, group)) }">{{ routeLabel(group) }}</span>
         <span v-else class="muted">{{ group ? t('resources.disabled') : t('features.presetNotAdded') }}</span>
        </td>
        <td class="row-action">

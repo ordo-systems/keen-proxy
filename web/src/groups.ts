@@ -14,8 +14,13 @@ export function appliedPinBlocked(applied: Config | null, group: Group): boolean
   return !!saved?.subscription_member && !saved.disabled && !pinnedMember(applied, saved)
 }
 
+// Preserve the saved key order when undoing an unpin: dirty compares serialized drafts.
+export function setPresetServer(group: Group, id: string) {
+  group.subscription_member = id || undefined
+}
+
 export function setGroupTarget(group: Group, target: string) {
-  if (group.target !== target) delete group.subscription_member
+  if (group.target !== target && group.subscription_member) setPresetServer(group, '')
   group.target = target
 }
 

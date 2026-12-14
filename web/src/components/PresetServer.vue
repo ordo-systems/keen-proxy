@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { NSelect } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { store } from '../store'
-import { appliedPinBlocked, pinnedMember } from '../groups'
+import { appliedPinBlocked, pinnedMember, setPresetServer } from '../groups'
 import type { Group } from '../types'
 
 const props = defineProps<{ group: Group }>()
@@ -26,17 +26,13 @@ const options = computed(() => {
   return choices
 })
 
-function select(id: string) {
-  if (id) props.group.subscription_member = id
-  else delete props.group.subscription_member
-}
 </script>
 
 <template>
   <div v-if="feed || blocked">
     <NSelect v-if="feed" filterable size="small" :disabled="store.state.applying" :aria-label="t('subs.mode')"
-      :value="group.subscription_member ?? ''" :options="options" @update:value="select" />
+      :value="group.subscription_member ?? ''" :options="options" @update:value="id => setPresetServer(group, id)" />
     <small v-if="blocked" role="alert">{{ t('subs.pinBlocked') }}</small>
-    <small v-else-if="unavailable && !group.disabled" role="alert">{{ t('subs.pinWarning') }}</small>
+    <small v-else-if="unavailable && !group.disabled" role="alert">{{ t(feed?.disabled ? 'subs.pinFeedOff' : 'subs.pinWarning') }}</small>
   </div>
 </template>

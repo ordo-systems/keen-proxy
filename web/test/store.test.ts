@@ -4,7 +4,7 @@ import { beforeEach, test } from 'node:test'
 import 'naive-ui'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
-import { moveGroup, udpPortsFromText } from '../src/groups.ts'
+import { moveGroup, setPresetServer, udpPortsFromText } from '../src/groups.ts'
 import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
 import type { Client, Config, Device, Session, Status } from '../src/types.ts'
 
@@ -26,6 +26,17 @@ function config(): Config {
     connections: [], subscriptions: [], groups: [], networks: [], clients: [],
   }
 }
+
+test('restoring the saved preset server clears the dirty draft', () => {
+  store.state.config!.groups = [{ name: 'Video', target: 'feed', subscription_member: 'a', entries: ['example.test'],
+    preset: { id: 'video', version: 'v1', base: [], auto_update: false } }]
+  store.state.saved = JSON.stringify(store.state.config)
+  const group = store.state.config!.groups[0]!
+  setPresetServer(group, '')
+  assert.equal(store.dirty.value, true)
+  setPresetServer(group, 'a')
+  assert.equal(store.dirty.value, false)
+})
 
 function scopedConfig(): Config {
   const c = config()

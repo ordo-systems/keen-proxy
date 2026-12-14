@@ -1,0 +1,71 @@
+set -eu
+cd "$KEENPROXY_PREFIX"
+test "$1 $2" = "--root $KEENPROXY_PREFIX"
+shift 2
+printf '%s\n' "$*" >> manager-actions
+case "$1" in
+    --print-arch) echo aarch64 ;;
+    info|update) exec sh "$FIXTURES/prereqs.stub" apk "$@" ;;
+    list)
+        test "$2" = --installed
+        case "$3" in
+            keenproxy|keenproxy-lite) ;;
+            *) exec sh "$FIXTURES/prereqs.stub" apk "$@" ;;
+        esac
+        [ -f "$DB_PATH" ] || exit 0
+        read -r name version < "$DB_PATH"
+        [ "$name" != "$3" ] || printf '%s-%s %s {fixture} [installed]\n' "$name" "$version" "$PACKAGE_ARCH"
+        ;;
+    --arch)
+        test "$2" = "$PACKAGE_ARCH"
+        test "$3" = --keys-dir
+        test "$(cat "$4/keenproxy.pem")" = 'pinned RSA key'
+        test "$5 $6 $7 $8" = '--repositories-file /dev/null --no-cache --repository'
+        test "$9" = "https://github.com/ordo-systems/keen-proxy/releases/download/v1.2.4/packages-$PACKAGE_ARCH.adb"
+        shift 9
+        test "$1 $2 $4 $5 $6" = 'fetch --output --pkgname-spec ${name}-${version}-${arch}.apk keenproxy'
+        cp "$FIXTURES/fixture.apk" "$3/keenproxy-1.2.4-r1-$PACKAGE_ARCH.apk"
+        ;;
+    --keys-dir)
+        test "$(cat "$2/keenproxy.pem")" = 'pinned RSA key'
+        shift 2
+        case "$1" in
+            verify) cmp "$2" "$FIXTURES/fixture.apk" ;;
+            extract)
+                test "$2" = --destination
+                cmp "$4" "$FIXTURES/fixture.apk"
+                base="$3/usr/share/keenproxy-package/keenproxy"
+                mkdir -p "$base/${BINARY_PATH%/*}" "$base/${SERVICE_PATH%/*}" "$base/${RECORD_PATH%/*}"
+                install -m 755 "$FIXTURES/candidate" "$base/$BINARY_PATH"
+                install -m 755 "$FIXTURES/controller" "$base/$SERVICE_PATH"
+                printf 'current v1.2.4\nvariant full\n' > "$base/$RECORD_PATH"
+                printf 'keenproxy\n' > "$base/$OWNER_PATH"
+                ;;
+            *) exit 55 ;;
+        esac
+        ;;
+    add)
+        if [ "$2" = --simulate ]; then shift; cmp "$2" "$FIXTURES/fixture.apk"; exit 0; fi
+        case "$2" in
+            /*) ;;
+            *) exec sh "$FIXTURES/prereqs.stub" apk "$@" ;;
+        esac
+        cmp "$2" "$FIXTURES/fixture.apk"
+        test -f "$FRESH_BARRIER"
+        mkdir -p "${DB_PATH%/*}"
+        printf 'keenproxy 1.2.4-r1\n' > "$DB_PATH"
+        # APK may return 0 after a hook failed. Leave staged DB state only.
+        if [ "${FAIL_NO_OWNER:-}" = 1 ]; then exit 0; fi
+        mkdir -p "${BINARY_PATH%/*}" "${SERVICE_PATH%/*}" "${RECORD_PATH%/*}"
+        install -m 755 "$FIXTURES/candidate" "$BINARY_PATH"
+        install -m 755 "$FIXTURES/controller" "$SERVICE_PATH"
+        printf 'current v1.2.4\nvariant full\n' > "$RECORD_PATH"
+        printf 'keenproxy\n' > "$OWNER_PATH"
+        printf 'package\n' > running
+        ;;
+    del)
+        test "$2" = keenproxy && test -f "$FRESH_BARRIER"
+        rm "$DB_PATH"
+        ;;
+    *) exit 56 ;;
+esac

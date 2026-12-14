@@ -1,0 +1,46 @@
+# Model only native repository actions, not KeenProxy package activation.
+set -eu
+kind=$1
+shift
+case "$1" in
+    info)
+        test "$kind:$2" = apk:-e
+        [ "${NATIVE_QUERY_FAIL:-}" != "$3" ] || exit 87
+        case "$3" in
+            iptables|ip6tables) grep -Fxq -e "$3-nft" -e "$3-zz-legacy" native-installed ;;
+            *) grep -Fxq "$3" native-installed ;;
+        esac ;;
+    list)
+        test "$kind:$2" = apk:--installed
+        if [ "${NATIVE_QUERY_FAIL:-}" = "$3" ]; then echo 'ERROR: cannot open installed APK database' >&2; exit 87; fi
+        if grep -Fxq "$3" native-installed; then printf '%s-1.0-r1 %s [installed]\n' "$3" "$PACKAGE_ARCH"; fi ;;
+    list-installed)
+        test "$kind" = opkg
+        if grep -Fxq "$2" native-installed; then printf '%s - 1.0\n' "$2"; fi ;;
+    update)
+        for path in etc/opkg/keenproxy.conf etc/apk/repositories.d/keenproxy.list; do
+            test ! -e "$path"
+        done
+        test ! -e service-actions
+        printf '%s\n' "${NATIVE_UPDATE_DIAGNOSTIC:-}"
+        touch native-refreshed ;;
+    install|add)
+        test "$1:$kind" = install:opkg || test "$1:$kind" = add:apk
+        test -f native-refreshed && test ! -e service-actions
+        shift
+        for pkg do
+            case "$pkg" in
+                coreutils-stat)
+                    if [ "${NATIVE_STAT_MISSING:-}" != 1 ]; then install -m 755 "$FIXTURES/stat" bin/stat; fi ;;
+                kmod-ipt-nat-extra|kmod-nft-nat) ;;
+                iptables-nft)
+                    install -m 755 "$FIXTURES/iptables" usr/sbin/iptables
+                    install -m 755 "$FIXTURES/restore" usr/sbin/iptables-restore ;;
+                ip6tables-nft)
+                    install -m 755 "$FIXTURES/ip6tables" usr/sbin/ip6tables ;;
+                *) exit 88 ;;
+            esac
+            if [ "${NATIVE_SKIP_REGISTRATION:-}" != "$pkg" ]; then printf '%s\n' "$pkg" >> native-installed; fi
+        done ;;
+    *) exit 89 ;;
+esac

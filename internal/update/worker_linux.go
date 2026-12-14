@@ -123,11 +123,82 @@ func regularFile(path string, executable bool) bool {
 	return !executable || info.Mode().Perm()&0100 != 0
 }
 
+// packageSigningAsset mirrors the installer's local manager selection. Manager
+// presence is only a preflight: the signed feed and candidate still need validation.
+func (m *Manager) packageSigningAsset() string {
+	config, err := os.Lstat(filepath.Join(m.prefix, "etc/keenproxy/config.yaml"))
+	if err != nil || !config.Mode().IsRegular() || config.Size() == 0 ||
+		!regularFile(m.metadata, false) || !executableFile(m.shell) {
+		return ""
+	}
+	switch m.platform {
+	case "entware":
+		service := filepath.Join(m.prefix, "etc/init.d/S99keenproxy")
+		if m.arch != "386" && regularFile(filepath.Join(m.prefix, "bin/keenproxy"), true) &&
+			migrationController(service, "# KeenProxy Entware service") &&
+			executableFile(filepath.Join(m.prefix, "etc/init.d/rc.unslung")) &&
+			regularFile(filepath.Join(m.prefix, "bin/opkg"), true) {
+			return "keenproxy.pem"
+		}
+	case "openwrt":
+		service := filepath.Join(m.prefix, "etc/init.d/keenproxy")
+		if !regularFile(filepath.Join(m.prefix, "usr/bin/keenproxy"), true) ||
+			!migrationController(service, "# KeenProxy OpenWrt service") {
+			return ""
+		}
+		release := filepath.Join(m.prefix, "etc/openwrt_release")
+		if hasOpenWrtAPK(m.prefix) && openWrtFirmware(release, "25.12") {
+			return "keenproxy.pem"
+		}
+		if regularFile(filepath.Join(m.prefix, "bin/opkg"), true) && openWrtFirmware(release, "24.10") {
+			return "keenproxy.pub"
+		}
+	}
+	return ""
+}
+
+// The /sbin fallback must not resolve through a linked executable or directory.
+func hasOpenWrtAPK(root string) bool {
+	if regularFile(filepath.Join(root, "usr/bin/apk"), true) {
+		return true
+	}
+	dir := filepath.Join(root, "sbin")
+	info, err := os.Lstat(dir)
+	return err == nil && info.IsDir() && regularFile(filepath.Join(dir, "apk"), true)
+}
+
+// Only controllers that serialize service operations with the installer can be handed off.
+func migrationController(path, marker string) bool {
+	return regularFile(path, true) && hasExactLine(path, marker) && fileHasLine(path, func(line string) bool {
+		return strings.Contains(line, "KEENPROXY_SERVICE_LOCK_TOKEN")
+	})
+}
+
+func openWrtFirmware(path, series string) bool {
+	return regularFile(path, false) && fileHasLine(path, func(line string) bool {
+		version, ok := strings.CutPrefix(line, "DISTRIB_RELEASE=")
+		if !ok || len(version) < 2 || (version[0] != '\'' && version[0] != '"') || version[0] != version[len(version)-1] {
+			return false
+		}
+		version = version[1 : len(version)-1]
+		return version == series || strings.HasPrefix(version, series+".")
+	})
+}
+
+func executableFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0100 != 0
+}
+
 func openWrtIdentity(path string) bool {
 	return hasExactLine(path, "DISTRIB_ID='OpenWrt'") || hasExactLine(path, `DISTRIB_ID="OpenWrt"`)
 }
 
 func hasExactLine(path, want string) bool {
+	return fileHasLine(path, func(line string) bool { return line == want })
+}
+
+func fileHasLine(path string, match func(string) bool) bool {
 	f, err := os.Open(path)
 	if err != nil {
 		return false
@@ -135,7 +206,7 @@ func hasExactLine(path, want string) bool {
 	defer f.Close()
 	scan := bufio.NewScanner(io.LimitReader(f, 1<<16))
 	for scan.Scan() {
-		if scan.Text() == want {
+		if match(scan.Text()) {
 			return true
 		}
 	}
@@ -157,8 +228,8 @@ func (m *Manager) lock(mode int) (*os.File, error) {
 	return f, nil
 }
 
-// WithoutInstall runs a maintenance action only while no managed installer holds
-// the update lock. A nil manager represents an installation without managed updates.
+// WithoutInstall excludes detached workers and external package transactions.
+// A nil manager represents an installation without managed updates.
 func (m *Manager) WithoutInstall(action func() error) error {
 	if m == nil {
 		return action()
@@ -168,6 +239,9 @@ func (m *Manager) WithoutInstall(action func() error) error {
 		return err
 	}
 	defer lock.Close()
+	if m.packageTransactionPending() {
+		return ErrBusy
+	}
 	return action()
 }
 
@@ -215,15 +289,25 @@ printf '%s %s\n' "$result" "$target" > "$tmp" && mv -f "$tmp" "$job"
 `
 
 func (m *Manager) launch(current installState, target releaseIdentity) error {
-	return m.startWorker(current, target, tools.Bootstrap)
+	return m.startWorker(current, target, tools.Bootstrap, false)
 }
 
-func (m *Manager) startWorker(current installState, target releaseIdentity, installer []byte) error {
+func (m *Manager) launchPackage(current installState, target releaseIdentity) error {
+	return m.startWorker(current, target, tools.PackageInstall, true)
+}
+
+func (m *Manager) startWorker(current installState, target releaseIdentity, installer []byte, migrate bool) error {
 	lock, err := m.lock(unix.LOCK_EX)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+	if _, _, blocked := m.packageState(); blocked != nil {
+		return blocked
+	}
+	if migrate && (!m.canMigrate() || m.installed() != current) {
+		return ErrMigrationUnavailable
+	}
 	f, err := installerInput(m.dir, installer)
 	if err != nil {
 		return err
@@ -234,9 +318,14 @@ func (m *Manager) startWorker(current installState, target releaseIdentity, inst
 		return err
 	}
 	defer log.Close()
-	args := []string{"-c", worker, "keenproxy-update", m.shell, filepath.Join(m.dir, "job"), target.tag,
-		"--version", target.tag, "--expect-current", current.Current, "--expect-variant", current.Variant,
-		"--no-pkg-install"}
+	args := []string{"-c", worker, "keenproxy-update", m.shell, filepath.Join(m.dir, "job"), target.tag}
+	if migrate {
+		args = append(args, "--migrate")
+	}
+	args = append(args, "--version", target.tag, "--expect-current", current.Current, "--expect-variant", current.Variant)
+	if !migrate {
+		args = append(args, "--no-pkg-install")
+	}
 	if target.variant == "lite" {
 		args = append(args, "--lite")
 	}

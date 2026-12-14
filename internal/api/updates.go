@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -58,13 +59,28 @@ func (s *Server) updatePreferences(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) installUpdate(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Target   string `json:"target"`
-		Rollback bool   `json:"rollback"`
+		Target           string          `json:"target"`
+		Rollback         bool            `json:"rollback"`
+		MigrateToPackage json.RawMessage `json:"migrate_to_package"`
 	}
 	if !readUpdateJSON(w, r, &req) {
 		return
 	}
-	if err := s.Updates.Start(req.Target, req.Rollback); err != nil {
+	var err error
+	switch {
+	case bytes.Equal(req.MigrateToPackage, []byte("true")):
+		if req.Rollback {
+			writeError(w, http.StatusBadRequest, "package migration cannot be combined with rollback")
+			return
+		}
+		err = s.Updates.MigrateToPackage(req.Target)
+	case req.MigrateToPackage == nil || bytes.Equal(req.MigrateToPackage, []byte("false")):
+		err = s.Updates.Start(req.Target, req.Rollback)
+	default:
+		writeError(w, http.StatusBadRequest, "migrate_to_package must be a boolean")
+		return
+	}
+	if err != nil {
 		s.updateError(w, err)
 		return
 	}
@@ -91,7 +107,8 @@ func (s *Server) updateError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, update.ErrPreferences):
 		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, update.ErrUnavailable), errors.Is(err, update.ErrTarget), errors.Is(err, update.ErrBusy):
+	case errors.Is(err, update.ErrUnavailable), errors.Is(err, update.ErrTarget), errors.Is(err, update.ErrBusy),
+		errors.Is(err, update.ErrPackageManaged), errors.Is(err, update.ErrMigrationUnavailable):
 		writeError(w, http.StatusConflict, err.Error())
 	default:
 		if s.Log != nil {

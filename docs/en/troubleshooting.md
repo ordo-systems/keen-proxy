@@ -24,13 +24,15 @@ Use your configured `api.token_file` path if it differs from the default. Keep t
 
 ## Configuration migration is still pending { #configuration-migration-pending }
 
+The bootstrap recovery steps below apply only to bootstrap-managed installations. Do not use the bootstrap to repair a [package installation](getting-started.md#package-feeds).
+
 If the system journal says `keenproxy-install.lock is already held`, let any running install, update, or rollback finish first. After an interrupted install, [rerun the current bootstrap from the LAN](getting-started.md#updates-and-recovery). Once it acquires `flock`, it clears its own abandoned service lock before trying to download the release, even if the download then fails. It keeps staged recovery files.
 
 An older version or an offline uninstall without `flock` can leave an empty lock directory with no record of its owner. The current bootstrap leaves it alone. From the LAN, wait for any active installer or service action to finish, stop KeenProxy, and check again that no installer is still running. Only for a known stale, empty legacy directory, run `rmdir /opt/var/lock/keenproxy-install.lock` on Entware or `rmdir /var/lock/keenproxy-install.lock` on native OpenWrt. If the command fails, do not force removal. Then retry the bootstrap or start KeenProxy if no reinstall is needed. Leave other lock files, staging files, and configuration alone.
 
 ## Service action is still in progress { #service-action-lock }
 
-Wait for any active installer, update, rollback, or service command to finish. If a manual service command was killed, retry it. With `flock`, the current controller and bootstrap share a service lock; a new action can recover a recognized abandoned lock after the last process holding it exits. No reboot is needed. An interrupted update may leave mismatched release files: [rerun the current bootstrap](getting-started.md#updates-and-recovery) with the intended tag and variant instead of only restarting the service. Retrying preserves staged rollback files.
+Wait for any active installer, update, rollback, or service command to finish. If a manual service command was killed, retry it. With `flock`, the current controller and bootstrap share a service lock; a new action can recover a recognized abandoned lock after the last process holding it exits. No reboot is needed. An interrupted bootstrap update may leave mismatched release files: [rerun the current bootstrap](getting-started.md#updates-and-recovery) with the intended tag and variant instead of only restarting the service. Retrying preserves staged rollback files.
 
 If `flock` is missing, a manual service command uses a legacy directory lock and does not fetch packages or recover abandoned locks. The command-line bootstrap can install `flock`; [managed updates](getting-started.md#update-from-the-panel) require it to be available already. A marker from an older bootstrap can require a bootstrap retry rather than a service command.
 

@@ -55,18 +55,19 @@ const editing = ref<{
   net?: Network
   renderKey: string
   sectionOrder: Map<Network | string, number>
-  index: number
+  rowOrder: Map<string, number>
   row: HTMLElement
 }>()
 const clientTable = ref<HTMLElement>()
 let focusObserver: MutationObserver | undefined
 
-function startEdit(event: FocusEvent, key: string, section: Section, index: number) {
+function startEdit(event: FocusEvent, key: string, section: Section) {
   const row = event.currentTarget as HTMLElement
   if (editing.value?.row === row) return
   editing.value = {
-    key, section: section.key, net: section.net, renderKey: section.renderKey, index, row,
+    key, section: section.key, net: section.net, renderKey: section.renderKey, row,
     sectionOrder: new Map(sections.value.map((sec, i) => [sec.net ?? sec.key, i])),
+    rowOrder: new Map(section.rows.map((r, i) => [r.key, i])),
   }
 }
 
@@ -351,8 +352,10 @@ const sections = computed(() => {
   for (const sec of list) {
     sec.rows = orderClients(sec.rows, order.value, locale.value, rowName, connectionText, r => deviceOnline(r.device))
     if (pin && pinnedSection === sec) {
-      const index = sec.rows.findIndex(row => row.key === pin.key)
-      if (index >= 0) sec.rows.splice(pin.index, 0, ...sec.rows.splice(index, 1))
+      // Keep surviving siblings in place so the renderer does not move the
+      // focused row. New rows follow them in the current sort order.
+      const position = (r: PolicyRow) => pin.rowOrder.get(r.key) ?? Number.MAX_SAFE_INTEGER
+      sec.rows.sort((a, b) => position(a) - position(b))
     }
   }
   const visible = other.rows.length ? list : list.slice(0, -1)
@@ -751,8 +754,8 @@ function modeText(m: string) {
         </div>
 
         <div v-show="!closed[sec.key]" :id="`clients-${sec.key}`">
-          <div v-for="(r, index) in sec.rows" :key="r.key" class="trow"
-            @focusin="startEdit($event, r.key, sec, index)" @focusout="finishEdit">
+          <div v-for="r in sec.rows" :key="r.key" class="trow"
+            @focusin="startEdit($event, r.key, sec)" @focusout="finishEdit">
             <span class="name">
               <i :class="['dot', deviceOnline(r.device) ? 'on' : 'off']" :title="deviceOnline(r.device) ? t('clients.online') : t('clients.offline')" />
               <span class="device-identity">

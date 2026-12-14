@@ -43,14 +43,21 @@ func TestClientIdentityAtEvent(t *testing.T) {
 	now := time.Now()
 	d := &Daemon{journals: journal.NewSet(""), neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{a: {IP: ip}}}}
 	d.live.Store(&model.Config{Clients: []model.Client{{MAC: a, Name: "Applied"}}})
-	d.observedUntil = now.Add(time.Minute)
+	freshUntil := now.Add(time.Minute)
+	d.observedUntil = freshUntil
 	d.observedOwners = devices.IPv4Owners(d.neighbors)
 	d.opt.DeviceNames = func(context.Context, map[string]netip.Addr) map[string]devices.Name {
 		return map[string]devices.Name{b: {Hostname: "local", Source: "dhcp"}}
 	}
 	d.readLabels = func(context.Context) map[string]string { return map[string]string{a: "Desk", b: "Phone"} }
 	d.refreshDeviceNames(t.Context(), now)
-	d.onRoute(adapter.InboundContext{Source: M.Socksaddr{Addr: ip, Port: 123}}, nil, stats.RouteSelection{})
+	flow := adapter.InboundContext{Source: M.Socksaddr{Addr: ip, Port: 123}}
+	d.onRoute(flow, nil, stats.RouteSelection{})
+	// Even an applied name needs a fresh observation of the same owner.
+	d.observedUntil = now.Add(-time.Second)
+	d.publishClientsLocked(now)
+	d.onRoute(flow, nil, stats.RouteSelection{})
+	d.observedUntil = freshUntil
 	d.neighbors.Unique = map[string]devices.ARPBinding{b: {IP: ip}}
 	d.observedOwners = devices.IPv4Owners(d.neighbors)
 	d.refreshDeviceNames(t.Context(), now)
@@ -63,7 +70,8 @@ func TestClientIdentityAtEvent(t *testing.T) {
 	d.refreshDeviceNames(t.Context(), now)
 	d.recordDNSBlock("example.org", "192.0.2.2:53", "filter")
 	rows := d.journals[journal.Routes].Find(journal.Query{}, nil).Entries
-	if len(rows) != 3 || rows[0].ClientName != "" || rows[1].ClientName != "Phone" || rows[2].ClientName != "Applied" {
+	if len(rows) != 4 || rows[0].ClientName != "" || rows[1].ClientName != "Phone" ||
+		rows[2].Client != "192.0.2.2:123" || rows[2].ClientName != "" || rows[3].ClientName != "Applied" {
 		t.Fatal(rows)
 	}
 	delete(d.neighbors.Unique, a)

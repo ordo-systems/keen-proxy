@@ -147,7 +147,7 @@ On Entware, the installer checks the RSA-signed index and the IPK hash before pa
 | H1 | Every component runs as root (E) | Validated inputs; no shell; field allowlists for untrusted profiles. | The daemon, engine, API, and parsers share one root process without privilege separation. A parser bug becomes a root compromise. Raw sing-box profiles applied with the token are not allowlisted. | Medium; Accepted |
 | H2 | Local file disclosure (I) | Configuration and backup 0600; a newly created token file 0600, and 0700 for a parent directory that KeenProxy creates; update state 0700/0600; journal file 0600; the Entware service sets `umask 077`; the installer refuses symlinked targets. | An existing token file or its parent directory is reused without checking or tightening its mode or ownership. The OpenWrt service sets no umask. Client-class rule sets (client addresses) and IP database sets are written with mode 0644. | Low; Partial |
 | H3 | Tampered install script (T, E) | The bootstrap runs inside a subshell, so a truncated download does not execute; payload files are checked against `SHA256SUMS`; foreign init scripts are not replaced; locking and rollback. | The documented install command pipes `tools/bootstrap.sh` from the `main` branch into a root shell without pinning it to a release or verifying it. | Medium; Open |
-| H4 | Journal privacy (I) | Journal file 0600; size-bounded rotation; masked export; allowlisted diagnostic ZIP. | Per-device browsing history (host, destination, client, outbound) is kept with size-based retention only. The routes journal cannot be turned off. | Low to medium; Open |
+| H4 | Journal privacy (I) | Journal file 0600; size-bounded rotation; masked export; allowlisted diagnostic ZIP. Changing the effective file log threshold through the panel requires the token. The `warning`, `error`, and `silent` levels stop new route decision writes to disk. | Existing journal files are not deleted when the threshold changes. Bounded per-device browsing history (host, destination, client, outbound) is still collected in memory. There is no configurable retention period or way to opt out of route history collection. | Low to medium; Open |
 
 ### Build and release pipeline
 
@@ -174,7 +174,7 @@ On Entware, the installer checks the RSA-signed index and the IPK hash before pa
 | P2 | Use a neutral User-Agent, extend selected-connection downloads beyond IP databases, and allow turning off update checks. | U7 |
 | P2 | Verify chain contents and the TPROXY routing rule during repair, not only entry jumps. | D4 |
 | P3 | Run `npm ci --ignore-scripts` in release builds where dependencies allow it; extend govulncheck to router architectures. | B3 |
-| P3 | Add journal retention and opt-out settings; write files with client data with mode 0600; set a umask in the OpenWrt service. | H2, H4 |
+| P3 | Add configurable journal retention and an opt-out for route history collection, including in memory; write files with client data with mode 0600; set a umask in the OpenWrt service. | H2, H4 |
 | P3 | Lower IP database size and prefix limits for small routers. | U6 |
 | P3 | Bound the write time of panel responses that do not yet have a deadline. | M9 |
 | P3 | Offer an optional strict mode that keeps a block guard while KeenProxy is stopped. | D5 |

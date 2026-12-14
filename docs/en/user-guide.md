@@ -608,9 +608,29 @@ Storage migration is one-way. Importing 0.x YAML into `v1.0.0` restores settings
 
 The panel accepts YAML backup files up to 3 MiB for preview and processes only one file conversion at a time. Applying the resulting draft still requires it to fit the 8 MiB configuration request limit. A larger full backup can exceed the panel's restore limit.
 
+### Journal file writes { #journal-files }
+
+In **Settings → System**, choose **Log level for journal files** and click **Apply**. Changing the level requires the panel token, even on a trusted network. The setting (`system.log_level` in a YAML backup) takes effect without a restart.
+
+| Level | New records written to disk |
+|---|---|
+| `silent` | None, including errors and audit events |
+| `error` | System errors and failed audit actions |
+| `warning` | Errors and warnings, including audit warnings |
+| `info` (default) | Also route decisions, routine audit events and system information |
+| `debug` | Also KeenProxy debug messages. The embedded sing-box keeps its own warning threshold. |
+
+Choose `error` or `silent` to avoid writing every connection to flash. Existing files stay in place. Ordinary recent events remain in bounded memory and are available in **Logs** and exports. At every level, the extra TCP dial-failure rows with the client IP appear only in the panel, never in journal files, text log downloads, or the diagnostic ZIP. Events kept only in memory are lost on restart. The setting does not control standard error, the router's own logs or configuration saves.
+
+The new level also applies to the audit event for the change itself. At `silent` that event stays in memory. If Apply succeeds but saving the configuration fails, the new level is already active. Until the save retry succeeds, a restart can restore the old level.
+
+After a write failure, KeenProxy pauses writes to that journal for one minute. Changing the level does not cancel the pause. The next eligible event after the pause triggers a retry. KeenProxy does not copy the backlog from memory to disk.
+
+The default directory is `/opt/var/lib/keenproxy/journal/` on Entware and `/var/lib/keenproxy/journal/` on native OpenWrt. Each file keeps one rotated backup: `routes.jsonl` (4 MiB per file), `audit.jsonl` (1 MiB) and `system.jsonl` (2 MiB).
+
 ### Soft memory limit
 
-Open **Settings → System** only if the router is running short of memory. **Soft Go memory limit, MiB** is an optional recommendation for the Go runtime, covering KeenProxy and its embedded sing-box. Lowering it makes garbage collection more frequent, increases CPU usage, and may reduce connection speed. Leave it empty if the router has no memory problems.
+In **Settings → System**, **Soft Go memory limit, MiB** is an optional recommendation for the Go runtime, covering KeenProxy and its embedded sing-box. Lowering it makes garbage collection more frequent, increases CPU usage, and may reduce connection speed. Leave it empty if the router has no memory problems.
 
 This is not a hard cap on process RSS and does not include all memory used by the operating system. Go may exceed the recommendation; leave room for the router firmware, network buffers, and other services. See the [Go memory-limit guide](https://go.dev/doc/gc-guide#Memory_limit).
 

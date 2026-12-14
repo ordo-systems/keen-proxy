@@ -20,6 +20,8 @@ import (
 	"time"
 	"unicode"
 	"unsafe"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 // Kind selects the route, audit, or system journal.
@@ -60,7 +62,7 @@ type Entry struct {
 	FirewallApply *FirewallApplyDiagnostic `json:"firewall_apply,omitempty"`
 
 	// System.
-	Level   string `json:"level,omitempty"`  // INFO, WARN, ERROR
+	Level   string `json:"level,omitempty"`  // DEBUG, INFO, WARN, ERROR
 	Source  string `json:"source,omitempty"` // keenproxy or sing-box.
 	Message string `json:"message,omitempty"`
 	Count   int    `json:"count,omitempty"` // Consecutive repetition count when greater than one.
@@ -155,6 +157,8 @@ type Journal struct {
 	system     *Journal // Memory-only sink for persistence warnings.
 
 	mu             sync.Mutex
+	logLevel       string  // Effective minimum severity for JSONL files.
+	dedupFrom      uint64  // Do not fold a new event into one from a previous file policy.
 	ring           []Entry // Ascending ID order.
 	ringBytes      int64   // Retained byte total across ring entries.
 	panelCount     int     // Retained panel-only rows anywhere in the ring.
@@ -181,7 +185,13 @@ func New(opt Options) *Journal {
 	if opt.MaxBytes <= 0 {
 		opt.MaxBytes = 1 << 20
 	}
-	j := &Journal{opt: opt, generation: rand.Text(), next: 1, subs: map[*subscriber]struct{}{}}
+	j := &Journal{
+		opt:        opt,
+		generation: rand.Text(),
+		logLevel:   model.System{}.EffectiveLogLevel(),
+		next:       1,
+		subs:       map[*subscriber]struct{}{},
+	}
 	if opt.File != "" {
 		backupErr, activeErr := j.scanHistory(true)
 		j.rescan = backupErr != nil || activeErr != nil
@@ -430,7 +440,7 @@ func (j *Journal) addLocked(e Entry) (Entry, error) {
 	}
 	if j.opt.Dedup && len(j.ring) > skip {
 		last := &j.ring[len(j.ring)-1-skip]
-		if last.ID == previous && last.connectionSource == e.connectionSource &&
+		if last.ID == previous && last.ID >= j.dedupFrom && last.connectionSource == e.connectionSource &&
 			last.Level == e.Level && last.Source == e.Source && last.Message == e.Message &&
 			e.Time.Sub(last.Time) < dedupWindow {
 			last.Count = max(last.Count, 1) + 1
@@ -477,10 +487,27 @@ func (j *Journal) reportPersistenceFailure(err error) {
 	}
 }
 
+// Route decisions and ordinary audit results have informational severity.
+func (e *Entry) persistAt(level string) bool {
+	switch level {
+	case "silent":
+		return false
+	case "warning":
+		if e.Level == "WARN" || e.Result == "warn" {
+			return true
+		}
+		fallthrough
+	case "error":
+		return e.Level == "ERROR" || e.Result == "error"
+	default:
+		return e.Level != "DEBUG" || level == "debug"
+	}
+}
+
 // writeLocked returns an error only when entering a persistence outage.
 // A zero ID marks a new entry that has not been published yet.
 func (j *Journal) writeLocked(e *Entry) error {
-	if j.opt.File == "" || e.storage != pending || (!j.retryAt.IsZero() && time.Now().Before(j.retryAt)) {
+	if j.opt.File == "" || e.storage != pending || !e.persistAt(j.logLevel) || (!j.retryAt.IsZero() && time.Now().Before(j.retryAt)) {
 		return nil
 	}
 	if j.rescan {
@@ -914,6 +941,19 @@ func (j *Journal) closeFileLocked() error {
 
 // Set contains the daemon's route, audit, and system journals.
 type Set map[Kind]*Journal
+
+// SetLogLevel changes future writes without clearing live or on-disk history.
+func (s Set) SetLogLevel(level string) {
+	level = model.System{LogLevel: level}.EffectiveLogLevel()
+	for _, j := range s {
+		j.mu.Lock()
+		if j.logLevel != level {
+			j.logLevel = level
+			j.dedupFrom = j.next
+		}
+		j.mu.Unlock()
+	}
+}
 
 // NewSet creates journals in dir, or memory-only journals when dir is empty.
 func NewSet(dir string) Set {

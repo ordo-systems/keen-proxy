@@ -384,30 +384,34 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	}
 	started := time.Now()
 	timing := startupTiming{log: d.log}
-	phase := timing.begin("configuration")
 	cfg := d.opt.InitialConfig
 	d.opt.InitialConfig = nil
+	var loadErr error
 	if cfg == nil {
-		var err error
-		cfg, err = configstore.Load(d.opt.ConfigPath)
-		if err != nil {
-			timing.end("configuration", phase, false)
-			return nil, atConfigStage(err, "load configuration: "+configstore.DiagnosticReason(err))
-		}
+		cfg, loadErr = configstore.Load(d.opt.ConfigPath)
+	}
+	// Delay the first write until the file policy is known, but count load time.
+	if loadErr == nil {
+		d.journals.SetLogLevel(cfg.System.LogLevel)
+	}
+	timing.begin("configuration")
+	if loadErr != nil {
+		timing.end("configuration", started, false)
+		return nil, atConfigStage(loadErr, "load configuration: "+configstore.DiagnosticReason(loadErr))
 	}
 	d.confirmConfigStorageLocked()
 	catalog.AutoUpdate(cfg)
 	nativeNFT := cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables
 	if cfg.OpenWrtScope != nil || nativeNFT {
 		if err := cfg.Validate(); err != nil {
-			timing.end("configuration", phase, false)
+			timing.end("configuration", started, false)
 			return nil, atConfigStage(err, "validate configuration")
 		}
 	}
 	cfg.Revision = d.nextRevisionLocked()
-	timing.end("configuration", phase, true)
+	timing.end("configuration", started, true)
 	d.started = time.Now()
-	phase = timing.begin("interception preflight")
+	phase := timing.begin("interception preflight")
 	if !nativeNFT && d.opt.NativeOpenWrt {
 		// Keep legacy scoped cleanup independent of a one-off probe. The
 		// native interception backend never takes ownership of that table.

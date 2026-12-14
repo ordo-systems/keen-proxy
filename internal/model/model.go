@@ -108,10 +108,19 @@ func (m *MemoryLimitMiB) UnmarshalYAML(node *yaml.Node) error {
 
 // System holds process settings that are not compiled into sing-box.
 type System struct {
+	LogLevel string `yaml:"log_level,omitempty" json:"log_level,omitempty"`
 	// MemoryLimitMiB is an optional soft memory recommendation in mebibytes.
 	// Nil uses the daemon default, which honors startup limits before its built-in budget.
 	// Zero and negative values are rejected and are never forwarded to the runtime.
 	MemoryLimitMiB *MemoryLimitMiB `yaml:"memory_limit_mib,omitempty" json:"memory_limit_mib,omitempty"`
+}
+
+// EffectiveLogLevel returns the file threshold, defaulting an omitted level to info.
+func (s System) EffectiveLogLevel() string {
+	if s.LogLevel == "" {
+		return "info"
+	}
+	return s.LogLevel
 }
 
 // MemoryLimitBytes converts an optional MiB recommendation to a process byte limit.
@@ -678,6 +687,11 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 		}
 	default:
 		add("firewall.backend: unknown backend %q", backend)
+	}
+	switch c.System.LogLevel {
+	case "", "debug", "info", "warning", "error", "silent":
+	default:
+		add("system.log_level: expected debug, info, warning, error or silent")
 	}
 	if mib := c.System.MemoryLimitMiB; mib != nil && (*mib < 1 || *mib > maxMemoryLimitMiB) {
 		add("system.memory_limit_mib: must be a positive integer no greater than %d", maxMemoryLimitMiB)

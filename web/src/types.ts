@@ -217,6 +217,8 @@ export type RoutingSource = 'ndms' | 'manual' | 'network'
 
 // Largest MiB value whose byte size still fits in a signed 64-bit integer.
 export const maxMemoryLimitMiB = 8_796_093_022_207
+export const logLevels = ['silent', 'error', 'warning', 'info', 'debug'] as const
+export type LogLevel = typeof logLevels[number]
 
 // Whole configuration exchanged with the API and edited as one shared draft.
 export interface Config {
@@ -264,7 +266,7 @@ export interface Config {
   ndms_profiles?: NdmsProfile[]
   ndms_inherit_unassigned?: boolean
   // Omitted or null uses the startup Go limit, or the daemon's 768 MiB default.
-  system?: { memory_limit_mib?: number | null } | null
+  system?: { memory_limit_mib?: number | null; log_level?: LogLevel } | null
   // Opaque token stamped by the daemon; PUT carries the draft's base token.
   revision?: string
 }

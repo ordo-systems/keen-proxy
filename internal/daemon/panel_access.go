@@ -35,7 +35,9 @@ func CheckPanelAccess(ctx context.Context, current, next *model.Config) error {
 	if ctx.Value(restrictedKey{}) == nil {
 		return nil
 	}
-	if current == nil || !reflect.DeepEqual(current.API, next.API) ||
+	// A token-exempt session must not disable the persistent audit trail.
+	if current == nil || current.System.EffectiveLogLevel() != next.System.EffectiveLogLevel() ||
+		!reflect.DeepEqual(current.API, next.API) ||
 		dnsClientIPNeedsToken(current.DNS, next.DNS) || !dnsDestinationsApproved(current, next) ||
 		rawProfilesNeedToken(current, next) {
 		return ErrPanelAccess

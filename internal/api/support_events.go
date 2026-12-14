@@ -59,7 +59,7 @@ func supportEntry(kind journal.Kind, e journal.Entry, alias supportAlias) journa
 		safe.Firewall = supportFirewall(e)
 		safe.FirewallApply = supportFirewallApply(e)
 	case journal.System:
-		safe.Level = known(e.Level, "INFO", "WARN", "ERROR")
+		safe.Level = known(e.Level, "DEBUG", "INFO", "WARN", "ERROR")
 		safe.Source = known(e.Source, "keenproxy", "sing-box")
 		safe.Message = systemEvent(e.Message)
 	}

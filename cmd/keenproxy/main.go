@@ -137,6 +137,7 @@ func main() {
 		log.Error("configuration", "stage", "load", "reason", configstore.DiagnosticReason(err))
 		os.Exit(1)
 	}
+	journals.SetLogLevel(cfg.System.LogLevel)
 	if *uiDemo {
 		if err := serveAPI(ctx, cfg.API, api.NewDemo(cfg), nil, log, nil); err != nil {
 			log.Error("web interface", "err", err)

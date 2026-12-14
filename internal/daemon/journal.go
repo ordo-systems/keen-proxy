@@ -168,6 +168,9 @@ func configChanges(prev, cfg *model.Config) string {
 	if geoDownloadID(prev) != geoDownloadID(cfg) {
 		parts = append(parts, "IP database download route changed")
 	}
+	if prev.System.EffectiveLogLevel() != cfg.System.EffectiveLogLevel() {
+		parts = append(parts, "journal file log level changed")
+	}
 	if !reflect.DeepEqual(prev.System.MemoryLimitMiB, cfg.System.MemoryLimitMiB) {
 		parts = append(parts, memoryLimitChange(prev.System.MemoryLimitMiB, cfg.System.MemoryLimitMiB))
 	}

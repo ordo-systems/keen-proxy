@@ -21,6 +21,27 @@ type releaseTransport func(*http.Request) (*http.Response, error)
 
 func (f releaseTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestReleaseDebugPrivacy(t *testing.T) {
+	m := fixtureManager(t)
+	m.platform = "openwrt"
+	var logs bytes.Buffer
+	m.log = slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	m.client = &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: releaseTransport(func(*http.Request) (*http.Response, error) {
+			// A malformed redirect can include a signed query in the client error.
+			return &http.Response{StatusCode: http.StatusFound, Body: http.NoBody,
+				Header: http.Header{"Location": {"https://example.org/%zz?signature=private-marker"}}}, nil
+		}),
+	}
+	m.Check(t.Context(), true)
+	if !strings.Contains(logs.String(), "release check failed") ||
+		!strings.Contains(logs.String(), "previous release is not a native rollback target") ||
+		strings.Contains(logs.String(), "private-marker") {
+		t.Fatalf("unexpected release diagnostics: %s", logs.String())
+	}
+}
+
 func fixtureManager(t *testing.T) *Manager {
 	t.Helper()
 	dir := t.TempDir()

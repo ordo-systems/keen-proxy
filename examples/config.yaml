@@ -1,6 +1,14 @@
 lan: {interface: br0, wan: eth3}
 dns: {upstreams: ["https://1.1.1.1/dns-query"]}
 intercept: {mode: tproxy}
+# Optional native routing exception. Set interface to a configured LAN or omit it.
+# interception_bypass:
+#   - name: Directory
+#     enabled: false
+#     interface: br0
+#     sources: [192.168.7.10]
+#     destinations: [203.0.113.8]
+#     protocols: [tcp, udp]
 # IP databases: country databases in priority order plus category databases;
 # omitted built-ins are added automatically (disabled).
 geoip:

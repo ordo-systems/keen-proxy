@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -42,6 +44,91 @@ func TestSupportBundleAuthorization(t *testing.T) {
 	}
 }
 
+func readSupportBundle(t *testing.T, s *Server) map[string]string {
+	t.Helper()
+	w := do(t, s.Handler(), "GET", bundlePath, "", s.Token, lan)
+	if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/zip" || w.Header().Get("Cache-Control") != "no-store" || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment;") {
+		t.Fatalf("unexpected download: %d %v", w.Code, w.Header())
+	}
+	z, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{}
+	for _, f := range z.File {
+		r, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		files[f.Name] = string(raw)
+	}
+	return files
+}
+
+func TestSupportBundleInterceptionBypass(t *testing.T) {
+	const primary, guest = "private-lan", "private-guest"
+	const source, destination = "192.0.2.0/28", "198.51.100.27"
+	for _, tc := range []struct {
+		name  string
+		rules []model.InterceptionBypass
+	}{
+		{name: "empty"},
+		{name: "configured", rules: []model.InterceptionBypass{
+			{Name: "private-first", Enabled: true, Interface: guest, Sources: []string{source}, Destinations: []string{destination}, Protocols: []string{"udp", "tcp"}},
+			{Name: "private-inactive", Interface: primary, Sources: []string{"192.0.2.51"}, Destinations: []string{"203.0.113.0/24"}, Protocols: []string{"udp"}},
+			// Inject malformed values directly so the export boundary is tested independently of validation.
+			{Name: "private-malformed", Enabled: true, Protocols: []string{"TCP", "private-protocol", "", "tcp"}},
+			{Name: "private-defaults"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, d := newServer()
+			d.cfg.LAN.Interface = primary
+			d.cfg.LAN.AdditionalInterfaces = []string{guest}
+			d.cfg.InterceptionBypass = tc.rules
+			files := readSupportBundle(t, s)
+			for name, data := range files {
+				for _, value := range []string{"private-", "192.0.2.", "198.51.100.", "203.0.113."} {
+					if strings.Contains(data, value) {
+						t.Errorf("%s exposes %q", name, value)
+					}
+				}
+			}
+			var cfg struct {
+				LAN struct {
+					Interface            string   `json:"interface"`
+					AdditionalInterfaces []string `json:"additional_interfaces"`
+				} `json:"lan"`
+				Bypass map[string]any `json:"interception_bypass"`
+			}
+			if err := json.Unmarshal([]byte(files["config.json"]), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if cfg.LAN.Interface == "" || len(cfg.LAN.AdditionalInterfaces) != 1 ||
+				cfg.LAN.AdditionalInterfaces[0] == "" || cfg.LAN.AdditionalInterfaces[0] == cfg.LAN.Interface {
+				t.Fatalf("invalid LAN aliases: %+v", cfg.LAN)
+			}
+			want := map[string]any{"rule_count": float64(0), "rules": []any{}}
+			if tc.name == "configured" {
+				want = map[string]any{"rule_count": float64(4), "rules": []any{
+					map[string]any{"enabled": true, "interface": cfg.LAN.AdditionalInterfaces[0], "protocols": []any{"udp", "tcp"}},
+					map[string]any{"enabled": false, "interface": cfg.LAN.Interface, "protocols": []any{"udp"}},
+					map[string]any{"enabled": true, "interface": "", "protocols": []any{"tcp"}},
+					map[string]any{"enabled": false, "interface": "", "protocols": []any{}},
+				}}
+			}
+			if !reflect.DeepEqual(cfg.Bypass, want) {
+				t.Errorf("interception_bypass = %#v; want %#v", cfg.Bypass, want)
+			}
+		})
+	}
+}
+
 func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) {
 	s, d := newServer()
 	s.Token = "private-panel-token"
@@ -58,6 +145,17 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	d.cfg.Clients = []model.Client{{IP: "192.168.7.42", MAC: "aa:bb:cc:dd:ee:ff", Name: "private-device-name", DirectSourceIPv4: source4}}
 	d.cfg.Connections = []model.Connection{{ID: "private-connection", Name: "private-tunnel-name", Type: model.ConnLink, Link: "vless://secret@example.net"}}
 	d.cfg.Groups = []model.Group{{Name: "private rule name", Target: "private-connection", Entries: []string{"private-host.example"}}}
+	d.cfg.Subscriptions = []model.Subscription{{ID: "private-feed", Mode: model.SubscriptionAuto, URL: "https://private-feed.example/list"}}
+	d.cfg.Connections = append(d.cfg.Connections, model.Connection{
+		ID: "private-member", Subscription: "private-feed", Type: model.ConnLink, Link: "trojan://private-key@private-server.example:443",
+	})
+	for _, id := range []string{"private-member", "private-missing", "", "private-inactive"} {
+		d.cfg.Groups = append(d.cfg.Groups, model.Group{
+			Name: "private-group-" + id, Target: "private-feed", SubscriptionMember: id,
+			Disabled: id == "private-inactive",
+			Preset:   &model.Preset{ID: "private-preset-" + id, Version: "v1"}, Entries: []string{"private-site.example"},
+		})
+	}
 	path := t.TempDir() + "/routes.jsonl"
 	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 1})
 	e := journal.Entry{Time: time.Now().Add(-72 * time.Hour), Client: "192.168.7.42:4040", Host: "private-host.example", IP: "203.0.113.9", DestinationPort: 443, Network: "tcp", Outbound: "private-connection", Rule: "DNS IP fallback: group «private rule name»"}
@@ -80,32 +178,11 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Result: "error", Target: "config", Details: "retired-password https://private-url.example"})
 	d.journals[journal.System].Add(journal.Entry{Source: "sing-box", Level: "WARN", Message: "connect failed: private-host.example: i/o timeout", Count: 4})
 	d.journals[journal.System].Add(journal.Entry{Source: "keenproxy", Level: "WARN", Message: `journal persistence paused for "/private/journal.jsonl": no space left on device`})
-	read := func() map[string]string {
-		t.Helper()
-		w := do(t, s.Handler(), "GET", bundlePath, "", s.Token, lan)
-		if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/zip" || w.Header().Get("Cache-Control") != "no-store" || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment;") {
-			t.Fatalf("unexpected download: %d %v", w.Code, w.Header())
-		}
-		z, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
-		if err != nil {
-			t.Fatal(err)
-		}
-		files := map[string]string{}
-		for _, f := range z.File {
-			r, err := f.Open()
-			if err != nil {
-				t.Fatal(err)
-			}
-			raw, err := io.ReadAll(r)
-			r.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
-			files[f.Name] = string(raw)
-		}
-		return files
+	d.journals[journal.System].AddConnectionError(netip.MustParseAddr("192.0.2.10"), "connection: open connection to 203.0.113.22:22 using outbound/direct[direct]: certificate error")
+	if page := d.journals[journal.System].Find(journal.Query{Text: "192.0.2.10"}, nil); len(page.Entries) != 1 {
+		t.Fatal("expected the client diagnostic in the System panel before export")
 	}
-	archives := []map[string]string{read(), read()}
+	archives := []map[string]string{readSupportBundle(t, s), readSupportBundle(t, s)}
 	var previous string
 	for _, files := range archives {
 		for _, name := range []string{"README.txt", "config.json", "status.json", "journals/routes.jsonl", "journals/audit.jsonl", "journals/system.jsonl"} {
@@ -123,11 +200,23 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 		}
 		for name, data := range files {
 			for _, secret := range []string{s.Token, "private", "retired-password", "192.168.7.42", "192.168.37.53", "aa:bb:cc:dd:ee:ff",
-				"203.0.113.9", "vless://", "example.net", `"client_name"`, source4, source6} {
+				"203.0.113.9", "vless://", "example.net", `"client_name"`, source4, source6, "192.0.2.10", "certificate error"} {
 				if strings.Contains(data, secret) {
 					t.Errorf("%s contains raw value %q", name, secret)
 				}
 			}
+		}
+		var config struct{ Groups []map[string]any }
+		if err := json.Unmarshal([]byte(files["config.json"]), &config); err != nil || len(config.Groups) != 5 {
+			t.Fatalf("invalid archived groups: %v", err)
+		}
+		available, stale, whole, inactive := config.Groups[1], config.Groups[2], config.Groups[3], config.Groups[4]
+		if available["pinned"] != true || available["pin_blocked"] != false ||
+			stale["pinned"] != true || stale["pin_blocked"] != true ||
+			inactive["pinned"] != true || inactive["pin_blocked"] != false ||
+			whole["pinned"] != nil || whole["pin_blocked"] != nil ||
+			whole["target"] == nil || available["target"] != whole["target"] || stale["target"] != whole["target"] {
+			t.Errorf("incorrect preset pin state in config.json: %v", config.Groups)
 		}
 		routeLines := strings.Split(strings.TrimSpace(files["journals/routes.jsonl"]), "\n")
 		if len(routeLines) != 3 {
@@ -150,6 +239,9 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 			t.Errorf("routing correlation or anonymization failed: %+v %+v", first, second)
 		}
 		previous = first.Outbound
+		if lines := strings.Count(files["journals/system.jsonl"], "\n"); lines != 2 {
+			t.Errorf("expected only the two ordinary System records, got %d", lines)
+		}
 		if !strings.Contains(files["journals/audit.jsonl"], "Configuration rejected") ||
 			!strings.Contains(files["journals/system.jsonl"], "timeout") ||
 			!strings.Contains(files["journals/system.jsonl"], "journal persistence paused: out of storage") ||

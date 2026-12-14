@@ -64,17 +64,17 @@ func (p Plan) nftChains() ([]nftChain, error) {
 	}
 
 	tcp := nftChain{name: "tcp_redirect", kind: "nat", hook: "prerouting", priority: -98}
-	p.nftApplication(&tcp, true, "tcp dport 53 return", "meta l4proto tcp redirect to :"+p.tcpRedirectPorts())
+	p.nftApplication(&tcp, "tcp", "tcp dport 53 return", "meta l4proto tcp redirect to :"+p.tcpRedirectPorts())
 	chains := []nftChain{dns, tcp}
 	if p.Mode == model.InterceptTProxy {
 		udp := nftChain{name: "udp_tproxy", kind: "filter", hook: "prerouting", priority: -97}
-		p.nftApplication(&udp, true, "udp dport { 53, 443 } return",
+		p.nftApplication(&udp, "udp", "udp dport { 53, 443 } return",
 			fmt.Sprintf("meta l4proto udp tproxy to 127.0.0.1:%d meta mark set meta mark | %#x accept", p.UDPPort, p.FWMark))
 		chains = append(chains, udp)
 	}
 
 	quic := nftChain{name: "quic_guard", kind: "filter", hook: "forward", priority: -5}
-	p.nftApplication(&quic, false, "", "udp dport 443 "+nftReject)
+	p.nftApplication(&quic, "", "", "udp dport 443 "+nftReject)
 	chains = append(chains, quic)
 	if p.BlockEncryptedDNS {
 		input := nftChain{name: "dns_guard_input", kind: "filter", hook: "input", priority: -5}
@@ -103,13 +103,13 @@ func (p Plan) nftChains() ([]nftChain, error) {
 // nftApplication puts exceptions before any ingress/source action. Only
 // application REDIRECT/TPROXY use the general bypass list; forwarded QUIC has
 // the same protected-prefix exceptions as the iptables plan.
-func (p Plan) nftApplication(c *nftChain, intercept bool, portReturn, action string) {
+func (p Plan) nftApplication(c *nftChain, protocol, portReturn, action string) {
 	c.neighborDependent = true
 	if p.SourceCount() == 0 {
 		return
 	}
 	c.bypassConntrack()
-	if intercept {
+	if protocol != "" {
 		// Use the kernel's local-address table instead of assuming one WAN IP.
 		c.add("fib daddr type local return")
 		for _, dst := range p.Bypass {
@@ -127,6 +127,16 @@ func (p Plan) nftApplication(c *nftChain, intercept bool, portReturn, action str
 	}
 	if portReturn != "" {
 		c.rules = append(c.rules, portReturn)
+		for _, m := range p.InterceptionBypass {
+			if m.Protocol != protocol {
+				continue
+			}
+			in := ""
+			if m.Interface != "" {
+				in = fmt.Sprintf("iifname %q ", m.Interface)
+			}
+			c.add("%sip saddr %s ip daddr %s return", in, m.Source, m.Destination)
+		}
 	}
 	for _, s := range p.SourcesIngress {
 		c.add("iifname %q ip saddr %s %s", s.Interface, s.IP, action)
@@ -162,6 +172,11 @@ func (p Plan) validateNFTRender() error {
 		return fmt.Errorf("missing nftables REDIRECT port")
 	case p.Mode == model.InterceptTProxy && (p.UDPPort == 0 || p.FWMark == 0):
 		return fmt.Errorf("missing nftables TPROXY port or mark")
+	}
+	for _, m := range p.InterceptionBypass {
+		if (m.Interface != "" && !nftLiteralInterface(m.Interface)) || !m.Source.Addr().Is4() || !m.Destination.Addr().Is4() {
+			return fmt.Errorf("invalid nftables interception bypass")
+		}
 	}
 	for _, in := range p.Interfaces {
 		if !nftLiteralInterface(in) {

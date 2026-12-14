@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,7 +164,7 @@ func TestJournalStreamPeerDisconnect(t *testing.T) {
 			}
 			for name, want := range map[string]string{
 				"Content-Type":      "text/event-stream",
-				"Cache-Control":     "no-store",
+				"Cache-Control":     "no-cache, no-store",
 				"X-Accel-Buffering": "no",
 			} {
 				if got := resp.Header.Get(name); got != want {
@@ -337,6 +338,71 @@ func TestJournalStreamMatchesHistoryOnOneLine(t *testing.T) {
 				t.Fatalf("updated row copies across lines: %q", copied)
 			}
 		})
+	}
+}
+
+func TestSystemClientConnectionErrorPageAndStream(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	const source = "2001:db8::78"
+	const native = "connection: open connection to [2001:db8::22]:22 using outbound/direct[direct]: i/o timeout"
+	const want = "Client connection error from " + source + ": " + native
+
+	for _, path := range []string{"/api/journal/system", "/api/journal/system/stream"} {
+		if rec := do(t, h, http.MethodGet, path, "", "", lan); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthorized %s: %d", path, rec.Code)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.RemoteAddr = lan
+		h.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/journal/system/stream", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer secret")
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	stream := bufio.NewReader(resp.Body)
+	if line, err := stream.ReadString('\n'); resp.StatusCode != http.StatusOK || err != nil || line != ": ok\n" {
+		t.Fatalf("stream start = status %d, %q, %v", resp.StatusCode, line, err)
+	}
+
+	system := d.journals[journal.System]
+	system.AddConnectionError(netip.MustParseAddr(source), native)
+	system.Add(journal.Entry{Source: "sing-box", Level: "ERROR", Message: native})
+	live, original := readStreamEntry(t, stream), readStreamEntry(t, stream)
+	if live.Message != want || original.Message != native {
+		t.Fatalf("system SSE = %q and %q, want private diagnostic and unchanged native row", live.Message, original.Message)
+	}
+
+	// Match a fragment spanning the browser's displayed source and error.
+	const path = "/api/journal/system?q=2001:DB8::78%3A+connection%3A&source=sing-box"
+	for _, filter := range []struct {
+		level string
+		rows  int
+	}{{"ERROR", 1}, {"WARN", 0}} {
+		w := do(t, h, http.MethodGet, path+"&level="+filter.level, "", "secret", lan)
+		var page journal.Page
+		if err := json.Unmarshal(w.Body.Bytes(), &page); w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || err != nil || len(page.Entries) != filter.rows {
+			t.Fatalf("filtered system page: %d %s (%v)", w.Code, w.Body, err)
+		}
+		if filter.rows == 1 && (page.Entries[0].ID != live.ID || page.Entries[0].Message != want || page.Entries[0].Client != "") {
+			t.Fatalf("history did not return the same message-only diagnostic: %+v", page.Entries[0])
+		}
+	}
+
+	w := do(t, h, http.MethodGet, "/api/journal/system/export", "", "secret", lan)
+	if body := w.Body.String(); w.Code != http.StatusOK || strings.Count(body, native) != 1 || strings.Contains(body, source) {
+		t.Fatalf("system export did not retain only the native row: %d %s", w.Code, body)
 	}
 }
 

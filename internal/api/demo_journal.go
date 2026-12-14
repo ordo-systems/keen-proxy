@@ -117,7 +117,7 @@ func (d *Demo) addDemoRoute(t time.Time) {
 		if rand.IntN(2) == 0 {
 			e.Host = "www." + e.Host
 		}
-		e.Outbound = demoActive(cfg, g.Target)
+		e.Outbound = demoActive(cfg, cfg.GroupTarget(&g))
 		e.RuleRaw = source + " rule_set=group-" + strconv.Itoa(gi)
 	case r < 8:
 		e.Host = []string{"ya.ru", "mail.ru", "vk.com", "gosuslugi.ru", "ozon.ru", "dzen.ru"}[rand.IntN(6)]
@@ -133,7 +133,7 @@ func (d *Demo) addDemoRoute(t time.Time) {
 		e.Outbound, e.RuleRaw = "direct", source
 		for _, g := range cfg.Groups {
 			if g.IsGeo() && g.Except && tagsOf(g) != "[]" {
-				e.Outbound = demoActive(cfg, g.Target)
+				e.Outbound = demoActive(cfg, cfg.GroupTarget(&g))
 				e.RuleRaw = source + " && !(rule_set=" + tagsOf(g) + ")"
 				break
 			}

@@ -14,6 +14,29 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 )
 
+func TestManualBackupRestoreFailureStopsAdmission(t *testing.T) {
+	d := New(Options{})
+	d.cfg = &model.Config{}
+	d.subChains = []compile.SubscriptionChain{{
+		ID: "feed", Tag: "subscription-feed", Mode: model.SubscriptionManual,
+		Selected: "primary", Members: []string{"other", "primary", "backup"},
+		ManualOrder: []string{"primary", "backup"},
+	}}
+	d.active["feed"] = "backup"
+	err := d.reselectBeforeAdmission(func(group, tag string) bool {
+		if group != "subscription-feed" || tag != "backup" {
+			t.Fatalf("unexpected selection %q/%q", group, tag)
+		}
+		return false
+	})
+	if err == nil || !strings.Contains(err.Error(), "feed") || !strings.Contains(err.Error(), "backup") {
+		t.Fatalf("missing selection failure: %v", err)
+	}
+	if got := d.active["feed"]; got != "backup" {
+		t.Fatalf("published unconfirmed selection %q", got)
+	}
+}
+
 func TestPick(t *testing.T) {
 	const down, up = time.Minute, 2 * time.Minute
 	t0 := time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)

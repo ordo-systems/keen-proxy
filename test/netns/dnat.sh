@@ -42,7 +42,7 @@ import sys
 selector = selectors.DefaultSelector()
 for addr in sys.argv[1:]:
     for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
-        for port in (443, 5201):
+        for port in (443, 5201, 5203):
             sock = socket.socket(socket.AF_INET, kind)
             sock.bind((addr, port))
             if kind == socket.SOCK_STREAM:
@@ -68,7 +68,8 @@ if [ "$backend" = native ]; then
 	ip -n dnat-wan addr add "$private_wan/32" dev lo
 	ip route add "$private_wan/32" via 198.51.100.2
 fi
-ip netns exec dnat-wan python3 "$work/echo.py" 198.51.100.2 ${private_wan:+"$private_wan"} >"$work/wan.log" &
+ip -n dnat-wan addr add 198.51.100.4/24 dev eth0
+ip netns exec dnat-wan python3 "$work/echo.py" 198.51.100.2 198.51.100.4 ${private_wan:+"$private_wan"} >"$work/wan.log" &
 wan=$!
 trap 'kill ${daemon:+"$daemon"} ${router_echo:+"$router_echo"} ${dns_server:+"$dns_server"} "$server" "$wan" 2>/dev/null || true; wait' EXIT
 
@@ -96,6 +97,22 @@ PY
 # 443 is occupied by the WAN echo server, so originate the reply-direction
 # probe from a second address without a listener on that port.
 ip -n dnat-wan addr add 198.51.100.3/24 dev eth0
+ip -n dnat-client addr add 192.168.77.12/24 dev eth0
+# The router SNATs only port 5203 to a secondary WAN address. A proxied
+# connection would use the primary address, while a missed SNAT leaves the LAN IP.
+ip addr add 198.51.100.5/24 dev dnat-wan
+assert_native_bypass() {
+	probe dnat-client tcp 198.51.100.2 5201 192.168.77.12:0 '192.168.77.12'
+	probe dnat-client udp 198.51.100.2 5201 192.168.77.12:0 'nat 192.168.77.12'
+	probe dnat-client tcp 198.51.100.2 5203 192.168.77.12:0 '198.51.100.5'
+	probe dnat-client udp 198.51.100.2 5203 192.168.77.12:0 'nat 198.51.100.5'
+	echo "ok   $backend/${mode:-tproxy}: native bypass preserves outbound TCP and UDP SNAT"
+	probe dnat-client udp 198.51.100.2 443 192.168.77.12:0 'no reply'
+	probe dnat-client tcp 198.51.100.4 5201 192.168.77.12:0 '198.51.100.1'
+	if [ "${mode:-tproxy}" = tproxy ]; then
+		probe dnat-client udp 198.51.100.4 5201 192.168.77.12:0 'nat 198.51.100.1'
+	fi
+}
 if [ "$backend" = native ]; then
 	. /work/test/netns/nftables.sh
 	exit
@@ -103,6 +120,9 @@ fi
 
 ipt=/usr/sbin/iptables-$backend
 restore=/usr/sbin/iptables-$backend-restore
+for proto in tcp udp; do
+	"$ipt" -t nat -A POSTROUTING -o dnat-wan -s 192.168.77.12 -d 198.51.100.2 -p "$proto" --dport 5203 -j SNAT --to-source 198.51.100.5
+done
 for port in 443 5201; do
 	for proto in tcp udp; do
 		"$ipt" -t nat -A PREROUTING -d 198.51.100.1 -p "$proto" --dport "$port" -j DNAT --to-destination 192.168.77.20
@@ -114,6 +134,8 @@ for mode in tproxy redirect; do
 	cat >"$work/config.yaml" <<YAML
 lan: {interface: br-dnat}
 intercept: {mode: $mode}
+interception_bypass:
+  - {name: Native, enabled: true, interface: br-dnat, sources: [192.168.77.12], destinations: [198.51.100.2], protocols: [tcp, udp]}
 networks:
   - {name: LAN, cidr: 192.168.77.0/24, mode: split}
 YAML
@@ -129,6 +151,8 @@ YAML
 		kill -0 "$daemon" && [ "$attempt" -lt 50 ] || fail "startup: $mode"
 		sleep 0.1
 	done
+	assert_native_bypass
+	probe dnat-client tcp 198.51.100.2 5201 :0 '198.51.100.1'
 	probe dnat-client tcp 198.51.100.1 5201 :0 '192.168.77.1'
 	probe dnat-client udp 198.51.100.1 5201 :0 'nat 192.168.77.1'
 	# Source port 443 exercises the post-NAT QUIC exception on the reply too.

@@ -20,7 +20,9 @@ type diskSnapshot struct {
 func (j *Journal) snapshot() ([]Entry, []diskSnapshot, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	ring := slices.Clone(j.ring)
+	ring := slices.DeleteFunc(slices.Clone(j.ring), func(e Entry) bool {
+		return e.connectionSource.IsValid()
+	})
 	if j.opt.File == "" {
 		return ring, nil, nil
 	}
@@ -55,10 +57,11 @@ func closeSnapshots(files []diskSnapshot) {
 	}
 }
 
-// Visit reads retained history without holding the journal lock during
-// callbacks. Records are emitted in ID order unless a recovered backup
-// overlaps with the active file. A memory copy of a disk record supplies its
-// newer count; unrelated live and disk records with the same ID are both emitted.
+// Visit reads exportable history without holding the journal lock during
+// callbacks. Panel-only diagnostics are omitted. Records are emitted in ID
+// order unless a recovered backup overlaps with the active file. A memory copy
+// of a disk record supplies its newer count; unrelated live and disk records
+// with the same ID are both emitted.
 func (j *Journal) Visit(emit func(Entry) error) error {
 	ring, files, err := j.snapshot()
 	if err != nil {

@@ -45,6 +45,9 @@ type inboundState struct {
 	local       *localDeliveryTracker
 	router      adapter.Router // immutable once published as an active generation
 	sourceFence *sourceFence
+
+	onConnectionError  func(netip.Addr, string)
+	connectionLogLevel log.Level
 }
 
 func newInboundState(held bool) *inboundState {
@@ -216,7 +219,7 @@ func (g *gatedRedirect) NewConnection(ctx context.Context, conn net.Conn, metada
 	metadata.Destination = M.SocksaddrFromNetIP(destination)
 	metadata.OriginDestination = metadata.Destination
 	g.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
-	g.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+	g.router.RouteConnectionEx(ctx, conn, metadata, g.state.connectionClose(ctx, metadata.Source.Addr, onClose))
 }
 
 // REDIRECT can send a flow destined for any local range port to a different
@@ -342,7 +345,7 @@ func (t *gatedTProxy) NewConnection(ctx context.Context, conn net.Conn, metadata
 		return
 	}
 	t.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
-	t.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+	t.router.RouteConnectionEx(ctx, conn, metadata, t.state.connectionClose(ctx, metadata.Source.Addr, onClose))
 }
 
 func (t *gatedTProxy) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
@@ -367,7 +370,7 @@ func (t *gatedTProxy) NewPacketConnectionEx(ctx context.Context, conn N.PacketCo
 	metadata.Source = source
 	metadata.Destination = destination
 	metadata.OriginDestination = t.listener.udpAddr
-	t.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
+	t.router.RoutePacketConnectionEx(ctx, conn, metadata, t.state.connectionClose(ctx, source.Addr, onClose))
 }
 
 func (t *gatedTProxy) newPacket(socket *listener.Listener, packet, oob []byte, source M.Socksaddr) {

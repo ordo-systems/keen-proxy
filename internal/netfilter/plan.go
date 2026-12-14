@@ -47,6 +47,8 @@ type Plan struct {
 	ExcludedIngress []IngressSource
 	// Bypass lists IPv4 destinations excluded from TCP REDIRECT and UDP TPROXY.
 	Bypass []netip.Prefix
+	// InterceptionBypass never applies to DNS, QUIC or forwarding guards.
+	InterceptionBypass []model.BypassMatch
 	// ProtectedPrefixes also bypass QUIC rejection so the router's own
 	// forwarding policy governs these destinations.
 	ProtectedPrefixes []netip.Prefix
@@ -107,6 +109,7 @@ func (p Plan) InterfaceRuleCount() int {
 		chains++ // UDP
 	}
 	n += (interfaces*len(p.Sources) + len(p.SourcesIngress)) * chains
+	n += model.ScopedBypassCount(p.InterceptionBypass, p.Mode)
 	return n + len(p.ExcludedIngress)*chains
 }
 
@@ -177,6 +180,18 @@ func (p Plan) Render() string {
 			w("-A %s -i %s -s %s -j RETURN", chain, e.Interface, host(e.IP))
 		}
 	}
+	writeBypass := func(chain, protocol string) {
+		for _, m := range p.InterceptionBypass {
+			if m.Protocol != protocol {
+				continue
+			}
+			in := ""
+			if m.Interface != "" {
+				in = " -i " + m.Interface
+			}
+			w("-A %s%s -s %s -d %s -j RETURN", chain, in, m.Source, m.Destination)
+		}
+	}
 	forEachSource := func(write func(iface, cidr string)) {
 		for _, s := range p.SourcesIngress {
 			write(s.Interface, host(s.IP))
@@ -214,6 +229,7 @@ func (p Plan) Render() string {
 		// Port 53 belongs to the DNS chain even if TCP's PREROUTING jump comes first.
 		w("-A %s -p tcp -m tcp --dport 53 -j RETURN", ChainTCP)
 		ports := p.tcpRedirectPorts()
+		writeBypass(ChainTCP, "tcp")
 		forEachSource(func(in, source string) {
 			w("-A %s -i %s -s %s -p tcp -j REDIRECT --to-ports %s", ChainTCP, in, source, ports)
 		})
@@ -231,6 +247,7 @@ func (p Plan) Render() string {
 			writeSourceReturns(ChainUDP)
 			// A reply to a port forward must reach native reverse NAT.
 			w("-A %s -p udp -m conntrack --ctstate DNAT --ctdir REPLY -j RETURN", ChainUDP)
+			writeBypass(ChainUDP, "udp")
 			forEachSource(func(in, source string) {
 				w("-A %s -i %s -s %s -p udp -j TPROXY --on-port %d --on-ip 127.0.0.1 --tproxy-mark %s",
 					ChainUDP, in, source, p.UDPPort, mark)

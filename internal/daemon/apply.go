@@ -213,7 +213,23 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
 	}
 	routing, _ := d.runtimeNDMSCandidateLocked(cfg)
+	// Candidate selectors may switch and prune members before the firewall
+	// commits. Keep the previous selection and probe history for rollback.
+	active, healthBefore := d.active, d.health
+	if prev != nil && (len(prev.Subscriptions) > 0 || len(cfg.Subscriptions) > 0) {
+		d.active = maps.Clone(active)
+		d.health = maps.Clone(healthBefore)
+		for _, sub := range cfg.Subscriptions {
+			if len(sub.ManualBackups) == 0 {
+				continue
+			}
+			if old := prev.SubscriptionByID(sub.ID); old == nil || old.Selected != sub.Selected {
+				delete(d.active, sub.ID)
+			}
+		}
+	}
 	if err := d.applyProtectedLocked(ctx, cfg, topology, routing, true); err != nil {
+		d.active, d.health = active, healthBefore
 		// Rollback must compile from the previous snapshot, not from draft ingress
 		// or a second ARP scan.
 		d.neighbors = neighbors
@@ -525,7 +541,9 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.log.Info("sing-box core restarted with new configuration")
 	} else if !restarted {
 		// A manual pick may change even when the compiled bytes do not.
-		d.reselectLocked()
+		if err := d.reselectLocked(); err != nil {
+			return atConfigStage(err, engineApplyStage)
+		}
 		d.publishRouteMetadataLocked()
 	}
 	d.dependenciesPending = false

@@ -67,6 +67,8 @@ type Config struct {
 	Groups        []Group        `yaml:"groups" json:"groups"`
 	Networks      []Network      `yaml:"networks" json:"networks"`
 	Clients       []Client       `yaml:"clients" json:"clients"`
+	// InterceptionBypass is independent of the client and network policies.
+	InterceptionBypass []InterceptionBypass `yaml:"interception_bypass,omitempty" json:"interception_bypass,omitempty"`
 	// NDMSPolicy is the legacy single policy, which uses all rule groups.
 	NDMSPolicy string `yaml:"ndms_policy,omitempty" json:"ndms_policy,omitempty"`
 	// NDMSProfiles opts into routing by router policy, including profiles with no assigned groups.
@@ -235,15 +237,16 @@ const MaxFirewallRules = 16_384
 
 // boundMultiLANRules caps interface-scoped rules before compilation, including
 // client policies whose ARP addresses may appear after Apply.
-func (c *Config) boundMultiLANRules(add func(string, ...any)) {
+func (c *Config) boundMultiLANRules(matches []BypassMatch, add func(string, ...any)) {
 	if len(c.LAN.AdditionalInterfaces) == 0 {
 		return
 	}
 	// Two DNS redirects, up to four guard rules, and at most three rules per
 	// bypass address or participating source (TCP, UDP and QUIC).
 	perInterface := 6 + 3*(len(c.DNS.BypassSources)+len(c.Networks)+len(c.Clients))
-	if len(c.LAN.AdditionalInterfaces)+1 > MaxFirewallRules/perInterface {
-		add("lan.additional_interfaces: exceeds the multi-interface firewall rule budget; reduce interfaces, source policies or DNS bypass addresses")
+	remaining := MaxFirewallRules - ScopedBypassCount(matches, c.Intercept.Mode)
+	if len(c.LAN.AdditionalInterfaces)+1 > remaining/perInterface {
+		add("lan.additional_interfaces: exceeds the multi-interface firewall rule budget; reduce interfaces, source policies or bypass rules")
 	}
 }
 
@@ -467,11 +470,13 @@ func (c *Config) NDMSProfileParticipates(p NDMSProfile) bool {
 // selectors, to one target. Countries come from country databases and
 // Categories from category databases; Except negates their union.
 type Group struct {
-	Disabled bool     `yaml:"disabled,omitempty" json:"disabled,omitempty"`
-	Preset   *Preset  `yaml:"preset,omitempty" json:"preset,omitempty"`
-	Name     string   `yaml:"name" json:"name"`
-	Target   string   `yaml:"target" json:"target"` // connection ID, direct, or block
-	Entries  []string `yaml:"entries,omitempty" json:"entries"`
+	Disabled bool    `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	Preset   *Preset `yaml:"preset,omitempty" json:"preset,omitempty"`
+	Name     string  `yaml:"name" json:"name"`
+	Target   string  `yaml:"target" json:"target"` // connection or subscription ID, direct, or block
+	// SubscriptionMember pins this preset to an exact member of Target across refreshes.
+	SubscriptionMember string   `yaml:"subscription_member,omitempty" json:"subscription_member,omitempty"`
+	Entries            []string `yaml:"entries,omitempty" json:"entries"`
 	// FakeIP opts active plain domains into exact DNS question name synthesis.
 	FakeIP     bool     `yaml:"fake_ip,omitempty" json:"fake_ip,omitempty"`
 	UDPPorts   []string `yaml:"udp_ports,omitempty" json:"udp_ports,omitempty"`   // Exclusive destination-port selector.
@@ -664,7 +669,6 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	c.validateLocalPresets(add)
 	c.validateNativeRuleSets(add)
 	c.LAN.validate(add)
-	c.boundMultiLANRules(add)
 	c.validateOpenWrtScope(add)
 	switch backend := c.Firewall.EffectiveBackend(); backend {
 	case FirewallBackendIPTables:
@@ -692,6 +696,11 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 		add("intercept.route_table: %d outside range 1–252", c.Intercept.RouteTable)
 	}
 	fakeIP := len(c.fakeIPNames(add)) != 0
+	matches, err := c.BypassMatches(fakeIP)
+	if err != nil {
+		add("interception_bypass: %v", err)
+	}
+	c.boundMultiLANRules(matches, add)
 	if fakeIP && c.Firewall.Backend == FirewallBackendNFTables {
 		add("fake_ip: cannot be combined with firewall.backend nftables")
 	}
@@ -828,6 +837,9 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	for i, g := range c.Groups {
 		where := fmt.Sprintf("groups[%d] %q", i, g.Name)
 		target(where, g.Target, false)
+		if g.SubscriptionMember != "" && (g.Preset == nil || !c.subscriptionTarget(g.Target)) {
+			add("%s: subscription_member requires a preset with a subscription target", where)
+		}
 		for j, id := range g.NDMSProfiles {
 			if !profiles[id] {
 				add("%s ndms_profiles[%d]: unknown policy ID", where, j)

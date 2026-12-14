@@ -65,6 +65,9 @@ type Entry struct {
 	Source  string `json:"source,omitempty"` // keenproxy or sing-box.
 	Message string `json:"message,omitempty"`
 	Count   int    `json:"count,omitempty"` // Consecutive repetition count when greater than one.
+
+	// connectionSource marks a live-only System diagnostic, not export history.
+	connectionSource netip.Addr
 }
 
 // Fields lists the supported exact-match journal filter fields.
@@ -152,16 +155,20 @@ type Journal struct {
 	generation string
 	system     *Journal // Memory-only sink for persistence warnings.
 
-	mu        sync.Mutex
-	ring      []Entry // Ascending ID order.
-	ringBytes int64   // Retained byte total across ring entries.
-	next      uint64
-	file      *os.File
-	size      int64
-	subs      map[*subscriber]struct{}
-	retryAt   time.Time // Nonzero while persistence is degraded.
-	diskID    uint64    // Highest known persisted ID, including any retained backup.
-	rescan    bool      // Reconcile restored history before appending.
+	mu             sync.Mutex
+	ring           []Entry // Ascending ID order.
+	ringBytes      int64   // Retained byte total across ring entries.
+	panelCount     int     // Retained panel-only rows anywhere in the ring.
+	panelBytes     int64
+	panelTail      int    // Retained panel-only suffix, skipped by ordinary deduplication.
+	lastOrdinaryID uint64 // Includes discarded ordinary rows so they still interrupt dedup.
+	next           uint64
+	file           *os.File
+	size           int64
+	subs           map[*subscriber]struct{}
+	retryAt        time.Time // Nonzero while persistence is degraded.
+	diskID         uint64    // Highest known persisted ID, including any retained backup.
+	rescan         bool      // Reconcile restored history before appending.
 }
 
 // New creates a journal and restores persisted history when a file is configured.
@@ -225,14 +232,21 @@ func (j *Journal) scanHistory(restore bool) (backupErr, activeErr error) {
 	backupErr = scan(j.opt.File+".1", false)
 	activeErr = scan(j.opt.File, true)
 	j.next = max(j.next, j.diskID+1)
+	if restore {
+		j.lastOrdinaryID = j.next - 1
+	}
 	return backupErr, activeErr
 }
 
-func (j *Journal) pushLocked(e Entry) {
+func (j *Journal) pushLocked(e Entry) bool {
 	cost := entryBytes(&e)
 	if cost > j.opt.MemoryBytes {
-		return
+		return false
 	}
+	if e.connectionSource.IsValid() {
+		return j.pushPanelLocked(e, cost)
+	}
+	j.reclaimPanelLocked(cost)
 	drop := 0
 	if len(j.ring) >= j.opt.Memory {
 		// Compact rather than wrap so returned slices stay ordered. Copying a few
@@ -255,6 +269,66 @@ func (j *Journal) pushLocked(e Entry) {
 	}
 	j.ring = append(j.ring, e)
 	j.ringBytes += cost
+	j.panelTail = 0
+	return true
+}
+
+// pushPanelLocked reclaims only older panel diagnostics so optional traffic
+// cannot evict native rows or lose their updated counts for export.
+func (j *Journal) pushPanelLocked(e Entry, cost int64) bool {
+	if len(j.ring)-j.panelCount >= j.opt.Memory || j.ringBytes-j.panelBytes+cost > j.opt.MemoryBytes {
+		return false
+	}
+	j.reclaimPanelLocked(cost)
+	j.ring = append(j.ring, e)
+	j.ringBytes += cost
+	j.panelCount++
+	j.panelBytes += cost
+	j.panelTail++
+	return true
+}
+
+// reclaimPanelLocked batches eviction of older optional rows before ordinary
+// eviction. Make headroom only in the budgets that triggered compaction.
+func (j *Journal) reclaimPanelLocked(cost int64) {
+	if j.panelCount == 0 || (len(j.ring) < j.opt.Memory && j.ringBytes+cost <= j.opt.MemoryBytes) {
+		return
+	}
+	rows, bytes := j.opt.Memory, j.opt.MemoryBytes
+	if len(j.ring) >= rows {
+		rows -= rows / 4
+	}
+	if j.ringBytes+cost > bytes {
+		bytes -= bytes / 4
+	}
+	tailStart := len(j.ring) - j.panelTail
+	read, kept := 0, 0
+	if j.panelCount == j.panelTail {
+		read, kept = tailStart, tailStart
+	}
+	remaining := len(j.ring)
+	for j.panelCount > 0 && (remaining >= rows || j.ringBytes+cost > bytes) {
+		row := &j.ring[read]
+		if row.connectionSource.IsValid() {
+			size := entryBytes(row)
+			j.panelCount--
+			j.panelBytes -= size
+			j.ringBytes -= size
+			remaining--
+			if read >= tailStart {
+				j.panelTail--
+			}
+		} else {
+			if kept != read {
+				j.ring[kept] = *row
+			}
+			kept++
+		}
+		read++
+	}
+	kept += copy(j.ring[kept:], j.ring[read:])
+	clear(j.ring[kept:])
+	j.ring = j.ring[:kept]
 }
 
 func entryBytes(e *Entry) int64 {
@@ -342,10 +416,25 @@ func (j *Journal) Add(e Entry) Entry {
 	return e
 }
 
+// AddConnectionError records a panel-only companion to the native sing-box error.
+func (j *Journal) AddConnectionError(source netip.Addr, message string) {
+	if !source.IsValid() || message == "" {
+		return
+	}
+	e := Entry{Level: "ERROR", Source: "sing-box", Message: message, connectionSource: source.Unmap().WithZone("")}
+	j.Add(e)
+}
+
 func (j *Journal) addLocked(e Entry) (Entry, error) {
-	if j.opt.Dedup && len(j.ring) > 0 {
-		last := &j.ring[len(j.ring)-1]
-		if last.ID+1 == j.next && last.Level == e.Level && last.Source == e.Source && last.Message == e.Message && e.Time.Sub(last.Time) < dedupWindow {
+	skip, previous := 0, j.next-1
+	if !e.connectionSource.IsValid() {
+		skip, previous = j.panelTail, j.lastOrdinaryID
+	}
+	if j.opt.Dedup && len(j.ring) > skip {
+		last := &j.ring[len(j.ring)-1-skip]
+		if last.ID == previous && last.connectionSource == e.connectionSource &&
+			last.Level == e.Level && last.Source == e.Source && last.Message == e.Message &&
+			e.Time.Sub(last.Time) < dedupWindow {
 			last.Count = max(last.Count, 1) + 1
 			last.Time = e.Time
 			err := j.writeLocked(last)
@@ -354,16 +443,26 @@ func (j *Journal) addLocked(e Entry) (Entry, error) {
 		}
 	}
 	e.ID, e.storage = 0, pending
+	if e.connectionSource.IsValid() {
+		e.storage = memoryOnly
+	}
 	err := j.writeLocked(&e)
 	e = j.recordLocked(e)
-	j.publishLocked(e)
+	if e.ID != 0 {
+		j.publishLocked(e)
+	}
 	return e, err
 }
 
 func (j *Journal) recordLocked(e Entry) Entry {
 	e.ID = j.next
+	if !j.pushLocked(e) && e.connectionSource.IsValid() {
+		return Entry{}
+	}
+	if !e.connectionSource.IsValid() {
+		j.lastOrdinaryID = e.ID
+	}
 	j.next++
-	j.pushLocked(e)
 	return e
 }
 
@@ -683,7 +782,7 @@ func (q Query) match(e *Entry) bool {
 	return q.Text == "" || strings.Contains(e.text(), strings.ToLower(q.Text)) ||
 		// The panel shows the single-line Message, so its displayed or original
 		// fragment both match; other fields are shown and searched as stored.
-		strings.Contains(strings.ToLower(singleLine(e.Message)), strings.ToLower(singleLine(q.Text)))
+		strings.Contains(strings.ToLower(e.panelMessage()), strings.ToLower(singleLine(q.Text)))
 }
 
 // Page contains newest-first matches, pagination state, and all-history filter facets.
@@ -754,8 +853,17 @@ func (j *Journal) Export(w io.Writer, kind Kind, since time.Time, mask func(stri
 // live stream. The ring keeps the original text so export redaction matches
 // secrets exactly.
 func shown(e Entry) Entry {
-	e.Message = singleLine(e.Message)
+	e.Message = e.panelMessage()
+	e.connectionSource = netip.Addr{}
 	return e
+}
+
+func (e *Entry) panelMessage() string {
+	msg := singleLine(e.Message)
+	if e.connectionSource.IsValid() {
+		return "Client connection error from " + e.connectionSource.String() + ": " + msg
+	}
+	return msg
 }
 
 // singleLine replaces control characters and Unicode line separators so one

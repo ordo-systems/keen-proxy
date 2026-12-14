@@ -5,6 +5,7 @@ import YAMLSettings from '../components/YAMLSettings.vue'
 import UpdateSettings from '../components/UpdateSettings.vue'
 import SystemSettings from '../components/SystemSettings.vue'
 import OpenWrtScopeSettings from '../components/OpenWrtScopeSettings.vue'
+import InterceptionBypassSettings from '../components/InterceptionBypassSettings.vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { NButton, NCard, NForm, NFormItem, NInput, NInputNumber, NRadioGroup, NRadio, NDynamicInput, NAlert, NSelect, useMessage } from 'naive-ui'
@@ -251,6 +252,7 @@ const themeOptions = computed(() => [
               <NFormItem :label="t('settings.wan')"><NInput v-model:value="cfg.lan.wan" class="mono" placeholder="eth3" /></NFormItem>
             </NForm>
           </NCard>
+          <InterceptionBypassSettings :config="cfg" />
           <NAlert v-if="scopeCapability === 'failed'" id="openwrt-scope-probe" type="warning" role="status">
             {{ t('openwrtScope.capabilityFailed') }}
             <div class="row"><NButton size="small" @click="retryScopeDiscovery">{{ t('openwrtScope.retryCapability') }}</NButton></div>

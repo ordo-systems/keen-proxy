@@ -24,7 +24,8 @@ const bundleReadme = `KeenProxy diagnostic archive, format 1
 
 config.json describes the applied configuration. It cannot be restored.
 status.json summarizes runtime health at export time.
-journals/ contains all readable retained routing, audit and system records.
+journals/ contains all readable retained routing, audit and system records
+except panel-only diagnostics.
 
 Aliases are consistent only within this archive. Credentials, raw profiles
 and free-form log messages are excluded. Known event categories replace

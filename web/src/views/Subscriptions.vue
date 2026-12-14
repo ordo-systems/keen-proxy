@@ -11,6 +11,7 @@ import { store } from '../store'
 import { protocolOf, serverOf } from '../conn'
 import { bytes, ago } from '../format'
 import { healthState } from '../health'
+import { addBackup, moveBackup, removeBackup, selectMember, setMode as updateMode } from '../subscriptionOrder'
 import type { Connection, Subscription, SubscriptionMode, SubscriptionPreview } from '../types'
 
 const { t } = useI18n()
@@ -24,7 +25,7 @@ const busy = ref<Record<string, boolean>>({})
 const showForm = ref(false)
 const isNew = ref(false)
 let editRevision: string | undefined
-const form = ref({ id: '', name: '', url: '', send_hwid: false, mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, auto_update: true, minutes: 10 })
+const form = ref({ id: '', name: '', url: '', send_hwid: false, mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, manual_backups: undefined as string[] | undefined, auto_update: true, minutes: 10 })
 const preview = ref<SubscriptionPreview | null>(null)
 const previewBusy = ref(false)
 const previewError = ref('')
@@ -42,7 +43,7 @@ function validURL(raw: string): boolean {
 }
 function openAdd() {
   isNew.value = true
-  form.value = { id: newId(), name: '', url: '', send_hwid: false, mode: 'auto', selected: undefined, auto_update: true, minutes: 10 }
+  form.value = { id: newId(), name: '', url: '', send_hwid: false, mode: 'auto', selected: undefined, manual_backups: undefined, auto_update: true, minutes: 10 }
   preview.value = null
   previewError.value = ''
   showForm.value = true
@@ -50,7 +51,7 @@ function openAdd() {
 function openEdit(s: Subscription) {
   isNew.value = false
   editRevision = cfg.value.revision
-  form.value = { id: s.id, name: s.name, url: s.url, send_hwid: s.send_hwid ?? false, mode: s.mode, selected: s.selected, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
+  form.value = { id: s.id, name: s.name, url: s.url, send_hwid: s.send_hwid ?? false, mode: s.mode, selected: s.selected, manual_backups: s.manual_backups, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
   preview.value = null
   previewError.value = ''
   showForm.value = true
@@ -59,16 +60,8 @@ function openEdit(s: Subscription) {
 // enabled server, switching to auto clears the selection, so Apply is never
 // rejected for a mode change alone.
 function setFormMode(mode: SubscriptionMode) {
-  form.value.mode = mode
   const s = subs.value.find((x) => x.id === form.value.id)
-  const list = s ? members(s) : []
-  if (mode === 'manual') {
-    if (!form.value.selected || !list.some((c) => c.id === form.value.selected && !c.disabled)) {
-      form.value.selected = list.find((c) => !c.disabled)?.id
-    }
-  } else {
-    form.value.selected = undefined
-  }
+  updateMode(form.value, mode, s ? members(s) : [])
 }
 function setSendHWID(checked: boolean) {
   form.value.send_hwid = checked
@@ -114,6 +107,7 @@ function saveForm() {
     name, url: f.url.trim(), mode: f.mode,
     send_hwid: f.send_hwid || undefined,
     selected: f.mode === 'manual' ? f.selected : undefined,
+    manual_backups: f.mode === 'manual' && f.selected && existing?.url === f.url.trim() ? f.manual_backups : undefined,
     selection_required: f.mode === 'manual' && !f.selected && existing
       ? (existing.selection_required || members(existing).length > 0 || undefined)
       : undefined,
@@ -131,6 +125,13 @@ function saveForm() {
 
 function members(s: Subscription): Connection[] {
   return (cfg.value.connections ?? []).filter((c) => c.subscription === s.id)
+}
+// Display priority without reordering the provider's connections in the draft.
+function serverRows(s: Subscription) {
+  const ranks = new Map(s.manual_backups?.map((id, i) => [id, i + 1]))
+  const rows = members(s).map(c => ({ c, rank: c.id === s.selected ? 0 : ranks.get(c.id) }))
+  if (s.mode === 'manual') rows.sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity))
+  return rows
 }
 function info(s: Subscription) {
   return status.value?.subscriptions?.[s.id]
@@ -160,21 +161,7 @@ function remove(s: Subscription) {
   })
 }
 function setMode(s: Subscription, mode: SubscriptionMode) {
-  if (s.mode === mode) return
-  s.mode = mode
-  if (mode === 'manual') {
-    if (!s.selected || !members(s).some((c) => c.id === s.selected && !c.disabled)) {
-      s.selected = members(s).find((c) => !c.disabled)?.id
-    }
-    if (!s.selected && members(s).length > 0) s.selection_required = true
-  } else {
-    delete s.selected
-    delete s.selection_required
-  }
-}
-function selectMember(s: Subscription, id: string) {
-  s.selected = id
-  delete s.selection_required
+  updateMode(s, mode, members(s))
 }
 async function refresh(s: Subscription) {
   busy.value[s.id] = true
@@ -309,13 +296,13 @@ function userinfoText(s: Subscription): string {
         <NRadioButton value="auto">{{ t('subs.auto') }}</NRadioButton>
         <NRadioButton value="manual">{{ t('subs.manual') }}</NRadioButton>
       </NRadioGroup>
-      <NTag v-if="manualBlocked(s)" size="small" type="warning">{{ t('subs.manualBlocked') }}</NTag>
       <NCheckbox :checked="s.auto_update" @update:checked="(v: boolean) => (s.auto_update = v)">{{ t('subs.autoUpdate') }}</NCheckbox>
       <span v-if="info(s) && checkedText(info(s)!.last_check)" class="muted">{{ t('subs.lastCheck', { time: checkedText(info(s)!.last_check) }) }}</span>
       <span v-if="info(s)?.next_check && clockText(info(s)!.next_check)" class="muted">{{ t('subs.nextCheck', { time: clockText(info(s)!.next_check) }) }}</span>
       <span v-if="userinfoText(s)" class="muted">{{ userinfoText(s) }}</span>
     </div>
 
+    <NAlert v-if="manualBlocked(s)" type="warning">{{ t('subs.manualBlocked') }}</NAlert>
     <NAlert v-if="info(s)?.error" type="error" style="margin-top: 8px">{{ info(s)!.error }}</NAlert>
     <NAlert v-if="info(s)?.pending" type="warning" style="margin-top: 8px">
       <div class="pending">
@@ -326,13 +313,15 @@ function userinfoText(s: Subscription): string {
 
     <div class="servers">
       <div class="servers-head">{{ t('subs.servers') }}</div>
+      <p v-if="s.mode === 'manual' && members(s).length" class="muted">{{ t('subs.orderHint') }}</p>
       <p v-if="!members(s).length" class="muted">{{ t('subs.noServers') }}</p>
       <div v-else class="table-wrap">
         <table>
           <thead>
             <tr>
-              <th></th>
+              <th>{{ s.mode === 'manual' ? t('subs.primary') : '' }}</th>
               <th>{{ t('subs.name') }}</th>
+              <th v-if="s.mode === 'manual'">{{ t('subs.backups') }}</th>
               <th>{{ t('journal.protocol') }}</th>
               <th>{{ t('conn.server') }}</th>
               <th>{{ t('subs.ping') }}</th>
@@ -340,19 +329,29 @@ function userinfoText(s: Subscription): string {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="c in members(s)" :key="c.id" :class="{ off: c.disabled }">
+            <tr v-for="{ c, rank } in serverRows(s)" :key="c.id" :class="{ off: c.disabled }">
               <td>
                 <input
                   v-if="s.mode === 'manual'"
                   type="radio"
                   :name="'sub-' + s.id"
+                  :aria-label="`${t('subs.primary')}: ${c.name || c.id}`"
                   :checked="s.selected === c.id"
                   :disabled="c.disabled"
                   @change="selectMember(s, c.id)"
                 />
-                <NTag v-else-if="info(s)?.active === c.id" size="small" type="success">{{ t('subs.active') }}</NTag>
+                <NTag v-if="info(s)?.active === c.id" size="small" type="success">{{ t('subs.active') }}</NTag>
               </td>
               <td>{{ c.name || c.id }}</td>
+              <td v-if="s.mode === 'manual'">
+                <div v-if="rank" class="actions">
+                  <span>{{ rank }}</span>
+                  <NButton size="small" :disabled="rank === 1" :aria-label="`${t('subs.earlier')}: ${c.name || c.id}`" @click="moveBackup(s, rank, -1)">↑</NButton>
+                  <NButton size="small" :disabled="rank === s.manual_backups?.length" :aria-label="`${t('subs.later')}: ${c.name || c.id}`" @click="moveBackup(s, rank, 1)">↓</NButton>
+                  <NButton size="small" :aria-label="`${t('subs.removeBackup')}: ${c.name || c.id}`" @click="removeBackup(s, c.id)">×</NButton>
+                </div>
+                <NButton v-else-if="rank === undefined" size="small" :disabled="!s.selected || c.disabled" @click="addBackup(s, c.id)">{{ t('subs.addBackup') }}</NButton>
+              </td>
               <td>{{ protocolOf(c) }}</td>
               <td class="mono">{{ serverOf(c).host }}<span v-if="serverOf(c).port" class="muted">:{{ serverOf(c).port }}</span></td>
               <td>

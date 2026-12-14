@@ -293,6 +293,9 @@ func New(opt Options) *Daemon {
 	d.stats.OnRoute = d.onRoute
 	d.eng.Tracker = d.stats
 	d.eng.LogOutput = opt.SingBoxLog
+	if system := d.journals[journal.System]; system != nil {
+		d.eng.OnConnectionError = system.AddConnectionError
+	}
 	d.eng.FakeIPRuntime = engine.FakeIPRuntime{Path: fakeIPDatabasePath(opt), Resolve: d.resolveFakeIP}
 	return d
 }

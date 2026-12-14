@@ -351,9 +351,9 @@ In [issue #39](https://github.com/ordo-systems/keen-proxy/issues/39), the target
 | `README.txt` | Archive format and a summary of the privacy rules |
 | `config.json` | A sanitized summary of applied settings, including routing, connections, and DNS policies. A preset pinned to a subscription server has `pinned: true`. `pin_blocked` is true only when the rule is enabled and the server is missing from that feed or the server or feed is disabled. This flag does not measure connectivity. The member ID is omitted. |
 | `status.json` | Runtime state at export time, including build identity, interception, connection health, and active fallbacks |
-| `journals/routes.jsonl`, `journals/audit.jsonl`, `journals/system.jsonl` | All readable records still retained by KeenProxy, with one event per line |
+| `journals/routes.jsonl`, `journals/audit.jsonl`, `journals/system.jsonl` | All readable records still retained by KeenProxy except panel-only client diagnostics, with one event per line |
 
-The ZIP includes records still in memory and on disk, regardless of the filters, grouping, or time range selected in **Logs**. Older records may have rotated out. Draft changes are outside the archive.
+The ZIP draws from both memory and disk, regardless of the filters, grouping, or time range selected in **Logs**. Older records may have rotated out. Draft changes are outside the archive.
 
 In `config.json`, `interception_bypass` contains the count (`rule_count`) and ordered list (`rules`) of applied [native routing exceptions](user-guide.md#interception-bypass), including disabled rules. Each entry contains an `enabled` flag, the selected `protocols` (`tcp`, `udp`, or both), and an `interface` with the same alias used in the archive's LAN settings. An empty `interface` means all configured LAN interfaces. Rule names, source and destination addresses, and raw interface names are not exported.
 

@@ -605,11 +605,12 @@ func failover(c *model.Config) ([]FailoverChain, map[string]string) {
 // the first member; the daemon applies manual selection at runtime so changing
 // it never restarts the engine.
 type SubscriptionChain struct {
-	ID       string   // subscription ID referenced by groups and clients
-	Tag      string   // selector tag
-	Mode     string   // auto (best latency) or manual
-	Selected string   // manual member selection
-	Members  []string // enabled member IDs; block when the subscription has no exit
+	ID          string   // subscription ID referenced by groups and clients
+	Tag         string   // selector tag
+	Mode        string   // auto (best latency) or manual
+	Selected    string   // manual member selection
+	ManualOrder []string // primary and enabled backups, independent of engine order
+	Members     []string // enabled member IDs; block when the subscription has no exit
 }
 
 // DefaultMember is the member a subscription starts with before probing.
@@ -640,6 +641,17 @@ func subscriptions(c *model.Config, tags map[string]string) []SubscriptionChain 
 			if s.Mode == model.SubscriptionManual && !slices.Contains(sc.Members, s.Selected) {
 				// A missing or disabled manual selection must never use another exit.
 				sc.Members = nil
+			} else if len(s.ManualBackups) > 0 {
+				enabled := make(map[string]bool, len(sc.Members))
+				for _, id := range sc.Members {
+					enabled[id] = true
+				}
+				sc.ManualOrder = []string{s.Selected}
+				for _, id := range s.ManualBackups {
+					if enabled[id] {
+						sc.ManualOrder = append(sc.ManualOrder, id)
+					}
+				}
 			}
 		}
 		if len(sc.Members) == 0 {

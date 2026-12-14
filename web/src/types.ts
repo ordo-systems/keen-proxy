@@ -58,6 +58,8 @@ export interface Subscription {
   mode: SubscriptionMode
   // Member connection ID used in manual mode.
   selected?: string
+  // Additional allowed members, in failover order after the selected primary.
+  manual_backups?: string[]
   // Manual selection was lost; no member is selected until the operator picks one.
   selection_required?: boolean
   auto_update: boolean

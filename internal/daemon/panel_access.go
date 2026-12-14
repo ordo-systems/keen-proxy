@@ -223,7 +223,8 @@ func dnsRouteMatches(current, next *model.Config) bool {
 		profiles = next.Chain(id)
 	} else {
 		if before == nil || after == nil || before.Disabled != after.Disabled || before.URL != after.URL ||
-			before.Mode != after.Mode || before.Selected != after.Selected || before.SelectionRequired != after.SelectionRequired {
+			before.Mode != after.Mode || before.Selected != after.Selected || before.SelectionRequired != after.SelectionRequired ||
+			!slices.Equal(before.ManualBackups, after.ManualBackups) {
 			return false
 		}
 		profiles = next.SubscriptionMembers(id)

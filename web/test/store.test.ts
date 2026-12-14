@@ -6,6 +6,7 @@ import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
 import { moveGroup, udpPortsFromText } from '../src/groups.ts'
 import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
+import { addBackup, moveBackup, selectMember, setMode } from '../src/subscriptionOrder.ts'
 import type { Client, Config, Device, Session, Status } from '../src/types.ts'
 
 register('./local-ts-resolver.mjs', import.meta.url)
@@ -115,6 +116,42 @@ test('Direct source edits share Apply and Discard with the rest of the draft', a
   store.discard()
   assert.equal(store.state.config!.clients![0].direct_source_ipv4, 'system')
   assert.equal(store.dirty.value, false)
+})
+
+test('subscription backup order and primary selection share the Apply draft', async (t) => {
+  const draft = store.state.config!
+  draft.subscriptions = [{ id: 'feed', name: 'Feed', url: 'https://feed.example', mode: 'manual', selected: 'a', auto_update: true }]
+  draft.connections = ['a', 'b', 'c'].map(id => ({
+    id, name: id, type: 'link' as const, link: `trojan://pw@${id}.example:443`, subscription: 'feed',
+  }))
+  store.state.saved = JSON.stringify(draft)
+  const subscription = draft.subscriptions[0]!
+  const members = draft.connections
+  addBackup(subscription, 'b')
+  addBackup(subscription, 'c')
+  moveBackup(subscription, 2, -1)
+  assert.deepEqual(subscription.manual_backups, ['c', 'b'])
+  assert.equal(store.dirty.value, true)
+  assert.deepEqual(store.applied.value?.subscriptions?.[0]?.manual_backups, undefined)
+
+  const save = t.mock.method(api, 'saveConfig', async (snapshot: Config) => snapshot)
+  t.mock.method(api, 'status', async () => status('applied'))
+  await store.apply()
+  assert.deepEqual(save.mock.calls[0]!.arguments[0].subscriptions?.[0]?.manual_backups, ['c', 'b'])
+  assert.deepEqual(store.applied.value?.subscriptions?.[0]?.manual_backups, ['c', 'b'])
+  assert.equal(store.dirty.value, false)
+
+  const current = store.state.config!.subscriptions![0]!
+  selectMember(current, 'c')
+  assert.equal(current.selected, 'c')
+  assert.deepEqual(current.manual_backups, ['b'])
+  selectMember(current, 'b')
+  assert.equal(current.selected, 'b')
+  assert.equal(current.manual_backups, undefined)
+  addBackup(current, 'c')
+  setMode(current, 'auto', members)
+  assert.equal(current.selected, undefined)
+  assert.equal(current.manual_backups, undefined)
 })
 
 test('Apply leaves invalid LAN sources in the editable draft without sending a PUT', async (t) => {

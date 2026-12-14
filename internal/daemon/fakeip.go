@@ -75,8 +75,13 @@ func (d *Daemon) activateFakeIP() error {
 }
 
 func (s *fakeIPState) eligible(peer netip.Addr) bool {
-	return peer.Is4() && peer.IsGlobalUnicast() && !slices.Contains(s.plan.DNSBypassSources, peer) &&
-		!slices.Contains(s.plan.Excluded, peer) && containsFakeIPPrefix(s.plan.Sources, peer)
+	// FakeIP DNS is bound to the single active LAN, so ingress exclusions
+	// apply to its clients even though the DNS callback receives only an IP.
+	return len(s.plan.Interfaces) == 1 && peer.Is4() && peer.IsGlobalUnicast() &&
+		!slices.Contains(s.plan.DNSBypassSources, peer) && !slices.Contains(s.plan.Excluded, peer) &&
+		!slices.ContainsFunc(s.plan.ExcludedIngress, func(source netfilter.IngressSource) bool {
+			return source.Interface == s.plan.Interfaces[0] && source.IP == peer
+		}) && containsFakeIPPrefix(s.plan.Sources, peer)
 }
 
 func (s *fakeIPState) allowReal(addr netip.Addr) bool {

@@ -794,8 +794,9 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) {
 		keep[sc.ID] = true
 		cur := d.active[sc.ID]
 		if sc.Mode == model.SubscriptionManual {
-			// Manual selection applies immediately, without an engine restart.
-			cur = sc.DefaultMember()
+			// An unrelated Apply must not bypass recovery hysteresis.
+			f := d.cfg.Failover
+			cur = pickSubscription(sc, cur, d.health, time.Now(), time.Duration(f.DownAfter)*time.Second, time.Duration(f.UpAfter)*time.Second)
 		} else if index(sc.Members, cur) < 0 {
 			cur = sc.Members[0]
 		}

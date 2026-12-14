@@ -36,11 +36,11 @@ func (o tagOutbound) Tag() string { return o.tag }
 
 func TestPickSubscriptionManual(t *testing.T) {
 	sc := compile.SubscriptionChain{ID: "feed", Mode: model.SubscriptionManual, Selected: "feed-b", Members: []string{"feed-a", "feed-b"}}
-	if got := pickSubscription(sc, "feed-a", map[string]*health{}, time.Now(), time.Minute); got != "feed-b" {
+	if got := pickSubscription(sc, "feed-a", map[string]*health{}, time.Now(), time.Minute, time.Minute); got != "feed-b" {
 		t.Errorf("manual must honor selected: %s", got)
 	}
 	sc.Selected = "gone"
-	if got := pickSubscription(sc, "feed-a", map[string]*health{}, time.Now(), time.Minute); got != model.TargetBlock {
+	if got := pickSubscription(sc, "feed-a", map[string]*health{}, time.Now(), time.Minute, time.Minute); got != model.TargetBlock {
 		t.Errorf("missing manual selection must block: %s", got)
 	}
 }
@@ -62,18 +62,18 @@ func TestPickSubscriptionAuto(t *testing.T) {
 	set("a", true, 100*time.Millisecond)
 	set("b", true, 80*time.Millisecond)
 	set("c", true, 90*time.Millisecond)
-	if got := pickSubscription(sc, "a", hs, now, down); got != "a" {
+	if got := pickSubscription(sc, "a", hs, now, down, down); got != "a" {
 		t.Errorf("small improvement must keep current: %s", got)
 	}
 	// A clearly faster server wins.
 	set("b", true, 30*time.Millisecond)
-	if got := pickSubscription(sc, "a", hs, now, down); got != "b" {
+	if got := pickSubscription(sc, "a", hs, now, down, down); got != "b" {
 		t.Errorf("2x improvement must switch: %s", got)
 	}
 	// Current down beyond hysteresis moves to the best responsive member.
 	set("b", false, 0)
 	hs["b"].since = now.Add(-2 * time.Minute)
-	if got := pickSubscription(sc, "b", hs, now, down); got != "c" {
+	if got := pickSubscription(sc, "b", hs, now, down, down); got != "c" {
 		t.Errorf("down member must fail over: %s", got)
 	}
 	// All down keeps the current member.
@@ -81,16 +81,16 @@ func TestPickSubscriptionAuto(t *testing.T) {
 	set("c", false, 0)
 	hs["a"].since = now.Add(-2 * time.Minute)
 	hs["c"].since = now.Add(-2 * time.Minute)
-	if got := pickSubscription(sc, "b", hs, now, down); got != "b" {
+	if got := pickSubscription(sc, "b", hs, now, down, down); got != "b" {
 		t.Errorf("all down must keep current: %s", got)
 	}
 	// Untested members keep the current selection.
-	if got := pickSubscription(sc, "a", map[string]*health{}, now, down); got != "a" {
+	if got := pickSubscription(sc, "a", map[string]*health{}, now, down, down); got != "a" {
 		t.Errorf("before probes: %s", got)
 	}
 	// Block-only chains stay blocked.
 	blocked := compile.SubscriptionChain{ID: "feed", Members: []string{model.TargetBlock}}
-	if got := pickSubscription(blocked, "", hs, now, down); got != model.TargetBlock {
+	if got := pickSubscription(blocked, "", hs, now, down, down); got != model.TargetBlock {
 		t.Errorf("blocked: %s", got)
 	}
 }
@@ -348,6 +348,121 @@ func selectorNow(t *testing.T, d *Daemon, tag string) string {
 	return sel.Tag()
 }
 
+func TestManualBackupsRefresh(t *testing.T) {
+	cfg := stageConfig()
+	cfg.Subscriptions[0].Mode = model.SubscriptionManual
+	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	s := &cfg.Subscriptions[0]
+	for _, cn := range cfg.Connections {
+		if cn.Link == linkB {
+			s.ManualBackups = []string{cn.ID}
+		}
+	}
+	rotated := "trojan://new@b.example:443#B"
+	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, rotated, linkA))
+	backups := next.Subscriptions[0].ManualBackups
+	if len(backups) != 1 || backups[0] == s.ManualBackups[0] {
+		t.Fatalf("backup did not follow credential rotation: %v", backups)
+	}
+	if err := next.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed := stageRefreshedConfig(next, "feed", parseServers(t, linkA, rotated)); changed {
+		t.Fatal("provider reshuffle changed order")
+	}
+	for _, remaining := range []string{linkA, rotated} {
+		dropped, _ := stageRefreshedConfig(next, "feed", parseServers(t, remaining))
+		sub := dropped.Subscriptions[0]
+		if len(sub.ManualBackups) != 0 || sub.SelectionRequired != (remaining != linkA) {
+			t.Fatalf("unexpected selection after member removal: %+v", sub)
+		}
+	}
+	next.DNS.Connection = "feed"
+	draft := next.Clone()
+	if !dnsRouteMatches(next, draft) {
+		t.Fatal("identical DNS route rejected")
+	}
+	draft.Subscriptions[0].ManualBackups = nil
+	if dnsRouteMatches(next, draft) {
+		t.Fatal("DNS route comparison ignored changed manual order")
+	}
+}
+
+// Exercise the live selector without opening inbound listeners.
+func applySubscriptionOutbounds(t *testing.T, d *Daemon) bool {
+	t.Helper()
+	out, err := compile.Compile(compile.Input{Config: d.cfg, RuleSetDir: d.opt.RuleSetDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var compiled struct {
+		Outbounds json.RawMessage `json:"outbounds"`
+	}
+	if err := json.Unmarshal(out.SingBox, &compiled); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(compiled)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := d.eng.Apply(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.subChains = out.Subscriptions
+	d.reselectLocked()
+	return restarted
+}
+
+func TestManualBackupOrder(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	defer d.eng.Close()
+	cfg, _ := stageRefreshedConfig(stageConfig(), "feed", parseServers(t, linkA, linkB,
+		"trojan://pw@c.example:443#C", "trojan://pw@d.example:443#D"))
+	m := cfg.SubscriptionMembers("feed")
+	s := &cfg.Subscriptions[0]
+	s.Mode, s.Selected = model.SubscriptionManual, m[0]
+	d.cfg = cfg
+	applySubscriptionOutbounds(t, d)
+	s.ManualBackups = []string{m[3], m[2]}
+	if applySubscriptionOutbounds(t, d) {
+		t.Fatal("adding backups restarted the engine")
+	}
+	now := time.Now()
+	down := time.Duration(cfg.Failover.DownAfter) * time.Second
+	up := time.Duration(cfg.Failover.UpAfter) * time.Second
+	for i, id := range m {
+		d.health[id] = &health{}
+		d.health[id].record(i != 0, time.Duration(i)*time.Millisecond, "", now)
+	}
+	check := func(at time.Time, want string) {
+		t.Helper()
+		d.switchSubscriptionsLocked(at)
+		if got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed"); got != want || d.active["feed"] != want {
+			t.Fatalf("selector %q, status %q, want %q", got, d.active["feed"], want)
+		}
+	}
+	check(now, m[0])
+	check(now.Add(down), m[3])
+	d.health[m[3]].record(false, 0, "", now.Add(down))
+	check(now.Add(2*down), m[2])
+	d.health[m[0]].record(true, time.Millisecond, "", now.Add(2*down))
+	d.reselectLocked()
+	check(now.Add(2*down), m[2])
+	check(now.Add(2*down+up), m[0])
+	for i := range cfg.Connections {
+		if cfg.Connections[i].ID == m[3] {
+			cfg.Connections[i].Disabled = true
+		}
+	}
+	applySubscriptionOutbounds(t, d)
+	if !reflect.DeepEqual(d.subChains[0].ManualOrder, []string{m[0], m[2]}) {
+		t.Fatal("disabled backup retained in the failover order")
+	}
+	d.health[m[0]].record(false, 0, "", now.Add(2*down+up))
+	check(now.Add(3*down+up), m[2])
+}
+
 func TestManualSelectionSwitchesBackToFirstMember(t *testing.T) {
 	d := New(Options{RuleSetDir: t.TempDir()})
 	cfg := stageConfig()
@@ -361,31 +476,8 @@ func TestManualSelectionSwitchesBackToFirstMember(t *testing.T) {
 	cfg.Subscriptions[0].Selected = second
 	d.cfg = cfg
 
-	// Apply only the outbounds, like the other live-engine tests.
-	applyOutbounds := func() bool {
-		t.Helper()
-		out, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir})
-		if err != nil {
-			t.Fatal(err)
-		}
-		var compiled map[string]json.RawMessage
-		if err := json.Unmarshal(out.SingBox, &compiled); err != nil {
-			t.Fatal(err)
-		}
-		raw, err := json.Marshal(map[string]json.RawMessage{"outbounds": compiled["outbounds"]})
-		if err != nil {
-			t.Fatal(err)
-		}
-		restarted, err := d.eng.Apply(raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		d.subChains = out.Subscriptions
-		return restarted
-	}
-	applyOutbounds()
+	applySubscriptionOutbounds(t, d)
 	defer d.eng.Close()
-	d.reselectLocked()
 	if got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed"); got != second {
 		t.Fatalf("initial manual selection: engine routes via %q, want %q", got, second)
 	}
@@ -393,10 +485,9 @@ func TestManualSelectionSwitchesBackToFirstMember(t *testing.T) {
 	// Selecting the first member again changes no engine bytes; the live
 	// selector must still move back from second to first.
 	cfg.Subscriptions[0].Selected = first
-	if restarted := applyOutbounds(); restarted {
+	if restarted := applySubscriptionOutbounds(t, d); restarted {
 		t.Fatal("manual selection must not restart the engine")
 	}
-	d.reselectLocked()
 	if got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed"); got != first {
 		t.Errorf("B -> A without restart: engine still routes via %q, want %q", got, first)
 	}

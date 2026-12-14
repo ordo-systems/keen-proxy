@@ -9,7 +9,7 @@ import (
 const (
 	// SubscriptionAuto selects the member with the best probe latency.
 	SubscriptionAuto = "auto"
-	// SubscriptionManual routes through the Selected member only.
+	// SubscriptionManual uses a pinned primary and optional ordered backups.
 	SubscriptionManual = "manual"
 )
 
@@ -30,6 +30,8 @@ type Subscription struct {
 	Mode string `yaml:"mode" json:"mode"`
 	// Selected names a member connection for manual mode.
 	Selected string `yaml:"selected,omitempty" json:"selected,omitempty"`
+	// ManualBackups lists additional allowed members in failover order.
+	ManualBackups []string `yaml:"manual_backups,omitempty" json:"manual_backups,omitempty"`
 	// SelectionRequired distinguishes a lost manual pin from a new feed.
 	// The route stays blocked until the operator changes the selection or mode.
 	SelectionRequired bool `yaml:"selection_required,omitempty" json:"selection_required,omitempty"`
@@ -116,6 +118,9 @@ func (c *Config) validateSubscriptions(add func(string, ...any), conns map[strin
 		}
 		switch s.Mode {
 		case SubscriptionAuto:
+			if len(s.ManualBackups) != 0 {
+				add("%s: manual_backups is only used in manual mode", where)
+			}
 			if s.Selected != "" {
 				add("%s: selected is only used in manual mode", where)
 			}
@@ -123,6 +128,17 @@ func (c *Config) validateSubscriptions(add func(string, ...any), conns map[strin
 				add("%s: selection_required is only used in manual mode", where)
 			}
 		case SubscriptionManual:
+			if len(s.ManualBackups) != 0 && s.Selected == "" {
+				add("%s: manual_backups requires selected", where)
+			}
+			seen := map[string]bool{s.Selected: true}
+			for _, id := range s.ManualBackups {
+				if cn := conns[id]; cn == nil || cn.Subscription != s.ID || seen[id] {
+					add("%s: manual_backups must contain distinct members other than selected", where)
+					break
+				}
+				seen[id] = true
+			}
 			switch {
 			case s.SelectionRequired && s.Selected != "":
 				add("%s: selection_required and selected are mutually exclusive", where)

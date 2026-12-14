@@ -455,6 +455,20 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	oldByProfile := make(map[[32]byte]string)
 	used := make(map[string]bool, len(next.Connections))
 	prefix := subID + "-m-"
+	backupIndex := make(map[string]int, len(sub.ManualBackups))
+	for i, id := range sub.ManualBackups {
+		backupIndex[id] = i
+		sub.ManualBackups[i] = ""
+	}
+	// Only unambiguous matches may inherit a position in the manual order.
+	remap := func(previousID, id string) {
+		if sub.Selected == previousID {
+			sub.Selected = id
+		}
+		if i, ok := backupIndex[previousID]; ok {
+			sub.ManualBackups[i] = id
+		}
+	}
 	var hasIntent, hasLegacyJSONIntent bool
 	kept := make([]model.Connection, 0, len(next.Connections))
 	for _, cn := range next.Connections {
@@ -467,7 +481,8 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 			} else {
 				oldByProfile[key] = cn.ID
 			}
-			intent := cn.Disabled || cn.ID == sub.Selected
+			_, backup := backupIndex[cn.ID]
+			intent := cn.Disabled || cn.ID == sub.Selected || backup
 			hasIntent = hasIntent || intent
 			hasLegacyJSONIntent = hasLegacyJSONIntent || (intent && cn.Type == model.ConnSingBox && !strings.HasPrefix(cn.ID, prefix))
 			continue
@@ -509,9 +524,7 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 		}
 		if prev, matched := old[previousID]; matched {
 			cn.Disabled = prev.Disabled
-			if sub.Selected == previousID {
-				sub.Selected = id
-			}
+			remap(previousID, id)
 		} else {
 			rotated = true
 		}
@@ -522,7 +535,11 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 		fresh = append(fresh, cn)
 	}
 	if rotated && hasIntent {
-		carryRotationIntent(old, fresh, exact, legacyHandled, sub)
+		carryRotationIntent(old, fresh, exact, legacyHandled, remap)
+	}
+	sub.ManualBackups = slices.DeleteFunc(sub.ManualBackups, func(id string) bool { return id == "" })
+	if len(sub.ManualBackups) == 0 {
+		sub.ManualBackups = nil
 	}
 
 	if sub.Mode == model.SubscriptionManual && !sub.SelectionRequired {
@@ -532,6 +549,7 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 			sub.Selected = fresh[0].ID
 		case sub.Selected != "" && !slices.ContainsFunc(fresh, func(cn model.Connection) bool { return cn.ID == sub.Selected }):
 			sub.Selected, sub.SelectionRequired = "", true
+			sub.ManualBackups = nil
 		}
 	}
 	// Choose the initial manual member in feed order, then store a stable
@@ -545,7 +563,7 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	}
 	// slices.Insert sizes the result with an overflow check of its own.
 	next.Connections = slices.Insert(kept, insert, fresh...)
-	changed = *sub != *cfg.SubscriptionByID(subID) || !slices.EqualFunc(cfg.Connections, next.Connections, func(a, b model.Connection) bool {
+	changed = !reflect.DeepEqual(sub, cfg.SubscriptionByID(subID)) || !slices.EqualFunc(cfg.Connections, next.Connections, func(a, b model.Connection) bool {
 		return a.ID == b.ID && a.Name == b.Name && a.Disabled == b.Disabled && a.Subscription == b.Subscription
 	})
 	return next, changed
@@ -622,7 +640,7 @@ func matchLegacyJSONProfiles(old map[string]model.Connection, oldByProfile map[[
 // carryRotationIntent matches credentials changed on an otherwise identical
 // profile, and only when that profile is unique on both sides. Stronger profile
 // matches, including legacy projections, take precedence.
-func carryRotationIntent(old map[string]model.Connection, fresh []model.Connection, exact []bool, legacyHandled map[string]bool, sub *model.Subscription) {
+func carryRotationIntent(old map[string]model.Connection, fresh []model.Connection, exact []bool, legacyHandled map[string]bool, remap func(string, string)) {
 	oldIDs := make(map[string]string, len(old))
 	for id, cn := range old {
 		if key := connectionRotationKey(cn); key != "" {
@@ -650,9 +668,7 @@ func carryRotationIntent(old map[string]model.Connection, fresh []model.Connecti
 		cn := &fresh[i]
 		prev := old[oldIDs[key]]
 		cn.Disabled = prev.Disabled
-		if sub.Selected == prev.ID {
-			sub.Selected = cn.ID
-		}
+		remap(prev.ID, cn.ID)
 	}
 }
 
@@ -688,11 +704,14 @@ func connectionRotationKey(cn model.Connection) string {
 	return string(raw)
 }
 
-// pickSubscription chooses the active member. Manual mode honors the selected
-// server and blocks when it is disabled; auto mode keeps a healthy current
+// pickSubscription chooses the active member. Manual mode uses the explicit
+// order or stays pinned without backups; auto mode keeps a healthy current
 // member unless another is clearly faster, and moves to the best responsive
 // member once the current is down.
-func pickSubscription(sc compile.SubscriptionChain, cur string, hs map[string]*health, now time.Time, downAfter time.Duration) string {
+func pickSubscription(sc compile.SubscriptionChain, cur string, hs map[string]*health, now time.Time, downAfter, upAfter time.Duration) string {
+	if len(sc.ManualOrder) > 0 {
+		return pick(sc.ManualOrder, cur, hs, now, downAfter, upAfter)
+	}
 	if sc.Mode == model.SubscriptionManual || len(sc.Members) == 0 || sc.Members[0] == model.TargetBlock {
 		return sc.DefaultMember()
 	}
@@ -727,9 +746,10 @@ func pickSubscription(sc compile.SubscriptionChain, cur string, hs map[string]*h
 // switchSubscriptionsLocked selects each subscription's active member.
 func (d *Daemon) switchSubscriptionsLocked(now time.Time) {
 	downAfter := time.Duration(d.cfg.Failover.DownAfter) * time.Second
+	upAfter := time.Duration(d.cfg.Failover.UpAfter) * time.Second
 	for _, sc := range d.subChains {
 		cur := d.active[sc.ID]
-		next := pickSubscription(sc, cur, d.health, now, downAfter)
+		next := pickSubscription(sc, cur, d.health, now, downAfter, upAfter)
 		if next == "" || next == cur {
 			continue
 		}
@@ -815,6 +835,7 @@ func prepareSubscriptionChanges(prev, next *model.Config) {
 			s.SelectionRequired = true
 		}
 		if old.URL != s.URL {
+			s.ManualBackups = nil
 			if changed == nil {
 				changed = make(map[string]bool)
 			}

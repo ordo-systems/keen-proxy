@@ -491,6 +491,17 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		if prev != nil && (d.startupBlocked != nil || d.rollbackPending != nil || d.geo.countryErr != nil || d.geo.categoryErr != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
 			d.reloadGeoLocked(cfg)
 		}
+		// A new manual primary takes precedence even if the previous active
+		// server is now an allowed backup. Preserve hysteresis on other edits.
+		if prev != nil {
+			for _, sc := range out.Subscriptions {
+				if len(sc.ManualOrder) > 0 {
+					if old := prev.SubscriptionByID(sc.ID); old == nil || old.Selected != sc.Selected {
+						delete(d.active, sc.ID)
+					}
+				}
+			}
+		}
 		d.cfg = cfg
 		d.coreRestarted = false
 		phase := timing.begin("publish rule sets")

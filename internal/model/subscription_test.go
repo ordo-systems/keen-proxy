@@ -38,6 +38,28 @@ func TestSubscriptionValid(t *testing.T) {
 	}
 }
 
+func TestSubscriptionManualBackups(t *testing.T) {
+	c := subscriptionConfig()
+	s := &c.Subscriptions[0]
+	s.ManualBackups = []string{"feed-bbb"}
+	if err := c.Validate(); err == nil {
+		t.Fatal("auto mode accepted backups")
+	}
+	s.Mode, s.Selected = SubscriptionManual, "feed-aaa"
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if got := c.Clone().Subscriptions[0].ManualBackups; len(got) != 1 || got[0] != "feed-bbb" {
+		t.Fatalf("lost backups in YAML: %v", got)
+	}
+	for _, invalid := range []string{"feed-aaa", "feed-bbb", "direct", "missing"} {
+		s.ManualBackups = []string{"feed-bbb", invalid}
+		if err := c.Validate(); err == nil {
+			t.Errorf("accepted backup %q", invalid)
+		}
+	}
+}
+
 func TestSubscriptionManualSelection(t *testing.T) {
 	c := subscriptionConfig()
 	c.Subscriptions[0].Mode = SubscriptionManual

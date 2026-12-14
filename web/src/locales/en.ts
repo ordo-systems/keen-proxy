@@ -1,4 +1,4 @@
-import { redesignEn } from './redesign'
+import { redesignEn } from './redesign.ts'
 import type { Messages } from './ru'
 
 const en: Messages = {
@@ -177,6 +177,7 @@ const en: Messages = {
   "categories": {
     "Russia": "Russian services",
     "Messengers": "Messengers",
+    "Social": "Social networks",
     "Video": "Video",
     "Work": "Work",
     "Games": "Games",

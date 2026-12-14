@@ -1,4 +1,4 @@
-import { redesignRu } from './redesign'
+import { redesignRu } from './redesign.ts'
 // Defines the message schema; TypeScript requires en.ts to provide every key.
 const ru = {
   languageName: 'Русский',
@@ -176,6 +176,7 @@ const ru = {
   "categories": {
     "Russia": "Сервисы России",
     "Messengers": "Мессенджеры",
+    "Social": "Социальные сети",
     "Video": "Видео",
     "Work": "Работа",
     "Games": "Игры",

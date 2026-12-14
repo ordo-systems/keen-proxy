@@ -58,6 +58,17 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	d.cfg.Clients = []model.Client{{IP: "192.168.7.42", MAC: "aa:bb:cc:dd:ee:ff", Name: "private-device-name", DirectSourceIPv4: source4}}
 	d.cfg.Connections = []model.Connection{{ID: "private-connection", Name: "private-tunnel-name", Type: model.ConnLink, Link: "vless://secret@example.net"}}
 	d.cfg.Groups = []model.Group{{Name: "private rule name", Target: "private-connection", Entries: []string{"private-host.example"}}}
+	d.cfg.Subscriptions = []model.Subscription{{ID: "private-feed", Mode: model.SubscriptionAuto, URL: "https://private-feed.example/list"}}
+	d.cfg.Connections = append(d.cfg.Connections, model.Connection{
+		ID: "private-member", Subscription: "private-feed", Type: model.ConnLink, Link: "trojan://private-key@private-server.example:443",
+	})
+	for _, id := range []string{"private-member", "private-missing", "", "private-inactive"} {
+		d.cfg.Groups = append(d.cfg.Groups, model.Group{
+			Name: "private-group-" + id, Target: "private-feed", SubscriptionMember: id,
+			Disabled: id == "private-inactive",
+			Preset:   &model.Preset{ID: "private-preset-" + id, Version: "v1"}, Entries: []string{"private-site.example"},
+		})
+	}
 	path := t.TempDir() + "/routes.jsonl"
 	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 1})
 	e := journal.Entry{Time: time.Now().Add(-72 * time.Hour), Client: "192.168.7.42:4040", Host: "private-host.example", IP: "203.0.113.9", DestinationPort: 443, Network: "tcp", Outbound: "private-connection", Rule: "DNS IP fallback: group «private rule name»"}
@@ -127,6 +138,18 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 					t.Errorf("%s contains raw value %q", name, secret)
 				}
 			}
+		}
+		var config struct{ Groups []map[string]any }
+		if err := json.Unmarshal([]byte(files["config.json"]), &config); err != nil || len(config.Groups) != 5 {
+			t.Fatalf("invalid archived groups: %v", err)
+		}
+		available, stale, whole, inactive := config.Groups[1], config.Groups[2], config.Groups[3], config.Groups[4]
+		if available["pinned"] != true || available["pin_blocked"] != false ||
+			stale["pinned"] != true || stale["pin_blocked"] != true ||
+			inactive["pinned"] != true || inactive["pin_blocked"] != false ||
+			whole["pinned"] != nil || whole["pin_blocked"] != nil ||
+			whole["target"] == nil || available["target"] != whole["target"] || stale["target"] != whole["target"] {
+			t.Errorf("incorrect preset pin state in config.json: %v", config.Groups)
 		}
 		routeLines := strings.Split(strings.TrimSpace(files["journals/routes.jsonl"]), "\n")
 		if len(routeLines) != 3 {

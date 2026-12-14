@@ -26,7 +26,7 @@ func TestRenderTProxy(t *testing.T) {
 -A KEENPROXY_TCP -d 192.168.0.0/16 -j RETURN
 -A KEENPROXY_TCP -s 192.168.7.88/32 -j RETURN
 -A KEENPROXY_TCP -p tcp -m tcp --dport 53 -j RETURN
--A KEENPROXY_TCP -i br0 -s 192.168.7.104/32 -p tcp -j REDIRECT --to-ports 7901
+-A KEENPROXY_TCP -i br0 -s 192.168.7.104/32 -p tcp -j REDIRECT --to-ports 7901-7932
 COMMIT
 *mangle
 :KEENPROXY_UDP - [0:0]
@@ -129,6 +129,23 @@ func TestRenderRedirectHasNoMangle(t *testing.T) {
 	for _, j := range p.Jumps() {
 		if j.Table == "mangle" {
 			t.Errorf("unexpected jump %+v", j)
+		}
+	}
+}
+
+func TestRenderTCPRedirectRangeAtUpperPortLimit(t *testing.T) {
+	for _, tc := range []struct {
+		base uint16
+		want string
+	}{
+		{65530, "65530-65535"},
+		{65535, "65535"},
+	} {
+		p := testPlan(model.InterceptRedirect)
+		p.TCPPort = tc.base
+		want := "-A KEENPROXY_TCP -i br0 -s 192.168.7.104/32 -p tcp -j REDIRECT --to-ports " + tc.want + "\n"
+		if rules := p.Render(); !strings.Contains(rules, want) {
+			t.Errorf("TCP base %d: want %q, got:\n%s", tc.base, want, rules)
 		}
 	}
 }

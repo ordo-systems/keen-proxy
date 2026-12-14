@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}{{ s.docs }} · KeenProxy{% endblock %}
+{% block content %}
+<main id="main" class="shell docs-hub">
+  <header class="docs-heading">
+    <h1>{{ s.docs_title }}</h1>
+    <p>{{ s.docs_intro }}</p>
+    <button class="hub-search" data-search-open type="button" aria-haspopup="dialog" hidden>{{ icon('search') }}<span>{{ s.search }}</span>{{ icon('arrow') }}</button>
+  </header>
+  <div class="docs-launchpad">
+    <section class="docs-first" aria-labelledby="first-title">
+      <div class="docs-start-icon">{{ icon('book') }}</div>
+      <div>
+        <h2 id="first-title">{{ s.docs_first_time }}</h2>
+        <p>{{ guides.start.intro }}</p>
+        <a class="button button-primary" href="start.html">{{ s.docs_first_link }}{{ icon('arrow') }}</a>
+      </div>
+    </section>
+    <section class="docs-symptoms" aria-labelledby="symptoms-title">
+      <h2 id="symptoms-title">{{ s.docs_quick_help }}</h2>
+      <ul>
+        <li><a href="panel-access.html">{{ s.docs_panel_problem }}{{ icon('arrow') }}</a></li>
+        <li><a href="site-problems.html">{{ s.docs_site_problem }}{{ icon('arrow') }}</a></li>
+        <li><a href="help.html">{{ s.docs_other_problem }}{{ icon('arrow') }}</a></li>
+      </ul>
+    </section>
+  </div>
+
+  <section class="docs-library" aria-labelledby="library-title">
+    <h2 id="library-title">{{ s.docs_library }}</h2>
+    <div class="guide-groups">
+      {% for group, items in groups.items() %}
+        <section class="guide-group" id="{{ group }}" aria-labelledby="group-{{ group }}">
+          <h3 id="group-{{ group }}">{{ s.groups[group] }}</h3>
+          <ul class="guide-list">
+            {% for key in items %}
+              <li><a href="{{ key }}.html">{{ guides[key].title }}{{ icon('chevron') }}</a></li>
+            {% endfor %}
+          </ul>
+        </section>
+      {% endfor %}
+    </div>
+  </section>
+  <nav class="docs-resources" aria-label="{{ s.docs_resources }}">
+    <a class="home-link" href="{{ published }}">{{ s.technical_docs }}{{ icon('external') }}</a>
+    <a class="home-link" href="{{ demo }}">{{ s.open_demo }}{{ icon('external') }}</a>
+    <a class="home-link" href="releases.html">{{ guides.releases.title }}{{ icon('arrow') }}</a>
+  </nav>
+</main>
+{% endblock %}

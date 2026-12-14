@@ -504,7 +504,7 @@ After a rollback, if an open Journal tab reports an older protocol, wait for any
 
 ## 8. Find settings and manage backups
 
-Open **Settings** with the gear icon. On narrow screens, choose a section from the dropdown. **DNS** opens by default. **Network and interception** sets [ingress](#multiple-lan-interfaces) and the interception mode: REDIRECT for application TCP, or TPROXY mode for TCP plus eligible UDP. Check [TPROXY readiness and recovery](troubleshooting.md#keenetic-tproxy-apply) before relying on it.
+Open **Settings** with the gear icon. On narrow screens, choose a section from the dropdown. **DNS** opens by default. **Network and interception** sets [ingress](#multiple-lan-interfaces) and the interception mode: both use [TCP REDIRECT](network-flow.md#tcp-redirect-ports), and TPROXY mode also intercepts eligible UDP. Check [TPROXY readiness and recovery](troubleshooting.md#keenetic-tproxy-apply) before relying on it.
 
 **Country databases** summarizes GeoIP and links to [database management and address checks](routing.md#country-databases). **Language and theme** uses browser-local preferences, not Apply. **Updates** has its [own controls](#9-install-or-roll-back-a-release) and **System** contains the [soft memory setting](#soft-memory-limit).
 

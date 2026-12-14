@@ -34,6 +34,16 @@ If no bound Direct exit is created, KeenProxy keeps the existing mapping. Datagr
 
 Separate sessions can consume more memory and outbound sockets when an application contacts many destinations from one socket. Different peers may see different source ports even though the client used the same socket. A source port learned from a STUN server may not work for another peer, which can affect games and calls that rely on UDP hole punching. Session grouping does not control how NAT rewrites addresses or ports.
 
+### TCP REDIRECT ports { #tcp-redirect-ports }
+
+In both interception modes, ordinary TCP REDIRECT uses the inclusive range from `intercept.tcp_port` (the base port) through `min(base + 31, 65535)`. The default is TCP `7901–7932`. KeenProxy must bind every TCP port in the range; if another service occupies any of them, the bind fails. UDP TPROXY is unchanged and still uses `intercept.udp_port` (UDP `7902` by default).
+
+Keep the TCP range clear of the listener ports configured in `dns.listen` and `api.listen`. Exclude TCP port `853` when `dns.block_encrypted` is enabled, and TCP port `53` when `openwrt_scope` is enabled.
+
+Before upgrading, check that the adjacent TCP ports required by the expanded range are free. If any required port is in use by another service, choose a different base (`intercept.tcp_port`) with no conflicts.
+
+On older kernels, concurrent connections from the same client IPv4 address and source port to different destinations compete for the same local REDIRECT ports. The range gives those connections more room than a single port, but capacity for that source address and port is still limited. New connections can fail if the kernel cannot find a free mapping for them.
+
 ## How firewall rules recover after a firmware change
 
 Router firmware may rebuild its firewall when port mappings, interfaces, or other network settings change. This can remove KeenProxy's entry jumps or chains. KeenProxy does not prevent that rebuild; it checks the resulting rules and repairs its interception when needed.

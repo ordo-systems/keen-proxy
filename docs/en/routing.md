@@ -186,7 +186,7 @@ openwrt_scope:
 | `group` | The unique name of an enabled group with at least one active domain suffix and one explicit RFC 1918 IPv4 prefix. Use remote prefixes that do not overlap locally protected networks. Its target must be an enabled standalone raw sing-box profile with exactly `type: direct` and `bind_interface` in `outbound`, no subscription or fallback. Bind it to the tunnel, not to an intercept interface, WAN or loopback. |
 | `dns_listen` | The router's IPv4 address on `ingress` and a free port other than 53. Clients continue to use DNS on port 53; do not point them at this listener. |
 | `dns_upstream` | A private IPv4 resolver reachable through the tunnel, as `udp://address` or `udp://address:port` (default 53). This does not belong in the ordinary DNS upstream list. |
-| `tcp_port` | A free local port other than 53, distinct from the DNS listener and the ordinary DNS, interception and API ports. |
+| `tcp_port` | A free local port other than 53, distinct from the scoped DNS listener and the ordinary DNS, UDP interception and API ports. Choose it outside the ordinary [TCP REDIRECT range](network-flow.md#tcp-redirect-ports). |
 | `reply_mark` | An unused packet mark. Reserve the conntrack zone given by its low 16 bits, which must be nonzero. The mark must not match the TPROXY mask in `intercept.fwmark`: `reply_mark & fwmark` must differ from `fwmark`. |
 
 Use **Import file** or paste the full edited YAML and choose **Validate import → Load into draft → Apply**. See [the YAML backup and restore workflow](user-guide.md#yaml-backups). Start fresh test connections after changes; existing conntrack mappings can survive Apply.

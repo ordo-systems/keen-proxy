@@ -31,7 +31,7 @@ import { ago, bits, bytes, duration, mbit } from '../format'
 import { mask, protocolOf, serverOf } from '../conn'
 import { hasDetourDependents, removeConnection } from '../connectionDraft'
 import { boundRouterInterface } from '../routerInterface'
-import { countryName, flag } from '../countries'
+import { countryName, flag, isCountryCode } from '../countries'
 import type { Connection } from '../types'
 import { useHostTraffic } from '../useHostTraffic'
 import { activeExit, reportedFailoverExit, ruleActive, simulatedExit } from '../activation'
@@ -185,7 +185,7 @@ const rows = computed<Row[]>(() => {
       })
     }
     const cc = store.state.status?.conn_countries?.[c.id]
-    if (cc)
+    if (isCountryCode(cc))
       base.push({
         icon: Globe,
         label: t('conn.country'),

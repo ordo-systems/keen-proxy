@@ -271,10 +271,6 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 			d, runner := eventDaemon(t, time.Hour)
 			d.opt.RuleSetDir = t.TempDir()
 			d.opt.ConfigPath = filepath.Join(t.TempDir(), "config.yaml")
-			listener, err := net.Listen("tcp4", "127.0.0.1:0")
-			if err != nil {
-				t.Fatal(err)
-			}
 			cfg := &model.Config{}
 			cfg.Defaults()
 			cfg.DNS.Listen = "127.0.0.1:0"
@@ -283,8 +279,7 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 			if trigger == "netfilter_hook" {
 				cfg.Groups = []model.Group{{Name: "Country route", Target: model.TargetDirect, Countries: []string{"RU"}}}
 			}
-			cfg.Intercept.TCPPort = uint16(listener.Addr().(*net.TCPAddr).Port)
-			listener.Close()
+			cfg.Intercept.TCPPort = freeRedirectTCPPort(t)
 
 			d.planOn = false
 			if err := d.Apply(ctx, cfg); err != nil {
@@ -783,15 +778,10 @@ func TestWatchdogRetriesFailedNeighborUpdate(t *testing.T) {
 	d, runner := eventDaemon(t, time.Hour)
 	d.opt.RuleSetDir = t.TempDir()
 	d.opt.ConfigPath = filepath.Join(t.TempDir(), "config.yaml")
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
 	cfg := &model.Config{}
 	cfg.Defaults()
 	cfg.DNS.Listen = "127.0.0.1:0"
-	cfg.Intercept.TCPPort = uint16(listener.Addr().(*net.TCPAddr).Port)
-	listener.Close()
+	cfg.Intercept.TCPPort = freeRedirectTCPPort(t)
 	d.planOn = false
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
@@ -819,7 +809,7 @@ func TestWatchdogRetriesClientRuleSetWrite(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	d.opt.RuleSetDir = t.TempDir()
 	d.cfg.LAN.Interface = "lan0"
-	d.cfg.Intercept.TCPPort = freeTCPPort(t)
+	d.cfg.Intercept.TCPPort = freeRedirectTCPPort(t)
 	d.cfg.Clients = []model.Client{{MAC: "02:00:00:00:00:01", Mode: model.ModeSplit}}
 	if _, err := d.compileLocked(nil); err != nil {
 		t.Fatal(err)

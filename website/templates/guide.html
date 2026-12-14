@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}{{ article.title }} · KeenProxy{% endblock %}
+{% macro guide_groups() %}
+  <a class="guide-index-home" href="docs.html">{{ icon('book') }}{{ s.all_guides }}</a>
+  {% for group, items in groups.items() %}
+    <details class="guide-topic"{% if group == active_group %} open{% endif %}>
+      <summary>{{ s.groups[group] }}{{ icon('down') }}</summary>
+      <ul>
+        {% for key in items %}
+          <li><a href="{{ key }}.html"{% if page == key %} aria-current="page"{% elif parent == key %} aria-current="location"{% endif %}>{{ guides[key].title }}</a></li>
+        {% endfor %}
+      </ul>
+    </details>
+  {% endfor %}
+{% endmacro %}
+{% macro toc_items(sections) %}
+  <ul>
+    {% for section in sections %}
+      <li><a href="#{{ section.id }}">{{ section.name }}</a>
+        {% if section.children and section.level < 3 %}{{ toc_items(section.children) }}{% endif %}
+      </li>
+    {% endfor %}
+  </ul>
+{% endmacro %}
+{% block content %}
+<main id="main" class="shell reading">
+  <nav class="guide-nav" aria-label="{{ s.guide_nav }}">
+    {{ guide_groups() }}
+  </nav>
+  <details class="mobile-guide-nav">
+    <summary>{{ s.guide_nav }}{{ icon('down') }}</summary>
+    <nav aria-label="{{ s.guide_nav }}">{{ guide_groups() }}</nav>
+  </details>
+  <article class="article">
+    <nav class="breadcrumb" aria-label="{{ s.docs }}">
+      <a href="docs.html">{{ s.docs }}</a>{{ icon('chevron') }}<a href="docs.html#{{ active_group }}">{{ s.groups[active_group] }}</a>
+      {% if parent %}{{ icon('chevron') }}<a href="{{ parent }}.html">{{ guides[parent].title }}</a>{% endif %}
+    </nav>
+    <h1>{{ article.title }}</h1>
+    {% if article.sections %}
+    <details class="mobile-toc">
+      <summary>{{ s.toc }}{{ icon('down') }}</summary>
+      {{ toc_items(article.sections) }}
+    </details>
+    {% endif %}
+    {# Trusted Markdown from the repository, not user-submitted HTML. #}
+    <div class="prose" data-reading data-copy="{{ s.copy_code }}" data-copied="{{ s.copy_done }}"
+      data-copy-error="{{ s.copy_error }}" data-image="{{ s.open_image }}">{{ article.body|safe }}</div>
+    <nav class="pagination" aria-label="{{ s.guide_nav }}">
+      {% if platform_paths %}
+        <div class="pagination-platforms">
+          <h2>{{ s.platform_choice }}</h2>
+          <ul>
+            {% for path in platform_paths %}
+              <li><a href="{{ path }}.html"><strong>{{ guides[path].title }}</strong>{{ icon('arrow') }}</a></li>
+            {% endfor %}
+          </ul>
+        </div>
+      {% endif %}
+      {% if previous_page %}
+        <a class="pagination-previous" href="{{ previous_page }}.html">
+          {{ icon('back') }}<span><small>{{ s.previous }}</small><strong>{{ guides[previous_page].title }}</strong></span>
+        </a>
+      {% endif %}
+      {% if next_page %}
+        <a class="pagination-next" href="{{ next_page }}.html">
+          <span><small>{{ s.next }}</small><strong>{{ guides[next_page].title }}</strong></span>{{ icon('arrow') }}
+        </a>
+      {% elif parent %}
+        <a class="pagination-next" href="{{ parent }}.html"><strong>{{ guides[parent].title }}</strong>{{ icon('arrow') }}</a>
+      {% elif not platform_paths %}
+        <a class="pagination-next" href="docs.html#{{ active_group }}"><strong>{{ s.all_guides }}</strong>{{ icon('arrow') }}</a>
+      {% endif %}
+    </nav>
+  </article>
+  {% if article.sections %}
+  <nav class="toc" aria-label="{{ s.toc }}">
+    <h2>{{ s.toc }}</h2>
+    {{ toc_items(article.sections) }}
+  </nav>
+  {% endif %}
+</main>
+{% endblock %}

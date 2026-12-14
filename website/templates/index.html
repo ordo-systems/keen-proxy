@@ -1,0 +1,92 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block content %}
+<main id="main" class="home">
+  <section class="hero shell" aria-labelledby="hero-title">
+    <div class="hero-copy">
+      <p class="product-tag">{{ icon('rules') }}{{ s.edition }}</p>
+      {% set headline = s.hero.rsplit(' ', 2) %}
+      <h1 id="hero-title"><span>{{ headline[0] }}</span> <span>{{ headline[1:]|join(' ') }}</span></h1>
+      <p class="hero-intro">{{ s.hero_intro }}</p>
+      <div class="hero-actions">
+        <a class="button button-primary" href="install.html">{{ icon('download') }}{{ s.install_cta }}</a>
+        <a class="button button-secondary" href="{{ demo }}">{{ icon('play') }}{{ s.open_demo }}</a>
+      </div>
+      <a class="home-link" href="start.html">{{ icon('book') }}{{ s.docs_first_time }}{{ icon('arrow') }}</a>
+      <ul class="platform-list">
+        <li>{{ s.platforms }}</li>
+        <li>{{ s.openwrt }}</li>
+      </ul>
+    </div>
+    <figure class="dashboard">
+      <figcaption class="dashboard-caption"><span><i></i>{{ s.dashboard_label }}</span><span>{{ s.dashboard_caption }}</span></figcaption>
+      <a href="{{ demo }}" aria-label="{{ s.open_demo }}">
+        <img src="../assets/screenshots/{{ hero }}" width="1440" height="1000" alt="{{ s.dashboard_alt }}" fetchpriority="high">
+      </a>
+    </figure>
+  </section>
+  <section class="home-routing" aria-labelledby="routing-title">
+    <div class="shell home-split">
+      <div>
+        <h2 id="routing-title">{{ s.routes_title }}</h2>
+        <p>{{ s.routes_intro }}</p>
+        <a class="home-link" href="except-ru.html">{{ s.routes_link }}{{ icon('arrow') }}</a>
+      </div>
+      <dl class="route-list">
+        {% for example, outcome in s.route_examples %}
+          <div class="route-row">
+            <dt>{{ example }}</dt>
+            <dd>{{ icon('arrow') }}<span>{{ outcome }}</span></dd>
+          </div>
+        {% endfor %}
+      </dl>
+    </div>
+  </section>
+
+  <section class="shell home-split home-capabilities" aria-labelledby="capabilities-title">
+    <div>
+      <h2 id="capabilities-title">{{ s.capabilities_title }}</h2>
+      <p>{{ s.capabilities_intro }}</p>
+    </div>
+    <dl class="capability-list">
+      {% for label, description in s.capabilities %}
+        <div><dt>{{ label }}</dt><dd>{{ description }}</dd></div>
+      {% endfor %}
+    </dl>
+  </section>
+
+  <section class="shell home-split home-devices" id="supported-devices" aria-labelledby="devices-title">
+    <div>
+      <h2 id="devices-title">{{ s.devices_title }}</h2>
+      <a class="home-link" href="requirements.html">{{ s.devices_link }}{{ icon('arrow') }}</a>
+    </div>
+    <dl class="capability-list">
+      {% for label, description in s.device_requirements %}
+        <div><dt>{{ label }}</dt><dd>{{ description }}</dd></div>
+      {% endfor %}
+    </dl>
+  </section>
+
+  <section class="home-workflow" aria-labelledby="workflow-title">
+    <div class="shell">
+      <h2 id="workflow-title">{{ s.workflow_title }}</h2>
+      <ol class="home-steps">
+        {% for label, description, href in s.workflow %}
+          <li>
+            <h3><a href="{{ href }}">{{ label }}{{ icon('arrow') }}</a></h3>
+            <p>{{ description }}</p>
+          </li>
+        {% endfor %}
+      </ol>
+    </div>
+  </section>
+
+  <section class="home-next shell" aria-labelledby="home-next">
+    <div><h2 id="home-next">{{ s.home_next_title }}</h2><p>{{ s.home_next_text }}</p></div>
+    <div class="home-next-actions">
+      <a class="button button-primary" href="{{ demo }}">{{ icon('play') }}{{ s.open_demo }}</a>
+      <a class="home-link" href="{{ source }}/issues">{{ s.community_link }}{{ icon('external') }}</a>
+    </div>
+  </section>
+</main>
+{% endblock %}

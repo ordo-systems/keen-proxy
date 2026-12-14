@@ -1,0 +1,23 @@
+# Subscriptions
+
+Use a subscription when your provider gives you a feed of servers and keeps that list up to date. In a rule, select the subscription as the exit; KeenProxy picks a server from it according to your settings.
+
+## Add a feed and choose a server mode
+
+![Demo subscription card with refresh status, selection mode and member servers](../assets/screenshots/en-subscriptions.png)
+
+Open **Connections → Subscriptions → Add subscription**. Paste your provider's feed URL and, if you want to check its format first, choose **Preview**. Choose **Save**, review the shared draft, then choose **Apply**. Wait for the first list to be downloaded and activated. The browser demo shows a sample list and cannot fetch your feed.
+
+- **Automatic · best ping** compares periodic HTTP probe results and can switch new flows to a responding server. This is not ICMP ping, and it does not always switch to a server that's just slightly faster.
+- **Manual** uses only the selected server. Choose its radio button on the card and **Apply**. If that member is switched off or disappears with no clear replacement, traffic is blocked until you choose another server or mode and apply.
+- **Auto-update** controls later downloads, not the first fetch. For a manual download, apply or discard pending edits, then choose **Refresh**. A downloaded list can wait until connections are idle. **Apply now** on a pending list can interrupt traffic; use it only if that is acceptable.
+
+## Example: route one work site through a provider feed
+
+Add the feed and wait for its servers to appear. Leave it in automatic mode, then point the work site's group in [Rules](rules.html) at the subscription itself, not at a member. Apply and open a fresh connection from a device in **Split**. Check [Logs → Routing](journal.html) for the site's rule and exit, and make sure the page loads. If you need a specific region, choose **Manual**, select the correct member, apply, and retest with a new connection.
+
+## If a feed doesn't work, or you want to undo the change
+
+Make sure the URL is a server feed rather than a single connection link or a sign-in page. Prefer HTTPS and keep the URL private: it may contain a token, and the card shows it. Enable **Send installation ID (HWID)** only if the provider asks for it. Token-free sign-in limits preview and may still require the panel token on Apply. See the [supported formats, build limits and HWID behavior](https://ordo-systems.github.io/keen-proxy/user-guide/#subscriptions).
+
+A disabled or empty subscription blocks application traffic assigned to it; [DNS](dns.html) follows its own failure policy. Changing the feed URL drops the old list, so it is not a harmless test. Use **Discard** before applying to drop pending edits. After applying, move any rule, device, network or DNS references back to their previous targets, apply, then remove the unused feed if needed.

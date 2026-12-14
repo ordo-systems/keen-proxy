@@ -121,21 +121,29 @@ func (e *TCPListenerStartError) Error() string {
 
 func (e *TCPListenerStartError) Unwrap() error { return e.Err }
 
+func (l *gatedListener) bindTCP() error {
+	if l.tcp != nil || !slices.Contains(l.options.Network, N.NetworkTCP) {
+		return nil
+	}
+	socket := listener.New(l.options)
+	tcp, err := socket.ListenTCP()
+	if err != nil {
+		return &TCPListenerStartError{Port: l.options.Listen.ListenPort, Err: err}
+	}
+	// Both ListenConfig.Listen and the pinned TFO implementation return
+	// *net.TCPListener for TCP, including via the namespace wrapper.
+	tcpSocket, ok := tcp.(*net.TCPListener)
+	if !ok {
+		return errors.Join(errors.New("interception TCP listener does not support accept deadlines"), socket.Close())
+	}
+	l.tcp = socket
+	l.accept.socket = tcpSocket
+	return nil
+}
+
 func (l *gatedListener) start() error {
-	if l.tcp == nil && slices.Contains(l.options.Network, N.NetworkTCP) {
-		socket := listener.New(l.options)
-		tcp, err := socket.ListenTCP()
-		if err != nil {
-			return &TCPListenerStartError{Port: l.options.Listen.ListenPort, Err: err}
-		}
-		// Both ListenConfig.Listen and the pinned TFO implementation return
-		// *net.TCPListener for TCP, including via the namespace wrapper.
-		tcpSocket, ok := tcp.(*net.TCPListener)
-		if !ok {
-			return errors.Join(errors.New("interception TCP listener does not support accept deadlines"), socket.Close())
-		}
-		l.tcp = socket
-		l.accept = newTCPAcceptLoop(tcpSocket)
+	if l.tcp != nil && l.accept.done == nil {
+		l.accept = newTCPAcceptLoop(l.accept.socket)
 		go l.loopTCP(func(conn net.Conn, a *admission) {
 			go l.routeTCP(conn, a)
 		})
@@ -159,10 +167,15 @@ func (l *gatedListener) stopTCP() error {
 	if l.tcp == nil {
 		return nil
 	}
-	close(l.accept.stop)
+	if l.accept.stop != nil {
+		close(l.accept.stop)
+	}
 	err := l.tcp.Close()
-	<-l.accept.done
+	if l.accept.done != nil {
+		<-l.accept.done
+	}
 	l.tcp = nil
+	l.accept = tcpAcceptLoop{}
 	return err
 }
 

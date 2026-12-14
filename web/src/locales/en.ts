@@ -1128,6 +1128,7 @@ const en: Messages = {
       dnsListenOverlap: 'The DNS listener address is inside the group destination prefix {prefix}.',
       dnsUpstream: 'Enter a private IPv4 DNS server, with an optional port between 1 and 65535.',
       tcpPort: 'Set a TCP port between 1 and 65535, different from the DNS listener port.',
+      redirectRange53: 'Port 53 is reserved for DNS. In Network, choose a TCP interception port whose range excludes port 53.',
       tcpPort53: 'Port 53 is reserved for intercepted DNS. Choose another TCP interception port.',
       portConflict: 'Port {port} is already in use by another KeenProxy listener.',
       replyMark: 'Set a 32-bit unsigned reply mark whose low 16 bits are not zero.',

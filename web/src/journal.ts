@@ -32,7 +32,7 @@ export function lowerJournalText(text: string): string {
 // Like Query.match, a fragment with a line break also matches the single-line message.
 export function matchesJournalText(entry: JournalEntry, search: string): boolean {
   return !search || lowerJournalText([
-    entry.host, entry.ip, entry.client, entry.outbound, entry.rule, entry.rule_raw,
+    entry.host, entry.ip, entry.client, entry.client_name, entry.outbound, entry.rule, entry.rule_raw,
     entry.actor, entry.action, entry.target, entry.result, entry.details,
     entry.level, entry.source, entry.message,
   ].join('\0')).includes(search) ||
@@ -75,6 +75,7 @@ function routeKey(e: JournalEntry, windowMs: number): string {
     hasRouteIdentity(e) ? null : e.id,
     Number.isFinite(time) ? Math.floor(time / windowMs) : e.id,
     clientIP(e.client),
+    e.client_name,
     e.host || e.ip,
     e.network,
     e.destination_port,

@@ -172,7 +172,7 @@ func (d *Demo) Devices() []daemon.Device {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	out := []daemon.Device{
-		{MAC: "a4:83:e7:10:20:30", IP: "192.168.7.21", Hostname: "demo-printer", HostnameSource: "dhcp", RoutingSource: "network"},
+		{MAC: "a4:83:e7:10:20:30", IP: "192.168.7.21", RouterLabel: "Office printer", Hostname: "demo-printer", HostnameSource: "dhcp", RoutingSource: "network"},
 		{MAC: "f0:18:98:44:55:66", IP: "192.168.7.35", Hostname: "demo-nas.local", HostnameSource: "dns", RoutingSource: "network"},
 		{MAC: "3c:22:fb:77:88:99", IP: "192.168.7.52", RoutingSource: "network"},
 	}

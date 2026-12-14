@@ -16,7 +16,7 @@ import {
   store, selectableConnections, selectableSubscriptions, targetLabel, isEditorOnlyClient, markConfiguredClient, markEditorOnlyClient,
 } from '../store'
 import type { Client, Device, DirectSourceAddress, Mode, NdmsPolicyStatus, RouterInterface } from '../types'
-import { deviceDisplayName, deviceMatches } from '../deviceNames'
+import { clientColumns, clientOrder, deviceDisplayName, deviceMatches, orderClients, type ClientColumn, type ClientOrder } from '../deviceNames'
 import { deviceIndex, deviceOnline, observedDevices } from '../deviceIndex'
 import { normalizeMAC } from '../mac.ts'
 import { api } from '../api'
@@ -35,7 +35,25 @@ import DirectSourceFields from '../components/DirectSourceFields.vue'
 
 const dialog = useDialog()
 const message = useMessage()
-const { t } = useI18n()
+const { t, locale } = useI18n()
+const orderKey = 'keenproxy-client-order'
+const order = ref<ClientOrder>('')
+try { order.value = clientOrder(localStorage.getItem(orderKey)) } catch { /* Storage is optional. */ }
+watch(order, value => {
+  try { localStorage.setItem(orderKey, value) } catch { /* Retain the session preference. */ }
+})
+const titles = computed(() => ({
+  name: t('clients.thName'), ip: t('clients.thIP'), mac: t('clients.thMAC'),
+  connection: t('groups.colTarget'), online: t('clients.online'),
+}))
+function cycle(column: ClientColumn) {
+  order.value = order.value === column ? `-${column}` : order.value === `-${column}` ? '' : column
+}
+const editing = ref<{ key: string, section: string, index: number }>()
+
+function finishEdit(event: FocusEvent) {
+  if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null)) editing.value = undefined
+}
 const cfg = computed(() => store.state.config!)
 const hasNdmsProfiles = computed(() => ndmsRoutingProfiles(cfg.value).length > 0)
 const q = ref('')
@@ -272,18 +290,28 @@ const sections = computed(() => {
     // several bindings for the MAC.
     const bindingUnresolved = deviceOnline(r.device) && !!r.device?.binding_unresolved && !r.client?.ip
     const network = bindingUnresolved ? undefined : policyNetwork(nets, r.ip)
-    const group = (network ? byNetwork.get(network) : detectedRows.find(sec => r.ip && inNet(r.ip, sec.detected!.subnet.cidr))) ?? other
+    const active = editing.value?.key === r.key ? editing.value : undefined
+    const fixed = active && [...detectedRows, ...manual, other].find(sec => sec.key === active.section)
+    const group = fixed ?? (network ? byNetwork.get(network) : detectedRows.find(sec => r.ip && inNet(r.ip, sec.detected!.subnet.cidr))) ?? other
     const view = clientRoutingView(
       r.client, network, r.device?.address_conflict, bindingUnresolved, r.device,
     )
     group.total++
     if (view.effective.source === 'network') group.inherited++
-    if (!needle || deviceMatches(needle, r.client, r.device, r.ip, r.mac)) {
+    if (active || !needle || deviceMatches(needle, r.client, r.device, r.ip, r.mac)) {
       group.rows.push({ ...r, network, policy: view.saved, effective: view.effective, suppressed: view.suppressed, bindingUnresolved })
     }
   }
-  const list = [...detectedRows, ...manual]
-  return other.rows.length ? [...list, other] : list
+  const list = [...detectedRows, ...manual, other]
+  for (const sec of list) {
+    sec.rows = orderClients(sec.rows, order.value, locale.value, rowName, connectionText, r => deviceOnline(r.device))
+    const active = editing.value
+    if (active?.section === sec.key) {
+      const index = sec.rows.findIndex(row => row.key === active.key)
+      if (index >= 0) sec.rows.splice(active.index, 0, ...sec.rows.splice(index, 1))
+    }
+  }
+  return other.rows.length ? list : list.slice(0, -1)
 })
 
 function networkOn(sec: Section) {
@@ -364,6 +392,11 @@ function clientParticipationDisabled(r: PolicyRow) {
 
 function rowName(r: Row) {
   return deviceDisplayName(r.client, r.device, r.ip, r.mac)
+}
+
+function connectionText(r: PolicyRow) {
+  if (r.effective.mode === 'full' && r.effective.target) return targetLabel(r.effective.target)
+  return r.effective.mode === 'split' ? t('clients.byRuleGroups') : t('clients.directNoTunnel')
 }
 
 function suppressionNote(r: PolicyRow) {
@@ -500,6 +533,13 @@ function modeText(m: string) {
       <NInput v-model:value="q" class="client-search" :placeholder="t('clients.search')" clearable size="small">
         <template #prefix><Search :size="14" /></template>
       </NInput>
+      <select v-model="order" class="route-select client-order" :aria-label="t('clients.sort')">
+        <option value="">{{ t('clients.defaultOrder') }}</option>
+        <template v-for="col in clientColumns" :key="col">
+          <option :value="col">{{ titles[col] }} ↑</option>
+          <option :value="`-${col}`">{{ titles[col] }} ↓</option>
+        </template>
+      </select>
       <NTooltip><template #trigger><NButton size="small" type="info" :aria-label="t('clients.addDevice')" @click="addClient"><template #icon><UserPlus :size="15" /></template></NButton></template>{{ t('clients.addDevice') }}</NTooltip>
       <NTooltip><template #trigger><NButton size="small" :aria-label="t('clients.newNetwork')" @click="addNetwork"><template #icon><Plus :size="15" /></template></NButton></template>{{ t('clients.newNetwork') }}</NTooltip>
       <NTooltip><template #trigger><NButton size="small" :aria-label="t('clients.refresh')" @click="refresh"><template #icon><RefreshCw :size="15" /></template></NButton></template>{{ t('clients.refresh') }}</NTooltip>
@@ -522,7 +562,14 @@ function modeText(m: string) {
 
     <div class="table">
       <div class="thead">
-        <span>{{ t('clients.thName') }}</span><span>{{ t('clients.thIP') }}</span><span>{{ t('clients.thMAC') }}</span><span>{{ t('groups.colTarget') }}</span>
+        <span class="sort-head">
+          <button v-for="col in (['name', 'online'] as const)" :key="col" type="button" @click="cycle(col)">
+            {{ titles[col] }}{{ order === col ? ' ↑' : order === `-${col}` ? ' ↓' : '' }}
+          </button>
+        </span>
+        <button v-for="col in (['ip', 'mac', 'connection'] as const)" :key="col" type="button" @click="cycle(col)">
+          {{ titles[col] }}{{ order === col ? ' ↑' : order === `-${col}` ? ' ↓' : '' }}
+        </button>
         <span>{{ t('clients.routingMode') }}</span><span class="c">{{ t('clients.thPart') }}</span><span class="r">{{ t('clients.thActions') }}</span>
       </div>
 
@@ -652,13 +699,15 @@ function modeText(m: string) {
         </div>
 
         <div v-show="!closed[sec.key]" :id="`clients-${sec.key}`">
-          <div v-for="r in sec.rows" :key="r.key" class="trow">
+          <div v-for="(r, index) in sec.rows" :key="r.key" class="trow"
+            @focusin="editing = { key: r.key, section: sec.key, index }" @focusout="finishEdit">
             <span class="name">
               <i :class="['dot', deviceOnline(r.device) ? 'on' : 'off']" :title="deviceOnline(r.device) ? t('clients.online') : t('clients.offline')" />
               <span class="device-identity">
                 <NInput v-if="r.client" :value="r.client.name" size="tiny" :placeholder="deviceDisplayName(undefined, r.device, r.ip, r.mac)" :input-props="{ 'aria-label': t('clients.thName') }" @update:value="(name: string) => setClientName(r, name)" />
                 <span v-else>{{ rowName(r) }}</span>
-                <small v-if="r.device?.hostname && r.client?.name" class="muted">{{ t('clients.discoveredName', { name: r.device.hostname, source: r.device.hostname_source === 'dhcp' ? 'DHCP' : 'DNS' }) }}</small>
+                <small v-if="r.device?.router_label && r.client?.name" class="muted">{{ t('clients.routerLabel', { name: r.device.router_label }) }}</small>
+                <small v-if="r.device?.hostname && (r.client?.name || r.device.router_label)" class="muted">{{ t('clients.discoveredName', { name: r.device.hostname, source: r.device.hostname_source === 'dhcp' ? 'DHCP' : 'DNS' }) }}</small>
                 <span v-if="r.effective.source === 'mixed'" class="muted">
                   {{ t(r.effective.mode === 'full' ? 'clients.inheritedModeOwnConnection' : 'clients.inheritedModeUnusedConnection') }}
                 </span>
@@ -723,7 +772,7 @@ function modeText(m: string) {
                 <option v-for="choice in connectionChoices(r.effective.editableTarget)" :key="choice.value" :value="choice.value">{{ choice.label }}</option>
               </select>
               <span v-else class="conn-text">
-                {{ r.effective.mode === 'full' && r.effective.target ? targetLabel(r.effective.target) : r.effective.mode === 'split' ? t('clients.byRuleGroups') : t('clients.directNoTunnel') }}
+                {{ connectionText(r) }}
               </span>
             </span>
             <span class="row-field">
@@ -782,7 +831,11 @@ function modeText(m: string) {
 </template>
 
 <style scoped>
-.device-identity { display:flex; flex-direction:column; min-width:0; gap:3px; }
+.device-identity { display:flex; flex-direction:column; min-width:0; gap:3px; overflow-wrap:anywhere; }
+.sort-head { display:flex; flex-wrap:wrap; gap:8px; }
+.thead button { background:none; border:0; color:inherit; font:inherit; text-transform:inherit; padding:4px 0; cursor:pointer; text-align:start; }
+.thead button:hover { color:var(--text); }
+.route-select.client-order { width:auto; max-width:100%; }
 .device-identity small { overflow-wrap:anywhere; }
 .conflict-note { color: var(--warn); }
 .source-error { color: var(--bad); }

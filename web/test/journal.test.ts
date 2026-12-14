@@ -17,6 +17,18 @@ const entry = (
   ...extra,
 })
 
+test('routes and blocked DNS keep the original client identity across address reuse', () => {
+  for (const network of ['tcp', 'dns']) {
+    const first = entry(1, { network, client_name: 'Desk phone' })
+    const second = entry(2, { network, client_name: 'Tablet' })
+    const historical = entry(3, { network })
+    assert.equal(matchesJournalText(first, 'desk phone'), true)
+    assert.equal(matchesJournalText(first, '192.168.7.4'), true)
+    assert.equal(matchesJournalText(historical, 'tablet'), false)
+    assert.equal(groupRoutes([first, second, historical]).length, 3)
+  }
+})
+
 test('journal text search includes log content but excludes time and network metadata', () => {
   const row = entry(1, { message: 'Proxy ready', source: 'sing-box' })
   assert.equal(matchesJournalText(row, 'proxy ready'), true)

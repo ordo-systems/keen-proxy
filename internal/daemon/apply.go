@@ -318,6 +318,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	d.syncNativeSRSLocked(cfg)
 	d.trackRemovedConnectionsLocked(prev, cfg)
 	d.live.Store(cfg)
+	d.publishClientsLocked(time.Now())
 	d.dnsAdmission.Resume()
 	d.recoveryConfigStale = false // The saved root and the retained configuration agree again.
 	if activation != nil {

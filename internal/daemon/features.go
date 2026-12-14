@@ -318,15 +318,17 @@ func (d *Daemon) recordDNSRoute(route string) {
 
 // recordDNSBlock counts and journals a blocked client DNS request.
 func (d *Daemon) recordDNSBlock(name, client, source string) {
+	clientName := d.clientName(M.ParseSocksaddr(client).Addr)
 	d.featureMu.Lock()
 	d.dnsInfo.Blocked++
 	d.featureMu.Unlock()
 	d.journals[journal.Routes].Add(journal.Entry{
-		Host:     stats.HostOf(adapter.InboundContext{Domain: name}),
-		Client:   client,
-		Network:  "dns",
-		Outbound: "block",
-		Source:   source,
-		Rule:     "DNS: " + source,
+		Host:       stats.HostOf(adapter.InboundContext{Domain: name}),
+		Client:     client,
+		ClientName: clientName,
+		Network:    "dns",
+		Outbound:   "block",
+		Source:     source,
+		Rule:       "DNS: " + source,
 	})
 }

@@ -41,6 +41,10 @@ func (d *Daemon) refreshDeviceNames(ctx context.Context, now time.Time) {
 			neighbors[mac] = b.IP
 		}
 	}
+	var labels map[string]string
+	if !d.opt.NativeOpenWrt && d.readLabels != nil {
+		labels = d.readLabels(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	lookup := d.opt.DeviceNames
@@ -50,6 +54,11 @@ func (d *Daemon) refreshDeviceNames(ctx context.Context, now time.Time) {
 	names := lookup(ctx, neighbors)
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	defer d.publishClientsLocked(now)
+	if labels != nil || !now.Before(d.labelsUntil) {
+		d.routerLabels = labels
+		d.labelsUntil = now.Add(5 * time.Minute)
+	}
 	if d.deviceNames == nil {
 		d.deviceNames = map[string]cachedDeviceName{}
 	}

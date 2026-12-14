@@ -15,6 +15,7 @@ func (d *Daemon) watch(ctx context.Context) {
 	snapshot, reason := d.pollNDMS(ctx)
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	defer func() { d.publishClientsLocked(time.Now()) }()
 	if ctx.Err() != nil {
 		return
 	}

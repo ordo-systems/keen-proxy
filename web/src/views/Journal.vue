@@ -35,7 +35,6 @@ import { api } from '../api'
 import { clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
 import { store, targetLabel } from '../store'
-import { observedDevices } from '../deviceIndex'
 import { useJournalHistory } from '../useJournalHistory'
 import { useJournalStream } from '../useJournalStream'
 import type { JournalEntry, JournalKind } from '../types'
@@ -157,19 +156,6 @@ function firewallView(entry: JournalEntry) {
   return view.value
 }
 
-// Resolve device names from configured clients and discovered addresses.
-const deviceNames = computed(() => {
-  const m = new Map<string, string>()
-  for (const d of observedDevices(store.state.devices)) if (d.client && d.ip) m.set(d.ip, d.client)
-  for (const c of store.state.config?.clients ?? [])
-    if (c.ip) m.set(c.ip, c.name)
-  return m
-})
-const deviceIP = clientIP
-function deviceLabel(client?: string) {
-  const ip = deviceIP(client)
-  return deviceNames.value.get(ip) ?? ip
-}
 function outLabel(tag?: string) {
   return tag === 'direct' ? t('target.direct') : targetLabel(tag)
 }
@@ -193,7 +179,7 @@ function matches(e: JournalEntry) {
     if (!v) continue
     const got =
       k === 'client'
-        ? deviceIP(e.client)
+        ? clientIP(e.client)
         : (e as unknown as Record<string, unknown>)[k]
     if (got !== v) return false
   }
@@ -295,7 +281,7 @@ function line(e: JournalEntry) {
   const ts = dateTime(e.time)
   switch (kind.value) {
     case 'routes':
-      return `${ts}  ${deviceLabel(e.client)} (${e.client}) → ${e.host}${e.ip && e.ip !== e.host ? ` (${e.ip})` : ''}  ${outLabel(e.outbound)}  ${e.rule}`
+      return `${ts}  ${e.client} → ${e.host}${e.ip && e.ip !== e.host ? ` (${e.ip})` : ''}  ${outLabel(e.outbound)}  ${e.rule}`
     case 'audit':
       return `${ts}  ${actorLabel(e.actor)}  ${e.action} [${e.target}]  ${resultLabel(e.result)}  ${e.details ?? ''}`
     default:
@@ -374,7 +360,7 @@ const columns = computed<DataTableColumns<JournalEntry>>(() => {
             h('div', [
               details([
                 [t('journal.time'), dateTime(e.time)],
-                [t('journal.device'), `${deviceLabel(e.client)} · ${e.client}`],
+                [t('journal.device'), [e.client_name, e.client].filter(Boolean).join(' · ')],
                 [
                   t('journal.destination'),
                   e.ip && e.ip !== e.host ? `${e.host} · ${e.ip}` : e.host,
@@ -435,9 +421,11 @@ const columns = computed<DataTableColumns<JournalEntry>>(() => {
           title: t('journal.device'),
           key: 'client',
           width: 140,
-          ellipsis: { tooltip: true },
-          ...filterColumn('client', (v) => deviceNames.value.get(v) ?? v),
-          render: (e) => h('span', { title: e.client }, deviceLabel(e.client)),
+          ...filterColumn('client', (v) => v),
+          render: (e) => h('div', { title: e.client, style: { overflowWrap: 'anywhere' } }, [
+            e.client_name && h('bdi', e.client_name),
+            h('div', { class: 'mono' }, clientIP(e.client)),
+          ]),
         },
         {
           title: t('groups.colTarget'),

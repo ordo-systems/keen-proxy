@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"maps"
 	"net"
 	"net/netip"
 	"sort"
@@ -18,6 +19,7 @@ type Device struct {
 	Mode           model.Mode `json:"mode,omitempty"`
 	RoutingSource  string     `json:"routing_source,omitempty"`
 	Hostname       string     `json:"hostname,omitempty"`
+	RouterLabel    string     `json:"router_label,omitempty"`
 	HostnameSource string     `json:"hostname_source,omitempty"`
 	// AddressConflict marks an IPv4 observed on more than one MAC in multi-LAN
 	// mode. The compiler suppresses positive learned-MAC policies there.
@@ -25,7 +27,7 @@ type Device struct {
 	// BindingUnresolved marks a multi-LAN MAC with no single learned IPv4.
 	// It suppresses positive learned-MAC policies, not Off or pinned IPs.
 	BindingUnresolved bool `json:"binding_unresolved,omitempty"`
-	// Online is set only on a configured pinned projection with no ARP row.
+	// Online is set only on a configured projection with no ARP row.
 	// Its absence keeps the discovery semantics of a real neighbor.
 	Online *bool `json:"online,omitempty"`
 }
@@ -94,6 +96,19 @@ func (d *Daemon) Devices() []Device {
 		seen[mac] = true
 		out = append(out, dev)
 	}
+	if time.Now().Before(d.labelsUntil) {
+		// A label can describe an offline configured MAC but must never
+		// invent a neighbor or an effective NDMS policy.
+		for mac, cl := range known {
+			if !seen[mac] && d.routerLabels[mac] != "" {
+				online := false
+				out = append(out, Device{MAC: mac, Client: cl.Name, IP: cl.IP, Online: &online})
+			}
+		}
+		for i := range out {
+			out[i].RouterLabel = d.routerLabels[out[i].MAC]
+		}
+	}
 	sort.Slice(out, func(i, j int) bool {
 		a, _ := netip.ParseAddr(out[i].IP)
 		b, _ := netip.ParseAddr(out[j].IP)
@@ -138,6 +153,14 @@ func (dev *Device) setRouting(manual map[string]model.Client, ndmsMembers map[st
 // readNeighbors builds the ARP snapshot for the eligible LAN interfaces.
 func (d *Daemon) readNeighbors(ingress []string, multiLAN bool) devices.Neighbors {
 	n, err := devices.ReadARP(d.opt.ARPPath, ingress, multiLAN)
+	// Routing can roll back to an older neighbor table. Never reuse that
+	// table as evidence of who currently holds a source address.
+	owners := devices.IPv4Owners(n)
+	if !maps.Equal(owners, d.observedOwners) {
+		d.journalClients.Store(nil)
+	}
+	d.observedOwners = owners
+	d.observedUntil = time.Now().Add(2 * d.opt.WatchInterval)
 	if err != nil {
 		d.log.Warn("ARP unavailable, clients without static IP are excluded", "err", err)
 		return devices.Neighbors{Unique: map[string]devices.ARPBinding{}}

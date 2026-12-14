@@ -456,6 +456,7 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) devices(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	list := s.D.Devices()
 	if list == nil {
 		list = []daemon.Device{}

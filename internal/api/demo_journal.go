@@ -1,6 +1,7 @@
 package api
 
 import (
+	"cmp"
 	"fmt"
 	"math/rand/v2"
 	"slices"
@@ -77,7 +78,13 @@ func (d *Demo) addDemoRoute(t time.Time) {
 	d.mu.Lock()
 	cfg := d.cfg
 	d.mu.Unlock()
-	e := journal.Entry{DestinationPort: 443, Time: t, Client: demoClients[rand.IntN(len(demoClients))] + ":" + strconv.Itoa(40000+rand.IntN(25000)), Network: "tcp"}
+	ip := demoClients[rand.IntN(len(demoClients))]
+	e := journal.Entry{DestinationPort: 443, Time: t, Client: ip + ":" + strconv.Itoa(40000+rand.IntN(25000)), Network: "tcp"}
+	for _, dev := range d.Devices() {
+		if dev.IP == ip {
+			e.ClientName = cmp.Or(dev.Client, dev.RouterLabel, dev.Hostname)
+		}
+	}
 	if rand.IntN(6) == 0 {
 		e.Network = "udp"
 	}

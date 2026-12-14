@@ -41,13 +41,14 @@ type Entry struct {
 	Time            time.Time `json:"time"`
 
 	// Routing.
-	Host     string `json:"host,omitempty"`     // Domain from SNI/Host, or an IP address.
-	IP       string `json:"ip,omitempty"`       // Destination IP address.
-	Client   string `json:"client,omitempty"`   // Device address including its port.
-	Network  string `json:"network,omitempty"`  // tcp or udp.
-	Outbound string `json:"outbound,omitempty"` // Connection ID or direct.
-	Rule     string `json:"rule,omitempty"`     // Human-readable matched rule.
-	RuleRaw  string `json:"rule_raw,omitempty"` // Original sing-box rule string.
+	Host       string `json:"host,omitempty"`     // Domain from SNI/Host, or an IP address.
+	IP         string `json:"ip,omitempty"`       // Destination IP address.
+	Client     string `json:"client,omitempty"`   // Device address including its port.
+	ClientName string `json:"-"`                  // Event-time display only; never part of disk or export records.
+	Network    string `json:"network,omitempty"`  // tcp or udp.
+	Outbound   string `json:"outbound,omitempty"` // Connection ID or direct.
+	Rule       string `json:"rule,omitempty"`     // Human-readable matched rule.
+	RuleRaw    string `json:"rule_raw,omitempty"` // Original sing-box rule string.
 
 	// Audit.
 	Actor    string         `json:"actor,omitempty"`  // user, system, watchdog
@@ -105,7 +106,7 @@ func (e *Entry) field(name string) string {
 
 func (e *Entry) text() string {
 	return strings.ToLower(strings.Join([]string{
-		e.Host, e.IP, e.Client, e.Outbound, e.Rule, e.RuleRaw,
+		e.Host, e.IP, e.Client, e.ClientName, e.Outbound, e.Rule, e.RuleRaw,
 		e.Actor, e.Action, e.Target, e.Result, e.Details, e.Level, e.Source, e.Message,
 	}, "\x00"))
 }
@@ -261,6 +262,7 @@ func entryBytes(e *Entry) int64 {
 		int64(len(e.Host)) +
 		int64(len(e.IP)) +
 		int64(len(e.Client)) +
+		int64(len(e.ClientName)) +
 		int64(len(e.Network)) +
 		int64(len(e.Outbound)) +
 		int64(len(e.Rule)) +

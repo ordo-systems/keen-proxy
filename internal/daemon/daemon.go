@@ -167,13 +167,19 @@ type Daemon struct {
 
 	planDetachPending bool // stale jumps not yet confirmed detached; never repair them
 
-	neighbors   devices.Neighbors
-	deviceNames map[string]cachedDeviceName
-	ndms        ndmsState
-	started     time.Time
-	restored    int // number of watchdog firewall restorations
-	stats       *stats.Tracker
-	geo         geoState
+	neighbors      devices.Neighbors
+	deviceNames    map[string]cachedDeviceName
+	readLabels     func(context.Context) map[string]string
+	routerLabels   map[string]string
+	labelsUntil    time.Time
+	journalClients atomic.Pointer[clientSnapshot]
+	observedOwners map[netip.Addr]string
+	observedUntil  time.Time
+	ndms           ndmsState
+	started        time.Time
+	restored       int // number of watchdog firewall restorations
+	stats          *stats.Tracker
+	geo            geoState
 
 	neighborUpdatePending bool // a rejected neighbor compile requires a fresh ARP read
 
@@ -232,7 +238,8 @@ func New(opt Options) *Daemon {
 		memoryDefault = 768 * 1024 * 1024
 	}
 	if opt.DeviceNames == nil {
-		opt.DeviceNames = devices.NewNameLookup()
+		native := opt.NativeOpenWrt
+		opt.DeviceNames = devices.NewNameLookupForPlatform(func() bool { return !native && ndmsPlatformReady() })
 	}
 	if opt.WatchInterval == 0 {
 		opt.WatchInterval = 30 * time.Second
@@ -267,6 +274,13 @@ func New(opt Options) *Daemon {
 	d.moduleAutoload = opt.Firewall.AutoloadKernelModule
 	d.readTopology = netfilter.ReadConfigTopology
 	d.readNDMS = newNDMSReader()
+	labelClient := newNDMSClient()
+	d.readLabels = func(ctx context.Context) map[string]string {
+		if !ndmsPlatformReady() {
+			return nil
+		}
+		return readRouterLabels(ctx, labelClient, ndmsURL)
+	}
 	d.readDirectSources = DirectSourceAddresses
 	d.memoryBaseline = baseline
 	d.memoryDefault = memoryDefault
@@ -539,6 +553,7 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	}
 	d.syncNativeSRSLocked(cfg)
 	d.live.Store(cfg)
+	d.publishClientsLocked(time.Now())
 	d.dnsAdmission.Resume()
 	d.log.Info("keenProxy started", "mode", cfg.Intercept.Mode, "sources", d.plan.SourceCount(), "dns", d.dns.Addr(), "startup_elapsed_ms", time.Since(started).Milliseconds())
 	d.audit("system", "Start keenProxy", "core", "ok",

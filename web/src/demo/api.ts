@@ -27,7 +27,7 @@ const ndmsMembers: Record<string, string | undefined> = {
 // Discovered neighbors only. Configured identity and routing are derived from
 // the demo configuration so metadata-only rows keep the NDMS overlay.
 const demoDevices = [
-  { mac: '02:00:00:00:00:10', ip: '192.168.7.10', hostname: 'phone.local', hostname_source: 'dhcp' as const },
+  { mac: '02:00:00:00:00:10', ip: '192.168.7.10', router_label: 'Office phone', hostname: 'phone.local', hostname_source: 'dhcp' as const },
   { mac: 'aa:bb:cc:dd:ee:01', ip: '192.168.7.20' },
   { mac: 'aa:bb:cc:dd:ee:02', ip: '192.168.7.30' },
   { mac: '02:00:00:00:00:40', ip: '192.168.7.40', hostname: 'nas.local', hostname_source: 'dns' as const },
@@ -219,7 +219,7 @@ export const api = {
   },
   journal: async (kind: JournalKind, params: Record<string, string | number | undefined>) => demo.journal(kind, params),
   journalStream,
-  journalExportURL: (kind: JournalKind, _since: string) => download(demo.journal(kind, { limit: DEMO_JOURNAL_LIMIT }).entries, 'application/json'),
+  journalExportURL: (kind: JournalKind, _since: string) => download(demo.journal(kind, { limit: DEMO_JOURNAL_LIMIT }).entries.map(({ client_name, ...entry }) => entry), 'application/json'),
   configExportURL: (redacted = false) => {
     const config = demo.config()
     if (!redacted) return download(config, 'application/json')

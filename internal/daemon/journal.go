@@ -60,6 +60,7 @@ func (d *Daemon) onRoute(m adapter.InboundContext, rule adapter.Rule, selection 
 		DestinationPort: m.Destination.Port,
 		Host:            stats.HostOf(m),
 		Client:          m.Source.String(),
+		ClientName:      d.clientName(m.Source.Addr),
 		Network:         m.Network,
 		Outbound:        selection.Leaf,
 	}

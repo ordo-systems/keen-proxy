@@ -147,8 +147,18 @@ func LocalNames(ctx context.Context, neighbors map[string]netip.Addr) map[string
 
 // NewNameLookup owns a cursor for one serial background discovery worker.
 func NewNameLookup() func(context.Context, map[string]netip.Addr) map[string]Name {
+	return NewNameLookupForPlatform(func() bool { return true })
+}
+
+// NewNameLookupForPlatform keeps local PTR available without invoking a vendor CLI.
+func NewNameLookupForPlatform(keenetic func() bool) func(context.Context, map[string]netip.Addr) map[string]Name {
 	next := 0
-	resolver := NameResolver{Leases: keeneticLeases, Reverse: localPTR, Next: &next}
+	resolver := NameResolver{Leases: func(ctx context.Context) []LeaseName {
+		if !keenetic() {
+			return nil
+		}
+		return keeneticLeases(ctx)
+	}, Reverse: localPTR, Next: &next}
 	return resolver.Lookup
 }
 

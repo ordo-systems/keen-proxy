@@ -45,9 +45,9 @@ func TestNFTBatch(t *testing.T) {
 		"ct direction reply return", "ct status dnat return", "fib daddr type local return",
 		"ip daddr 192.168.0.0/16 return", "ip daddr 203.0.113.0/24 return",
 		"ip saddr 192.168.7.88 return", `iifname "br-guest.30" ip saddr 192.168.7.20 return`,
-		"tcp dport 53 return", `iifname "br-guest.30" ip saddr 198.51.100.10 meta l4proto tcp redirect to :7901`,
-		`iifname "br0" ip saddr 192.168.7.0/24 meta l4proto tcp redirect to :7901`,
-		`iifname "br-guest.30" ip saddr 192.168.7.0/24 meta l4proto tcp redirect to :7901`)
+		"tcp dport 53 return", `iifname "br-guest.30" ip saddr 198.51.100.10 meta l4proto tcp redirect to :7901-7932`+"\n",
+		`iifname "br0" ip saddr 192.168.7.0/24 meta l4proto tcp redirect to :7901-7932`+"\n",
+		`iifname "br-guest.30" ip saddr 192.168.7.0/24 meta l4proto tcp redirect to :7901-7932`+"\n")
 	udp := nftTestChain(t, batch, "udp_tproxy")
 	nftRequireOrder(t, udp, "type filter hook prerouting priority -97; policy accept;",
 		"ct direction reply return", "ct status dnat return", "fib daddr type local return",
@@ -62,6 +62,29 @@ func TestNFTBatch(t *testing.T) {
 		`iifname "br0" ip saddr 192.168.7.0/24 udp dport 443 reject with icmp type port-unreachable`)
 	if strings.Contains(quic, "192.168.0.0/16") || strings.Contains(batch, "dns_guard_") {
 		t.Fatalf("QUIC must use protected destinations only; disabled DNS guard must not install hooks:\n%s", batch)
+	}
+}
+
+func TestNFTBatchTCPRedirectPortLimit(t *testing.T) {
+	for _, tc := range []struct {
+		base uint16
+		want string
+	}{
+		{65530, "65530-65535"},
+		{65535, "65535"},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			p := nftRendererFixture()
+			p.TCPPort = tc.base
+			batch, err := p.NFTBatch()
+			if err != nil {
+				t.Fatal(err)
+			}
+			tcp := nftTestChain(t, batch, "tcp_redirect")
+			if !strings.Contains(tcp, "meta l4proto tcp redirect to :"+tc.want+"\n") {
+				t.Fatalf("want TCP redirect to %s in:\n%s", tc.want, tcp)
+			}
+		})
 	}
 }
 

@@ -2,6 +2,7 @@ package netfilter
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"os/exec"
@@ -269,6 +270,30 @@ func TestNFTStatusReadsLiveHooksAndRules(t *testing.T) {
 				if call.args != nftTestInventory && call.args != nftTestLive {
 					t.Fatalf("status is not read-only: %+v", call)
 				}
+			}
+		})
+	}
+}
+
+func TestNFTRulesMatchRedirectPort(t *testing.T) {
+	for _, tc := range []struct {
+		name, renderedPort, livePort string
+		want                         bool
+	}{
+		{"range", "7901-7932", `{"range":[7901,7932]}`, true},
+		{"wrong end", "7901-7932", `{"range":[7901,7931]}`, false},
+		{"wrong start", "7901-7932", `{"range":[7902,7932]}`, false},
+		{"narrowed to single port", "7901-7932", `7901`, false},
+		{"single port", "65535", `65535`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := []string{"meta l4proto tcp redirect to :" + tc.renderedPort}
+			var live [][]nftExpr
+			if err := json.Unmarshal([]byte(`[[{"match":{"op":"==","left":{"meta":{"key":"l4proto"}},"right":6}},{"redirect":{"port":`+tc.livePort+`}}]]`), &live); err != nil {
+				t.Fatal(err)
+			}
+			if matched, err := nftRulesMatch(want, live); err != nil || matched != tc.want {
+				t.Fatalf("match %v with live port %s = %t, %v; want %t", want, tc.livePort, matched, err, tc.want)
 			}
 		})
 	}

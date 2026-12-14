@@ -62,7 +62,7 @@ func (p Plan) nftChains() ([]nftChain, error) {
 	}
 
 	tcp := nftChain{name: "tcp_redirect", kind: "nat", hook: "prerouting", priority: -98}
-	p.nftApplication(&tcp, true, "tcp dport 53 return", fmt.Sprintf("meta l4proto tcp redirect to :%d", p.TCPPort))
+	p.nftApplication(&tcp, true, "tcp dport 53 return", "meta l4proto tcp redirect to :"+p.tcpRedirectPorts())
 	chains := []nftChain{dns, tcp}
 	if p.Mode == model.InterceptTProxy {
 		udp := nftChain{name: "udp_tproxy", kind: "filter", hook: "prerouting", priority: -97}

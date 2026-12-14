@@ -204,7 +204,7 @@ assert_fw4_dstnat() {
 assert_native_hook() {
     hook=$(nft -n -y list chain ip keenproxy "$1")
     printf '%s\n' "$hook" | grep -F "$2"
-    printf '%s\n' "$hook" | grep -F "$3"
+    printf '%s\n' "$hook" | grep -E "$3"
 }
 assert_native_interception() {
     assert_firewall_status nftables
@@ -213,8 +213,8 @@ assert_native_interception() {
         test "$(printf '%s' "$status" | jsonfilter -e "@.hooks.$chain")" = true
     done
     assert_native_hook dns 'type nat hook prerouting priority -99;' 'redirect to :5354'
-    assert_native_hook tcp_redirect 'type nat hook prerouting priority -98;' 'redirect to :7901'
-    assert_native_hook udp_tproxy 'type filter hook prerouting priority -97;' 'tproxy to 127.0.0.1:7902'
+    assert_native_hook tcp_redirect 'type nat hook prerouting priority -98;' 'redirect to :7901-7932([[:space:]]|$)'
+    assert_native_hook udp_tproxy 'type filter hook prerouting priority -97;' 'tproxy to 127\.0\.0\.1:7902'
     assert_native_hook quic_guard 'type filter hook forward priority -5;' 'reject'
     hooks=$(nft list table ip keenproxy)
     test "$(printf '%s\n' "$hooks" | grep -cE '^[[:space:]]*type [^[:space:]]+ hook ')" = 4

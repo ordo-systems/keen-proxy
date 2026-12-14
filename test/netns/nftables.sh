@@ -181,6 +181,80 @@ assert_interception() {
 	probe dnat-client tcp 198.51.100.2 5201 :0 '198.51.100.1'
 	probe dnat-client udp 198.51.100.2 5201 :0 'nat 198.51.100.1'
 }
+assert_shared_source_tcp() (
+	ip netns exec dnat-wan python3 - >"$work/shared-tcp.log" <<'PY' &
+from contextlib import ExitStack
+import socket
+
+with ExitStack() as stack:
+    listeners = [stack.enter_context(socket.socket()) for _ in range(2)]
+    for listener, addr in zip(listeners, ("198.51.100.2", "198.51.100.3")):
+        listener.bind((addr, 5202))
+        listener.listen()
+        listener.settimeout(10)
+    print("ready", flush=True)
+
+    # Keep both connections open and withhold replies until both requests arrive.
+    replies = []
+    for listener, expected in zip(listeners, (b"native-first\n", b"native-second\n")):
+        conn, peer = listener.accept()
+        stack.enter_context(conn)
+        conn.settimeout(5)
+        with conn.makefile("rb") as request:
+            data = request.readline(64)
+        assert data == expected, (listener.getsockname(), data)
+        replies.append((conn, peer[0].encode() + b" " + data))
+    for conn, reply in replies:
+        conn.sendall(reply)
+PY
+	peer=$!
+	trap 'kill "$peer" 2>/dev/null || :; wait "$peer" || :' EXIT
+	for attempt in $(seq 1 50); do
+		if grep -qx ready "$work/shared-tcp.log"; then break; fi
+		kill -0 "$peer" && [ "$attempt" -lt 50 ] || fail "shared-source TCP peer did not start"
+		sleep 0.1
+	done
+	ip netns exec dnat-client python3 - "$$" <<'PY' || fail "native same-source TCP REDIRECT"
+import socket
+import subprocess
+import sys
+import time
+
+source = "192.168.77.10"
+with socket.socket() as first, socket.socket() as second:
+    for sock in (first, second):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(5)
+    first.bind((source, 0))
+    second.bind(first.getsockname())
+    first.connect(("198.51.100.2", 5202))
+    second.connect(("198.51.100.3", 5202))
+
+    # Inspect the router's two live sockets for the exact shared client tuple.
+    client = f"{source}:{first.getsockname()[1]}"
+    command = ["nsenter", "-t", sys.argv[1], "-n", "ss", "-Htn", "state", "established",
+               "src", "192.168.77.1", "and", "dst", client]
+    for _ in range(20):
+        rows = subprocess.check_output(command, text=True, timeout=2).splitlines()
+        if len(rows) >= 2:
+            break
+        time.sleep(0.05)
+    ports = {int(row.split()[-2].rsplit(":", 1)[1]) for row in rows}
+    assert len(rows) == len(ports) == 2 and all(7901 <= port <= 7932 for port in ports), rows
+    print("     native translated TCP destination ports:", *sorted(ports))
+
+    requests = ((first, b"native-first\n"), (second, b"native-second\n"))
+    for sock, request in requests:
+        sock.sendall(request)
+    for sock, request in requests:
+        with sock.makefile("rb") as response:
+            reply = response.readline(64)
+        assert reply == b"198.51.100.1 " + request, (sock.getpeername(), reply)
+PY
+	wait "$peer" || fail "shared-source TCP peer did not serve both flows"
+	trap - EXIT
+	echo 'ok   native nftables: concurrent TCP flows share a client IP and port but reach distinct destinations'
+)
 assert_hairpin() {
 	probe dnat-client tcp 198.51.100.1 5201 :0 '192.168.77.1'
 	probe dnat-client udp 198.51.100.1 5201 :0 'nat 192.168.77.1'
@@ -209,6 +283,7 @@ wait_active startup
 route_mark 0x14000 | grep -q '^local ' || fail "configured policy mark did not route locally"
 route_mark 0x10000 | grep -q 'dev dnat-wan' || fail "unrelated mark unexpectedly routes locally"
 assert_interception
+assert_shared_source_tcp
 for transport in +notcp +tcp; do
 	dns_probe "$transport" 192.168.77.10 blocked.fixture.test 0.0.0.0 ||
 		fail "selected client DNS interception: $transport"

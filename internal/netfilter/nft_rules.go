@@ -121,7 +121,12 @@ func nftRuleJSON(rule string) ([]nftExpr, error) {
 			match("==", nftExpr{"fib": nftExpr{"result": "type", "flags": []any{"daddr"}}}, words[3])
 			take(4)
 		case len(words) == 3 && words[0] == "redirect" && words[1] == "to" && strings.HasPrefix(words[2], ":"):
-			add("redirect", nftExpr{"port": port(words[2][1:])})
+			first, last, ranged := strings.Cut(words[2][1:], "-")
+			var target any = port(first)
+			if ranged {
+				target = nftExpr{"range": []any{target, port(last)}}
+			}
+			add("redirect", nftExpr{"port": target})
 			take(3)
 		case len(words) == 11 && words[0] == "tproxy" && words[1] == "to" &&
 			strings.Join(words[3:9], " ") == "meta mark set meta mark |" && words[10] == "accept":

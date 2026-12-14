@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -100,42 +101,55 @@ add rule ip nat indirect goto KEENPROXY_TCP
 	apply()
 	apply() // atomic replacement must not duplicate rules or chains
 
+	redirectHandle := func(chain string, port any) uint64 {
+		t.Helper()
+		raw, err := run.Capture(ctx, "nft", "-j", "-a", "list", "chain", "ip", "keenproxy", chain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var live struct {
+			NFTables []struct {
+				Rule struct {
+					Handle uint64
+					Expr   []struct{ Redirect *struct{ Port any } }
+				}
+			}
+		}
+		if err := json.Unmarshal(raw, &live); err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range live.NFTables {
+			for _, expr := range entry.Rule.Expr {
+				if expr.Redirect != nil && reflect.DeepEqual(expr.Redirect.Port, port) && entry.Rule.Handle != 0 {
+					return entry.Rule.Handle
+				}
+			}
+		}
+		t.Fatalf("no %s redirect to %v in: %s", chain, port, raw)
+		return 0
+	}
+
 	// Replace one redirect without changing the chain, rule count, or matches.
-	raw, err := run.Capture(ctx, "nft", "-j", "-a", "list", "chain", "ip", "keenproxy", "dns")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var live struct {
-		NFTables []struct {
-			Rule struct {
-				Handle uint64
-				Expr   []struct{ Redirect *struct{ Port int } }
-			}
-		}
-	}
-	if err := json.Unmarshal(raw, &live); err != nil {
-		t.Fatal(err)
-	}
-	var handle uint64
-	for _, entry := range live.NFTables {
-		for _, expr := range entry.Rule.Expr {
-			if expr.Redirect != nil && expr.Redirect.Port == 853 {
-				handle = entry.Rule.Handle
-				break
-			}
-		}
-		if handle != 0 {
-			break
-		}
-	}
-	if handle == 0 {
-		t.Fatal("no DNS redirect to replace")
-	}
+	handle := redirectHandle("dns", float64(853))
 	batch(fmt.Sprintf(`replace rule ip keenproxy dns handle %d iifname "br0" meta l4proto { tcp, udp } th dport 53 redirect to :1853`+"\n", handle))
 	if res := f.Check(ctx, p); res == nil || res.Chain != "dns" || res.Reason != "nft_hook_drift" {
 		t.Fatalf("changed DNS target not detected: %+v", res)
 	}
 	apply()
+
+	for _, drift := range []string{"7901-7931", "7901"} {
+		handle := redirectHandle("tcp_redirect", map[string]any{"range": []any{float64(7901), float64(7932)}})
+		batch(fmt.Sprintf(`replace rule ip keenproxy tcp_redirect handle %d iifname "br-guest.30" ip saddr 198.51.100.10 meta l4proto tcp redirect to :%s`+"\n", handle, drift))
+		if res := f.Check(ctx, p); res == nil || res.Chain != "tcp_redirect" || res.Reason != "nft_hook_drift" {
+			t.Fatalf("TCP redirect drift to %s not detected: %+v", drift, res)
+		}
+		t.Logf("detected TCP redirect drift to %s", drift)
+		apply()
+	}
+	p.TCPPort = 65535
+	apply()
+	redirectHandle("tcp_redirect", float64(65535))
+	t.Log("verified scalar TCP redirect to 65535")
 
 	batch("create table ip keenproxy_scope { comment \"separate table\"; }\n")
 	if err := f.PreflightNFT(ctx, p); err == nil {

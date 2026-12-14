@@ -21,6 +21,11 @@ func inspectNFT(ctx context.Context, configPath, arpPath, ruleSetDir string, ver
 	if cfg.Firewall.EffectiveBackend() != model.FirewallBackendNFTables {
 		return errors.New("operation requires firewall.backend: nftables")
 	}
+	if verify {
+		// The installed application rules use the daemon's neighbor snapshot.
+		// An empty snapshot still compiles the exact expected DNS rules.
+		arpPath = ""
+	}
 	out, err := compileDryRun(cfg, configPath, arpPath, ruleSetDir, func(_ error, reason string) (compile.Output, error) {
 		return compile.Output{}, errors.New(reason)
 	}, readTopology)
@@ -43,7 +48,7 @@ func inspectNFT(ctx context.Context, configPath, arpPath, ruleSetDir string, ver
 	if len(out.Plan.Interfaces) == 0 {
 		return errors.New("native nftables firewall has no eligible LAN ingress")
 	}
-	present, hooks, err := fw.NFTStatus(ctx, out.Plan)
+	present, hooks, err := fw.NFTHookStatus(ctx, out.Plan)
 	if err != nil {
 		return fmt.Errorf("inspect native nftables firewall: %w", err)
 	}

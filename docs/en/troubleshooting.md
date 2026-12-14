@@ -118,6 +118,8 @@ On releases that support the native backend, the CLI provides two checks for con
 - Before applying a change, use `keenproxy -check-nft -config /path/to/candidate.yaml` to validate the transaction and, in TPROXY mode, check for policy routing conflicts. This command installs nothing. Missing rules and routes can be created at startup; a successful check does not mean they are already active.
 - After startup or Apply, use `keenproxy -verify-nft -config /etc/keenproxy/config.yaml` to check the installed hooks and, in TPROXY mode, the policy route. This does not change firewall or routing state.
 
+The installer uses `-verify-nft` to check table ownership, the expected chains, hooks and priorities. It does not rebuild client rules from the current ARP table: a device can reconnect between daemon startup and the installer check. To check individual rules, use `GET /api/firewall/status`. The daemon compares them with the plan it actually installed.
+
 | Field | What it reports |
 | --- | --- |
 | `backend`, `state`, `process_running` | The runtime's backend selection (`iptables` or `nftables`), interception state (`active`, `incomplete`, `inactive`, or `unknown`), and whether the daemon lifecycle is running. |

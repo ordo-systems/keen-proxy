@@ -415,7 +415,10 @@ func compileDryRun(cfg *model.Config, configPath, arpPath, ruleSetDir string, re
 	if topology.Ingress.Interfaces == nil {
 		topology.Ingress.Interfaces = cfg.LAN.IngressInterfaces()
 	}
-	neighbors, _ := devices.ReadARP(arpPath, topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
+	var neighbors devices.Neighbors
+	if arpPath != "" {
+		neighbors, _ = devices.ReadARP(arpPath, topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
+	}
 	out, err := compile.Compile(compile.Input{
 		Config: cfg, Neighbors: neighbors, RuleSetDir: ruleSetDir,
 		NativeRuleSetDir:  model.NativeRuleSetDir(configPath),

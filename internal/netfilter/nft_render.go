@@ -10,9 +10,10 @@ import (
 
 // nftChain describes the complete ordered program of a managed IPv4 hook.
 type nftChain struct {
-	name, kind, hook string
-	priority         int
-	rules            []string
+	name, kind, hook  string
+	priority          int
+	rules             []string
+	neighborDependent bool
 }
 
 // NFTBatch renders an exclusive create of KeenProxy's IPv4 table. It cannot
@@ -28,8 +29,8 @@ func (p Plan) NFTBatch() (string, error) {
 	// command. Add them as explicit commands within the same transaction.
 	fmt.Fprintf(&b, "create table ip %s { comment %q; }\n", nativeNFTTable, nativeNFTComment)
 	for _, c := range chains {
-		fmt.Fprintf(&b, "add chain ip %s %s { type %s hook %s priority %d; policy accept; }\n",
-			nativeNFTTable, c.name, c.kind, c.hook, c.priority)
+		fmt.Fprintf(&b, "add chain ip %s %s { type %s hook %s priority %d; policy %s; }\n",
+			nativeNFTTable, c.name, c.kind, c.hook, c.priority, nftHookPolicy)
 		for _, rule := range c.rules {
 			fmt.Fprintf(&b, "add rule ip %s %s %s\n", nativeNFTTable, c.name, rule)
 		}
@@ -38,8 +39,9 @@ func (p Plan) NFTBatch() (string, error) {
 }
 
 const (
-	nftDNSProto = "meta l4proto { tcp, udp }"
-	nftReject   = "reject with icmp type port-unreachable"
+	nftHookPolicy = "accept"
+	nftDNSProto   = "meta l4proto { tcp, udp }"
+	nftReject     = "reject with icmp type port-unreachable"
 )
 
 // nftChains leaves firewall4 in charge of host policy and native NAT. DNS and
@@ -102,6 +104,7 @@ func (p Plan) nftChains() ([]nftChain, error) {
 // application REDIRECT/TPROXY use the general bypass list; forwarded QUIC has
 // the same protected-prefix exceptions as the iptables plan.
 func (p Plan) nftApplication(c *nftChain, intercept bool, portReturn, action string) {
+	c.neighborDependent = true
 	if p.SourceCount() == 0 {
 		return
 	}

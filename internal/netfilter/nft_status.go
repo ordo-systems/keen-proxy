@@ -14,6 +14,17 @@ var errNFTUnsupportedOutput = errors.New("unrecognized nft JSON")
 // expressions. An absent table or known drift is reported as inactive hooks;
 // an inspection failure leaves the live state unknown.
 func (f *Firewall) NFTStatus(ctx context.Context, p Plan) (bool, map[string]bool, error) {
+	return f.nftStatus(ctx, p, true)
+}
+
+// NFTHookStatus verifies the installed hook structure and DNS rules without
+// comparing application rules that depend on the daemon's neighbor snapshot.
+// The daemon uses NFTStatus with its accepted plan for exact drift detection.
+func (f *Firewall) NFTHookStatus(ctx context.Context, p Plan) (bool, map[string]bool, error) {
+	return f.nftStatus(ctx, p, false)
+}
+
+func (f *Firewall) nftStatus(ctx context.Context, p Plan, exact bool) (bool, map[string]bool, error) {
 	want, err := p.nftChains()
 	if err != nil {
 		return false, nil, err
@@ -56,6 +67,10 @@ func (f *Firewall) NFTStatus(ctx context.Context, p Plan) (bool, map[string]bool
 		if got, ok := live.chains[c.name]; !ok || !got.matches(c) {
 			continue
 		}
+		if !exact && c.neighborDependent {
+			hooks[c.name] = true
+			continue
+		}
 		ok, err := nftRulesMatch(c.rules, live.rules[c.name])
 		if err != nil {
 			return true, hooks, err
@@ -81,7 +96,7 @@ type nftLiveChain struct {
 }
 
 func (c nftLiveChain) matches(want nftChain) bool {
-	return c.Type == want.kind && c.Hook == want.hook && c.Prio != nil && *c.Prio == want.priority && c.Policy == "accept"
+	return c.Type == want.kind && c.Hook == want.hook && c.Prio != nil && *c.Prio == want.priority && c.Policy == nftHookPolicy
 }
 
 type nftLiveHooks struct {

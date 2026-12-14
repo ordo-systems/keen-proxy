@@ -149,6 +149,9 @@ func configChanges(prev, cfg *model.Config) string {
 	if !reflect.DeepEqual(prev.Intercept, cfg.Intercept) {
 		parts = append(parts, "interception changed")
 	}
+	if !reflect.DeepEqual(prev.InterceptionBypass, cfg.InterceptionBypass) {
+		parts = append(parts, "interception bypass changed")
+	}
 	if before, after := prev.Firewall.EffectiveBackend(), cfg.Firewall.EffectiveBackend(); before != after {
 		parts = append(parts, fmt.Sprintf("firewall backend: %s → %s", before, after))
 	}

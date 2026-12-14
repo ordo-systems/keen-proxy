@@ -232,6 +232,14 @@ export interface Config {
   lan: { interface: string; wan: string; additional_interfaces?: string[] }
   dns: DNSConfig
   intercept: { mode: InterceptMode; tcp_port: number; udp_port: number; fwmark: number; route_table: number }
+  interception_bypass?: {
+    name: string
+    enabled: boolean
+    interface?: string
+    sources: string[]
+    destinations: string[]
+    protocols: ('tcp' | 'udp')[]
+  }[]
   openwrt_scope?: {
     ingress: string
     group: string

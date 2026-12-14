@@ -67,6 +67,8 @@ type Config struct {
 	Groups        []Group        `yaml:"groups" json:"groups"`
 	Networks      []Network      `yaml:"networks" json:"networks"`
 	Clients       []Client       `yaml:"clients" json:"clients"`
+	// InterceptionBypass is independent of the client and network policies.
+	InterceptionBypass []InterceptionBypass `yaml:"interception_bypass,omitempty" json:"interception_bypass,omitempty"`
 	// NDMSPolicy is the legacy single policy, which uses all rule groups.
 	NDMSPolicy string `yaml:"ndms_policy,omitempty" json:"ndms_policy,omitempty"`
 	// NDMSProfiles opts into routing by router policy, including profiles with no assigned groups.
@@ -235,15 +237,16 @@ const MaxFirewallRules = 16_384
 
 // boundMultiLANRules caps interface-scoped rules before compilation, including
 // client policies whose ARP addresses may appear after Apply.
-func (c *Config) boundMultiLANRules(add func(string, ...any)) {
+func (c *Config) boundMultiLANRules(matches []BypassMatch, add func(string, ...any)) {
 	if len(c.LAN.AdditionalInterfaces) == 0 {
 		return
 	}
 	// Two DNS redirects, up to four guard rules, and at most three rules per
 	// bypass address or participating source (TCP, UDP and QUIC).
 	perInterface := 6 + 3*(len(c.DNS.BypassSources)+len(c.Networks)+len(c.Clients))
-	if len(c.LAN.AdditionalInterfaces)+1 > MaxFirewallRules/perInterface {
-		add("lan.additional_interfaces: exceeds the multi-interface firewall rule budget; reduce interfaces, source policies or DNS bypass addresses")
+	remaining := MaxFirewallRules - ScopedBypassCount(matches, c.Intercept.Mode)
+	if len(c.LAN.AdditionalInterfaces)+1 > remaining/perInterface {
+		add("lan.additional_interfaces: exceeds the multi-interface firewall rule budget; reduce interfaces, source policies or bypass rules")
 	}
 }
 
@@ -664,7 +667,6 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	c.validateLocalPresets(add)
 	c.validateNativeRuleSets(add)
 	c.LAN.validate(add)
-	c.boundMultiLANRules(add)
 	c.validateOpenWrtScope(add)
 	switch backend := c.Firewall.EffectiveBackend(); backend {
 	case FirewallBackendIPTables:
@@ -692,6 +694,11 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 		add("intercept.route_table: %d outside range 1–252", c.Intercept.RouteTable)
 	}
 	fakeIP := len(c.fakeIPNames(add)) != 0
+	matches, err := c.BypassMatches(fakeIP)
+	if err != nil {
+		add("interception_bypass: %v", err)
+	}
+	c.boundMultiLANRules(matches, add)
 	if fakeIP && c.Firewall.Backend == FirewallBackendNFTables {
 		add("fake_ip: cannot be combined with firewall.backend nftables")
 	}

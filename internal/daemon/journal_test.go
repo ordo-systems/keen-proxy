@@ -37,3 +37,15 @@ func TestConfigChangesFirewallBackend(t *testing.T) {
 		})
 	}
 }
+
+func TestConfigChangesInterceptionBypass(t *testing.T) {
+	cfg := &model.Config{InterceptionBypass: []model.InterceptionBypass{{
+		Name: "Directory", Enabled: true, Sources: []string{"192.168.7.10"},
+		Destinations: []string{"203.0.113.8"}, Protocols: []string{"tcp"},
+	}}}
+	next := &model.Config{InterceptionBypass: cfg.Clone().InterceptionBypass}
+	next.InterceptionBypass[0].Enabled = false
+	if got := configChanges(cfg, next); got != "interception bypass changed" {
+		t.Fatalf("audit summary = %q", got)
+	}
+}

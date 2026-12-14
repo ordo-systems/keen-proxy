@@ -14,6 +14,7 @@ License texts for the sources listed below are under `LICENSES/` inside the noti
 
 | Preset | Sources |
 |---|---|
+| `telegram` | [`telegram.cidr`](https://core.telegram.org/resources/cidr.txt), checked 2026-12-14, SHA-256 `3ecd072cedf72eceee6961b18a51e37f905d5ce4a656a5d24cf5fea63e6ec651` |
 | `ru-banks` | `v2fly` (category-bank-ru); `local` (ru-banks-extra.txt) |
 | `ru-finance` | `local` (ru-finance.txt) |
 | `ru-sber` | `local` (ru-sber.txt) |
@@ -26,6 +27,7 @@ License texts for the sources listed below are under `LICENSES/` inside the noti
 | `github` | `local` (github-additions.txt) |
 | `openai` | `local` (openai-additions.txt) |
 | `meta` | `v2fly` (meta) |
+| `roblox` | `v2fly` (roblox); [`roblox.cidr`](https://rdap.arin.net/registry/ip/128.116.0.0), checked 2026-12-14, SHA-256 `0c8b3b8d3189daee14e01d7f14b33cbc255d1b5cb760692382bc9e3b59e44ce3` |
 
 ## Discord media IPv4
 

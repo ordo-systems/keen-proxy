@@ -239,7 +239,7 @@ func New(opt Options) *Daemon {
 	}
 	if opt.DeviceNames == nil {
 		native := opt.NativeOpenWrt
-		opt.DeviceNames = devices.NewNameLookupForPlatform(func() bool { return !native && ndmsPlatformReady() })
+		opt.DeviceNames = devices.NewNameLookup(func() bool { return !native && ndmsPlatformReady() })
 	}
 	if opt.WatchInterval == 0 {
 		opt.WatchInterval = 30 * time.Second

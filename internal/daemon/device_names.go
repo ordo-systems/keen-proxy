@@ -49,7 +49,7 @@ func (d *Daemon) refreshDeviceNames(ctx context.Context, now time.Time) {
 	defer cancel()
 	lookup := d.opt.DeviceNames
 	if lookup == nil {
-		lookup = devices.LocalNames
+		lookup = devices.NewNameLookup(func() bool { return !d.opt.NativeOpenWrt && ndmsPlatformReady() })
 	}
 	names := lookup(ctx, neighbors)
 	d.mu.Lock()

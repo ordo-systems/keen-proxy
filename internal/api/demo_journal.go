@@ -80,8 +80,14 @@ func (d *Demo) addDemoRoute(t time.Time) {
 	d.mu.Unlock()
 	ip := demoClients[rand.IntN(len(demoClients))]
 	e := journal.Entry{DestinationPort: 443, Time: t, Client: ip + ":" + strconv.Itoa(40000+rand.IntN(25000)), Network: "tcp"}
+	var owner string
 	for _, dev := range d.Devices() {
 		if dev.IP == ip {
+			if owner != "" && owner != dev.MAC {
+				e.ClientName = ""
+				break
+			}
+			owner = dev.MAC
 			e.ClientName = cmp.Or(dev.Client, dev.RouterLabel, dev.Hostname)
 		}
 	}

@@ -130,7 +130,7 @@ func TestJournalStreamStalledWrite(t *testing.T) {
 func TestJournalStreamPeerDisconnect(t *testing.T) {
 	for _, proto := range []int{1, 2} {
 		t.Run(fmt.Sprintf("HTTP/%d", proto), func(t *testing.T) {
-			s, _ := newServer()
+			s, d := newServer()
 			h := s.Handler()
 			done := make(chan struct{})
 			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -148,7 +148,7 @@ func TestJournalStreamPeerDisconnect(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/journal/system/stream", nil)
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/journal/routes/stream", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -169,6 +169,11 @@ func TestJournalStreamPeerDisconnect(t *testing.T) {
 				if got := resp.Header.Get(name); got != want {
 					t.Errorf("%s = %q, want %q", name, got, want)
 				}
+			}
+
+			d.journals[journal.Routes].Add(journal.Entry{Network: "dns", Client: "192.0.2.2:53", ClientName: "Desk phone"})
+			if e := readStreamEntry(t, bufio.NewReader(resp.Body)); e.ClientName != "Desk phone" || e.Client != "192.0.2.2:53" {
+				t.Fatal(e)
 			}
 
 			// A local transport close should release the handler between heartbeats.
@@ -347,10 +352,14 @@ func readStreamEntry(t *testing.T, r *bufio.Reader) journal.Entry {
 		if !ok {
 			continue
 		}
-		var e journal.Entry
+		var e struct {
+			journal.Entry
+			Name string `json:"client_name"`
+		}
 		if err := json.Unmarshal([]byte(data), &e); err != nil {
 			t.Fatalf("decode %q: %v", data, err)
 		}
-		return e
+		e.Entry.ClientName = e.Name
+		return e.Entry
 	}
 }

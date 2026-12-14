@@ -25,7 +25,7 @@ import { routerInterfaceName } from '../routerInterface'
 import { ndmsRoutingProfiles } from '../ndmsPolicy'
 import { hasDirectSource, type DirectSourceKey } from '../directSources'
 import {
-  canResetClientOverride, clientOverridesPolicy, clientRoutingView, clientTargetOverride, networkParticipationMode, networkRoutingMode,
+  canResetClientOverride, clientOverridesPolicy, clientRoutingView, clientTargetOverride, displayedClientTarget, networkParticipationMode, networkRoutingMode,
   networkRoutingPolicy, participationPolicy, policyNetwork, resetClientOverride, routingPolicy,
   selectedRouting, setManualNetworkMode, type ClientRoutingPolicy,
 } from '../clientRouting'
@@ -395,7 +395,8 @@ function rowName(r: Row) {
 }
 
 function connectionText(r: PolicyRow) {
-  if (r.effective.mode === 'full' && r.effective.target) return targetLabel(r.effective.target)
+  const target = displayedClientTarget(r.effective)
+  if (target) return targetLabel(target)
   return r.effective.mode === 'split' ? t('clients.byRuleGroups') : t('clients.directNoTunnel')
 }
 

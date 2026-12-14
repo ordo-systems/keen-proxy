@@ -30,9 +30,10 @@ type LeaseName struct {
 
 // NameResolver injects local DHCP and PTR sources for bounded background discovery.
 type NameResolver struct {
-	Leases  func(context.Context) []LeaseName
-	Reverse func(context.Context, netip.Addr) (string, error)
-	Next    *int // optional cursor; the owning background worker calls Lookup serially
+	CanReadLeases func() bool // optional platform gate; PTR is independent
+	Leases        func(context.Context) []LeaseName
+	Reverse       func(context.Context, netip.Addr) (string, error)
+	Next          *int // optional cursor; the owning background worker calls Lookup serially
 }
 
 // cleanName rejects absent, oversized, or whitespace/control-bearing hostnames.
@@ -81,7 +82,9 @@ func (r NameResolver) Lookup(ctx context.Context, neighbors map[string]netip.Add
 	if ctx.Err() != nil {
 		return out
 	}
-	addLeaseNames(out, r.Leases(ctx), neighbors)
+	if r.CanReadLeases == nil || r.CanReadLeases() {
+		addLeaseNames(out, r.Leases(ctx), neighbors)
+	}
 	r.addReverseNames(ctx, out, neighbors)
 	return out
 }
@@ -146,19 +149,9 @@ func LocalNames(ctx context.Context, neighbors map[string]netip.Addr) map[string
 }
 
 // NewNameLookup owns a cursor for one serial background discovery worker.
-func NewNameLookup() func(context.Context, map[string]netip.Addr) map[string]Name {
-	return NewNameLookupForPlatform(func() bool { return true })
-}
-
-// NewNameLookupForPlatform keeps local PTR available without invoking a vendor CLI.
-func NewNameLookupForPlatform(keenetic func() bool) func(context.Context, map[string]netip.Addr) map[string]Name {
+func NewNameLookup(keenetic func() bool) func(context.Context, map[string]netip.Addr) map[string]Name {
 	next := 0
-	resolver := NameResolver{Leases: func(ctx context.Context) []LeaseName {
-		if !keenetic() {
-			return nil
-		}
-		return keeneticLeases(ctx)
-	}, Reverse: localPTR, Next: &next}
+	resolver := NameResolver{CanReadLeases: keenetic, Leases: keeneticLeases, Reverse: localPTR, Next: &next}
 	return resolver.Lookup
 }
 

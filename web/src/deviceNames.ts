@@ -21,7 +21,7 @@ export function orderClients<T extends { mac: string, ip: string }>(
   if (!order) return rows
   const descending = order.startsWith('-')
   const column = descending ? order.slice(1) : order
-  const collator = new Intl.Collator(locale, { numeric: true, sensitivity: 'base' })
+  const collator = new Intl.Collator(locale, { numeric: column !== 'mac', sensitivity: 'base' })
   const value = (row: T) => {
     switch (column) {
       case 'name': return name(row)

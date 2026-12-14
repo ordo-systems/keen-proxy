@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { clientOrder, deviceDisplayName, deviceMatches, orderClients, type ClientOrder } from '../src/deviceNames.ts'
+import { clientRouting, displayedClientTarget } from '../src/clientRouting.ts'
+
+test('MAC octets are hexadecimal and an off client keeps its planned connection', () => {
+  const rows = [
+    { ip: '', mac: '02:00:00:00:00:0a', target: 'Alpha' },
+    { ip: '', mac: '02:00:00:00:00:02', target: 'Bravo' },
+  ]
+  const connection = (row: typeof rows[number]) => {
+    const policy = clientRouting({ ...row, name: '', mode: 'off' })
+    return displayedClientTarget(policy) ?? 'Direct'
+  }
+  assert.deepEqual(orderClients(rows, 'mac', 'en', () => '', connection, () => false), [rows[1], rows[0]])
+  assert.deepEqual(orderClients(rows, 'connection', 'en', () => '', connection, () => false), rows)
+})
 
 test('one network mixes configured and discovered rows without touching the draft', () => {
   const rows = [

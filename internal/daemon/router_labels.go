@@ -64,7 +64,8 @@ func (d *Daemon) publishClientsLocked(now time.Time) {
 	manual := map[string]string{}
 	if cfg := d.live.Load(); cfg != nil {
 		for _, c := range cfg.Clients {
-			if mac, err := net.ParseMAC(c.MAC); err == nil {
+			// A large imported name must not evict the event from the journal.
+			if mac, err := net.ParseMAC(c.MAC); err == nil && len(c.Name) <= 253 && strings.IndexFunc(c.Name, unsafeLabelRune) < 0 {
 				manual[mac.String()] = c.Name
 			}
 		}

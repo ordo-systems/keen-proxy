@@ -249,11 +249,14 @@ test('demo journal filters, paginates and keeps prior routes after Apply', () =>
   assert.ok(filtered.entries.every(e => e.outbound === first.entries[0]!.outbound))
   assert.equal(demo.journal('routes', { limit: 12 }).has_more, false)
   const config = demo.config()
+  config.clients!.find(c => c.mac === '02:00:00:00:00:10')!.name = 'New phone'
+  assert.equal(demo.journal('routes', { q: 'New phone' }).entries.length, 0)
   config.connections = []
   config.groups = []
   demo.save(config)
   now += 3000
   const newest = demo.journal('routes').entries
+  assert.equal(newest[0]!.client_name, 'New phone')
   assert.equal(newest[0]!.outbound, 'direct')
   assert.deepEqual(newest[1], first.entries[0])
   assert.equal(demo.journal('audit').entries[0]!.action, 'config.apply')

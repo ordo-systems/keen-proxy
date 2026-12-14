@@ -62,7 +62,7 @@ func TestNameValidationAndCancellation(t *testing.T) {
 	if len(LocalNames(ctx, nil)) != 0 {
 		t.Fatal("canceled local lookup")
 	}
-	if len(NewNameLookup()(ctx, nil)) != 0 {
+	if len(NewNameLookup(nil)(ctx, nil)) != 0 {
 		t.Fatal("canceled background lookup")
 	}
 	if _, err := localPTR(ctx, netip.MustParseAddr("192.0.2.10")); err == nil {
@@ -157,6 +157,29 @@ func TestLocalReverseDNSDoesNotRequestRecursion(t *testing.T) {
 	}
 	if time.Since(started) >= 800*time.Millisecond {
 		t.Fatal("individual DNS timeout was not bounded")
+	}
+}
+
+func TestPlatformGatePreservesLocalPTR(t *testing.T) {
+	const mac = "02:00:00:00:00:01"
+	ip := netip.MustParseAddr("192.0.2.2")
+	enabled := false
+	calls := 0
+	r := NameResolver{
+		CanReadLeases: func() bool { return enabled },
+		Leases: func(context.Context) []LeaseName {
+			calls++
+			return []LeaseName{{MAC: mac, IP: ip, Hostname: "lease"}}
+		},
+		Reverse: func(context.Context, netip.Addr) (string, error) { return "printer.local", nil },
+	}
+	neighbors := map[string]netip.Addr{mac: ip}
+	if got := r.Lookup(t.Context(), neighbors)[mac]; got.Hostname != "printer.local" || calls != 0 {
+		t.Fatal(got, calls)
+	}
+	enabled = true
+	if got := r.Lookup(t.Context(), neighbors)[mac]; got.Hostname != "lease" || calls != 1 {
+		t.Fatal(got, calls)
 	}
 }
 

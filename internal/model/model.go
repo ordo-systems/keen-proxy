@@ -67,6 +67,8 @@ type Config struct {
 	Groups        []Group        `yaml:"groups" json:"groups"`
 	Networks      []Network      `yaml:"networks" json:"networks"`
 	Clients       []Client       `yaml:"clients" json:"clients"`
+	// InterceptionBypass is independent of the client and network policies.
+	InterceptionBypass []InterceptionBypass `yaml:"interception_bypass,omitempty" json:"interception_bypass,omitempty"`
 	// NDMSPolicy is the legacy single policy, which uses all rule groups.
 	NDMSPolicy string `yaml:"ndms_policy,omitempty" json:"ndms_policy,omitempty"`
 	// NDMSProfiles opts into routing by router policy, including profiles with no assigned groups.
@@ -666,6 +668,9 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	c.LAN.validate(add)
 	c.boundMultiLANRules(add)
 	c.validateOpenWrtScope(add)
+	if _, err := c.BypassMatches(); err != nil {
+		add("interception_bypass: %v", err)
+	}
 	switch backend := c.Firewall.EffectiveBackend(); backend {
 	case FirewallBackendIPTables:
 	case FirewallBackendNFTables:

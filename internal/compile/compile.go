@@ -208,7 +208,16 @@ func Compile(in Input) (Output, error) {
 		bypass = append(bypass, netip.PrefixFrom(a, 32))
 	}
 	fakeIPNames := c.FakeIPNames()
+	matches, err := c.BypassMatches()
+	if err != nil {
+		return Output{}, fmt.Errorf("interception_bypass: %w", err)
+	}
 	if len(fakeIPNames) != 0 {
+		for _, match := range matches {
+			if match.Destination.Overlaps(fakeip.Prefix) {
+				return Output{}, fmt.Errorf("interception_bypass: %w (%s)", ErrFakeIPPoolConflict, match.Destination)
+			}
+		}
 		for _, prefixes := range [][]netip.Prefix{bypass, in.ProtectedPrefixes} {
 			for _, prefix := range prefixes {
 				if prefix.Overlaps(fakeip.Prefix) {
@@ -247,6 +256,8 @@ func Compile(in Input) (Output, error) {
 		FWMark:            c.Intercept.FWMark,
 		Bypass:            bypass,
 		ProtectedPrefixes: in.ProtectedPrefixes,
+
+		InterceptionBypass: matches,
 	}
 	if scope != nil {
 		plan.OpenWrtScope = &scope.plan

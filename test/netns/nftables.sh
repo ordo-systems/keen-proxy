@@ -53,6 +53,8 @@ cat >"$work/config.yaml" <<YAML
 lan: {interface: br-dnat}
 firewall: {backend: nftables}
 intercept: {mode: tproxy, fwmark: 16384, route_table: 121}
+interception_bypass:
+  - {name: Native, enabled: true, interface: br-dnat, sources: [192.168.77.12], destinations: [198.51.100.2], protocols: [tcp, udp]}
 api: {listen: '127.0.0.1:8086', token_file: '$work/token'}
 dns: {listen: '0.0.0.0:5354', upstreams: ['udp://198.51.100.2:53'], bypass_sources: ['192.168.77.11']}
 networks:
@@ -178,6 +180,7 @@ route_mark() {
 	ip -4 route get 198.51.100.2 from 192.168.77.10 iif br-dnat mark "$1"
 }
 assert_interception() {
+	assert_native_bypass
 	probe dnat-client tcp 198.51.100.2 5201 :0 '198.51.100.1'
 	probe dnat-client udp 198.51.100.2 5201 :0 'nat 198.51.100.1'
 }

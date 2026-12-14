@@ -96,6 +96,12 @@ PY
 # 443 is occupied by the WAN echo server, so originate the reply-direction
 # probe from a second address without a listener on that port.
 ip -n dnat-wan addr add 198.51.100.3/24 dev eth0
+ip -n dnat-client addr add 192.168.77.12/24 dev eth0
+assert_native_bypass() {
+	probe dnat-client tcp 198.51.100.2 5201 192.168.77.12:0 '192.168.77.12'
+	probe dnat-client udp 198.51.100.2 5201 192.168.77.12:0 'nat 192.168.77.12'
+	probe dnat-client udp 198.51.100.2 443 192.168.77.12:0 'no reply'
+}
 if [ "$backend" = native ]; then
 	. /work/test/netns/nftables.sh
 	exit
@@ -114,6 +120,8 @@ for mode in tproxy redirect; do
 	cat >"$work/config.yaml" <<YAML
 lan: {interface: br-dnat}
 intercept: {mode: $mode}
+interception_bypass:
+  - {name: Native, enabled: true, interface: br-dnat, sources: [192.168.77.12], destinations: [198.51.100.2], protocols: [tcp, udp]}
 networks:
   - {name: LAN, cidr: 192.168.77.0/24, mode: split}
 YAML
@@ -129,6 +137,8 @@ YAML
 		kill -0 "$daemon" && [ "$attempt" -lt 50 ] || fail "startup: $mode"
 		sleep 0.1
 	done
+	assert_native_bypass
+	probe dnat-client tcp 198.51.100.2 5201 :0 '198.51.100.1'
 	probe dnat-client tcp 198.51.100.1 5201 :0 '192.168.77.1'
 	probe dnat-client udp 198.51.100.1 5201 :0 'nat 192.168.77.1'
 	# Source port 443 exercises the post-NAT QUIC exception on the reply too.

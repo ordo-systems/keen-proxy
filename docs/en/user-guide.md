@@ -512,6 +512,24 @@ Open **Settings** with the gear icon. On narrow screens, choose a section from t
 
 The interception mode is separate from the firewall backend. On OpenWrt, use the [YAML workflow for native nftables](getting-started.md#openwrt-firewall-backend) to change the backend.
 
+### Leave selected connections to the router { #interception-bypass }
+
+Use **Settings → Network and interception → Native routing exceptions → Add exception** when one client needs native access to a server but should keep Split routing elsewhere. Enter a name, source and destination IPv4 addresses or networks, choose TCP, UDP or both, and select **Apply**. Use a fixed client address or DHCP reservation. Test with a new connection: existing connections can retain their NAT state.
+
+Unlike **Direct**, matching traffic skips the proxy, including its application routing and block rules. The router still controls forwarding, firewall, DNAT, hairpin NAT and SNAT. UDP exceptions affect only TPROXY. Port 53 still follows DNS settings (`dns.bypass_sources`); QUIC rejection, encrypted DNS protection and the separate OpenWrt scope remain in force. With FakeIP active, an enabled exception cannot overlap the synthetic destination pool `198.18.0.0/15`.
+
+The same optional top-level list is available in YAML and the full `/api/config` document. Each enabled rule matches every combination of its sources, destinations and protocols. Omit `interface` for all configured LAN interfaces. Use network addresses for CIDRs (`/1`–`/32`). The total limit is 1,024 combinations including disabled rules.
+
+```yaml
+interception_bypass:
+  - name: Directory
+    enabled: true
+    interface: br0
+    sources: [192.168.7.10]
+    destinations: [203.0.113.8]
+    protocols: [tcp, udp]
+```
+
 ### Configure DNS { #configure-dns }
 
 ![DNS settings with upstream resolvers, DNS route, and the settings navigation](../assets/screenshots/en-settings.png)

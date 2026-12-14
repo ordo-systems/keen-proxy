@@ -39,6 +39,14 @@ With the [native nftables backend](getting-started.md#openwrt-firewall-backend),
 | `dns_guard_input` (encrypted DNS blocking enabled) | Filter input | `-5` |
 | `dns_guard_forward` (encrypted DNS blocking enabled) | Filter forward | `-6` |
 
+### How TPROXY groups UDP sessions { #tproxy-udp-sessions }
+
+If the compiled routing configuration includes at least one [Direct exit with a bound source address](user-guide.md#direct-source-address), including a Direct fallback, the engine keeps a separate UDP session for each combination of source IP and port and destination IP and port. Each session gets its own routing decision when it starts. This applies to the entire shared TPROXY listener, including clients that use the system source address and traffic routed through a tunnel, not just traffic that uses the binding.
+
+If no bound Direct exit is created, KeenProxy keeps the existing mapping. Datagrams from the same client socket can share a session across destinations and reuse its initial route decision, even if another destination would match a different rule on its own. A saved binding that does not result in a bound exit, such as a binding for a device whose LAN address is not yet known, does not enable isolation on its own. This does not change which packets are intercepted or how REDIRECT handles traffic.
+
+Separate sessions can consume more memory and outbound sockets when an application contacts many destinations from one socket. Different peers may see different source ports even though the client used the same socket. A source port learned from a STUN server may not work for another peer, which can affect games and calls that rely on UDP hole punching. Session grouping does not control how NAT rewrites addresses or ports.
+
 ### TCP REDIRECT ports { #tcp-redirect-ports }
 
 In both interception modes, ordinary TCP REDIRECT uses the inclusive range from `intercept.tcp_port` (the base port) through `min(base + 31, 65535)`. The default is TCP `7901–7932`. KeenProxy must bind every TCP port in the range; if another service occupies any of them, the bind fails. UDP TPROXY is unchanged and still uses `intercept.udp_port` (UDP `7902` by default).
@@ -102,6 +110,8 @@ The next application connection carries its own destination IP and port. It may 
 2. A device override takes precedence over its network policy. **Full tunnel** selects the configured connection after the global checks. **Split** evaluates explicit domain, IP, and UDP port groups in group order, then DNS-derived IP matches for unnamed flows, then [Native SRS](user-guide.md#native-srs) in group order, then country and category groups. Unmatched split traffic goes Direct.
 3. The selected route can open a direct connection or use a proxy or tunnel. A direct connection opened by the engine and a packet that bypassed interception can both exit without a VPN, but only the former passed through the engine's routing decision. For a tunnel or proxy route, the router connects to the configured remote endpoint, which carries or relays traffic toward the original destination.
 
+[Direct source address settings](user-guide.md#direct-source-address) apply to the engine's built-in Direct exit, including a configured Direct failover. They do not affect packets that bypass the engine.
+
 For example, suppose **Store → Direct** matches an explicit domain, and a broader country rule sends traffic outside a selected country through a tunnel. A connection whose TLS SNI is `store.example` matches the explicit rule first. A second connection to the same IP with no readable name can still match Store if KeenProxy has a usable DNS mapping. Without that mapping or an explicit IP rule, the country rule may win. When ECH exposes an outer SNI, that visible name can prevent DNS fallback even though the real inner name is hidden.
 
 For domains and subdomains in enabled routing rules, KeenProxy removes `ech` from HTTPS records served by its DNS listener so clients can use an ordinary TLS SNI. It omits service bindings that require ECH. Names outside the rules keep ECH. KeenProxy leaves signed replies and DNSSEC queries with DO set unchanged, and preserves authenticated answers when the client requests the AD bit. This policy does not affect a previously cached ECH configuration or another resolver.
@@ -123,6 +133,8 @@ An HTTP probe URL with a hostname needs a usable IPv4 answer from KeenProxy's pr
 Ordinary probes reuse cached DNS addresses only within their TTL. If protected DNS depends on the failing VPN chain and cannot resolve the probe hostname, KeenProxy can reuse the last protected DNS address for the same probe target and DNS policy, even if its TTL was zero or has expired. This can switch traffic only to a later VPN in that chain: the active VPN must fail for `down_after` while the backup responds. This evidence can never select **Direct**.
 
 Switching can close existing connections, so clients may need to reconnect. The probe reports reachability and response time for its test URL. It cannot establish that a particular website, UDP application, or DNS resolver works through the same connection.
+
+If KeenProxy cannot undo a partially completed switch, [the panel marks the exit as unconfirmed](routing.md#fallback-chains). The last recorded selection does not prove which exit handled a request.
 
 ## How to trace one request { #how-to-trace-one-request }
 

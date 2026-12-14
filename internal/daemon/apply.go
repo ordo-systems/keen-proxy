@@ -82,6 +82,10 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		d.audit(by, "Configuration rejected", "config", "error", "validate configuration"+from)
 		return err
 	}
+	if err := ValidateDirectSources(cfg, d.DirectSources); err != nil {
+		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		return err
+	}
 	if err := ValidateDNSRouterVPN(cfg, nil); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
@@ -205,10 +209,10 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	runtimeIngressChanged := prev == nil || !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
 	// First activation, a rejected neighbor update, or any ingress change
 	// needs a fresh snapshot.
-	if activation != nil || prev == nil || ingressChanged || runtimeIngressChanged || d.neighborUpdatePending {
+	if activation != nil || prev == nil || ingressChanged || runtimeIngressChanged || d.neighborUpdatePending || d.boundClientFencePending {
 		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
 	}
-	routing, _ := d.ndms.candidate(cfg)
+	routing, _ := d.runtimeNDMSCandidateLocked(cfg)
 	if err := d.applyProtectedLocked(ctx, cfg, topology, routing, true); err != nil {
 		// Rollback must compile from the previous snapshot, not from draft ingress
 		// or a second ARP scan.
@@ -276,6 +280,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		return err
 	}
 	d.neighborUpdatePending = false
+	d.clearBoundClientFenceLocked()
 	var saveErr error
 	if activation != nil {
 		if err := d.finishRecoveryApplyLocked(ctx, cfg, save); err != nil {
@@ -497,7 +502,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		}
 		return atConfigStage(err, "publish rule sets")
 	}
-	coreCtx := engine.WithPostStartHook(ctx, d.reselectWith)
+	coreCtx := engine.WithPostStartHook(ctx, d.reselectBeforeAdmission)
 	if rebindScope {
 		coreCtx = engine.WithForcedRestart(coreCtx)
 	}
@@ -520,6 +525,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	} else if !restarted {
 		// A manual pick may change even when the compiled bytes do not.
 		d.reselectLocked()
+		d.publishRouteMetadataLocked()
 	}
 	d.dependenciesPending = false
 	d.domainFallback.Store(compile.NewDNSFallbackMatcher(cfg))
@@ -618,7 +624,11 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 // Every core start, including recovery and watchdog updates, must seed runtime
 // selections before admitting traffic. The caller holds d.mu.
 func (d *Daemon) applyCoreLocked(ctx context.Context, raw []byte) (bool, error) {
-	return d.eng.ApplyCtx(engine.WithPostStartHook(ctx, d.reselectWith), raw)
+	restarted, err := d.eng.ApplyCtx(engine.WithPostStartHook(ctx, d.reselectBeforeAdmission), raw)
+	if err == nil && !restarted {
+		d.publishRouteMetadataLocked()
+	}
+	return restarted, err
 }
 
 // dnsFrontendChanged ignores the firewall-only source exemptions.

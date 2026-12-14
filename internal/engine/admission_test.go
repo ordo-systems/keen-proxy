@@ -291,11 +291,23 @@ func TestPostStartHookRunsBeforeAdmission(t *testing.T) {
 			}
 			hookRan := false
 			var boundDuringHook bool
-			hook := func(func(string, string) bool) {
+			refuse := errors.New("selector unavailable")
+			hook := func(func(string, string) bool) error {
 				hookRan = true
-				boundDuringHook = tcpBound(t, port+31)
+				boundDuringHook = tcpBound(t, port) || tcpBound(t, port+31)
+				return refuse
 			}
-			if _, err := e.ApplyCtx(WithPostStartHook(context.Background(), hook), redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`)); err != nil {
+			newConfig := redirectConfig(port, `,"dns":{"servers":[{"type":"local","tag":"d"}]}`)
+			restarted, err := e.ApplyCtx(WithPostStartHook(context.Background(), hook), newConfig)
+			if restarted || !errors.Is(err, refuse) || e.Generation() != (Generation{}) || tcpBound(t, port) || tcpBound(t, port+31) {
+				t.Fatalf("rejected hook installed the core: restarted=%v, error=%v", restarted, err)
+			}
+			if !hookRan || boundDuringHook {
+				t.Fatalf("binding must wait for the hook, ran = %v, bound = %v", hookRan, boundDuringHook)
+			}
+			hookRan = false
+			accept := func(sel func(string, string) bool) error { _ = hook(sel); return nil }
+			if _, err := e.ApplyCtx(WithPostStartHook(context.Background(), accept), newConfig); err != nil {
 				t.Fatal(err)
 			}
 			if !hookRan || boundDuringHook {

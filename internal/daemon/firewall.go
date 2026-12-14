@@ -44,7 +44,7 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 		d.firewallRun.failed("apply_failed")
 		return err
 	}
-	if d.plan.FakeIP || isNativeNFT(d.plan) {
+	if d.plan.FakeIP || isNativeNFT(d.plan) || d.boundClientFencePending {
 		if failed := d.opt.Firewall.Check(ctx, d.plan); failed != nil {
 			d.planPending = true
 			d.firewallRun.failed("verify_failed")
@@ -173,8 +173,16 @@ func (d *Daemon) ensureDetachedScopeGuard(ctx context.Context) bool {
 // checkFirewall runs under d.mu. An installed or pending plan can be repaired;
 // a pending plan must be applied even if residual entry jumps pass inspection.
 func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
-	if ctx.Err() != nil || d.planDetachPending || d.rollbackPending != nil ||
-		d.dependenciesPending || (!d.planOn && !d.planPending) {
+	if d.dependenciesPending {
+		return
+	}
+	d.checkAcceptedFirewall(ctx, trigger)
+}
+
+// checkAcceptedFirewall also repairs the unchanged plan during a quarantined
+// client replacement, when no candidate may be promoted.
+func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
+	if ctx.Err() != nil || d.planDetachPending || d.rollbackPending != nil || (!d.planOn && !d.planPending) {
 		return
 	}
 	if isNativeNFT(d.plan) {

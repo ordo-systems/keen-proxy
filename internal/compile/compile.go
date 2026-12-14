@@ -32,6 +32,16 @@ const (
 // ErrIngressRuleBudget means resolved addresses make a plan too large to install.
 var ErrIngressRuleBudget = errors.New("exceeds the multi-interface firewall rule budget")
 
+// IngressRuleBudgetMembership describes policy membership from a rejected
+// bound-client plan. Its compiler Output remains empty and must not be applied.
+type IngressRuleBudgetMembership struct {
+	err     error
+	Members map[string][]string
+}
+
+func (e *IngressRuleBudgetMembership) Error() string { return e.err.Error() }
+func (e *IngressRuleBudgetMembership) Unwrap() error { return e.err }
+
 // ErrFakeIPPoolConflict means a real destination must not be used by the synthetic pool.
 var ErrFakeIPPoolConflict = errors.New("reserved FakeIP range overlaps a protected destination")
 
@@ -63,12 +73,23 @@ type Input struct {
 
 // Output contains the engine configuration and runtime artifacts to apply.
 type Output struct {
-	// SingBox depends on configuration, not current client addresses, so address
-	// changes do not require an engine restart.
+	// SingBox carries the client snapshot only with InlineClientRules.
 	SingBox []byte
 	// RuleSets maps filenames to local rule-set contents. sing-box watches these
-	// files for changes, including updates to client class addresses.
+	// files for changes, including ordinary (unbound) client class addresses.
 	RuleSets map[string][]byte
+	// InlineClientRules switches client membership atomically with the engine
+	// generation instead of publishing watched client address files.
+	InlineClientRules bool
+	// DirectSourceTags identifies generated Direct leaves and their socket bindings.
+	DirectSourceTags map[string]model.DirectSource
+	// DirectSelectorHeads maps each bound failover selector to its logical head.
+	DirectSelectorHeads map[string]string
+	// DirectClassBases maps each bound client class to its original routing class.
+	DirectClassBases map[string]string
+	// BoundClientMembers lists sorted source prefixes per binding-sensitive class.
+	// This includes system overrides of bound networks, but not rejected conflicts.
+	BoundClientMembers map[string][]string
 	// Countries lists ISO codes whose geoip-<code>.json files the daemon must
 	// populate with country prefixes in RuleSetDir.
 	Countries []string
@@ -87,8 +108,8 @@ type Output struct {
 	Plan                    netfilter.Plan
 }
 
-// Client classes depend only on configuration. Address and membership updates
-// change file contents without changing the class set.
+// Ordinary client classes depend only on configuration. Inline bound variants
+// also depend on the accepted address and membership snapshot.
 const (
 	classOff            = "clients-off"
 	classSplit          = "clients-split"
@@ -155,10 +176,13 @@ const noSource = "255.255.255.255/32"
 
 // policy assigns routing behavior to one client or network prefix.
 type policy struct {
-	source netip.Prefix
-	mode   model.Mode
-	target string
-	class  string // optional NDMS split class
+	source       netip.Prefix
+	mode         model.Mode
+	target       string
+	class        string // optional NDMS split class
+	directSource model.DirectSource
+	// One-based index of the inherited network when an override clears its binding.
+	systemOverrideNetwork int
 }
 
 // excludedPolicy is a deferred Off policy; a pinned address is global rather
@@ -233,30 +257,57 @@ func Compile(in Input) (Output, error) {
 	if plan.ScopeGuardOnly {
 		scope.plan.ExcludedSources = in.AcceptedScope.ExcludedSources
 	}
-	if err := checkIngressRuleBudget(c, &plan); err != nil {
-		return Output{}, err
+	inline := inlineClientRules(c)
+	budgetErr := checkIngressRuleBudget(c, &plan)
+	if budgetErr != nil && !inline {
+		return Output{}, budgetErr
 	}
 
 	chains, tags := failover(c)
 	subChains := subscriptions(c, tags)
+	direct := newDirectRouting(c, chains, tags)
+	var conflictingClients []string
+	if inline {
+		conflictingClients = conflictingClientSources(clients)
+	}
+	classes, classBases, err := direct.populateClientClasses(classes, clients, inline)
+	if err != nil {
+		return Output{}, err
+	}
+	var members map[string][]string
+	if inline {
+		members = direct.boundClientMembers(classes, clients, networks, conflictingClients)
+	}
+	if budgetErr != nil {
+		return Output{}, &IngressRuleBudgetMembership{err: budgetErr, Members: members}
+	}
 	if scope != nil && scope.guard == ScopeGuardDropTCP {
 		scope = nil
 	}
-	engineConfig, geo := singBox(c, in.RuleSetDir, in.NativeRuleSetDir, networks, classes, conns, chains, subChains, tags, scope, fakeIPNames)
+	engineConfig, geo := singBox(c, in.RuleSetDir, in.NativeRuleSetDir, networks, classes, conflictingClients, conns, chains, subChains, direct, scope, fakeIPNames, inline)
 	sb, err := json.MarshalIndent(engineConfig, "", "  ")
 	if err != nil {
 		return Output{}, err
 	}
-	sets, err := clientRuleSets(classes, clients)
-	if err != nil {
-		return Output{}, err
+	sets := DNSRuleSets(c, nil)
+	if !inline {
+		local, err := clientRuleSets(classes)
+		if err != nil {
+			return Output{}, err
+		}
+		for name, raw := range local {
+			sets[name] = raw
+		}
 	}
-	for name, raw := range DNSRuleSets(c, nil) {
-		sets[name] = raw
-	}
+	sourceTags, selectorHeads := direct.metadata()
 	return Output{
 		SingBox:                 sb,
 		RuleSets:                sets,
+		InlineClientRules:       inline,
+		DirectSourceTags:        sourceTags,
+		DirectSelectorHeads:     selectorHeads,
+		DirectClassBases:        classBases,
+		BoundClientMembers:      members,
 		Countries:               geo.countries,
 		Categories:              geo.categories,
 		ServerHosts:             conns.hosts,
@@ -290,7 +341,7 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 	c := in.Config
 	for _, n := range c.Networks {
 		p, _ := netip.ParsePrefix(n.CIDR)
-		networks = append(networks, policy{source: p.Masked(), mode: n.Mode, target: n.Target})
+		networks = append(networks, policy{source: p.Masked(), mode: n.Mode, target: n.Target, directSource: n.DirectSource()})
 	}
 	multiLAN := len(c.LAN.AdditionalInterfaces) != 0
 	allowedIngress := make(map[string]bool, len(plan.Interfaces))
@@ -348,24 +399,25 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 			}
 			ip = binding.IP
 		}
-		var network *policy
+		var network *model.Network
+		var networkIndex int
 		for i := range networks {
 			if networks[i].source.Contains(ip) {
-				network = &networks[i]
+				network = &c.Networks[i]
+				networkIndex = i + 1
 				break
 			}
 		}
-		mode, target := cl.Mode, cl.Target
-		if mode == model.ModeInherit {
-			if network == nil {
-				continue
-			}
-			mode = network.mode
+		pol, ok := resolveClientPolicy(cl, class, network)
+		if !ok {
+			continue
 		}
-		if target == "" && network != nil {
-			target = network.target
+		pol.source = netip.PrefixFrom(ip, ip.BitLen())
+		mode := pol.mode
+		if (mode == model.ModeSplit || mode == model.ModeFull) && pol.directSource == (model.DirectSource{}) &&
+			(cl.DirectSourceIPv4 == "system" || cl.DirectSourceIPv6 == "system") {
+			pol.systemOverrideNetwork = networkIndex
 		}
-		pol := policy{netip.PrefixFrom(ip, ip.BitLen()), mode, target, class}
 		if scope := plan.OpenWrtScope; scope != nil &&
 			(cl.IP != "" || !multiLAN || slices.ContainsFunc(bindings, func(b devices.ARPBinding) bool {
 				return b.Interface == scope.Ingress && b.IP == ip
@@ -421,6 +473,24 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 		plan.OpenWrtScope.ExcludedSources = scopedClients.exclusions(networks)
 	}
 	return clients, networks
+}
+
+// resolveClientPolicy keeps source family inheritance independent of routing
+// mode and target inheritance.
+func resolveClientPolicy(cl model.Client, class string, network *model.Network) (policy, bool) {
+	p := policy{mode: cl.Mode, target: cl.Target, class: class}
+	if network == nil {
+		p.directSource = cl.DirectSource(model.Network{})
+		return p, p.mode != model.ModeInherit
+	}
+	if p.mode == model.ModeInherit {
+		p.mode = network.Mode
+	}
+	if p.target == "" {
+		p.target = network.Target
+	}
+	p.directSource = cl.DirectSource(*network)
+	return p, true
 }
 
 // routingClients streams the two sources through the same address rules
@@ -504,9 +574,10 @@ type obj = map[string]any
 
 // FailoverChain describes a sing-box selector and its ordered fallback members.
 type FailoverChain struct {
-	ID    string   // connection referenced by groups and clients
-	Tag   string   // selector tag
-	Chain []string // enabled IDs in priority order; may end in direct, or contain only block
+	ID          string                // connection referenced by groups and clients
+	Tag         string                // shared selector tag
+	Chain       []string              // enabled IDs in priority order; may end in direct, or contain only block
+	BoundDirect []BoundDirectSelector // policy selectors with the same failover state
 }
 
 // FailoverTagPrefix plus a connection ID names its fallback selector.
@@ -581,11 +652,13 @@ func subscriptions(c *model.Config, tags map[string]string) []SubscriptionChain 
 }
 
 // singBox orders global blocks, client policies, and network policies after sniffing.
-func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []policy, classes []clientSourceClass, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string, scope *compiledOpenWrtScope, fakeIPNames []string) (obj, geoCodes) {
+func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []policy, classes []clientSourceClass, conflictingClients []string, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, direct *directRouting, scope *compiledOpenWrtScope, fakeIPNames []string, inlineClients bool) (obj, geoCodes) {
 	inbounds := []obj{{"type": "redirect", "tag": tagTCPIn, "listen": "0.0.0.0", "listen_port": c.Intercept.TCPPort}}
 	sniffIn := []string{tagTCPIn}
+	var udpInbound obj
 	if c.Intercept.Mode == model.InterceptTProxy {
-		inbounds = append(inbounds, obj{"type": "tproxy", "tag": tagUDPIn, "listen": "0.0.0.0", "listen_port": c.Intercept.UDPPort, "network": "udp"})
+		udpInbound = obj{"type": "tproxy", "tag": tagUDPIn, "listen": "0.0.0.0", "listen_port": c.Intercept.UDPPort, "network": "udp"}
+		inbounds = append(inbounds, udpInbound)
 		sniffIn = append(sniffIn, tagUDPIn)
 	}
 
@@ -604,7 +677,7 @@ func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []po
 		}
 	}
 	if scope != nil {
-		rules = appendScopedTCPRules(rules, scope, blockSets, outboundTag(scope.target, tags))
+		rules = appendScopedTCPRules(rules, scope, blockSets, outboundTag(scope.target, direct.tags))
 	}
 	rules = append(rules, obj{"ip_is_private": true, "outbound": tagDirect})
 	for _, b := range blockSets {
@@ -612,10 +685,18 @@ func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []po
 		r["action"] = "reject"
 		rules = append(rules, r)
 	}
-	clientSets, clientRules := clientRouting(c.Groups, classes, ruleSetDir, groupSets, tags)
+	if len(conflictingClients) != 0 {
+		rules = append(rules, obj{"source_ip_cidr": conflictingClients, "action": "reject"})
+	}
+	clientSets, clientRules := direct.clientRouting(c.Groups, classes, ruleSetDir, groupSets, inlineClients)
 	ruleSets = append(clientSets, ruleSets...)
 	rules = append(rules, clientRules...)
-	rules = append(rules, sourceRules(networks, groupSets, tags)...)
+	rules = append(rules, direct.sourceRules(networks, groupSets)...)
+	if udpInbound != nil && len(direct.bindings) != 0 {
+		// Once routes have populated the bound exits, keep a session using
+		// one of them from carrying traffic meant for a different route.
+		udpInbound["udp_mapping"] = "address_and_port_dependent"
+	}
 
 	route := obj{"rules": rules, "final": tagDirect}
 	if len(ruleSets) > 0 {
@@ -624,7 +705,7 @@ func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []po
 	cfg := obj{
 		"log":       obj{"level": "warn", "timestamp": true},
 		"inbounds":  inbounds,
-		"outbounds": connectionOutbounds(c, conns, chains, subChains, tags),
+		"outbounds": append(connectionOutbounds(c, conns, chains, subChains, direct.tags), direct.outbounds...),
 		"route":     route,
 	}
 	if len(fakeIPNames) != 0 {
@@ -670,10 +751,7 @@ func connectionOutbounds(c *model.Config, conns connOut, chains []FailoverChain,
 		if fc.Chain[0] == model.TargetBlock {
 			addBlock()
 		}
-		out = append(out, obj{
-			"type": "selector", "tag": fc.Tag, "outbounds": fc.Chain, "default": fc.Chain[0],
-			"interrupt_exist_connections": true,
-		})
+		out = append(out, selectorOutbound(fc.Tag, fc.Chain))
 	}
 	for _, sc := range subChains {
 		if sc.Members[0] == model.TargetBlock {
@@ -685,6 +763,13 @@ func connectionOutbounds(c *model.Config, conns connOut, chains []FailoverChain,
 		})
 	}
 	return out
+}
+
+func selectorOutbound(tag string, members []string) obj {
+	return obj{
+		"type": "selector", "tag": tag, "outbounds": members, "default": members[0],
+		"interrupt_exist_connections": true,
+	}
 }
 
 func blockOutbound() obj {
@@ -854,12 +939,13 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 
 // sourceRules preserves policy order while merging adjacent policies with
 // identical routing behavior.
-func sourceRules(pols []policy, groups []groupSet, tags map[string]string) []obj {
-	outbound := func(target string) string { return outboundTag(target, tags) }
+func (d *directRouting) sourceRules(pols []policy, groups []groupSet) []obj {
 	var rules []obj
 	for i := 0; i < len(pols); {
+		p := pols[i]
+		outbound := func(target string) string { return d.outbound(target, p.directSource) }
 		j := i + 1
-		for j < len(pols) && pols[j].mode == pols[i].mode && (pols[i].mode == model.ModeSplit || pols[j].target == pols[i].target) {
+		for j < len(pols) && sameSourceRoute(p, pols[j], d) {
 			j++
 		}
 		var src []string
@@ -867,11 +953,11 @@ func sourceRules(pols []policy, groups []groupSet, tags map[string]string) []obj
 			src = append(src, p.source.String())
 		}
 		sort.Strings(src)
-		switch pols[i].mode {
+		switch p.mode {
 		case model.ModeOff:
 			rules = append(rules, obj{"source_ip_cidr": src, "outbound": tagDirect})
 		case model.ModeFull:
-			rules = append(rules, obj{"source_ip_cidr": src, "outbound": outbound(pols[i].target)})
+			rules = append(rules, obj{"source_ip_cidr": src, "outbound": outbound(p.target)})
 		case model.ModeSplit:
 			for _, g := range groups {
 				if g.invert || g.dns || g.native {
@@ -885,11 +971,16 @@ func sourceRules(pols []policy, groups []groupSet, tags map[string]string) []obj
 				}
 				rules = append(rules, obj{"source_ip_cidr": src, "rule_set": g.tags, "outbound": outbound(g.target)})
 			}
-			rules = append(rules, obj{"source_ip_cidr": src, "outbound": tagDirect})
+			rules = append(rules, obj{"source_ip_cidr": src, "outbound": outbound(model.TargetDirect)})
 		}
 		i = j
 	}
 	return rules
+}
+
+func sameSourceRoute(a, b policy, d *directRouting) bool {
+	return a.mode == b.mode && (a.mode == model.ModeSplit || a.target == b.target) &&
+		(a.directSource == b.directSource || (!d.applies(a) && !d.applies(b)))
 }
 
 // clientClass maps a resolved client policy to its shared address set.
@@ -901,16 +992,61 @@ func clientClass(p policy) string {
 		return classSplit
 	case p.mode == model.ModeFull && p.target != "" && p.target != model.TargetDirect:
 		return classFull + p.target
-	default: // off and full-direct policies both bypass the tunnel
+	default: // Full Direct shares the system Direct rule with Off; only Full is intercepted.
 		return classOff
 	}
 }
 
 // clientSourceClass pairs an engine tag with a disk name and optional split profile.
 type clientSourceClass struct {
-	tag      string
-	filename string
-	profile  model.NDMSProfile
+	tag          string
+	filename     string
+	profile      model.NDMSProfile
+	base         string // bound variant's original class
+	directSource model.DirectSource
+	sources      []string
+}
+
+// boundClientMembers projects bound classes and just the ordinary class members
+// whose system override suppresses a binding in their first matching network.
+func (d *directRouting) boundClientMembers(classes []clientSourceClass, clients, networks []policy, conflicts []string) map[string][]string {
+	var members map[string][]string
+	rejected := func(source string) bool {
+		_, found := slices.BinarySearch(conflicts, source)
+		return found
+	}
+	for _, client := range clients {
+		if i := client.systemOverrideNetwork; i == 0 || !d.applies(networks[i-1]) {
+			continue
+		}
+		source := client.source.String()
+		if !rejected(source) {
+			if members == nil {
+				members = make(map[string][]string)
+			}
+			tag := clientClass(client)
+			members[tag] = append(members[tag], source)
+		}
+	}
+	for _, sources := range members {
+		slices.Sort(sources)
+	}
+	for _, class := range classes {
+		if class.base == "" {
+			continue
+		}
+		sources := class.sources
+		if len(conflicts) != 0 {
+			sources = slices.DeleteFunc(slices.Clone(sources), rejected)
+		}
+		if len(sources) != 0 {
+			if members == nil {
+				members = make(map[string][]string)
+			}
+			members[class.tag] = sources
+		}
+	}
+	return members
 }
 
 func fullClientSourceClass(id string) clientSourceClass {
@@ -954,16 +1090,24 @@ func clientClasses(c *model.Config) (classes []clientSourceClass, splitClasses m
 
 // clientRouting orders client class rules before network rules: disabled
 // clients, full-tunnel classes by connection, then split routing.
-func clientRouting(configuredGroups []model.Group, classes []clientSourceClass, dir string, groups []groupSet, tags map[string]string) (sets, rules []obj) {
-	outbound := func(target string) string { return outboundTag(target, tags) }
+func (d *directRouting) clientRouting(configuredGroups []model.Group, classes []clientSourceClass, dir string, groups []groupSet, inline bool) (sets, rules []obj) {
 	for _, spec := range classes {
 		class := spec.tag
-		sets = append(sets, obj{"type": "local", "tag": class, "format": "source", "path": filepath.Join(dir, spec.filename)})
+		base := spec.base
+		if base == "" {
+			base = class
+		}
+		outbound := func(target string) string { return d.outbound(target, spec.directSource) }
+		if inline {
+			sets = append(sets, obj{"type": "inline", "tag": class, "rules": []obj{{"source_ip_cidr": spec.sources}}})
+		} else {
+			sets = append(sets, obj{"type": "local", "tag": class, "format": "source", "path": filepath.Join(dir, spec.filename)})
+		}
 		switch {
-		case class == classOff:
-			rules = append(rules, obj{"rule_set": []string{class}, "outbound": tagDirect})
-		case strings.HasPrefix(class, classFull):
-			rules = append(rules, obj{"rule_set": []string{class}, "outbound": outbound(strings.TrimPrefix(class, classFull))})
+		case base == classOff:
+			rules = append(rules, obj{"rule_set": []string{class}, "outbound": outbound(model.TargetDirect)})
+		case strings.HasPrefix(base, classFull):
+			rules = append(rules, obj{"rule_set": []string{class}, "outbound": outbound(strings.TrimPrefix(base, classFull))})
 		default: // split, optionally limited to a profile's assigned groups
 			for _, g := range groups {
 				if spec.profile.ID != "" && !configuredGroups[g.group].MatchesNDMSProfile(spec.profile) {
@@ -976,26 +1120,20 @@ func clientRouting(configuredGroups []model.Group, classes []clientSourceClass, 
 					"outbound": outbound(g.target),
 				})
 			}
-			rules = append(rules, obj{"rule_set": []string{class}, "outbound": tagDirect})
+			rules = append(rules, obj{"rule_set": []string{class}, "outbound": outbound(model.TargetDirect)})
 		}
 	}
 	return sets, rules
 }
 
 // clientRuleSets fills stable classes with current addresses and nonmatching empty placeholders.
-func clientRuleSets(classes []clientSourceClass, clients []policy) (map[string][]byte, error) {
-	byClass := map[string][]string{}
-	for _, p := range clients {
-		cl := clientClass(p)
-		byClass[cl] = append(byClass[cl], p.source.String())
-	}
+func clientRuleSets(classes []clientSourceClass) (map[string][]byte, error) {
 	out := map[string][]byte{}
 	for _, spec := range classes {
-		src := byClass[spec.tag]
+		src := spec.sources
 		if len(src) == 0 {
 			src = []string{noSource}
 		}
-		sort.Strings(src)
 		raw, err := json.MarshalIndent(obj{"version": 3, "rules": []obj{{"source_ip_cidr": src}}}, "", "  ")
 		if err != nil {
 			return nil, err
@@ -1007,7 +1145,7 @@ func clientRuleSets(classes []clientSourceClass, clients []policy) (map[string][
 
 // outboundTag resolves a target to direct, a fallback selector, or a connection.
 func outboundTag(target string, tags map[string]string) string {
-	if target == "" || target == model.TargetDirect {
+	if isDirect(target) {
 		return tagDirect
 	}
 	if t, ok := tags[target]; ok {

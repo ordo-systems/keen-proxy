@@ -683,11 +683,18 @@ func TestDescribeNDMSProfileRule(t *testing.T) {
 			{Name: "Assigned", Countries: []string{"RU"}, Except: true, NDMSProfiles: []string{"region"}},
 		},
 	}
+	classes := map[string]string{
+		"bound-profile": "clients-profile-0",
+		"bound-full":    "clients-full-fi",
+	}
 	for raw, want := range map[string]string{
 		"rule_set=clients-profile-0 && !(rule_set=geoip-ru)": "device: group «Assigned» (all except RU)",
 		"rule_set=clients-profile-0":                         "device: no group matched — direct",
+		"rule_set=bound-profile && !(rule_set=geoip-ru)":     "device: group «Assigned» (all except RU)",
+		"rule_set=bound-full":                                "device in full tunnel",
+		"rule_set=unmapped-bound-lookalike":                  "rule_set=unmapped-bound-lookalike",
 	} {
-		if got := DescribeRule(cfg, raw); got != want {
+		if got := DescribeRuleWithClientClasses(cfg, raw, classes); got != want {
 			t.Errorf("%q: got %q; want %q", raw, got, want)
 		}
 	}

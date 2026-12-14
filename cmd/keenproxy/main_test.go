@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -293,5 +294,45 @@ func TestDryRunRejectsUnverifiedRouterVPNForDNS(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "not a verified outbound VPN") {
 		t.Fatalf("dry-run accepted a non-VPN DNS interface: %v", err)
+	}
+}
+
+func TestDryRunPreservesUnassignedDirectSource(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	const address = "192.0.2.78"
+	raw := []byte("networks: [{name: LAN, cidr: 198.51.100.0/24, mode: split, direct_source_ipv4: " + address + "}]\n")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	readTopology := func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{}, nil
+	}
+	for _, sensitive := range []bool{false, true} {
+		out, err := dryRunOutput(path, "", dir, sensitive, readTopology)
+		if err != nil {
+			t.Fatalf("dry-run sensitive=%v rejected a saved binding: %v", sensitive, err)
+		}
+		var plan struct {
+			Outbounds []map[string]any `json:"outbounds"`
+		}
+		if err := json.Unmarshal(out.SingBox, &plan); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.ContainsFunc(plan.Outbounds, func(o map[string]any) bool {
+			return o["type"] == "direct" && o["inet4_bind_address"] == address
+		}) {
+			t.Fatalf("dry-run sensitive=%v dropped the saved Direct source", sensitive)
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || string(raw) != string(got) {
+		t.Fatalf("dry-run modified configuration: %q, %v", got, err)
+	}
+	invalid := strings.Replace(string(raw), address, "not-an-ip", 1)
+	if err := os.WriteFile(path, []byte(invalid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dryRunOutput(path, "", dir, false, readTopology); err == nil {
+		t.Fatal("dry-run accepted a malformed Direct source")
 	}
 }

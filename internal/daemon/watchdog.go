@@ -42,7 +42,7 @@ func (d *Daemon) watch(ctx context.Context) {
 	}
 	n := d.readNeighbors(topology.Ingress.Interfaces, len(d.cfg.LAN.AdditionalInterfaces) != 0)
 	uniqueChanged := !maps.Equal(n.Unique, d.neighbors.Unique)
-	routing, ndmsChanged := d.ndms.candidate(d.cfg)
+	routing, ndmsChanged := d.runtimeNDMSCandidateLocked(d.cfg)
 	if !ndmsChanged {
 		// Raw host IDs may change without changing the installed projection.
 		d.ndms.accepted = routing
@@ -59,15 +59,23 @@ func (d *Daemon) watch(ctx context.Context) {
 			d.neighborUpdatePending = true
 			d.log.Error("recompile", "err", err)
 			if errors.Is(err, compile.ErrIngressRuleBudget) {
+				var rejected *compile.IngressRuleBudgetMembership
+				if errors.As(err, &rejected) {
+					d.quarantineStaleBoundSourcesLocked(rejected.Members)
+				}
 				// No files changed; the last accepted plan can still be repaired.
 				d.checkFirewall(ctx, "watchdog")
 			}
 			return
 		}
 		d.neighborUpdatePending = false
+		if out.InlineClientRules {
+			d.quarantineStaleBoundSourcesLocked(out.BoundClientMembers)
+		}
 		// Keep DNS from answering through the old policy after rule-set
 		// publication or a core restart changes that policy's dependencies.
 		d.fenceFakeIPRecoveryLocked()
+		previousChains := d.chains
 		if err := d.publishCompiledLocked(out); err != nil {
 			d.neighbors = previous
 			d.dependenciesPending = true
@@ -76,10 +84,20 @@ func (d *Daemon) watch(ctx context.Context) {
 			return
 		}
 		previousPlan := d.plan
-		// Client addresses live in watched rule-set files, so sing-box can
-		// pick up changes without restarting.
+		previousCore := d.eng.Generation()
+		// Ordinary addresses reload through watched files. With Direct
+		// source binding the entire class snapshot swaps with the core.
 		if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
 			d.log.Error("restart sing-box", "err", err)
+			if out.InlineClientRules {
+				d.neighbors = previous
+				d.chains = previousChains
+				d.dependenciesPending = true
+				// Keep interception for the accepted plan until retry. It
+				// cannot cover a newly learned IP outside that plan.
+				d.repairQuarantinedInterceptionLocked(ctx, previousCore)
+				return
+			}
 			if ndmsChanged || out.Plan.OpenWrtScope != nil || out.Plan.FakeIP {
 				d.neighbors = previous
 				d.dependenciesPending = true
@@ -116,6 +134,7 @@ func (d *Daemon) watch(ctx context.Context) {
 			}
 		}
 		if !d.planPending {
+			d.clearBoundClientFenceLocked()
 			// A FakeIP install includes verification; other pending DNS
 			// recovery still belongs to the existing firewall checks.
 			if d.recoveringFakeIPDNS() {

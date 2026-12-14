@@ -382,9 +382,9 @@ func writeDryRun(w io.Writer, out compile.Output, ruleSetDir string, showSensiti
 	return nil
 }
 
-// dryRunOutput resolves the same runtime inputs as the daemon. A protected
-// destination read failure aborts so dry-run never prints a plan that differs
-// from the one the daemon would install.
+// dryRunOutput validates saved configurations for the installer as well as the
+// CLI. Like startup, it preserves Direct bindings while a WAN address is absent.
+// Only Apply checks current assignment. Protected destinations remain required.
 func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, readTopology func(*model.Config) (netfilter.Topology, error)) (compile.Output, error) {
 	reject := func(err error, reason string) (compile.Output, error) {
 		if showSensitive {

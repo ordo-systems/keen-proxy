@@ -11,6 +11,7 @@ import {
   geoInactive,
   groupDisabledEntryKeys,
   migrateFlag,
+  reportedFailoverExit,
   retainPresetActivation,
   ruleActive,
   ruleTotal,
@@ -21,6 +22,13 @@ import {
   withFlag,
 } from '../src/activation.ts'
 import type { Config, Group } from '../src/types.ts'
+
+test('failover status with a rollback error cannot report a confirmed exit', () => {
+  const status = { active: 'direct', chain: ['primary', 'direct'] }
+  assert.equal(reportedFailoverExit({ ...status, error: 'selector rollback failed' }), null)
+  assert.equal(reportedFailoverExit(status), 'direct')
+  assert.equal(reportedFailoverExit(undefined), undefined)
+})
 
 test('entry identity matches canonical domain and prefix spellings', () => {
   assert.deepEqual(canonicalEntry('*.Example.COM'), { type: 'domain_suffix', value: 'example.com' })

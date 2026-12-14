@@ -18,6 +18,7 @@ import { store, targetLabel } from '../store'
 import { api } from '../api'
 import { protocolOf } from '../conn'
 import { boundRouterInterface } from '../routerInterface'
+import { reportedFailoverExit } from '../activation'
 import { duration } from '../format'
 import { formatBuild } from '../buildIdentity'
 import { saveDownload } from '../download'
@@ -61,6 +62,7 @@ const selected = ref(
 const conn = computed(() =>
   cfg.value.connections?.find((c) => c.id === selected.value),
 )
+const reportedExit = computed(() => conn.value && reportedFailoverExit(st.value?.failover?.[conn.value.id]))
 const features = ref<FeatureStatus | null>(null),
   report = ref<DiagnosticReport | null>(null),
   loading = ref(false),
@@ -324,9 +326,10 @@ async function downloadBundle() {
         <template v-if="conn"
           ><h2>{{ conn.name }}</h2>
           <p class="muted">{{ boundRouterInterface(conn) ? t('ui.routerConnection') : protocolOf(conn) }}</p>
-          <p v-if="st?.failover?.[conn.id]">
+          <NAlert v-if="reportedExit === null" type="warning">{{ t('ui.unconfirmedExit') }}</NAlert>
+          <p v-else-if="reportedExit">
             {{ t('ui.activeExit') }}:
-            {{ targetLabel(st.failover[conn.id]!.active) }}
+            {{ targetLabel(reportedExit) }}
           </p>
           <ConnectionChecks :id="conn.id" :report="report" />
           <p class="muted">{{ t('ui.httpOnly') }}</p>

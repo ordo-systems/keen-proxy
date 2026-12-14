@@ -47,6 +47,7 @@ func (d *Daemon) stopInterceptionLocked() error {
 	}
 	d.closeDNSLocked()
 	d.eng.Close()
+	d.clearBoundClientFenceLocked()
 	d.scopeBoundIfIndex = 0
 	return errors.Join(firewallErr, routeErr)
 }

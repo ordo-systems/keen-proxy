@@ -93,21 +93,20 @@ function positioned(items: object[] | null) {
 }
 
 // Match the positions shown in GroupPriority, not the interleaved file order.
-function ranked(groups: Group[] | null, originalName?: (group: Group) => string) {
+function ranked(groups: Iterable<readonly [string, Group]>) {
   const positions = [0, 0, 0, 0]
-  return (groups ?? []).map(group => ({
-    ...group, identity: originalName?.(group) ?? group.name, priority: ++positions[groupPriority(group)],
-  }))
+  return Array.from(groups, ([identity, group]) => ({ ...group, identity, priority: ++positions[groupPriority(group)] }))
 }
 
 // Incomplete drafts can contain several clients without a MAC or two groups
 // with the same name. Preserve each occurrence until validation resolves it.
-function index(items: object[], key?: string) {
-  const rows = new Map<string, object>()
+function index<T extends object>(items: T[], key?: string) {
+  const rows = new Map<string, T>()
   const occurrences = new Map<string, number>()
   for (const item of items) {
     const raw = key ? Reflect.get(item, key) : ''
-    const id = key === 'mac' ? normalizeMAC(raw || '') : raw
+    const value = typeof raw === 'string' ? raw : ''
+    const id = key === 'mac' ? normalizeMAC(value) : value
     const count = occurrences.get(id) ?? 0
     occurrences.set(id, count + 1)
     rows.set(`${count}:${id}`, item)
@@ -115,9 +114,26 @@ function index(items: object[], key?: string) {
   return rows
 }
 
+// Reserve still-saved occurrences for explicit renames, then pair the
+// remaining rows by name and occurrence in each snapshot's order.
+export function matchGroups(saved: Group[], draft: Group[], renamedFrom: (group: Group) => string | undefined) {
+  const remaining = index(saved, 'name')
+  const matches = new Map<Group, string>()
+  for (const group of draft) {
+    const original = renamedFrom(group)
+    if (original !== undefined && remaining.delete(original)) matches.set(group, original)
+  }
+  const available = index([...remaining].map(([key, { name }]) => ({ key, name })), 'name')
+  for (const [occurrence, group] of index(draft.filter(group => !matches.has(group)), 'name')) {
+    const match = available.get(occurrence)
+    if (match) matches.set(group, match.key)
+  }
+  return matches
+}
+
 // The view receives only display strings and counts. Neither config nor any
 // serialized comparison value is retained in the result.
-export function draftReview(saved: Config | null, draft: Config | null, originalName: (group: Group) => string): ReviewSection[] {
+export function draftReview(saved: Config | null, draft: Config | null, renamedFrom: (group: Group) => string | undefined): ReviewSection[] {
   if (!saved || !draft) return []
   const sections: ReviewSection[] = []
   const routes = routeLabels(saved, draft)
@@ -150,7 +166,8 @@ export function draftReview(saved: Config | null, draft: Config | null, original
       if (hidden) details.push(t('review.hidden'))
       if (!details.length && change === 'changed') continue
       const item = b ?? a!
-      let name = key ? label(Reflect.get(item, 'name') || Reflect.get(item, key)) : ''
+      let name = section === 'groups' ? label(Reflect.get(item, 'name'))
+        : key ? label(Reflect.get(item, 'name') || Reflect.get(item, key)) : ''
       if (section === 'connections' || section === 'subscriptions') {
         name = (b ? routes.after : routes.before).get(Reflect.get(item, 'id')) ?? name
       }
@@ -166,7 +183,11 @@ export function draftReview(saved: Config | null, draft: Config | null, original
   for (const key of ['connections', 'subscriptions', 'local_presets', 'native_rule_sets', 'ndms_profiles'] as const) {
     compare(key, saved[key] ?? [], draft[key] ?? [], 'id')
   }
-  compare('groups', ranked(saved.groups), ranked(draft.groups, originalName), 'identity')
+  const savedGroups = saved.groups ?? []
+  const draftGroups = draft.groups ?? []
+  const matched = matchGroups(savedGroups, draftGroups, renamedFrom)
+  const draftKeys = draftGroups.map(group => [matched.get(group) ?? `new:${group.name}`, group] as const)
+  compare('groups', ranked(index(savedGroups, 'name')), ranked(draftKeys), 'identity')
   compare('networks', positioned(saved.networks), positioned(draft.networks), 'cidr')
   compare('clients', saved.clients ?? [], draft.clients ?? [], 'mac')
   compare('sources', saved.filters?.sources ?? [], draft.filters?.sources ?? [], 'id')

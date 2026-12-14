@@ -162,6 +162,162 @@ test('a bundled preset preview preserves the original identity of a renamed grou
   assert.equal(store.review.value.find(s => s.section === 'groups')?.changed, 0)
 })
 
+for (const newName of ['Work', 'Other']) {
+  test(`review reserves the renamed group's original name when a new group becomes ${newName}`, () => {
+    const c = scopedConfig()
+    delete c.openwrt_scope
+    store.setDraft(c)
+    store.state.saved = JSON.stringify(c)
+    const draft = store.state.config!
+    const groups = draft.groups!
+    const office = groups[0]!
+    store.renameGroup(office, 'Office')
+    groups.push({ name: 'Work', target: 'direct', entries: ['new.example'] })
+    const added = groups[1]!
+    assert.equal(moveGroup(groups, added, office), true)
+    if (newName !== 'Work') store.renameGroup(added, newName)
+
+    const review = store.review.value.find(s => s.section === 'groups')!
+    assert.deepEqual(review.rows.map(({ change, name }) => [change, name]), [
+      ['changed', 'Office'], ['added', newName],
+    ])
+    assert.deepEqual(review.rows[0]!.details, ['Name: Work → Office', 'Priority in tier: 1 → 2'])
+  })
+}
+
+test('review reports only an addition after renaming an appended same-name group', () => {
+  const c = scopedConfig()
+  delete c.openwrt_scope
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const groups = store.state.config!.groups!
+  groups.push({ name: 'Work', target: 'direct', entries: ['new.example'] })
+  store.renameGroup(groups[1]!, 'Other')
+
+  const review = store.review.value.find(s => s.section === 'groups')!
+  assert.deepEqual(review.rows.map(({ change, name }) => [change, name]), [['added', 'Other']])
+  assert.ok(review.rows[0]!.details.includes('Route: — → Direct'))
+})
+
+for (const index of [0, 1]) {
+  test(`review pairs saved same-name occurrences when renaming occurrence ${index + 1}`, () => {
+    const c = scopedConfig()
+    delete c.openwrt_scope
+    c.groups!.push({ name: 'Work', target: 'direct', entries: ['second.example'] })
+    store.setDraft(c)
+    store.state.saved = JSON.stringify(c)
+    store.renameGroup(store.state.config!.groups![index]!, 'Office')
+
+    assert.deepEqual(store.review.value.find(s => s.section === 'groups')?.rows, [
+      { change: 'changed', name: 'Office', details: ['Name: Work → Office'] },
+    ])
+  })
+}
+
+test('review keeps a group rename after a background DNS refresh without rebasing the draft', async (t) => {
+  const c = { ...scopedConfig(), revision: 'original' }
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  store.renameGroup(draft.groups![0]!, 'Office')
+  const renamed = store.review.value.find(s => s.section === 'groups')!
+
+  const refreshed = { ...scopedConfig(), revision: 'background' }
+  refreshed.dns.upstreams = ['tls://background.example']
+  t.mock.method(api, 'config', async () => refreshed)
+  await store.syncConfig()
+
+  assert.deepEqual(store.review.value.find(s => s.section === 'groups'), renamed)
+  assert.strictEqual(store.state.config, draft)
+  assert.equal(draft.revision, 'original')
+  assert.deepEqual(draft.dns.upstreams, ['tls://dns.example'])
+  assert.equal(store.applied.value?.revision, 'background')
+  assert.deepEqual(store.applied.value?.dns.upstreams, ['tls://background.example'])
+
+  store.discard()
+  assert.deepEqual(store.review.value, [])
+  assert.equal(store.state.config!.revision, 'background')
+  store.renameGroup(store.state.config!.groups![0]!, 'Library')
+  assert.match(JSON.stringify(store.review.value), /Work → Library/)
+})
+
+test('review drops a stale original when a background snapshot already contains the renamed group', async (t) => {
+  const c = { ...scopedConfig(), revision: 'original' }
+  delete c.openwrt_scope
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  store.renameGroup(draft.groups![0]!, 'Office')
+  const refreshed = { ...scopedConfig(), revision: 'background' }
+  delete refreshed.openwrt_scope
+  refreshed.groups![0]!.name = 'Office'
+  t.mock.method(api, 'config', async () => refreshed)
+  await store.syncConfig()
+
+  assert.deepEqual(store.review.value, [])
+  assert.strictEqual(store.state.config, draft)
+  assert.equal(draft.revision, 'original')
+  assert.equal(store.applied.value?.revision, 'background')
+  assert.equal(store.dirty.value, true)
+})
+
+test('review clears a reused original after background groups converge with the dirty draft', async (t) => {
+  const c = { ...scopedConfig(), revision: 'original' }
+  delete c.openwrt_scope
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  const groups = draft.groups!
+  const office = groups[0]!
+  store.renameGroup(office, 'Office')
+  const work = { name: 'Work', target: 'direct', entries: ['new.example'] }
+  groups.push(work)
+  const added = groups[1]!
+  assert.equal(moveGroup(groups, added, office), true)
+
+  const refreshed = { ...scopedConfig(), revision: 'background' }
+  delete refreshed.openwrt_scope
+  refreshed.groups![0]!.name = 'Office'
+  refreshed.groups!.unshift({ ...work, entries: ['new.example'] })
+  t.mock.method(api, 'config', async () => refreshed)
+  await store.syncConfig()
+
+  assert.deepEqual(store.review.value, [])
+  assert.strictEqual(store.state.config, draft)
+  assert.equal(draft.revision, 'original')
+  assert.equal(store.applied.value?.revision, 'background')
+  assert.equal(store.dirty.value, true)
+  draft.dns.bypass_sources = []
+  assert.deepEqual(store.review.value.map(s => s.section), ['dns'])
+  store.renameGroup(added, 'Other')
+  assert.deepEqual(store.review.value.find(s => s.section === 'groups')?.rows, [
+    { change: 'changed', name: 'Other', details: ['Name: Work → Other'] },
+  ])
+})
+
+test('review resets group renames after Apply even when later edits keep the draft', async (t) => {
+  const c = scopedConfig()
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  store.renameGroup(draft.groups![0]!, 'Office')
+  const reply = Promise.withResolvers<void>()
+  t.mock.method(api, 'saveConfig', async (snapshot: Config) => {
+    await reply.promise
+    return { ...snapshot, revision: 'applied' }
+  })
+  t.mock.method(api, 'status', async () => status('applied'))
+  const apply = store.apply()
+  draft.dns.bypass_sources = []
+  reply.resolve()
+  await apply
+
+  assert.strictEqual(store.state.config, draft)
+  assert.deepEqual(store.review.value.map(s => s.section), ['dns'])
+  store.renameGroup(draft.groups![0]!, 'Library')
+  assert.match(JSON.stringify(store.review.value), /Office → Library/)
+})
+
 test('review distinguishes unnamed and ambiguous route references across both snapshots', () => {
   for (const name of ['', '   ', 'Office']) {
     const c = scopedConfig()

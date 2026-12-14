@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import presets from '../../internal/catalog/presets.json' with { type: 'json' }
+import en from '../src/locales/en.ts'
+import ru from '../src/locales/ru.ts'
 import { catalogCounts, filterCatalog } from '../src/presetCatalog.ts'
 import type { Preset } from '../src/types.ts'
 
@@ -7,6 +10,15 @@ const claude: Preset = { id: 'claude', name: 'Claude', category: 'AI', descripti
 const github: Preset = { id: 'github', name: 'GitHub', category: 'Development', description: 'Source hosting', domains: ['github.com'], prefixes: ['192.0.2.0/24'] }
 const openai: Preset = { id: 'openai', name: 'OpenAI', category: 'AI', description: 'Chat and API', domains: ['chatgpt.com'], prefixes: [] }
 const catalog = [claude, github, openai]
+
+test('every bundled preset category has a label in both panel languages', () => {
+  for (const category of new Set(presets.map(preset => preset.category))) {
+    for (const { languageName, features } of [en, ru]) {
+      const labels: Record<string, string> = features.categories
+      assert.ok(labels[category]?.trim(), `${languageName}: missing label for ${category}`)
+    }
+  }
+})
 
 test('category counts describe the full catalog and preserve catalog order', () => {
   assert.deepEqual([...catalogCounts(catalog)], [['AI', 2], ['Development', 1]])

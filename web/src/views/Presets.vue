@@ -17,7 +17,7 @@ const {t}=useI18n();const message=useMessage()
 const catalog=ref<Preset[]>([]),q=ref(''),category=ref(''),target=ref('direct'),error=ref('')
 const pendingPreview = ref<string>()
 const myPresets = 'local'
-const categoryOrder = new Map(['AI', 'Video', 'Games', 'Messengers', 'Work', 'Development', 'Russia', 'Smart home', 'Other']
+const categoryOrder = new Map(['AI', 'Video', 'Games', 'Messengers', 'Social', 'Work', 'Development', 'Russia', 'Smart home', 'Other']
   .map((value, index) => [value, index]))
 const expanded = ref<string>()
 const loadingCatalog = ref(true)

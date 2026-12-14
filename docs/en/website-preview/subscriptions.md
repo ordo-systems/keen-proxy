@@ -9,7 +9,7 @@ Use a subscription when your provider gives you a feed of servers and keeps that
 Open **Connections → Subscriptions → Add subscription**. Paste your provider's feed URL and, if you want to check its format first, choose **Preview**. Choose **Save**, review the shared draft, then choose **Apply**. Wait for the first list to be downloaded and activated. The browser demo shows a sample list and cannot fetch your feed.
 
 - **Automatic · best ping** compares periodic HTTP probe results and can switch new flows to a responding server. This is not ICMP ping, and it does not always switch to a server that's just slightly faster.
-- **Manual** uses only the selected server. Choose its radio button on the card and **Apply**. If that member is switched off or disappears with no clear replacement, traffic is blocked until you choose another server or mode and apply.
+- **Manual** pins the primary you select on the card. Optionally choose **Add backup** for other servers, order them with ↑ and ↓, then **Apply**. After sustained probe failures, the first responsive backup takes over. Switching off the primary or losing it without a clear replacement still blocks traffic until you choose another primary or mode and apply.
 - **Auto-update** controls later downloads, not the first fetch. For a manual download, apply or discard pending edits, then choose **Refresh**. A downloaded list can wait until connections are idle. **Apply now** on a pending list can interrupt traffic; use it only if that is acceptable.
 
 ## Example: route one work site through a provider feed

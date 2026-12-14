@@ -5,6 +5,7 @@ import { Check, Undo2 } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
 import { panelTokenRefusal, store } from '../store'
 import { fakeIPDraftReview } from '../fakeIP'
+import DraftReview from './DraftReview.vue'
 
 defineProps<{ settings?: boolean }>()
 const { t } = useI18n()
@@ -68,6 +69,7 @@ function cancelToken() {
         <template #icon><Check :size="16" /></template>
         {{ t('common.apply') }}
       </NButton>
+      <DraftReview />
       <NButton :quaternary="!settings" :disabled="store.state.applying" :aria-label="t('common.discard')" @click="store.discard()">
         <template #icon><Undo2 :size="16" /></template>
         <template v-if="settings">{{ t('common.discard') }}</template>
@@ -125,7 +127,7 @@ function cancelToken() {
   background: color-mix(in srgb, var(--warn) 12%, var(--page));
   color: var(--warn);
 }
-.draft-buttons { flex-direction: row-reverse; }
+.draft-buttons { flex-direction: row-reverse; flex-wrap: wrap; }
 .settings-draft {
   justify-content: flex-end;
   flex-direction: row-reverse;
@@ -155,5 +157,11 @@ function cancelToken() {
   .draft-strip { font-size: 13px; }
   .draft-strip:not(.settings-draft) { padding: 10px 18px; }
   .settings-draft { justify-content: flex-start; flex-direction: column; align-items: flex-start; }
+  .draft-buttons, .settings-draft .draft-buttons {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    width: 100%;
+  }
+  .draft-buttons :deep(.review-button) { grid-row: 2; grid-column: 1 / -1; }
 }
 </style>

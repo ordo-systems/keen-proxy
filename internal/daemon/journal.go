@@ -126,7 +126,7 @@ func configChanges(prev, cfg *model.Config) string {
 		}
 	}
 	count("connections", len(prev.Connections), len(cfg.Connections), reflect.DeepEqual(prev.Connections, cfg.Connections))
-	count("subscriptions", len(prev.Subscriptions), len(cfg.Subscriptions), slices.Equal(prev.Subscriptions, cfg.Subscriptions))
+	count("subscriptions", len(prev.Subscriptions), len(cfg.Subscriptions), slices.EqualFunc(prev.Subscriptions, cfg.Subscriptions, sameSubscription))
 	count("groups", len(prev.Groups), len(cfg.Groups), reflect.DeepEqual(prev.Groups, cfg.Groups))
 	count("networks", len(prev.Networks), len(cfg.Networks), reflect.DeepEqual(prev.Networks, cfg.Networks))
 	count("devices", len(prev.Clients), len(cfg.Clients), reflect.DeepEqual(prev.Clients, cfg.Clients))
@@ -148,6 +148,9 @@ func configChanges(prev, cfg *model.Config) string {
 	}
 	if !reflect.DeepEqual(prev.Intercept, cfg.Intercept) {
 		parts = append(parts, "interception changed")
+	}
+	if !reflect.DeepEqual(prev.InterceptionBypass, cfg.InterceptionBypass) {
+		parts = append(parts, "interception bypass changed")
 	}
 	if before, after := prev.Firewall.EffectiveBackend(), cfg.Firewall.EffectiveBackend(); before != after {
 		parts = append(parts, fmt.Sprintf("firewall backend: %s → %s", before, after))

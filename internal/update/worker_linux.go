@@ -302,7 +302,7 @@ func (m *Manager) startWorker(current installState, target releaseIdentity, inst
 		return err
 	}
 	defer lock.Close()
-	if _, blocked := m.packageState(); blocked != nil {
+	if _, _, blocked := m.packageState(); blocked != nil {
 		return blocked
 	}
 	if migrate && (!m.canMigrate() || m.installed() != current) {

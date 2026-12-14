@@ -49,6 +49,13 @@ func (r *scopeRecoveryRunner) Run(ctx context.Context, input, name string, args 
 	return r.watchdogRunner.Run(ctx, input, name, args...)
 }
 
+func (r *scopeRecoveryRunner) Capture(_ context.Context, name string, args ...string) ([]byte, error) {
+	if name == "nft" && slices.Equal(args, []string{"list", "tables"}) {
+		return []byte("table inet fw4\n"), nil
+	}
+	return nil, errors.New("unexpected nft query")
+}
+
 func scopeRecoveryConfig(t *testing.T, tcpPort uint16) *model.Config {
 	t.Helper()
 	cfg := quietConfig(t)
@@ -170,7 +177,7 @@ func TestScopeApplyRebindGuardsBeforePublicationWithoutDetachingJumps(t *testing
 	if err := os.WriteFile(d.opt.RuleSetDir, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	err := d.applyProtectedLocked(t.Context(), d.cfg, topology, ndmsRouting{})
+	err := d.applyProtectedLocked(t.Context(), d.cfg, topology, ndmsRouting{}, true)
 	var pathErr *os.PathError
 	if !errors.As(err, &pathErr) || pathErr.Path != d.opt.RuleSetDir {
 		t.Fatalf("Apply did not reach publication: %v", err)

@@ -37,14 +37,16 @@ set -eu
 actions=/tmp/keenproxy-fixture-actions
 running=/tmp/keenproxy-fixture-running
 barrier=/tmp/keenproxy-fixture-barrier
+family=${0##*/}
+if [ "$family" = ip6tables ]; then barrier=$barrier-ipv6; fi
 case "$*" in
-    --version) echo 'iptables v1.8.11 (nf_tables)' ;;
+    --version) printf '%s v1.8.11 (nf_tables)\n' "$family" ;;
     '-w -t nat -S') exit 0 ;;
     '-w -t filter -C FORWARD '*) test -e "$barrier" ;;
     '-w -t filter -I FORWARD '*)
         test -e "$running"
         test ! -e /tmp/keenproxy-fixture-reject-barrier
-        printf 'barrier-up\n' >> "$actions"
+        if [ "$family" = iptables ]; then printf 'barrier-up\n' >> "$actions"; fi
         touch "$barrier" ;;
     '-w -t filter -D FORWARD '*)
         test -e "$running"
@@ -56,7 +58,7 @@ case "$*" in
             echo 'iptables: Bad rule (does a matching rule exist in that chain?).' >&2
             exit 1
         fi
-        printf 'barrier-down\n' >> "$actions"
+        if [ "$family" = iptables ]; then printf 'barrier-down\n' >> "$actions"; fi
         rm "$barrier" ;;
     '-w -t filter -S FORWARD') echo '-P FORWARD ACCEPT' ;;
     '-w -t nat -C PREROUTING -j '*)
@@ -80,7 +82,7 @@ case "$*" in
     *) exit 2 ;;
 esac
 EOF
-sed 's/iptables v/ip6tables v/' router-tools/iptables > router-tools/ip6tables
+cp router-tools/iptables router-tools/ip6tables
 sed 's/iptables-restore v/ip6tables-restore v/' router-tools/iptables-restore > router-tools/ip6tables-restore
 bash "$helpers/dependencies.sh" "$stock" x86_64 router-tools
 mkdir apk-keys
@@ -89,10 +91,25 @@ apk_keys=$PWD/apk-keys
 mkdir -p /opt/sbin
 ln -s /usr/sbin/iptables /opt/sbin/iptables
 ln -s /usr/sbin/iptables-restore /opt/sbin/iptables-restore
+ln -s /usr/sbin/ip6tables /opt/sbin/ip6tables
 printf '#!/bin/sh\nexit 1\n' > /usr/sbin/uci
 cp /usr/sbin/uci /usr/sbin/nft
 chmod +x /usr/sbin/uci /usr/sbin/nft
 barrier=/tmp/keenproxy-fixture-barrier
+barrier6=$barrier-ipv6
+nft_plan=/tmp/keenproxy-fixture-nft
+nft_preflight_failure=/tmp/keenproxy-fixture-reject-nft-check
+nft_readiness_failure=/tmp/keenproxy-fixture-reject-nft-verify
+nft_next_failure=/tmp/keenproxy-fixture-reject-next-nft-verify
+no_iptables_jumps=/tmp/keenproxy-fixture-reject-routing
+guard_released() { [[ ! -e $barrier && ! -e $barrier6 ]]; }
+guard_retained() {
+    test -f "$barrier" || return 1
+    local control
+    for control in /proc/sys/net/ipv6/conf/*/forwarding; do
+        if [[ -r $control && $(cat "$control") = 1 ]]; then test -f "$barrier6"; return; fi
+    done
+}
 lock=/var/run/keenproxy/action.lock
 migration_start() {
     migration_work=$(mktemp -d "$state/keenproxy-package.XXXXXX")
@@ -276,6 +293,67 @@ grep -Fx disable "$actions"
 grep -Fx 'personal settings' "$cfg"
 grep -Fx 'private token' /etc/keenproxy/token
 echo 'Native APK signed repository, conflict, takeover rejection, autostart, migration and guarded upgrade/recovery passed'
+
+# procd can report a start while native interception is missing. Simulate
+# stale iptables jumps to ensure they cannot make a native start succeed.
+touch "$nft_plan" "$nft_readiness_failure"
+: > "$actions"
+if apk_from "$oldfeed" add keenproxy > apk-nft-fresh.log 2>&1; then
+    echo 'APK accepted a fresh native start without active interception' >&2
+    exit 1
+fi
+grep -F 'new service did not restore interception' apk-nft-fresh.log
+[[ ! -e $target && ! -e $running && ! -L /etc/rc.d/S99keenproxy ]]
+printf 'start\nstop\n' | cmp - "$actions"
+apk_from "$oldfeed" del keenproxy
+rm "$nft_readiness_failure"
+touch "$no_iptables_jumps"
+apk_from "$oldfeed" add keenproxy
+
+touch "$nft_preflight_failure"
+: > "$actions"
+if apk_from "$newfeed" upgrade keenproxy > apk-nft-preflight.log 2>&1; then
+    echo 'APK activated a native candidate that failed preflight' >&2
+    exit 1
+fi
+grep -F 'nftables preflight failed' apk-nft-preflight.log
+if grep -Eq '^stop$|^barrier-up$' "$actions"; then exit 1; fi
+grep -Fx 'current v1.2.3' "$state/release"
+grep -Fx old "$running"
+guard_released
+rm "$nft_preflight_failure"
+
+touch "$nft_next_failure"
+if apk_from "$newfeed" fix keenproxy > apk-nft-rollback.log 2>&1; then
+    echo 'APK accepted a native upgrade without verified candidate routing' >&2
+    exit 1
+fi
+grep -F 'new service did not restore interception' apk-nft-rollback.log
+grep -Fx 'current v1.2.3' "$state/release"
+grep -Fx old "$running"
+guard_released
+
+rm "$no_iptables_jumps"
+touch "$nft_readiness_failure"
+if apk_from "$newfeed" fix keenproxy > apk-nft-rollback-failed.log 2>&1; then
+    echo 'APK accepted missing native routing' >&2
+    exit 1
+fi
+grep -F 'A forwarding guard may remain active' apk-nft-rollback-failed.log
+grep -Fx 'current v1.2.3' "$state/release"
+guard_retained
+rm "$nft_next_failure" "$nft_readiness_failure"
+# Simulate manual guard recovery after the previous backend is ready again.
+"$target" -verify-nft -config "$cfg"
+rm -f "$barrier" "$barrier6"
+touch "$no_iptables_jumps"
+apk_from "$newfeed" fix keenproxy
+grep -Fx 'current v1.2.4' "$state/release"
+grep -Fx next "$running"
+guard_released
+apk_from "$newfeed" del keenproxy
+rm "$nft_plan" "$no_iptables_jumps"
+echo 'Native APK preflight, first start, upgrade and rollback verified nftables'
 apk_from "$oldfeed" del "${prereqs[@]}"
 
 # The target opkg reads its actual signed lists through OpenWrt's key-helper
@@ -455,6 +533,49 @@ opkg_from "$newfeed" x86_64 configure keenproxy
 grep -Fx 'current v1.2.4' "$state/release"
 opkg_from "$newfeed" x86_64 remove keenproxy
 rm /tmp/keenproxy-fixture-tproxy /tmp/keenproxy-fixture-udp-jump
+
+opkg_from "$oldfeed" x86_64 update
+touch "$nft_plan" "$nft_readiness_failure"
+: > "$actions"
+if opkg_from "$oldfeed" x86_64 install keenproxy > ipk-nft-fresh.log 2>&1; then
+    echo 'opkg accepted a fresh native start without active interception' >&2
+    exit 1
+fi
+grep -F 'native nftables interception is not active' ipk-nft-fresh.log
+[[ -f $target && ! -e $running && ! -L /etc/rc.d/S99keenproxy ]]
+printf 'start\nstop\n' | cmp - "$actions"
+rm "$nft_readiness_failure"
+touch "$no_iptables_jumps"
+opkg_from "$oldfeed" x86_64 configure keenproxy
+grep -Fx old "$running"
+opkg_from "$newfeed" x86_64 update
+
+touch "$nft_preflight_failure"
+if opkg_from "$newfeed" x86_64 upgrade keenproxy > ipk-nft-preflight.log 2>&1; then
+    echo 'opkg started a native candidate that failed preflight' >&2
+    exit 1
+fi
+grep -F 'nftables preflight failed' ipk-nft-preflight.log
+test ! -e "$running"
+guard_retained
+rm "$nft_preflight_failure" "$no_iptables_jumps"
+
+touch "$nft_readiness_failure"
+if opkg_from "$newfeed" x86_64 configure keenproxy > ipk-nft-upgrade.log 2>&1; then
+    echo 'opkg released forwarding based on stale iptables jumps' >&2
+    exit 1
+fi
+grep -F 'interception did not recover' ipk-nft-upgrade.log
+guard_retained
+rm "$nft_readiness_failure"
+touch "$no_iptables_jumps"
+opkg_from "$newfeed" x86_64 configure keenproxy
+grep -Fx 'current v1.2.4' "$state/release"
+grep -Fx next "$running"
+guard_released
+opkg_from "$newfeed" x86_64 remove keenproxy
+rm "$nft_plan" "$no_iptables_jumps"
+echo 'Native IPK first start and guarded configure verified nftables'
 
 printf 'entware settings\n' > /opt/etc/keenproxy/config.yaml
 opkg_from "$oldfeed" aarch64-3.10 update

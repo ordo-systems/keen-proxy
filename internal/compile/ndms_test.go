@@ -63,11 +63,11 @@ func TestNDMSOverlayRespectsOnlyExplicitClientRouting(t *testing.T) {
 	_, splitClasses := clientClasses(cfg)
 	clients, _ := policies(Input{Config: cfg, Neighbors: neighbors, NDMSMembers: members}, &plan, splitClasses)
 	want := map[netip.Addr]policy{
-		netip.MustParseAddr("192.0.2.11"): {netip.MustParsePrefix("192.0.2.11/32"), model.ModeSplit, model.TargetDirect, classSplit},
-		netip.MustParseAddr("192.0.2.12"): {netip.MustParsePrefix("192.0.2.12/32"), model.ModeOff, model.TargetDirect, ""},
-		netip.MustParseAddr("192.0.2.13"): {netip.MustParsePrefix("192.0.2.13/32"), model.ModeFull, model.TargetDirect, ""},
-		netip.MustParseAddr("192.0.2.14"): {netip.MustParsePrefix("192.0.2.14/32"), model.ModeFull, model.TargetDirect, ""},
-		netip.MustParseAddr("192.0.2.15"): {netip.MustParsePrefix("192.0.2.15/32"), model.ModeOff, model.TargetDirect, ""},
+		netip.MustParseAddr("192.0.2.11"): {source: netip.MustParsePrefix("192.0.2.11/32"), mode: model.ModeSplit, target: model.TargetDirect, class: classSplit},
+		netip.MustParseAddr("192.0.2.12"): {source: netip.MustParsePrefix("192.0.2.12/32"), mode: model.ModeOff, target: model.TargetDirect},
+		netip.MustParseAddr("192.0.2.13"): {source: netip.MustParsePrefix("192.0.2.13/32"), mode: model.ModeFull, target: model.TargetDirect},
+		netip.MustParseAddr("192.0.2.14"): {source: netip.MustParsePrefix("192.0.2.14/32"), mode: model.ModeFull, target: model.TargetDirect},
+		netip.MustParseAddr("192.0.2.15"): {source: netip.MustParsePrefix("192.0.2.15/32"), mode: model.ModeOff, target: model.TargetDirect},
 	}
 	if len(clients) != len(want) {
 		t.Fatalf("client policies = %+v, want one per address", clients)

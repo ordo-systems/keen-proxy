@@ -1,5 +1,6 @@
 """Exercise release packaging and the publish transaction without GitHub writes."""
 import hashlib
+import json
 import os
 import shutil
 from pathlib import Path
@@ -393,8 +394,9 @@ if pin != os.environ['TEST_CATALOG_LATEST']:
 
     def publish(self, *, recovery=False, failed_upload='', tag_moved=False,
                 tag_moved_on_verify=False, historical=False, native=True, latest='v1.2.2',
+                highest=None, latest_assets=('install.sh',), latest_error='',
                 catalog_latest='v0.5.0', tag_moved_on_catalog=False, preflight=False,
-                packages=False, restore_keys=False):
+                packages=False, restore_keys=False, release_list=None):
         boundary = r'''
 set -euo pipefail
 export RELEASE_ID=42 RELEASE_TAG=v1.2.3 GH_REPO=example/fixture GH_TOKEN=test
@@ -409,6 +411,10 @@ gh() {
         "$endpoint")
             jq -n --arg sha "$RELEASE_REVISION" --argjson recovery "$RELEASE_RECOVERY" \
                 '{tag_name:"v1.2.3",target_commitish:$sha,draft:($recovery|not),prerelease:false}' ;;
+        "repos/$GH_REPO/releases/latest")
+            [[ "$GH_TOKEN" == test && "$#" == 2 ]] || return 2
+            if [[ "$LATEST_ERROR" == release || -z "$TEST_LATEST" ]]; then return 1; fi
+            jq -n --arg tag "$TEST_LATEST" '{id:17,tag_name:$tag,draft:false,prerelease:false,assets:[]}' ;;
         repos/*/commits/refs/tags/v1.2.3)
             if [[ "$TAG_MOVED" == true || -f "$TEST_ROOT/tag-moved" ]]; then
                 echo different
@@ -426,7 +432,24 @@ gh() {
             return 2 ;;
         --paginate)
             if [[ "$4" == "repos/$GH_REPO/releases?per_page=100" ]]; then
-                jq -n --arg tag "$TEST_LATEST" '[[{tag_name:$tag, draft:false, prerelease:false}]]'
+                if [[ -n "$TEST_RELEASE_LIST" ]]; then
+                    printf '%s\n' "$TEST_RELEASE_LIST"
+                    return
+                fi
+                jq -n --arg latest "$TEST_LATEST" --arg highest "$TEST_HIGHEST" '
+                    [[{tag_name:"v1.2.3",draft:true,prerelease:false},
+                      {tag_name:"v30.0.0-rc.1",draft:false,prerelease:true}],
+                     ([$latest,$highest] | unique | map(select(length > 0) |
+                        {tag_name:.,draft:false,prerelease:false}))]'
+                return
+            fi
+            if [[ "$4" == "repos/$GH_REPO/releases/17/assets?per_page=100" ]]; then
+                [[ "$GH_TOKEN" == test && "$*" == "api --paginate --slurp $4" ]] || return 2
+                if [[ "$LATEST_ERROR" == assets ]]; then return 1; fi
+                if [[ "$LATEST_ERROR" == invalid-assets ]]; then echo '[null]'; return; fi
+                if [[ "$LATEST_ERROR" == promotion && -f "$TEST_ROOT/catalog-checked" ]]; then return 1; fi
+                jq -n --argjson names "$LATEST_ASSETS" '
+                    ($names | map({name:.,state:"uploaded"})) | [.[0:1], .[1:]]'
                 return
             fi
             [[ "$4" == "$endpoint/assets?per_page=100" ]]
@@ -470,9 +493,12 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist" ${PUBLISH_MODE:+"$PUBLISH_MODE"}
                    RELEASE_ENTWARE_CONTROLLER=str(not historical).lower(),
                    RELEASE_ARCHITECTURES='arm64 mipsle' if historical else 'amd64 386 armv5 arm64 mipsle mipsbe',
                    FAILED_UPLOAD=failed_upload, TAG_MOVED=str(tag_moved).lower(),
-                   TAG_MOVED_ON_VERIFY=str(tag_moved_on_verify).lower(),
-                   TAG_MOVED_ON_CATALOG=str(tag_moved_on_catalog).lower(),
-                   TEST_LATEST=latest, TEST_CATALOG_LATEST=catalog_latest,
+                    TAG_MOVED_ON_VERIFY=str(tag_moved_on_verify).lower(),
+                    TAG_MOVED_ON_CATALOG=str(tag_moved_on_catalog).lower(),
+                    TEST_LATEST=latest, TEST_CATALOG_LATEST=catalog_latest,
+                    TEST_HIGHEST=latest if highest is None else highest,
+                    TEST_RELEASE_LIST=json.dumps([release_list]) if release_list is not None else '',
+                    LATEST_ASSETS=json.dumps(latest_assets), LATEST_ERROR=latest_error,
                     RELEASE_PACKAGES=str(packages).lower(),
                     GITHUB_OUTPUT=str(self.root / 'outputs'),
                     PUBLISH_MODE='--preflight' if preflight else
@@ -514,6 +540,62 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist" ${PUBLISH_MODE:+"$PUBLISH_MODE"}
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(set((self.root / 'published').read_text().splitlines()), self.names)
 
+    def test_latest_feed_blocks_unsigned_draft_but_allows_signed_retry(self):
+        # GitHub Latest can differ from the highest published stable tag.
+        current = dict(latest='v1.2.1', highest='v1.2.2',
+                       latest_assets=('install.sh', 'Packages.gz', 'Packages.sig', 'packages-x86_64.adb'))
+        result = self.publish(**current)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('GitHub Latest has package feed assets', result.stderr)
+        self.assertFalse((self.root / 'published').exists())
+        self.assertEqual(list(self.remote.iterdir()), [])
+
+        self.add_package_assets()
+        result = self.publish(packages=True, **current)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'make-latest').read_text().strip(), 'make_latest=true')
+        self.assertEqual(set((self.root / 'published').read_text().splitlines()), self.names)
+
+    def test_cannot_promote_unsigned_draft_when_latest_metadata_is_unavailable(self):
+        for error in ('release', 'assets', 'invalid-assets'):
+            with self.subTest(error=error):
+                result = self.publish(latest_error=error)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('cannot inspect GitHub Latest', result.stderr)
+                self.assertFalse((self.root / 'published').exists())
+                self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_malformed_release_metadata_cannot_hide_a_signed_latest_feed(self):
+        stable = dict(tag_name='v1.2.2', draft=False, prerelease=False)
+        cases = (
+            ('draft string false', dict(stable, draft='false')),
+            ('prerelease string false', dict(stable, prerelease='false')),
+            ('draft number', dict(stable, draft=0)),
+            ('missing prerelease', dict(tag_name='v1.2.2', draft=True)),
+            ('non-string tag on draft', dict(stable, tag_name=123, draft=True)),
+            ('null record', None),
+        )
+        for label, record in cases:
+            with self.subTest(label=label):
+                result = self.publish(release_list=[record], latest_assets=('install.sh', 'Packages.sig'))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('cannot inspect published releases', result.stderr)
+                self.assertFalse((self.root / 'published').exists())
+                self.assertEqual(list(self.remote.iterdir()), [])
+
+    def test_unsigned_draft_can_become_the_first_stable_release(self):
+        result = self.publish(latest='')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'make-latest').read_text().strip(), 'make_latest=true')
+        self.assertEqual(set((self.root / 'published').read_text().splitlines()), self.names)
+
+    def test_latest_metadata_failure_after_upload_still_blocks_promotion(self):
+        result = self.publish(latest_error='promotion')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('cannot inspect GitHub Latest', result.stderr)
+        self.assertEqual({path.name for path in self.remote.iterdir()}, self.names)
+        self.assertFalse((self.root / 'published').exists())
+
     def test_draft_rejects_an_extra_remote_asset(self):
         (self.remote / 'unreviewed').write_text('unexpected\n')
         self.add_package_assets()
@@ -525,11 +607,12 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist" ${PUBLISH_MODE:+"$PUBLISH_MODE"}
 
     def test_draft_stays_private_when_a_signed_package_upload_is_missing(self):
         self.add_package_assets()
-        result = self.publish(packages=True, failed_upload='Packages.rsa')
+        current = dict(latest_assets=('install.sh', 'Packages.gz', 'Packages.sig', 'Packages.rsa'))
+        result = self.publish(packages=True, failed_upload='Packages.rsa', **current)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Packages.rsa is missing after upload', result.stderr)
         self.assertFalse((self.root / 'published').exists())
-        result = self.publish(packages=True)
+        result = self.publish(packages=True, **current)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(set((self.root / 'published').read_text().splitlines()), self.names)
 
@@ -559,10 +642,10 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist" ${PUBLISH_MODE:+"$PUBLISH_MODE"}
         self.assertEqual((self.root / 'outputs').read_text(), 'enabled=true\n')
         self.assertEqual((self.local / 'SHA256SUMS').read_bytes(),
                          (self.remote / 'SHA256SUMS').read_bytes())
-        result = self.publish(recovery=True, packages=True)
+        result = self.publish(recovery=True, packages=True, latest_error='release')
         self.assertEqual(result.returncode, 0, result.stderr)
         (self.remote / 'Packages.rsa').unlink()
-        result = self.publish(recovery=True, packages=True)
+        result = self.publish(recovery=True, packages=True, latest_error='release')
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((self.remote / 'Packages.rsa').exists())
         self.assertFalse((self.root / 'published').exists())
@@ -595,7 +678,8 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist" ${PUBLISH_MODE:+"$PUBLISH_MODE"}
         self.assertFalse((self.root / 'published').exists())
 
     def test_older_draft_does_not_become_latest(self):
-        result = self.publish(latest='v1.10.0')
+        result = self.publish(highest='v1.10.0',
+                              latest_assets=('install.sh', 'Packages.gz', 'Packages.sig'))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / 'make-latest').read_text().strip(), 'make_latest=false')
 

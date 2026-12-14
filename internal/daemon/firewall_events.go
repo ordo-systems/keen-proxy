@@ -44,7 +44,7 @@ func (d *Daemon) checkFirewallEvent(ctx context.Context, trigger string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.startupBlocked != nil {
-		_ = d.retryInactiveScopeCleanupLocked(ctx)
+		_ = d.retryInactiveFirewallCleanupLocked(ctx)
 		return
 	}
 	if _, ok := d.refreshTopologyLocked(ctx); !ok {

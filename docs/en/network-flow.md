@@ -16,9 +16,9 @@ Devices keep their usual LAN gateway and can use ordinary DNS and application co
 | Forwarded UDP to port 443 from a participating source | Rejected in either mode, except for router port forwards. Browsers commonly retry over TCP, but an application that requires QUIC may fail. |
 | Traffic outside the configured scope | Follows the router's usual path. Examples include bypassed local ranges for application traffic and IPv6, which this IPv4 interception does not cover. Traffic switched directly between LAN devices may never reach these firewall rules. |
 
-The router still decides whether to allow its IPv4 port forwards. Application interception leaves the router's own IPv4 addresses available for hairpin NAT (LAN access to a service through the router's public address), even with just one LAN interface. UDP replies to forwarded connections bypass TPROXY, and UDP/443 on a forwarded connection bypasses KeenProxy's QUIC rejection in both directions. The separate DNS interception and DNS guards still apply.
+The router still decides whether to allow its IPv4 port forwards. Application interception leaves the router's own IPv4 addresses available for hairpin NAT (LAN access to a service through the router's public address), even with just one LAN interface. UDP replies to forwarded connections bypass TPROXY, and UDP/443 on a forwarded connection bypasses KeenProxy's QUIC rejection in both directions. The native nftables DNS redirect also skips already DNATed connections. The separate DNS guards can still apply.
 
-Rules that match DNAT connections require the IPv4 `conntrack` match and an `iptables-restore` that supports `--test`. This includes the application rules above and DNS guards that need to recognize a DNS redirect. If the firewall rule preflight reports that `conntrack` is unavailable, check the router's packet-filter modules. On OpenWrt using legacy iptables, check `kmod-ipt-conntrack`; on Keenetic or Netcraze, check the firmware's **Kernel modules for Netfilter** component.
+With the `iptables` backend, rules that match DNAT connections require the IPv4 `conntrack` match and an `iptables-restore` that supports `--test`. This includes the application rules above and DNS guards that need to recognize a DNS redirect. If the firewall rule preflight reports that `conntrack` is unavailable, check the router's packet-filter modules. On OpenWrt using legacy iptables, check `kmod-ipt-conntrack`; on Keenetic or Netcraze, check the firmware's **Kernel modules for Netfilter** component.
 
 A network policy matches the source subnet. A device override is configured by MAC address and matched using its current IPv4 address learned through the router's neighbor table, or a configured static address. **Not included** excludes the device from application interception. It does not exempt it from the interface-wide DNS rule. Locally originated router traffic does not arrive through the LAN interception rules.
 
@@ -26,27 +26,58 @@ Previously, a standalone SOCKS profile with a literal IPv4 server address automa
 
 On startup, KeenProxy brings up the engine and DNS listeners before installing interception. On a normal shutdown it removes interception first. While running, it checks whether the router has removed its firewall rules and attempts to restore them. An intentional shutdown returns traffic to the router's usual forwarding rules, so it is distinct from a tunnel failing while KeenProxy is still running.
 
+### Native OpenWrt hook order { #native-openwrt-hook-order }
+
+With the [native nftables backend](getting-started.md#openwrt-firewall-backend), KeenProxy installs its IPv4 hooks in `ip keenproxy`. It does not insert jumps in `inet fw4`. On replacement, it checks ownership and uses the existing table's handle to delete and recreate the table in a single transaction. The prerouting hooks run after firewall4 destination NAT at priority `-100`, so already DNATed traffic can bypass interception. The guards run before firewall4's filter priority `0`; firewall4 still controls its own input and forwarding policy.
+
+| Chain | Type and hook | Priority |
+| --- | --- | ---: |
+| `dns` | NAT prerouting | `-99` |
+| `tcp_redirect` | NAT prerouting | `-98` |
+| `udp_tproxy` (TPROXY mode only) | Filter prerouting | `-97` |
+| `quic_guard` | Filter forward | `-5` |
+| `dns_guard_input` (encrypted DNS blocking enabled) | Filter input | `-5` |
+| `dns_guard_forward` (encrypted DNS blocking enabled) | Filter forward | `-6` |
+
+### How TPROXY groups UDP sessions { #tproxy-udp-sessions }
+
+If the compiled routing configuration includes at least one [Direct exit with a bound source address](user-guide.md#direct-source-address), including a Direct fallback, the engine keeps a separate UDP session for each combination of source IP and port and destination IP and port. Each session gets its own routing decision when it starts. This applies to the entire shared TPROXY listener, including clients that use the system source address and traffic routed through a tunnel, not just traffic that uses the binding.
+
+If no bound Direct exit is created, KeenProxy keeps the existing mapping. Datagrams from the same client socket can share a session across destinations and reuse its initial route decision, even if another destination would match a different rule on its own. A saved binding that does not result in a bound exit, such as a binding for a device whose LAN address is not yet known, does not enable isolation on its own. This does not change which packets are intercepted or how REDIRECT handles traffic.
+
+Separate sessions can consume more memory and outbound sockets when an application contacts many destinations from one socket. Different peers may see different source ports even though the client used the same socket. A source port learned from a STUN server may not work for another peer, which can affect games and calls that rely on UDP hole punching. Session grouping does not control how NAT rewrites addresses or ports.
+
+### TCP REDIRECT ports { #tcp-redirect-ports }
+
+In both interception modes, ordinary TCP REDIRECT uses the inclusive range from `intercept.tcp_port` (the base port) through `min(base + 31, 65535)`. The default is TCP `7901–7932`. KeenProxy must bind every TCP port in the range; if another service occupies any of them, the bind fails. UDP TPROXY is unchanged and still uses `intercept.udp_port` (UDP `7902` by default).
+
+Keep the TCP range clear of the listener ports configured in `dns.listen` and `api.listen`. Exclude TCP port `853` when `dns.block_encrypted` is enabled, and TCP port `53` when `openwrt_scope` is enabled.
+
+Before upgrading, check that the adjacent TCP ports required by the expanded range are free. If any required port is in use by another service, choose a different base (`intercept.tcp_port`) with no conflicts.
+
+On older kernels, concurrent connections from the same client IPv4 address and source port to different destinations compete for the same local REDIRECT ports. The range gives those connections more room than a single port, but capacity for that source address and port is still limited. New connections can fail if the kernel cannot find a free mapping for them.
+
 ## How firewall rules recover after a firmware change
 
-Router firmware may rebuild its firewall when port mappings, interfaces, or other network settings change. This can remove KeenProxy's entry jumps or chains. KeenProxy does not prevent that rebuild; it checks the resulting rules and repairs its interception when needed.
+Router firmware may rebuild its firewall when port mappings, interfaces, or other network settings change. KeenProxy does not prevent that rebuild; it checks its own interception and attempts to repair it when necessary.
 
 There are three ways to start that check:
 
 | Trigger | Where it is available | What happens |
 | --- | --- | --- |
 | **Netfilter hook** | Compatible Keenetic/Netcraze NDM firmware on a managed installation | After an IPv4 `nat`, `filter`, or `mangle` table change, NDM runs KeenProxy's small callback. It notifies the running daemon, which checks its current entry jumps and repairs them if a check fails. The engine does not restart. |
-| **Firewall4 netlink events** | A managed native OpenWrt installation where the kernel reports nftables table, chain, and rule events | A firewall start, restart, or reload can add or remove tables, chains, and rules in the `inet fw4` table. A read-only watcher in the running daemon receives these events and only schedules the serialized check. It ignores set updates, other tables and families, and KeenProxy's own iptables rules, and it does not run firewall commands, write rules, reload the firewall, or restart the engine. If the notifications are unavailable, the watchdog remains the only trigger. |
+| **Firewall4 netlink events** | A managed native OpenWrt installation where the kernel reports nftables table, chain, and rule events | A read-only watcher schedules the serialized check on table, chain, and rule additions or deletions in `inet fw4`. It ignores set updates and other tables, including `ip keenproxy`. If notifications are unavailable, the watchdog remains the only trigger. |
 | **Watchdog timer** | Every supported runtime, including OpenWrt | The periodic check runs every 30 seconds by default. It remains enabled even when an optional trigger is active or unavailable. |
 
-The optional NDM callback is enabled only for a root Linux process using the managed executable and configuration (equivalent configuration paths and symlinks are accepted), with the NDM core socket and OPKG hook infrastructure present; OpenWrt support does not change it. On a managed native OpenWrt installation, the running daemon instead opens a read-only nftables netlink subscription for table, chain, and rule additions and deletions in the `inet fw4` table, which a firewall start, restart, or reload can produce. The watcher ignores set updates, other tables and families, and KeenProxy's own iptables rules. An event only schedules the same serialized check as the watchdog; the daemon does not run firewall commands, write rules or configuration, reload the firewall, or restart the engine, and no additional package, UCI section, include, or script file is installed. If the kernel or permissions do not provide these notifications, the daemon keeps running and the watchdog remains the only trigger. Neither mechanism adds native firewall4/nftables support or changes the existing [OpenWrt requirements](getting-started.md#experimental-openwrt-support). A notification does not prove that a repair succeeded; the check and its audit record report the actual outcome.
+The optional NDM callback is enabled only for a root Linux process using the managed executable and configuration (equivalent configuration paths and symlinks are accepted), with the NDM core socket and OPKG hook infrastructure present. The firewall4 watcher uses the kernel interface directly; the subscription does not require another package or install a firewall4 include or UCI setting. The watcher itself does not write rules, reload the firewall, or restart the engine. It schedules the same check as the watchdog regardless of the [OpenWrt firewall backend](getting-started.md#openwrt-firewall-backend).
 
-An ordinary `fw4 reload` rebuilds `inet fw4`, not KeenProxy's separate iptables tables. The event prompts an early check; it only shortens recovery if the check finds a missing jump, and does not imply the reload removed it. A change outside `inet fw4` may still be detected only by the timer.
+An ordinary `fw4 reload` rebuilds `inet fw4`, not KeenProxy's separate native table or its iptables rules. A notification prompts an early check; it does not establish that rules were lost or repaired. A change outside `inet fw4` may still be detected only by the timer.
 
-Checks and repairs run sequentially while interception is active. Intentionally stopped interception is not reinstalled, and cancellation during shutdown is not reported as a failed recovery. Bursts of notifications are coalesced, but a single firmware action may rebuild several tables at different times and therefore produce more than one repair. After applying its rules, KeenProxy checks the entry jumps again and increments the restoration counter only when verification passes. A present jump does not prove every rule, policy route, or application connection is healthy.
+Checks and repairs run sequentially while interception is active. Intentionally stopped interception is not reinstalled, and cancellation during shutdown is not reported as a failed recovery. Bursts of notifications are coalesced, but a single firmware action may rebuild several tables at different times and therefore produce more than one repair. With `iptables`, KeenProxy checks the entry jumps after repair and increments the restoration counter only when verification passes. A present jump does not prove every rule, policy route, or application connection is healthy.
 
 In **Logs → Audit**, each repair attempt shows its trigger, affected rule, outcome and check-and-recovery time. Expand the entry for raw command errors. Older records without source metadata show **Not recorded**. Successful recovery is not duplicated in the system journal; trigger errors and failed recovery remain there. The recorded duration measures the check and repair, not a network outage. Notification queues and rule application still take time, so this mechanism does not promise zero packet loss.
 
-Try the synthetic hook, timer and failure examples in the [browser demo](browser-demo.md). See [Troubleshooting](troubleshooting.md#why-does-the-watchdog-restore-interception-rules) for diagnostic evidence and export limits.
+Try the synthetic hook, timer and failure examples in the [browser demo](browser-demo.md). See [native firewall status](troubleshooting.md#openwrt-firewall-status) and [watchdog diagnostics](troubleshooting.md#why-does-the-watchdog-restore-interception-rules) for verification and export limits.
 
 ## DNS and the application connection are separate
 
@@ -79,6 +110,8 @@ The next application connection carries its own destination IP and port. It may 
 2. A device override takes precedence over its network policy. **Full tunnel** selects the configured connection after the global checks. **Split** evaluates explicit domain, IP, and UDP port groups in group order, then DNS-derived IP matches for unnamed flows, then [Native SRS](user-guide.md#native-srs) in group order, then country and category groups. Unmatched split traffic goes Direct.
 3. The selected route can open a direct connection or use a proxy or tunnel. A direct connection opened by the engine and a packet that bypassed interception can both exit without a VPN, but only the former passed through the engine's routing decision. For a tunnel or proxy route, the router connects to the configured remote endpoint, which carries or relays traffic toward the original destination.
 
+[Direct source address settings](user-guide.md#direct-source-address) apply to the engine's built-in Direct exit, including a configured Direct failover. They do not affect packets that bypass the engine.
+
 For example, suppose **Store → Direct** matches an explicit domain, and a broader country rule sends traffic outside a selected country through a tunnel. A connection whose TLS SNI is `store.example` matches the explicit rule first. A second connection to the same IP with no readable name can still match Store if KeenProxy has a usable DNS mapping. Without that mapping or an explicit IP rule, the country rule may win. When ECH exposes an outer SNI, that visible name can prevent DNS fallback even though the real inner name is hidden.
 
 For domains and subdomains in enabled routing rules, KeenProxy removes `ech` from HTTPS records served by its DNS listener so clients can use an ordinary TLS SNI. It omits service bindings that require ECH. Names outside the rules keep ECH. KeenProxy leaves signed replies and DNSSEC queries with DO set unchanged, and preserves authenticated answers when the client requests the AD bit. This policy does not affect a previously cached ECH configuration or another resolver.
@@ -97,9 +130,11 @@ A route can point to a connection with an ordered fallback chain. The rule still
 
 An HTTP probe URL with a hostname needs a usable IPv4 answer from KeenProxy's protected DNS path. The probe never uses the system resolver as a fallback. At startup, there is no previously resolved address to reuse: if only system DNS is configured, or strict DNS goes through a primary connection that is already down, the probe stays **unknown** and cannot trigger switching. Use a reachable probe URL with an operator-approved literal IP address whose server accepts requests by IP, or configure a protected DNS path independent of that primary.
 
-Ordinary probes reuse cached DNS addresses only within their TTL. If protected DNS depends on the failing VPN chain and cannot resolve the probe hostname, KeenProxy can reuse the last protected DNS address for the same probe target and DNS policy, even if its TTL was zero or has expired. This can switch traffic only to a later VPN in that chain: the active VPN must fail for `down_after` while the backup responds. This evidence can never select **Direct**.
+Ordinary probes reuse cached DNS addresses only within their TTL. If protected DNS depends on the failing VPN chain or a manually ordered subscription and cannot resolve the probe hostname, KeenProxy can reuse the last protected DNS address for the same probe target and DNS policy, even if its TTL was zero or has expired. The active VPN must fail for `down_after` while an alternative responds. A standalone chain can switch only to a later VPN. A manual subscription can switch only to its primary or an enabled backup in the configured order. This evidence can never select **Direct**.
 
 Switching can close existing connections, so clients may need to reconnect. The probe reports reachability and response time for its test URL. It cannot establish that a particular website, UDP application, or DNS resolver works through the same connection.
+
+If KeenProxy cannot undo a partially completed switch, [the panel marks the exit as unconfirmed](routing.md#fallback-chains). The last recorded selection does not prove which exit handled a request.
 
 ## How to trace one request { #how-to-trace-one-request }
 

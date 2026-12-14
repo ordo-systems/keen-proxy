@@ -36,6 +36,10 @@ Run `CGO_ENABLED=0 make coverage` to generate `coverage.out` with the same Go ve
 
 The separate **Go coverage** workflow uploads the report to [Codecov](https://app.codecov.io/gh/ordo-systems/keen-proxy) using GitHub OIDC on pushes to `main` and manual runs on `main`. Enable the repository in Codecov before the first upload; no upload secret is required. The README badge tracks `main`. Coverage has no merge threshold and is not a release gate.
 
+## Direct source address discovery
+
+`GET /api/direct-sources` uses the panel's access and authorization rules. It returns a JSON array of objects with two string fields: `address` is a locally assigned IP address and `interface` is the name of the interface that has it. An empty inventory returns `[]`; failure to read the inventory returns HTTP 503. The list supplies candidates for [Direct source binding](user-guide.md#direct-source-address); it does not verify reachability or predict any NAT rewrite.
+
 ## Preset catalog
 
 Manage presets in [keenproxy-presets](https://github.com/ordo-systems/keenproxy-presets). KeenProxy embeds the complete catalog at `internal/catalog/presets.json`, pinned by `presets.version` and `presets.sha256` alongside it. Builds and routers do not download it. `make check-presets` verifies the vendored files offline.
@@ -145,6 +149,10 @@ Local `make build`, `make build-router`, and `make build-router-lite` run this g
 **Tests and builds** and **Network integration** are unchanged. A green **Router builds** result is not a memory result.
 
 **OpenWrt TPROXY integration** (`make integration-openwrt`) runs the ARM64 daemon with pinned OpenWrt 24.10.5 userspace and real `iptables-nft`. Set `KP_OPENWRT_VERSION=24.10.6` to run the same suite against the second pinned image. The suite checks saved TPROXY startup, switching to REDIRECT and back, and the kernel's entry jump and TPROXY rule. It requires privileged ARM64 Docker with nftables/TPROXY support and uses Docker's Linux kernel, not the OpenWrt firmware kernel.
+
+The OpenWrt suite also uses the image's `fw4` command. It checks that a missing `inet fw4` table blocks migration without disabling iptables, then switches to nftables through the authenticated API. It removes the managed table to test recovery on `fw4 reload`, checks hooks and UDP forwarding across repeated restarts, and rolls back to iptables. These checks do not measure packet loss.
+
+The pinned ARM64 OpenWrt 24.10.5 and 24.10.6 images already include `nftables-json` 1.1.1-r1; they do not need an nftables package replacement. The native backend has separate coverage under `make integration`: the disposable namespace scenario uses a synthetic `inet fw4` table and checks read-only preflight and status, interception and hairpin traffic, failed Apply, and recovery after firewall4 events. It uses Docker's Linux kernel and does not establish compatibility with router firmware.
 
 **Entware update integration** (`make integration-entware`) installs official ARM64 Entware packages in a disposable Debian container and runs the protected bootstrap with the released 0.9.2 baseline and a local candidate. Actual IPv4 and IPv6 probes check that forwarding is blocked before service startup and restored after a successful update or automatic rollback. LAN access to the router stays available. The test uses the stock `S99keenproxy` controller and requires a privileged ARM64 Docker engine with legacy IPv4 and IPv6 Netfilter support. It exercises Docker's Linux kernel rather than Keenetic firmware. Provisioning downloads from the Entware feed, Debian mirrors, and GitHub releases retry transient transfer failures with bounded backoff. Direct downloads via curl fail immediately on a local write error or HTTP 404. `opkg` is rerun only when its sole errors are network download failures (GNU Wget status 4 or 8) and no requested package is missing from the index, so a package script failure, a local Wget error, or an unknown package stops the run at once. A download or package index that stays unavailable, and every check after provisioning, still fails the run.
 

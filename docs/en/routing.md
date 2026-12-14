@@ -8,7 +8,7 @@ For diagrams of interception, DNS, and route selection, see [How traffic flows](
 | --- | --- |
 | Connection | A named tunnel, proxy, or router-interface profile that can be selected as a target |
 | Group | A domain/address list or country selector with a target |
-| Direct | Connect without a configured tunnel |
+| Direct | Connect without a configured tunnel, with optional [source address binding](user-guide.md#direct-source-address) |
 | Block | Reject matching traffic |
 | Network | Default policy for a subnet |
 | Client | Per-device policy identified by MAC address |
@@ -82,6 +82,10 @@ Disabling a connection keeps its incoming group, client, network, and DNS refere
 
 Periodic health checks measure HTTP requests, not ICMP ping. They are separate from the manual HTTPS and transfer checks in Diagnostics.
 
+If a live failover switch fails and KeenProxy cannot restore a selector that already changed, the chain keeps its previous selection in status. Some traffic may still use the attempted exit, so the recorded selection is not confirmation of the live route. The connection details, **Failover** editor, and **Diagnostics** show **Could not confirm which route traffic is using.** instead of naming an active exit.
+
+As subsequent probe results arrive, KeenProxy retries aligning the chain's selectors with the recorded choice, even if the probes do not call for a new switch. The warning clears once the selectors agree again, for example after a successful retry or engine replacement. For the switch failure, see `selector did not switch` in **Logs → System**; use the [routing journal and a test request](network-flow.md#how-to-trace-one-request) to check the affected traffic separately.
+
 ## DNS
 
 DNS settings choose upstream resolvers and whether requests travel directly or through a connection. Bootstrap addresses help resolve encrypted resolver hostnames. Failure policy controls whether a failed selected path may use direct DNS. Filter lists and exceptions change DNS answers, not every possible form of application traffic.
@@ -112,7 +116,7 @@ FakeIP lets KeenProxy recover the domain from a synthetic IPv4 address even when
 
 Only enabled, ordinary manual domain groups can select names for FakeIP. Managed presets, Native SRS groups, UDP port groups, country/category-only groups, and **Block** groups do not support it. FakeIP matches each active plain DNS name exactly: `example.com` does not select `www.example.com`, even though the routing rule matches both. Active wildcard and leading-dot entries are rejected in groups with FakeIP enabled. IP and CIDR entries can stay in the group but do not select any names for FakeIP.
 
-FakeIP requires ordinary TPROXY interception on one LAN interface and the IPv4 wildcard DNS listen address `0.0.0.0` with a port. KeenProxy rejects FakeIP with REDIRECT, `lan.additional_interfaces`, or `openwrt_scope`.
+FakeIP requires ordinary TPROXY interception on one LAN interface and the IPv4 wildcard DNS listen address `0.0.0.0` with a port. KeenProxy rejects FakeIP with REDIRECT, `lan.additional_interfaces`, `openwrt_scope`, or the [native nftables interception backend](getting-started.md#openwrt-firewall-backend).
 
 - Only IPv4 clients that actually participate in interception and use KeenProxy DNS receive synthetic addresses. Clients excluded by policy or from DNS interception do not receive them. FakeIP does not cover applications using independent DNS (including private or encrypted DNS that bypasses KeenProxy) or hard-coded IP addresses.
 - Only selected exact names get FakeIP DNS changes. Existing DNS filtering, negative replies, and upstream errors are preserved. Only eligible positive answers for public IPv4 addresses (`A`) are synthesized. Existing `AAAA` suppression is unchanged. For eligible clients querying a selected name, KeenProxy answers successful `HTTPS`/`SVCB` queries without service bindings, so applications do not use their address hints or alternate targets instead of resolving an `A` record. Queries with DNSSEC's DO bit, authenticated answers requested with AD, and TSIG messages are excluded from FakeIP rewriting.
@@ -143,7 +147,7 @@ If you still need a tunnel profile or routing group, add them in the same draft 
 
 ### Prepare OpenWrt
 
-1. Use OpenWrt with firewall4 (`nftables`) and TPROXY. An Entware-only router without fw4 is not supported. On OpenWrt 24.10, install `kmod-nft-tproxy` and `kmod-ipt-conntrack` in addition to the ordinary KeenProxy firewall packages.
+1. Use OpenWrt with firewall4 (`nftables`), TPROXY, and KeenProxy's default `iptables` interception backend. The scope uses its own nftables rules but cannot be combined with `firewall.backend: nftables`. Use the [two-Apply transition](getting-started.md#openwrt-firewall-backend) if switching to or from native nftables. An Entware-only router without fw4 is not supported. On OpenWrt 24.10, install `kmod-nft-tproxy` and `kmod-ipt-conntrack` in addition to the ordinary KeenProxy firewall packages.
 2. Bring up the client interface and the separate tunnel (for example, OpenConnect). Use their Linux device names, not OpenWrt logical network names if they differ. Assign an IPv4 address to the client interface. Verify that the router can reach the corporate resolver and service subnet through the tunnel and route replies back to the clients.
 3. Keep the fw4 input policy for the client zone compatible with intercepted DNS and TCP. KeenProxy owns the scoped DNAT, TPROXY, conntrack and guard rules, but does not manage fw4 zones or client return routes. Remove equivalent hand-written interception rules before enabling the scope; do not expose the internal listeners to WAN.
 
@@ -182,7 +186,7 @@ openwrt_scope:
 | `group` | The unique name of an enabled group with at least one active domain suffix and one explicit RFC 1918 IPv4 prefix. Use remote prefixes that do not overlap locally protected networks. Its target must be an enabled standalone raw sing-box profile with exactly `type: direct` and `bind_interface` in `outbound`, no subscription or fallback. Bind it to the tunnel, not to an intercept interface, WAN or loopback. |
 | `dns_listen` | The router's IPv4 address on `ingress` and a free port other than 53. Clients continue to use DNS on port 53; do not point them at this listener. |
 | `dns_upstream` | A private IPv4 resolver reachable through the tunnel, as `udp://address` or `udp://address:port` (default 53). This does not belong in the ordinary DNS upstream list. |
-| `tcp_port` | A free local port other than 53, distinct from the DNS listener and the ordinary DNS, interception and API ports. |
+| `tcp_port` | A free local port other than 53, distinct from the scoped DNS listener and the ordinary DNS, UDP interception and API ports. Choose it outside the ordinary [TCP REDIRECT range](network-flow.md#tcp-redirect-ports). |
 | `reply_mark` | An unused packet mark. Reserve the conntrack zone given by its low 16 bits, which must be nonzero. The mark must not match the TPROXY mask in `intercept.fwmark`: `reply_mark & fwmark` must differ from `fwmark`. |
 
 Use **Import file** or paste the full edited YAML and choose **Validate import → Load into draft → Apply**. See [the YAML backup and restore workflow](user-guide.md#yaml-backups). Start fresh test connections after changes; existing conntrack mappings can survive Apply.

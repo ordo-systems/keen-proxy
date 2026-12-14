@@ -117,16 +117,32 @@ install identical paths with variant-specific binary and release records.
 `variant full|lite` fields. `package-owner` contains the exact package
 name followed by a newline. Neither package owns or overwrites the
 configuration, token, or runtime data. Direct installation creates
-starter configuration only when missing, and starts the service. An
-upgrade of a running service places IPv4 and, when forwarding is active,
-IPv6 forwarding barriers before stopping the old controller. OpenWrt
-requires flow offloading to be disabled for such upgrades. Hooks derive
-expected interception from the verified binary's successful dry-run
-with the active configuration. REDIRECT requires both TCP and DNS
-interception without depending on the mangle table; TPROXY also requires
-the UDP jump. The barrier is removed only after the selected plan resumes,
-including on rollback. A failed deletion is accepted only if iptables
-reports a missing rule and a fresh listing confirms no barrier is visible.
+starter configuration only when missing, and starts the service.
+
+The authenticated `GET /api/updates` status includes
+`package_transaction_pending: true` when a `migration-in-progress` or
+`package-install-in-progress` marker exists or cannot be checked safely.
+Otherwise the field is omitted. It is separate from `package_managed`
+(ownership), `available` (panel updater availability), and `job` state.
+A pending transaction blocks panel updates whether or not a package
+owner is recorded.
+
+A protected migration or upgrade of a running service places IPv4 and,
+when IPv6 forwarding is enabled, IPv6 forwarding guards before stopping
+the old controller. The guards use `iptables` and `ip6tables` even for
+native nftables interception. OpenWrt requires flow offloading to be
+disabled for protected replacement. The installer and hooks derive the
+expected plan from the binary's successful dry-run with the active
+configuration.
+For iptables REDIRECT they check TCP and DNS jumps without depending on
+the mangle table; iptables TPROXY also requires the UDP jump. For an
+opt-in native nftables plan, they use `-check-nft` before starting the
+candidate and use the installed binary's `-verify-nft` after startup
+instead of checking iptables jumps. An installed guard is released only
+after interception is verified in the new or restored release. If
+recovery cannot verify interception, the guard remains. In package
+hooks, a failed guard deletion is accepted only if iptables reports a
+missing rule and a fresh listing confirms it is gone.
 If the barrier remains, recover from the LAN. For an IPK that unpacked
 but failed to configure, fix the service or
 firewall prerequisites and retry `opkg configure keenproxy` (or

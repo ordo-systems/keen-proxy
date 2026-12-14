@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
@@ -24,6 +25,7 @@ const (
 
 // Plan contains interception inputs produced by internal/compile.
 type Plan struct {
+	Backend           string
 	FakeIP            bool // Reserve the synthetic pool from ordinary forwarding.
 	BlockEncryptedDNS bool
 	Mode              model.InterceptMode
@@ -140,6 +142,15 @@ func (p Plan) Jumps() []Jump {
 	return j
 }
 
+// tcpRedirectPorts formats the inclusive listener range for both firewall backends.
+func (p Plan) tcpRedirectPorts() string {
+	ports := strconv.Itoa(int(p.TCPPort))
+	if last := model.TCPRedirectLastPort(p.TCPPort); last != p.TCPPort {
+		ports += "-" + strconv.Itoa(int(last))
+	}
+	return ports
+}
+
 // Render builds iptables-restore --noflush input. Declaring a chain
 // (":NAME - [0:0]") creates or flushes it without altering other chains.
 func (p Plan) Render() string {
@@ -202,8 +213,9 @@ func (p Plan) Render() string {
 		writeSourceReturns(ChainTCP)
 		// Port 53 belongs to the DNS chain even if TCP's PREROUTING jump comes first.
 		w("-A %s -p tcp -m tcp --dport 53 -j RETURN", ChainTCP)
+		ports := p.tcpRedirectPorts()
 		forEachSource(func(in, source string) {
-			w("-A %s -i %s -s %s -p tcp -j REDIRECT --to-ports %d", ChainTCP, in, source, p.TCPPort)
+			w("-A %s -i %s -s %s -p tcp -j REDIRECT --to-ports %s", ChainTCP, in, source, ports)
 		})
 	}
 	w("COMMIT")

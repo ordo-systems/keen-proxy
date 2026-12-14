@@ -25,6 +25,7 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		edit func(*Config)
 		want string
 	}{
+		{"native firewall", func(c *Config) { c.Firewall.Backend = "nftables" }, "openwrt_scope: cannot be combined with firewall.backend nftables"},
 		{"wrong inlet", func(c *Config) { c.OpenWrtScope.Ingress = "not-lan" }, "openwrt_scope.ingress"},
 		{"WAN inlet", func(c *Config) { c.LAN.WAN = c.OpenWrtScope.Ingress }, "openwrt_scope.ingress"},
 		{"legacy NDMS", func(c *Config) { c.NDMSPolicy = "Policy0" }, "cannot be combined with Keenetic NDMS"},
@@ -49,6 +50,9 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		{"interception mark", func(c *Config) { c.OpenWrtScope.ReplyMark = c.Intercept.FWMark }, "openwrt_scope.reply_mark"},
 		{"zero conntrack zone", func(c *Config) { c.OpenWrtScope.ReplyMark = 1 << 16 }, "nonzero low 16 bits"},
 		{"DNS port collision", func(c *Config) { c.DNS.Listen = "0.0.0.0:15354" }, "listener port 15354 is already used"},
+		{"scoped TCP port overlaps redirect range end", func(c *Config) { c.OpenWrtScope.TCPPort = 7932 }, "listener port 7932 is already used"},
+		{"scoped DNS port overlaps redirect range", func(c *Config) { c.OpenWrtScope.DNSListen = "192.0.2.5:7903" }, "listener port 7903 is already used"},
+		{"redirect range overlaps scoped DNS guard", func(c *Config) { c.Intercept.TCPPort = 22 }, "intercept.tcp_port"},
 		{"reserved DNS port", func(c *Config) { c.OpenWrtScope.DNSListen = "192.0.2.5:53" }, "port 53 is reserved"},
 		{"reserved TCP port", func(c *Config) { c.OpenWrtScope.TCPPort = 53 }, "openwrt_scope.tcp_port: port 53 is reserved"},
 		{"ambiguous group", func(c *Config) { c.Groups = append(c.Groups, c.Groups[0]) }, "expected one enabled"},

@@ -113,6 +113,31 @@ func loadPrevious(t *testing.T, path string) *model.Config {
 	return cfg
 }
 
+func TestFirewallBackendSaveLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	putFile(t, path, []byte("firewall: {backend: nftables}\n"))
+	if err := Migrate(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadCurrent(t, path)
+	if got := cfg.Firewall.Backend; got != "nftables" {
+		t.Fatalf("backend after migration = %q, want nftables", got)
+	}
+
+	cfg.Firewall.Backend = "iptables"
+	saveConfig(t, path, cfg)
+	cfg.Firewall.Backend = "iptables-nft"
+	if err := Save(path, cfg); err == nil || !strings.Contains(err.Error(), "firewall.backend:") {
+		t.Fatalf("saving unsupported backend: %v", err)
+	}
+	if got := loadCurrent(t, path).Firewall.Backend; got != "iptables" {
+		t.Fatalf("current backend = %q, want iptables", got)
+	}
+	if got := loadPrevious(t, path).Firewall.Backend; got != "nftables" {
+		t.Fatalf("previous backend = %q, want nftables", got)
+	}
+}
+
 func saveConfig(t *testing.T, path string, cfg *model.Config) {
 	t.Helper()
 	if err := Save(path, cfg); err != nil {
@@ -195,6 +220,34 @@ func TestPanelTLSPathsSurviveMigration(t *testing.T) {
 	if cfg.API.TLSCertFile != "/etc/panel/cert.pem" || cfg.API.TLSKeyFile != "/etc/panel/key.pem" {
 		t.Fatalf("managed settings lost TLS paths: %q, %q", cfg.API.TLSCertFile, cfg.API.TLSKeyFile)
 	}
+}
+
+func TestDirectSourcesSurviveMigrationAndSnapshots(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	putFile(t, path, []byte(`
+networks:
+  - {name: LAN, cidr: 198.51.100.0/24, mode: split, direct_source_ipv4: 192.0.2.90, direct_source_ipv6: "2001:0DB8::90"}
+clients:
+  - {name: Source only, mac: "02:00:00:00:00:01", direct_source_ipv4: system, direct_source_ipv6: "2001:0DB8::78"}
+`))
+	check := func(cfg *model.Config, ipv4 string) {
+		t.Helper()
+		if len(cfg.Networks) != 1 || cfg.Networks[0].DirectSourceIPv4 != ipv4 || cfg.Networks[0].DirectSourceIPv6 != "2001:0DB8::90" ||
+			len(cfg.Clients) != 1 || cfg.Clients[0].DirectSourceIPv4 != "system" || cfg.Clients[0].DirectSourceIPv6 != "2001:0DB8::78" ||
+			cfg.Clients[0].Mode != "" || cfg.Clients[0].Target != "" {
+			t.Fatalf("Direct source settings changed: networks=%+v clients=%+v", cfg.Networks, cfg.Clients)
+		}
+	}
+	check(loadCurrent(t, path), "192.0.2.90")
+	if err := Migrate(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadCurrent(t, path)
+	check(cfg, "192.0.2.90")
+	cfg.Networks[0].DirectSourceIPv4 = "192.0.2.78"
+	saveConfig(t, path, cfg)
+	check(loadCurrent(t, path), "192.0.2.78")
+	check(loadPrevious(t, path), "192.0.2.90")
 }
 
 func TestMigratePreservesRevisionsAndCompilerOutput(t *testing.T) {

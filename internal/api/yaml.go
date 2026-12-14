@@ -82,6 +82,10 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		// where the label came from; ordinary backups keep the original.
 		for i := range cp.Networks {
 			cp.Networks[i].Name = alias("network", cp.Networks[i].Name)
+			cp.Networks[i].DirectSourceIPv4, cp.Networks[i].DirectSourceIPv6 = "", ""
+		}
+		for i := range cp.Clients {
+			cp.Clients[i].DirectSourceIPv4, cp.Clients[i].DirectSourceIPv6 = "", ""
 		}
 		cp.DNS.Upstreams = []string{"REDACTED"}
 		cp.DNS.ClientIPUpstream = ""

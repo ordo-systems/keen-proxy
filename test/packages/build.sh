@@ -11,9 +11,26 @@ for arch in amd64 386 armv5 arm64 mipsle mipsbe; do
     for pkg in keenproxy keenproxy-lite; do
         printf '#!/bin/sh\n# fixture: %s %s\n' "$pkg" "$arch" > "release/$pkg-linux-$arch"
         cat >> "release/$pkg-linux-$arch" <<'EOF'
-[ "$1" = -dry-run ] && [ "$2" = -config ] && [ -f "$3" ] || exit 2
+generation=old
+[ "$2" = -config ] && [ -f "$3" ] || exit 2
+fixture=/tmp/keenproxy-fixture
+case "$1" in
+    -check-nft) [ -f "$fixture-nft" ] && [ ! -f "$fixture-reject-nft-check" ]; exit $? ;;
+    -verify-nft)
+        [ "$0" = /usr/bin/keenproxy ] && [ -f "$fixture-nft" ] &&
+            [ "$(cat "$fixture-running")" = "$generation" ] &&
+            [ ! -f "$fixture-reject-nft-verify" ] &&
+            { [ "$generation" = old ] || [ ! -f "$fixture-reject-next-nft-verify" ]; }
+        exit $? ;;
+    -dry-run) ;;
+    *) exit 2 ;;
+esac
+if [ -f "$fixture-nft" ]; then
+    printf '# nft -f -\nadd table inet keenproxy\n'
+    exit 0
+fi
 printf '# jumps\niptables -t nat -I PREROUTING 1 -j KEENPROXY_TCP\n'
-if [ -e /tmp/keenproxy-fixture-tproxy ]; then
+if [ -f "$fixture-tproxy" ] || { [ "$generation" = next ] && [ -f "$fixture-next-tproxy" ]; }; then
     printf 'iptables -t mangle -I PREROUTING 1 -j KEENPROXY_UDP\n'
 fi
 EOF
@@ -22,10 +39,13 @@ done
 for controller in S99keenproxy keenproxy.openwrt; do
     cat > "release/$controller" <<'EOF'
 #!/bin/sh
+generation=old
 action=${2:-${1:-}}
 printf '%s\n' "$action" >> /tmp/keenproxy-fixture-actions
 case "$action" in
-    start) touch /tmp/keenproxy-fixture-running ;;
+    start)
+        if [ "$generation" = next ] && [ -e /tmp/keenproxy-fixture-reject-start ]; then exit 1; fi
+        printf '%s\n' "$generation" > /tmp/keenproxy-fixture-running ;;
     stop) rm -f /tmp/keenproxy-fixture-running ;;
     running|check) test -f /tmp/keenproxy-fixture-running ;;
     enable) ln -sf ../init.d/keenproxy /etc/rc.d/S99keenproxy ;;
@@ -79,10 +99,8 @@ test "$(find "$feed" -name '*.adb' | wc -l)" -eq 25
 echo 'Fixture feeds, signatures, and release integrity passed'
 
 if [[ ${1:-} = --native ]]; then
-    # Make the next release attempt fail startup while the old one still starts.
-    sed -i '/^    start)/s/touch/test ! -e \/tmp\/keenproxy-fixture-reject-start \&\& touch/' release/keenproxy.openwrt
-    sed -i 's|^if \[ -e /tmp/keenproxy-fixture-tproxy \]; then|if [ -e /tmp/keenproxy-fixture-tproxy ] \|\| [ -e /tmp/keenproxy-fixture-next-tproxy ]; then|' \
-        release/keenproxy-linux-amd64
+    # Distinguish the running candidate and restored release in readiness probes.
+    sed -i 's/^generation=old$/generation=next/' release/keenproxy.openwrt release/keenproxy-linux-amd64
     (cd release && rm SHA256SUMS && sha256sum -- * > SHA256SUMS)
     "$repo/packaging/build.sh" v1.2.4 release upgrade
     bash "$repo/test/packages/native.sh" "$work/feeds" "$work/upgrade"

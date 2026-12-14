@@ -9,13 +9,17 @@ import { formatBuild } from '../buildIdentity'
 import { store } from '../store'
 import type { UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
 import { canMigrateToPackage, prepareReleaseConfirmation } from '../updateConfirmation'
+import { updatePanelMode } from '../updatePanel'
 
 type Mutation = { kind: 'schedule'; prefs: UpdatePreferences } | { kind: 'install'; selection: UpdateSelection }
 type Action = Mutation | { kind: 'check' }
 
-const { t } = useI18n()
+const { t, locale } = useI18n()
 const dialog = useDialog()
 const status = ref<UpdateStatus>()
+const mode = computed(() => status.value && updatePanelMode(status.value))
+const docsRoot = import.meta.env.MODE === 'demo' ? '../' : 'https://ordo-systems.github.io/keen-proxy/'
+const recoveryUrl = computed(() => `${docsRoot}${locale.value === 'ru' ? 'ru/' : ''}getting-started/#updates-and-recovery`)
 const build = computed(() => store.state.status?.build)
 const enabled = ref(false)
 const time = ref<string | null>(null)
@@ -29,7 +33,7 @@ const routerClock = computed(() => status.value?.router_time?.slice(11, 16))
 const routingDraft = computed(() => store.dirty.value || store.state.applying)
 const scheduleDraft = computed(() => {
   const prefs = status.value?.prefs
-  return !status.value?.package_managed && prefs !== undefined && (prefs.enabled !== enabled.value || prefs.time !== time.value)
+  return mode.value === 'installer' && prefs !== undefined && (prefs.enabled !== enabled.value || prefs.time !== time.value)
 })
 const running = computed(() => status.value?.job?.state === 'running')
 const locked = computed(() => busy.value !== undefined || running.value)
@@ -40,12 +44,13 @@ let refreshEpoch = 0
 
 // Keep the draft when a poll returns a newer installer snapshot.
 function accept(next: UpdateStatus, syncSchedule = false) {
-  if (!scheduleDraft.value || syncSchedule || next.package_managed) {
+  const installer = updatePanelMode(next) === 'installer'
+  if (!scheduleDraft.value || syncSchedule || !installer) {
     enabled.value = next.prefs.enabled
     time.value = next.prefs.time
   }
   status.value = next
-  if (next.package_managed) closeToken()
+  if (!installer) closeToken()
 }
 
 async function refresh() {
@@ -86,7 +91,7 @@ function closeToken() {
 function canInstall(selection: UpdateSelection) {
   const current = status.value
   const target = selection.rollback ? current?.previous : current?.latest
-  return !!current?.available && !current.package_managed && !routingDraft.value && !running.value &&
+  return !!current && mode.value === 'installer' && !routingDraft.value && !running.value &&
     target === selection.target && (!selection.migrate_to_package || canMigrateToPackage(current, selection))
 }
 
@@ -124,8 +129,8 @@ async function run(action: Action, signIn = false) {
       token.value = ''
       await api.login(credential)
     }
-    if ((action.kind === 'install' && !canInstall(action.selection)) ||
-        (action.kind === 'schedule' && status.value?.package_managed)) {
+    if (mode.value !== 'installer' ||
+        (action.kind === 'install' && !canInstall(action.selection))) {
       closeToken()
       error.value = t('updates.stateChanged')
       return
@@ -200,15 +205,20 @@ function reloadPanel() {
         <dd class="available-release"><strong>{{ status.latest }}</strong></dd>
       </div>
     </dl>
+    <NAlert v-if="mode === 'recovery'" type="warning" role="alert" :title="t('updates.packageRecoveryTitle')">
+      <div v-if="status?.job?.state === 'failed'">{{ t('updates.packageRecoveryFailed', { version: status.job.target }) }}</div>
+      <div>{{ t('updates.packageRecoveryHint') }}</div>
+      <a :href="recoveryUrl" target="_blank" rel="noreferrer">{{ t('updates.packageRecoveryGuide') }}</a>
+    </NAlert>
     <NAlert v-if="olderPanel" type="info">
       {{ t('updates.olderPanel') }}
       <div><NButton text size="small" :disabled="routingDraft || scheduleDraft" @click="reloadPanel">{{ t('updates.reload') }}</NButton></div>
     </NAlert>
     <p v-else-if="!status" class="muted">{{ t(readFailed ? 'updates.readFailed' : 'updates.loading') }}</p>
-    <p v-else-if="!status.available && !status.package_managed" class="muted">{{ t('updates.unavailable') }}</p>
-    <div v-else class="update-body">
-      <NAlert v-if="status.package_managed" type="info">{{ t('updates.packageManagedHint') }}</NAlert>
-      <template v-else>
+    <div v-else-if="mode !== 'recovery'" :class="{ 'update-body': mode !== 'unavailable' }">
+      <p v-if="mode === 'unavailable'" class="muted">{{ t('updates.unavailable') }}</p>
+      <NAlert v-if="mode === 'package-managed'" type="info">{{ t('updates.packageManagedHint') }}</NAlert>
+      <template v-if="mode === 'installer'">
         <span v-if="status.checked_at && !status.check_failed && !status.latest" class="muted">{{ t('updates.upToDate') }}</span>
         <NAlert v-if="status.check_failed" type="warning">{{ t('updates.checkFailed') }}</NAlert>
 
@@ -226,14 +236,14 @@ function reloadPanel() {
         <p v-if="routingDraft" class="muted">{{ t('updates.unsavedRouting') }}</p>
       </template>
 
-      <NAlert v-if="status.job" :type="status.job.state === 'failed' ? 'error' : status.job.state === 'success' ? 'success' : 'info'">
+      <NAlert v-if="status.job && (mode !== 'unavailable' || status.job.state === 'failed')" :type="status.job.state === 'failed' ? 'error' : status.job.state === 'success' ? 'success' : 'info'">
         {{ t(status.demo && status.job.state === 'running' ? 'updates.demoRunning' : `updates.job.${status.job.state}`, { version: status.job.target }) }}
         <div v-if="status.job.state === 'success' && !status.demo">
           <NButton text size="small" :disabled="routingDraft || scheduleDraft" @click="reloadPanel">{{ t('updates.reload') }}</NButton>
         </div>
       </NAlert>
 
-      <div v-if="!status.package_managed" class="update-schedule">
+      <div v-if="mode === 'installer'" class="update-schedule">
         <NSpace align="center">
           <NSwitch v-model:value="enabled" :disabled="locked" :aria-label="t('updates.auto')" />
           <strong>{{ t('updates.auto') }}</strong>
@@ -247,7 +257,7 @@ function reloadPanel() {
         </NSpace>
         <span v-if="routerClock" class="muted">{{ t(status.demo ? 'updates.demoClock' : 'updates.routerTime', { time: routerClock }) }}</span>
       </div>
-      <NAlert v-if="error && !tokenAction" type="error">{{ error }}</NAlert>
+      <NAlert v-if="mode !== 'unavailable' && error && !tokenAction" type="error">{{ error }}</NAlert>
     </div>
     <NModal
       :show="tokenAction !== undefined"

@@ -7,9 +7,28 @@ import { dnsTunnelError, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL
 import { inspectFakeIPGroup } from '../fakeIP.ts'
 import { isGeoDownloadConnection } from '../geoip.ts'
 import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../groups.ts'
-import { isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
+import { inNet, isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
+import { directSourceIP, directSourceKeys } from '../directSources.ts'
 import { validGeoSiteCatalogURL } from '../nativeRuleSets.ts'
-import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
+import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DirectSourceAddress, type DirectSourceSettings, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
+
+export const demoDirectSources: readonly DirectSourceAddress[] = [
+  { address: '192.168.7.1', interface: 'br0' },
+  { address: '192.168.50.1', interface: 'br-guest' },
+  { address: '198.51.100.78', interface: 'eth3' },
+  { address: '198.51.100.90', interface: 'eth3' },
+  { address: '2001:db8::90', interface: 'eth3' },
+]
+
+function validateDirectSources(settings: DirectSourceSettings, path: string) {
+  for (const key of directSourceKeys) {
+    const source = settings[key]
+    if (source === undefined || source === '' || source === 'system') continue
+    const ip = directSourceIP(key, source)
+    if (!ip) throw new Error(`${path}.${key}: invalid source address`)
+    if (!demoDirectSources.some(option => option.address === ip)) throw new Error(`${path}.${key}: source address is not local`)
+  }
+}
 
 // Only synthetic examples are bundled; the demo never imports runtime configuration.
 export const catalog: Catalog = {
@@ -185,9 +204,29 @@ function validate(config: Config) {
   const ingress = validateIngress(config)
   for (const [index, network] of config.networks?.entries() ?? []) {
     if (!isLANNetworkCIDR(network.cidr)) throw new Error(`networks[${index}].cidr: expected an IPv4 CIDR`)
+    validateDirectSources(network, `networks[${index}]`)
   }
   for (const [index, client] of config.clients?.entries() ?? []) {
     if (!isLANClientIP(client.ip)) throw new Error(`clients[${index}].ip: expected an IPv4 address`)
+    validateDirectSources(client, `clients[${index}]`)
+  }
+  const pinnedClients = new Map<string, number>()
+  for (const [index, client] of config.clients?.entries() ?? []) {
+    if (!client.ip) continue
+    const first = pinnedClients.get(client.ip)
+    if (first === undefined) {
+      pinnedClients.set(client.ip, index)
+      continue
+    }
+    const firstClient = config.clients![first]!
+    const network = config.networks?.find(item => inNet(client.ip!, item.cidr))
+    const effective = (entry: DirectSourceSettings) => directSourceKeys.map(key => {
+      const value = entry[key] || network?.[key] || 'system'
+      return directSourceIP(key, value) ?? value
+    })
+    if (JSON.stringify(effective(firstClient)) !== JSON.stringify(effective(client))) {
+      throw new Error(`clients[${index}].ip: shares a pinned IPv4 with clients[${first}] but has a different effective Direct source`)
+    }
   }
   const connections = config.connections ?? []
   const ids = connections.map(c => c.id)
@@ -327,6 +366,13 @@ export function createDemo(now: () => number = () => Date.now()) {
     telemetry.sync(saved)
     previous = copy(saved)
     saved = copy(config)
+    for (const list of [saved.networks, saved.clients]) {
+      for (const entry of list ?? []) {
+        for (const key of directSourceKeys) {
+          if (entry[key] === '') delete entry[key]
+        }
+      }
+    }
     if (!saved.api.tls_cert_file) {
       delete saved.api.tls_cert_file
       delete saved.api.tls_key_file

@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 type fakeOut struct {
@@ -20,6 +22,97 @@ type fakeOut struct {
 }
 
 func (f fakeOut) Tag() string { return f.tag }
+
+type testProtocolSelector struct {
+	adapter.OutboundGroup
+	calls []string
+}
+
+func (*testProtocolSelector) Tag() string { return "selector" }
+
+func (s *testProtocolSelector) Selected(network string) adapter.Outbound {
+	s.calls = append(s.calls, network)
+	if network == "udp" {
+		return fakeOut{tag: "generated-bound-exit"}
+	}
+	return fakeOut{tag: "proxy"}
+}
+
+type testPacketStream struct{ N.PacketConn }
+
+func (testPacketStream) Close() error { return nil }
+
+type testDetouredExit struct{ fakeOut }
+
+func (testDetouredExit) Dependencies() []string { return []string{"transport-detour"} }
+
+func TestTrackerUsesCapturedRoutingHandoff(t *testing.T) {
+	group := &testProtocolSelector{}
+	exit := testDetouredExit{fakeOut{tag: "logical-exit"}}
+	for _, tc := range []struct {
+		name  string
+		chain []adapter.Outbound
+		want  RouteSelection
+	}{
+		{"plain with detour", []adapter.Outbound{exit}, RouteSelection{"logical-exit", "logical-exit", "logical-exit"}},
+		{"nested", []adapter.Outbound{group, fakeOut{tag: "inner-selector"}, exit}, RouteSelection{"selector", "inner-selector", "logical-exit"}},
+		// lx can stop at a URL-test group that will select inside its dial.
+		// The tracker runs before dialing, so it must not guess a leaf here.
+		{"deferred pick", []adapter.Outbound{group}, RouteSelection{"selector", "selector", "selector"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group.calls = nil
+			tr := NewTracker()
+			var got RouteSelection
+			tr.OnRoute = func(_ adapter.InboundContext, _ adapter.Rule, selection RouteSelection) string {
+				got = selection
+				return selection.Leaf
+			}
+			tr.RoutedPacketConnection(t.Context(), testPacketStream{}, adapter.InboundContext{
+				Domain: "udp.example", OutboundChain: tc.chain,
+			}, nil, group).Close()
+			if got != tc.want || len(group.calls) != 0 {
+				t.Fatalf("observed %+v, want %+v; live selector calls=%v", got, tc.want, group.calls)
+			}
+			if _, total := tr.Hosts(tc.want.Leaf, "", 0); total != 1 {
+				t.Fatalf("captured leaf %q has %d hosts, want 1", tc.want.Leaf, total)
+			}
+		})
+	}
+}
+
+func TestTrackerAccountsForObservedSelection(t *testing.T) {
+	tr := NewTracker()
+	group := &testProtocolSelector{}
+	var seen []RouteSelection
+	tr.OnRoute = func(_ adapter.InboundContext, _ adapter.Rule, selection RouteSelection) string {
+		seen = append(seen, selection)
+		if selection.Leaf == "generated-bound-exit" {
+			return "direct"
+		}
+		return selection.Leaf
+	}
+	peer, stream := net.Pipe()
+	defer peer.Close()
+	tr.RoutedConnection(t.Context(), stream, adapter.InboundContext{Domain: "tcp.example"}, nil, group).Close()
+	tr.RoutedPacketConnection(t.Context(), testPacketStream{}, adapter.InboundContext{Domain: "udp.example"}, nil, group).Close()
+	if !slices.Equal(group.calls, []string{"tcp", "udp"}) ||
+		!slices.Equal(seen, []RouteSelection{
+			{Routed: "selector", Member: "proxy", Leaf: "proxy"},
+			{Routed: "selector", Member: "generated-bound-exit", Leaf: "generated-bound-exit"},
+		}) {
+		t.Fatalf("selection called for %v and recorded %v", group.calls, seen)
+	}
+	for tag, want := range map[string]string{"proxy": "tcp.example", "direct": "udp.example"} {
+		hosts, total := tr.Hosts(tag, "", 0)
+		if total != 1 || len(hosts) != 1 || hosts[0].Host != want {
+			t.Errorf("%s hosts = %+v (%d), want %s", tag, hosts, total, want)
+		}
+	}
+	if _, total := tr.Hosts("generated-bound-exit", "", 0); total != 0 {
+		t.Errorf("physical leaf retained a separate host bucket")
+	}
+}
 
 func TestTrackerCountsAndSamples(t *testing.T) {
 	tr := NewTracker()
@@ -90,7 +183,7 @@ func TestHostsTotalCountsFilteredMatchesBeforeLimit(t *testing.T) {
 		if i >= 12 {
 			name = "mail" + strconv.Itoa(i) + ".example"
 		}
-		tr.open(adapter.InboundContext{Domain: name}, fakeOut{tag: "fi"}).host.down.Store(int64(i))
+		tr.open(adapter.InboundContext{Domain: name}, "fi").host.down.Store(int64(i))
 	}
 	list, total := tr.Hosts("fi", "VIDEO", 10)
 	if total != 12 || len(list) != 10 || list[0].Host != "video11.example" || list[9].Host != "video2.example" {
@@ -263,8 +356,9 @@ func TestHostOfNormalizesAndBoundsObservedHosts(t *testing.T) {
 func TestTrackerCollapsesOversizedAndInvalidHosts(t *testing.T) {
 	tr := NewTracker()
 	var observed []string
-	tr.OnRoute = func(m adapter.InboundContext, _ adapter.Rule, _ adapter.Outbound) {
+	tr.OnRoute = func(m adapter.InboundContext, _ adapter.Rule, selection RouteSelection) string {
 		observed = append(observed, HostOf(m))
+		return selection.Leaf
 	}
 
 	inputs := []string{

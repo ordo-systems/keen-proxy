@@ -51,7 +51,7 @@ type Status struct {
 	GeoIP        GeoInfo `json:"geoip"`
 	// ConnCountries maps connection IDs to server country codes for flags.
 	ConnCountries map[string]string `json:"conn_countries"`
-	// Failover maps fallback-enabled connection IDs to their selected members.
+	// Failover reports each chain's logical selection and any selector error.
 	Failover map[string]FailoverInfo `json:"failover"`
 	// Health maps connection IDs to their latest probe results.
 	Health map[string]ConnHealth `json:"health"`
@@ -66,6 +66,8 @@ type Status struct {
 	SaveDurabilityUncertain bool `json:"save_durability_uncertain,omitempty"`
 	// ConfigMigrationPending means startup has not yet committed the split format.
 	ConfigMigrationPending bool `json:"config_migration_pending,omitempty"`
+	// DirectSources shows explicitly configured addresses even after assignment is lost.
+	DirectSources []DirectSourceStatus `json:"direct_sources,omitempty"`
 }
 
 // Status snapshots runtime health under d.mu and checks active firewall entry jumps.
@@ -94,7 +96,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	if d.dns != nil {
 		st.DNS = d.dns.Addr()
 	}
-	st.Firewall = d.planOn && !d.planPending && !d.planDetachPending && !d.dependenciesPending && d.opt.Firewall.Healthy(ctx, d.plan)
+	st.Firewall = d.firewallPlanReadyLocked() && d.opt.Firewall.Healthy(ctx, d.plan) && d.nativeRouteHealthyLocked()
 	// A pending rollback keeps the previous snapshot even if d.cfg was briefly
 	// replaced while preparing a rejected draft.
 	scopeCfg := d.cfg
@@ -102,6 +104,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 		scopeCfg = d.rollbackPending
 	}
 	st.OpenWrtScope = d.openWrtScopeStateLocked(scopeCfg, st.Firewall)
+	st.DirectSources = d.directSourceStatus(scopeCfg)
 	st.SavePending = d.unsaved != nil
 	st.SaveDurabilityUncertain = d.saveDurabilityUncertain
 	st.ConfigMigrationPending = d.migrationPending

@@ -65,6 +65,9 @@ func (d *Demo) Apply(ctx context.Context, cfg *model.Config) error {
 		d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Target: "config", Result: "error", Details: err.Error()})
 		return err
 	}
+	if err := daemon.ValidateDirectSources(cfg, d.DirectSources); err != nil {
+		return err
+	}
 	d.cfg = cfg
 	_ = d.syncGeoLocked("")
 	demoResolve(d.domainCache, compile.DomainNames(cfg))
@@ -72,11 +75,29 @@ func (d *Demo) Apply(ctx context.Context, cfg *model.Config) error {
 	return nil
 }
 
+// DirectSources exposes an offline fixture and never discloses host addresses in demo mode.
+func (d *Demo) DirectSources() ([]daemon.DirectSourceAddress, error) {
+	return []daemon.DirectSourceAddress{
+		{Address: "192.168.7.1", Interface: "br0"},
+		{Address: "192.168.50.1", Interface: "br-guest"},
+		{Address: "198.51.100.78", Interface: "eth3"},
+		{Address: "198.51.100.90", Interface: "eth3"},
+		{Address: "2001:db8::90", Interface: "eth3"},
+	}, nil
+}
+
 // NoTokenFrom returns the trusted-network policy of the current demo configuration.
 func (d *Demo) NoTokenFrom() []netip.Prefix {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.cfg.API.NoTokenPrefixes()
+}
+
+// FirewallStatus does not present demo policy as installed kernel state.
+func (d *Demo) FirewallStatus(context.Context) daemon.FirewallStatus {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return daemon.FirewallStatus{Backend: d.cfg.Firewall.EffectiveBackend(), State: "unknown", Hooks: map[string]bool{}}
 }
 
 // Status synthesizes runtime observations for the configured connections.

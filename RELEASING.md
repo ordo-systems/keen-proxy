@@ -46,6 +46,8 @@ Set the repository variable `ENABLE_PACKAGE_FEEDS` to `true` to opt in to buildi
 
 The package assets accompany the verified payload as flat GitHub Release assets, not a Git branch or Pages site. The publish job adds the package files and public keys to the release checksums and verifies the draft assets before promotion. The feed includes the combined `Packages.gz` with usign and RSA signatures, the architecture-specific `packages-ARCH.adb` indexes, and the IPKs and APKs they reference. Entware uses tagged release URLs; native OpenWrt follows `releases/latest/download`. A failed signing job blocks publication, and published-tag repairs do not sign new packages. The opt-in is not a promise that signed packages are available for any particular release. See [router package setup](docs/en/getting-started.md#package-feeds).
 
+Treat activation as a one-way rollout for GitHub Latest. An unsigned draft may become Latest only if there are no stable releases yet or the current Latest release has no feed assets. Once Latest serves a signed feed, keep `ENABLE_PACKAGE_FEEDS` enabled and the signing environment available: a skipped or disabled package job or missing package assets blocks promotion. If the workflow cannot verify whether Latest has a feed, it also blocks promotion without packages. Fix the package job or restore metadata access and retry; do not remove the current feed assets or change the Latest label to bypass the guard. Older drafts that do not become Latest and explicit repairs of published tags keep their original publication rules.
+
 ## Review the material being published
 
 1. Choose a specific, reviewed commit. Inspect the full tracked tree and every intended release artifact.

@@ -4,6 +4,7 @@ package update
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +19,75 @@ import (
 	"github.com/ordo-systems/keen-proxy/tools"
 	"golang.org/x/sys/unix"
 )
+
+func TestStatusPackageTransactionPending(t *testing.T) {
+	const privateDetail = "fixture-only installer detail"
+	for _, tc := range []struct {
+		name, marker, owner, job, wantJob string
+		locked, pending, managed          bool
+		blocked                           error
+	}{
+		{name: "failed migration with owner", marker: "migration-in-progress", owner: "keenproxy", job: "failed", wantJob: "failed", pending: true, managed: true, blocked: ErrBusy},
+		{name: "interrupted install with owner", marker: "package-install-in-progress", owner: "keenproxy-lite", job: "running", wantJob: "failed", pending: true, managed: true, blocked: ErrBusy},
+		{name: "migration without a job", marker: "migration-in-progress", pending: true, blocked: ErrBusy},
+		{name: "running install with owner", marker: "package-install-in-progress", owner: "keenproxy", job: "running", wantJob: "running", locked: true, pending: true, managed: true, blocked: ErrBusy},
+		{name: "unrelated installer lock", job: "running", wantJob: "running", locked: true},
+		{name: "invalid owner without a transaction", owner: privateDetail, blocked: ErrUnavailable},
+		{name: "valid owner without a transaction", owner: "keenproxy", managed: true, blocked: ErrPackageManaged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := fixtureManager(t)
+			if tc.marker != "" {
+				writeTreeFile(t, filepath.Join(m.dir, tc.marker), privateDetail, 0600)
+			}
+			if tc.owner != "" {
+				writeTreeFile(t, filepath.Join(m.dir, "package-owner"), tc.owner+"\n", 0600)
+			}
+			if tc.job != "" {
+				writeTreeFile(t, filepath.Join(m.dir, "job"), tc.job+" v0.5.0\n", 0600)
+				writeTreeFile(t, filepath.Join(m.dir, "installer.log"), privateDetail, 0600)
+			}
+			if tc.locked {
+				lock, err := m.lock(unix.LOCK_EX)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lock.Close()
+			}
+			status := m.Status()
+			if status.Available != (tc.blocked == nil) || status.PackageManaged != tc.managed || status.PackageMigrationAvailable {
+				t.Fatalf("wrong update availability: %+v", status)
+			}
+			if tc.wantJob == "" {
+				if status.Job != nil {
+					t.Fatalf("unexpected job: %+v", status.Job)
+				}
+			} else if status.Job == nil || *status.Job != (Job{State: tc.wantJob, Target: "v0.5.0"}) {
+				t.Fatalf("got job %+v, want %s v0.5.0", status.Job, tc.wantJob)
+			}
+			wire, err := json.Marshal(status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(wire, &fields); err != nil {
+				t.Fatal(err)
+			}
+			field, present := fields["package_transaction_pending"]
+			if present != tc.pending || (present && string(field) != "true") {
+				t.Errorf("want package_transaction_pending true=%t (omitted otherwise), got %s", tc.pending, wire)
+			}
+			if strings.Contains(string(wire), privateDetail) || (tc.marker != "" && strings.Contains(string(wire), tc.marker)) {
+				t.Errorf("update status leaked installer details: %s", wire)
+			}
+			if tc.blocked != nil {
+				if err := m.SetPreferences(Preferences{Time: "08:00"}); !errors.Is(err, tc.blocked) {
+					t.Errorf("schedule change got %v, want %v", err, tc.blocked)
+				}
+			}
+		})
+	}
+}
 
 func TestEntwareUpdaterRequiresSupportedManagedPaths(t *testing.T) {
 	root := t.TempDir()

@@ -33,6 +33,8 @@ The script downloads and checks the published stable release, installs the progr
 
 ## Check startup and recover if needed
 
+The default interception backend is iptables. If you opt into [native nftables interception](https://ordo-systems.github.io/keen-proxy/getting-started/#openwrt-firewall-backend), keep the iptables tools for protected updates.
+
 The installer prints a panel address if it can determine one. From the same shell you can check the service:
 
 ```sh

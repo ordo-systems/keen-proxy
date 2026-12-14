@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"sync"
@@ -23,6 +24,7 @@ import (
 	"github.com/sagernet/sing/service"
 
 	"github.com/ordo-systems/keen-proxy/internal/fakeip"
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 // The interception inbounds below adapt sing-box's GPLv3 redirect and tproxy
@@ -42,6 +44,7 @@ type inboundState struct {
 	listeners   []*gatedListener
 	local       *localDeliveryTracker
 	router      adapter.Router // immutable once published as an active generation
+	sourceFence *sourceFence
 }
 
 func newInboundState(held bool) *inboundState {
@@ -57,14 +60,41 @@ func (s *inboundState) ensureLocal(logger log.ContextLogger, scope *adapter.Scop
 	return s.local
 }
 
-func (s *inboundState) start(l *gatedListener, scope *adapter.Scope) error {
-	if !s.held {
+func (s *inboundState) start(scope *adapter.Scope, listeners ...*gatedListener) error {
+	for _, l := range listeners {
+		scope.Add(l.close)
+	}
+	s.listeners = append(s.listeners, listeners...)
+	if s.held {
+		return nil
+	}
+	return startListeners(listeners)
+}
+
+// Bind every TCP socket in the batch before starting any accept loop. Roll
+// back staged sockets here so the caller sees close errors as well as bind errors.
+func startListeners(listeners []*gatedListener) error {
+	for i, l := range listeners {
+		if err := l.bindTCP(); err != nil {
+			for _, prior := range listeners[:i] {
+				// A nonnil done channel means this accept loop was already
+				// started, even if it is parked or has since exited.
+				if prior.accept.done != nil {
+					continue
+				}
+				if closeErr := prior.stopTCP(); closeErr != nil {
+					err = errors.Join(err, fmt.Errorf("close TCP interception listener on port %d after failed bind: %w",
+						prior.options.Listen.ListenPort, closeErr))
+				}
+			}
+			return err
+		}
+	}
+	for _, l := range listeners {
 		if err := l.start(); err != nil {
 			return err
 		}
 	}
-	s.listeners = append(s.listeners, l)
-	scope.Add(l.close)
 	return nil
 }
 
@@ -84,10 +114,8 @@ func (s *inboundState) pause() error {
 // activate starts a replacement's listeners. Resuming the old instance
 // instead unparks its accept loops, with no new bind.
 func (s *inboundState) activate() error {
-	for _, l := range s.listeners {
-		if err := l.start(); err != nil {
-			return err
-		}
+	if err := startListeners(s.listeners); err != nil {
+		return err
 	}
 	return s.resume()
 }
@@ -117,35 +145,44 @@ func gatedState(ctx context.Context) *inboundState {
 	return state
 }
 
-// gatedRedirect intercepts TCP like sing-box's redirect inbound.
+// gatedRedirect shares one redirect handler and route tag across the TCP port range.
 type gatedRedirect struct {
 	inbound.Adapter
-	router   adapter.Router
-	logger   log.ContextLogger
-	listener gatedListener
-	port     uint16 // listen port; a local destination on it is a self-loop
-	local    *localDeliveryTracker
-	state    *inboundState
+	router    adapter.Router
+	logger    log.ContextLogger
+	listeners []*gatedListener
+	firstPort uint16
+	lastPort  uint16
+	local     *localDeliveryTracker
+	state     *inboundState
 }
 
 func newGatedRedirect(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.RedirectInboundOptions) (adapter.Inbound, error) {
+	if options.ListenPort == 0 {
+		return nil, errors.New("TCP redirect requires a nonzero listen port")
+	}
 	state := gatedState(ctx)
 	g := &gatedRedirect{
-		Adapter: inbound.NewAdapter(C.TypeRedirect, tag),
-		router:  router,
-		logger:  logger,
-		port:    options.ListenPort,
-		state:   state,
+		Adapter:   inbound.NewAdapter(C.TypeRedirect, tag),
+		router:    router,
+		logger:    logger,
+		firstPort: options.ListenPort,
+		lastPort:  model.TCPRedirectLastPort(options.ListenPort),
+		state:     state,
 	}
-	g.listener = gatedListener{
-		options: listener.Options{
-			Context:           ctx,
-			Logger:            logger,
-			Network:           []string{N.NetworkTCP},
-			Listen:            options.ListenOptions,
-			ConnectionHandler: g,
-		},
-		barrier: state.barrier,
+	for port := int(g.firstPort); port <= int(g.lastPort); port++ {
+		options.ListenPort = uint16(port)
+		g.listeners = append(g.listeners, &gatedListener{
+			options: listener.Options{
+				Context:           ctx,
+				Logger:            logger,
+				Network:           []string{N.NetworkTCP},
+				Listen:            options.ListenOptions,
+				ConnectionHandler: g,
+			},
+			barrier: state.barrier,
+			fence:   state.sourceFence,
+		})
 	}
 	return g, nil
 }
@@ -157,7 +194,7 @@ func (g *gatedRedirect) Start(stage adapter.StartStage, scope *adapter.Scope) er
 	if g.local == nil {
 		g.local = g.state.ensureLocal(g.logger, scope)
 	}
-	return g.state.start(&g.listener, scope)
+	return g.state.start(scope, g.listeners...)
 }
 
 func (g *gatedRedirect) NewConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
@@ -170,7 +207,7 @@ func (g *gatedRedirect) NewConnection(ctx context.Context, conn net.Conn, metada
 		g.logger.ErrorContext(ctx, "process connection from ", conn.RemoteAddr(), ": get redirect destination: ", err)
 		return
 	}
-	if redirectSelfLoop(destination, conn.LocalAddr()) || localListenerTarget(destination, g.port, g.local.receives) {
+	if g.targetsListener(destination, conn.LocalAddr()) {
 		rejectSelfLoop(ctx, g.logger, conn, onClose)
 		return
 	}
@@ -180,6 +217,13 @@ func (g *gatedRedirect) NewConnection(ctx context.Context, conn net.Conn, metada
 	metadata.OriginDestination = metadata.Destination
 	g.logger.InfoContext(ctx, "inbound connection to ", metadata.Destination)
 	g.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+}
+
+// REDIRECT can send a flow destined for any local range port to a different
+// socket in the range. Transit destinations on those ports must still route.
+func (g *gatedRedirect) targetsListener(destination netip.AddrPort, local net.Addr) bool {
+	return redirectSelfLoop(destination, local) ||
+		(destination.Port() >= g.firstPort && destination.Port() <= g.lastPort && g.local.receives(destination.Addr().Unmap()))
 }
 
 // errListenerSelfLoop marks a flow addressed to an interception listener
@@ -263,6 +307,7 @@ func newGatedTProxy(ctx context.Context, router adapter.Router, logger log.Conte
 		},
 		barrier: state.barrier,
 		packet:  t.newPacket,
+		fence:   state.sourceFence,
 	}
 	return t, nil
 }
@@ -278,7 +323,7 @@ func (t *gatedTProxy) Start(stage adapter.StartStage, scope *adapter.Scope) erro
 		return err
 	}
 	scope.Add(t.udpNat.Close)
-	return t.state.start(&t.listener, scope)
+	return t.state.start(scope, &t.listener)
 }
 
 func (t *gatedTProxy) InterfaceUpdated(ctx context.Context) {
@@ -310,6 +355,10 @@ func (t *gatedTProxy) NewPacketConnectionEx(ctx context.Context, conn N.PacketCo
 		N.CloseOnHandshakeFailure(conn, onClose, net.ErrClosed)
 		return
 	}
+	if t.state.sourceFence.quarantined(source.Addr.Unmap()) {
+		N.CloseOnHandshakeFailure(conn, onClose, errQuarantinedSource)
+		return
+	}
 	t.logger.InfoContext(ctx, "inbound packet connection from ", source)
 	t.logger.InfoContext(ctx, "inbound packet connection to ", destination)
 	var metadata adapter.InboundContext
@@ -331,7 +380,15 @@ func (t *gatedTProxy) newPacket(socket *listener.Listener, packet, oob []byte, s
 		t.logger.Debug("drop packet from ", source, ": ", errListenerSelfLoop)
 		return
 	}
-	t.udpNat.NewPacket([][]byte{packet}, source, M.SocksaddrFromNetIP(destination), socket)
+	t.deliverPacket(socket, packet, source, M.SocksaddrFromNetIP(destination))
+}
+
+// deliverPacket fences the datagram before looking up even an existing NAT mapping.
+func (t *gatedTProxy) deliverPacket(socket *listener.Listener, packet []byte, source, destination M.Socksaddr) {
+	if t.state.sourceFence.quarantined(source.Addr.Unmap()) {
+		return
+	}
+	t.udpNat.NewPacket([][]byte{packet}, source, destination, socket)
 }
 
 func (t *gatedTProxy) preparePacketConnection(source M.Socksaddr, destination M.Socksaddr, userData any) (bool, context.Context, N.PacketWriter, N.CloseHandlerFunc) {
@@ -347,6 +404,7 @@ func (t *gatedTProxy) preparePacketConnection(source M.Socksaddr, destination M.
 		source:      source.AddrPort(),
 		destination: destination,
 		admission:   a,
+		fence:       t.state.sourceFence,
 	}
 	return true, context.WithValue(ctx, admissionKey{}, a), writer, writer.close
 }
@@ -359,6 +417,7 @@ type tproxyPacketWriter struct {
 	source      netip.AddrPort
 	destination M.Socksaddr
 	admission   *admission
+	fence       *sourceFence
 	access      sync.Mutex
 	conn        *net.UDPConn
 	closed      bool
@@ -366,18 +425,27 @@ type tproxyPacketWriter struct {
 
 func (w *tproxyPacketWriter) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	defer buffer.Release()
+	source := w.source.Addr().Unmap()
+	if w.fence.quarantined(source) {
+		return errQuarantinedSource
+	}
+	var conn *net.UDPConn
+	var err error
 	if destination != w.destination {
-		conn, err := w.listenPacket(destination)
+		conn, err = w.listenPacket(destination)
 		if err != nil {
 			return err
 		}
 		defer conn.Close()
-		_, err = conn.WriteToUDPAddrPort(buffer.Bytes(), w.source)
-		return err
+	} else {
+		conn, err = w.cachedConn()
+		if err != nil {
+			return err
+		}
 	}
-	conn, err := w.cachedConn()
-	if err != nil {
-		return err
+	// Socket acquisition may have blocked since the first policy check.
+	if w.fence.quarantined(source) {
+		return errQuarantinedSource
 	}
 	_, err = conn.WriteToUDPAddrPort(buffer.Bytes(), w.source)
 	return err

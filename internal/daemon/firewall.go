@@ -13,6 +13,9 @@ import (
 )
 
 const firewallVerifyRetryDelay = 250 * time.Millisecond
+const firewallNativeTimeout = 10 * time.Second
+
+var errNFTReconcileTimeout = errors.New("native firewall reconciliation timed out")
 
 // Detaching entry jumps keeps reconciliation short. Full removal also flushes
 // and deletes owned chains, so it retains the longer cleanup budget.
@@ -32,29 +35,50 @@ func (d *Daemon) openWrtScopePreflight(ctx context.Context, cfg *model.Config) e
 // installFirewall installs the current plan and makes shutdown responsible for its cleanup.
 // A failed update stays pending even when the previous entry jumps remain installed.
 func (d *Daemon) installFirewall(ctx context.Context) error {
+	if isNativeNFT(d.plan) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, firewallNativeTimeout)
+		defer cancel()
+	}
 	if err := d.installFirewallPlan(ctx); err != nil {
+		d.firewallRun.failed("apply_failed")
 		return err
 	}
-	if d.plan.FakeIP {
+	if d.plan.FakeIP || isNativeNFT(d.plan) || d.boundClientFencePending {
 		if failed := d.opt.Firewall.Check(ctx, d.plan); failed != nil {
 			d.planPending = true
-			return fmt.Errorf("verify FakeIP interception: %s %s → %s (%s)", failed.Table, failed.Chain, failed.Target, failed.Reason)
+			d.firewallRun.failed("verify_failed")
+			stage := "verify interception"
+			if d.plan.FakeIP {
+				stage = "verify FakeIP interception"
+			}
+			return fmt.Errorf("%s: %s %s → %s (%s)", stage, failed.Table, failed.Chain, failed.Target, failed.Reason)
 		}
-		if d.startupBlocked == nil {
+		if d.plan.FakeIP && d.startupBlocked == nil {
 			if err := d.activateFakeIP(); err != nil {
 				d.planPending = true
+				d.firewallRun.failed("apply_failed")
 				return err
 			}
 		}
 	}
+	d.firewallRun.succeeded(true)
 	return nil
 }
 
 // A repair must verify the installed plan before publishing it to DNS.
 func (d *Daemon) installFirewallPlan(ctx context.Context) error {
 	d.invalidateFakeIP()
-	// Both Apply and watchdog recompilations leave an ephemeral DNS port unset.
-	if d.plan.DNSPort == 0 && d.dns != nil {
+	if isNativeNFT(d.plan) && ctx.Err() != nil {
+		d.planPending = true
+		return ctx.Err()
+	}
+	if err := d.ensureTProxyRouteLocked(); err != nil {
+		d.planPending = true
+		return fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
+	}
+	// Legacy Apply and watchdog recompilations may leave an ephemeral port unset.
+	if !isNativeNFT(d.plan) && d.plan.DNSPort == 0 && d.dns != nil {
 		addr, err := netip.ParseAddrPort(d.dns.Addr())
 		if err != nil {
 			d.planPending = true
@@ -62,7 +86,7 @@ func (d *Daemon) installFirewallPlan(ctx context.Context) error {
 		}
 		d.plan.DNSPort = addr.Port()
 	}
-	if d.plan.ScopeGuardOnly {
+	if !isNativeNFT(d.plan) && d.plan.ScopeGuardOnly {
 		// Stop admitting scoped traffic before changing the ordinary entry rules.
 		d.scopeMayExist = true
 		if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.plan); err != nil {
@@ -77,7 +101,7 @@ func (d *Daemon) installFirewallPlan(ctx context.Context) error {
 		d.planPending = true
 		return err
 	}
-	if d.plan.ScopeGuardOnly {
+	if d.plan.ScopeGuardOnly || isNativeNFT(d.plan) {
 		d.planPending = false
 		return nil
 	}
@@ -108,7 +132,7 @@ func (d *Daemon) detachFirewallLocked(ctx context.Context, budget time.Duration)
 	d.planDetachPending = true
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	if d.installedScope.OpenWrtScope != nil {
+	if !isNativeNFT(d.plan) && d.installedScope.OpenWrtScope != nil {
 		// Do not leave an active scope pointing at unready engine/DNS dependencies.
 		if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.installedScope); err != nil {
 			return err
@@ -116,7 +140,7 @@ func (d *Daemon) detachFirewallLocked(ctx context.Context, budget time.Duration)
 	}
 	// The superset of jumps also covers residual TPROXY rules from a crash
 	// or a partially applied mode change.
-	plan := netfilter.Plan{Mode: model.InterceptTProxy}
+	plan := netfilter.Plan{Mode: model.InterceptTProxy, Backend: d.plan.Backend}
 	detach := d.opt.Firewall.Detach
 	if d.recoveringFakeIPDNS() {
 		detach = d.opt.Firewall.DetachKeepingFakeIPGuard
@@ -131,7 +155,7 @@ func (d *Daemon) detachFirewallLocked(ctx context.Context, budget time.Duration)
 // ensureDetachedScopeGuard repairs a lost guard even while topology is invalid
 // and ordinary firewall reconciliation is not allowed to install a plan.
 func (d *Daemon) ensureDetachedScopeGuard(ctx context.Context) bool {
-	if d.planOn || d.installedScope.OpenWrtScope == nil {
+	if d.planOn || isNativeNFT(d.plan) || d.installedScope.OpenWrtScope == nil {
 		return true
 	}
 	ctx, cancel := context.WithTimeout(ctx, firewallDetachTimeout)
@@ -149,33 +173,78 @@ func (d *Daemon) ensureDetachedScopeGuard(ctx context.Context) bool {
 // checkFirewall runs under d.mu. An installed or pending plan can be repaired;
 // a pending plan must be applied even if residual entry jumps pass inspection.
 func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
-	if ctx.Err() != nil || d.planDetachPending || d.rollbackPending != nil ||
-		d.dependenciesPending || (!d.planOn && !d.planPending) {
+	if d.dependenciesPending {
 		return
+	}
+	d.checkAcceptedFirewall(ctx, trigger)
+}
+
+// checkAcceptedFirewall also repairs the unchanged plan during a quarantined
+// client replacement, when no candidate may be promoted.
+func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
+	if ctx.Err() != nil || d.planDetachPending || d.rollbackPending != nil || (!d.planOn && !d.planPending) {
+		return
+	}
+	if isNativeNFT(d.plan) {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeoutCause(ctx, firewallNativeTimeout, errNFTReconcileTimeout)
+		defer cancel()
 	}
 	started := time.Now()
 	before := d.opt.Firewall.Check(ctx, d.plan)
-	if ctx.Err() != nil {
-		return
-	}
-	if before == nil && !d.planPending {
-		d.resumeDNSAfterFirewallLocked()
-		return
-	}
-
-	d.fenceFakeIPRecoveryLocked()
 	event := &journal.FirewallEvent{Trigger: trigger, Before: journalFirewallCheck(before)}
-	d.repairFirewall(ctx, event)
+	switch {
+	case ctx.Err() != nil:
+		// Record a local timeout below; parent cancellation is shutdown.
+	case isNativeNFT(d.plan) && before != nil && before.Reason != "missing_table" && before.Reason != "nft_hook_drift":
+		// An unrecognized observation is not evidence that the kernel table
+		// is missing or damaged; leave it alone until it can be inspected.
+		event.Outcome = "inspect_failed"
+		if before.Reason == "nft_output_unsupported" {
+			event.Outcome = "inspect_unsupported"
+		}
+	case before == nil && !d.planPending && d.nativeRouteHealthyLocked():
+		if ctx.Err() == nil {
+			if isNativeNFT(d.plan) || trigger == "fw4_event" {
+				d.firewallRun.succeeded(false)
+			}
+			d.resumeDNSAfterFirewallLocked()
+			return
+		}
+	default:
+		if ctx.Err() == nil {
+			d.fenceFakeIPRecoveryLocked()
+			d.repairFirewall(ctx, event)
+		}
+	}
 	if ctx.Err() != nil {
-		return
+		if !errors.Is(context.Cause(ctx), errNFTReconcileTimeout) {
+			return
+		}
+		event.Outcome = "timeout"
+	}
+	repeatedUnknown := false
+	if event.Outcome == "inspect_failed" || event.Outcome == "inspect_unsupported" || event.Outcome == "timeout" {
+		repeatedUnknown = d.firewallRun.lastError == event.Outcome
+		event.ApplyError = ""
+		for _, evidence := range []*journal.FirewallCheck{event.Before, event.After} {
+			if evidence != nil {
+				evidence.Error = ""
+			}
+		}
 	}
 	if event.Outcome == "restored" {
 		d.restored++
+		d.firewallRun.succeeded(true)
 		d.resumeDNSAfterFirewallLocked()
+	} else {
+		d.firewallRun.failed(event.Outcome)
 	}
 	duration := time.Since(started).Milliseconds()
 	event.DurationMS = &duration
-	d.recordFirewallRecovery(event)
+	if !repeatedUnknown {
+		d.recordFirewallRecovery(event)
+	}
 }
 
 func (d *Daemon) resumeDNSAfterFirewallLocked() {
@@ -221,6 +290,9 @@ func (d *Daemon) applyAndVerifyFirewall(ctx context.Context, event *journal.Fire
 	}
 	if err := d.installFirewallPlan(ctx); err != nil {
 		event.Outcome, event.ApplyError = "apply_failed", err.Error()
+		if errors.Is(err, errPolicyRouteAcquisition) {
+			event.Outcome = "route_failed"
+		}
 		event.Restore = journalRestoreFailure(err)
 		var insert *netfilter.JumpInsertFailure
 		if errors.As(err, &insert) {
@@ -233,8 +305,13 @@ func (d *Daemon) applyAndVerifyFirewall(ctx context.Context, event *journal.Fire
 	}
 	event.After = journalFirewallCheck(d.opt.Firewall.Check(ctx, d.plan))
 	if event.After != nil {
+		if isNativeNFT(d.plan) && event.After.Reason == "nft_output_unsupported" {
+			d.planPending = true
+			event.Outcome = "inspect_unsupported"
+			return // Retry only once we can observe the ruleset again.
+		}
 		// Retry even if the jumps reappear before the next check.
-		d.planPending = d.plan.FakeIP
+		d.planPending = d.plan.FakeIP || isNativeNFT(d.plan)
 		event.Outcome = "verify_failed"
 		return
 	}
@@ -291,17 +368,17 @@ func (d *Daemon) recordFirewallRecovery(event *journal.FirewallEvent) {
 // removeFirewall removes active interception rules using a fresh bounded context.
 func (d *Daemon) removeFirewall() error {
 	d.invalidateFakeIP()
-	var legacyErr error
+	var planErr error
 	if d.planOn || d.planPending || d.planDetachPending || d.rollbackPending != nil {
-		legacyErr = d.removeLegacyFirewall()
+		planErr = d.removePlanFirewall()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), firewallRemoveTimeout)
 	defer cancel()
-	return errors.Join(legacyErr, d.removeOpenWrtScope(ctx))
+	return errors.Join(planErr, d.removeOpenWrtScope(ctx))
 }
 
 func (d *Daemon) removeOpenWrtScope(ctx context.Context) error {
-	if !d.scopeMayExist {
+	if !d.scopeMayExist || isNativeNFT(d.plan) {
 		return nil
 	}
 	if err := d.opt.Firewall.RemoveOpenWrtScope(ctx); err != nil {
@@ -312,11 +389,22 @@ func (d *Daemon) removeOpenWrtScope(ctx context.Context) error {
 	return nil
 }
 
-// retryInactiveScopeCleanupLocked runs while management is available but the
-// watchdog must not restore interception. scopeMayExist remains set on error.
-func (d *Daemon) retryInactiveScopeCleanupLocked(ctx context.Context) error {
-	if !d.scopeMayExist {
-		return nil
+// retryInactiveFirewallCleanupLocked only cleans up while the management-only
+// daemon must not restore interception. Failed detaches retain cleanup identity.
+func (d *Daemon) retryInactiveFirewallCleanupLocked(ctx context.Context) error {
+	if d.planDetachPending {
+		if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
+			d.log.Warn("retry residual firewall cleanup", "err", err)
+			return err
+		}
+		d.plan = netfilter.Plan{}
+		d.planPending = false
+	}
+	if d.routeReleasePending {
+		if err := d.removeRouteLocked(); err != nil {
+			d.log.Warn("retry residual TPROXY route cleanup", "err", err)
+			return err
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, firewallDetachTimeout)
 	defer cancel()
@@ -324,10 +412,10 @@ func (d *Daemon) retryInactiveScopeCleanupLocked(ctx context.Context) error {
 		d.log.Warn("retry residual OpenWrt scope firewall cleanup", "err", err)
 		return err
 	}
-	if d.startupScopeCleanupPending {
-		d.startupScopeCleanupPending = false
-		d.log.Warn("keenProxy started without interception after residual OpenWrt scope firewall cleanup")
-		d.reportManagementOnlyLocked("residual OpenWrt scope firewall removed")
+	if d.startupFirewallCleanupPending {
+		d.startupFirewallCleanupPending = false
+		d.log.Warn("keenProxy started without interception after residual firewall cleanup")
+		d.reportManagementOnlyLocked("residual firewall state removed")
 	}
 	return nil
 }
@@ -339,7 +427,7 @@ func (d *Daemon) reportManagementOnlyLocked(details string) {
 	}
 }
 
-func (d *Daemon) removeLegacyFirewall() error {
+func (d *Daemon) removePlanFirewall() error {
 	// Cleanup must also run after the serving context is canceled. A full
 	// Remove flushes and deletes owned chains, so it needs more than the short
 	// watchdog detach budget to leave clients fail-open.

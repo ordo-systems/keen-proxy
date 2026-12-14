@@ -21,3 +21,7 @@ func ReadScopedTopology(lan model.LAN, _ *model.OpenWrtScope) (Topology, error) 
 func readFakeIPTopology(lan model.LAN) (Topology, error) {
 	return ReadTopology(lan)
 }
+
+func readNativeTopology(lan model.LAN) (Topology, error) {
+	return ReadTopology(lan)
+}

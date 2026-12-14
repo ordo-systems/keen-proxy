@@ -51,7 +51,7 @@ func WithForcedRestart(ctx context.Context) context.Context {
 // PostStartHook runs after a replacement instance starts but before it admits
 // traffic, so runtime selections can be seeded ahead of the first connection.
 // The engine mutex is held; switchGroup selects without re-locking it.
-type PostStartHook func(switchGroup func(group, tag string) bool)
+type PostStartHook func(switchGroup func(group, tag string) bool) error
 
 type postStartHookKey struct{}
 
@@ -86,6 +86,7 @@ type Engine struct {
 	inbound *inboundState
 
 	activeGeneration atomic.Pointer[inboundState]
+	sourceFence      sourceFence
 }
 
 // Apply starts sing-box or restarts it when configuration changes. It reports
@@ -135,6 +136,7 @@ func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare f
 	// when restoring an instance after a failed replacement left no core.
 	hook := postStartHook(callCtx)
 	state := newInboundState(e.box != nil || hook != nil)
+	state.sourceFence = &e.sourceFence
 	ctx, cancel := context.WithCancel(Context(context.Background()))
 	ctx = context.WithValue(ctx, inboundStateKey{}, state)
 	ctx = context.WithValue(ctx, fakeIPRuntimeKey{}, e.FakeIPRuntime)
@@ -177,7 +179,9 @@ func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare f
 	}
 	e.ctx, e.cancel, e.box, e.current, e.inbound = ctx, cancel, instance, config, state
 	if hook != nil {
-		hook(e.selectLocked)
+		if err := hook(e.selectLocked); err != nil {
+			return false, errors.Join(fmt.Errorf("seed outbound selections: %w", err), e.closeLocked())
+		}
 	}
 	if state.held {
 		if err := state.activate(); err != nil {

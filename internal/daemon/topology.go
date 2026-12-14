@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -23,7 +24,9 @@ func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config) (
 	if err := ctx.Err(); err != nil {
 		return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 	}
-	if d.planDetachPending {
+	// A reverse migration must validate tools and rules before attempting
+	// any pending native detach. applyProtectedLocked will detach after validation.
+	if d.planDetachPending && !d.switchingToIPTablesLocked(cfg) {
 		if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
 			return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 		}
@@ -158,24 +161,53 @@ func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter
 	}
 	// Legacy single-ingress does not depend on the runtime interface snapshot.
 	multiLAN := len(d.cfg.LAN.AdditionalInterfaces) != 0
-	ingressChanged := (multiLAN || d.cfg.OpenWrtScope != nil) && !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
+	ingressChanged := (multiLAN || d.cfg.OpenWrtScope != nil || isNativeNFT(d.plan)) && !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
 	guardChanged := (scope.guard != compile.ScopeGuardNone) != d.plan.ScopeGuardOnly ||
 		(scope.guard == compile.ScopeGuardDropTCP && d.scopeBoundIfIndex != 0)
-	if !d.dependenciesPending && !protectedChanged && !ingressChanged && !guardChanged && !scope.dnsReopened {
+	topologyChanged := protectedChanged || ingressChanged || guardChanged || scope.dnsReopened
+	if !d.dependenciesPending && !d.boundClientFencePending && !topologyChanged {
 		d.topology = topology
 		return topology, true
 	}
 	previousNeighbors := d.neighbors
 	d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, multiLAN)
 	routing := d.ndms.acceptedFor(d.cfg)
+	active := d.activeRouteMetadata.Load()
+	// A dependency retry can return before watch reaches the NDMS update.
+	// Use the latest projection if an active binding could become stale,
+	// or if the previous attempt already identified a stale binding.
+	useNDMSCandidate := d.boundClientFencePending ||
+		(d.dependenciesPending && active != nil && len(active.boundClientMembers) != 0)
+	var ndmsChanged bool
+	if useNDMSCandidate {
+		routing, ndmsChanged = d.runtimeNDMSCandidateLocked(d.cfg)
+	}
 	out, err := d.compileRuntimeConfigLocked(d.cfg, topology, routing, scope.guard)
 	if err != nil {
 		d.neighbors = previousNeighbors
 		d.log.Error("recompile topology change", "err", err)
+		var rejected *compile.IngressRuleBudgetMembership
+		if errors.As(err, &rejected) {
+			d.quarantineStaleBoundSourcesLocked(rejected.Members)
+		}
+		if rejected != nil && !topologyChanged && !fakeIPRebind {
+			d.neighborUpdatePending = true
+			if d.dependenciesPending {
+				d.repairQuarantinedInterceptionLocked(ctx, d.eng.Generation())
+			} else {
+				d.checkFirewall(ctx, "watchdog")
+			}
+			return netfilter.Topology{}, false
+		}
 		d.discardUnsafePlanLocked(ctx)
 		return netfilter.Topology{}, false
 	}
+	if out.InlineClientRules {
+		d.quarantineStaleBoundSourcesLocked(out.BoundClientMembers)
+	}
 	d.fenceFakeIPRecoveryLocked()
+	previousChains := d.chains
+	inlineClients := out.InlineClientRules
 	if err := d.publishCompiledLocked(out); err != nil {
 		d.neighbors = previousNeighbors
 		d.dependenciesPending = true
@@ -183,12 +215,20 @@ func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter
 		d.discardUnsafePlanLocked(ctx)
 		return netfilter.Topology{}, false
 	}
+	previousCore := d.eng.Generation()
 	out, err = d.applyTopologyCoreLocked(ctx, topology, routing, scope, out)
 	if err != nil {
 		d.neighbors = previousNeighbors
 		d.dependenciesPending = true
 		d.log.Error("restart sing-box after topology change", "err", err)
-		d.discardUnsafePlanLocked(ctx)
+		if inlineClients {
+			d.chains = previousChains
+		}
+		if !inlineClients || topologyChanged {
+			d.discardUnsafePlanLocked(ctx)
+		} else {
+			d.repairQuarantinedInterceptionLocked(ctx, previousCore)
+		}
 		return netfilter.Topology{}, false
 	}
 	if scope.guard == compile.ScopeGuardDropTCP {
@@ -197,14 +237,27 @@ func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter
 		d.scopeBoundIfIndex = topology.ScopeIfIndex
 	}
 	d.dependenciesPending = false
+	previousPlan, previousTopology := d.plan, d.topology
 	d.plan = out.Plan
 	d.topology = topology
 	if err := d.installFirewall(ctx); err != nil {
+		if ndmsChanged {
+			// A firewall-only retry must not promote the rejected overlay.
+			d.neighbors, d.plan, d.topology = previousNeighbors, previousPlan, previousTopology
+			d.dependenciesPending = true
+		}
 		if ctx.Err() == nil {
 			d.log.Error("rule update", "err", err)
 		}
 		d.discardUnsafePlanLocked(ctx)
 		return netfilter.Topology{}, false
+	}
+	if useNDMSCandidate {
+		d.ndms.accepted = routing
+	}
+	if d.boundClientFencePending {
+		d.neighborUpdatePending = false
+		d.clearBoundClientFenceLocked()
 	}
 	if out.Plan.ScopeGuardOnly {
 		// A prior failed publication may have left a candidate DNS socket.

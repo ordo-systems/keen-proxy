@@ -73,7 +73,7 @@ func (d *Daemon) RetrySavedTProxy(ctx context.Context) error {
 }
 
 func (d *Daemon) tproxyPreflight(ctx context.Context, cfg *model.Config, autoloadErr error) error {
-	if cfg.Intercept.Mode != model.InterceptTProxy {
+	if cfg.Intercept.Mode != model.InterceptTProxy || cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables {
 		return nil
 	}
 	readiness := d.tproxyProbe(ctx)

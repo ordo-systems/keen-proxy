@@ -24,6 +24,7 @@ type gatedListener struct {
 	options listener.Options
 	barrier *admissionBarrier
 	packet  func(*listener.Listener, []byte, []byte, M.Socksaddr)
+	fence   *sourceFence
 	tcp     *listener.Listener
 	accept  tcpAcceptLoop
 	udp     *listener.Listener
@@ -120,21 +121,29 @@ func (e *TCPListenerStartError) Error() string {
 
 func (e *TCPListenerStartError) Unwrap() error { return e.Err }
 
+func (l *gatedListener) bindTCP() error {
+	if l.tcp != nil || !slices.Contains(l.options.Network, N.NetworkTCP) {
+		return nil
+	}
+	socket := listener.New(l.options)
+	tcp, err := socket.ListenTCP()
+	if err != nil {
+		return &TCPListenerStartError{Port: l.options.Listen.ListenPort, Err: err}
+	}
+	// Both ListenConfig.Listen and the pinned TFO implementation return
+	// *net.TCPListener for TCP, including via the namespace wrapper.
+	tcpSocket, ok := tcp.(*net.TCPListener)
+	if !ok {
+		return errors.Join(errors.New("interception TCP listener does not support accept deadlines"), socket.Close())
+	}
+	l.tcp = socket
+	l.accept.socket = tcpSocket
+	return nil
+}
+
 func (l *gatedListener) start() error {
-	if l.tcp == nil && slices.Contains(l.options.Network, N.NetworkTCP) {
-		socket := listener.New(l.options)
-		tcp, err := socket.ListenTCP()
-		if err != nil {
-			return &TCPListenerStartError{Port: l.options.Listen.ListenPort, Err: err}
-		}
-		// Both ListenConfig.Listen and the pinned TFO implementation return
-		// *net.TCPListener for TCP, including via the namespace wrapper.
-		tcpSocket, ok := tcp.(*net.TCPListener)
-		if !ok {
-			return errors.Join(errors.New("interception TCP listener does not support accept deadlines"), socket.Close())
-		}
-		l.tcp = socket
-		l.accept = newTCPAcceptLoop(tcpSocket)
+	if l.tcp != nil && l.accept.done == nil {
+		l.accept = newTCPAcceptLoop(l.accept.socket)
 		go l.loopTCP(func(conn net.Conn, a *admission) {
 			go l.routeTCP(conn, a)
 		})
@@ -158,10 +167,15 @@ func (l *gatedListener) stopTCP() error {
 	if l.tcp == nil {
 		return nil
 	}
-	close(l.accept.stop)
+	if l.accept.stop != nil {
+		close(l.accept.stop)
+	}
 	err := l.tcp.Close()
-	<-l.accept.done
+	if l.accept.done != nil {
+		<-l.accept.done
+	}
 	l.tcp = nil
+	l.accept = tcpAcceptLoop{}
 	return err
 }
 
@@ -246,8 +260,13 @@ func (l *gatedListener) routeTCP(conn net.Conn, a *admission) {
 		Source:            M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap(),
 		OriginDestination: M.SocksaddrFromNet(conn.LocalAddr()).Unwrap(),
 	}
+	onClose, allowed := l.fence.tcp(metadata.Source.Addr, conn, a.closed)
+	if !allowed {
+		N.CloseOnHandshakeFailure(conn, onClose, errQuarantinedSource)
+		return
+	}
 	l.options.Logger.InfoContext(ctx, "inbound connection from ", metadata.Source)
-	l.options.ConnectionHandler.NewConnection(ctx, conn, metadata, a.closed)
+	l.options.ConnectionHandler.NewConnection(ctx, conn, metadata, onClose)
 }
 
 func (l *gatedListener) loopUDP(socket *listener.Listener, done chan<- struct{}) {

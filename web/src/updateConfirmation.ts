@@ -1,8 +1,9 @@
 import type { UpdateSelection, UpdateStatus } from './types'
+import { updatePanelMode } from './updatePanel.ts'
 
 // The daemon's eligibility flag covers the platform and the installed build variant.
 export function canMigrateToPackage(status: UpdateStatus | undefined, selection: UpdateSelection) {
-  return !!status?.available && !status.demo && !status.package_managed && !selection.rollback &&
+  return !!status && updatePanelMode(status) === 'installer' && !status.demo && !selection.rollback &&
     !!status.checked_at && !status.check_failed && status.latest === selection.target &&
     status.package_migration_available === true
 }

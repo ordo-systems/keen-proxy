@@ -30,6 +30,7 @@ ip link set veth-c master br0 up
 ip -n client addr add 192.168.77.10/24 dev eth0
 ip -n client addr add 192.168.77.11/24 dev eth0 # DNS forwarder source
 ip -n client addr add 192.168.77.12/24 dev eth0 # application that opens its own SOCKS session
+ip -n client addr add 192.168.77.13/24 dev eth0 # isolate the simultaneous TCP REDIRECT flows in ss
 ip -n client link set eth0 up && ip -n client link set lo up
 ip -n client route add default via 192.168.77.1
 ip link add veth-w type veth peer name eth0 netns wan
@@ -246,6 +247,48 @@ echo "$AUDIT" | grep -q 'Start keenProxy' || { echo "$AUDIT"; fail "startup audi
 [ -s /tmp/journal/routes.jsonl ] && [ -s /tmp/journal/audit.jsonl ] || { ls -la /tmp/journal; fail "journals are not written to disk"; }
 curl -s -m 5 -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8086/api/journal/routes/export?since=1h" | grep -q 'steam.test.*Steam direct' || fail "journal export"
 ok "journal: Steam direct and country routes, startup audit, files and export"
+
+# --- Two live TCP flows sharing the same client IP and port need different REDIRECT ports.
+ip netns exec client python3 - "$$" <<'PY' || fail "same-source TCP REDIRECT"
+from http.client import HTTPResponse
+import socket
+import subprocess
+import sys
+import time
+
+source = "192.168.77.13"
+with socket.socket() as first, socket.socket() as second:
+    for sock in (first, second):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(5)
+    first.bind((source, 0))
+    second.bind(first.getsockname())
+    first.connect(("198.51.100.3", 80))
+    second.connect(("198.51.100.4", 80))
+
+    # Inspect the router's accepting sockets while both clients are still open.
+    command = ["nsenter", "-t", sys.argv[1], "-n", "ss", "-Htn", "state", "established",
+               "src", "192.168.77.1", "and", "dst", source]
+    for _ in range(20):
+        rows = subprocess.check_output(command, text=True, timeout=2).splitlines()
+        if len(rows) >= 2:
+            break
+        time.sleep(0.05)
+    ports = {int(row.split()[-2].rsplit(":", 1)[1]) for row in rows}
+    assert len(rows) == len(ports) == 2 and all(7901 <= port <= 7932 for port in ports), rows
+    print("     translated TCP destination ports:", *sorted(ports))
+
+    for sock, target, host in ((first, "redirect-first", "198.51.100.3"), (second, "redirect-second", "steam.test")):
+        sock.sendall(f"GET /?{target} HTTP/1.0\r\nHost: {host}\r\n\r\n".encode())
+    for sock in (first, second):
+        with HTTPResponse(sock) as response:
+            response.begin()
+            assert response.status == 200, (sock.getpeername(), response.status)
+PY
+grep -q '^198\.51\.100\.1 .*"GET /?redirect-first ' /tmp/http.log &&
+	grep -q '^198\.51\.100\.1 .*"GET /?redirect-second ' /tmp/steam.log ||
+	fail "shared-source flows did not reach their respective HTTP destinations"
+ok "TCP REDIRECT keeps same-source flows distinct and reaches both destinations"
 
 # --- DNS fallback: preview is isolated; a live rule-set reload changes routing.
 api_get() { curl -fsS -m 5 -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8086/api/$1"; }
@@ -727,8 +770,10 @@ import select, socket
 
 sockets = []
 for host, ports in (("198.51.100.3", (3978,)),
-                    ("198.51.100.4", (80, 3977, 3978, 3980, 3981)),
-                    ("198.51.100.5", (3978,))):
+                     ("198.51.100.4", (80, 3977, 3978, 3980, 3981)),
+                     ("198.51.100.5", (3978,)),
+                     ("198.51.100.7", (3978,)),
+                     ("198.51.100.8", (3978,))):
     for port in ports:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.bind((host, port))
@@ -738,7 +783,11 @@ while True:
     readable, _, _ = select.select(sockets, [], [])
     for s in readable:
         data, peer = s.recvfrom(1024)
-        s.sendto(data + b" " + peer[0].encode(), peer)
+        reply = data + b" " + peer[0].encode()
+        if data.startswith(b"direct-source-mixed-"):
+            host, port = s.getsockname()
+            reply += f" {host}:{port}".encode()
+        s.sendto(reply, peer)
 PY
 UDP_PID=$!
 for i in $(seq 1 20); do
@@ -979,7 +1028,180 @@ awk '$1 == "198.51.100.1" && $7 == "/?udp-port-tcp-control" {found=1} END {exit 
 	fail "TCP on a selected UDP port did not stay direct"
 ok "wildcard UDP ports match ordinary datagrams and inclusive ranges in split mode, honor group order, and leave TCP, full, off and unselected ingress alone"
 
+# Compare peers on fresh TCP and UDP flows; the fixture has no WAN SNAT.
+probe_direct_source() ( # namespace, client IP, destination, HTTP log, expected peer or reject, source port
+	request="/?direct-source=$6"
+	if ip netns exec "$1" curl -fsS -m 2 --noproxy '*' --interface "$2" --local-port "$6" \
+		"http://$3$request" >/dev/null 2>&1; then
+		[ "$5" != reject ] || fail "TCP $2 -> $3 unexpectedly succeeded"
+		awk -v peer="$5" -v uri="$request" '
+			$1 == peer && $7 == uri {found=1} END {exit !found}
+		' "$4" || fail "TCP $2 -> $3 did not reach WAN as $5"
+	else
+		[ "$5" = reject ] || fail "TCP $2 -> $3 failed (expected WAN peer $5)"
+	fi
+	ip netns exec "$1" python3 - "$2" "$3" "$5" "$6" <<'PY' || fail "UDP $2 -> $3 (expected $5)"
+import socket, sys
+
+source, host, peer, port = sys.argv[1:]
+payload = ("direct-source-" + port).encode()
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.bind((source, int(port)))
+    s.settimeout(2)
+    s.connect((host, 3978))
+    try:
+        s.sendall(payload)
+        reply = s.recv(1024)
+    except (TimeoutError, ConnectionRefusedError):
+        if peer != "reject":
+            raise
+    else:
+        assert peer != "reject" and reply == payload + b" " + peer.encode(), reply
+PY
+)
+
+# Count all arrivals, not just replies: a fallback might emit a SYN or a
+# datagram that never gets a response back to the intercepted client.
+expect_no_direct_source_delivery() ( # blocked destination, probe command and arguments
+	blocked_dst=$1
+	shift
+	ip netns exec wan iptables -w -N DIRECT_SOURCE_SEEN
+	ip netns exec wan iptables -w -A DIRECT_SOURCE_SEEN -p tcp --dport 80
+	ip netns exec wan iptables -w -A DIRECT_SOURCE_SEEN -p udp --dport 3978
+	ip netns exec wan iptables -w -I INPUT -d "$blocked_dst" -j DIRECT_SOURCE_SEEN
+	"$@"
+	counters=$(ip netns exec wan iptables -w -n -v -x -L DIRECT_SOURCE_SEEN)
+	printf '%s\n' "$counters" | awk '
+		$1 ~ /^[0-9]+$/ {seen += $1; rules++} END {exit !(rules == 2 && seen == 0)}
+	' || { printf '%s\n' "$counters"; fail "WAN received rejected traffic to $blocked_dst"; }
+	ip netns exec wan iptables -w -D INPUT -d "$blocked_dst" -j DIRECT_SOURCE_SEEN
+	ip netns exec wan iptables -w -F DIRECT_SOURCE_SEEN
+	ip netns exec wan iptables -w -X DIRECT_SOURCE_SEEN
+)
+
+reject_direct_source() {
+	expect_no_direct_source_delivery "$3" probe_direct_source "$@"
+}
+
+# Keep a single unconnected socket while the intercepted destinations change.
+probe_mixed_direct_source_udp() { # expected Direct peer, client source port
+	ip netns exec client python3 - "$1" "$2" <<'PY' || fail "one UDP socket did not preserve mixed Direct, SOCKS and Block routes with Direct peer $1"
+import socket, sys
+
+direct_peer, source_port = sys.argv[1:]
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+    s.bind(("192.168.77.10", int(source_port)))
+    s.settimeout(2)
+    for i, (host, port, peer) in enumerate((
+        ("198.51.100.4", 3978, direct_peer),     # explicit Direct
+        ("198.51.100.5", 3978, "198.51.100.2"),  # SOCKS
+        ("198.51.100.7", 3978, None),            # Block
+        ("198.51.100.4", 3978, direct_peer),     # explicit Direct again
+        ("198.51.100.3", 3978, direct_peer),     # Split default
+        ("198.51.100.4", 3980, "198.51.100.2"),  # same host, UDP port rule instead
+        ("198.51.100.4", 3978, direct_peer),     # same host, explicit Direct still wins
+    )):
+        destination = (host, port)
+        payload = f"direct-source-mixed-{i}-{host}:{port}".encode()
+        s.sendto(payload, destination)
+        try:
+            reply, sender = s.recvfrom(1024)
+        except (TimeoutError, ConnectionRefusedError) as err:
+            if peer is not None:
+                raise AssertionError(f"{destination}: no reply from expected WAN peer {peer}") from err
+        else:
+            assert peer is not None, (destination, "unexpected response", sender, reply)
+            expected = payload + f" {peer} {host}:{port}".encode()
+            assert sender == destination and reply == expected, (destination, sender, reply, expected)
+PY
+}
+
+apply_direct_source_policy() { # optional binding, phase label
+	api_get config | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+c["clients"] = [
+    {"name": "Inherit source", "mac": "02:00:00:00:77:10", "ip": "192.168.77.10", "mode": "split"},
+    {"name": "Use system source", "mac": "02:00:00:00:78:10", "ip": "192.168.78.10", "mode": "split"},
+    {"name": "Full Direct", "mac": "02:00:00:00:78:11", "ip": "192.168.78.11",
+     "mode": "full", "target": "direct"},
+    {"name": "Off", "mac": "02:00:00:00:77:11", "ip": "192.168.77.11", "mode": "off"},
+]
+if sys.argv[1]:
+    c["networks"][0]["direct_source_ipv4"] = sys.argv[1]
+    c["clients"][1]["direct_source_ipv4"] = "system"
+for cn in c["connections"]:
+    if cn["id"] == "socks":
+        cn["fallback"] = "direct"
+c["groups"] = [
+    {"name": "UDP port to SOCKS", "target": "socks", "udp_ports": ["3980"]},
+    {"name": "Explicit Direct", "target": "direct", "entries": ["198.51.100.4/32"]},
+    {"name": "SOCKS", "target": "socks", "entries": ["198.51.100.4/31", "198.51.100.8/32"]},
+    {"name": "Block", "target": "block", "entries": ["198.51.100.7/32"]},
+    {"name": "Direct after Block", "target": "direct", "entries": ["198.51.100.6/31"]},
+]
+print(json.dumps(c))
+' "$1" | multi_lan_apply "$2"
+}
+
+# Exercise ordinary TPROXY with a fresh flow for each route.
+apply_direct_source_policy '' 'apply mixed routes without source binding'
+probe_direct_source client  192.168.77.10 198.51.100.4 /tmp/steam.log          198.51.100.1 22419
+probe_direct_source client  192.168.77.10 198.51.100.5 /tmp/fallback-http.log  198.51.100.2 22421
+reject_direct_source client 192.168.77.10 198.51.100.7 /tmp/first-udp-http.log reject       22422
+ok "fresh TCP and UDP flows follow Direct, SOCKS and Block routes without Direct source binding"
+
+ip addr add 198.51.100.50/24 dev veth-w
+apply_direct_source_policy 198.51.100.50 'apply Direct source policy'
+probe_direct_source client   192.168.77.10 198.51.100.4 /tmp/steam.log          198.51.100.50 22400 &
+DIRECT_SOURCE_PID=$!
+probe_direct_source client78 192.168.78.10 198.51.100.4 /tmp/steam.log          198.51.100.1  22401
+wait "$DIRECT_SOURCE_PID"
+probe_direct_source client   192.168.77.10 198.51.100.3 /tmp/http.log           198.51.100.50 22402
+probe_direct_source client78 192.168.78.10 198.51.100.3 /tmp/http.log           198.51.100.1  22403
+probe_direct_source client   192.168.77.10 198.51.100.5 /tmp/fallback-http.log  198.51.100.2  22404
+probe_direct_source client78 192.168.78.10 198.51.100.5 /tmp/fallback-http.log  198.51.100.2  22405
+probe_direct_source wan      198.51.100.2  198.51.100.7 /tmp/first-udp-http.log 198.51.100.2  22408
+reject_direct_source client   192.168.77.10 198.51.100.7 /tmp/first-udp-http.log reject 22409
+reject_direct_source client78 192.168.78.10 198.51.100.7 /tmp/first-udp-http.log reject 22410
+ok "Direct source inheritance and system reset cover explicit Direct and split default without bypassing SOCKS or the overlapping Block"
+
+expect_no_direct_source_delivery 198.51.100.7 probe_mixed_direct_source_udp 198.51.100.50 22420
+ok "one unconnected UDP socket follows mixed routes across destinations and ports with Direct source binding"
+
+# Use the same SOCKS-selected destination to distinguish Full and Off from Split.
+probe_direct_source client78 192.168.78.11 198.51.100.5 /tmp/fallback-http.log 198.51.100.50 22414
+probe_direct_source client   192.168.77.11 198.51.100.5 /tmp/fallback-http.log 192.168.77.11  22415
+ok "Full Direct inherits the binding for TCP and UDP; Off keeps the original client source"
+
+ip addr del 198.51.100.50/24 dev veth-w
+reject_direct_source client  192.168.77.10 198.51.100.4 /tmp/steam.log reject 22411
+probe_direct_source client78 192.168.78.10 198.51.100.4 /tmp/steam.log 198.51.100.1  22412
+ip addr add 198.51.100.50/24 dev veth-w
+probe_direct_source client   192.168.77.10 198.51.100.4 /tmp/steam.log 198.51.100.50 22413
+ok "removed Direct source emits no WAN traffic; system access continues and re-adding the binding restores new flows without Apply"
+
+# Reject only new TCP connections to the SOCKS listener, including health
+# probes. Keep all other WAN services up and remove the rule before recovery.
+waitfor "/api/status" '"socks":{"ok":true' 15 || fail "SOCKS primary did not become healthy"
+probe_direct_source client 192.168.77.10 198.51.100.8 /tmp/first-tcp-http.log 198.51.100.2 22406
+(
+	socks_outage() {
+		ip netns exec wan iptables -w "$1" INPUT -d 198.51.100.6/32 -p tcp --syn --dport 1080 \
+			-j REJECT --reject-with tcp-reset
+	}
+	socks_outage -I
+	trap 'socks_outage -D' 0
+	waitfor "/api/status" '"socks":{"active":"direct"' 15 || fail "SOCKS did not switch to Direct"
+	probe_direct_source client   192.168.77.10 198.51.100.8 /tmp/first-tcp-http.log 198.51.100.50 22416
+	probe_direct_source client78 192.168.78.10 198.51.100.8 /tmp/first-tcp-http.log 198.51.100.1  22417
+)
+waitfor "/api/status" '"socks":{"active":"socks"' 15 || fail "SOCKS did not recover to primary"
+probe_direct_source client 192.168.77.10 198.51.100.8 /tmp/first-tcp-http.log 198.51.100.2 22418
+ok "fresh TCP and UDP flows follow SOCKS to bound or system Direct on live failover and return to SOCKS after recovery"
+
 multi_lan_apply 'restore baseline' </tmp/multi-lan-baseline.json
+ip addr del 198.51.100.50/24 dev veth-w
 kill "$UDP_PID"
 wait "$UDP_PID" || true
 ok "removing one ingress via Apply stops intercepting new flows there without changing interception on the primary"

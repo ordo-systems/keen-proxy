@@ -408,9 +408,13 @@ routing_ready() {
         if regular "$state/startup-state"; then
             case "$(cat "$state/startup-state")" in 'management-only '*) return 1 ;; esac
         fi
-        if "$guard4" -w -t nat -C PREROUTING -j KEENPROXY_DNS >/dev/null 2>&1 &&
+        # Native interception is owned by the installed daemon, not xtables.
+        if [ "$1" = nftables ]; then
+            [ "$platform" = openwrt ] || return 1
+            "$binary" -verify-nft -config "$config" >/dev/null 2>&1 && return 0
+        elif "$guard4" -w -t nat -C PREROUTING -j KEENPROXY_DNS >/dev/null 2>&1 &&
             "$guard4" -w -t nat -C PREROUTING -j KEENPROXY_TCP >/dev/null 2>&1; then
-            [ "$1" != 0 ] || return 0 # REDIRECT does not need the mangle table.
+            [ "$1" != iptables ] || return 0 # REDIRECT does not need the mangle table.
             if rules=$("$guard4" -w -t mangle -S 2>/dev/null); then
                 if printf '%s\n' "$rules" | grep -Fxq -- '-A PREROUTING -j KEENPROXY_UDP'; then
                     return 0
@@ -452,11 +456,15 @@ check_lifecycle_guard() {
 config_plan() {
     { "$1" -dry-run -config "$2" 2>/dev/null && printf '\n# KeenProxy validation complete\n'; } |
         awk '
+            $0 == "# nft -f -" { nft=1 }
+            nft { next }
             $0 == "# jumps" { jumps=1; next }
             jumps && /^iptables[[:space:]].*[[:space:]]-j[[:space:]]+KEENPROXY_UDP[[:space:]]*$/ { udp=1 }
             END {
                 if ($0 != "# KeenProxy validation complete") exit 1
-                if (jumps) print udp + 0
+                if (nft) print "nftables"
+                else if (udp) print "iptables-tproxy"
+                else if (jumps) print "iptables"
                 else print "unknown"
             }'
 }
@@ -493,7 +501,7 @@ upgrade_unchanged() {
     snapshot_upgrade > "$work/upgrade.after" &&
         cmp -s "$work/upgrade.before" "$work/upgrade.after" || return 1
     if [ "$was_running" = 1 ]; then
-        old_udp=$(config_plan "$binary" "$config") && routing_ready "$old_udp" || return 1
+        old_firewall=$(config_plan "$binary" "$config") && routing_ready "$old_firewall" || return 1
     fi
 }
 
@@ -558,9 +566,9 @@ rollback() {
     restore_autostart || return 1
     if [ "$restart_old" = 1 ]; then
         # Restore management access even if the old interception plan cannot be verified.
-        old_udp=$(config_plan "$binary" "$config") || old_udp=
+        old_firewall=$(config_plan "$binary" "$config") || old_firewall=
         service_action start || return 1
-        [ -n "$old_udp" ] && routing_ready "$old_udp" || return 1
+        [ -n "$old_firewall" ] && routing_ready "$old_firewall" || return 1
     fi
     release_forwarding
 }
@@ -579,11 +587,14 @@ finish() {
         if [ "$feed_added" = 1 ]; then rm -f "$feed_dest" || status=1; fi
         if [ "$key_added" = 1 ]; then rm -f "$key_dest" || status=1; fi
     fi
+    if [ "$held4$held6" != 00 ]; then
+        # A guard can remain even after activation has committed.
+        keep=1
+        status=1
+        printf 'KeenProxy: forwarding guard remains active; recover the service from the LAN; recovery directory: %s\n' "$work" >&2
+    fi
     if [ -n "$transaction_barrier" ] && [ "$keep" = 0 ]; then
         rm -f "$transaction_barrier" || { keep=1; status=1; }
-    fi
-    if [ "$held4$held6" != 00 ]; then
-        echo 'KeenProxy: forwarding guard remains active; recover the service from the LAN' >&2
     fi
     if [ "$action_owned" = 1 ]; then
         rm -f "$action_lock/owner" && rmdir "$action_lock" || status=1
@@ -864,8 +875,13 @@ else
 fi
 
 validate_config() {
-    planned_udp=$(config_plan "$candidate" "$config") ||
+    planned_firewall=$(config_plan "$candidate" "$config") ||
         fail 'the requested package rejected the retained configuration'
+    if [ "$planned_firewall" = nftables ]; then
+        [ "$platform" = openwrt ] || fail 'native nftables requires OpenWrt firewall4'
+        "$candidate" -check-nft -config "$config" >/dev/null 2>&1 ||
+            fail 'candidate nftables preflight failed; run the candidate with -check-nft -config <settings path> for details'
+    fi
 }
 reserve_barrier() {
     printf '%s\n' "$work" > "$work/${1##*/}"
@@ -873,12 +889,12 @@ reserve_barrier() {
     transaction_barrier=$1
 }
 if [ "$migrate" = 1 ]; then
-    validate_config
     mkdir -p "$state"
     mkdir "$action_lock" 2>/dev/null || fail 'service action is already in progress or interrupted'
     action_owned=1
     printf '%s\n' "$work" > "$action_lock/owner"
     printf '%s\n' "$$" > "$work/installer.pid"
+    validate_config
     reserve_barrier "$migration"
     export KEENPROXY_PACKAGE_MIGRATION=1
     if [ "$platform" = openwrt ]; then
@@ -937,18 +953,19 @@ if [ "$migrate" = 1 ]; then
     restore_autostart || fail 'could not preserve service autostart'
     if [ "$restart_old" = 1 ]; then
         new_started=1
-        service_action start && routing_ready "$planned_udp" || fail 'package service did not restore routing'
+        service_action start && routing_ready "$planned_firewall" || fail 'package service did not restore routing'
     fi
 fi
 if [ "$updating" = 1 ]; then
     if [ "$was_running" = 1 ]; then
         validate_config
-        service_action check && routing_ready "$planned_udp" || fail 'package update did not restore routing'
+        service_action check && routing_ready "$planned_firewall" || fail 'package update did not restore routing'
     fi
     check_lifecycle_guard
 elif [ "$migrate" = 0 ]; then
     service_action check || fail 'new package service did not start'
 fi
+# Activation is committed even if the remaining forwarding guard cannot be removed.
 complete=1
 release_forwarding || fail 'package installed, but could not release the forwarding guard'
 printf 'KeenProxy %s (%s) installed via %s.\n' "$tag" "$package" "$kind"

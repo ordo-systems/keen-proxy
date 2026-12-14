@@ -1,4 +1,4 @@
-import type { Config, Connection, Group } from './types'
+import type { Config, Connection, FailoverInfo, Group } from './types'
 import { connectionChain } from './connectionDraft.ts'
 import { groupPriority, isUdpPortGroup } from './groups.ts'
 import { computed, isReactive, type ComputedRef } from 'vue'
@@ -231,6 +231,11 @@ export function activeChain(connections: Connection[], id: string): string[] {
     (member) => member === 'direct' || connections.some(connection => connection.id === member && !connection.disabled),
   )
   return active.length ? active : ['block']
+}
+
+// Null means the exit is unconfirmed; undefined means no status was reported.
+export function reportedFailoverExit(status?: FailoverInfo): string | null | undefined {
+  return status?.error ? null : status?.active
 }
 
 // Trust live selection only while it belongs to the current enabled chain.

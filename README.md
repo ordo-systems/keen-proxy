@@ -32,6 +32,7 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 - WireGuard, AmneziaWG 2/3 single-peer `.conf` profiles, supported sing-box connection links, raw sing-box outbounds/endpoints, and embedded TrustTunnel.
 - Connections through a configured router interface, [provider subscriptions](https://ordo-systems.github.io/keen-proxy/user-guide/#subscriptions) (including Clash/Mihomo proxy lists), and standalone VLESS profiles that connect through AmneziaWG.
 - Connection failover with recovery hysteresis and explicit direct fallback where configured.
+- Optional [source address binding for Direct traffic](https://ordo-systems.github.io/keen-proxy/user-guide/#direct-source-address) per network or device.
 - A UDP/TCP DNS frontend, public resolver presets, DoH/DoT, selectable DNS routing, and DNS-only blocklists.
 - Community domain and IP presets with preview and managed updates that preserve manual additions and exclusions.
 - YAML configuration, a shared draft/Apply workflow, import/export, and a previous-configuration backup.
@@ -44,6 +45,8 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 The compiler combines configuration and discovered LAN addresses into sing-box rule sets and a firewall plan. The daemon starts the required services before enabling interception and removes interception first during shutdown.
 
 TCP uses REDIRECT. The `tproxy` mode also enables UDP TPROXY. Client-specific policies take precedence over network policies. In split mode, explicit domain, address, and UDP port rules run in group order, followed by DNS-derived IP fallback, Native SRS, and then country and category rules. Global blocking rules, including country blocks, are evaluated before those policies.
+
+If KeenProxy creates a Direct exit with a bound source address, the shared TPROXY listener [separates UDP sessions by destination IP and port](docs/en/network-flow.md#tproxy-udp-sessions). Otherwise it keeps the existing session mapping.
 
 Readable hostnames are the primary routing signal unless [FakeIP](docs/en/routing.md#fake-ip) has already recovered the name. FakeIP is opt-in per routing group and synthesizes DNS answers only for explicitly selected hostnames. DNS-derived IP rules are used only when no hostname is available. This fallback depends on observed/resolved answers and TTLs; it cannot reliably recover hidden names from ECH or a device's independent encrypted DNS cache.
 
@@ -132,7 +135,9 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 Replace `vX.Y.Z` with a real release tag. The release must contain the binary, `install.sh`, `S99keenproxy`, and `SHA256SUMS`. If assets are still publishing, retry when they are available. Check or stop the service with `/opt/etc/init.d/S99keenproxy status` or `/opt/etc/init.d/S99keenproxy stop`.
 
-For **native OpenWrt without Entware**, install `curl` and CA certificates if they are missing, then run the bootstrap with `/bin/sh`; see the [native installation guide](docs/en/getting-started.md#native-openwrt-installation). It installs `/usr/bin/keenproxy`, enables `/etc/init.d/keenproxy` under procd, and supports panel updates on all six release architectures. On install or update, a missing `flock` is installed from the configured feeds before downloading the release. The bootstrap also checks IPv4 REDIRECT support and installs missing firewall dependencies from the firmware's feeds. It preserves an existing iptables backend and does not change firewall4 configuration or modify Entware. Firewall packages are added after candidate validation and before taking the service lock or stopping a running service. A package failure replaces nothing. Rollback and uninstall leave installed packages in place.
+For **native OpenWrt without Entware**, install `curl` and CA certificates if they are missing, then run the bootstrap with `/bin/sh`; see the [native installation guide](docs/en/getting-started.md#native-openwrt-installation). It installs `/usr/bin/keenproxy`, enables `/etc/init.d/keenproxy` under procd, and supports panel updates on all six release architectures. On install or update, a missing `flock` is installed from the configured feeds before downloading the release. With the default `iptables` backend, the bootstrap checks IPv4 REDIRECT support and installs missing compatible firewall packages before taking the service lock or stopping a running service. It preserves an existing iptables backend, does not change firewall4 configuration, and does not modify Entware. Rollback and uninstall leave installed packages in place.
+
+On firewall4-based OpenWrt, [native nftables interception](docs/en/getting-started.md#openwrt-firewall-backend) is opt-in. Keep the iptables tools for protected updates even when using the native backend.
 
 Native releases must also contain the checksummed `keenproxy.openwrt` service asset. A release predating that asset cannot be installed or selected as a native rollback target.
 
@@ -141,6 +146,8 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 ```
 
 Use `keenproxy --key -config /etc/keenproxy/config.yaml` and `keenproxy --url -config /etc/keenproxy/config.yaml` for native configuration; the standalone CLI's default configuration path remains the Entware path. Service commands are `/etc/init.d/keenproxy status`, `start`, `stop`, and `restart`. To uninstall, rerun the native command with `/bin/sh -s -- --uninstall`; settings, tokens, and updater preferences are retained. Existing managed Entware installations on OpenWrt are not automatically migrated.
+
+Native OpenWrt bootstrap uninstall requires executable `/usr/sbin/nft` to check for a leftover table, even with the `iptables` backend.
 
 If a signed feed is available for your platform and architecture, see [package setup and migration](docs/en/getting-started.md#package-feeds). Migration is an explicit choice in a manual update, never a scheduled action. Do not use the bootstrap to update or remove a package-managed installation.
 
@@ -167,7 +174,7 @@ Enabling interception changes live LAN traffic. Back up the router configuration
 ./bin/keenproxy -dry-run -config /path/to/config.yaml
 ```
 
-By default, dry run prints the firewall plan, which can include local addresses. Add `-show-sensitive` to inspect the generated engine settings and rule sets. This expanded output can contain connection secrets; do not share it.
+By default, dry run prints the firewall plan, which can include local addresses. With the [native OpenWrt nftables backend](docs/en/getting-started.md#openwrt-firewall-backend), the `# nft -f -` section shows table and rule creation only; it is not a live replacement script. Add `-show-sensitive` to inspect the generated engine settings and rule sets. This expanded output can contain connection secrets; do not share it.
 
 ## Validation
 
@@ -185,7 +192,7 @@ Run `make integration` separately for real DNS/firewall/tunnel tests in disposab
 - A successful periodic HTTP probe proves only that request. It does not certify HTTPS downloads, all destinations, or the actual DNS route.
 - DNS protection depends on the chosen route and failure policy; configuration alone does not prove the absence of DNS leaks.
 - Country data is approximate, and DNS-based routing may be ambiguous on shared/CDN addresses.
-- Rule-set file updates are reloaded asynchronously. A written file does not prove immediate packet-level application.
+- Watched rule-set files reload asynchronously; a write does not prove immediate packet-level application. With explicit Direct source bindings, client address membership updates can instead restart the routing engine.
 - WireGuard file import accepts the supported single-peer subset. Unsupported options, commands, and multiple peers are rejected.
 - AWG import accepts standalone Amnezia `vpn://` client exports, not subscription/service activation keys or server provisioning profiles. Profile DNS does not change KeenProxy DNS; application UDP needs TPROXY, and forwarded UDP/443 from participating devices is rejected except for IPv4 port forwards handled by the router.
 - Firewall recovery uses a periodic watchdog, an NDM callback on compatible Keenetic/Netcraze installations, and read-only firewall4 notifications on managed native OpenWrt. It does not guarantee zero packet loss or hardware fast-path acceleration.

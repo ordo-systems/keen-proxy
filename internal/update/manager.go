@@ -61,6 +61,7 @@ type Status struct {
 	Available                 bool        `json:"available"`
 	PackageManaged            bool        `json:"package_managed,omitempty"`
 	PackageMigrationAvailable bool        `json:"package_migration_available,omitempty"`
+	PackageTransactionPending bool        `json:"package_transaction_pending,omitempty"`
 	Current                   string      `json:"current,omitempty"`
 	Previous                  string      `json:"previous,omitempty"`
 	Latest                    string      `json:"latest,omitempty"`
@@ -102,9 +103,10 @@ func (m *Manager) installed() installState {
 
 // packageState treats any ownership marker as a write barrier, even if it is
 // unreadable or cannot be identified as one of our two package names.
-func (m *Manager) packageState() (managed bool, blocked error) {
+// It reports the transaction barrier separately from ownership and job state.
+func (m *Manager) packageState() (managed, transactionPending bool, blocked error) {
 	if m.metadata == "" {
-		return false, nil
+		return false, false, nil
 	}
 	path := filepath.Join(filepath.Dir(m.metadata), "package-owner")
 	info, err := os.Lstat(path)
@@ -122,10 +124,11 @@ func (m *Manager) packageState() (managed bool, blocked error) {
 			}
 		}
 	}
-	if m.packageTransactionPending() {
+	transactionPending = m.packageTransactionPending()
+	if transactionPending {
 		blocked = ErrBusy
 	}
-	return managed, blocked
+	return managed, transactionPending, blocked
 }
 
 // Either transaction marker can remain after an interrupted package operation.
@@ -219,9 +222,9 @@ func (m *Manager) Status() Status {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	managed, blocked := m.packageState()
+	managed, transactionPending, blocked := m.packageState()
 	current := m.installed()
-	s.PackageManaged, s.Current = managed, current.Current
+	s.PackageManaged, s.PackageTransactionPending, s.Current = managed, transactionPending, current.Current
 	if blocked != nil {
 		s.Job = m.job()
 		return s
@@ -252,7 +255,7 @@ func (m *Manager) Check(ctx context.Context, manual bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, blocked := m.packageState(); blocked != nil {
+	if _, _, blocked := m.packageState(); blocked != nil {
 		return
 	}
 	current := m.installed()
@@ -297,7 +300,7 @@ func (m *Manager) SetPreferences(p Preferences) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, blocked := m.packageState(); blocked != nil {
+	if _, _, blocked := m.packageState(); blocked != nil {
 		return blocked
 	}
 	if m.installed().Current == "" {
@@ -330,7 +333,7 @@ func (m *Manager) startChecked(target string, rollback, migrate bool) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, blocked := m.packageState(); blocked != nil {
+	if _, _, blocked := m.packageState(); blocked != nil {
 		return blocked
 	}
 	current := m.installed()
@@ -400,7 +403,7 @@ func due(p Preferences, attempted string, now time.Time) bool {
 
 // scheduled reports whether lock contention warrants another try in this minute.
 func (m *Manager) scheduled(ctx context.Context, now func() time.Time) bool {
-	if _, blocked := m.packageState(); blocked != nil {
+	if _, _, blocked := m.packageState(); blocked != nil {
 		return false
 	}
 	s, err := m.settings()
@@ -413,7 +416,7 @@ func (m *Manager) scheduled(ctx context.Context, now func() time.Time) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, blocked := m.packageState(); blocked != nil {
+	if _, _, blocked := m.packageState(); blocked != nil {
 		return false
 	}
 	s, err = m.settings()

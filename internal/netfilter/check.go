@@ -3,6 +3,8 @@ package netfilter
 import (
 	"context"
 	"errors"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 // CheckFailure identifies the first required firewall check that failed.
@@ -17,8 +19,11 @@ type CheckFailure struct {
 	Error    string `json:"error,omitempty"`
 }
 
-// Check inspects required entry jumps and fences and retains the first failure.
+// Check inspects the backend's required hooks and fences and retains the first failure.
 func (f *Firewall) Check(ctx context.Context, p Plan) *CheckFailure {
+	if p.Backend == model.FirewallBackendNFTables {
+		return f.checkNFT(ctx, p)
+	}
 	for _, j := range p.Jumps() {
 		if err := f.Run.Run(ctx, "", f.IPTables, "-w", "-t", j.Table, "-C", j.From, "-j", j.To); err != nil {
 			exitCode, reason := jumpCommandStatus(ctx, err)

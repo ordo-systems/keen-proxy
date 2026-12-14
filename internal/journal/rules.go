@@ -35,6 +35,12 @@ func list(s string) []string {
 // DescribeRule turns adapter.Rule.String() into a readable group, device,
 // or network explanation. An empty rule means no rule matched.
 func DescribeRule(cfg *model.Config, rule string) string {
+	return DescribeRuleWithClientClasses(cfg, rule, nil)
+}
+
+// DescribeRuleWithClientClasses resolves compiled source-binding classes to their
+// ordinary device policy before explaining the match.
+func DescribeRuleWithClientClasses(cfg *model.Config, rule string, classBases map[string]string) string {
 	if rule == "" {
 		return "no rule matched — direct"
 	}
@@ -49,7 +55,16 @@ func DescribeRule(cfg *model.Config, rule string) string {
 		if len(tags) == 0 {
 			continue
 		}
-		switch t := tags[0]; {
+		t := tags[0]
+		base, bound := classBases[t]
+		if bound {
+			t = base
+		}
+		switch {
+		case t == tagClientOff && bound:
+			// Bound Full Direct shares the base Direct rule with OFF,
+			// but only Full Direct can have a bound class.
+			who = "device in full Direct mode"
 		case t == tagClientOff:
 			who = "device excluded"
 		case strings.HasPrefix(t, tagClientFull):

@@ -157,14 +157,16 @@ cat > router-tools/iptables <<'EOF'
 #!/bin/sh
 set -eu
 cd /tmp/keenproxy-package-e2e
+family=${0##*/}
+barrier=barrier-$family
 case "$*" in
-    '--version') echo 'iptables v1.8.9 (nf_tables)' ;;
+    '--version') printf '%s v1.8.9 (nf_tables)\n' "$family" ;;
     '-t nat -S'|'-w -t nat -S') echo '-P PREROUTING ACCEPT' ;;
-    '-w -t filter -C FORWARD '*) test -f barrier ;;
-    '-w -t filter -I FORWARD '*) test -f running; touch barrier; echo barrier-up >> actions ;;
-    '-w -t filter -D FORWARD '*) test -f running; rm barrier; echo barrier-down >> actions ;;
+    '-w -t filter -C FORWARD '*) test -f "$barrier" ;;
+    '-w -t filter -I FORWARD '*) test -f running; touch "$barrier"; echo "barrier-up:$family" >> actions ;;
+    '-w -t filter -D FORWARD '*) test -f running; rm "$barrier"; echo "barrier-down:$family" >> actions ;;
     '-w -t filter -S FORWARD')
-        if [ -f barrier ]; then
+        if [ -f "$barrier" ]; then
             echo '-A FORWARD -m comment --comment keenproxy-release-guard -j DROP'
         fi ;;
     '-w -t nat -C PREROUTING -j KEENPROXY_DNS'|'-w -t nat -C PREROUTING -j KEENPROXY_TCP')
@@ -185,7 +187,7 @@ case "$*" in
     *) exit 2 ;;
 esac
 EOF
-sed 's/iptables v/ip6tables v/' router-tools/iptables > router-tools/ip6tables
+cp router-tools/iptables router-tools/ip6tables
 sed 's/iptables-restore v/ip6tables-restore v/' router-tools/iptables-restore > router-tools/ip6tables-restore
 bash /src/test/packages/dependencies.sh "$stock" "$arch" router-tools
 chmod +x /sbin/procd /usr/sbin/{uci,nft}
@@ -217,11 +219,23 @@ old_release() {
     : > actions
 }
 no_transaction() {
-    test ! -e barrier
+    test ! -e barrier-iptables
+    test ! -e barrier-ip6tables
     test ! -e "$share/migration-in-progress"
     test ! -e "$share/package-install-in-progress"
     test ! -e /var/lock/keenproxy-install.lock
     test ! -e /var/run/keenproxy/action.lock
+}
+migration_actions() {
+    local ipv6=0
+    if grep -qx 1 /proc/sys/net/ipv6/conf/*/forwarding 2>/dev/null; then ipv6=1; fi
+    {
+        printf '%s\n' barrier-up:iptables
+        if (( ipv6 )); then printf '%s\n' barrier-up:ip6tables; fi
+        printf '%s\n' stop:old start:package barrier-down:iptables
+        if (( ipv6 )); then printf '%s\n' barrier-down:ip6tables; fi
+    } | diff -u - actions
+    printf 'Migration guard order and cleanup verified (IPv6 forwarding=%s)\n' "$ipv6"
 }
 retained() {
     cmp old-config "$config"
@@ -265,7 +279,7 @@ migrate > apk-migration.log 2>&1
 apk info -e 'keenproxy=1.2.4-r1'
 active keenproxy full
 retained
-printf 'barrier-up\nstop:old\nstart:package\nbarrier-down\n' | cmp - actions
+migration_actions
 cmp release/keenproxy.pem /etc/apk/keys/keenproxy.pem
 grep -Fx "$url/latest/download/$index" /etc/apk/repositories.d/keenproxy.list
 echo 'OpenWrt 25.12 APK migration passed'
@@ -334,7 +348,7 @@ opkg status keenproxy | grep -E '^Status: .* installed$'
 for dependency in "${prereqs[@]}"; do opkg list-installed "$dependency" | grep -F "$dependency - "; done
 active keenproxy full
 retained
-printf 'barrier-up\nstop:old\nstart:package\nbarrier-down\n' | cmp - actions
+migration_actions
 cmp release/keenproxy.pub "/etc/opkg/keys/$(usign -F -p release/keenproxy.pub)"
 grep -Fx "src/gz keenproxy $url/latest/download" /etc/opkg/keenproxy.conf
 echo 'OpenWrt 24.10 opkg migration passed'

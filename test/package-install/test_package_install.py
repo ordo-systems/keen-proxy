@@ -56,13 +56,17 @@ case "$*" in
         printf '%s v1.8.9 (%s)\\n' "$name" "${IPTABLES_BACKEND:-nf_tables}" ;;
     '-w -t nat -S') test "${NATIVE_NAT_FAIL:-}" != 1 ;;
     *" -I FORWARD "*) touch "$KEENPROXY_PREFIX/forwarding-guard" ;;
-    *" -D FORWARD "*) rm "$KEENPROXY_PREFIX/forwarding-guard" ;;
+    *" -D FORWARD "*)
+        [ "${FAIL_GUARD_DELETE:-}" != "${0##*/}" ] || exit 35
+        rm "$KEENPROXY_PREFIX/forwarding-guard" ;;
     *" -C FORWARD "*) test -f "$KEENPROXY_PREFIX/forwarding-guard" ;;
     *" -t filter -S FORWARD"*)
         if [ -f "$KEENPROXY_PREFIX/forwarding-guard" ]; then
             echo '-A FORWARD -m comment --comment keenproxy-release-guard -j DROP'
         fi ;;
-    *" -C PREROUTING "*) test -f "$KEENPROXY_PREFIX/running" ;;
+    *" -C PREROUTING "*)
+        running=$(cat "$KEENPROXY_PREFIX/running") || exit 1
+        [ "${NO_PACKAGE_IPTABLES_JUMPS:-}" != 1 ] || [ "$running" != package ] ;;
     *" -t mangle -S"*)
         [ "${NO_MANGLE:-}" != 1 ] || exit 1
         echo '-P PREROUTING ACCEPT'
@@ -115,6 +119,35 @@ esac
         return (f'#!/bin/sh\n# {label}\nif [ "$1" = -dry-run ]; then\n'
                 f"cat <<'EOF'\n# jumps\niptables -t nat -A PREROUTING -j KEENPROXY_DNS\n"
                 f'{jump}EOF\nfi\nexit 0\n')
+
+    @staticmethod
+    def nft_binary_fixture(release):
+        return f'#!/bin/sh\nrelease={release}\n' + '''
+set -eu
+cd "$KEENPROXY_PREFIX"
+test "$#" = 3
+test "$2" = -config
+test "$3" = "$KEENPROXY_PREFIX/etc/keenproxy/config.yaml"
+test "$(cat "$3")" = 'user configuration'
+case "$1" in
+    -dry-run)
+        printf '# nft -f -\\nadd table inet keenproxy\\n'
+        exit 0 ;;
+    -check-nft|-verify-nft)
+        running=$(cat running 2>/dev/null || :)
+        guard=clear
+        if [ -f forwarding-guard ]; then guard=held; fi
+        printf '%s %s %s %s\\n' "$1" "$release" "${running:-stopped}" "$guard" >> nft-actions ;;
+    *) exit 98 ;;
+esac
+case "$1" in
+    -check-nft)
+        test "$0" != "$KEENPROXY_PREFIX/$BINARY_PATH" && [ "${REJECT_NFT_CHECK:-}" != 1 ] ;;
+    -verify-nft)
+        test "$0" = "$KEENPROXY_PREFIX/$BINARY_PATH" &&
+            test "$running" = "$release" && [ "${REJECT_NFT_VERIFY:-}" != "$release" ] ;;
+esac
+'''
 
     def old_release(self, running=True, udp=False):
         self.write(self.binary, self.binary_fixture('original binary', udp), executable=True)
@@ -186,8 +219,10 @@ cmp "$7" "$FIXTURES/Packages"
         self.publish()
         (self.fixtures / 'fixture.apk').write_text('signed fixture contents\n')
 
-    def native_bootstrap(self):
+    def native_bootstrap(self, *, nftables=False):
         self.old_release()
+        if nftables:
+            self.write(self.binary, self.nft_binary_fixture('original'), executable=True)
         controller = self.prefix / self.service
         controller.write_text(controller.read_text().replace(
             'KeenProxy Entware service', 'KeenProxy OpenWrt service'))
@@ -196,11 +231,13 @@ cmp "$7" "$FIXTURES/Packages"
         return (self.prefix / 'manager-actions').read_text().splitlines()
 
     def publish(self, version='1.2.4', package='keenproxy', rejects_config=False, udp=False,
-                *, arch=None):
+                *, arch=None, nftables=False):
         arch = arch or self.arch
         ipk = f'{package}_{version}-1_{arch}.ipk'
         binary = (b'#!/bin/sh\n[ "$1" != -dry-run ] || exit 59\nexit 0\n' if rejects_config
                   else self.binary_fixture('packaged binary', udp).encode())
+        if nftables:
+            binary = self.nft_binary_fixture('package').encode()
         (self.fixtures / 'candidate').write_bytes(binary)
         service = (Path(__file__).parent / 'service.stub').read_text().replace('original', 'package')
         if self.platform == 'openwrt':
@@ -767,6 +804,111 @@ exec /usr/bin/grep "$@"
         self.assertFalse((self.prefix / 'running').exists())
         self.assertEqual((self.prefix / 'etc/opkg/keenproxy.conf').read_text(),
                          'src/gz keenproxy https://github.com/ordo-systems/keen-proxy/releases/latest/download\n')
+
+    def test_completed_migration_keeps_recovery_evidence_on_guard_delete_failure(self):
+        self.native()
+        self.native_bootstrap()
+        old_binary = (self.prefix / self.binary).read_bytes()
+        self.publish()
+        ipv6 = any(control.read_text().strip() == '1'
+                   for control in Path('/proc/sys/net/ipv6/conf').glob('*/forwarding')
+                   if os.access(control, os.R_OK))
+        # Where IPv6 forwarding is enabled, model partial release: IPv4 removal succeeds.
+        self.manager_env['FAIL_GUARD_DELETE'] = 'ip6tables' if ipv6 else 'iptables'
+        failed = self.migrate()
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        self.assertIn('package installed, but could not release the forwarding guard', failed.stderr)
+        self.assertNotIn('rollback incomplete', failed.stderr)
+        self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+        self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.4-1\n')
+        self.assertEqual((self.prefix / self.owner).read_text(), 'keenproxy\n')
+        self.assertEqual((self.prefix / self.binary).read_bytes(), (self.fixtures / 'candidate').read_bytes())
+        self.assertEqual((self.prefix / 'etc/opkg/keenproxy.conf').read_text(),
+                         'src/gz keenproxy https://github.com/ordo-systems/keen-proxy/releases/latest/download\n')
+        self.assertEqual((self.prefix / 'etc/opkg/keys/0123456789abcdef').read_text(), 'pinned usign key\n')
+        self.assertEqual((self.prefix / 'forwarding-guard').exists(), not ipv6)
+        self.assertEqual((self.prefix / 'forwarding-guard6').exists(), ipv6)
+        self.assertFalse((self.prefix / 'var/lock/keenproxy-install.lock').exists())
+        self.assertFalse((self.prefix / 'var/run/keenproxy/action.lock').exists())
+        marker = self.prefix / self.migration
+        self.assertTrue(marker.is_file(), 'an active forwarding guard needs a pending migration marker')
+        recovery = Path(marker.read_text().strip())
+        self.assertEqual(recovery.parent, marker.parent)
+        self.assertEqual((recovery / 'previous' / self.binary).read_bytes(), old_binary)
+        self.assertEqual((recovery / 'config.backup').read_text(), 'user configuration\n')
+        self.assertIn(f'recovery directory: {recovery}', failed.stderr)
+
+    def test_native_nft_migration_checks_candidate_and_verifies_installed_binary(self):
+        self.native()
+        self.native_bootstrap()
+        self.publish(nftables=True)
+        self.manager_env['NO_PACKAGE_IPTABLES_JUMPS'] = '1'
+        self.command('sleep', 'exit 0')
+        result = self.migrate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = (self.prefix / 'nft-actions').read_text().splitlines()
+        self.assertEqual(actions[0], '-check-nft package original clear')
+        self.assertIn('-check-nft package stopped held', actions)
+        self.assertEqual(actions[-1], '-verify-nft package package held')
+        self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+        self.assertFalse((self.prefix / 'forwarding-guard').exists())
+
+    def test_native_nft_migration_failed_check_leaves_running_service_untouched(self):
+        self.native()
+        self.native_bootstrap()
+        self.publish(nftables=True)
+        self.manager_env['REJECT_NFT_CHECK'] = '1'
+        failed = self.migrate()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('nftables preflight failed', failed.stderr)
+        self.assertEqual((self.prefix / 'nft-actions').read_text(), '-check-nft package original clear\n')
+        self.assertEqual((self.prefix / 'running').read_text(), 'original\n')
+        self.assertFalse((self.prefix / 'service-actions').exists())
+        self.assertFalse((self.prefix / self.installed).exists())
+        self.assertFalse((self.prefix / self.migration).exists())
+
+    def test_native_nft_migration_verifies_restored_binary_after_candidate_failure(self):
+        self.native()
+        self.native_bootstrap(nftables=True)
+        self.publish(nftables=True)
+        self.manager_env['REJECT_NFT_VERIFY'] = 'package'
+        self.command('sleep', 'exit 0')
+        failed = self.migrate()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('package service did not restore routing', failed.stderr)
+        self.assertNotIn('rollback incomplete', failed.stderr)
+        actions = (self.prefix / 'nft-actions').read_text().splitlines()
+        self.assertIn('-verify-nft package package held', actions)
+        self.assertEqual(actions[-1], '-verify-nft original original held')
+        self.assertEqual((self.prefix / 'running').read_text(), 'original\n')
+        self.assertFalse((self.prefix / self.installed).exists())
+        self.assertFalse((self.prefix / 'forwarding-guard').exists())
+        self.assertFalse((self.prefix / self.migration).exists())
+
+    def test_native_nft_rollback_does_not_clear_guard_on_stale_iptables_jumps(self):
+        self.native()
+        self.native_bootstrap(nftables=True)
+        self.publish()
+        self.manager_env.update(FAIL_PACKAGE_INSTALL='1', REJECT_NFT_VERIFY='original')
+        self.command('sleep', 'exit 0')
+        failed = self.migrate()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('rollback incomplete', failed.stderr)
+        self.assertEqual((self.prefix / 'running').read_text(), 'original\n')
+        self.assertIn('-verify-nft original original held', (self.prefix / 'nft-actions').read_text())
+        self.assertFalse((self.prefix / self.installed).exists())
+        self.assertTrue((self.prefix / 'forwarding-guard').exists())
+        self.assertTrue((self.prefix / self.migration).is_file())
+
+    def test_native_nft_plan_is_rejected_on_entware_before_stopping(self):
+        self.old_release()
+        self.publish(nftables=True)
+        failed = self.migrate()
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('native nftables requires OpenWrt firewall4', failed.stderr)
+        self.assertEqual((self.prefix / 'running').read_text(), 'original\n')
+        self.assertFalse((self.prefix / 'nft-actions').exists())
+        self.assertFalse((self.prefix / 'service-actions').exists())
 
     def test_candidate_config_rejection_leaves_bootstrap_untouched(self):
         self.old_release()

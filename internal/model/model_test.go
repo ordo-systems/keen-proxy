@@ -53,6 +53,52 @@ func TestParseValid(t *testing.T) {
 	}
 }
 
+func TestTCPRedirectRangeConflictsWithOrdinaryListeners(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*Config)
+		want string
+	}{
+		{"DNS range start", func(c *Config) { c.DNS.Listen = "127.0.0.1:30100" }, "dns.listen"},
+		{"API range end", func(c *Config) { c.API.Listen = "0.0.0.0:30131" }, "api.listen"},
+		{"dual-stack API", func(c *Config) { c.API.Listen = "[::]:30130" }, "api.listen"},
+		{"IPv6-only API", func(c *Config) { c.API.Listen = "[::1]:30130" }, ""},
+		{"adjacent listeners", func(c *Config) {
+			c.DNS.Listen = "127.0.0.1:30099"
+			c.API.Listen = "127.0.0.1:30132"
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{}
+			cfg.Defaults()
+			cfg.Intercept.TCPPort = 30100
+			tc.edit(cfg)
+			err := cfg.Validate()
+			if tc.want == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("want conflict reported for %s, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestTCPRedirectRangeDoesNotOverlapEncryptedDNSGuard(t *testing.T) {
+	cfg := &Config{}
+	cfg.Defaults()
+	cfg.Intercept.TCPPort = 822 // inclusive end is 853
+	cfg.DNS.BlockEncrypted = true
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "intercept.tcp_port") {
+		t.Fatalf("want conflict reported for TCP redirect range and the encrypted DNS guard, got %v", err)
+	}
+	cfg.DNS.BlockEncrypted = false
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("range should be allowed with the encrypted DNS guard disabled: %v", err)
+	}
+}
+
 func TestFailoverProbeURLPort(t *testing.T) {
 	for _, tt := range []struct {
 		addr string

@@ -58,6 +58,7 @@ type Config struct {
 	LAN           LAN            `yaml:"lan" json:"lan"`
 	DNS           DNS            `yaml:"dns" json:"dns"`
 	Intercept     Intercept      `yaml:"intercept" json:"intercept"`
+	Firewall      Firewall       `yaml:"firewall,omitempty" json:"firewall,omitzero"`
 	OpenWrtScope  *OpenWrtScope  `yaml:"openwrt_scope,omitempty" json:"openwrt_scope,omitempty"`
 	GeoIP         GeoIP          `yaml:"geoip" json:"geoip"`
 	Failover      Failover       `yaml:"failover" json:"failover"`
@@ -505,6 +506,9 @@ type Network struct {
 	CIDR   string `yaml:"cidr" json:"cidr"`
 	Mode   Mode   `yaml:"mode" json:"mode"`
 	Target string `yaml:"target,omitempty" json:"target,omitempty"` // connection for full mode and inherited client targets
+	// Empty and "system" both use the system source for the respective family.
+	DirectSourceIPv4 string `yaml:"direct_source_ipv4,omitempty" json:"direct_source_ipv4,omitempty"`
+	DirectSourceIPv6 string `yaml:"direct_source_ipv6,omitempty" json:"direct_source_ipv6,omitempty"`
 }
 
 // Client identifies a device by MAC and optionally overrides its network policy.
@@ -514,6 +518,9 @@ type Client struct {
 	IP     string `yaml:"ip,omitempty" json:"ip,omitempty"` // static IPv4 address; otherwise resolved from ARP/DHCP
 	Mode   Mode   `yaml:"mode,omitempty" json:"mode,omitempty"`
 	Target string `yaml:"target,omitempty" json:"target,omitempty"`
+	// Empty inherits the network's setting; "system" explicitly clears it.
+	DirectSourceIPv4 string `yaml:"direct_source_ipv4,omitempty" json:"direct_source_ipv4,omitempty"`
+	DirectSourceIPv6 string `yaml:"direct_source_ipv6,omitempty" json:"direct_source_ipv6,omitempty"`
 }
 
 // Defaults fills unset fields and normalizes country codes before validation.
@@ -659,6 +666,15 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	c.LAN.validate(add)
 	c.boundMultiLANRules(add)
 	c.validateOpenWrtScope(add)
+	switch backend := c.Firewall.EffectiveBackend(); backend {
+	case FirewallBackendIPTables:
+	case FirewallBackendNFTables:
+		if c.OpenWrtScope != nil {
+			add("openwrt_scope: cannot be combined with firewall.backend nftables")
+		}
+	default:
+		add("firewall.backend: unknown backend %q", backend)
+	}
 	if mib := c.System.MemoryLimitMiB; mib != nil && (*mib < 1 || *mib > maxMemoryLimitMiB) {
 		add("system.memory_limit_mib: must be a positive integer no greater than %d", maxMemoryLimitMiB)
 	}
@@ -668,23 +684,35 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	default:
 		add("intercept.mode: unknown mode %q", c.Intercept.Mode)
 	}
+	if c.DNS.BlockEncrypted && c.Intercept.usesTCPRedirectPort(853) {
+		add("intercept.tcp_port: choose a TCP redirect range that excludes port 853 while dns.block_encrypted is enabled")
+	}
 	if c.Intercept.RouteTable < 1 || c.Intercept.RouteTable > 252 {
 		// Keenetic BusyBox ip accepts table IDs up to 255; 253–255 are reserved.
 		add("intercept.route_table: %d outside range 1–252", c.Intercept.RouteTable)
 	}
 	fakeIP := len(c.fakeIPNames(add)) != 0
+	if fakeIP && c.Firewall.Backend == FirewallBackendNFTables {
+		add("fake_ip: cannot be combined with firewall.backend nftables")
+	}
 	if fakeIP && (c.Intercept.Mode != InterceptTProxy || len(c.LAN.AdditionalInterfaces) != 0 || c.OpenWrtScope != nil) {
 		add("fake_ip: requires TPROXY and a single ordinary LAN ingress")
 	}
 	if listen, err := netip.ParseAddrPort(c.DNS.Listen); err != nil {
 		add("dns.listen: %v", err)
+	} else if c.Firewall.Backend == FirewallBackendNFTables && listen.Port() == 0 {
+		add("dns.listen: firewall.backend nftables requires a fixed nonzero port")
 	} else if fakeIP && listen.Addr() != netip.IPv4Unspecified() {
 		add("fake_ip: requires the IPv4 wildcard DNS listen address (0.0.0.0)")
 	} else if len(c.LAN.AdditionalInterfaces) != 0 && listen.Addr() != netip.IPv4Unspecified() {
 		add("dns.listen: multiple LAN interfaces require the IPv4 wildcard address (0.0.0.0)")
+	} else if c.Intercept.conflictsWithTCPRedirect(listen) {
+		add("dns.listen: port %d is reserved for TCP interception", listen.Port())
 	}
-	if _, err := netip.ParseAddrPort(c.API.Listen); err != nil {
+	if listen, err := netip.ParseAddrPort(c.API.Listen); err != nil {
 		add("api.listen: %v", err)
+	} else if c.Intercept.conflictsWithTCPRedirect(listen) {
+		add("api.listen: port %d is reserved for TCP interception", listen.Port())
 	}
 	for i, s := range c.API.NoTokenFrom {
 		if _, err := netip.ParsePrefix(strings.TrimSpace(s)); err != nil {
@@ -855,6 +883,7 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	}
 	for i, n := range c.Networks {
 		where := fmt.Sprintf("networks[%d] %q", i, n.Name)
+		validateDirectSources(fmt.Sprintf("networks[%d]", i), n.DirectSourceIPv4, n.DirectSourceIPv6, add)
 		if cidr, err := netip.ParsePrefix(n.CIDR); err != nil || !cidr.Addr().Is4() {
 			add("networks[%d].cidr: expected an IPv4 CIDR", i)
 		}
@@ -865,8 +894,10 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 		}
 	}
 	macs := map[string]bool{}
+	pinnedIPs := map[netip.Addr]int{}
 	for i, cl := range c.Clients {
 		where := fmt.Sprintf("clients[%d] %q", i, cl.Name)
+		validateDirectSources(fmt.Sprintf("clients[%d]", i), cl.DirectSourceIPv4, cl.DirectSourceIPv6, add)
 		mac, err := net.ParseMAC(cl.MAC)
 		if err != nil {
 			add("%s: mac: %v", where, err)
@@ -878,6 +909,10 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 		if cl.IP != "" {
 			if ip, err := netip.ParseAddr(cl.IP); err != nil || !ip.Is4() {
 				add("clients[%d].ip: expected an IPv4 address", i)
+			} else if first, ok := pinnedIPs[ip]; !ok {
+				pinnedIPs[ip] = i
+			} else if c.pinnedDirectSourcesConflict(ip, c.Clients[first], cl) {
+				add("clients[%d].ip: shares a pinned IPv4 with clients[%d] but has a different effective Direct source", i, first)
 			}
 		}
 		validateMode(where, cl.Mode, true, add)

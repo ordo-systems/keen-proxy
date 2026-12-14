@@ -52,8 +52,44 @@ if [[ "$release_packages" == true ]]; then
     assets+=("${package_assets[@]}")
 fi
 
-list_assets() {
-    gh api --paginate --slurp "$endpoint/assets?per_page=100" | jq -c 'add'
+list_release_metadata() {
+    gh api --paginate --slurp "$1?per_page=100" |
+        jq -ce 'if type == "array" and all(.[]; type == "array") then add
+            else error("invalid release metadata pages") end'
+}
+
+# Older drafts may go public without changing Latest. Only replacements for
+# Latest must preserve the feed served at its stable download URLs.
+select_make_latest() {
+    local stable newest current entries has_feed
+    stable=$(list_release_metadata "repos/$GH_REPO/releases" |
+        jq -ce '
+            if all(.[]; type == "object" and (.draft | type == "boolean") and
+                (.prerelease | type == "boolean") and (.tag_name | type == "string")) then
+                map(select(.draft == false and .prerelease == false) | .tag_name)
+            else error("invalid published release metadata") end') ||
+        fail 'cannot inspect published releases'
+    newest=$(jq -r '.[] | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' <<< "$stable" |
+        { cat; printf '%s\n' "$RELEASE_TAG"; } | LC_ALL=C sort -V | tail -n 1) ||
+        fail 'cannot determine the newest stable release'
+    if [[ "$newest" != "$RELEASE_TAG" ]]; then
+        echo false
+        return
+    fi
+    # An empty stable list proves this is the first stable release. Otherwise
+    # an error looking up GitHub Latest is not evidence that there is no feed.
+    if [[ "$release_packages" == false && "$stable" != '[]' ]]; then
+        current=$(gh api "repos/$GH_REPO/releases/latest" | jq -er .id) ||
+            fail 'cannot inspect GitHub Latest release'
+        [[ "$current" =~ ^[0-9]+$ ]] || fail 'cannot inspect GitHub Latest release ID'
+        entries=$(list_release_metadata "repos/$GH_REPO/releases/$current/assets") ||
+            fail 'cannot inspect GitHub Latest assets'
+        has_feed=$(jq -r 'any(.[]; .name | test("^(Packages\\.(gz|sig|rsa)|packages-.+\\.adb)$"))' <<< "$entries") ||
+            fail 'cannot inspect GitHub Latest assets'
+        [[ "$has_feed" == false ]] ||
+            fail 'GitHub Latest has package feed assets; this release requires a complete signed package payload'
+    fi
+    echo true
 }
 
 asset_entry() {
@@ -95,7 +131,7 @@ if [[ "$mode" == --restore-package-assets ]]; then
     # The current opt-in cannot change an already published release's layout.
     [[ "$RELEASE_RECOVERY" == true && "$release_packages" == false ]]
     check_identity
-    remote=$(list_assets)
+    remote=$(list_release_metadata "$endpoint/assets")
     manifest=$(mktemp)
     trap 'rm -f "$manifest"' EXIT
     download_asset SHA256SUMS "$manifest"
@@ -135,7 +171,12 @@ assets+=(SHA256SUMS)
 if [[ "$mode" == --preflight ]]; then exit 0; fi
 
 check_identity
-remote=$(list_assets)
+if [[ "$RELEASE_RECOVERY" == false && "$release_packages" == false ]]; then
+    # Reject a skipped package build before uploading a base-only manifest,
+    # so a retry can still publish the signed payload to this draft.
+    select_make_latest >/dev/null
+fi
+remote=$(list_release_metadata "$endpoint/assets")
 if [[ "$RELEASE_RECOVERY" == false ]]; then
     jq -e --arg allowed "$(printf '%s\n' "${assets[@]}")" '
         ($allowed | split("\n")) as $expected |
@@ -169,7 +210,7 @@ for name in "${missing[@]}"; do
         --data-binary "@$name" "https://uploads.github.com/$endpoint/assets?name=$name" >/dev/null
 done
 
-remote=$(list_assets)
+remote=$(list_release_metadata "$endpoint/assets")
 for name in "${assets[@]}"; do
     entry=$(asset_entry "$name")
     [[ -n "$entry" ]] || fail "$name is missing after upload"
@@ -187,13 +228,7 @@ if [[ "$RELEASE_RECOVERY" == false ]]; then
 fi
 check_identity
 if [[ "$RELEASE_RECOVERY" == false ]]; then
-    # Resuming an older draft must not displace a newer public stable release.
-    newest=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-        jq -r '.[][] | select((.draft or .prerelease) | not) |
-            .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$"))' |
-        { cat; printf '%s\n' "$RELEASE_TAG"; } | LC_ALL=C sort -V | tail -n 1)
-    latest=false
-    if [[ "$newest" == "$RELEASE_TAG" ]]; then latest=true; fi
+    latest=$(select_make_latest)
     gh api --method PATCH "$endpoint" -F draft=false -f "make_latest=$latest" \
         --jq '.html_url'
 fi

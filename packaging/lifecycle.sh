@@ -182,16 +182,28 @@ runtime_tools() {
         fail 'iptables NAT or iptables-restore test failed; check the current backend and the firmware firewall modules'
 }
 
-candidate_udp() {
+candidate_plan() {
     # Do not log or persist the dry-run output: older binaries can print secrets.
     { "$1" -dry-run -config "$config" 2>/dev/null && printf '\n# KeenProxy validation complete\n'; } |
-        awk '
+        awk -v allow_unknown="${2:-}" '
+            $0 == "# nft -f -" { nft = 1 }
+            nft { next }
             $0 == "# jumps" { jumps = 1; next }
             jumps && /^iptables[[:space:]].*[[:space:]]-j[[:space:]]+KEENPROXY_UDP[[:space:]]*$/ { udp = 1 }
             END {
-                if (!jumps || $0 != "# KeenProxy validation complete") exit 1
-                print udp + 0
+                if ($0 != "# KeenProxy validation complete") exit 1
+                if (nft) print "nftables"
+                else if (udp) print "iptables-tproxy"
+                else if (jumps) print "iptables"
+                else if (allow_unknown) print "unknown"
+                else exit 1
             }'
+}
+
+check_candidate_nft() {
+    [ "$2" != nftables ] || {
+        [ "$platform" = openwrt ] && "$1" -check-nft -config "$config" >/dev/null 2>&1
+    }
 }
 
 guard_rule() {
@@ -269,9 +281,11 @@ routing_ready() {
         if regular "$state/startup-state"; then
             case "$(cat "$state/startup-state")" in 'management-only '*) return 1 ;; esac
         fi
-        if "$firewall/iptables" -w -t nat -C PREROUTING -j KEENPROXY_DNS >/dev/null 2>&1 &&
+        if [ "$1" = nftables ]; then
+            "$binary" -verify-nft -config "$config" >/dev/null 2>&1 && return 0
+        elif "$firewall/iptables" -w -t nat -C PREROUTING -j KEENPROXY_DNS >/dev/null 2>&1 &&
             "$firewall/iptables" -w -t nat -C PREROUTING -j KEENPROXY_TCP >/dev/null 2>&1; then
-            if [ "$1" = 0 ] ||
+            if [ "$1" = iptables ] ||
                 "$firewall/iptables" -w -t mangle -C PREROUTING -j KEENPROXY_UDP >/dev/null 2>&1; then
                 return 0
             fi
@@ -308,25 +322,40 @@ ipk_preinst() {
 ipk_postinst() {
     [ "$runtime" = 1 ] || return 0
     runtime_tools
+    retained_config=0
+    if present "$config"; then retained_config=1; fi
     ensure_config || fail 'could not create the starter configuration'
     if present "$upgrade"; then
         regular "$upgrade" || fail "unsafe upgrade state: $upgrade"
         read -r action held4 held6 extra < "$upgrade" || fail 'could not read upgrade state'
         case "$action:$held4:$held6:$extra" in
             start:1:[01]:)
-                if ! planned_udp=$(candidate_udp "$binary"); then
+                if ! plan=$(candidate_plan "$binary"); then
                     guard_warning
                     fail 'could not verify the installed firewall plan; retry opkg configure from the LAN'
                 fi
+                if ! check_candidate_nft "$binary" "$plan"; then
+                    guard_warning
+                    fail 'native nftables preflight failed; retry opkg configure from the LAN'
+                fi
                 if ! service_action start; then guard_warning; fail 'could not restart the service; retry opkg configure from the LAN'; fi
-                if ! routing_ready "$planned_udp"; then guard_warning; fail 'interception did not recover; retry opkg configure from the LAN'; fi
+                if ! routing_ready "$plan"; then guard_warning; fail 'interception did not recover; retry opkg configure from the LAN'; fi
                 if ! release_forwarding; then guard_warning; fail 'could not release the forwarding guard'; fi ;;
             stopped:0:0:) ;;
             *) fail 'invalid upgrade state' ;;
         esac
         rm -f "$upgrade"
     else
+        plan=
+        if [ "$platform" = openwrt ] && [ "$retained_config" = 1 ]; then
+            plan=$(candidate_plan "$binary" allow_unknown) || fail 'could not verify the installed firewall plan'
+            check_candidate_nft "$binary" "$plan" || fail 'native nftables preflight failed'
+        fi
         service_action start || fail 'could not start the service'
+        if [ "$plan" = nftables ] && ! routing_ready "$plan"; then
+            service_action stop || fail 'native nftables interception is not active and the new service could not be stopped'
+            fail 'native nftables interception is not active; retry opkg configure from the LAN'
+        fi
         service_action enable || fail 'could not enable the service'
     fi
 }
@@ -375,7 +404,7 @@ activation_cleanup() {
             done
         fi
         if [ "$stopped" = 1 ]; then
-            old_udp=$(candidate_udp "$binary") || old_udp=
+            old_plan=$(candidate_plan "$binary") || old_plan=
             service_action start || recovered=0
         fi
     fi
@@ -386,7 +415,7 @@ activation_cleanup() {
     rmdir "$transaction"
     if [ "$held4$held6" != 00 ]; then
         if [ "$result" = 0 ] ||
-            { [ "$recovered" = 1 ] && [ "$stopped" = 1 ] && [ -n "$old_udp" ] && routing_ready "$old_udp"; }; then
+            { [ "$recovered" = 1 ] && [ "$stopped" = 1 ] && [ -n "$old_plan" ] && routing_ready "$old_plan"; }; then
             if ! release_forwarding; then
                 guard_warning
                 printf '%s\n' 'KeenProxy package: could not release the forwarding guard' >&2
@@ -406,19 +435,25 @@ activation_cleanup() {
 
 apk_activate() {
     guard_install
-    prior=0 start=1
+    prior=0 start=1 new_plan=
     stage=$prefix/usr/share/keenproxy-package/$package
+    candidate=$stage/usr/bin/keenproxy
     if owned; then
         apk_active || fail 'refusing to replace modified live files'
         prior=1 start=0
     fi
     if [ "$runtime" = 1 ]; then
         runtime_tools
+        retained_config=0
+        if present "$config"; then retained_config=1; fi
         ensure_config || fail 'could not create the starter configuration'
         if [ "$prior" = 1 ] && service_action running; then
             start=1
-            new_udp=$(candidate_udp "$stage/usr/bin/keenproxy") || fail 'could not verify the staged firewall plan before stopping the service'
+            new_plan=$(candidate_plan "$candidate") || fail 'could not verify the staged firewall plan before stopping the service'
+        elif [ "$prior" = 0 ] && [ "$retained_config" = 1 ]; then
+            new_plan=$(candidate_plan "$candidate" allow_unknown) || fail 'could not verify the staged firewall plan'
         fi
+        check_candidate_nft "$candidate" "$new_plan" || fail 'native nftables preflight failed'
     fi
     mkdir -p "$share" || fail 'could not create the package state directory'
     transaction=$(mktemp -d "$share/.activate.XXXXXXXX") || fail 'could not stage the activation'
@@ -435,7 +470,8 @@ apk_activate() {
         stopped=1
         service_action stop || fail 'could not stop the old service'
         # A concurrent Apply may have saved a different plan before shutdown.
-        new_udp=$(candidate_udp "$stage/usr/bin/keenproxy") || fail 'could not verify the staged firewall plan after stopping the service'
+        new_plan=$(candidate_plan "$candidate") || fail 'could not verify the staged firewall plan after stopping the service'
+        check_candidate_nft "$candidate" "$new_plan" || fail 'native nftables preflight failed after stopping the service'
     fi
     swapping=1
     for path in $files; do mv -f "$path.$id.new" "$path"; done
@@ -443,7 +479,9 @@ apk_activate() {
         if [ "$start" = 1 ]; then
             new_started=1
             service_action start || fail 'could not start the new service'
-            if [ "$stopped" = 1 ]; then routing_ready "$new_udp" || fail 'new service did not restore interception'; fi
+            if [ "$stopped" = 1 ] || [ "$new_plan" = nftables ]; then
+                routing_ready "$new_plan" || fail 'new service did not restore interception'
+            fi
         fi
         if [ "$prior" = 0 ]; then
             enable_attempted=1

@@ -15,7 +15,7 @@ import { Users, Plus, Trash2, RefreshCw, ChevronDown, ChevronRight, Network as N
 import {
   store, selectableConnections, selectableSubscriptions, targetLabel, isEditorOnlyClient, markConfiguredClient, markEditorOnlyClient,
 } from '../store'
-import type { Client, Device, Mode, NdmsPolicyStatus, RouterInterface } from '../types'
+import type { Client, Device, DirectSourceAddress, Mode, NdmsPolicyStatus, RouterInterface } from '../types'
 import { deviceDisplayName, deviceMatches } from '../deviceNames'
 import { deviceIndex, deviceOnline, observedDevices } from '../deviceIndex'
 import { normalizeMAC } from '../mac.ts'
@@ -23,6 +23,7 @@ import { api } from '../api'
 import { discoveredLANs, discoveredLANState, inNet, isLANClientIP, isLANNetworkCIDR, setDiscoveredLANMode } from '../lanDiscovery'
 import { routerInterfaceName } from '../routerInterface'
 import { ndmsRoutingProfiles } from '../ndmsPolicy'
+import { hasDirectSource, type DirectSourceKey } from '../directSources'
 import {
   canResetClientOverride, clientOverridesPolicy, clientRoutingView, clientTargetOverride, networkParticipationMode, networkRoutingMode,
   networkRoutingPolicy, participationPolicy, policyNetwork, resetClientOverride, routingPolicy,
@@ -30,6 +31,7 @@ import {
 } from '../clientRouting'
 import VPNNetworkHints from '../components/VPNNetworkHints.vue'
 import NdmsPolicyPanel from '../components/NdmsPolicyPanel.vue'
+import DirectSourceFields from '../components/DirectSourceFields.vue'
 
 const dialog = useDialog()
 const message = useMessage()
@@ -47,6 +49,38 @@ const tunnelIDs = computed(() => new Set([
   ...(cfg.value.subscriptions ?? []).map(s => s.id),
 ]))
 const manualLANEdits = reactive(new Set<string>())
+const openSources = ref<string>()
+const sourceAddresses = ref<DirectSourceAddress[]>()
+const sourcesLoading = ref(false)
+const sourcesFailed = ref(false)
+
+async function loadDirectSources() {
+  if (sourcesLoading.value) return
+  sourcesLoading.value = true
+  sourcesFailed.value = false
+  try {
+    sourceAddresses.value = await api.directSources()
+  } catch {
+    sourceAddresses.value = undefined
+    sourcesFailed.value = true
+  } finally {
+    sourcesLoading.value = false
+  }
+}
+
+function toggleDirectSources(key: string) {
+  openSources.value = openSources.value === key ? undefined : key
+  if (openSources.value && !sourceAddresses.value) void loadDirectSources()
+}
+
+function sourcePanelID(key: string) {
+  return `direct-source-${key}`
+}
+
+function setNetworkSource(network: Network, key: DirectSourceKey, value: string) {
+  if (value) network[key] = value
+  else delete network[key]
+}
 
 function knownTarget(target?: string): string | undefined {
   return target && target !== 'block' && (target === 'direct' || tunnelIDs.value.has(target)) ? target : undefined
@@ -106,10 +140,12 @@ watch(() => store.state.saved, (next, previous) => {
   // Logout clears the snapshot; it must not start new authenticated reads.
   if (!next || next === previous) return
   void loadNdmsAndDevices()
+  if (openSources.value) void loadDirectSources()
 })
 
 function refresh() {
   void loadInventory()
+  if (openSources.value) void loadDirectSources()
   return loadNdmsAndDevices()
 }
 
@@ -147,6 +183,7 @@ function setDetectedMode(entry: (typeof detected.value)[number], mode?: Mode) {
 }
 
 const clientKeys = new WeakMap<Client, string>()
+const discoveredClientKeys = new Map<string, string>()
 let nextClientKey = 0
 function clientKey(client: Client) {
   const raw = toRaw(client)
@@ -154,6 +191,16 @@ function clientKey(client: Client) {
   if (found) return found
   const key = `c:${nextClientKey++}`
   clientKeys.set(raw, key)
+  return key
+}
+
+// A discovered row owns a key until it becomes a draft client. The next
+// discovery of that MAC then gets a different key from the edited client.
+function discoveredClientKey(mac: string) {
+  const found = discoveredClientKeys.get(mac)
+  if (found) return found
+  const key = `d:${nextClientKey++}`
+  discoveredClientKeys.set(mac, key)
   return key
 }
 
@@ -200,7 +247,7 @@ const rows = computed<Row[]>(() => {
   }
   for (const d of observed.value) {
     const mac = normalizeMAC(d.mac)
-    if (!seen.has(mac)) out.push({ key: 'd:' + mac, device: d, ip: d.ip, mac })
+    if (!seen.has(mac)) out.push({ key: discoveredClientKey(mac), device: d, ip: d.ip, mac })
   }
   return out
 })
@@ -338,7 +385,10 @@ function clientRoute(r: PolicyRow) {
 }
 
 function resetClientRouting(r: PolicyRow) {
-  resetClientOverride(cfg.value.clients!, r.client, r.client ? isEditorOnlyClient(r.client) : false)
+  const clients = cfg.value.clients!
+  const editorOnly = !!r.client && isEditorOnlyClient(r.client)
+  resetClientOverride(clients, r.client, editorOnly)
+  if (editorOnly && r.client && !clients.includes(r.client)) discoveredClientKeys.set(r.mac, r.key)
 }
 
 // With NDMS synchronization configured, removing an override may hand the
@@ -351,9 +401,29 @@ function resetRoutingLabel() {
 function ensureClient(r: Row): Client {
   if (r.client) return r.client
   const c: Client = { name: '', mac: r.mac }
+  // Keep the row and its open editor stable on the first discovered-device edit.
+  clientKeys.set(c, r.key)
+  discoveredClientKeys.delete(r.mac)
   markEditorOnlyClient(c)
   cfg.value.clients!.push(c)
   return c
+}
+
+function setClientSource(r: PolicyRow, key: DirectSourceKey, value: string) {
+  if (value) {
+    ensureClient(r)[key] = value
+  } else if (r.client) {
+    delete r.client[key]
+    // Returning a new, source-only row to inherit must not leave a draft change.
+    if (isEditorOnlyClient(r.client) && !clientOverridesPolicy(r.client) && !hasDirectSource(r.client)) {
+      const clients = cfg.value.clients!
+      const index = clients.indexOf(r.client)
+      if (index >= 0) {
+        discoveredClientKeys.set(r.mac, r.key)
+        clients.splice(index, 1)
+      }
+    }
+  }
 }
 
 function setClientName(r: Row, name: string) {
@@ -481,6 +551,18 @@ function modeText(m: string) {
               <small v-if="sec.invalidCIDR" :id="`${sec.key}-cidr-error`" class="source-error">{{ t('clients.invalidNetworkCIDR') }}</small>
             </div>
             <span class="group-count muted">{{ t('clients.inheritanceCount', { n: sec.inherited, total: sec.total }) }}</span>
+            <button
+              type="button"
+              class="source-trigger"
+              :aria-label="t('directSources.openFor', { name: sec.net.name || sec.net.cidr })"
+              :aria-expanded="openSources === sec.key"
+              :aria-controls="openSources === sec.key ? sourcePanelID(sec.key) : undefined"
+              @click="toggleDirectSources(sec.key)"
+            >
+              <ChevronDown :size="14" aria-hidden="true" />
+              {{ t('directSources.title') }}
+              <span v-if="hasDirectSource(sec.net)" class="source-set" aria-hidden="true" />
+            </button>
             <span class="spacer" />
             <label v-if="sec.detected || canEditManually" class="net-field">
               <small class="muted">{{ t('clients.routingMode') }}</small>
@@ -541,6 +623,20 @@ function modeText(m: string) {
           </template>
         </div>
 
+        <div v-if="sec.net && openSources === sec.key" class="network-sources">
+          <DirectSourceFields
+            :id="sourcePanelID(sec.key)"
+            scope="network"
+            :settings="sec.net"
+            :addresses="sourceAddresses"
+            :loading="sourcesLoading"
+            :failed="sourcesFailed"
+            :off="!networkOn(sec)"
+            @change="(key, value) => setNetworkSource(sec.net!, key, value)"
+            @refresh="loadDirectSources"
+          />
+        </div>
+
         <div v-if="sec.detected && (sec.detected.blocked || manuallyEditing(sec))" class="trow empty muted">
           <template v-if="sec.detected.blocked">{{ t(`clients.discoveryBlocked.${sec.detected.blocked}`) }}</template>
           {{ t('clients.manualPolicyOnly') }}
@@ -589,6 +685,18 @@ function modeText(m: string) {
                   :aria-label="t('clients.resetRoutingFor', { name: rowName(r) })"
                   @click="resetClientRouting(r)"
                 >{{ resetRoutingLabel() }}</NButton>
+                <button
+                  type="button"
+                  class="source-trigger"
+                  :aria-label="t('directSources.openFor', { name: rowName(r) })"
+                  :aria-expanded="openSources === r.key"
+                  :aria-controls="openSources === r.key ? sourcePanelID(r.key) : undefined"
+                  @click="toggleDirectSources(r.key)"
+                >
+                  <ChevronDown :size="14" aria-hidden="true" />
+                  {{ t('directSources.title') }}
+                  <span v-if="hasDirectSource(r.client)" class="source-set" aria-hidden="true" />
+                </button>
               </span>
             </span>
             <span class="row-field">
@@ -647,6 +755,21 @@ function modeText(m: string) {
                 <template #icon><Trash2 :size="14" /></template>
               </NButton>
             </span>
+            <DirectSourceFields
+              v-if="openSources === r.key && !closed[sec.key]"
+              :id="sourcePanelID(r.key)"
+              class="client-sources"
+              scope="client"
+              :settings="r.client"
+              :network="r.network"
+              :addresses="sourceAddresses"
+              :loading="sourcesLoading"
+              :failed="sourcesFailed"
+              :off="r.effective.mode === 'off'"
+              :unresolved="!r.ip || (!r.client?.ip && (r.bindingUnresolved || r.device?.address_conflict))"
+              @change="(key, value) => setClientSource(r, key, value)"
+              @refresh="loadDirectSources"
+            />
           </div>
           <div v-if="!sec.rows.length" class="trow empty muted">
             {{ t('clients.noDevices') }}
@@ -663,6 +786,37 @@ function modeText(m: string) {
 .device-identity small { overflow-wrap:anywhere; }
 .conflict-note { color: var(--warn); }
 .source-error { color: var(--bad); }
+.source-trigger {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 5px;
+  min-height: 32px;
+  max-width: 100%;
+  padding: 3px 6px;
+  color: var(--muted);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  text-align: start;
+}
+.source-trigger svg { flex: none; }
+.source-trigger:hover, .source-trigger[aria-expanded='true'] {
+  color: var(--text);
+  border-color: var(--line);
+}
+.source-trigger[aria-expanded='true'] svg { transform: rotate(180deg); }
+.source-trigger:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.source-set { width: 5px; height: 5px; flex: none; border-radius: 50%; background: var(--accent); }
+.network-sources {
+  padding: 8px 14px 14px;
+  border-bottom: 1px solid var(--line);
+  background: color-mix(in srgb, var(--muted) 4%, var(--card));
+}
+.client-sources { grid-column: 1 / -1; }
 .title-icon {
   color: #60a5fa;
 }
@@ -892,6 +1046,7 @@ function modeText(m: string) {
     flex: 1 1 120px;
   }
   .reset-routing,
+  .source-trigger,
   .route-select,
   .toggle {
     min-height: 44px;

@@ -58,6 +58,8 @@ export interface Subscription {
   mode: SubscriptionMode
   // Member connection ID used in manual mode.
   selected?: string
+  // Additional allowed members, in failover order after the selected primary.
+  manual_backups?: string[]
   // Manual selection was lost; no member is selected until the operator picks one.
   selection_required?: boolean
   auto_update: boolean
@@ -153,8 +155,20 @@ export interface LocalPreset {
   disabled_entries?: string[]
 }
 
+// Optional outbound bindings. An empty value inherits for clients and uses
+// the system source for networks; "system" always selects the system source.
+export interface DirectSourceSettings {
+  direct_source_ipv4?: string
+  direct_source_ipv6?: string
+}
+
+export interface DirectSourceAddress {
+  address: string
+  interface: string
+}
+
 // Subnet-level default routing policy for matching devices.
-export interface Network {
+export interface Network extends DirectSourceSettings {
   name: string
   cidr: string
   mode: Mode
@@ -162,7 +176,7 @@ export interface Network {
 }
 
 // MAC-based routing override, optionally tied to a configured IP.
-export interface Client {
+export interface Client extends DirectSourceSettings {
   name: string
   mac: string
   ip?: string
@@ -207,6 +221,7 @@ export const maxMemoryLimitMiB = 8_796_093_022_207
 export interface Config {
  schema_version?: number
  filters?: {sources: FilterSource[]; exceptions:string[]}
+ firewall?: { backend?: 'iptables' | 'nftables' }
   api: {
     listen: string
     token_file: string
@@ -268,6 +283,7 @@ export interface UpdateStatus {
   available: boolean
   package_managed?: boolean
   package_migration_available?: boolean
+  package_transaction_pending?: boolean
   demo?: boolean
   current?: string
   previous?: string
@@ -301,6 +317,13 @@ export interface ConnHealth {
   probe_checked?: string
 }
 
+// A rollback error makes the reported exit unconfirmed.
+export interface FailoverInfo {
+  active: string
+  chain: string[]
+  error?: string
+}
+
 export interface Status {
   build?: BuildIdentity
   started: string
@@ -318,8 +341,8 @@ export interface Status {
   // Primary database build and type; active counts databases answering lookups.
   geoip: { loaded: boolean; built?: string; type?: string; error?: string; active?: number; categories?: number; attributions?: GeoAttribution[] | null }
   conn_countries: Record<string, string> | null
-  // Maps a connection ID to its applied chain and currently active exit.
-  failover?: Record<string, { active: string; chain: string[] }> | null
+  // Maps a connection ID to its applied chain and reported exit.
+  failover?: Record<string, FailoverInfo> | null
   // Latest HTTP probe through each connection; does not verify HTTPS or DNS.
   health?: Record<string, ConnHealth> | null
   // Feed state and runtime selection per subscription ID.

@@ -21,6 +21,7 @@ table inet fw4 {
 	}
 	chain srcnat {
 		type nat hook postrouting priority srcnat; policy accept;
+		oifname "dnat-wan" ip saddr 192.168.77.12 ip daddr 198.51.100.2 meta l4proto { tcp, udp } th dport 5203 snat ip to 198.51.100.5
 		ip saddr 192.168.77.0/24 ip daddr 192.168.77.20 ct status dnat snat ip to 192.168.77.1
 	}
 }

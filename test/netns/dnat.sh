@@ -42,7 +42,7 @@ import sys
 selector = selectors.DefaultSelector()
 for addr in sys.argv[1:]:
     for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
-        for port in (443, 5201):
+        for port in (443, 5201, 5203):
             sock = socket.socket(socket.AF_INET, kind)
             sock.bind((addr, port))
             if kind == socket.SOCK_STREAM:
@@ -98,9 +98,15 @@ PY
 # probe from a second address without a listener on that port.
 ip -n dnat-wan addr add 198.51.100.3/24 dev eth0
 ip -n dnat-client addr add 192.168.77.12/24 dev eth0
+# The router SNATs only port 5203 to a secondary WAN address. A proxied
+# connection would use the primary address, while a missed SNAT leaves the LAN IP.
+ip addr add 198.51.100.5/24 dev dnat-wan
 assert_native_bypass() {
 	probe dnat-client tcp 198.51.100.2 5201 192.168.77.12:0 '192.168.77.12'
 	probe dnat-client udp 198.51.100.2 5201 192.168.77.12:0 'nat 192.168.77.12'
+	probe dnat-client tcp 198.51.100.2 5203 192.168.77.12:0 '198.51.100.5'
+	probe dnat-client udp 198.51.100.2 5203 192.168.77.12:0 'nat 198.51.100.5'
+	echo "ok   $backend/${mode:-tproxy}: native bypass preserves outbound TCP and UDP SNAT"
 	probe dnat-client udp 198.51.100.2 443 192.168.77.12:0 'no reply'
 	probe dnat-client tcp 198.51.100.4 5201 192.168.77.12:0 '198.51.100.1'
 	if [ "${mode:-tproxy}" = tproxy ]; then
@@ -114,6 +120,9 @@ fi
 
 ipt=/usr/sbin/iptables-$backend
 restore=/usr/sbin/iptables-$backend-restore
+for proto in tcp udp; do
+	"$ipt" -t nat -A POSTROUTING -o dnat-wan -s 192.168.77.12 -d 198.51.100.2 -p "$proto" --dport 5203 -j SNAT --to-source 198.51.100.5
+done
 for port in 443 5201; do
 	for proto in tcp udp; do
 		"$ipt" -t nat -A PREROUTING -d 198.51.100.1 -p "$proto" --dport "$port" -j DNAT --to-destination 192.168.77.20

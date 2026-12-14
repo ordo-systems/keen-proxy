@@ -17,12 +17,12 @@ const visible = {
   subscriptions: ['name', 'mode', 'disabled', 'selected', 'send_hwid', 'auto_update', 'refresh_interval', 'selection_required'],
   groups: ['name', 'target', 'priority', 'disabled', 'fake_ip', 'except', 'entries', 'countries', 'categories',
     'udp_ports', 'disabled_entries', 'disabled_countries', 'disabled_categories', 'native_rule_sets', 'ndms_profiles'],
-  networks: ['name', 'cidr', 'mode', 'target', 'direct_source_ipv4', 'direct_source_ipv6'],
+  networks: ['name', 'cidr', 'position', 'mode', 'target', 'direct_source_ipv4', 'direct_source_ipv6'],
   clients: ['name', 'mac', 'ip', 'mode', 'target', 'direct_source_ipv4', 'direct_source_ipv6'],
   local_presets: ['name', 'entries', 'disabled_entries'],
   native_rule_sets: ['name'],
   sources: ['name', 'enabled', 'auto_update'],
-  databases: ['name', 'enabled', 'kind'],
+  databases: ['name', 'position', 'enabled', 'kind'],
   ndms_profiles: ['all_groups'],
   api: ['listen', 'no_token_from'],
   lan: ['interface', 'wan', 'additional_interfaces'],
@@ -38,10 +38,10 @@ const visible = {
 } satisfies Record<keyof Messages['review']['sections'], (keyof Messages['review']['fields'])[]>
 type Section = keyof typeof visible
 
-// A label can also come from an imported file. Never echo a pasted URI or
-// structured profile in place of a name, route reference or list entry.
+// Imported tags can contain whole assignments. Reject their syntax regardless
+// of the key name, including in route references and short list entries.
 function label(value: unknown): string {
-  if (typeof value !== 'string' || /:\/\/|[{}\n\r@]|-----BEGIN|PrivateKey\s*=/i.test(value)) return '…'
+  if (typeof value !== 'string' || /:\/\/|[=<>{}\n\r@]|-----BEGIN|:\s|(?:key|token|password|secret)["']?\s*:/i.test(value)) return '…'
   return value
 }
 
@@ -57,6 +57,11 @@ function display(config: Config, field: string, value: unknown): string {
     if (target) return label(target.name)
   }
   return label(value)
+}
+
+// GeoIP sources and overlapping networks are evaluated in configuration order.
+function positioned(items: object[] | null) {
+  return (items ?? []).map((item, index) => ({ ...item, position: index + 1 }))
 }
 
 // Match the positions shown in GroupPriority, not the interleaved file order.
@@ -130,10 +135,10 @@ export function draftReview(saved: Config | null, draft: Config | null, original
     compare(key, saved[key] ?? [], draft[key] ?? [], 'id')
   }
   compare('groups', ranked(saved.groups), ranked(draft.groups, originalName), 'identity')
-  compare('networks', saved.networks ?? [], draft.networks ?? [], 'cidr')
+  compare('networks', positioned(saved.networks), positioned(draft.networks), 'cidr')
   compare('clients', saved.clients ?? [], draft.clients ?? [], 'mac')
   compare('sources', saved.filters?.sources ?? [], draft.filters?.sources ?? [], 'id')
-  compare('databases', saved.geoip.databases ?? [], draft.geoip.databases ?? [], 'id')
+  compare('databases', positioned(saved.geoip.databases), positioned(draft.geoip.databases), 'id')
   function settings(config: Config) {
     const { revision, connections, subscriptions, local_presets, native_rule_sets, ndms_profiles,
       groups, networks, clients, filters, geoip, api, lan, intercept, dns, firewall, openwrt_scope, system, failover, ...other } = config

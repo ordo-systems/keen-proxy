@@ -23,6 +23,7 @@ const ru = {
       firewall: 'Межсетевой экран', openwrt_scope: 'Область OpenWrt', system: 'Система', failover: 'Резервирование', geoip: 'GeoIP', other: 'Другие настройки',
     },
     fields: {
+      position: 'Приоритет',
       name: 'Название', type: 'Тип', disabled: 'Отключено', detour: 'Через', fallback: 'Резерв', subscription: 'Подписка',
       mode: 'Режим', selected: 'Выбранный сервер', send_hwid: 'Отправлять HWID', auto_update: 'Автообновление', refresh_interval: 'Интервал обновления (с)',
       selection_required: 'Требуется выбор', target: 'Маршрут', priority: 'Приоритет в категории', fake_ip: 'FakeIP', except: 'Инверсия условия',

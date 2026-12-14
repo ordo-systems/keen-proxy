@@ -338,6 +338,16 @@ export const store = {
     if (revision !== undefined) c.revision = revision
     // Preset previews continue the same draft; imported backups replace it.
     if (!preserveUndo) renamedAppliedScopeGroup.value = undefined
+    else {
+      // Staging a preset clones existing groups in place and may append one.
+      // Transfer only known renames, never the identity of a new group.
+      const { renamed } = originalNames.value
+      state.config?.groups?.forEach((group, index) => {
+        const original = renamed.get(toRaw(group))
+        const next = c.groups?.[index]
+        if (original !== undefined && next?.name === group.name) renamed.set(toRaw(next), original)
+      })
+    }
     const undo = preserveUndo && !c.openwrt_scope ? removedOpenWrtScope.value : undefined
     const next = normalize(c)
     if (undo) {

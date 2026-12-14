@@ -24,6 +24,7 @@ const en: Messages = {
       firewall: 'Firewall', openwrt_scope: 'OpenWrt scope', system: 'System', failover: 'Failover', geoip: 'GeoIP', other: 'Other settings',
     },
     fields: {
+      position: 'Priority',
       name: 'Name', type: 'Type', disabled: 'Disabled', detour: 'Via', fallback: 'Fallback', subscription: 'Subscription',
       mode: 'Mode', selected: 'Selected server', send_hwid: 'Send HWID', auto_update: 'Auto-update', refresh_interval: 'Refresh interval (s)',
       selection_required: 'Selection required', target: 'Route', priority: 'Priority in tier', fake_ip: 'FakeIP', except: 'Invert match',

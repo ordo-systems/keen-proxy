@@ -4,7 +4,9 @@ import { beforeEach, test } from 'node:test'
 import 'naive-ui'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
+import { importConnections, suggestedConnectionName } from '../src/connectionDraft.ts'
 import { createDemo } from '../src/demo/model.ts'
+import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts'
 import { moveGroup, udpPortsFromText } from '../src/groups.ts'
 import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
 import type { Client, Config, Device, Session, Status } from '../src/types.ts'
@@ -105,6 +107,78 @@ test('review compares the saved snapshot by identity without discovery, revision
   assert.equal(store.review.value.find(s => s.section === 'clients')?.added, 2)
   store.discard()
   assert.deepEqual(store.review.value, [])
+})
+
+test('review reports GeoIP and overlapping network order without changing the PUT', async (t) => {
+  const c = config()
+  c.revision = 'baseline'
+  c.geoip.databases = ['a', 'b'].map(id => ({ id, enabled: true }))
+  c.networks = [
+    { name: 'Wide', cidr: '192.0.2.0/24', mode: 'off' },
+    { name: 'Narrow', cidr: '192.0.2.0/25', mode: 'split' },
+  ]
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const reordered = JSON.parse(store.state.saved) as Config
+  reordered.networks!.reverse()
+  reordered.geoip.databases.reverse()
+  store.setDraft(reordered)
+  const expected = JSON.stringify(reordered)
+  for (const section of ['networks', 'databases']) {
+    const summary = store.review.value.find(s => s.section === section)
+    assert.equal(summary?.changed, 2)
+    assert.match(summary!.rows[0]!.details.join(), /1 → 2/)
+    assert.match(summary!.rows[1]!.details.join(), /2 → 1/)
+  }
+  const sent: Sent[] = []
+  t.mock.method(api, 'status', async () => status('2026-11-30T21:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(init.method, 'PUT')
+    record(sent, url, init)
+    return new Response(init.body as string)
+  })
+  await store.apply()
+  assert.deepEqual(sent.map(s => s.body), [expected])
+  assert.deepEqual(store.review.value, [])
+})
+
+test('a bundled preset preview preserves the original identity of a renamed group', () => {
+  store.setDraft(scopedConfig())
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  store.renameGroup(draft.groups![0]!, 'Office')
+  const snapshot = snapshotBundledPreset(draft, 'new')
+  const updated = JSON.parse(snapshot.contents) as Config
+  updated.groups!.push({ name: 'New', target: 'direct', entries: [],
+    preset: { id: 'new', version: '1', base: [], auto_update: false } })
+  const result = { config: updated, diff: { added: [], removed: [] } }
+  const next = stageBundledPreset({ snapshot, result }, draft, false)!
+  store.setDraft(next, { preserveUndo: true })
+  const groups = store.review.value.find(s => s.section === 'groups')!
+  assert.deepEqual([groups.added, groups.changed, groups.removed], [1, 1, 0])
+  assert.match(JSON.stringify(groups), /Work → Office/)
+  store.renameGroup(store.state.config!.groups![0]!, 'Work')
+  assert.equal(store.review.value.find(s => s.section === 'groups')?.changed, 0)
+})
+
+test('review conceals secret assignments in imported names, route labels and short lists', () => {
+  const c = scopedConfig()
+  const profiles = importConnections(JSON.stringify({ type: 'socks', tag: 'PresharedKey = SYNTHETIC' }), 'profile.json')
+  const name = suggestedConnectionName(profiles, null)
+  assert.equal(name, 'PresharedKey = SYNTHETIC')
+  c.connections!.push({ ...profiles[0]!, id: 'removed', name })
+  c.groups![0]!.target = 'removed'
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  draft.connections![0]!.name = 'password: SYNTHETIC-edit'
+  draft.connections![1] = { ...profiles[0]!, id: 'added', name: 'token=SYNTHETIC-add' }
+  draft.groups![0]!.target = 'added'
+  draft.groups![0]!.entries = ['safe.example', 'pre_shared_key = SYNTHETIC-list']
+  const rendered = JSON.stringify(store.review.value)
+  assert.match(rendered, /safe\.example/)
+  assert.doesNotMatch(rendered, /SYNTHETIC/)
 })
 
 test('review never includes private values, even on insertion and deletion', () => {

@@ -27,7 +27,7 @@ The URL follows `api.listen`; wildcard listeners use an address from the primary
 
 ## Review pending changes
 
-Choose **Review changes** next to **Apply**, including at the bottom of **Settings**. Expand a section to see what was added, changed or removed across all screens. The arrow points from the saved value to the draft. Rule priorities are positions within each tier. Long lists show counts, and protected values such as keys, subscription URLs and raw profiles stay hidden.
+Choose **Review changes** next to **Apply**, including at the bottom of **Settings**. Expand a section to see what was added, changed or removed across all screens. The arrow points from the saved value to the draft. Rule priorities are positions within each tier. Networks and GeoIP databases show their positions in the corresponding list. Long lists show counts, and protected values such as keys, subscription URLs and raw profiles stay hidden.
 
 The review uses the browser's last saved snapshot and makes no router request. Closing it leaves the draft intact. **Apply** still works without a review and may require a token. If the router configuration has changed, reviewing does not resolve the conflict. **Discard** returns to the last saved snapshot.
 

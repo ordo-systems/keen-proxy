@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"runtime"
 	"strings"
@@ -79,6 +80,7 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Result: "error", Target: "config", Details: "retired-password https://private-url.example"})
 	d.journals[journal.System].Add(journal.Entry{Source: "sing-box", Level: "WARN", Message: "connect failed: private-host.example: i/o timeout", Count: 4})
 	d.journals[journal.System].Add(journal.Entry{Source: "keenproxy", Level: "WARN", Message: `journal persistence paused for "/private/journal.jsonl": no space left on device`})
+	d.journals[journal.System].AddConnectionError(netip.MustParseAddr("192.0.2.10"), "connection: open connection to 203.0.113.22:22 using outbound/direct[direct]: certificate error")
 	read := func() map[string]string {
 		t.Helper()
 		w := do(t, s.Handler(), "GET", bundlePath, "", s.Token, lan)
@@ -122,7 +124,7 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 		}
 		for name, data := range files {
 			for _, secret := range []string{s.Token, "private", "retired-password", "192.168.7.42", "192.168.37.53", "aa:bb:cc:dd:ee:ff",
-				"203.0.113.9", "vless://", "example.net", source4, source6} {
+				"203.0.113.9", "vless://", "example.net", source4, source6, "192.0.2.10", "certificate error"} {
 				if strings.Contains(data, secret) {
 					t.Errorf("%s contains raw value %q", name, secret)
 				}

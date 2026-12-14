@@ -351,9 +351,9 @@ In [issue #39](https://github.com/ordo-systems/keen-proxy/issues/39), the target
 | `README.txt` | Archive format and a summary of the privacy rules |
 | `config.json` | A sanitized summary of applied settings, including routing, connections, and DNS policies |
 | `status.json` | Runtime state at export time, including build identity, interception, connection health, and active fallbacks |
-| `journals/routes.jsonl`, `journals/audit.jsonl`, `journals/system.jsonl` | All readable records still retained by KeenProxy, with one event per line |
+| `journals/routes.jsonl`, `journals/audit.jsonl`, `journals/system.jsonl` | All readable records still retained by KeenProxy except panel-only client diagnostics, with one event per line |
 
-The ZIP includes records still in memory and on disk, regardless of the filters, grouping, or time range selected in **Logs**. Older records may have rotated out. Draft changes are outside the archive.
+The ZIP draws from both memory and disk, regardless of the filters, grouping, or time range selected in **Logs**. Older records may have rotated out. Draft changes are outside the archive.
 
 When `iptables-restore` fails during Apply, look for **Configuration apply failed** in `journals/audit.jsonl`. `firewall_apply.restore` describes the failed attempt; `rollback_restore` describes a separate restore failure during rollback, if any. The ZIP records the exit code, whether `-w` was used, and, when reported, the input line number and known table, operation, chain, and jump target. A `commit` failure identifies a table, not a particular rule. For automatic recovery, `firewall.restore` describes a failed `iptables-restore`, while `firewall.insert` identifies a failed jump insertion and its exit code. The earlier probe is recorded separately in `firewall.before`. Raw errors remain in the local journal; the ZIP does not include rule arguments or raw stderr.
 

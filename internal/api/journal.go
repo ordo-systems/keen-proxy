@@ -64,12 +64,15 @@ func (s *Server) journalPage(w http.ResponseWriter, r *http.Request) {
 			q.Filters[f] = x
 		}
 	}
+	if k == journal.System {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	writeJSON(w, http.StatusOK, j.Find(q, journal.Fields[k]))
 }
 
 // journalStream delivers new journal entries as server-sent events.
 func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
-	_, j, ok := s.journalOf(w, r)
+	k, j, ok := s.journalOf(w, r)
 	if !ok {
 		return
 	}
@@ -102,6 +105,9 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
+	if k == journal.System {
+		w.Header().Set("Cache-Control", "no-cache, no-store")
+	}
 	w.Header().Set("X-Accel-Buffering", "no")
 	ch, cancel := j.Subscribe()
 	defer cancel()

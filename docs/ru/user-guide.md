@@ -225,7 +225,7 @@ subscriptions:
     refresh_interval: 600
 ```
 
-В [`examples/subscriptions.yaml`](https://github.com/ordo-systems/keen-proxy/blob/v0.13.0/examples/subscriptions.yaml) есть пример ручного режима с сохранёнными серверами. URL виден в карточке подписки и может содержать токен. Для скриншотов используйте вымышленные ссылки, а полные резервные копии храните в закрытом месте.
+В [`examples/subscriptions.yaml`](https://github.com/ordo-systems/keen-proxy/blob/main/examples/subscriptions.yaml) есть пример ручного режима с основным и резервным серверами. URL виден в карточке подписки и может содержать токен. Для скриншотов используйте вымышленные ссылки, а полные резервные копии храните в закрытом месте.
 
 ![Тестовая подписка: автоматический режим, время обновления и два сервера](../assets/screenshots/ru-subscriptions.png)
 

@@ -794,9 +794,11 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) {
 		keep[sc.ID] = true
 		cur := d.active[sc.ID]
 		if sc.Mode == model.SubscriptionManual {
-			// An unrelated Apply must not bypass recovery hysteresis.
-			f := d.cfg.Failover
-			cur = pickSubscription(sc, cur, d.health, time.Now(), time.Duration(f.DownAfter)*time.Second, time.Duration(f.UpAfter)*time.Second)
+			// Restore an allowed backup without evaluating probes from a
+			// potentially different target. The next probe cycle owns switching.
+			if index(sc.ManualOrder, cur) < 0 {
+				cur = sc.DefaultMember()
+			}
 		} else if index(sc.Members, cur) < 0 {
 			cur = sc.Members[0]
 		}

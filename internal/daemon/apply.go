@@ -213,7 +213,23 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
 	}
 	routing, _ := d.runtimeNDMSCandidateLocked(cfg)
+	// Candidate selectors may switch and prune members before the firewall
+	// commits. Keep the previous selection and probe history for rollback.
+	active, healthBefore := d.active, d.health
+	if prev != nil && (len(prev.Subscriptions) > 0 || len(cfg.Subscriptions) > 0) {
+		d.active = maps.Clone(active)
+		d.health = maps.Clone(healthBefore)
+		for _, sub := range cfg.Subscriptions {
+			if len(sub.ManualBackups) == 0 {
+				continue
+			}
+			if old := prev.SubscriptionByID(sub.ID); old == nil || old.Selected != sub.Selected {
+				delete(d.active, sub.ID)
+			}
+		}
+	}
 	if err := d.applyProtectedLocked(ctx, cfg, topology, routing, true); err != nil {
+		d.active, d.health = active, healthBefore
 		// Rollback must compile from the previous snapshot, not from draft ingress
 		// or a second ARP scan.
 		d.neighbors = neighbors
@@ -490,17 +506,6 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.resetDomainGeneration()
 		if prev != nil && (d.startupBlocked != nil || d.rollbackPending != nil || d.geo.countryErr != nil || d.geo.categoryErr != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
 			d.reloadGeoLocked(cfg)
-		}
-		// A new manual primary takes precedence even if the previous active
-		// server is now an allowed backup. Preserve hysteresis on other edits.
-		if prev != nil {
-			for _, sc := range out.Subscriptions {
-				if len(sc.ManualOrder) > 0 {
-					if old := prev.SubscriptionByID(sc.ID); old == nil || old.Selected != sc.Selected {
-						delete(d.active, sc.ID)
-					}
-				}
-			}
 		}
 		d.cfg = cfg
 		d.coreRestarted = false

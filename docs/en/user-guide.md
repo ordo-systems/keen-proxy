@@ -225,7 +225,7 @@ subscriptions:
     refresh_interval: 600
 ```
 
-See [`examples/subscriptions.yaml`](https://github.com/ordo-systems/keen-proxy/blob/v0.13.0/examples/subscriptions.yaml) for a manual-mode example with saved members. The subscription URL is visible on the card and may contain a provider token. Use synthetic URLs in screenshots and keep full backups private.
+See [`examples/subscriptions.yaml`](https://github.com/ordo-systems/keen-proxy/blob/main/examples/subscriptions.yaml) for a manual-mode example with a primary and a backup. The subscription URL is visible on the card and may contain a provider token. Use synthetic URLs in screenshots and keep full backups private.
 
 ![Saved demo subscription showing automatic mode, refresh status, and two servers](../assets/screenshots/en-subscriptions.png)
 

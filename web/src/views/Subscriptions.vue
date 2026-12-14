@@ -24,7 +24,7 @@ const busy = ref<Record<string, boolean>>({})
 const showForm = ref(false)
 const isNew = ref(false)
 let editRevision: string | undefined
-const form = ref({ id: '', name: '', url: '', send_hwid: false, mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, auto_update: true, minutes: 10 })
+const form = ref({ id: '', name: '', url: '', send_hwid: false, mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, backups: undefined as string[] | undefined, auto_update: true, minutes: 10 })
 const preview = ref<SubscriptionPreview | null>(null)
 const previewBusy = ref(false)
 const previewError = ref('')
@@ -42,7 +42,7 @@ function validURL(raw: string): boolean {
 }
 function openAdd() {
   isNew.value = true
-  form.value = { id: newId(), name: '', url: '', send_hwid: false, mode: 'auto', selected: undefined, auto_update: true, minutes: 10 }
+  form.value = { id: newId(), name: '', url: '', send_hwid: false, mode: 'auto', selected: undefined, backups: undefined, auto_update: true, minutes: 10 }
   preview.value = null
   previewError.value = ''
   showForm.value = true
@@ -50,7 +50,7 @@ function openAdd() {
 function openEdit(s: Subscription) {
   isNew.value = false
   editRevision = cfg.value.revision
-  form.value = { id: s.id, name: s.name, url: s.url, send_hwid: s.send_hwid ?? false, mode: s.mode, selected: s.selected, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
+  form.value = { id: s.id, name: s.name, url: s.url, send_hwid: s.send_hwid ?? false, mode: s.mode, selected: s.selected, backups: s.manual_backups, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
   preview.value = null
   previewError.value = ''
   showForm.value = true
@@ -59,6 +59,7 @@ function openEdit(s: Subscription) {
 // enabled server, switching to auto clears the selection, so Apply is never
 // rejected for a mode change alone.
 function setFormMode(mode: SubscriptionMode) {
+  if (mode === form.value.mode) return
   form.value.mode = mode
   const s = subs.value.find((x) => x.id === form.value.id)
   const list = s ? members(s) : []
@@ -68,6 +69,7 @@ function setFormMode(mode: SubscriptionMode) {
     }
   } else {
     form.value.selected = undefined
+    form.value.backups = undefined
   }
 }
 function setSendHWID(checked: boolean) {
@@ -114,8 +116,7 @@ function saveForm() {
     name, url: f.url.trim(), mode: f.mode,
     send_hwid: f.send_hwid || undefined,
     selected: f.mode === 'manual' ? f.selected : undefined,
-    manual_backups: f.mode === 'manual' && existing?.url === f.url.trim()
-      ? withoutMember(existing, f.selected) : undefined,
+    manual_backups: f.mode === 'manual' && f.selected && existing?.url === f.url.trim() ? f.backups : undefined,
     selection_required: f.mode === 'manual' && !f.selected && existing
       ? (existing.selection_required || members(existing).length > 0 || undefined)
       : undefined,
@@ -329,13 +330,13 @@ function userinfoText(s: Subscription): string {
         <NRadioButton value="auto">{{ t('subs.auto') }}</NRadioButton>
         <NRadioButton value="manual">{{ t('subs.manual') }}</NRadioButton>
       </NRadioGroup>
-      <NTag v-if="manualBlocked(s)" size="small" type="warning">{{ t('subs.manualBlocked') }}</NTag>
       <NCheckbox :checked="s.auto_update" @update:checked="(v: boolean) => (s.auto_update = v)">{{ t('subs.autoUpdate') }}</NCheckbox>
       <span v-if="info(s) && checkedText(info(s)!.last_check)" class="muted">{{ t('subs.lastCheck', { time: checkedText(info(s)!.last_check) }) }}</span>
       <span v-if="info(s)?.next_check && clockText(info(s)!.next_check)" class="muted">{{ t('subs.nextCheck', { time: clockText(info(s)!.next_check) }) }}</span>
       <span v-if="userinfoText(s)" class="muted">{{ userinfoText(s) }}</span>
     </div>
 
+    <NAlert v-if="manualBlocked(s)" type="warning">{{ t('subs.manualBlocked') }}</NAlert>
     <NAlert v-if="info(s)?.error" type="error" style="margin-top: 8px">{{ info(s)!.error }}</NAlert>
     <NAlert v-if="info(s)?.pending" type="warning" style="margin-top: 8px">
       <div class="pending">

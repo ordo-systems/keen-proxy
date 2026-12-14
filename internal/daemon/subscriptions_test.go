@@ -414,6 +414,66 @@ func applySubscriptionOutbounds(t *testing.T, d *Daemon) bool {
 	return restarted
 }
 
+func TestManualBackupApply(t *testing.T) {
+	for _, scenario := range []string{"new probe target", "rollback"} {
+		t.Run(scenario, func(t *testing.T) {
+			rollback := scenario == "rollback"
+			runner := &failedRestoreSequence{}
+			d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), runner)
+			t.Cleanup(d.shutdown)
+			cfg := quietConfig(t)
+			cfg.Subscriptions = stageConfig().Subscriptions
+			cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB, "trojan://pw@c.example:443#C"))
+			m := cfg.SubscriptionMembers("feed")
+			s := &cfg.Subscriptions[0]
+			s.Mode, s.Selected = model.SubscriptionManual, m[0]
+			if rollback {
+				s.ManualBackups = []string{m[1]}
+			}
+			if err := d.Apply(t.Context(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			for i, id := range m {
+				d.health[id] = &health{}
+				d.health[id].record(i != 0, time.Millisecond, "", now.Add(-time.Hour))
+			}
+			d.switchSubscriptionsLocked(now)
+			check := func(want string) {
+				t.Helper()
+				got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed")
+				if got != want || d.Status(t.Context()).Subscriptions["feed"].Active != want {
+					t.Fatalf("selector %q, status %q, want %q", got, d.active["feed"], want)
+				}
+			}
+			draft := d.Config()
+			if rollback {
+				check(m[1])
+				d.health[m[0]].record(true, time.Millisecond, "", now)
+				draft.Subscriptions[0].Selected = m[2]
+				fail := errors.New("fixture restore failure")
+				runner.errs = []error{fail}
+				if err := d.Apply(t.Context(), draft); !errors.Is(err, fail) {
+					t.Fatalf("want firewall failure, got %v", err)
+				}
+				check(m[1])
+				if err := d.Apply(t.Context(), draft); err != nil {
+					t.Fatal(err)
+				}
+				check(m[2])
+				return
+			}
+			check(m[0])
+			draft.Failover.URL = "https://new.example/probe"
+			draft.Subscriptions[0].ManualBackups = []string{m[1]}
+			if err := d.Apply(t.Context(), draft); err != nil {
+				t.Fatal(err)
+			}
+			check(m[0])
+		})
+	}
+}
+
 func TestManualBackupOrder(t *testing.T) {
 	d := New(Options{RuleSetDir: t.TempDir()})
 	defer d.eng.Close()

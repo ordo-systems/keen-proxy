@@ -113,6 +113,14 @@ type System struct {
 	MemoryLimitMiB *MemoryLimitMiB `yaml:"memory_limit_mib,omitempty" json:"memory_limit_mib,omitempty"`
 }
 
+// EffectiveLogLevel returns the file threshold, defaulting an omitted level to info.
+func (s System) EffectiveLogLevel() string {
+	if s.LogLevel == "" {
+		return "info"
+	}
+	return s.LogLevel
+}
+
 // MemoryLimitBytes converts an optional MiB recommendation to a process byte limit.
 // A nil config or recommendation returns baseline. ok is false when the value must not be applied.
 func MemoryLimitBytes(cfg *Config, baseline int64) (int64, bool) {

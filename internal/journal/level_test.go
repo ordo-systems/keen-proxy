@@ -95,6 +95,27 @@ func TestLogLevelFiles(t *testing.T) {
 	}
 }
 
+func TestLogLevelEquivalentSwitchKeepsDeduplication(t *testing.T) {
+	for _, tc := range []struct {
+		name, from, to string
+	}{
+		{"explicit default", "", "info"},
+		{"implicit default", "info", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			j := New(Options{Dedup: true})
+			set := Set{System: j}
+			set.SetLogLevel(tc.from)
+			e := Entry{Level: "INFO", Message: "repeated", Time: time.Now()}
+			first := j.Add(e)
+			set.SetLogLevel(tc.to)
+			if repeat := j.Add(e); repeat.ID != first.ID || repeat.Count != 2 {
+				t.Fatalf("equivalent level split a repeated entry: first ID %d, repeat ID %d count %d", first.ID, repeat.ID, repeat.Count)
+			}
+		})
+	}
+}
+
 func TestLogLevelSwitchDoesNotReplaySilentRepeats(t *testing.T) {
 	dir := t.TempDir()
 	set := NewSet(dir)

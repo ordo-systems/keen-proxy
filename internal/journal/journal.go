@@ -20,6 +20,8 @@ import (
 	"time"
 	"unicode"
 	"unsafe"
+
+	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
 // Kind selects the route, audit, or system journal.
@@ -152,7 +154,7 @@ type Journal struct {
 	system     *Journal // Memory-only sink for persistence warnings.
 
 	mu        sync.Mutex
-	logLevel  string  // Minimum severity for JSONL files; empty means info.
+	logLevel  string  // Effective minimum severity for JSONL files.
 	dedupFrom uint64  // Do not fold a new event into one from a previous file policy.
 	ring      []Entry // Ascending ID order.
 	ringBytes int64   // Retained byte total across ring entries.
@@ -176,7 +178,13 @@ func New(opt Options) *Journal {
 	if opt.MaxBytes <= 0 {
 		opt.MaxBytes = 1 << 20
 	}
-	j := &Journal{opt: opt, generation: rand.Text(), next: 1, subs: map[*subscriber]struct{}{}}
+	j := &Journal{
+		opt:        opt,
+		generation: rand.Text(),
+		logLevel:   model.System{}.EffectiveLogLevel(),
+		next:       1,
+		subs:       map[*subscriber]struct{}{},
+	}
 	if opt.File != "" {
 		backupErr, activeErr := j.scanHistory(true)
 		j.rescan = backupErr != nil || activeErr != nil
@@ -828,6 +836,7 @@ type Set map[Kind]*Journal
 
 // SetLogLevel changes future writes without clearing live or on-disk history.
 func (s Set) SetLogLevel(level string) {
+	level = model.System{LogLevel: level}.EffectiveLogLevel()
 	for _, j := range s {
 		j.mu.Lock()
 		if j.logLevel != level {

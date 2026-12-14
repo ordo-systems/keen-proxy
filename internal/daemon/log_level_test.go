@@ -16,18 +16,46 @@ import (
 )
 
 // NewJournalTestDaemon exposes the synthetic runtime to the external HTTP test.
-func NewJournalTestDaemon(t *testing.T, dir string) *Daemon {
+func NewJournalTestDaemon(t *testing.T, dir, level string) *Daemon {
 	t.Helper()
 	holdMemoryLimit(t)
 	cfg := quietConfig(t)
 	cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
-	cfg.System.LogLevel = "info"
+	cfg.System.LogLevel = level
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{})
 	useFileJournals(t, d, dir)
 	if blocked, err := d.startLocked(t.Context(), d.applyLocked); err != nil || blocked != nil {
 		t.Fatalf("startup: %v, blocked=%v", err, blocked != nil)
 	}
 	return d
+}
+
+func TestJournalLevelTokenlessApply(t *testing.T) {
+	for _, tc := range []struct {
+		name, from, to string
+		wantErr        error
+	}{
+		{"explicit default", "", "info", nil},
+		{"implicit default", "info", "", nil},
+		{"raise threshold", "", "error", ErrPanelAccess},
+		{"restore default threshold", "error", "", ErrPanelAccess},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewJournalTestDaemon(t, t.TempDir(), tc.from)
+			next := d.Config()
+			next.System.LogLevel = tc.to
+			if err := d.Apply(RestrictPanelAccess(t.Context()), next); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("tokenless Apply = %v, want %v", err, tc.wantErr)
+			}
+			want := tc.to
+			if tc.wantErr != nil {
+				want = tc.from
+			}
+			if got := d.Config().System.LogLevel; got != want {
+				t.Errorf("applied level = %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 func TestJournalLevelRollbackAndDeferredSave(t *testing.T) {
@@ -123,8 +151,8 @@ func TestJournalLevelStartupAndApply(t *testing.T) {
 	}
 	next := d.Config().Clone()
 	next.System.LogLevel = "verbose"
-	if err := d.Apply(t.Context(), next); err == nil {
-		t.Fatal("invalid log level accepted")
+	if err := d.Apply(t.Context(), next); err == nil || !strings.Contains(err.Error(), "system.log_level:") {
+		t.Fatalf("invalid log level: %v", err)
 	}
 	next.System.LogLevel = "error"
 	if err := d.Apply(RestrictPanelAccess(t.Context()), next); !errors.Is(err, ErrPanelAccess) {

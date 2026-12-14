@@ -17,7 +17,7 @@ import (
 
 func TestJournalLevelHTTPRequiresToken(t *testing.T) {
 	dir := t.TempDir()
-	d := daemon.NewJournalTestDaemon(t, dir)
+	d := daemon.NewJournalTestDaemon(t, dir, "info")
 	h := (&api.Server{D: d, Token: "test-token"}).Handler()
 	draft := d.Config()
 	draft.System.LogLevel = "silent"

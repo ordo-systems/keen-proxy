@@ -157,7 +157,12 @@ func (d *directRouting) populateClientClasses(base []clientSourceClass, clients 
 		}
 		byClass[tag] = append(byClass[tag], p.source.String())
 	}
-	classes := make([]clientSourceClass, 0, len(base)+len(classBases))
+	// Inline routing emits only occupied classes, including bound variants.
+	capacity := len(base)
+	if inline {
+		capacity = len(byClass)
+	}
+	classes := make([]clientSourceClass, 0, capacity)
 	add := func(spec clientSourceClass) {
 		spec.sources = byClass[spec.tag]
 		delete(byClass, spec.tag)

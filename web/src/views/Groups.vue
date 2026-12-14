@@ -1320,7 +1320,7 @@ const udpColumns = computed(() => explicitColumns(true))
 </template>
 
 <style scoped>
-.group-editor { width: min(520px, calc(100vw - 24px)); }
+:global(.n-modal.group-editor) { width: min(520px, calc(100vw - 24px)); }
 .group-editor-form { display: grid; gap: 16px; }
 .group-editor-form label { display: block; margin-bottom: 4px; }
 .group-editor-form p { margin: 4px 0 0; }

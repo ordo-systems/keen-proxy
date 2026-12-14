@@ -30,6 +30,7 @@ ip link set veth-c master br0 up
 ip -n client addr add 192.168.77.10/24 dev eth0
 ip -n client addr add 192.168.77.11/24 dev eth0 # DNS forwarder source
 ip -n client addr add 192.168.77.12/24 dev eth0 # application that opens its own SOCKS session
+ip -n client addr add 192.168.77.13/24 dev eth0 # isolate the simultaneous TCP REDIRECT flows in ss
 ip -n client link set eth0 up && ip -n client link set lo up
 ip -n client route add default via 192.168.77.1
 ip link add veth-w type veth peer name eth0 netns wan
@@ -246,6 +247,48 @@ echo "$AUDIT" | grep -q 'Start keenProxy' || { echo "$AUDIT"; fail "startup audi
 [ -s /tmp/journal/routes.jsonl ] && [ -s /tmp/journal/audit.jsonl ] || { ls -la /tmp/journal; fail "journals are not written to disk"; }
 curl -s -m 5 -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8086/api/journal/routes/export?since=1h" | grep -q 'steam.test.*Steam direct' || fail "journal export"
 ok "journal: Steam direct and country routes, startup audit, files and export"
+
+# --- Two live TCP flows sharing the same client IP and port need different REDIRECT ports.
+ip netns exec client python3 - "$$" <<'PY' || fail "same-source TCP REDIRECT"
+from http.client import HTTPResponse
+import socket
+import subprocess
+import sys
+import time
+
+source = "192.168.77.13"
+with socket.socket() as first, socket.socket() as second:
+    for sock in (first, second):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.settimeout(5)
+    first.bind((source, 0))
+    second.bind(first.getsockname())
+    first.connect(("198.51.100.3", 80))
+    second.connect(("198.51.100.4", 80))
+
+    # Inspect the router's accepting sockets while both clients are still open.
+    command = ["nsenter", "-t", sys.argv[1], "-n", "ss", "-Htn", "state", "established",
+               "src", "192.168.77.1", "and", "dst", source]
+    for _ in range(20):
+        rows = subprocess.check_output(command, text=True, timeout=2).splitlines()
+        if len(rows) >= 2:
+            break
+        time.sleep(0.05)
+    ports = {int(row.split()[-2].rsplit(":", 1)[1]) for row in rows}
+    assert len(rows) == len(ports) == 2 and all(7901 <= port <= 7932 for port in ports), rows
+    print("     translated TCP destination ports:", *sorted(ports))
+
+    for sock, target, host in ((first, "redirect-first", "198.51.100.3"), (second, "redirect-second", "steam.test")):
+        sock.sendall(f"GET /?{target} HTTP/1.0\r\nHost: {host}\r\n\r\n".encode())
+    for sock in (first, second):
+        with HTTPResponse(sock) as response:
+            response.begin()
+            assert response.status == 200, (sock.getpeername(), response.status)
+PY
+grep -q '^198\.51\.100\.1 .*"GET /?redirect-first ' /tmp/http.log &&
+	grep -q '^198\.51\.100\.1 .*"GET /?redirect-second ' /tmp/steam.log ||
+	fail "shared-source flows did not reach their respective HTTP destinations"
+ok "TCP REDIRECT keeps same-source flows distinct and reaches both destinations"
 
 # --- DNS fallback: preview is isolated; a live rule-set reload changes routing.
 api_get() { curl -fsS -m 5 -H "Authorization: Bearer $TOKEN" "http://127.0.0.1:8086/api/$1"; }

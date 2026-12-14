@@ -37,6 +37,9 @@ func (c *Config) validateOpenWrtScope(add func(string, ...any)) {
 	if c.Intercept.Mode != InterceptTProxy {
 		add("openwrt_scope: requires tproxy interception")
 	}
+	if c.Intercept.usesTCPRedirectPort(53) {
+		add("intercept.tcp_port: choose a TCP redirect range that excludes port 53 while openwrt_scope is enabled")
+	}
 	if c.NDMSPolicy != "" || len(c.NDMSProfiles) != 0 {
 		add("openwrt_scope: cannot be combined with Keenetic NDMS policies or profiles")
 	}
@@ -61,9 +64,10 @@ func (c *Config) validateOpenWrtScope(add func(string, ...any)) {
 	} else if s.TCPPort == 0 || s.TCPPort == listen.Port() {
 		add("openwrt_scope.tcp_port: expected a nonzero port distinct from scoped DNS")
 	}
-	for _, reserved := range []uint16{legacy.Port(), api.Port(), c.Intercept.TCPPort, c.Intercept.UDPPort} {
-		if reserved != 0 && (reserved == s.TCPPort || reserved == listen.Port()) {
-			add("openwrt_scope: listener port %d is already used", reserved)
+	for _, port := range []uint16{s.TCPPort, listen.Port()} {
+		if port != 0 && (c.Intercept.usesTCPRedirectPort(port) || port == c.Intercept.UDPPort ||
+			port == legacy.Port() || port == api.Port()) {
+			add("openwrt_scope: listener port %d is already used", port)
 		}
 	}
 	upstream, hasScheme := strings.CutPrefix(s.DNSUpstream, "udp://")

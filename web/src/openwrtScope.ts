@@ -5,6 +5,7 @@ import type { Config, Connection, Group, RouterInterface } from './types.ts'
 // Mirrors internal/model/openwrt_scope.go for the panel's Apply guard.
 export type OpenWrtScopeField =
   | 'tproxy'
+  | 'redirectRange'
   | 'ndms'
   | 'ingress'
   | 'dnsListen'
@@ -276,10 +277,18 @@ export function openWrtScopeIssueDetails(config: Config): OpenWrtScopeIssue[] {
   }
 
   // Ordinary listeners get their defaults before Go validates the scoped ports.
+  const redirectBase = uint16(config.intercept.tcp_port || 7901)
+  const redirectPorts = redirectBase === null ? [] : Array.from(
+    { length: Math.min(31, 65535 - redirectBase) + 1 },
+    (_, offset) => redirectBase + offset,
+  )
+  if (redirectPorts.includes(53)) {
+    issues.push(issue('redirectRange', 'openwrtScope.issues.redirectRange53'))
+  }
   const reserved = new Set([
     listenerPort(config.dns.listen || '0.0.0.0:5354'),
     listenerPort(config.api.listen || '0.0.0.0:8086'),
-    uint16(config.intercept.tcp_port || 7901),
+    ...redirectPorts,
     uint16(config.intercept.udp_port || 7902),
   ])
   for (const port of reserved) {

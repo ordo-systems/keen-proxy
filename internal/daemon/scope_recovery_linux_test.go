@@ -11,6 +11,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/testutil"
 )
 
 func TestScopeColdStartupListenerConflicts(t *testing.T) {
@@ -40,11 +41,16 @@ func TestScopeColdStartupListenerConflicts(t *testing.T) {
 		{"active scope loses its DNS address", -1, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Reserve distinct ports simultaneously and keep only the conflicting
-			// listener bound when Run starts the scoped and ordinary sockets.
+			// Reserve all TCP ports simultaneously and keep only the selected
+			// conflict (the last range port for ordinary TCP).
+			ordinaryBase, ordinary := testutil.ReserveTCPRange(t, 32)
 			var sockets [4]net.Listener
 			var ports [4]uint16
+			sockets[ordinaryTCP], ports[ordinaryTCP] = ordinary[31], uint16(ordinaryBase)
 			for i := range sockets {
+				if i == ordinaryTCP {
+					continue
+				}
 				ln, err := net.Listen("tcp4", "0.0.0.0:0")
 				if err != nil {
 					t.Fatal(err)
@@ -76,6 +82,7 @@ func TestScopeColdStartupListenerConflicts(t *testing.T) {
 			}
 			managementReady := false
 			d.opt.OnStartupBlocked = func() { managementReady = true }
+			testutil.CloseTCPRange(ordinary[:31])
 			for i, ln := range sockets {
 				if i != tc.occupied {
 					if err := ln.Close(); err != nil {

@@ -1185,6 +1185,17 @@ const en: Messages = {
       groupTarget: 'Select a group targeting an enabled standalone direct connection bound to a separate tunnel interface, with no fallback.',
     },
   },
+  bypass: {
+    title: 'Native routing exceptions',
+    hint: 'Matching IPv4 traffic skips KeenProxy routing and application blocks. DNS interception, encrypted DNS protection, QUIC rejection and FakeIP guards still apply. UDP exceptions only affect TPROXY.',
+    name: 'Rule name',
+    sources: 'Sources (IPv4 or CIDR)',
+    destinations: 'Destinations (IPv4 or CIDR)',
+    protocols: 'Protocols',
+    ingress: 'Incoming interface',
+    any: 'All configured LAN interfaces',
+    add: 'Add exception',
+  },
   settings: {
     sectionPicker: 'Settings section',
     networkTab: 'Network and interception',

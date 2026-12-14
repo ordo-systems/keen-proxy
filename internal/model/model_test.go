@@ -184,6 +184,31 @@ func TestMultiLANRejectsOversizedFirewallPlan(t *testing.T) {
 	}
 }
 
+func TestMultiLANReservesScopedBypassBeforeNeighborDiscovery(t *testing.T) {
+	var cfg Config
+	cfg.Defaults()
+	cfg.Intercept.Mode = InterceptTProxy
+	cfg.DNS.BlockEncrypted = false
+	cfg.LAN.AdditionalInterfaces = []string{"guest"}
+	for i := range 2559 {
+		cfg.Networks = append(cfg.Networks, Network{CIDR: fmt.Sprintf("10.%d.%d.0/24", i/256, i%256), Mode: ModeSplit})
+	}
+	cfg.Clients = []Client{{MAC: "02:00:00:00:00:01", Mode: ModeSplit}}
+	rule := InterceptionBypass{Name: "Office", Enabled: true, Protocols: []string{"tcp"}}
+	for i := range 32 {
+		rule.Sources = append(rule.Sources, fmt.Sprintf("192.168.7.%d", i+1))
+		rule.Destinations = append(rule.Destinations, fmt.Sprintf("203.0.113.%d", i+1))
+	}
+	cfg.InterceptionBypass = []InterceptionBypass{rule}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("unscoped returns do not use the interface budget: %v", err)
+	}
+	cfg.InterceptionBypass[0].Interface = "guest"
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "firewall rule budget") {
+		t.Fatalf("scoped returns left no room for the discovered client: %v", err)
+	}
+}
+
 func TestValidateLANSourceAddresses(t *testing.T) {
 	for _, tc := range []struct {
 		name, cidr, ip string

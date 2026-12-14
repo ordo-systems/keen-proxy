@@ -241,6 +241,7 @@ export const api = {
     delete config.dns.client_ip_upstream
     delete config.dns.bypass_sources
     delete config.openwrt_scope
+    delete config.interception_bypass
     // Browser saves do not migrate the legacy single-database URL.
     if (config.geoip.url) config.geoip.url = 'REDACTED'
     for (const db of config.geoip.databases) if (db.url) db.url = 'REDACTED'

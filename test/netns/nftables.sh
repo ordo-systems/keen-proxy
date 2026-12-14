@@ -21,6 +21,7 @@ table inet fw4 {
 	}
 	chain srcnat {
 		type nat hook postrouting priority srcnat; policy accept;
+		oifname "dnat-wan" ip saddr 192.168.77.12 ip daddr 198.51.100.2 meta l4proto { tcp, udp } th dport 5203 snat ip to 198.51.100.5
 		ip saddr 192.168.77.0/24 ip daddr 192.168.77.20 ct status dnat snat ip to 192.168.77.1
 	}
 }
@@ -53,6 +54,8 @@ cat >"$work/config.yaml" <<YAML
 lan: {interface: br-dnat}
 firewall: {backend: nftables}
 intercept: {mode: tproxy, fwmark: 16384, route_table: 121}
+interception_bypass:
+  - {name: Native, enabled: true, interface: br-dnat, sources: [192.168.77.12], destinations: [198.51.100.2], protocols: [tcp, udp]}
 api: {listen: '127.0.0.1:8086', token_file: '$work/token'}
 dns: {listen: '0.0.0.0:5354', upstreams: ['udp://198.51.100.2:53'], bypass_sources: ['192.168.77.11']}
 networks:
@@ -178,6 +181,7 @@ route_mark() {
 	ip -4 route get 198.51.100.2 from 192.168.77.10 iif br-dnat mark "$1"
 }
 assert_interception() {
+	assert_native_bypass
 	probe dnat-client tcp 198.51.100.2 5201 :0 '198.51.100.1'
 	probe dnat-client udp 198.51.100.2 5201 :0 'nat 198.51.100.1'
 }
@@ -316,6 +320,7 @@ with open(sys.argv[1]) as f:
     config = json.load(f)
 if sys.argv[2] == "firewall-only":
     config["dns"]["bypass_sources"].append("192.168.77.10")
+    config["interception_bypass"][0]["destinations"] = ["198.51.100.4"]
 else:
     config["intercept"]["fwmark"] = 32768
 json.dump(config, sys.stdout)

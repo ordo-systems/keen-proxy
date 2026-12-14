@@ -522,6 +522,24 @@ Open **Settings** with the gear icon. On narrow screens, choose a section from t
 
 The interception mode is separate from the firewall backend. On OpenWrt, use the [YAML workflow for native nftables](getting-started.md#openwrt-firewall-backend) to change the backend.
 
+### Leave selected connections to the router { #interception-bypass }
+
+Use **Settings → Network and interception → Native routing exceptions → Add exception** when one client needs native access to a server but should keep Split routing elsewhere. Enter a name, source and destination IPv4 addresses or networks, choose TCP, UDP or both, and select **Apply**. Use a fixed client address or DHCP reservation. Test with a new connection: existing connections can retain their NAT state.
+
+Unlike **Direct**, matching traffic skips the proxy, including its application routing and block rules. The router still controls forwarding, firewall, DNAT, hairpin NAT and SNAT. UDP exceptions affect only TPROXY. Port 53 still follows DNS settings (`dns.bypass_sources`); QUIC rejection, encrypted DNS protection and the separate OpenWrt scope remain in force. With FakeIP active, an enabled exception cannot overlap the synthetic destination pool `198.18.0.0/15`.
+
+The same optional top-level list is available in YAML and the full `/api/config` document. Each enabled rule matches every combination of its sources, destinations and protocols. Omit `interface` for all configured LAN interfaces. Use network addresses for CIDRs (`/1`–`/32`). The total limit is 1,024 combinations including disabled rules.
+
+```yaml
+interception_bypass:
+  - name: Directory
+    enabled: true
+    interface: br0
+    sources: [192.168.7.10]
+    destinations: [203.0.113.8]
+    protocols: [tcp, udp]
+```
+
 ### Configure DNS { #configure-dns }
 
 ![DNS settings with upstream resolvers, DNS route, and the settings navigation](../assets/screenshots/en-settings.png)
@@ -554,7 +572,7 @@ Keep the key private and back it up separately. A YAML export includes the paths
 
 Starting with `v1.0.0`, `config.yaml` keeps the non-rule settings and references a managed rules file and an optional complete previous saved snapshot. Routing groups are no longer stored in `config.yaml`. Do not copy just that file as a backup, and do not edit the split files in KeenProxy's configuration directory directly; the daemon manages them. The supported manual workflow is still a full portable export, edit, preview, **Load into draft**, and **Apply**.
 
-Open **Settings → YAML configuration**. **Download full YAML** exports the applied configuration, not the draft. Groups are embedded and the file does not refer to KeenProxy's internal file paths. Native SRS bytes are not embedded. Keep the export private. The **Redacted support YAML** omits connection secrets and the GeoSite URL and is not a restorable backup.
+Open **Settings → YAML configuration**. **Download full YAML** exports the applied configuration, including `interception_bypass` rules, not the draft. Groups are embedded and the file does not refer to KeenProxy's internal file paths. Native SRS bytes are not embedded. Keep the export private. The **Redacted support YAML** omits connection secrets, the GeoSite URL, and the entire `interception_bypass` list. It is not a restorable backup.
 
 To restore, use **Import file** or paste YAML and choose **Validate import**, then **Load into draft**, review, and **Apply**. The same flow accepts a `v1.0.0` portable export and a full YAML backup from a 0.x release without reading other configuration files from the router. **Restore previous YAML** previews the previous successfully saved snapshot, not a live configuration that has not been saved. **Load into draft** replaces the entire shared draft. The static demo uses JSON-compatible export and does not import YAML.
 

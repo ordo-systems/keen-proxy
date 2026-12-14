@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
+	"net"
 	"reflect"
 	"runtime/debug"
 	"slices"
@@ -207,10 +209,26 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	neighbors := d.neighbors
 	ingressChanged := prev != nil && lanIngressChanged(prev.LAN, cfg.LAN)
 	runtimeIngressChanged := prev == nil || !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
-	// First activation, a rejected neighbor update, or any ingress change
-	// needs a fresh snapshot.
-	if activation != nil || prev == nil || ingressChanged || runtimeIngressChanged || d.neighborUpdatePending || d.boundClientFencePending {
-		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
+	multiLAN := len(cfg.LAN.AdditionalInterfaces) != 0
+	if save && addsMACOnlyOff(prev, cfg.Clients) {
+		// A new exclusion must not use a stale binding or be saved without
+		// checking for one. This supersedes any other reason to refresh ARP.
+		observed, err := d.observeNeighbors(topology.Ingress.Interfaces, multiLAN)
+		if err != nil {
+			const reason = "cannot apply MAC-only Off without a readable ARP table; retry when device discovery is available or set a static IPv4 address"
+			var pathErr *fs.PathError
+			if errors.As(err, &pathErr) {
+				err = pathErr.Err // The system log is also exposed in the panel.
+			}
+			d.log.Warn("ARP read failed during device Apply", "err", err)
+			d.audit(by, "Configuration rejected", "config", "error", reason+from)
+			return errors.New(reason)
+		}
+		d.neighbors = observed
+	} else if activation != nil || prev == nil || ingressChanged || runtimeIngressChanged || d.neighborUpdatePending || d.boundClientFencePending {
+		// Preserve best-effort refreshes for activation, ingress changes, and
+		// pending neighbor reconciliation when no new MAC-only Off is requested.
+		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, multiLAN)
 	}
 	routing, _ := d.runtimeNDMSCandidateLocked(cfg)
 	// Candidate selectors may switch and prune members before the firewall
@@ -421,6 +439,33 @@ func (d *Daemon) restoreConfigurationLocked(ctx context.Context, cfg *model.Conf
 		d.dnsAdmission.Resume()
 	}
 	return err
+}
+
+// addsMACOnlyOff reports whether a client now needs an ARP-derived exclusion.
+func addsMACOnlyOff(prev *model.Config, after []model.Client) bool {
+	var before []model.Client
+	if prev != nil {
+		before = prev.Clients
+	}
+	if slices.Equal(before, after) {
+		return false
+	}
+	old := make(map[string]bool)
+	for _, cl := range before {
+		if cl.Mode == model.ModeOff && cl.IP == "" {
+			if mac, err := net.ParseMAC(cl.MAC); err == nil {
+				old[mac.String()] = true
+			}
+		}
+	}
+	for _, cl := range after {
+		if cl.Mode == model.ModeOff && cl.IP == "" {
+			if mac, err := net.ParseMAC(cl.MAC); err == nil && !old[mac.String()] {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // applyLocked reconciles runtime state with cfg while d.mu is held.

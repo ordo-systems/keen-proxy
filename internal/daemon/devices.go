@@ -152,7 +152,23 @@ func (dev *Device) setRouting(manual map[string]model.Client, ndmsMembers map[st
 
 // readNeighbors builds the ARP snapshot for the eligible LAN interfaces.
 func (d *Daemon) readNeighbors(ingress []string, multiLAN bool) devices.Neighbors {
+	n, err := d.observeNeighbors(ingress, multiLAN)
+	if err != nil {
+		d.log.Warn("ARP unavailable, clients without static IP are excluded", "err", err)
+		return devices.Neighbors{Unique: map[string]devices.ARPBinding{}}
+	}
+	return n
+}
+
+// observeNeighbors refreshes journal ownership evidence even if routing keeps
+// the previous snapshot, and distinguishes unavailable ARP from an empty table.
+func (d *Daemon) observeNeighbors(ingress []string, multiLAN bool) (devices.Neighbors, error) {
 	n, err := devices.ReadARP(d.opt.ARPPath, ingress, multiLAN)
+	if err != nil {
+		d.journalClients.Store(nil)
+		d.observedOwners, d.observedUntil = nil, time.Time{}
+		return devices.Neighbors{}, err
+	}
 	// Routing can roll back to an older neighbor table. Never reuse that
 	// table as evidence of who currently holds a source address.
 	owners := devices.IPv4Owners(n)
@@ -161,9 +177,5 @@ func (d *Daemon) readNeighbors(ingress []string, multiLAN bool) devices.Neighbor
 	}
 	d.observedOwners = owners
 	d.observedUntil = time.Now().Add(2 * d.opt.WatchInterval)
-	if err != nil {
-		d.log.Warn("ARP unavailable, clients without static IP are excluded", "err", err)
-		return devices.Neighbors{Unique: map[string]devices.ARPBinding{}}
-	}
-	return n
+	return n, nil
 }

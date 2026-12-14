@@ -355,13 +355,20 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 		allowedIngress[name] = true
 	}
 	var owners map[netip.Addr]string
-	if multiLAN && (len(c.Clients) != 0 || len(in.NDMSMembers) != 0) {
-		owners = devices.IPv4Owners(in.Neighbors)
+	singleLANAliases := !multiLAN && len(in.Neighbors.Aliases) != 0
+	if len(c.Clients) != 0 || len(in.NDMSMembers) != 0 {
+		if multiLAN {
+			owners = devices.IPv4Owners(in.Neighbors)
+		} else if singleLANAliases {
+			owners = devices.IPv4OwnersWithAliases(in.Neighbors)
+		}
 	}
 	// Off addresses are excluded only after every active source is known: the
 	// first matching network may be Off while another subnet or client still
 	// intercepts the same address.
 	var excluded []excludedPolicy
+	var aliasExclusions []devices.ARPBinding
+	var activePinned map[netip.Addr]bool
 	var scopedClients scopeClientSources
 	for cl, class := range routingClients(in, splitClasses) {
 		var ip netip.Addr
@@ -396,6 +403,14 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 						}
 					}
 					continue
+				}
+			} else if cl.Mode == model.ModeOff {
+				// The last row keeps its legacy policy. Additional addresses
+				// are bypass candidates only when no other MAC claims them.
+				for _, b := range in.Neighbors.Aliases[key] {
+					if allowedIngress[b.Interface] && owners[b.IP] == key {
+						aliasExclusions = append(aliasExclusions, b)
+					}
 				}
 			}
 			// The engine keys positive client policies by source IP. Do not
@@ -438,6 +453,12 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 		if mode != model.ModeSplit && mode != model.ModeFull {
 			continue
 		}
+		if singleLANAliases && cl.IP != "" {
+			if activePinned == nil {
+				activePinned = make(map[netip.Addr]bool)
+			}
+			activePinned[ip] = true
+		}
 		if len(bindings) == 0 {
 			plan.Sources = append(plan.Sources, pol.source)
 		} else {
@@ -467,6 +488,17 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 			(off.pinned && slices.ContainsFunc(plan.SourcesIngress, func(source netfilter.IngressSource) bool { return source.IP == addr })) {
 			plan.Excluded = append(plan.Excluded, addr)
 			clients = append(clients, off.policy)
+		}
+	}
+	for _, alias := range aliasExclusions {
+		// Respect pinned positives regardless of their position in the
+		// effective client list, and keep aliases out of the global Off class.
+		if activePinned[alias.IP] {
+			continue
+		}
+		plan.ExcludedIngress = append(plan.ExcludedIngress, netfilter.IngressSource(alias))
+		if plan.OpenWrtScope != nil && alias.Interface == plan.OpenWrtScope.Ingress {
+			scopedClients.add(alias.IP, model.ModeOff)
 		}
 	}
 	// Learned positives are suppressed on duplicate addresses, so only global

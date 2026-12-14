@@ -21,10 +21,12 @@ type ARPBinding struct {
 
 // Neighbors is an immutable ARP snapshot. Unique supplies one address per
 // MAC for single-IP consumers. In multi-LAN mode, Multiple retains all sorted
-// bindings for MACs with more than one IPv4/ingress pair.
+// bindings for MACs with more than one IPv4/ingress pair. In single-LAN mode,
+// Aliases holds sorted, distinct bindings other than the last row in Unique.
 type Neighbors struct {
 	Unique   map[string]ARPBinding
 	Multiple map[string][]ARPBinding
+	Aliases  map[string][]ARPBinding
 }
 
 // ReadARP reads completed MAC-to-IPv4 mappings for the selected ingress
@@ -36,12 +38,22 @@ func ReadARP(path string, interfaces []string, multiLAN bool) (Neighbors, error)
 		return Neighbors{}, err
 	}
 	defer f.Close()
-	return ParseARP(f, interfaces, multiLAN), nil
+	return parseARP(f, interfaces, multiLAN)
 }
 
-// IPv4Owners maps every observed IPv4 to its MAC. An empty owner marks an
-// address claimed by more than one MAC, including multi-ingress bindings.
+// IPv4Owners maps Unique and Multiple bindings to their MAC. Alias claims can
+// mark these owners as ambiguous, but cannot create new owners.
 func IPv4Owners(neighbors Neighbors) map[netip.Addr]string {
+	return ipv4Owners(neighbors, false)
+}
+
+// IPv4OwnersWithAliases checks additional single-LAN claims without changing
+// which bindings are eligible for single-IP consumers such as journal names.
+func IPv4OwnersWithAliases(neighbors Neighbors) map[netip.Addr]string {
+	return ipv4Owners(neighbors, true)
+}
+
+func ipv4Owners(neighbors Neighbors, includeAliasOwners bool) map[netip.Addr]string {
 	owners := make(map[netip.Addr]string, len(neighbors.Unique))
 	add := func(ip netip.Addr, mac string) {
 		if previous, present := owners[ip]; present && previous != mac {
@@ -58,15 +70,29 @@ func IPv4Owners(neighbors Neighbors) map[netip.Addr]string {
 			add(binding.IP, mac)
 		}
 	}
+	for mac, bindings := range neighbors.Aliases {
+		for _, binding := range bindings {
+			if _, known := owners[binding.IP]; known || includeAliasOwners {
+				add(binding.IP, mac)
+			}
+		}
+	}
 	return owners
 }
 
 // ParseARP extracts completed IPv4 neighbors on the selected interfaces.
 // Ambiguity handling follows the configuration, never the number of currently
 // eligible interfaces: multiLAN keeps conflicting bindings separate, while a
-// single-LAN configuration keeps the last completed row per MAC.
+// single-LAN configuration keeps the last completed row per MAC as primary.
+// Use ReadARP to distinguish a scan failure from an empty table.
 func ParseARP(r io.Reader, interfaces []string, multiLAN bool) Neighbors {
+	out, _ := parseARP(r, interfaces, multiLAN)
+	return out
+}
+
+func parseARP(r io.Reader, interfaces []string, multiLAN bool) (Neighbors, error) {
 	out := Neighbors{Unique: make(map[string]ARPBinding)}
+	var duplicates map[string][]ARPBinding
 	sc := bufio.NewScanner(r)
 	sc.Scan() // Header.
 	for sc.Scan() {
@@ -89,34 +115,47 @@ func ParseARP(r io.Reader, interfaces []string, multiLAN bool) Neighbors {
 		}
 		key := mac.String()
 		binding := ARPBinding{IP: ip, Interface: interfaces[idx]}
-		if multiLAN {
-			if bindings := out.Multiple[key]; bindings != nil {
-				out.Multiple[key] = append(bindings, binding)
-				continue
+		if bindings := duplicates[key]; bindings != nil {
+			duplicates[key] = append(bindings, binding)
+		} else if previous, ok := out.Unique[key]; ok && previous != binding {
+			if duplicates == nil {
+				duplicates = make(map[string][]ARPBinding)
 			}
-			if previous, ok := out.Unique[key]; ok && previous != binding {
-				if out.Multiple == nil {
-					out.Multiple = make(map[string][]ARPBinding)
-				}
-				out.Multiple[key] = []ARPBinding{previous, binding}
-				delete(out.Unique, key)
-				continue
-			}
+			duplicates[key] = []ARPBinding{previous, binding}
+		} else {
+			out.Unique[key] = binding
+			continue
 		}
-		out.Unique[key] = binding
+		if multiLAN {
+			delete(out.Unique, key)
+		} else {
+			out.Unique[key] = binding
+		}
 	}
-	for mac, bindings := range out.Multiple {
+	if err := sc.Err(); err != nil {
+		return Neighbors{}, err
+	}
+	for mac, bindings := range duplicates {
 		slices.SortFunc(bindings, func(a, b ARPBinding) int {
 			if c := a.IP.Compare(b.IP); c != 0 {
 				return c
 			}
 			return strings.Compare(a.Interface, b.Interface)
 		})
-		// The same IPv4 on more than one interface is still unambiguous.
-		if bindings[0].IP == bindings[len(bindings)-1].IP {
+		bindings = slices.Compact(bindings)
+		if !multiLAN {
+			primary := out.Unique[mac]
+			bindings = slices.DeleteFunc(bindings, func(b ARPBinding) bool { return b == primary })
+		} else if bindings[0].IP == bindings[len(bindings)-1].IP {
+			// The same IPv4 on more than one interface is still unambiguous.
 			out.Unique[mac] = bindings[0]
 		}
-		out.Multiple[mac] = slices.Compact(bindings)
+		duplicates[mac] = bindings
 	}
-	return out
+	if multiLAN {
+		out.Multiple = duplicates
+	} else {
+		out.Aliases = duplicates
+	}
+	return out, nil
 }

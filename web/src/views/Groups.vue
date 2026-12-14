@@ -35,7 +35,8 @@ import SelectorEntries from '../components/SelectorEntries.vue'
 import GroupPriority from '../components/GroupPriority.vue'
 import { api } from '../api'
 import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled, showGroupRuleCount } from '../activation'
-import { groupKey, changeGroupTargets, groupAllowsTarget, groupDNSMode, isUdpPortGroup, udpPortsFromText } from '../groups'
+import { groupKey, changeGroupTargets, groupAllowsTarget, groupDNSMode, isUdpPortGroup, setGroupTarget, udpPortsFromText } from '../groups'
+import PresetServer from '../components/PresetServer.vue'
 import { acceptsFakeIP, inspectFakeIPGroup } from '../fakeIP'
 const scopeSettings = { name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }
 const interceptionSettings = { name: 'settings', query: { section: 'network' }, hash: '#interception-settings' }
@@ -667,13 +668,15 @@ const nameCell = (g: Group) =>
       g.native_rule_sets?.length ? h('span', { class: 'pill dim' }, t('nativeSRS.groupCount', { n: g.native_rule_sets.length })) : null,
     ]),
   ])
-const targetCell = (g: Group) =>
-  h(NSelect, {
+const targetCell = (g: Group) => {
+  const target = h(NSelect, {
     value: g.target,
     options: groupTargetOptions(g),
     size: 'small',
-    'onUpdate:value': (v: string) => (g.target = v),
+    'onUpdate:value': (v: string) => setGroupTarget(g, v),
   })
+  return g.preset ? h('div', [target, h(PresetServer, { group: g })]) : target
+}
 const groupTargetOptions = (g: Group) => selectableTargets(g.target, !g.native_rule_sets?.length)
   .filter(({ value, disabled }) => disabled || groupAllowsTarget(g, value))
 const removeCell = (g: Group) =>
@@ -1237,8 +1240,9 @@ const udpColumns = computed(() => explicitColumns(true))
                   :value="g.target"
                   :options="groupTargetOptions(g)"
                   :aria-label="t('groups.colTarget')"
-                  @update:value="(v: string) => (g.target = v)"
+                  @update:value="(v: string) => setGroupTarget(g, v)"
                 />
+                <PresetServer v-if="g.preset" :group="g" />
                 <p v-if="isUdpPortGroup(g)" class="udp-summary">{{ portsSummary(g) }}</p>
                 <template v-else-if="isCountry(g)"
                   ><NSelect

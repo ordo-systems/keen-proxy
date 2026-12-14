@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/netip"
 	"os"
 	"reflect"
 	"runtime"
@@ -144,6 +145,17 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	d.cfg.Clients = []model.Client{{IP: "192.168.7.42", MAC: "aa:bb:cc:dd:ee:ff", Name: "private-device-name", DirectSourceIPv4: source4}}
 	d.cfg.Connections = []model.Connection{{ID: "private-connection", Name: "private-tunnel-name", Type: model.ConnLink, Link: "vless://secret@example.net"}}
 	d.cfg.Groups = []model.Group{{Name: "private rule name", Target: "private-connection", Entries: []string{"private-host.example"}}}
+	d.cfg.Subscriptions = []model.Subscription{{ID: "private-feed", Mode: model.SubscriptionAuto, URL: "https://private-feed.example/list"}}
+	d.cfg.Connections = append(d.cfg.Connections, model.Connection{
+		ID: "private-member", Subscription: "private-feed", Type: model.ConnLink, Link: "trojan://private-key@private-server.example:443",
+	})
+	for _, id := range []string{"private-member", "private-missing", "", "private-inactive"} {
+		d.cfg.Groups = append(d.cfg.Groups, model.Group{
+			Name: "private-group-" + id, Target: "private-feed", SubscriptionMember: id,
+			Disabled: id == "private-inactive",
+			Preset:   &model.Preset{ID: "private-preset-" + id, Version: "v1"}, Entries: []string{"private-site.example"},
+		})
+	}
 	path := t.TempDir() + "/routes.jsonl"
 	d.journals[journal.Routes] = journal.New(journal.Options{File: path, Memory: 1})
 	e := journal.Entry{Time: time.Now().Add(-72 * time.Hour), Client: "192.168.7.42:4040", Host: "private-host.example", IP: "203.0.113.9", DestinationPort: 443, Network: "tcp", Outbound: "private-connection", Rule: "DNS IP fallback: group «private rule name»"}
@@ -165,6 +177,10 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 	d.journals[journal.Audit].Add(journal.Entry{Actor: "user", Action: "Configuration rejected", Result: "error", Target: "config", Details: "retired-password https://private-url.example"})
 	d.journals[journal.System].Add(journal.Entry{Source: "sing-box", Level: "WARN", Message: "connect failed: private-host.example: i/o timeout", Count: 4})
 	d.journals[journal.System].Add(journal.Entry{Source: "keenproxy", Level: "WARN", Message: `journal persistence paused for "/private/journal.jsonl": no space left on device`})
+	d.journals[journal.System].AddConnectionError(netip.MustParseAddr("192.0.2.10"), "connection: open connection to 203.0.113.22:22 using outbound/direct[direct]: certificate error")
+	if page := d.journals[journal.System].Find(journal.Query{Text: "192.0.2.10"}, nil); len(page.Entries) != 1 {
+		t.Fatal("expected the client diagnostic in the System panel before export")
+	}
 	archives := []map[string]string{readSupportBundle(t, s), readSupportBundle(t, s)}
 	var previous string
 	for _, files := range archives {
@@ -183,11 +199,23 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 		}
 		for name, data := range files {
 			for _, secret := range []string{s.Token, "private", "retired-password", "192.168.7.42", "192.168.37.53", "aa:bb:cc:dd:ee:ff",
-				"203.0.113.9", "vless://", "example.net", source4, source6} {
+				"203.0.113.9", "vless://", "example.net", source4, source6, "192.0.2.10", "certificate error"} {
 				if strings.Contains(data, secret) {
 					t.Errorf("%s contains raw value %q", name, secret)
 				}
 			}
+		}
+		var config struct{ Groups []map[string]any }
+		if err := json.Unmarshal([]byte(files["config.json"]), &config); err != nil || len(config.Groups) != 5 {
+			t.Fatalf("invalid archived groups: %v", err)
+		}
+		available, stale, whole, inactive := config.Groups[1], config.Groups[2], config.Groups[3], config.Groups[4]
+		if available["pinned"] != true || available["pin_blocked"] != false ||
+			stale["pinned"] != true || stale["pin_blocked"] != true ||
+			inactive["pinned"] != true || inactive["pin_blocked"] != false ||
+			whole["pinned"] != nil || whole["pin_blocked"] != nil ||
+			whole["target"] == nil || available["target"] != whole["target"] || stale["target"] != whole["target"] {
+			t.Errorf("incorrect preset pin state in config.json: %v", config.Groups)
 		}
 		routeLines := strings.Split(strings.TrimSpace(files["journals/routes.jsonl"]), "\n")
 		if len(routeLines) != 3 {
@@ -210,6 +238,9 @@ func TestSupportBundleIncludesRetainedHistoryWithoutPrivateValues(t *testing.T) 
 			t.Errorf("routing correlation or anonymization failed: %+v %+v", first, second)
 		}
 		previous = first.Outbound
+		if lines := strings.Count(files["journals/system.jsonl"], "\n"); lines != 2 {
+			t.Errorf("expected only the two ordinary System records, got %d", lines)
+		}
 		if !strings.Contains(files["journals/audit.jsonl"], "Configuration rejected") ||
 			!strings.Contains(files["journals/system.jsonl"], "timeout") ||
 			!strings.Contains(files["journals/system.jsonl"], "journal persistence paused: out of storage") ||

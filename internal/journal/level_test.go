@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,5 +135,50 @@ func TestLogLevelSwitchDoesNotReplaySilentRepeats(t *testing.T) {
 	j.Add(e)
 	if raw, err := os.ReadFile(path); err != nil || strings.Count(string(raw), "\n") != 2 || strings.Contains(string(raw), `"count":`) {
 		t.Fatalf("new error lost or silent repeats persisted: %s (%v)", raw, err)
+	}
+}
+
+func TestLogLevelSwitchWithPanelCompanions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "system.jsonl")
+	j := New(Options{File: path, Dedup: true})
+	defer j.Close()
+	set := Set{System: j}
+	const client = "192.0.2.10"
+	const message = "native connection error"
+	source := netip.MustParseAddr(client)
+	native := Entry{Level: "ERROR", Source: "sing-box", Message: message, Time: time.Now()}
+
+	set.SetLogLevel("silent")
+	silent := j.Add(native)
+	j.Add(native)
+	j.AddConnectionError(source, message)
+	set.SetLogLevel("error")
+	active := j.Add(native)
+	if active.ID <= silent.ID || active.Count > 1 {
+		t.Errorf("first error after silent reused the old entry: ID %d, silent ID %d, count %d", active.ID, silent.ID, active.Count)
+	}
+	j.AddConnectionError(source, message)
+	if repeat := j.Add(native); repeat.ID != active.ID || repeat.Count != 2 {
+		t.Errorf("trailing companion interrupted error-level deduplication: ID %d, count %d", repeat.ID, repeat.Count)
+	}
+
+	panel := j.Find(Query{Text: client}, Fields[System]).Entries
+	const companion = "Client connection error from " + client + ": " + message
+	if len(panel) != 2 || panel[0].Message != companion || panel[1].Message != companion {
+		t.Errorf("panel lost companion diagnostics: %+v", panel)
+	}
+	raw, err := os.ReadFile(path)
+	var saved Entry
+	if err != nil || json.Unmarshal(raw, &saved) != nil || saved.ID != active.ID ||
+		saved.Message != message || saved.Count > 1 || strings.Contains(string(raw), client) {
+		t.Errorf("disk should contain only the new native error, without a stale count: %s (%v)", raw, err)
+	}
+	var out strings.Builder
+	if err := j.Export(&out, System, time.Time{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if text := out.String(); strings.Count(text, "\n") != 2 ||
+		strings.Count(text, message+" (×2)\n") != 2 || strings.Contains(text, client) {
+		t.Errorf("export should contain both separate native counts and no companions: %s", text)
 	}
 }

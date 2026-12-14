@@ -167,7 +167,9 @@ integration: integration-netns-binary integration-adguard
 		ip netns exec policy-route-test /work/keenproxy-daemon-test -test.run "^TestEnrolledTProxyRollbackPreservesExistingPolicyRoute$$" -test.v && \
 		ip netns del policy-route-test && ip netns add firewall-recovery-test && \
 		ip netns exec firewall-recovery-test /work/keenproxy-daemon-test -test.run "^TestFirewallRecoversWhenChainDisappearsBeforeInsert$$" -test.v && \
-		ip netns del firewall-recovery-test && \
+		ip netns del firewall-recovery-test && ip netns add journal-redirect-test && \
+		ip netns exec journal-redirect-test env KEENPROXY_REDIRECT_NETNS=router /work/keenproxy-daemon-test -test.run "^TestRedirectFlowSourceReachesSystemJournal$$" -test.v -test.timeout 20s && \
+		ip netns del journal-redirect-test && \
 		ip netns add dns-router-test && ip netns add dns-peer-test && \
 		ip netns exec dns-router-test env KEENPROXY_DNS_NETNS=1 /work/keenproxy-daemon-test -test.run "^TestRouterVPNDNSEgress$$" -test.v -test.timeout 20s && \
 		ip netns del dns-router-test && ip netns del dns-peer-test && ip netns add srs-egress-test && \

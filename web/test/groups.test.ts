@@ -1,8 +1,59 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { groupKey, changeGroupTargets, groupDNSMode, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/groups.ts'
-import { ruleActive, ruleTotal, showGroupRuleCount } from '../src/activation.ts'
-import type { Group } from '../src/types.ts'
+import { appliedPinBlocked, groupKey, changeGroupTargets, groupDNSMode, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/groups.ts'
+import { ruleActive, ruleTotal, showGroupRuleCount, simulatedRoute } from '../src/activation.ts'
+import type { Config, Group } from '../src/types.ts'
+
+test('unpinning restores the manual feed exit without falling back from unavailable servers', () => {
+  const group: Group = { name: 'Video', entries: ['example.test'], target: 'feed', subscription_member: 'a',
+    preset: { id: 'video', version: 'v1', base: [], auto_update: false } }
+  const feed = { id: 'feed', mode: 'manual' as const, selected: 'b', disabled: false }
+  const a = { id: 'a', name: 'A', subscription: 'feed', type: 'link' as const, disabled: false }
+  const b = { ...a, id: 'b', name: 'B' }
+  const config = { groups: [group], subscriptions: [feed], connections: [a, b] } as Config
+  const exit = () => simulatedRoute(config, 'example.test')?.outbound
+  assert.equal(exit(), 'a')
+  a.disabled = true
+  assert.equal(exit(), 'block')
+  a.disabled = false
+  feed.disabled = true
+  assert.equal(exit(), 'block')
+  feed.disabled = false
+  assert.equal(exit(), 'a')
+  delete group.subscription_member
+  assert.equal(exit(), 'b')
+  feed.disabled = true
+  assert.equal(exit(), 'block')
+  feed.disabled = false
+  b.disabled = true
+  assert.equal(exit(), 'block')
+  config.connections = [a]
+  assert.equal(exit(), 'block')
+})
+
+test('a draft repair leaves the applied pin warning until Apply', () => {
+  const group: Group = { name: 'Video', entries: ['example.test'], target: 'feed', subscription_member: 'gone',
+    preset: { id: 'video', version: 'v1', base: [], auto_update: false } }
+  const applied = { groups: [group], subscriptions: [{ id: 'feed' }], connections: [] } as Config
+  const draft = { ...group, subscription_member: undefined }
+  assert.equal(appliedPinBlocked(applied, draft), true)
+  assert.equal(appliedPinBlocked({ ...applied, groups: [draft] }, group), false)
+  group.disabled = true
+  assert.equal(appliedPinBlocked(applied, group), false)
+})
+
+test('a pinned preset never follows another feed and retargeting clears the pin', () => {
+  const group: Group = { name: 'Video', entries: ['example.test'], target: 'feed', subscription_member: 'node',
+    preset: { id: 'video', version: 'v1', base: [], auto_update: false } }
+  const member = { id: 'node', name: 'Server', subscription: 'feed', type: 'link' as const }
+  const config = { groups: [group], subscriptions: [{ id: 'feed' }], connections: [member] } as Config
+  assert.equal(simulatedRoute(config, 'example.test')?.outbound, 'node')
+  member.subscription = 'other'
+  assert.equal(simulatedRoute(config, 'example.test')?.outbound, 'block')
+  changeGroupTargets([group], new Set([groupKey(group)]), 'direct', ['direct'])
+  assert.equal(group.subscription_member, undefined)
+  assert.equal(simulatedRoute(config, 'example.test')?.outbound, 'direct')
+})
 
 test('switching a domain group to Block replaces DNS results and refresh with the Block explanation', () => {
   const group: Group = { name: 'Domains', target: 'direct', entries: ['example.test'] }

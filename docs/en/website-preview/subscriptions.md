@@ -2,6 +2,8 @@
 
 Use a subscription when your provider gives you a feed of servers and keeps that list up to date. In a rule, select the subscription as the exit; KeenProxy picks a server from it according to your settings.
 
+For an installed preset, choose **Open rule**, select the subscription and pick a specific server. If it disappears or is disabled, matching traffic is blocked. Choose **Whole subscription** and apply to use the feed's selection again.
+
 ## Add a feed and choose a server mode
 
 ![Demo subscription card with refresh status, selection mode and member servers](../assets/screenshots/en-subscriptions.png)

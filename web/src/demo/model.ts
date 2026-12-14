@@ -1,7 +1,7 @@
 import dnsProfiles from '../../../internal/catalog/dns.json' with { type: 'json' }
 import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
-import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit } from '../activation.ts'
+import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit, simulatedSubscription } from '../activation.ts'
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
 import { dnsTunnelError, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
 import { inspectFakeIPGroup } from '../fakeIP.ts'
@@ -274,6 +274,9 @@ function validate(config: Config) {
   }
   for (const group of config.groups ?? []) {
     if (!targets.has(group.target)) throw new Error('Unknown group target')
+    if (group.subscription_member && (!group.preset || !subIds.includes(group.target))) {
+      throw new Error('subscription_member requires a preset with a subscription target')
+    }
     if (group.fake_ip != null && typeof group.fake_ip !== 'boolean') throw new Error('fake_ip: expected a boolean')
     if (group.fake_ip) {
       const { problem } = inspectFakeIPGroup(group, config)
@@ -543,7 +546,8 @@ function preview(config: Config, id: string, target: string, index?: number) {
   }
   const group = retainPresetActivation(previous, {
     name: preset.name,
-    target,
+    target: previous?.target ?? target,
+    subscription_member: previous?.subscription_member,
     entries: [...entries.values()].sort(),
     preset: { id, version: 'demo', base: [...nextBase.values()].sort(), auto_update: managed?.auto_update ?? false },
   })
@@ -607,15 +611,9 @@ function failover(saved: Config): Status['failover'] {
 // Derive summary counts and health from the synthetic applied configuration.
 function status(saved: Config, started: string, fetched: ReadonlySet<string>): Omit<Status, 'online_devices'> {
   const connections = saved.connections ?? []
-  const active = connections.filter(connection => connectionAvailable(connections, connection))
   const subscriptions = Object.fromEntries((saved.subscriptions ?? []).map(s => {
-    const members = active.filter(c => c.subscription === s.id).map(c => c.id)
-    const exit = s.disabled ? 'block'
-      : s.mode === 'manual' ? (s.selected && members.includes(s.selected) ? s.selected : 'block')
-        : members[0] ?? 'block'
     return [s.id, {
-      active: exit,
-      members: exit === 'block' ? ['block'] : members,
+      ...simulatedSubscription(saved, s),
       last_check: started, last_updated: started, pending: false,
       next_check: s.auto_update && !s.disabled ? new Date(Date.now() + (s.refresh_interval ?? 600) * 1000).toISOString() : undefined,
       userinfo: { upload: 12 * 2 ** 30, download: 47 * 2 ** 30, total: 200 * 2 ** 30, expire: Math.floor(Date.now() / 1000) + 30 * 86400 },

@@ -109,11 +109,7 @@ func (p Plan) InterfaceRuleCount() int {
 		chains++ // UDP
 	}
 	n += (interfaces*len(p.Sources) + len(p.SourcesIngress)) * chains
-	for _, m := range p.InterceptionBypass {
-		if m.Interface != "" && (m.Protocol == "tcp" || p.Mode == model.InterceptTProxy) {
-			n++
-		}
-	}
+	n += model.ScopedBypassCount(p.InterceptionBypass, p.Mode)
 	return n + len(p.ExcludedIngress)*chains
 }
 

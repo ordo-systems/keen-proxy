@@ -319,6 +319,7 @@ with open(sys.argv[1]) as f:
     config = json.load(f)
 if sys.argv[2] == "firewall-only":
     config["dns"]["bypass_sources"].append("192.168.77.10")
+    config["interception_bypass"][0]["destinations"] = ["198.51.100.4"]
 else:
     config["intercept"]["fwmark"] = 32768
 json.dump(config, sys.stdout)

@@ -43,7 +43,7 @@ func (e *IngressRuleBudgetMembership) Error() string { return e.err.Error() }
 func (e *IngressRuleBudgetMembership) Unwrap() error { return e.err }
 
 // ErrFakeIPPoolConflict means a real destination must not be used by the synthetic pool.
-var ErrFakeIPPoolConflict = errors.New("reserved FakeIP range overlaps a protected destination")
+var ErrFakeIPPoolConflict = model.ErrFakeIPPoolConflict
 
 // Input combines validated configuration with runtime address information.
 type Input struct {
@@ -208,16 +208,11 @@ func Compile(in Input) (Output, error) {
 		bypass = append(bypass, netip.PrefixFrom(a, 32))
 	}
 	fakeIPNames := c.FakeIPNames()
-	matches, err := c.BypassMatches()
+	matches, err := c.BypassMatches(len(fakeIPNames) != 0)
 	if err != nil {
 		return Output{}, fmt.Errorf("interception_bypass: %w", err)
 	}
 	if len(fakeIPNames) != 0 {
-		for _, match := range matches {
-			if match.Destination.Overlaps(fakeip.Prefix) {
-				return Output{}, fmt.Errorf("interception_bypass: %w (%s)", ErrFakeIPPoolConflict, match.Destination)
-			}
-		}
 		for _, prefixes := range [][]netip.Prefix{bypass, in.ProtectedPrefixes} {
 			for _, prefix := range prefixes {
 				if prefix.Overlaps(fakeip.Prefix) {

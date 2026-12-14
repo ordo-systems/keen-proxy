@@ -6,6 +6,18 @@ import (
 	"testing"
 )
 
+func TestInterceptionBypassFakeIPConflict(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	const body = `{"intercept":{"mode":"tproxy"},"groups":[{"name":"Office","target":"direct","fake_ip":true,"entries":["office.test"]}],"interception_bypass":[{"name":"Office","enabled":true,"sources":["192.168.7.10"],"destinations":["198.18.25.0/24"],"protocols":["tcp"]}]}`
+	for method, path := range map[string]string{"POST": "/api/config/validate", "PUT": "/api/config"} {
+		w := do(t, h, method, path, body, "secret", lan)
+		if w.Code != http.StatusUnprocessableEntity || d.applied != nil || !strings.Contains(w.Body.String(), "reserved FakeIP range") {
+			t.Errorf("%s: expected FakeIP conflict, got %d %s", method, w.Code, w.Body)
+		}
+	}
+}
+
 func TestPutInterceptionBypass(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()

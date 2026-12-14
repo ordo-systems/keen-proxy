@@ -39,12 +39,12 @@ interception_bypass:
 		t.Fatal(err)
 	}
 	for _, tt := range []struct{ script, match, action string }{
-		{ipt, netfilter.ChainTCP + " -i br0 -s 192.168.7.10/32 -d 203.0.113.0/28 -j RETURN", "-j REDIRECT"},
+		{ipt, netfilter.ChainTCP + " -i br0 -s 192.168.7.10/32 -d 203.0.113.0/28 -j RETURN", netfilter.ChainTCP + " -i br0 -s 192.168.7.0/24 -p tcp -j REDIRECT"},
 		{nft, `tcp_redirect iifname "br0" ip saddr 192.168.7.10/32 ip daddr 203.0.113.0/28 return`, "meta l4proto tcp redirect"},
 		{ipt, netfilter.ChainUDP + " -s 192.168.7.11/32 -d 203.0.113.50/32 -j RETURN", "-j TPROXY"},
 		{nft, "udp_tproxy ip saddr 192.168.7.12/32 ip daddr 203.0.113.50/32 return", "meta l4proto udp tproxy"},
 	} {
-		if i := strings.Index(tt.script, tt.match); i < 0 || i >= strings.LastIndex(tt.script, tt.action) ||
+		if i := strings.Index(tt.script, tt.match); i < 0 || i >= strings.Index(tt.script, tt.action) ||
 			strings.Count(tt.script, "203.0.113.") != 3 {
 			t.Fatalf("expected only three paired returns including %q before %q:\n%s", tt.match, tt.action, tt.script)
 		}

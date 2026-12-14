@@ -1,11 +1,17 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
 	"strings"
+
+	"github.com/ordo-systems/keen-proxy/internal/fakeip"
 )
+
+// ErrFakeIPPoolConflict prevents routing synthetic addresses as real hosts.
+var ErrFakeIPPoolConflict = errors.New("reserved FakeIP range overlaps a protected destination")
 
 // InterceptionBypass leaves matching application flows to the router.
 type InterceptionBypass struct {
@@ -25,7 +31,11 @@ type BypassMatch struct {
 
 // BypassMatches bounds the Cartesian product before expanding any rule, even
 // on a single LAN where the multi-interface rule budget does not apply.
-func (c *Config) BypassMatches() ([]BypassMatch, error) {
+func (c *Config) BypassMatches(fakeIPActive bool) ([]BypassMatch, error) {
+	if len(c.InterceptionBypass) == 0 {
+		return nil, nil
+	}
+	interfaces := c.LAN.IngressInterfaces()
 	const limit = 1024
 	remaining := limit
 	var matches []BypassMatch
@@ -33,7 +43,7 @@ func (c *Config) BypassMatches() ([]BypassMatch, error) {
 		if strings.TrimSpace(r.Name) == "" {
 			return nil, fmt.Errorf("[%d].name is required", i)
 		}
-		if r.Interface != "" && (!validIngressName(r.Interface) || !slices.Contains(c.LAN.IngressInterfaces(), r.Interface)) {
+		if r.Interface != "" && (!validIngressName(r.Interface) || !slices.Contains(interfaces, r.Interface)) {
 			return nil, fmt.Errorf("[%d].interface must be a configured LAN interface", i)
 		}
 		if len(r.Protocols) == 0 || len(r.Protocols) > 2 || (len(r.Protocols) == 2 && r.Protocols[0] == r.Protocols[1]) {
@@ -62,6 +72,13 @@ func (c *Config) BypassMatches() ([]BypassMatch, error) {
 		if !r.Enabled {
 			continue
 		}
+		if fakeIPActive {
+			for _, dst := range destinations {
+				if dst.Overlaps(fakeip.Prefix) {
+					return nil, fmt.Errorf("[%d].destinations: %w (%s)", i, ErrFakeIPPoolConflict, dst)
+				}
+			}
+		}
 		for _, proto := range r.Protocols {
 			for _, src := range sources {
 				for _, dst := range destinations {
@@ -71,6 +88,17 @@ func (c *Config) BypassMatches() ([]BypassMatch, error) {
 		}
 	}
 	return matches, nil
+}
+
+// ScopedBypassCount counts returns emitted once for a specific LAN, not per source policy.
+func ScopedBypassCount(matches []BypassMatch, mode InterceptMode) int {
+	n := 0
+	for _, m := range matches {
+		if m.Interface != "" && (m.Protocol == "tcp" || mode == InterceptTProxy) {
+			n++
+		}
+	}
+	return n
 }
 
 func bypassPrefixes(values []string) ([]netip.Prefix, error) {

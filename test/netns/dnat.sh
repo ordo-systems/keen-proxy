@@ -68,7 +68,8 @@ if [ "$backend" = native ]; then
 	ip -n dnat-wan addr add "$private_wan/32" dev lo
 	ip route add "$private_wan/32" via 198.51.100.2
 fi
-ip netns exec dnat-wan python3 "$work/echo.py" 198.51.100.2 ${private_wan:+"$private_wan"} >"$work/wan.log" &
+ip -n dnat-wan addr add 198.51.100.4/24 dev eth0
+ip netns exec dnat-wan python3 "$work/echo.py" 198.51.100.2 198.51.100.4 ${private_wan:+"$private_wan"} >"$work/wan.log" &
 wan=$!
 trap 'kill ${daemon:+"$daemon"} ${router_echo:+"$router_echo"} ${dns_server:+"$dns_server"} "$server" "$wan" 2>/dev/null || true; wait' EXIT
 
@@ -101,6 +102,10 @@ assert_native_bypass() {
 	probe dnat-client tcp 198.51.100.2 5201 192.168.77.12:0 '192.168.77.12'
 	probe dnat-client udp 198.51.100.2 5201 192.168.77.12:0 'nat 192.168.77.12'
 	probe dnat-client udp 198.51.100.2 443 192.168.77.12:0 'no reply'
+	probe dnat-client tcp 198.51.100.4 5201 192.168.77.12:0 '198.51.100.1'
+	if [ "${mode:-tproxy}" = tproxy ]; then
+		probe dnat-client udp 198.51.100.4 5201 192.168.77.12:0 'nat 198.51.100.1'
+	fi
 }
 if [ "$backend" = native ]; then
 	. /work/test/netns/nftables.sh

@@ -6,6 +6,14 @@ export function pinnedMember(config: Config | null, group: Group) {
   return config.connections?.find(c => c.subscription === group.target && c.id === group.subscription_member && !c.disabled)
 }
 
+// A draft repair does not restore traffic until Apply succeeds.
+export function appliedPinBlocked(applied: Config | null, group: Group): boolean {
+  if (!group.preset || !applied) return false
+  const matches = applied.groups?.filter(g => g.preset?.id === group.preset?.id) ?? []
+  const saved = matches.length === 1 ? matches[0] : matches.find(g => g.name === group.name)
+  return !!saved?.subscription_member && !saved.disabled && !pinnedMember(applied, saved)
+}
+
 export function setGroupTarget(group: Group, target: string) {
   if (group.target !== target) delete group.subscription_member
   group.target = target

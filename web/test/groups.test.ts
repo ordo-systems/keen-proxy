@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { groupKey, changeGroupTargets, groupDNSMode, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/groups.ts'
+import { appliedPinBlocked, groupKey, changeGroupTargets, groupDNSMode, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/groups.ts'
 import { ruleActive, ruleTotal, showGroupRuleCount, simulatedRoute } from '../src/activation.ts'
 import type { Config, Group } from '../src/types.ts'
 
@@ -29,6 +29,17 @@ test('unpinning restores the manual feed exit without falling back from unavaila
   assert.equal(exit(), 'block')
   config.connections = [a]
   assert.equal(exit(), 'block')
+})
+
+test('a draft repair leaves the applied pin warning until Apply', () => {
+  const group: Group = { name: 'Video', entries: ['example.test'], target: 'feed', subscription_member: 'gone',
+    preset: { id: 'video', version: 'v1', base: [], auto_update: false } }
+  const applied = { groups: [group], subscriptions: [{ id: 'feed' }], connections: [] } as Config
+  const draft = { ...group, subscription_member: undefined }
+  assert.equal(appliedPinBlocked(applied, draft), true)
+  assert.equal(appliedPinBlocked({ ...applied, groups: [draft] }, group), false)
+  group.disabled = true
+  assert.equal(appliedPinBlocked(applied, group), false)
 })
 
 test('a pinned preset never follows another feed and retargeting clears the pin', () => {

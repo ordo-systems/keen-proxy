@@ -87,7 +87,7 @@ const targets = computed(() => selectableTargets(target.value))
 function routeLabel(group: Group) {
   if (!group.subscription_member) return targetLabel(group.target)
   const member = pinnedMember(store.state.config, group)
-  return member ? `${targetLabel(group.target)} · ${member.name || member.id}` : t('subs.pinBlocked')
+  return member ? `${targetLabel(group.target)} · ${member.name || member.id}` : t('subs.pinUnavailable')
 }
 
 function selectSection(value: string) {

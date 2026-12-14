@@ -1,12 +1,27 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { NAlert, NCard, NForm, NFormItem, NInputNumber } from 'naive-ui'
+import { NAlert, NCard, NForm, NFormItem, NInputNumber, NSelect } from 'naive-ui'
 import { Cpu } from '@lucide/vue'
 import { store } from '../store'
-import { maxMemoryLimitMiB } from '../types'
+import { logLevels, maxMemoryLimitMiB, type LogLevel } from '../types'
 
 const { t } = useI18n()
+const logOptions = computed(() => logLevels.map(value => ({ value, label: t(`settings.logLevels.${value}`) })))
+const logLevel = computed<LogLevel>({
+  get: () => store.state.config?.system?.log_level ?? 'info',
+  set(value) {
+    const cfg = store.state.config
+    if (!cfg) return
+    cfg.system ??= {}
+    if (value === 'info') {
+      delete cfg.system.log_level
+      if (!Object.keys(cfg.system).length) delete cfg.system
+    } else {
+      cfg.system.log_level = value
+    }
+  },
+})
 
 // Empty uses the daemon default (startup Go limit or 768 MiB); clear omits the override.
 const memoryLimit = computed<number | null>({
@@ -31,6 +46,12 @@ const memoryLimit = computed<number | null>({
 <template>
   <NCard size="small">
     <template #header><span class="hdr"><Cpu :size="16" /> {{ t('settings.system') }}</span></template>
+    <NForm label-placement="top">
+      <NFormItem :label="t('settings.logLevel')">
+        <NSelect v-model:value="logLevel" :options="logOptions" :input-props="{ 'aria-label': t('settings.logLevel') }" style="max-width: 320px" />
+      </NFormItem>
+    </NForm>
+    <p class="hint">{{ t('settings.logLevelHint') }}</p>
     <p class="hint">{{ t('settings.memoryLimitHint') }}</p>
     <NAlert type="warning" :show-icon="false">{{ t('settings.memoryLimitWarn') }}</NAlert>
     <NForm label-placement="top" style="margin-top: 12px">

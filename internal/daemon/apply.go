@@ -298,6 +298,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	} else if save {
 		saveErr = d.persistConfig(cfg, false)
 	}
+	d.journals.SetLogLevel(cfg.System.LogLevel)
 	d.unsaved = nil
 	if saveErr != nil {
 		d.unsaved = cfg

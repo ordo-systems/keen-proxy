@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-// Handler mirrors slog records into the system journal, excluding debug messages.
+// Handler mirrors slog records into the system journal.
 type Handler struct {
 	slog.Handler
 	J      *Journal
@@ -27,9 +27,20 @@ func NewHandler(next slog.Handler, j *Journal) *Handler {
 	return &Handler{Handler: next, J: j}
 }
 
-// Handle mirrors non-debug records before forwarding them to the wrapped handler.
+func (j *Journal) debugEnabled() bool {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.logLevel == "debug"
+}
+
+// Enabled lets the journal opt into debug without changing the console threshold.
+func (h *Handler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.Handler.Enabled(ctx, level) || (level == slog.LevelDebug && h.J.debugEnabled())
+}
+
+// Handle keeps routine diagnostics in memory even when file writes are disabled.
 func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
-	if r.Level >= slog.LevelInfo {
+	if r.Level >= slog.LevelInfo || h.J.debugEnabled() {
 		var b strings.Builder
 		b.WriteString(r.Message)
 		add := func(a slog.Attr) bool {
@@ -42,7 +53,10 @@ func (h *Handler) Handle(ctx context.Context, r slog.Record) error {
 		r.Attrs(add)
 		h.J.Add(Entry{Time: r.Time, Level: levelName(r.Level), Source: "keenproxy", Message: b.String()})
 	}
-	return h.Handler.Handle(ctx, r)
+	if h.Handler.Enabled(ctx, r.Level) {
+		return h.Handler.Handle(ctx, r)
+	}
+	return nil
 }
 
 // WithAttrs preserves journal mirroring while adding attributes to the wrapped handler.
@@ -61,6 +75,8 @@ func levelName(l slog.Level) string {
 		return "ERROR"
 	case l >= slog.LevelWarn:
 		return "WARN"
+	case l < slog.LevelInfo:
+		return "DEBUG"
 	}
 	return "INFO"
 }
@@ -245,8 +261,13 @@ func recordSingBoxLine(line string, j *Journal, mirror io.Writer, now time.Time)
 	level, msg := "INFO", line
 	if m := reSingBox.FindStringSubmatch(line); m != nil {
 		switch m[1] {
-		case "TRACE", "DEBUG":
+		case "TRACE":
 			return
+		case "DEBUG":
+			if j == nil || !j.debugEnabled() {
+				return
+			}
+			level = "DEBUG"
 		case "INFO":
 			level = "INFO"
 		case "WARN":

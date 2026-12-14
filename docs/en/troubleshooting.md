@@ -52,6 +52,8 @@ Look for `startup phase started` and `startup phase finished` in the System jour
 
 ## Journal entries disappear after a restart
 
+Check the [journal file level](user-guide.md#journal-files) first. At `warning` or `error`, routine startup messages and route decisions stay in memory only. At `silent`, no new entries survive a restart. Select `info` and apply before reproducing a startup issue.
+
 Check available space and permissions for the journal directory. For each affected journal, KeenProxy reports `journal persistence paused` with the affected path once per outage in the live System journal. The panel warning does not survive a restart. It also goes to standard error, which the native OpenWrt service forwards to the system log.
 
 KeenProxy waits at least one minute after each failed attempt before trying again on the next entry or repeated message that can be saved. If rotation fails, it does not append beyond the file's size limit. Skipped entries are not replayed after recovery, but a new occurrence of a repeated message can save its current count. Entries above the size limit stay in memory only.

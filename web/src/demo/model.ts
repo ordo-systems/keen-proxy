@@ -10,7 +10,7 @@ import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../groups.ts'
 import { inNet, isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
 import { directSourceIP, directSourceKeys } from '../directSources.ts'
 import { validGeoSiteCatalogURL } from '../nativeRuleSets.ts'
-import { maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DirectSourceAddress, type DirectSourceSettings, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
+import { logLevels, maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DirectSourceAddress, type DirectSourceSettings, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
 export const demoDirectSources: readonly DirectSourceAddress[] = [
   { address: '192.168.7.1', interface: 'br0' },
@@ -279,6 +279,8 @@ function validate(config: Config) {
       if (canonicalEntry(entry).type === 'invalid') throw new Error(`Not a domain, IP, or subnet: ${entry}`)
     }
   }
+  const level = config.system?.log_level
+  if (level != null && !logLevels.includes(level)) throw new Error('Invalid system.log_level')
   const limit = config.system?.memory_limit_mib
   if (limit != null && (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > maxMemoryLimitMiB)) {
     throw new Error('memory limit must be a positive integer number of MiB')

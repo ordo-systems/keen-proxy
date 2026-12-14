@@ -79,6 +79,13 @@ test('demo validates dedicated UDP groups, preserving saved state on invalid App
   assert.deepEqual(demo.config().groups?.[index + 1], { name: 'Plain', target: 'direct', entries: ['plain.test'] })
 })
 
+test('demo keeps a file log level without a memory limit and rejects unknown levels', () => {
+  const demo = createDemo()
+  demo.save({ ...demo.config(), system: { log_level: 'silent' } })
+  assert.throws(() => demo.save({ ...demo.config(), system: { log_level: 'verbose' as never } }), /log_level/)
+  assert.deepEqual(demo.config().system, { log_level: 'silent' })
+})
+
 test('demo memory limit survives Apply, omits a clear, and rejects invalid values', () => {
   const demo = createDemo()
   assert.equal(demo.config().system, undefined)

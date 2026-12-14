@@ -381,17 +381,18 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	}
 	started := time.Now()
 	timing := startupTiming{log: d.log}
-	phase := timing.begin("configuration")
 	cfg := d.opt.InitialConfig
 	d.opt.InitialConfig = nil
 	if cfg == nil {
 		var err error
 		cfg, err = configstore.Load(d.opt.ConfigPath)
 		if err != nil {
-			timing.end("configuration", phase, false)
+			timing.end("configuration", started, false)
 			return nil, atConfigStage(err, "load configuration: "+configstore.DiagnosticReason(err))
 		}
 	}
+	d.journals.SetLogLevel(cfg.System.LogLevel)
+	phase := timing.begin("configuration")
 	d.confirmConfigStorageLocked()
 	catalog.AutoUpdate(cfg)
 	nativeNFT := cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables

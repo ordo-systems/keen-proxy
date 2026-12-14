@@ -2,6 +2,7 @@ import { computed, reactive, ref, shallowRef, toRaw, watch } from 'vue'
 import { api } from './api'
 import { ApiError } from './apiError'
 import { dnsUpstreamsIncomplete } from './dnsSettings'
+import { draftReview, matchGroups } from './draftReview'
 import { isLANClientIP, isLANNetworkCIDR } from './lanDiscovery'
 import { openWrtScopeIssues } from './openwrtScope'
 import { t } from './i18n'
@@ -20,6 +21,9 @@ const state = reactive({
   tokenRequired: false,
 })
 const appliedConfig = computed(() => (state.saved ? (JSON.parse(state.saved) as Config) : null))
+// Explicit renames remember which saved occurrence the editable group came
+// from without persisting its review identity in the Apply payload.
+const renamedGroups = shallowRef(new WeakMap<Group, string>())
 let statusRequest = 0
 let statusSettled = 0
 let devicesRequest = 0
@@ -116,6 +120,7 @@ function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> 
     const cfg = normalize(result)
     removedOpenWrtScope.value = undefined
     const unchanged = JSON.stringify(state.config) === sent
+    renamedGroups.value = new WeakMap()
     state.saved = JSON.stringify(cfg)
     if (unchanged) {
       state.config = cfg
@@ -208,7 +213,12 @@ function readConfig(load: boolean): Promise<void> {
     // Undo. A scope applied elsewhere supersedes any such pending draft.
     if (cfg.openwrt_scope && !applied?.openwrt_scope) removedOpenWrtScope.value = undefined
     // A dirty draft keeps its own base: only a successful Apply can rebase it.
-    if (!store.dirty.value) state.config = cfg
+    const dirty = store.dirty.value
+    // When the saved groups catch up, their names supersede earlier rename claims.
+    if (!dirty || JSON.stringify(cfg.groups) === JSON.stringify(state.config?.groups)) {
+      renamedGroups.value = new WeakMap()
+    }
+    if (!dirty) state.config = cfg
     state.saved = saved
     if (load) {
       state.error = ''
@@ -253,6 +263,8 @@ export const store = {
   state,
   dirty: computed(() => state.config !== null && JSON.stringify(state.config) !== state.saved),
   applied: appliedConfig,
+  review: computed(() => draftReview(appliedConfig.value, state.config,
+    group => renamedGroups.value.get(toRaw(group)))),
   invalidDNSUpstreams,
   invalidOpenWrtScope,
   groupRenameLocked,
@@ -275,6 +287,12 @@ export const store = {
     const config = state.config
     if (!config?.groups?.includes(group) || group.name === name) return
     const previous = group.name
+    const raw = toRaw(group)
+    const renamed = renamedGroups.value
+    const original = matchGroups(appliedConfig.value?.groups ?? [], config.groups,
+      item => renamed.get(toRaw(item))).get(group)
+    if (original === undefined) renamed.delete(raw)
+    else renamed.set(raw, original)
     const scope = config.openwrt_scope
     const undo = removedOpenWrtScope.value
     const saved = appliedConfig.value?.openwrt_scope?.group
@@ -326,7 +344,19 @@ export const store = {
     const revision = state.config?.revision
     if (revision !== undefined) c.revision = revision
     // Preset previews continue the same draft; imported backups replace it.
-    if (!preserveUndo) renamedAppliedScopeGroup.value = undefined
+    if (!preserveUndo) {
+      renamedAppliedScopeGroup.value = undefined
+      renamedGroups.value = new WeakMap()
+    } else {
+      // Staging a preset clones existing groups in place and may append one.
+      // Transfer only known renames, never the identity of a new group.
+      const renamed = renamedGroups.value
+      state.config?.groups?.forEach((group, index) => {
+        const original = renamed.get(toRaw(group))
+        const next = c.groups?.[index]
+        if (original !== undefined && next?.name === group.name) renamed.set(toRaw(next), original)
+      })
+    }
     const undo = preserveUndo && !c.openwrt_scope ? removedOpenWrtScope.value : undefined
     const next = normalize(c)
     if (undo) {
@@ -355,6 +385,7 @@ export const store = {
     state.applying = false
     removedOpenWrtScope.value = undefined
     renamedAppliedScopeGroup.value = undefined
+    renamedGroups.value = new WeakMap()
     state.config = null
     state.saved = ''
     state.error = ''
@@ -454,6 +485,7 @@ export const store = {
     if (state.applying) return
     removedOpenWrtScope.value = undefined
     renamedAppliedScopeGroup.value = undefined
+    renamedGroups.value = new WeakMap()
     if (state.saved) state.config = JSON.parse(state.saved)
     state.error = ''
     setRefused(undefined)

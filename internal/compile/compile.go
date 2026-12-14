@@ -43,7 +43,7 @@ func (e *IngressRuleBudgetMembership) Error() string { return e.err.Error() }
 func (e *IngressRuleBudgetMembership) Unwrap() error { return e.err }
 
 // ErrFakeIPPoolConflict means a real destination must not be used by the synthetic pool.
-var ErrFakeIPPoolConflict = errors.New("reserved FakeIP range overlaps a protected destination")
+var ErrFakeIPPoolConflict = model.ErrFakeIPPoolConflict
 
 // Input combines validated configuration with runtime address information.
 type Input struct {
@@ -208,6 +208,10 @@ func Compile(in Input) (Output, error) {
 		bypass = append(bypass, netip.PrefixFrom(a, 32))
 	}
 	fakeIPNames := c.FakeIPNames()
+	matches, err := c.BypassMatches(len(fakeIPNames) != 0)
+	if err != nil {
+		return Output{}, fmt.Errorf("interception_bypass: %w", err)
+	}
 	if len(fakeIPNames) != 0 {
 		for _, prefixes := range [][]netip.Prefix{bypass, in.ProtectedPrefixes} {
 			for _, prefix := range prefixes {
@@ -247,6 +251,8 @@ func Compile(in Input) (Output, error) {
 		FWMark:            c.Intercept.FWMark,
 		Bypass:            bypass,
 		ProtectedPrefixes: in.ProtectedPrefixes,
+
+		InterceptionBypass: matches,
 	}
 	if scope != nil {
 		plan.OpenWrtScope = &scope.plan
@@ -605,11 +611,12 @@ func failover(c *model.Config) ([]FailoverChain, map[string]string) {
 // the first member; the daemon applies manual selection at runtime so changing
 // it never restarts the engine.
 type SubscriptionChain struct {
-	ID       string   // subscription ID referenced by groups and clients
-	Tag      string   // selector tag
-	Mode     string   // auto (best latency) or manual
-	Selected string   // manual member selection
-	Members  []string // enabled member IDs; block when the subscription has no exit
+	ID          string   // subscription ID referenced by groups and clients
+	Tag         string   // selector tag
+	Mode        string   // auto (best latency) or manual
+	Selected    string   // manual member selection
+	ManualOrder []string // primary and enabled backups, independent of engine order
+	Members     []string // enabled member IDs; block when the subscription has no exit
 }
 
 // DefaultMember is the member a subscription starts with before probing.
@@ -640,6 +647,17 @@ func subscriptions(c *model.Config, tags map[string]string) []SubscriptionChain 
 			if s.Mode == model.SubscriptionManual && !slices.Contains(sc.Members, s.Selected) {
 				// A missing or disabled manual selection must never use another exit.
 				sc.Members = nil
+			} else if len(s.ManualBackups) > 0 {
+				enabled := make(map[string]bool, len(sc.Members))
+				for _, id := range sc.Members {
+					enabled[id] = true
+				}
+				sc.ManualOrder = []string{s.Selected}
+				for _, id := range s.ManualBackups {
+					if enabled[id] {
+						sc.ManualOrder = append(sc.ManualOrder, id)
+					}
+				}
 			}
 		}
 		if len(sc.Members) == 0 {

@@ -148,7 +148,29 @@ function validateIngress({ lan, dns, networks, clients }: Config) {
       throw new Error('dns.listen: multiple LAN interfaces require the IPv4 wildcard address (0.0.0.0) and a valid port')
     }
   }
-  return { primary, listen }
+  return { primary, listen, interfaces: seen }
+}
+
+// Check the editable rule fields, leaving prefix and firewall semantics to the router.
+function validateInterceptionBypass(rules: Config['interception_bypass'], interfaces: ReadonlySet<string>) {
+  if (rules != null && !Array.isArray(rules)) throw new Error('interception_bypass: expected a list of rules')
+  for (const [index, rule] of rules?.entries() ?? []) {
+    const path = `interception_bypass[${index}]`
+    if (typeof rule?.name !== 'string' || !rule.name.trim()) throw new Error(`${path}.name: required`)
+    const { enabled, interface: name, protocols } = rule
+    if (enabled != null && typeof enabled !== 'boolean') throw new Error(`${path}.enabled: expected a boolean`)
+    if (name != null && name !== '' && !interfaces.has(name)) throw new Error(`${path}.interface: must be a configured LAN interface`)
+    for (const field of ['sources', 'destinations'] as const) {
+      const entries = rule[field]
+      if (!Array.isArray(entries) || !entries.length || entries.some(value => typeof value !== 'string' || !value.trim())) {
+        throw new Error(`${path}.${field}: expected at least one address or network, with no blank entries`)
+      }
+    }
+    if (!Array.isArray(protocols) || !protocols.length || protocols.some(value => value !== 'tcp' && value !== 'udp') ||
+      new Set(protocols).size !== protocols.length) {
+      throw new Error(`${path}.protocols: expected tcp, udp or both without duplicates`)
+    }
+  }
 }
 
 const wireGuardKey = /^[A-Za-z0-9+/]{43}=$/
@@ -202,6 +224,7 @@ function validate(config: Config) {
     }
   }
   const ingress = validateIngress(config)
+  validateInterceptionBypass(config.interception_bypass, ingress.interfaces)
   for (const [index, network] of config.networks?.entries() ?? []) {
     if (!isLANNetworkCIDR(network.cidr)) throw new Error(`networks[${index}].cidr: expected an IPv4 CIDR`)
     validateDirectSources(network, `networks[${index}]`)

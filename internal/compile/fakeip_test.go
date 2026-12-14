@@ -19,6 +19,14 @@ func TestFakeIPFenceAndPoolConflictRequireActiveNames(t *testing.T) {
 	if err != nil || !out.Plan.FakeIP {
 		t.Fatalf("active group did not reserve the pool: %v", err)
 	}
+	cfg.InterceptionBypass = []model.InterceptionBypass{{
+		Name: "Overlap", Enabled: true, Sources: []string{"192.168.7.10"},
+		Destinations: []string{"198.18.25.0/24"}, Protocols: []string{"tcp"},
+	}}
+	if _, err := Compile(in); !errors.Is(err, ErrFakeIPPoolConflict) {
+		t.Fatalf("active group accepted a bypass into the synthetic pool: %v", err)
+	}
+	cfg.InterceptionBypass = nil
 	in.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix("198.18.25.0/24")}
 	if _, err := Compile(in); !errors.Is(err, ErrFakeIPPoolConflict) {
 		t.Fatalf("active group accepted protected range overlap: %v", err)

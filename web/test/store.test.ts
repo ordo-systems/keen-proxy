@@ -4,8 +4,12 @@ import { beforeEach, test } from 'node:test'
 import 'naive-ui'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
+import { importConnections, suggestedConnectionName } from '../src/connectionDraft.ts'
+import { createDemo } from '../src/demo/model.ts'
+import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts'
 import { moveGroup, udpPortsFromText } from '../src/groups.ts'
 import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
+import { addBackup, moveBackup, selectMember, setMode } from '../src/subscriptionOrder.ts'
 import type { Client, Config, Device, Session, Status } from '../src/types.ts'
 
 register('./local-ts-resolver.mjs', import.meta.url)
@@ -56,6 +60,347 @@ beforeEach(() => {
   store.state.status = null
   store.state.statusError = ''
   store.state.devices = []
+})
+
+test('browser demo reviews multiple screens locally and clears them on Apply', async (t) => {
+  const demo = createDemo()
+  store.setDraft(demo.config())
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  draft.groups!.find(g => g.name === 'AI services')!.target = 'direct'
+  draft.dns.bypass_sources = []
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('review must run offline'))
+  assert.deepEqual(store.review.value.map(s => s.section), ['groups', 'dns'])
+  assert.equal(fetch.mock.callCount(), 0)
+  t.mock.method(api, 'saveConfig', async (c: Config) => demo.save(c))
+  t.mock.method(api, 'status', async () => status('2026-11-30T21:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  await store.apply()
+  assert.deepEqual(store.review.value, [])
+  assert.equal(store.dirty.value, false)
+})
+
+test('review compares the saved snapshot by identity without discovery, revision or sort noise', () => {
+  const c = scopedConfig()
+  c.groups!.push({ name: 'Books', target: 'direct', entries: ['books.example'] })
+  c.clients = ['01', '02'].map(mac => ({ mac, name: mac }))
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  draft.clients!.reverse()
+  draft.revision = 'old'
+  assert.deepEqual(store.review.value, [])
+  draft.firewall = { backend: 'nftables' }
+  draft.openwrt_scope!.ingress = 'br-test'
+  draft.groups!.reverse()
+  draft.groups![0]!.target = 'work'
+  const snapshot = JSON.stringify(draft)
+  const review = store.review.value
+  assert.equal(review.find(s => s.section === 'groups')?.changed, 2)
+  const text = JSON.stringify(review)
+  for (const value of ['Books', 'Direct', 'Work VPN', '1 → 2', '2 → 1', 'br0 → br-test', 'nftables']) {
+    assert.ok(text.includes(value), value)
+  }
+  assert.equal(JSON.stringify(draft), snapshot)
+  store.renameGroup(draft.groups![0]!, 'Reading')
+  assert.match(JSON.stringify(store.review.value), /Books → Reading/)
+  draft.clients!.push({ name: 'First', mac: '' }, { name: 'Second', mac: '' })
+  assert.equal(store.review.value.find(s => s.section === 'clients')?.added, 2)
+  store.discard()
+  assert.deepEqual(store.review.value, [])
+})
+
+test('review reports GeoIP and overlapping network order without changing the PUT', async (t) => {
+  const c = config()
+  c.revision = 'baseline'
+  c.geoip.databases = ['a', 'b'].map(id => ({ id, enabled: true }))
+  c.networks = [
+    { name: 'Wide', cidr: '192.0.2.0/24', mode: 'off' },
+    { name: 'Narrow', cidr: '192.0.2.0/25', mode: 'split' },
+  ]
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const reordered = JSON.parse(store.state.saved) as Config
+  reordered.networks!.reverse()
+  reordered.geoip.databases.reverse()
+  store.setDraft(reordered)
+  const expected = JSON.stringify(reordered)
+  for (const section of ['networks', 'databases']) {
+    const summary = store.review.value.find(s => s.section === section)
+    assert.equal(summary?.changed, 2)
+    assert.match(summary!.rows[0]!.details.join(), /1 → 2/)
+    assert.match(summary!.rows[1]!.details.join(), /2 → 1/)
+  }
+  const sent: Sent[] = []
+  t.mock.method(api, 'status', async () => status('2026-11-30T21:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.equal(init.method, 'PUT')
+    record(sent, url, init)
+    return new Response(init.body as string)
+  })
+  await store.apply()
+  assert.deepEqual(sent.map(s => s.body), [expected])
+  assert.deepEqual(store.review.value, [])
+})
+
+test('a bundled preset preview preserves the original identity of a renamed group', () => {
+  store.setDraft(scopedConfig())
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  store.renameGroup(draft.groups![0]!, 'Office')
+  const snapshot = snapshotBundledPreset(draft, 'new')
+  const updated = JSON.parse(snapshot.contents) as Config
+  updated.groups!.push({ name: 'New', target: 'direct', entries: [],
+    preset: { id: 'new', version: '1', base: [], auto_update: false } })
+  const result = { config: updated, diff: { added: [], removed: [] } }
+  const next = stageBundledPreset({ snapshot, result }, draft, false)!
+  store.setDraft(next, { preserveUndo: true })
+  const groups = store.review.value.find(s => s.section === 'groups')!
+  assert.deepEqual([groups.added, groups.changed, groups.removed], [1, 1, 0])
+  assert.match(JSON.stringify(groups), /Work → Office/)
+  store.renameGroup(store.state.config!.groups![0]!, 'Work')
+  assert.equal(store.review.value.find(s => s.section === 'groups')?.changed, 0)
+})
+
+for (const newName of ['Work', 'Other']) {
+  test(`review reserves the renamed group's original name when a new group becomes ${newName}`, () => {
+    const c = scopedConfig()
+    delete c.openwrt_scope
+    store.setDraft(c)
+    store.state.saved = JSON.stringify(c)
+    const draft = store.state.config!
+    const groups = draft.groups!
+    const office = groups[0]!
+    store.renameGroup(office, 'Office')
+    groups.push({ name: 'Work', target: 'direct', entries: ['new.example'] })
+    const added = groups[1]!
+    assert.equal(moveGroup(groups, added, office), true)
+    if (newName !== 'Work') store.renameGroup(added, newName)
+
+    const review = store.review.value.find(s => s.section === 'groups')!
+    assert.deepEqual(review.rows.map(({ change, name }) => [change, name]), [
+      ['changed', 'Office'], ['added', newName],
+    ])
+    assert.deepEqual(review.rows[0]!.details, ['Name: Work → Office', 'Priority in tier: 1 → 2'])
+  })
+}
+
+test('review reports only an addition after renaming an appended same-name group', () => {
+  const c = scopedConfig()
+  delete c.openwrt_scope
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const groups = store.state.config!.groups!
+  groups.push({ name: 'Work', target: 'direct', entries: ['new.example'] })
+  store.renameGroup(groups[1]!, 'Other')
+
+  const review = store.review.value.find(s => s.section === 'groups')!
+  assert.deepEqual(review.rows.map(({ change, name }) => [change, name]), [['added', 'Other']])
+  assert.ok(review.rows[0]!.details.includes('Route: — → Direct'))
+})
+
+for (const index of [0, 1]) {
+  test(`review pairs saved same-name occurrences when renaming occurrence ${index + 1}`, () => {
+    const c = scopedConfig()
+    delete c.openwrt_scope
+    c.groups!.push({ name: 'Work', target: 'direct', entries: ['second.example'] })
+    store.setDraft(c)
+    store.state.saved = JSON.stringify(c)
+    store.renameGroup(store.state.config!.groups![index]!, 'Office')
+
+    assert.deepEqual(store.review.value.find(s => s.section === 'groups')?.rows, [
+      { change: 'changed', name: 'Office', details: ['Name: Work → Office'] },
+    ])
+  })
+}
+
+test('review keeps a group rename after a background DNS refresh without rebasing the draft', async (t) => {
+  const c = { ...scopedConfig(), revision: 'original' }
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  store.renameGroup(draft.groups![0]!, 'Office')
+  const renamed = store.review.value.find(s => s.section === 'groups')!
+
+  const refreshed = { ...scopedConfig(), revision: 'background' }
+  refreshed.dns.upstreams = ['tls://background.example']
+  t.mock.method(api, 'config', async () => refreshed)
+  await store.syncConfig()
+
+  assert.deepEqual(store.review.value.find(s => s.section === 'groups'), renamed)
+  assert.strictEqual(store.state.config, draft)
+  assert.equal(draft.revision, 'original')
+  assert.deepEqual(draft.dns.upstreams, ['tls://dns.example'])
+  assert.equal(store.applied.value?.revision, 'background')
+  assert.deepEqual(store.applied.value?.dns.upstreams, ['tls://background.example'])
+
+  store.discard()
+  assert.deepEqual(store.review.value, [])
+  assert.equal(store.state.config!.revision, 'background')
+  store.renameGroup(store.state.config!.groups![0]!, 'Library')
+  assert.match(JSON.stringify(store.review.value), /Work → Library/)
+})
+
+test('review drops a stale original when a background snapshot already contains the renamed group', async (t) => {
+  const c = { ...scopedConfig(), revision: 'original' }
+  delete c.openwrt_scope
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  store.renameGroup(draft.groups![0]!, 'Office')
+  const refreshed = { ...scopedConfig(), revision: 'background' }
+  delete refreshed.openwrt_scope
+  refreshed.groups![0]!.name = 'Office'
+  t.mock.method(api, 'config', async () => refreshed)
+  await store.syncConfig()
+
+  assert.deepEqual(store.review.value, [])
+  assert.strictEqual(store.state.config, draft)
+  assert.equal(draft.revision, 'original')
+  assert.equal(store.applied.value?.revision, 'background')
+  assert.equal(store.dirty.value, true)
+})
+
+test('review clears a reused original after background groups converge with the dirty draft', async (t) => {
+  const c = { ...scopedConfig(), revision: 'original' }
+  delete c.openwrt_scope
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  const groups = draft.groups!
+  const office = groups[0]!
+  store.renameGroup(office, 'Office')
+  const work = { name: 'Work', target: 'direct', entries: ['new.example'] }
+  groups.push(work)
+  const added = groups[1]!
+  assert.equal(moveGroup(groups, added, office), true)
+
+  const refreshed = { ...scopedConfig(), revision: 'background' }
+  delete refreshed.openwrt_scope
+  refreshed.groups![0]!.name = 'Office'
+  refreshed.groups!.unshift({ ...work, entries: ['new.example'] })
+  t.mock.method(api, 'config', async () => refreshed)
+  await store.syncConfig()
+
+  assert.deepEqual(store.review.value, [])
+  assert.strictEqual(store.state.config, draft)
+  assert.equal(draft.revision, 'original')
+  assert.equal(store.applied.value?.revision, 'background')
+  assert.equal(store.dirty.value, true)
+  draft.dns.bypass_sources = []
+  assert.deepEqual(store.review.value.map(s => s.section), ['dns'])
+  store.renameGroup(added, 'Other')
+  assert.deepEqual(store.review.value.find(s => s.section === 'groups')?.rows, [
+    { change: 'changed', name: 'Other', details: ['Name: Work → Other'] },
+  ])
+})
+
+test('review resets group renames after Apply even when later edits keep the draft', async (t) => {
+  const c = scopedConfig()
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  store.renameGroup(draft.groups![0]!, 'Office')
+  const reply = Promise.withResolvers<void>()
+  t.mock.method(api, 'saveConfig', async (snapshot: Config) => {
+    await reply.promise
+    return { ...snapshot, revision: 'applied' }
+  })
+  t.mock.method(api, 'status', async () => status('applied'))
+  const apply = store.apply()
+  draft.dns.bypass_sources = []
+  reply.resolve()
+  await apply
+
+  assert.strictEqual(store.state.config, draft)
+  assert.deepEqual(store.review.value.map(s => s.section), ['dns'])
+  store.renameGroup(draft.groups![0]!, 'Library')
+  assert.match(JSON.stringify(store.review.value), /Office → Library/)
+})
+
+test('review distinguishes unnamed and ambiguous route references across both snapshots', () => {
+  for (const name of ['', '   ', 'Office']) {
+    const c = scopedConfig()
+    c.connections!.push({ id: 'east', name, type: 'link' })
+    c.groups![0]!.target = 'east'
+    c.connections![0]!.fallback = 'east'
+    c.dns.connection = 'east'
+    store.setDraft(c)
+    store.state.saved = JSON.stringify(c)
+    const draft = store.state.config!
+    // Neither side alone contains duplicate names.
+    draft.connections!.pop()
+    draft.subscriptions = [{ id: 'west', name: name.trim(), mode: 'auto', url: 'https://SECRET-feed', auto_update: false }]
+    draft.groups![0]!.target = 'west'
+    draft.connections![0]!.fallback = 'west'
+    draft.dns.connection = 'west'
+    const snapshot = JSON.stringify(draft)
+    for (const section of ['groups', 'connections', 'dns']) {
+      const details = store.review.value.find(s => s.section === section)!.rows[0]!.details
+      assert.match(details.join(), /east → west/)
+    }
+    assert.equal(JSON.stringify(draft), snapshot)
+    assert.doesNotMatch(JSON.stringify(store.review.value), /SECRET/)
+  }
+})
+
+test('review disambiguates names shared within a draft but never displays unsafe fallback IDs', () => {
+  const c = scopedConfig()
+  c.connections!.push({ id: 'east', name: 'Office', type: 'link' }, { id: 'west', name: ' Office ', type: 'link' })
+  c.groups![0]!.target = 'east'
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  draft.groups![0]!.target = 'west'
+  assert.match(JSON.stringify(store.review.value), /east → west/)
+  draft.connections![2]!.id = 'PresharedKey = SECRET-id'
+  draft.connections![2]!.name = ''
+  draft.groups![0]!.target = draft.connections![2]!.id
+  draft.dns.connection = 'ss://SECRET-unknown'
+  assert.doesNotMatch(JSON.stringify(store.review.value), /SECRET/)
+})
+
+test('review conceals secret assignments in imported names, route labels and short lists', () => {
+  const c = scopedConfig()
+  const profiles = importConnections(JSON.stringify({ type: 'socks', tag: 'PresharedKey = SYNTHETIC' }), 'profile.json')
+  const name = suggestedConnectionName(profiles, null)
+  assert.equal(name, 'PresharedKey = SYNTHETIC')
+  c.connections!.push({ ...profiles[0]!, id: 'removed', name })
+  c.groups![0]!.target = 'removed'
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(c)
+  const draft = store.state.config!
+  draft.connections![0]!.name = 'password: SYNTHETIC-edit'
+  draft.connections![1] = { ...profiles[0]!, id: 'added', name: 'token=SYNTHETIC-add' }
+  draft.groups![0]!.target = 'added'
+  draft.groups![0]!.entries = ['safe.example', 'pre_shared_key = SYNTHETIC-list']
+  const rendered = JSON.stringify(store.review.value)
+  assert.match(rendered, /safe\.example/)
+  assert.doesNotMatch(rendered, /SYNTHETIC/)
+})
+
+test('review never includes private values, even on insertion and deletion', () => {
+  const c = scopedConfig()
+  c.connections![0]!.outbound = { password: 'SECRET-old' }
+  c.connections!.push({ id: 'gone', name: 'Gone', type: 'link', link: 'ss://SECRET-link' })
+  store.setDraft(c)
+  store.state.saved = JSON.stringify(store.state.config)
+  const draft = store.state.config!
+  draft.connections![0]!.outbound = { password: 'SECRET-new' }
+  draft.connections![1] = { id: 'new', name: 'New', type: 'amneziawg', amneziawg: 'SECRET-key' }
+  draft.subscriptions = [{ id: 'sub', name: 'Feed', mode: 'auto', url: 'https://SECRET-feed', auto_update: true }]
+  draft.api.token_file = 'SECRET-file'
+  draft.dns.upstreams = ['https://SECRET-dns']
+  draft.groups![0]!.entries = Array.from({ length: 10000 }, (_, i) => `${i}.example`)
+  const review = store.review.value
+  const profiles = review.find(s => s.section === 'connections')!
+  assert.deepEqual([profiles.added, profiles.changed, profiles.removed], [1, 1, 1])
+  const text = JSON.stringify(review)
+  assert.doesNotMatch(text, /SECRET|9999\.example/)
+  assert.match(text, /10000/)
+  draft.api.token_file = 'panel.token'
+  assert.ok(!store.review.value.some(s => s.section === 'api'))
 })
 
 test('the shared draft treats empty and omitted additional ingress interfaces alike', () => {
@@ -115,6 +460,42 @@ test('Direct source edits share Apply and Discard with the rest of the draft', a
   store.discard()
   assert.equal(store.state.config!.clients![0].direct_source_ipv4, 'system')
   assert.equal(store.dirty.value, false)
+})
+
+test('subscription backup order and primary selection share the Apply draft', async (t) => {
+  const draft = store.state.config!
+  draft.subscriptions = [{ id: 'feed', name: 'Feed', url: 'https://feed.example', mode: 'manual', selected: 'a', auto_update: true }]
+  draft.connections = ['a', 'b', 'c'].map(id => ({
+    id, name: id, type: 'link' as const, link: `trojan://pw@${id}.example:443`, subscription: 'feed',
+  }))
+  store.state.saved = JSON.stringify(draft)
+  const subscription = draft.subscriptions[0]!
+  const members = draft.connections
+  addBackup(subscription, 'b')
+  addBackup(subscription, 'c')
+  moveBackup(subscription, 2, -1)
+  assert.deepEqual(subscription.manual_backups, ['c', 'b'])
+  assert.equal(store.dirty.value, true)
+  assert.deepEqual(store.applied.value?.subscriptions?.[0]?.manual_backups, undefined)
+
+  const save = t.mock.method(api, 'saveConfig', async (snapshot: Config) => snapshot)
+  t.mock.method(api, 'status', async () => status('applied'))
+  await store.apply()
+  assert.deepEqual(save.mock.calls[0]!.arguments[0].subscriptions?.[0]?.manual_backups, ['c', 'b'])
+  assert.deepEqual(store.applied.value?.subscriptions?.[0]?.manual_backups, ['c', 'b'])
+  assert.equal(store.dirty.value, false)
+
+  const current = store.state.config!.subscriptions![0]!
+  selectMember(current, 'c')
+  assert.equal(current.selected, 'c')
+  assert.deepEqual(current.manual_backups, ['b'])
+  selectMember(current, 'b')
+  assert.equal(current.selected, 'b')
+  assert.equal(current.manual_backups, undefined)
+  addBackup(current, 'c')
+  setMode(current, 'auto', members)
+  assert.equal(current.selected, undefined)
+  assert.equal(current.manual_backups, undefined)
 })
 
 test('Apply leaves invalid LAN sources in the editable draft without sending a PUT', async (t) => {
@@ -889,9 +1270,10 @@ test('loading advances the saved baseline without rebasing a dirty draft', async
   t.mock.method(api, 'status', async () => status('2026-11-29T10:00:00Z'))
   t.mock.method(api, 'devices', async () => [])
   await store.load()
-  assert.equal(store.state.config!.revision, 'base:z')
   assert.equal(store.state.config!.lan.interface, 'br-edited')
   assert.equal(store.applied.value?.revision, 'rotation:a')
+  assert.match(JSON.stringify(store.review.value), /br0 → br-edited/)
+  assert.equal(store.state.config!.revision, 'base:z')
   assert.equal(store.dirty.value, true)
 })
 
@@ -1281,6 +1663,8 @@ test('the token retry sends the refused snapshot and keeps later edits dirty', a
   draft.api.no_token_from = ['0.0.0.0/0']
   firstReply.resolve(tokenRefusal())
   await assert.rejects(apply)
+  assert.match(JSON.stringify(store.review.value), /0\.0\.0\.0\/0/)
+  assert.equal(store.state.tokenRequired, true)
   await store.applyWithToken('secret')
   assert.equal(sent.length, 2)
   assert.equal(sent[1].body, sent[0].body)

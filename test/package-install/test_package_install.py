@@ -234,8 +234,9 @@ cmp "$7" "$FIXTURES/Packages"
                 *, arch=None, nftables=False):
         arch = arch or self.arch
         ipk = f'{package}_{version}-1_{arch}.ipk'
+        label = 'packaged lite binary' if package == 'keenproxy-lite' else 'packaged binary'
         binary = (b'#!/bin/sh\n[ "$1" != -dry-run ] || exit 59\nexit 0\n' if rejects_config
-                  else self.binary_fixture('packaged binary', udp).encode())
+                  else self.binary_fixture(label, udp).encode())
         if nftables:
             binary = self.nft_binary_fixture('package').encode()
         (self.fixtures / 'candidate').write_bytes(binary)
@@ -421,6 +422,31 @@ cmp "$7" "$FIXTURES/Packages"
         self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
         self.assertFalse((self.prefix / self.migration).exists())
         self.assertFalse((self.prefix / 'forwarding-guard').exists())
+
+    def test_migration_inherits_lite_variant_without_lite_flag(self):
+        self.old_release()
+        self.write(self.record, 'current v1.2.3\nprevious v1.2.2\nvariant lite\n')
+        self.publish(package='keenproxy-lite')
+        # Use the real verifier for the disposable signed Lite feed.
+        (self.commands / 'openssl').unlink()
+        private_key = self.root / 'fixture-private.pem'
+        public_key = self.fixtures / 'keenproxy.pem'
+        for args in (
+                ('genrsa', '-out', private_key, '2048'),
+                ('rsa', '-in', private_key, '-pubout', '-out', public_key),
+                ('dgst', '-sha256', '-sign', private_key,
+                 '-out', self.fixtures / 'Packages.rsa', self.fixtures / 'Packages')):
+            subprocess.run(['openssl', *args], check=True, capture_output=True, timeout=15)
+        digest = hashlib.sha256(public_key.read_bytes()).hexdigest()
+        (self.fixtures / 'SHA256SUMS').write_text(f'{digest}  keenproxy.pem\n')
+
+        result = self.run_script(INSTALLER, '--migrate', '--version', 'v1.2.4',
+                                 '--expect-current', 'v1.2.3', '--expect-variant', 'lite')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_installed_ipk('keenproxy-lite_1.2.4-1_aarch64-3.10.ipk')
+        self.assertEqual((self.prefix / self.owner).read_text(), 'keenproxy-lite\n')
+        self.assertEqual((self.prefix / self.record).read_text(), 'current v1.2.4\nvariant lite\n')
+        self.assertIn(b'# packaged lite binary\n', (self.prefix / self.binary).read_bytes())
 
     def test_bad_key_or_wrong_version_never_stops_old_service(self):
         for issue in ('bad key', 'wrong version'):

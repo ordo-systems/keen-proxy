@@ -45,6 +45,7 @@ done
 if [ "$migrate" = 1 ]; then
     [ -n "$tag" ] && [ -n "$expected_tag" ] && [ -n "$expected_variant" ] ||
         fail 'migration requires --version, --expect-current and --expect-variant'
+    if [ "$expected_variant" = lite ]; then variant=lite; fi
 else
     [ -z "$expected_tag$expected_variant" ] || fail 'expected state requires --migrate'
 fi

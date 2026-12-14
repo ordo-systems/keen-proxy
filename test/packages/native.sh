@@ -626,6 +626,34 @@ ln -s "$share.real" "$share"
 reject_entware_install 'symlinked state'
 rm "$share"
 mv "$share.real" "$share"
+
+# Keep the marker contents and live installer ancestry valid while changing
+# only the regular file's permissions under the terse stat fallback.
+(
+    umask 077
+    state=$share
+    marker=$share/migration-in-progress
+    migration_start "$$"
+    for mode in 0660 0602; do
+        chmod "$mode" "$marker"
+        if opkg_from "$oldfeed" aarch64-3.10 install keenproxy-lite > entware-marker.log 2>&1; then
+            echo "Entware migration accepted marker mode $mode" >&2
+            exit 1
+        fi
+        grep -F 'unsafe or stale installer migration marker' entware-marker.log
+        [[ ! -e /opt/bin/keenproxy && ! -s $actions ]]
+        printf 'Entware migration rejected marker mode %s\n' "$mode"
+    done
+    chmod 0600 "$marker"
+    opkg_from "$oldfeed" aarch64-3.10 install keenproxy-lite
+    grep -Fx keenproxy-lite "$share/package-owner"
+    [[ -x /opt/bin/keenproxy && ! -e $running && ! -s $actions ]]
+    opkg_from "$oldfeed" aarch64-3.10 remove keenproxy-lite
+    [[ ! -e /opt/bin/keenproxy && ! -e $running && ! -s $actions ]]
+    migration_end
+    echo 'Entware migration accepted marker mode 0600 without service actions'
+)
+
 opkg_from "$oldfeed" aarch64-3.10 install keenproxy-lite
 grep -Fx '# fixture: keenproxy-lite arm64' /opt/bin/keenproxy
 grep -Fx keenproxy-lite /opt/share/keenproxy/package-owner

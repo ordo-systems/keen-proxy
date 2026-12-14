@@ -37,16 +37,11 @@ func withDeterministicQueryIDs(t *testing.T, ids ...uint16) {
 
 func startUDPTCPUpstream(t *testing.T, handle func(network string, req *dns.Msg) *dns.Msg) model.Upstream {
 	t.Helper()
-	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	pc, ln, err := listenDNS("udp", "tcp", "127.0.0.1:0", net.ListenPacket, net.Listen)
 	if err != nil {
 		t.Fatal(err)
 	}
 	port := pc.LocalAddr().(*net.UDPAddr).Port
-	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-	if err != nil {
-		pc.Close()
-		t.Fatal(err)
-	}
 	serve := func(network string) dns.HandlerFunc {
 		return func(w dns.ResponseWriter, r *dns.Msg) {
 			if resp := handle(network, r); resp != nil {

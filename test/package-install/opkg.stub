@@ -1,0 +1,81 @@
+set -eu
+cd "$KEENPROXY_PREFIX"
+if [ "$1" = -o ]; then shift 2; fi
+if [ "$1" = -f ]; then shift 2; fi
+printf '%s\n' "$*" >> manager-actions
+case "$1" in
+    print-architecture) printf 'arch all 100\narch %s 160\n' "$PACKAGE_ARCH" ;;
+    status)
+        [ -f "$DB_PATH" ] || exit 0
+        read -r name version < "$DB_PATH"
+        [ "$name" != "$2" ] || printf 'Package: %s\nVersion: %s\nStatus: install user installed\n' "$name" "$version"
+        ;;
+    --noaction) test "$2" = install && test -f "$3" ;;
+    compare-versions) test "$3" = '>>' && test "$2" != "$4" ;;
+    install)
+        path=$2
+        [ -f "$path" ]
+        name=${path##*/}
+        version=${name#*_}
+        version=${version%%_*}
+        name=${name%%_*}
+        if [ -e "$MIGRATION_PATH" ]; then
+            [ -f "$MIGRATION_PATH" ] && [ ! -L "$MIGRATION_PATH" ]
+            test "$KEENPROXY_PACKAGE_MIGRATION" = 1
+            test ! -e "$BINARY_PATH" && test ! -e "$SERVICE_PATH" && test ! -e "$RECORD_PATH"
+            test ! -e running
+            work=$(cat "$MIGRATION_PATH")
+            test "$work" = "$(cat var/run/keenproxy/action.lock/owner)"
+            test -f "$work/installer.pid" && test ! -L "$work/installer.pid"
+            installer=$(cat "$work/installer.pid")
+            ancestor=$$
+            while [ "$ancestor" != "$installer" ] && [ "$ancestor" -gt 1 ]; do
+                ancestor=$(ps -o ppid= -p "$ancestor" | tr -d '[:space:]')
+            done
+            test "$ancestor" = "$installer"
+        fi
+        if [ "${FAIL_BEFORE_MUTATION:-}" = 1 ]; then exit 35; fi
+        if [ "${FAIL_AFTER_PAYLOAD_CHANGE:-}" = 1 ]; then
+            printf '# modified despite opkg error\n' >> "$BINARY_PATH"
+            exit 35
+        fi
+        mkdir -p "${BINARY_PATH%/*}" "${SERVICE_PATH%/*}" "${RECORD_PATH%/*}" "${DB_PATH%/*}"
+        cp "$FIXTURES/candidate" "$BINARY_PATH"
+        chmod +x "$BINARY_PATH"
+        cp "$FIXTURES/controller" "$SERVICE_PATH"
+        chmod +x "$SERVICE_PATH"
+        case "$name" in keenproxy) variant=full ;; keenproxy-lite) variant=lite ;; *) exit 37 ;; esac
+        printf 'current v%s\nvariant %s\n' "${version%-1}" "$variant" > "$RECORD_PATH"
+        printf '%s %s\n' "$name" "$version" > "$DB_PATH"
+        if [ "${FAIL_NO_OWNER:-}" = 1 ]; then
+            test -f "$FRESH_BARRIER"
+            exit 34
+        fi
+        printf '%s\n' "$name" > "$OWNER_PATH"
+        if [ "${HOLD_PACKAGE_GUARD:-}" = 1 ]; then
+            touch forwarding-guard
+        fi
+        if [ "${CHANGE_AUTOSTART:-}" = 1 ]; then rm -f enabled; fi
+        if [ "${FAIL_PACKAGE_INSTALL:-}" = 1 ]; then
+            printf 'failed package wrote config\n' > etc/keenproxy/config.yaml
+            exit 34
+        fi
+        if [ ! -e "$MIGRATION_PATH" ]; then
+            if [ ! -f etc/keenproxy/config.yaml ]; then
+                mkdir -p etc/keenproxy
+                printf 'starter configuration\n' > etc/keenproxy/config.yaml
+            fi
+            printf 'package\n' > running
+        fi
+        ;;
+    remove)
+        if [ "${KEENPROXY_PACKAGE_MIGRATION:-}" = 1 ]; then test -f "$MIGRATION_PATH"
+        else test -f "$FRESH_BARRIER"
+        fi
+        test "$(cut -d' ' -f1 "$DB_PATH")" = "$2"
+        [ "${FAIL_PACKAGE_REMOVE:-}" != 1 ] || exit 35
+        rm "$DB_PATH" "$BINARY_PATH" "$SERVICE_PATH" "$RECORD_PATH" "$OWNER_PATH"
+        rm -f running
+        ;;
+    *) exit 38 ;;
+esac

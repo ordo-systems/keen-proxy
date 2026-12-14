@@ -119,6 +119,8 @@ Each entry lists the STRIDE category (Spoofing, Tampering, Repudiation, Informat
 
 ### External data and updates
 
+U1 describes bootstrap releases. For [package installations](getting-started.md#package-feeds), the Entware installer verifies the RSA-signed index and IPK hash before handing a local IPK to `opkg`, but the key and its checksum come from the same GitHub Release. Manual native OpenWrt feed setup installs an independently trusted key for the package manager's signature checks. A compromised trusted signing key can still authorize malicious packages. The panel never migrates an installation on a schedule.
+
 | ID | Threat | Existing controls | Residual risk | Rating, status |
 | --- | --- | --- | --- | --- |
 | U1 | A malicious release is installed as root (T, E) | Hard-coded repository; release asset builds disable GitHub Actions toolchain caches; stable tags only; strictly newer versions; rollback only to the recorded previous version; install and schedule require the token and a same-origin request; HTTPS-only downloads; `SHA256SUMS` check; candidate dry run; rollback on failure; managed updates pass `--no-pkg-install` and fail in preflight rather than invoking `opkg` or `apk`; update state writes sync temp files and their parent directory, and corrupt or empty `preferences.json` falls back to scheduled installation disabled without blocking repair or rollback; scheduled installation is off by default. | `SHA256SUMS` comes from the same release as the binaries, and the router verifies no signature or attestation. Anyone able to publish a release reaches every router that installs it, including scheduled installations. | High impact, low likelihood; Open |

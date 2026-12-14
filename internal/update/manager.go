@@ -24,10 +24,12 @@ const (
 )
 
 var (
-	ErrUnavailable = errors.New("updates require a managed installation")
-	ErrPreferences = errors.New("expected a router-local time in HH:MM format")
-	ErrTarget      = errors.New("the requested release is no longer available")
-	ErrBusy        = errors.New("update operation is busy; try again")
+	ErrUnavailable          = errors.New("updates require a managed installation")
+	ErrPreferences          = errors.New("expected a router-local time in HH:MM format")
+	ErrTarget               = errors.New("the requested release is no longer available")
+	ErrBusy                 = errors.New("update operation is busy; try again")
+	ErrPackageManaged       = errors.New("this installation is package-managed; use the package installation procedure")
+	ErrMigrationUnavailable = errors.New("package migration is unavailable for this installation or release")
 )
 
 // Preferences schedules optional daily installation in the router's local time.
@@ -56,15 +58,17 @@ type Job struct {
 
 // Status exposes release information and progress without leaking installer logs.
 type Status struct {
-	Available   bool        `json:"available"`
-	Current     string      `json:"current,omitempty"`
-	Previous    string      `json:"previous,omitempty"`
-	Latest      string      `json:"latest,omitempty"`
-	CheckedAt   *time.Time  `json:"checked_at,omitempty"`
-	CheckFailed bool        `json:"check_failed,omitempty"`
-	Preferences Preferences `json:"prefs"`
-	Job         *Job        `json:"job,omitempty"`
-	RouterTime  string      `json:"router_time,omitempty"`
+	Available                 bool        `json:"available"`
+	PackageManaged            bool        `json:"package_managed,omitempty"`
+	PackageMigrationAvailable bool        `json:"package_migration_available,omitempty"`
+	Current                   string      `json:"current,omitempty"`
+	Previous                  string      `json:"previous,omitempty"`
+	Latest                    string      `json:"latest,omitempty"`
+	CheckedAt                 *time.Time  `json:"checked_at,omitempty"`
+	CheckFailed               bool        `json:"check_failed,omitempty"`
+	Preferences               Preferences `json:"prefs"`
+	Job                       *Job        `json:"job,omitempty"`
+	RouterTime                string      `json:"router_time,omitempty"`
 }
 
 // Manager coordinates release checks and owns the updater's separate preferences.
@@ -76,7 +80,8 @@ type Manager struct {
 	client              *http.Client
 	log                 *slog.Logger
 	start               func(installState, releaseIdentity) error
-	latest, variant     string
+	latest              releaseInfo
+	variant             string
 	rollbackReady       releaseIdentity
 	checked             time.Time
 	checkFailed         bool
@@ -93,6 +98,48 @@ func (m *Manager) installed() installState {
 	}
 	defer f.Close()
 	return readInstall(f)
+}
+
+// packageState treats any ownership marker as a write barrier, even if it is
+// unreadable or cannot be identified as one of our two package names.
+func (m *Manager) packageState() (managed bool, blocked error) {
+	if m.metadata == "" {
+		return false, nil
+	}
+	path := filepath.Join(filepath.Dir(m.metadata), "package-owner")
+	info, err := os.Lstat(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		blocked = ErrUnavailable
+		if err == nil && info.Mode().IsRegular() && info.Size() <= 32 {
+			if f, err := os.Open(path); err == nil {
+				b, err := io.ReadAll(io.LimitReader(f, 33))
+				f.Close()
+				name := strings.TrimSpace(string(b))
+				managed = err == nil && len(b) <= 32 && (name == "keenproxy" || name == "keenproxy-lite")
+				if managed {
+					blocked = ErrPackageManaged
+				}
+			}
+		}
+	}
+	if m.packageTransactionPending() {
+		blocked = ErrBusy
+	}
+	return managed, blocked
+}
+
+// Either transaction marker can remain after an interrupted package operation.
+func (m *Manager) packageTransactionPending() bool {
+	if m.metadata == "" {
+		return false
+	}
+	dir := filepath.Dir(m.metadata)
+	for _, name := range []string{"migration-in-progress", "package-install-in-progress"} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return true
+		}
+	}
+	return false
 }
 
 func readInstall(r io.Reader) installState {
@@ -166,15 +213,24 @@ func (m *Manager) save(s schedule) error {
 
 // Status reads persistent job state so a reconnected UI sees the same operation.
 func (m *Manager) Status() Status {
-	current := m.installed()
 	s := Status{Preferences: Preferences{Time: defaultTime}}
-	if current.Current == "" {
+	if m == nil {
 		return s
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	managed, blocked := m.packageState()
+	current := m.installed()
+	s.PackageManaged, s.Current = managed, current.Current
+	if blocked != nil {
+		s.Job = m.job()
+		return s
+	}
+	if current.Current == "" {
+		return s
+	}
 	s.Available = true
-	s.Current, s.Previous = current.Current, m.rollbackCandidate(current).tag
+	s.Previous = m.rollbackCandidate(current).tag
 	if prefs, err := m.settings(); err == nil {
 		s.Preferences = prefs.Preferences
 	}
@@ -185,17 +241,24 @@ func (m *Manager) Status() Status {
 		s.Latest = m.candidate(current)
 	}
 	s.Job = m.job()
+	s.PackageMigrationAvailable = s.Latest != "" && (s.Job == nil || s.Job.State != "running") && m.canMigrate()
 	return s
 }
 
 // Check refreshes the cache at most once per interval, including failed checks.
 func (m *Manager) Check(ctx context.Context, manual bool) {
-	current := m.installed()
-	if current.Current == "" {
+	if m == nil {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, blocked := m.packageState(); blocked != nil {
+		return
+	}
+	current := m.installed()
+	if current.Current == "" {
+		return
+	}
 	interval := checkInterval
 	if manual {
 		interval = checkCooldown
@@ -217,26 +280,32 @@ func (m *Manager) confirmRollback(ctx context.Context, current installState) {
 	if m.platform != "openwrt" || previous.tag == "" {
 		return
 	}
-	tag, err := fetchTagged(ctx, m.client, previous.tag, previous.variant, m.arch, m.platform)
+	release, err := fetchTagged(ctx, m.client, previous.tag, previous.variant, m.arch, m.platform)
 	if err != nil {
 		m.log.Debug("previous release is not a native rollback target", "err", err)
 		return
 	}
-	if tag == previous.tag {
+	if release.tag == previous.tag {
 		m.rollbackReady = previous
 	}
 }
 
 // SetPreferences writes scheduler settings independently of the routing draft.
 func (m *Manager) SetPreferences(p Preferences) error {
+	if m == nil {
+		return ErrUnavailable
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, blocked := m.packageState(); blocked != nil {
+		return blocked
+	}
 	if m.installed().Current == "" {
 		return ErrUnavailable
 	}
 	if !validTime(p.Time) {
 		return ErrPreferences
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
 	s, err := m.settings()
 	if err != nil {
 		return err
@@ -247,12 +316,27 @@ func (m *Manager) SetPreferences(p Preferences) error {
 
 // Start accepts only the checked latest version or an eligible rollback version.
 func (m *Manager) Start(target string, rollback bool) error {
-	current := m.installed()
-	if current.Current == "" {
+	return m.startChecked(target, rollback, false)
+}
+
+// MigrateToPackage explicitly hands a checked same-variant update to the package installer.
+func (m *Manager) MigrateToPackage(target string) error {
+	return m.startChecked(target, false, true)
+}
+
+func (m *Manager) startChecked(target string, rollback, migrate bool) error {
+	if m == nil {
 		return ErrUnavailable
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, blocked := m.packageState(); blocked != nil {
+		return blocked
+	}
+	current := m.installed()
+	if current.Current == "" {
+		return ErrUnavailable
+	}
 	var expected releaseIdentity
 	if rollback {
 		expected = m.rollbackCandidate(current)
@@ -265,12 +349,24 @@ func (m *Manager) Start(target string, rollback bool) error {
 	if rollback {
 		return m.startRollback(current, expected)
 	}
+	if migrate {
+		if !m.canMigrate() {
+			return ErrMigrationUnavailable
+		}
+		return m.launchPackage(current, expected)
+	}
 	return m.start(current, expected)
 }
 
+// A release's public assets signal potential feed availability. The installer
+// must still verify the signed feed and find the exact package before handoff.
+func (m *Manager) canMigrate() bool {
+	return m.latest.offersPackage(m.packageSigningAsset())
+}
+
 func (m *Manager) candidate(current installState) string {
-	if m.variant == current.Variant && newer(m.latest, current.Current) {
-		return m.latest
+	if m.variant == current.Variant && newer(m.latest.tag, current.Current) {
+		return m.latest.tag
 	}
 	return ""
 }
@@ -304,6 +400,9 @@ func due(p Preferences, attempted string, now time.Time) bool {
 
 // scheduled reports whether lock contention warrants another try in this minute.
 func (m *Manager) scheduled(ctx context.Context, now func() time.Time) bool {
+	if _, blocked := m.packageState(); blocked != nil {
+		return false
+	}
 	s, err := m.settings()
 	if err != nil || !due(s.Preferences, s.AttemptDate, now()) {
 		return false
@@ -314,6 +413,9 @@ func (m *Manager) scheduled(ctx context.Context, now func() time.Time) bool {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if _, blocked := m.packageState(); blocked != nil {
+		return false
+	}
 	s, err = m.settings()
 	current := m.installed()
 	target := m.candidate(current)

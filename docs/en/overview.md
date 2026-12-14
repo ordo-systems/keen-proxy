@@ -11,13 +11,13 @@ KeenProxy is an experimental routing application for Keenetic and Netcraze route
 - **Learn the workflow:** follow the [illustrated user guide](user-guide.md).
 - **Understand policy:** read [Routing and DNS](routing.md).
 - **Collect evidence:** use [Diagnostics and journal export](troubleshooting.md#download-the-diagnostic-zip) when reporting a router issue.
-- **Manage releases:** see [updates and rollback from the panel](getting-started.md#update-from-the-panel).
+- **Manage releases:** see [bootstrap updates and rollback from the panel](getting-started.md#update-from-the-panel) or [signed package feeds](getting-started.md#package-feeds).
 
 ## The core idea
 
 A **connection** is a named tunnel, proxy, or router-interface profile. A [subscription](user-guide.md#subscriptions) is a routing target that selects one server from a provider feed. A **group** connects domains, addresses, countries, or categories to a routing target. **Networks and clients** determine which devices use those rules. **Overview**, **Logs**, and **Diagnostics** help you inspect the applied state.
 
-Routing settings share one draft. Review changes to connections or rules and choose **Apply**. **Discard** returns to the last saved configuration. Release installation and scheduling use their own controls under **Settings**.
+Routing settings share one draft. Review changes to connections or rules and choose **Apply**. **Discard** returns to the last saved configuration. On bootstrap installations, release installation and scheduling use their own controls under **Settings**.
 
 !!! warning "Experimental software"
     Compatibility depends on architecture, firmware, kernel capabilities, and build features. Synthetic demo results do not prove connectivity, DNS protection, or compatibility with your router.

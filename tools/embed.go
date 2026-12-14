@@ -1,4 +1,4 @@
-// Package tools exposes the release installer to the managed updater.
+// Package tools exposes the installers to the managed updater.
 package tools
 
 import _ "embed"
@@ -7,3 +7,8 @@ import _ "embed"
 //
 //go:embed bootstrap.sh
 var Bootstrap []byte
+
+// PackageInstall performs an explicitly requested package handoff.
+//
+//go:embed package-install.sh
+var PackageInstall []byte

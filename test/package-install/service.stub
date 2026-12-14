@@ -1,0 +1,17 @@
+#!/bin/sh
+# KeenProxy Entware service
+# original deployment
+set -eu
+cd "$KEENPROXY_PREFIX"
+case "$1" in
+    check|running) test -f running ;;
+    enabled) test -f enabled ;;
+    enable) touch enabled ;;
+    disable) rm -f enabled ;;
+    start|stop)
+        test "$(cat var/run/keenproxy/action.lock/owner)" = "$KEENPROXY_SERVICE_LOCK_TOKEN"
+        printf '%s original\n' "$1" >> service-actions
+        if [ "$1" = start ]; then printf 'original\n' > running; else rm running; fi
+        ;;
+    *) exit 99 ;;
+esac

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/tools"
 	"golang.org/x/sys/unix"
 )
 
@@ -70,14 +71,14 @@ exit 1
 `)
 	current := installState{Current: "v0.3.0", Variant: "lite"}
 	target := releaseIdentity{tag: "v0.4.0", variant: "lite"}
-	if err := m.startWorker(current, target, script); err != nil {
+	if err := m.startWorker(current, target, script, false); err != nil {
 		t.Fatal(err)
 	}
 	restarted := &Manager{dir: m.dir}
 	if job := restarted.job(); job == nil || job.State != "running" {
 		t.Fatalf("restarted API lost the active job: %+v", job)
 	}
-	if err := m.startWorker(current, target, script); !errors.Is(err, ErrBusy) {
+	if err := m.startWorker(current, target, script, false); !errors.Is(err, ErrBusy) {
 		t.Fatalf("second install should be blocked, got %v", err)
 	}
 	if err := restarted.WithoutInstall(func() error {
@@ -91,7 +92,7 @@ exit 1
 	}
 	awaitWorkerResult(t, restarted, "success", "v0.4.0")
 
-	if err := m.startWorker(current, releaseIdentity{tag: "v0.5.0", variant: "lite"}, []byte("exit 1\n")); err != nil {
+	if err := m.startWorker(current, releaseIdentity{tag: "v0.5.0", variant: "lite"}, []byte("exit 1\n"), false); err != nil {
 		t.Fatal(err)
 	}
 	awaitWorkerResult(t, restarted, "failed", "v0.5.0")
@@ -109,14 +110,14 @@ func TestMaintenanceReservationExcludesWorkerAndReleasesOnError(t *testing.T) {
 		if job := m.job(); job == nil || job.State != "failed" {
 			t.Errorf("interrupted update appeared active while maintenance held the lock: %+v", job)
 		}
-		if err := m.startWorker(current, target, []byte("exit 0\n")); !errors.Is(err, ErrBusy) {
+		if err := m.startWorker(current, target, []byte("exit 0\n"), false); !errors.Is(err, ErrBusy) {
 			t.Errorf("installer should be blocked during maintenance, got %v", err)
 		}
 		return failed
 	}); !errors.Is(err, failed) {
 		t.Fatalf("expected maintenance error, got %v", err)
 	}
-	if err := m.startWorker(current, target, []byte("exit 0\n")); err != nil {
+	if err := m.startWorker(current, target, []byte("exit 0\n"), false); err != nil {
 		t.Fatalf("maintenance reservation leaked: %v", err)
 	}
 	awaitWorkerResult(t, m, "success", "v0.4.0")
@@ -156,7 +157,7 @@ func TestEntwareWorkerReplacesInheritedNativeEnvironment(t *testing.T) {
 	// Bake the output path so a wrong inherited prefix cannot write to /.
 	seen := filepath.Join(m.dir, "seen-env")
 	script := []byte(fmt.Sprintf("printf '%%s %%s\\n' \"$KEENPROXY_PLATFORM\" \"$KEENPROXY_PREFIX\" > '%s'\n", seen))
-	if err := m.startWorker(installState{Current: "v0.3.0", Variant: "full"}, releaseIdentity{tag: "v0.4.0", variant: "full"}, script); err != nil {
+	if err := m.startWorker(installState{Current: "v0.3.0", Variant: "full"}, releaseIdentity{tag: "v0.4.0", variant: "full"}, script, false); err != nil {
 		t.Fatal(err)
 	}
 	awaitWorkerResult(t, m, "success", "v0.4.0")
@@ -404,7 +405,7 @@ exit 1
 `, seen, seen, seen, argsPath, gate))
 	current := installState{Current: "v0.3.0", Variant: "lite"}
 	target := releaseIdentity{tag: "v0.4.0", variant: "full"}
-	if err := m.startWorker(current, target, script); err != nil {
+	if err := m.startWorker(current, target, script, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(m.dir, "installer.log")); err != nil {
@@ -430,7 +431,7 @@ exit 1
 	if job := restarted.job(); job == nil || job.State != "running" || job.Target != "v0.4.0" {
 		t.Fatalf("restarted API lost the active native job: %+v", job)
 	}
-	if err := m.startWorker(current, target, script); !errors.Is(err, ErrBusy) {
+	if err := m.startWorker(current, target, script, false); !errors.Is(err, ErrBusy) {
 		t.Fatalf("second native install should be blocked, got %v", err)
 	}
 	if err := os.WriteFile(gate, nil, 0600); err != nil {
@@ -446,6 +447,213 @@ exit 1
 	}
 	if _, err := os.Stat(filepath.Join(root, "var/lib/keenproxy/updates/job")); !os.IsNotExist(err) {
 		t.Fatal("native job state was written under var/lib")
+	}
+}
+
+func TestPackageMigrationChecksReleasePlatformAndConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, platform, variant, managerPath, signingAsset string
+	}{
+		{"Entware RSA", "entware", "full", "bin/opkg", "keenproxy.pem"},
+		{"OpenWrt opkg", "openwrt", "lite", "bin/opkg", "keenproxy.pub"},
+		{"OpenWrt APK", "openwrt", "full", "usr/bin/apk", "keenproxy.pem"},
+		{"OpenWrt APK fallback", "openwrt", "full", "sbin/apk", "keenproxy.pem"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldInstaller := tools.PackageInstall
+			tools.PackageInstall = []byte(`
+[ ! -e /proc/self/fd/3 ] || exit 1
+printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-arguments"
+`)
+			t.Cleanup(func() { tools.PackageInstall = oldInstaller })
+			var root, config string
+			var m *Manager
+			var assets []string
+			if tc.platform == "entware" {
+				var exe string
+				root, exe, config = entwareTree(t)
+				writeTreeFile(t, filepath.Join(root, "etc/init.d/rc.unslung"), "", 0755)
+				writeTreeFile(t, filepath.Join(root, "etc/init.d/S99keenproxy"), "# KeenProxy Entware service\n: \"$KEENPROXY_SERVICE_LOCK_TOKEN\"\n", 0755)
+				m = newEntware(root, exe, config, "arm64", slog.Default())
+				assets = []string{"keenproxy-linux-arm64", "S99keenproxy", "install.sh", "SHA256SUMS"}
+			} else {
+				var exe string
+				root, exe, config = openWrtTree(t)
+				writeTreeFile(t, filepath.Join(root, "etc/init.d/keenproxy"), "# KeenProxy OpenWrt service\n: \"$KEENPROXY_SERVICE_LOCK_TOKEN\"\n", 0755)
+				m = newOpenWrt(root, exe, config, "arm64", slog.Default())
+				binary := "keenproxy-linux-arm64"
+				if tc.variant == "lite" {
+					binary = "keenproxy-lite-linux-arm64"
+				}
+				assets = []string{binary, "keenproxy.openwrt", "SHA256SUMS"}
+			}
+			if m == nil {
+				t.Fatal("standard install was not recognized")
+			}
+			for _, dir := range []string{filepath.Dir(config), filepath.Dir(m.metadata), filepath.Dir(filepath.Join(root, tc.managerPath))} {
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink("/bin/sh", m.shell); err != nil {
+				t.Fatal(err)
+			}
+			writeTreeFile(t, m.metadata, "current v0.4.0\nvariant "+tc.variant+"\n", 0644)
+			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrTarget) {
+				t.Fatalf("migration accepted an unchecked target: %v", err)
+			}
+			checkRelease := func(packageAssets ...string) {
+				t.Helper()
+				body := releaseAssetBody("v0.5.0", append(assets, packageAssets...)...)
+				m.client = &http.Client{Transport: releaseTransport(func(*http.Request) (*http.Response, error) {
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})}
+				m.checked = time.Time{}
+				m.Check(context.Background(), true)
+			}
+			assertUnavailable := func() {
+				t.Helper()
+				if got := m.Status(); got.Latest != "v0.5.0" || got.PackageMigrationAvailable {
+					t.Fatalf("unsupported package handoff should not disable bootstrap updates or offer migration: %+v", got)
+				}
+				if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrMigrationUnavailable) {
+					t.Fatalf("migration accepted without eligible assets or local prerequisites: %v", err)
+				}
+			}
+			const cfg = "mode: redirect\n"
+			writeTreeFile(t, config, cfg, 0600)
+			checkRelease("package-install.sh", tc.signingAsset)
+			assertUnavailable() // No local package manager.
+			writeTreeFile(t, filepath.Join(root, tc.managerPath), "", 0755)
+			if tc.platform == "openwrt" {
+				assertUnavailable() // Native OpenWrt 23.05 cannot migrate.
+				firmware := "24.10.5"
+				if tc.managerPath != "bin/opkg" {
+					firmware = "25.12.0"
+				}
+				writeTreeFile(t, filepath.Join(root, "etc/openwrt_release"), "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='"+firmware+"'\n", 0644)
+			}
+			wrongKey := "keenproxy.pub"
+			if tc.signingAsset == wrongKey {
+				wrongKey = "keenproxy.pem"
+			}
+			checkRelease("package-install.sh", wrongKey)
+			assertUnavailable()
+			checkRelease(tc.signingAsset)
+			assertUnavailable()
+			checkRelease("package-install.sh", tc.signingAsset)
+			if err := os.Remove(config); err != nil {
+				t.Fatal(err)
+			}
+			assertUnavailable()
+			writeTreeFile(t, config+".elsewhere", cfg, 0600)
+			if err := os.Symlink(config+".elsewhere", config); err != nil {
+				t.Fatal(err)
+			}
+			assertUnavailable()
+			if err := os.Remove(config); err != nil {
+				t.Fatal(err)
+			}
+			writeTreeFile(t, config, cfg, 0600)
+			if tc.managerPath == "sbin/apk" {
+				// Neither the executable nor its parent may redirect the fallback.
+				path := filepath.Join(root, tc.managerPath)
+				replaceWithSymlink(t, path, "", 0755)
+				assertUnavailable()
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				writeTreeFile(t, path, "", 0755)
+				dir := filepath.Dir(path)
+				if err := os.Rename(dir, dir+".foreign"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(dir+".foreign", dir); err != nil {
+					t.Fatal(err)
+				}
+				assertUnavailable()
+				if err := os.Remove(dir); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(dir+".foreign", dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if got := m.Status(); !got.PackageMigrationAvailable {
+				t.Fatalf("not offering checked, eligible package migration: %+v", got)
+			}
+			bootstrapStarts := 0
+			m.start = func(installState, releaseIdentity) error {
+				bootstrapStarts++
+				return nil
+			}
+			if err := m.Start("v0.5.0", false); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Date(2026, 12, 14, 4, 30, 0, 0, time.Local)
+			if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
+				t.Fatal(err)
+			}
+			m.scheduled(context.Background(), func() time.Time { return now })
+			if bootstrapStarts != 2 {
+				t.Fatalf("package assets changed the regular or scheduled updater, got %d bootstrap launches", bootstrapStarts)
+			}
+			writeTreeFile(t, m.metadata, "current v0.4.0\nvariant other\n", 0644)
+			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("migration accepted an unsupported installed variant: %v", err)
+			}
+			otherVariant := "full"
+			if otherVariant == tc.variant {
+				otherVariant = "lite"
+			}
+			writeTreeFile(t, m.metadata, "current v0.4.0\nvariant "+otherVariant+"\n", 0644)
+			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrTarget) {
+				t.Fatalf("migration accepted a release checked for a different variant: %v", err)
+			}
+			writeTreeFile(t, m.metadata, "current v0.4.0\nvariant "+tc.variant+"\n", 0644)
+			for _, target := range []string{"v0.4.0", "v0.6.0", "https://other.invalid/release"} {
+				if err := m.MigrateToPackage(target); !errors.Is(err, ErrTarget) {
+					t.Fatalf("migration accepted a stale or untrusted target %q: %v", target, err)
+				}
+			}
+			for _, name := range []string{"migration-in-progress", "package-install-in-progress"} {
+				marker := filepath.Join(filepath.Dir(m.metadata), name)
+				if err := os.Symlink(marker+".missing", marker); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrBusy) {
+					t.Fatalf("migration accepted despite %s: %v", name, err)
+				}
+				if err := m.WithoutInstall(func() error {
+					t.Fatalf("maintenance ran despite %s", name)
+					return nil
+				}); !errors.Is(err, ErrBusy) {
+					t.Fatalf("maintenance should be blocked by %s: %v", name, err)
+				}
+				if err := os.Remove(marker); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			if err := m.MigrateToPackage("v0.5.0"); err != nil {
+				t.Fatal(err)
+			}
+			awaitWorkerResult(t, m, "success", "v0.5.0")
+			args, err := os.ReadFile(filepath.Join(root, "migration-arguments"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := tc.platform + "\n--migrate\n--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\n" + tc.variant + "\n"
+			if tc.variant == "lite" {
+				want += "--lite\n"
+			}
+			if string(args) != want {
+				t.Fatalf("package installer arguments = %q, want %q", args, want)
+			}
+			if saved, err := os.ReadFile(config); err != nil || string(saved) != cfg {
+				t.Fatalf("detached launch changed the retained configuration: %q, %v", saved, err)
+			}
+		})
 	}
 }
 

@@ -25,6 +25,14 @@ func TestUpdatePermissions(t *testing.T) {
 		{"demo cannot configure updates", "PUT", "/api/updates/preferences", `{"time":"04:00"}`, "secret", "", 409},
 		{"invalid schedule is rejected", "PUT", "/api/updates/preferences", `{"time":7}`, "secret", "", 400},
 		{"demo cannot install", "POST", "/api/updates/install", `{"target":"v0.4.0"}`, "secret", "", 409},
+		{"migration requires token", "POST", "/api/updates/install", `{"target":"v0.4.0","migrate_to_package":true}`, "", "", 403},
+		{"blocks cross-origin migration", "POST", "/api/updates/install", `{"target":"v0.4.0","migrate_to_package":true}`, "secret", "http://evil.example", 403},
+		{"demo cannot migrate", "POST", "/api/updates/install", `{"target":"v0.4.0","migrate_to_package":true}`, "secret", "", 409},
+		{"migration false preserves old behavior", "POST", "/api/updates/install", `{"target":"v0.4.0","migrate_to_package":false}`, "secret", "", 409},
+		{"migration must be boolean", "POST", "/api/updates/install", `{"target":"v0.4.0","migrate_to_package":"true"}`, "secret", "", 400},
+		{"migration cannot be null", "POST", "/api/updates/install", `{"target":"v0.4.0","migrate_to_package":null}`, "secret", "", 400},
+		{"cannot migrate and roll back", "POST", "/api/updates/install", `{"target":"v0.4.0","migrate_to_package":true,"rollback":true}`, "secret", "", 400},
+		{"cannot supply a package source", "POST", "/api/updates/install", `{"target":"v0.4.0","migrate_to_package":true,"url":"https://other.invalid/feed"}`, "secret", "", 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))

@@ -3,7 +3,9 @@ package update
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -27,6 +29,130 @@ func fixtureManager(t *testing.T) *Manager {
 		t.Fatal(err)
 	}
 	return &Manager{metadata: metadata, dir: dir, log: slog.Default(), arch: "arm64"}
+}
+
+func TestPackageOwnershipBlocksReleaseOperations(t *testing.T) {
+	for _, tc := range []struct {
+		name, marker, contents string
+		managed                bool
+	}{
+		{"full", "package-owner", "keenproxy\n", true},
+		{"lite", "package-owner", "keenproxy-lite\n", true},
+		{"unknown owner", "package-owner", "unexpected\n", false},
+		{"handoff in progress", "migration-in-progress", "", false},
+		{"fresh install in progress", "package-install-in-progress", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := fixtureManager(t)
+			body := releaseAssetBody("v0.5.0", "keenproxy-linux-arm64", "S99keenproxy", "install.sh", "SHA256SUMS")
+			m.client = &http.Client{Transport: releaseTransport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			m.Check(context.Background(), true)
+			if got := m.Status(); got.Latest != "v0.5.0" || got.Previous != "v0.3.0" {
+				t.Fatalf("release targets were unavailable before the marker: %+v", got)
+			}
+			m.checked = time.Time{}
+			m.client = &http.Client{Transport: releaseTransport(func(*http.Request) (*http.Response, error) {
+				t.Fatal("package ownership did not suppress release checks")
+				return nil, nil
+			})}
+			m.start = func(installState, releaseIdentity) error {
+				t.Fatal("package ownership did not suppress the bootstrap worker")
+				return nil
+			}
+			now := time.Date(2026, 11, 7, 4, 30, 0, 0, time.Local)
+			prefs := Preferences{Enabled: true, Time: "04:30"}
+			if err := m.SetPreferences(prefs); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(m.dir, tc.marker), []byte(tc.contents), 0600); err != nil {
+				t.Fatal(err)
+			}
+			m.Check(context.Background(), true)
+			if got := m.Status(); got.Available || got.Previous != "" || got.Latest != "" ||
+				got.Preferences.Enabled || got.Current != "v0.4.0" {
+				t.Fatalf("release operations still offered: %+v", got)
+			}
+			status, err := json.Marshal(m.Status())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Contains(status, []byte(`"package_managed":true`)) != tc.managed ||
+				bytes.Contains(status, []byte(`"package_migration_available"`)) {
+				t.Fatalf("incorrect package ownership status: %s", status)
+			}
+			if err := m.SetPreferences(Preferences{Time: "08:00"}); err == nil {
+				t.Fatal("accepted a schedule change despite the marker")
+			}
+			for _, rollback := range []bool{false, true} {
+				target := "v0.5.0"
+				if rollback {
+					target = "v0.3.0"
+				}
+				if err := m.Start(target, rollback); err == nil {
+					t.Fatalf("accepted release %s despite the marker", target)
+				}
+			}
+			if err := m.MigrateToPackage("v0.5.0"); err == nil {
+				t.Fatal("accepted migration despite the marker")
+			}
+			if m.scheduled(context.Background(), func() time.Time { return now }) {
+				t.Fatal("scheduler requested a retry despite the marker")
+			}
+			if saved, err := m.settings(); err != nil || saved.Preferences != prefs || saved.AttemptDate != "" {
+				t.Fatalf("blocked operations modified scheduling state: %+v, %v", saved, err)
+			}
+		})
+	}
+}
+
+func TestLargeReleaseEnumeratesMigrationAssets(t *testing.T) {
+	const root = "https://github.com/ordo-systems/keen-proxy/releases/download/v0.5.0/"
+	var assets []map[string]any
+	addAsset := func(name, state string) {
+		id := 411203123 + len(assets)
+		assets = append(assets, map[string]any{
+			"id": id, "name": name, "state": state, "label": "", "size": 23611294,
+			"node_id": "RA_kwDOQl6JRs4IFsjF", "content_type": "application/octet-stream",
+			"browser_download_url": root + name,
+			"url":                  fmt.Sprintf("https://api.github.com/repos/ordo-systems/keen-proxy/releases/assets/%d", id),
+			"created_at":           "2026-12-14T11:03:04Z", "updated_at": "2026-12-14T11:03:08Z",
+			"digest": "sha256:" + strings.Repeat("a", 64),
+			"uploader": map[string]any{
+				"login": "github-actions[bot]", "id": 41898282, "node_id": "MDM6Qm90NDE4OTgyODI=",
+				"type": "Bot", "site_admin": false,
+				"avatar_url": "https://avatars.githubusercontent.com/in/15368?v=4",
+				"html_url":   "https://github.com/apps/github-actions",
+				"url":        "https://api.github.com/users/github-actions%5Bbot%5D",
+			},
+		})
+	}
+	for i := range 40 {
+		arch := fmt.Sprintf("synthetic_target_%02d", i)
+		addAsset("keenproxy-0.5.0-r1-"+arch+".apk", "uploaded")
+		addAsset("keenproxy-lite-0.5.0-r1-"+arch+".apk", "uploaded")
+		addAsset("packages-"+arch+".adb", "uploaded")
+		addAsset("keenproxy_0.5.0-1_"+arch+".ipk", "uploaded")
+	}
+	for _, name := range []string{"keenproxy-linux-arm64", "SHA256SUMS", "S99keenproxy", "install.sh", "package-install.sh"} {
+		addAsset(name, "uploaded")
+	}
+	addAsset("keenproxy.pem", "starter")
+	for _, uploaded := range []bool{false, true} {
+		if uploaded {
+			assets[len(assets)-1]["state"] = "uploaded"
+		}
+		body, err := json.Marshal(map[string]any{"tag_name": "v0.5.0", "name": "KeenProxy v0.5.0", "assets": assets})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%d assets, %d bytes, signing asset uploaded=%t", len(assets), len(body), uploaded)
+		release, err := decodeRelease(bytes.NewReader(body), "full", "arm64", "entware")
+		if err != nil || release.tag != "v0.5.0" || release.offersPackage("keenproxy.pem") != uploaded {
+			t.Fatalf("could not enumerate checked release and package assets: %v, %v", release.tag, err)
+		}
+	}
 }
 
 func TestScheduledInstallRefreshesReleaseAndPersistsAttempt(t *testing.T) {
@@ -263,8 +389,8 @@ func TestNativeReleaseDecodeRequiresOpenWrtAsset(t *testing.T) {
 	}
 
 	entwareBody := releaseAssetBody("v0.5.0", "keenproxy-linux-amd64", "S99keenproxy", "install.sh", "SHA256SUMS")
-	if tag, err := decodeRelease(strings.NewReader(entwareBody), "full", "amd64", "entware"); err != nil || tag != "v0.5.0" {
-		t.Fatalf("Entware release rejected: %v %s", err, tag)
+	if release, err := decodeRelease(strings.NewReader(entwareBody), "full", "amd64", "entware"); err != nil || release.tag != "v0.5.0" {
+		t.Fatalf("Entware release rejected: %v %s", err, release.tag)
 	}
 	if _, err := decodeRelease(strings.NewReader(entwareBody), "full", "amd64", "openwrt"); err == nil {
 		t.Fatal("decoded a native release without keenproxy.openwrt")
@@ -274,8 +400,8 @@ func TestNativeReleaseDecodeRequiresOpenWrtAsset(t *testing.T) {
 		t.Fatal("pending keenproxy.openwrt asset was treated as uploaded")
 	}
 	nativeBody := releaseAssetBody("v0.5.0", "keenproxy-lite-linux-mipsbe", "SHA256SUMS", "keenproxy.openwrt")
-	if tag, err := decodeRelease(strings.NewReader(nativeBody), "lite", "mipsbe", "openwrt"); err != nil || tag != "v0.5.0" {
-		t.Fatalf("complete native release rejected: %v %s", err, tag)
+	if release, err := decodeRelease(strings.NewReader(nativeBody), "lite", "mipsbe", "openwrt"); err != nil || release.tag != "v0.5.0" {
+		t.Fatalf("complete native release rejected: %v %s", err, release.tag)
 	}
 	if _, err := decodeRelease(strings.NewReader(nativeBody), "lite", "mipsbe", "entware"); err == nil {
 		t.Fatal("Entware accepted a release without S99keenproxy and install.sh")

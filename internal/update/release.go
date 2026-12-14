@@ -56,36 +56,45 @@ func releaseReady(tag string, names []string, variant, arch, platform string) bo
 	}
 }
 
+type releaseInfo struct {
+	tag    string
+	assets []string
+}
+
+func (r releaseInfo) offersPackage(signingAsset string) bool {
+	return signingAsset != "" && slices.Contains(r.assets, "package-install.sh") && slices.Contains(r.assets, signingAsset)
+}
+
 // fetchLatest accepts only complete, stable releases from the official repository.
-func fetchLatest(ctx context.Context, client *http.Client, variant, arch, platform string) (string, error) {
+func fetchLatest(ctx context.Context, client *http.Client, variant, arch, platform string) (releaseInfo, error) {
 	return fetchRelease(ctx, client, latestReleaseURL, variant, arch, platform)
 }
 
-func fetchTagged(ctx context.Context, client *http.Client, tag, variant, arch, platform string) (string, error) {
+func fetchTagged(ctx context.Context, client *http.Client, tag, variant, arch, platform string) (releaseInfo, error) {
 	if !stable.MatchString(tag) {
-		return "", fmt.Errorf("invalid release tag")
+		return releaseInfo{}, fmt.Errorf("invalid release tag")
 	}
 	return fetchRelease(ctx, client, releaseTagURL+tag, variant, arch, platform)
 }
 
-func fetchRelease(ctx context.Context, client *http.Client, releaseURL, variant, arch, platform string) (string, error) {
+func fetchRelease(ctx context.Context, client *http.Client, releaseURL, variant, arch, platform string) (releaseInfo, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, releaseURL, nil)
 	if err != nil {
-		return "", err
+		return releaseInfo{}, err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return releaseInfo{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("release check returned HTTP %d", resp.StatusCode)
+		return releaseInfo{}, fmt.Errorf("release check returned HTTP %d", resp.StatusCode)
 	}
 	return decodeRelease(resp.Body, variant, arch, platform)
 }
 
-func decodeRelease(body io.Reader, variant, arch, platform string) (string, error) {
+func decodeRelease(body io.Reader, variant, arch, platform string) (releaseInfo, error) {
 	var release struct {
 		Tag        string `json:"tag_name"`
 		Draft      bool   `json:"draft"`
@@ -96,7 +105,7 @@ func decodeRelease(body io.Reader, variant, arch, platform string) (string, erro
 		} `json:"assets"`
 	}
 	if err := json.NewDecoder(io.LimitReader(body, 1<<20)).Decode(&release); err != nil {
-		return "", err
+		return releaseInfo{}, err
 	}
 	names := make([]string, 0, len(release.Assets))
 	for _, asset := range release.Assets {
@@ -105,7 +114,7 @@ func decodeRelease(body io.Reader, variant, arch, platform string) (string, erro
 		}
 	}
 	if release.Draft || release.Prerelease || !releaseReady(release.Tag, names, variant, arch, platform) {
-		return "", fmt.Errorf("latest stable release does not have the required assets")
+		return releaseInfo{}, fmt.Errorf("latest stable release does not have the required assets")
 	}
-	return release.Tag, nil
+	return releaseInfo{tag: release.Tag, assets: names}, nil
 }

@@ -4,6 +4,8 @@ set -euo pipefail
 
 workflow_root=$PWD
 cd "$1"
+mode=${2:-}
+release_packages=${RELEASE_PACKAGES:-false}
 [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
 [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
 [[ "$RELEASE_REVISION" =~ ^[0-9a-f]{40}$ ]]
@@ -12,6 +14,7 @@ cd "$1"
 [[ "$RELEASE_BOOTSTRAP" == true || "$RELEASE_BOOTSTRAP" == false ]]
 [[ "$RELEASE_SBOM" == true || "$RELEASE_SBOM" == false ]]
 [[ "$RELEASE_RECOVERY" == true || "$RELEASE_RECOVERY" == false ]]
+[[ "$release_packages" == true || "$release_packages" == false ]]
 endpoint="repos/$GH_REPO/releases/$RELEASE_ID"
 
 fail() { echo "Release $RELEASE_TAG: $*" >&2; exit 1; }
@@ -41,14 +44,13 @@ for arch in "${architectures[@]}"; do
     assets+=("keenproxy-linux-$arch" "keenproxy-lite-linux-$arch")
 done
 if [[ "$RELEASE_NATIVE" == true ]]; then assets+=(keenproxy.openwrt); fi
-[[ "$(awk '{ print $2 }' SHA256SUMS | LC_ALL=C sort)" == "$(printf '%s\n' "${assets[@]}" | LC_ALL=C sort)" ]] ||
-    fail 'checksum manifest does not list exactly the expected files'
-sha256sum --check --strict SHA256SUMS
-[[ "$(head -n 2 BUILD_INFO.txt)" == "$(printf 'Version: %s\nCommit: %s' "$RELEASE_TAG" "$RELEASE_REVISION")" ]] ||
-    fail 'build identity does not match the release'
-assets+=(SHA256SUMS)
-# Local payload checks only; used before attesting, without any GitHub calls.
-if [[ "${2:-}" == --preflight ]]; then exit 0; fi
+
+if [[ "$release_packages" == true ]]; then
+    names=$(python3 -I "$workflow_root/packaging-ci/package-assets.py" \
+        "$RELEASE_TAG" "$workflow_root/packaging/architectures.txt")
+    mapfile -t package_assets <<< "$names"
+    assets+=("${package_assets[@]}")
+fi
 
 list_assets() {
     gh api --paginate --slurp "$endpoint/assets?per_page=100" | jq -c 'add'
@@ -64,20 +66,82 @@ asset_entry() {
 verify_asset() {
     local name=$1 entry=$2 expected digest id
     jq -e '.state == "uploaded"' <<< "$entry" >/dev/null || fail "$name did not finish uploading"
-    expected=$(sha256sum "$name")
+    if [[ "$name" == SHA256SUMS ]]; then
+        expected=$(sha256sum SHA256SUMS)
+        expected=${expected%% *}
+    else
+        expected=$(awk -v name="$name" '$2 == name {print $1; exit}' SHA256SUMS)
+    fi
     digest=$(jq -r '.digest // empty' <<< "$entry")
     if [[ -n "$digest" ]]; then
-        [[ "$digest" == "sha256:${expected%% *}" ]] || fail "$name differs from the retained payload"
+        [[ "$digest" == "sha256:$expected" ]] || fail "$name differs from the retained payload"
     else
         # Older assets may not have a server-side digest.
         id=$(jq -er .id <<< "$entry")
         digest=$(gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" | sha256sum)
-        [[ "${digest%% *}" == "${expected%% *}" ]] || fail "$name differs from the retained payload"
+        [[ "${digest%% *}" == "$expected" ]] || fail "$name differs from the retained payload"
     fi
 }
 
+download_asset() {
+    local name=$1 target=$2 entry id
+    entry=$(asset_entry "$name")
+    [[ -n "$entry" ]] || fail "$name is missing from the published release"
+    id=$(jq -er 'select(.state == "uploaded").id' <<< "$entry")
+    gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$id" > "$target"
+}
+
+if [[ "$mode" == --restore-package-assets ]]; then
+    # The current opt-in cannot change an already published release's layout.
+    [[ "$RELEASE_RECOVERY" == true && "$release_packages" == false ]]
+    check_identity
+    remote=$(list_assets)
+    manifest=$(mktemp)
+    trap 'rm -f "$manifest"' EXIT
+    download_asset SHA256SUMS "$manifest"
+    if awk '$2 ~ /^(package-install\.sh|keenproxy\.(pub|pem)|Packages\.(gz|sig|rsa))$/ ||
+            $2 ~ /\.(ipk|apk|adb)$/ {found=1} END {exit !found}' "$manifest"; then
+        cmp -s SHA256SUMS <(head -n "${#assets[@]}" "$manifest") ||
+            fail 'published manifest does not match the rebuilt base assets'
+        for key in keenproxy.pub keenproxy.pem; do
+            download_asset "$key" "$key"
+        done
+        awk '$2 == "keenproxy.pub" || $2 == "keenproxy.pem"' "$manifest" |
+            sha256sum --check --strict
+        cp "$manifest" SHA256SUMS
+        echo 'enabled=true' >> "$GITHUB_OUTPUT"
+    else
+        echo 'enabled=false' >> "$GITHUB_OUTPUT"
+    fi
+    exit 0
+fi
+
+[[ "$(awk '{ print $2 }' SHA256SUMS | LC_ALL=C sort)" == "$(printf '%s\n' "${assets[@]}" | LC_ALL=C sort)" ]] ||
+    fail 'checksum manifest does not list exactly the expected files'
+if [[ "$RELEASE_RECOVERY" == true && "$release_packages" == true ]]; then
+    # Do not download the whole feed: publication below verifies every remote digest.
+    for name in "${assets[@]}"; do
+        case "$name" in Packages.*|*.ipk|*.apk|*.adb) continue ;; esac
+        [[ -f "$name" ]] || fail "$name is missing from the retained payload"
+    done
+    sha256sum --check --strict --ignore-missing SHA256SUMS
+else
+    sha256sum --check --strict SHA256SUMS
+fi
+[[ "$(head -n 2 BUILD_INFO.txt)" == "$(printf 'Version: %s\nCommit: %s' "$RELEASE_TAG" "$RELEASE_REVISION")" ]] ||
+    fail 'build identity does not match the release'
+assets+=(SHA256SUMS)
+# Local payload checks only; used before attesting, without any GitHub calls.
+if [[ "$mode" == --preflight ]]; then exit 0; fi
+
 check_identity
 remote=$(list_assets)
+if [[ "$RELEASE_RECOVERY" == false ]]; then
+    jq -e --arg allowed "$(printf '%s\n' "${assets[@]}")" '
+        ($allowed | split("\n")) as $expected |
+        all(.[]; .name as $name | $expected | index($name) != null)
+    ' <<< "$remote" >/dev/null || fail 'draft contains unexpected assets'
+fi
 missing=()
 for name in "${assets[@]}"; do
     entry=$(asset_entry "$name")
@@ -92,6 +156,13 @@ for name in "${assets[@]}"; do
         verify_asset "$name" "$entry"
     fi
 done
+if [[ "$RELEASE_RECOVERY" == true && "$release_packages" == true ]]; then
+    # A published package feed is immutable, including on an explicit repair.
+    [[ ${#missing[@]} -eq 0 ]] || fail "published package release is missing assets: ${missing[*]}"
+    [[ "$(jq length <<< "$remote")" == "${#assets[@]}" ]] || fail 'published package release contains unexpected assets'
+    check_identity
+    exit 0
+fi
 for name in "${missing[@]}"; do
     curl --fail-with-body --silent --show-error --connect-timeout 20 --max-time 180 \
         -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \

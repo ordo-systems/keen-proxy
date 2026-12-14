@@ -1,5 +1,7 @@
 # Getting started
 
+Choose the bootstrap instructions below, or use [signed package feeds](#package-feeds) if the release includes packages for your router.
+
 ## OpenWrt support { #experimental-openwrt-support }
 
 KeenProxy requires **at least 256 MiB of total RAM** on OpenWrt and Keenetic/Netcraze routers, plus enough storage for the binary and its data. Releases provide full and lite Linux binaries for x86-64 (`amd64`, baseline v1), 32-bit x86 (`386`, requires SSE2), ARM32 (ARMv5 or later, soft float, suffix `armv5`), ARM64 (`arm64`), little-endian MIPS (`mipsle`, soft float), and big-endian MIPS (`mipsbe`, soft float).
@@ -155,9 +157,44 @@ Resuming a draft from a later `main` commit creates no new attestations. Files t
 
 Releases that include `keenproxy.spdx.json` also ship an SPDX software bill of materials for all binaries and the embedded panel. Verify it with the same command, then feed it to an SBOM-aware scanner, for example `grype sbom:keenproxy.spdx.json`. See [Software bill of materials](development.md#software-bill-of-materials).
 
+## Signed package feeds { #package-feeds }
+
+Use this path only if the release includes signed package assets for your firmware and package architecture. For `opkg`, use `opkg print-architecture`. For OpenWrt 25.12, read `/etc/apk/arch`. If it is absent, use `DISTRIB_ARCH` in `/etc/openwrt_release`. Do not use the binary release suffix, `uname -m`, or `apk --print-arch`, which can report the compiled-in CPU architecture. Install either `keenproxy` (full) or `keenproxy-lite`, not both.
+
+The steps below are for a fresh or already package-managed installation. If you already use the bootstrap, [migrate from the panel](#migrate-to-packages) instead of installing a package over it. Keep the platform's standard feeds configured for dependencies.
+
+Before a fresh package install, install compatible `iptables` and `iptables-restore` for your platform. IPv4 interception needs NAT with `REDIRECT`; UDP interception also needs the mangle table and `TPROXY`. Keep your existing iptables backend and repair it if it is incomplete rather than switching backends. See the bootstrap instructions for [Entware](#install-or-update-from-github) or [native OpenWrt](#native-openwrt-installation) for platform dependency details.
+
+### Entware
+
+Install `openssl-util` from a trusted Entware repository before installing or migrating. Make sure `curl` and CA certificates are available. For a fresh install, obtain `package-install.sh` from a [verified release](#verify-release-provenance), copy it to the router, and run `/opt/bin/sh ./package-install.sh` as root from its directory. Add `--version vX.Y.Z` to select a published version instead of the latest stable release, or `--lite` to select the lite variant. The script fetches package assets from the selected tag. Run it again to update: it detects the installed variant and does not downgrade or switch variants.
+
+The script obtains `keenproxy.pem` from the selected release and checks it against that release's `SHA256SUMS`; this does not independently establish trust in the key. It uses the key to verify the RSA signature of the uncompressed index, checks the IPK against the SHA-256 hash in that index, then invokes `opkg` on the local IPK. Do not add the KeenProxy URL to Entware's normal `opkg` feeds: stock Entware `opkg` does not verify the feed's usign signature.
+
+### Native OpenWrt
+
+For manual feed setup, obtain the signing public key through an independently trusted channel before adding the feed.
+
+| Firmware | Add the trusted key | Add the signed feed and install |
+| --- | --- | --- |
+| 24.10 (`opkg`) | Save `keenproxy.pub` in `/etc/opkg/keys/` under the fingerprint printed by `usign -F -p keenproxy.pub`. | Add `src/gz keenproxy https://github.com/ordo-systems/keen-proxy/releases/latest/download` to `/etc/opkg/keenproxy.conf`. Keep signature checking enabled. Run `opkg update`, then `opkg install keenproxy` or `opkg install keenproxy-lite`. |
+| 25.12 (`apk`) | Save `keenproxy.pem` as `/etc/apk/keys/keenproxy.pem`. | Add `https://github.com/ordo-systems/keen-proxy/releases/latest/download/packages-ARCH.adb` to `/etc/apk/repositories.d/keenproxy.list`, replacing `ARCH` with the configured package architecture above. Run `apk -U add keenproxy` or `apk -U add keenproxy-lite`. |
+
+Use the system package manager for subsequent native OpenWrt updates. For the first feed update after migrating on 25.12, run `apk -U add keenproxy` or `apk -U add keenproxy-lite`, matching the installed variant. Adding by name replaces the local APK identity pin with a feed package selection.
+
+Do not use `opkg --force-reinstall` for a protected upgrade. It can remove the running package before the upgrade hook installs the forwarding guard. Update normally to a newer version instead.
+
+On 25.12, allow storage for both the staged APK contents and live files, plus temporary replacements. If live files conflict, `apk` can register the package without activating KeenProxy. Verify the running version in the panel and check `/etc/init.d/keenproxy status`; a package database entry does not prove that the service was activated. Do not force an overwrite.
+
+### Migrate from the bootstrap { #migrate-to-packages }
+
+1. Keep SSH access from the LAN and [back up your settings](#updates-and-recovery). Leave space for the separately staged package payload as well as the existing installation. On Entware, install the trusted `openssl-util` first.
+2. In **Settings → Updates**, open the manual update dialog. If offered, check **Switch to a package-managed installation**, then confirm the update. Leaving the box unchecked uses the same bootstrap update as before. Scheduled updates never migrate.
+3. After the service reconnects, verify the running version and test interception from a client. Migration retains your settings and token. On native OpenWrt it registers the feed and the public key from the selected release. Once package-managed, the panel no longer installs releases, schedules updates, or rolls back. Rerun the verified installer on Entware or use the system package manager on native OpenWrt; do not use the bootstrap to update or uninstall.
+
 ## Update from the panel
 
-On a managed Entware or native OpenWrt installation, **Settings → Updates** shows the installed version, the latest available stable release, and the previous installed version when recorded. Upgrade once with the command-line bootstrap if the current build predates panel updates. To make that older release a rollback target, first rerun the current bootstrap with the exact tag and build variant already installed, then upgrade. Native OpenWrt additionally requires that target release's procd asset. Update actions and schedule changes require the panel token, including on trusted networks.
+On a bootstrap-managed Entware or native OpenWrt installation, **Settings → Updates** shows the installed version, the latest available stable release, and the previous installed version when recorded. Upgrade once with the command-line bootstrap if the current build predates panel updates. To make that older release a rollback target, first rerun the current bootstrap with the exact tag and build variant already installed, then upgrade. Native OpenWrt additionally requires that target release's procd asset. Update actions and schedule changes require the panel token, including on trusted networks. For package-managed installations, see [signed package feeds](#package-feeds). The rest of this section describes bootstrap updates.
 
 After `v1.0.0` has migrated the configuration, the panel may still show **Roll back** for the recorded 0.x release. The installer rejects the split configuration before replacing the running version. Use the [manual offline downgrade](#offline-downgrade-to-0x) instead.
 
@@ -199,15 +236,21 @@ Before starting a manually configured installation, run `keenproxy --dry-run --c
 
 Before updating, download a [full YAML backup](user-guide.md#yaml-backups) from **Settings → YAML configuration** and read the target release's compatibility notes. If you use Native SRS, keep the exact binary for each SHA-256 digest listed in the YAML with the backup, including sets imported from URLs.
 
+When an update or migration guards a running service, a failure can leave forwarding blocked. Recover over SSH from the LAN. If `migration-in-progress` or `package-install-in-progress` remains, do not delete it to retry the install. Once no installer or package manager is running:
+
+1. Read the marker in `/opt/share/keenproxy/` (Entware) or `/usr/share/keenproxy/` (native OpenWrt). It points to the staging directory. Keep that directory and its backups, and save the installer error.
+2. Check both package names with `opkg status` or `apk list --installed`. Compare the package database with `package-owner`, `release`, the live binary and service script, and the saved copies. Check which version, if any, is actually running.
+3. Use the platform's `iptables -w -t filter -S FORWARD` (and `ip6tables` where available) to check for `keenproxy-release-guard`. If the installation state is still unclear, keep the marker, guard, and backups in place. Do not force an overwrite or run the bootstrap over a package installation. After recovery, verify active interception from a client before relying on routing again.
+
 Upgrading from 0.x to `v1.0.0` changes the on-disk format in one direction only. An automatic installer rollback before migration leaves the original configuration untouched; an intentional downgrade after migration requires restoring legacy files with the service stopped.
 
-Automatic rollback covers errors the installer can handle; it is not a crash-safe transaction. After power loss or a forced kill during replacement, do not assume the files all belong to the same release or that the forwarding guard survived. From the LAN, keep any staged recovery files and rerun the current bootstrap with a known-good tag and build variant before relying on client routing. It recovers its own interrupted locks once their processes exit and leaves previous staging files in place. If an [older lock directory](troubleshooting.md#configuration-migration-pending) blocks the retry, the bootstrap leaves it alone because it cannot identify its owner.
+For bootstrap-managed installations, automatic rollback covers errors the installer can handle; it is not a crash-safe transaction. After power loss or a forced kill during replacement, do not assume the files all belong to the same release or that the forwarding guard survived. From the LAN, keep any staged recovery files and rerun the current bootstrap with a known-good tag and build variant before relying on client routing. It recovers its own interrupted locks once their processes exit and leaves previous staging files in place. If an [older lock directory](troubleshooting.md#configuration-migration-pending) blocks the retry, the bootstrap leaves it alone because it cannot identify its owner. Do not use this recovery procedure to overwrite a package-managed installation.
 
 If only a manual service action was interrupted, retry that action. With `flock`, the current Entware and OpenWrt controllers can recover their own service locks without a reboot. If an install, update, or rollback was interrupted during replacement, use the bootstrap recovery procedure above instead of just restarting the service.
 
 ### Manually downgrade to 0.x offline { #offline-downgrade-to-0x }
 
-Use this procedure after a successful split-storage migration: the migration warning has cleared, and `config.yaml` is a schema 2 manifest with its `config.yaml.store` directory. Do not try to reverse the migration with panel rollback, bootstrap, or a 0.x backup import into 1.x. A return to 0.x also returns to HTTP and the old panel token cookie. Keep the 0.x panel on a trusted LAN only; never expose its HTTP port to untrusted clients.
+Use this procedure for a bootstrap-managed installation after a successful split-storage migration: the migration warning has cleared, and `config.yaml` is a schema 2 manifest with its `config.yaml.store` directory. Do not try to reverse the migration with panel rollback, bootstrap, or a 0.x backup import into 1.x. A return to 0.x also returns to HTTP and the old panel token cookie. Keep the 0.x panel on a trusted LAN only; never expose its HTTP port to untrusted clients.
 
 **Before upgrading from 0.x**, save the full YAML export from its panel. Keep a private off-router backup of the matching binary and controller (same platform, architecture, and Full/Lite variant), release record if present, token at `api.token_file`, and separately configured files such as local databases. Verify downloaded assets against that release's `SHA256SUMS`. Keep `config.yaml.previous` separately if you want to restore the previous snapshot. For native OpenWrt, save the matching `keenproxy.openwrt` controller, not the Entware script. Do not start the downgrade without a verified set of files.
 

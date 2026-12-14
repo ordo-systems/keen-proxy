@@ -668,6 +668,18 @@ managed_service() {
     [ -f "$service" ] && [ ! -L "$service" ] && grep -Fxq "$marker" "$service"
 }
 
+refuse_package_writes() {
+    package_dir="$prefix/${release_record%/*}"
+    if [ -e "$package_dir/package-owner" ] || [ -L "$package_dir/package-owner" ]; then
+        fail 'package-managed installation; use the package manager'
+    fi
+    for package_barrier in migration-in-progress package-install-in-progress; do
+        if [ -e "$package_dir/$package_barrier" ] || [ -L "$package_dir/$package_barrier" ]; then
+            fail 'package transaction in progress or interrupted; inspect its recovery directory before retrying'
+        fi
+    done
+}
+
 valid_release_tag() {
     case "$1" in ''|*[!0-9A-Za-z.-]*) return 1 ;; esac
     printf '%s\n' "$1" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$'
@@ -870,6 +882,7 @@ for path in $payload etc/keenproxy/config.yaml; do
         case "$parent" in */*) parent=${parent%/*} ;; *) parent=. ;; esac
     done
 done
+refuse_package_writes
 if [ -e "$service" ] || [ -L "$service" ]; then
     managed_service || fail 'existing init script is not managed by this installer'
 fi
@@ -897,6 +910,7 @@ planned_udp=unknown
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 lock_installer
+refuse_package_writes
 if [ "$platform" = openwrt ]; then work_dir="$prefix/usr/share/keenproxy"; else work_dir="$prefix/tmp"; fi
 mkdir -p "$work_dir"
 work_dir=$(cd "$work_dir" && pwd -P)

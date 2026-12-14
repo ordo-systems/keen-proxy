@@ -13,6 +13,15 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/release.yml'
 PUBLISH = ROOT / 'tools/publish-release-assets.sh'
+PACKAGE_ASSETS = ROOT / 'packaging-ci/package-assets.py'
+PACKAGE_TABLE = '# Fixture architecture map\n\namd64 x64-3.2 entware\namd64 x86_64 openwrt\n'
+PACKAGE_KEYS = {'keenproxy.pub', 'keenproxy.pem'}
+PACKAGE_FEED = {
+    'Packages.gz', 'Packages.sig', 'Packages.rsa',
+    'keenproxy_1.2.3-1_x64-3.2.ipk', 'keenproxy-lite_1.2.3-1_x64-3.2.ipk',
+    'keenproxy_1.2.3-1_x86_64.ipk', 'keenproxy-lite_1.2.3-1_x86_64.ipk',
+    'packages-x86_64.adb', 'keenproxy-1.2.3-r1-x86_64.apk', 'keenproxy-lite-1.2.3-r1-x86_64.apk',
+}
 
 
 def release_step(name):
@@ -72,6 +81,113 @@ class ProvenanceSelectionTest(unittest.TestCase):
                     self.assertIn(warning, result.stdout)
                 else:
                     self.assertNotIn('::warning::', result.stdout)
+
+
+class PackageStagingTest(unittest.TestCase):
+    def test_exact_package_outputs_are_staged_and_bad_outputs_are_rejected(self):
+        for invalid in ('extra', 'missing', 'symlink', 'too_large', 'duplicate_arch', ''):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                feed = root / 'output/feed'
+                keys = root / 'output/keys'
+                dist = root / 'dist'
+                for directory in (feed, keys, dist):
+                    directory.mkdir(parents=True)
+                for parent, names in ((feed, PACKAGE_FEED), (keys, PACKAGE_KEYS)):
+                    for name in names:
+                        (parent / name).write_text(name + '\n')
+                table = root / 'architectures.txt'
+                table.write_text(PACKAGE_TABLE)
+                if invalid == 'extra':
+                    (keys / 'private.pem').touch()
+                if invalid == 'missing':
+                    (feed / 'Packages.rsa').unlink()
+                if invalid == 'symlink':
+                    (keys / 'keenproxy.pub').unlink()
+                    (keys / 'keenproxy.pub').symlink_to('keenproxy.pem')
+                if invalid == 'too_large':
+                    with (feed / 'keenproxy-1.2.3-r1-x86_64.apk').open('wb') as asset:
+                        asset.truncate(2 * 1024**3)
+                if invalid == 'duplicate_arch':
+                    table.write_text(PACKAGE_TABLE + 'amd64 x86_64 openwrt25\n')
+                result = subprocess.run([sys.executable, '-I', PACKAGE_ASSETS, 'v1.2.3',
+                                         table, root / 'output', dist], capture_output=True,
+                                        text=True, timeout=10)
+                if invalid:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(list(dist.iterdir()), [])
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    names = PACKAGE_FEED | PACKAGE_KEYS
+                    self.assertEqual({path.name for path in dist.iterdir()}, names)
+                    self.assertEqual(set(result.stdout.splitlines()), names | {'package-install.sh'})
+                    for name in names:
+                        self.assertEqual((dist / name).read_text(), name + '\n')
+
+
+class PackageSigningIsolationTest(unittest.TestCase):
+    def test_signing_cannot_execute_the_builder_in_the_tagged_checkout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trusted = root / 'packaging'
+            untrusted = root / 'release-source/packaging'
+            trusted.mkdir()
+            untrusted.mkdir(parents=True)
+            (untrusted / 'build.sh').write_text('touch "$GITHUB_WORKSPACE/untrusted-ran"\n')
+            (trusted / 'build.sh').write_text(r'''
+set -euo pipefail
+test "$1" = v1.2.3
+test "$2" = "$GITHUB_WORKSPACE/dist"
+test "$3" = "$RUNNER_TEMP/keenproxy-packages"
+test -z "${USIGN_SECRET:-}${USIGN_PUBLIC:-}${APK_PRIVATE:-}"
+test "$(cat "$KEENPROXY_USIGN_SECRET_KEY")" = fixture-usign-secret
+test "$(cat "$KEENPROXY_USIGN_PUBLIC_KEY")" = fixture-usign-public
+test "$(cat "$KEENPROXY_APK_PRIVATE_KEY")" = fixture-apk-private
+printf '%s\n' "$KEENPROXY_APK_PRIVATE_KEY" > "$GITHUB_WORKSPACE/key-path"
+''')
+            step = release_step('Sign packages from the retained release binaries')
+            # Even an accidental change to the tagged cwd must not select its builder.
+            result = subprocess.run(['bash', '-euc', step], env=dict(
+                os.environ, RELEASE_TAG='v1.2.3', GITHUB_WORKSPACE=tmp, RUNNER_TEMP=tmp,
+                USIGN_SECRET='fixture-usign-secret', USIGN_PUBLIC='fixture-usign-public',
+                APK_PRIVATE='fixture-apk-private'), cwd=untrusted.parent, capture_output=True,
+                text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse((root / 'untrusted-ran').exists())
+            self.assertFalse(Path((root / 'key-path').read_text().strip()).exists())
+
+    def test_preflight_rejects_changed_or_symlinked_tagged_definitions(self):
+        for invalid in ('changed', 'symlinked_file', 'symlinked_directory', ''):
+            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                tagged = root / 'release-source'
+                for directory in ('packaging', 'tools'):
+                    (root / directory).mkdir()
+                    (tagged / directory).mkdir(parents=True)
+                for name in ('packaging/build.sh', 'packaging/lifecycle.sh',
+                             'packaging/architectures.txt', 'tools/package-install.sh'):
+                    (root / name).write_text(name + '\n')
+                    shutil.copyfile(root / name, tagged / name)
+                builder = tagged / 'packaging/build.sh'
+                if invalid == 'changed':
+                    builder.write_text('a changed signer\n')
+                if invalid == 'symlinked_file':
+                    builder.unlink()
+                    builder.symlink_to(root / 'packaging/build.sh')
+                if invalid == 'symlinked_directory':
+                    shutil.rmtree(builder.parent)
+                    builder.parent.symlink_to(root / 'packaging', target_is_directory=True)
+                dist = root / 'dist'
+                dist.mkdir()
+                body = (tagged / 'tools/package-install.sh').read_bytes()
+                (dist / 'package-install.sh').write_bytes(body)
+                (dist / 'SHA256SUMS').write_text(f'{hashlib.sha256(body).hexdigest()}  package-install.sh\n')
+                step = release_step('Validate tagged package inputs')
+                boundary = 'git() { printf "%s\\n" "$RELEASE_REVISION"; }\n'
+                result = subprocess.run(['bash', '-euc', boundary + step], env=dict(
+                    os.environ, RELEASE_TAG='v1.2.3', RELEASE_REVISION='a' * 40), cwd=root,
+                    capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode == 0, not invalid, result.stderr)
 
 
 class ReleaseBootstrapContractTest(unittest.TestCase):
@@ -270,10 +386,15 @@ if pin != os.environ['TEST_CATALOG_LATEST']:
         catalog = self.root / 'release-source/internal/catalog'
         catalog.mkdir(parents=True)
         (catalog / 'presets.version').write_text('v0.5.0\n')
+        (self.root / 'packaging-ci').mkdir()
+        shutil.copyfile(PACKAGE_ASSETS, self.root / 'packaging-ci/package-assets.py')
+        (self.root / 'packaging').mkdir()
+        (self.root / 'packaging/architectures.txt').write_text(PACKAGE_TABLE)
 
     def publish(self, *, recovery=False, failed_upload='', tag_moved=False,
                 tag_moved_on_verify=False, historical=False, native=True, latest='v1.2.2',
-                catalog_latest='v0.5.0', tag_moved_on_catalog=False, preflight=False):
+                catalog_latest='v0.5.0', tag_moved_on_catalog=False, preflight=False,
+                packages=False, restore_keys=False):
         boundary = r'''
 set -euo pipefail
 export RELEASE_ID=42 RELEASE_TAG=v1.2.3 GH_REPO=example/fixture GH_TOKEN=test
@@ -283,7 +404,7 @@ git() {
     echo "$RELEASE_REVISION"
 }
 gh() {
-    if [[ -n "$PUBLISH_MODE" ]]; then touch "$TEST_ROOT/gh-called"; return 2; fi
+    if [[ "$PUBLISH_MODE" == --preflight ]]; then touch "$TEST_ROOT/gh-called"; return 2; fi
     case "$2" in
         "$endpoint")
             jq -n --arg sha "$RELEASE_REVISION" --argjson recovery "$RELEASE_RECOVERY" \
@@ -294,6 +415,15 @@ gh() {
             else
                 echo "$RELEASE_REVISION"
             fi ;;
+        -H)
+            id=${4##*/}
+            for path in "$TEST_ROOT"/remote/*; do
+                if [[ "$(basename "$path" | cksum | cut -d' ' -f1)" == "$id" ]]; then
+                    cat "$path"
+                    return
+                fi
+            done
+            return 2 ;;
         --paginate)
             if [[ "$4" == "repos/$GH_REPO/releases?per_page=100" ]]; then
                 jq -n --arg tag "$TEST_LATEST" '[[{tag_name:$tag, draft:false, prerelease:false}]]'
@@ -305,12 +435,13 @@ gh() {
             fi
             (
                 shopt -s nullglob
-                for path in "$TEST_ROOT"/remote/*; do
-                    hash=$(sha256sum "$path")
-                    jq -n --arg name "${path##*/}" --arg digest "sha256:${hash%% *}" \
-                        '{name:$name,digest:$digest,state:"uploaded"}'
+                 for path in "$TEST_ROOT"/remote/*; do
+                     hash=$(sha256sum "$path")
+                     id=$(basename "$path" | cksum | cut -d' ' -f1)
+                     jq -n --arg name "${path##*/}" --arg digest "sha256:${hash%% *}" \
+                         --argjson id "$id" '{id:$id,name:$name,digest:$digest,state:"uploaded"}'
                 done
-            ) | jq -s '[.]' ;;
+             ) | jq -s '[.[:20], .[20:]]' ;;
         --method)
             [[ "$3" == PATCH && "$4" == "$endpoint" ]]
             [[ "$RELEASE_RECOVERY" == false ]]
@@ -342,7 +473,10 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist" ${PUBLISH_MODE:+"$PUBLISH_MODE"}
                    TAG_MOVED_ON_VERIFY=str(tag_moved_on_verify).lower(),
                    TAG_MOVED_ON_CATALOG=str(tag_moved_on_catalog).lower(),
                    TEST_LATEST=latest, TEST_CATALOG_LATEST=catalog_latest,
-                   PUBLISH_MODE='--preflight' if preflight else '')
+                    RELEASE_PACKAGES=str(packages).lower(),
+                    GITHUB_OUTPUT=str(self.root / 'outputs'),
+                    PUBLISH_MODE='--preflight' if preflight else
+                    '--restore-package-assets' if restore_keys else '')
         return subprocess.run(['bash', '-c', boundary], env=env, cwd=self.root,
                               capture_output=True, text=True, timeout=20)
 
@@ -356,6 +490,92 @@ source "$PUBLISH_SCRIPT" "$TEST_ROOT/dist" ${PUBLISH_MODE:+"$PUBLISH_MODE"}
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(set((self.root / 'published').read_text().splitlines()), self.names)
         self.assertEqual((self.root / 'make-latest').read_text().strip(), 'make_latest=true')
+
+    def add_package_assets(self):
+        output = self.root / 'keenproxy-packages'
+        for directory, names in (('feed', PACKAGE_FEED), ('keys', PACKAGE_KEYS)):
+            (output / directory).mkdir(parents=True)
+            for name in names:
+                (output / directory / name).write_text(f'tagged release asset: {name}\n')
+        (self.local / 'package-install.sh').write_text('tagged release asset: package-install.sh\n')
+        step = release_step('Add signed packages, public keys, and installer to release checksums')
+        result = subprocess.run(['bash', '-euc', step], env=dict(
+            os.environ, RELEASE_TAG='v1.2.3', RUNNER_TEMP=str(self.root)), cwd=self.root,
+            capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.names.update(PACKAGE_FEED | PACKAGE_KEYS | {'package-install.sh'})
+
+    def test_opt_in_publishes_all_checksummed_package_assets(self):
+        self.add_package_assets()
+        skipped = self.publish()
+        self.assertNotEqual(skipped.returncode, 0)
+        self.assertEqual(list(self.remote.iterdir()), [])
+        result = self.publish(packages=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set((self.root / 'published').read_text().splitlines()), self.names)
+
+    def test_draft_rejects_an_extra_remote_asset(self):
+        (self.remote / 'unreviewed').write_text('unexpected\n')
+        self.add_package_assets()
+        result = self.publish(packages=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('draft contains unexpected assets', result.stderr)
+        self.assertEqual({path.name for path in self.remote.iterdir()}, {'unreviewed'})
+        self.assertFalse((self.root / 'published').exists())
+
+    def test_draft_stays_private_when_a_signed_package_upload_is_missing(self):
+        self.add_package_assets()
+        result = self.publish(packages=True, failed_upload='Packages.rsa')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Packages.rsa is missing after upload', result.stderr)
+        self.assertFalse((self.root / 'published').exists())
+        result = self.publish(packages=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(set((self.root / 'published').read_text().splitlines()), self.names)
+
+    def test_repair_reuses_only_keys_matching_the_public_manifest(self):
+        original = (self.local / 'SHA256SUMS').read_bytes()
+        self.add_package_assets()
+        for name in self.names:
+            shutil.copyfile(self.local / name, self.remote / name)
+        for name in PACKAGE_FEED | PACKAGE_KEYS:
+            (self.local / name).unlink()
+        (self.local / 'SHA256SUMS').write_bytes(original)
+        (self.remote / 'keenproxy.pem').write_text('different public key\n')
+        result = self.publish(recovery=True, restore_keys=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'outputs').exists())
+
+        (self.local / 'SHA256SUMS').write_bytes(original)
+        (self.remote / 'keenproxy.pem').unlink()
+        result = self.publish(recovery=True, restore_keys=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.root / 'outputs').exists())
+
+        (self.local / 'SHA256SUMS').write_bytes(original)
+        (self.remote / 'keenproxy.pem').write_text('tagged release asset: keenproxy.pem\n')
+        result = self.publish(recovery=True, restore_keys=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'outputs').read_text(), 'enabled=true\n')
+        self.assertEqual((self.local / 'SHA256SUMS').read_bytes(),
+                         (self.remote / 'SHA256SUMS').read_bytes())
+        result = self.publish(recovery=True, packages=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        (self.remote / 'Packages.rsa').unlink()
+        result = self.publish(recovery=True, packages=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.remote / 'Packages.rsa').exists())
+        self.assertFalse((self.root / 'published').exists())
+
+    def test_repair_keeps_a_package_capable_but_unsigned_release_unchanged(self):
+        original = (self.local / 'SHA256SUMS').read_bytes()
+        (self.local / 'package-install.sh').write_text('unpublished tagged installer\n')
+        (self.remote / 'SHA256SUMS').write_bytes(original)
+        result = self.publish(recovery=True, restore_keys=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.root / 'outputs').read_text(), 'enabled=false\n')
+        self.assertEqual((self.local / 'SHA256SUMS').read_bytes(), original)
+        self.assertFalse((self.remote / 'package-install.sh').exists())
 
     def test_stale_catalog_blocks_promotion_with_retained_assets(self):
         for name in self.names:

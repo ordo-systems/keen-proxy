@@ -1,0 +1,21 @@
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import sys
+
+if Path(sys.argv[0]).name == 'sha256sum':
+    path = Path(sys.argv[1])
+    print(hashlib.sha256(path.read_bytes()).hexdigest(), '', path)
+else:
+    args = sys.argv[1:]
+    assert args[args.index('--proto') + 1] == '=https'
+    assert args[args.index('--proto-redir') + 1] == '=https'
+    url = next(arg for arg in args if arg.startswith('https://'))
+    name = url.rsplit('/', 1)[-1]
+    github = 'https://github.com/ordo-systems/keen-proxy/releases'
+    assert url.startswith(f'{github}/download/v')
+    assert url.count('/') == f'{github}/download/vX.Y.Z/{name}'.count('/')
+    if name.endswith('.ipk'):
+        assert name.endswith(f'_{os.environ["PACKAGE_ARCH"]}.ipk')
+    shutil.copyfile(Path(os.environ['FIXTURES']) / name, args[args.index('-o') + 1])

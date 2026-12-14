@@ -127,6 +127,7 @@ jobs:
       entware_controller: ${{ steps.contract.outputs.entware_controller }}
       bootstrap: ${{ steps.contract.outputs.bootstrap }}
       sbom: ${{ steps.contract.outputs.sbom }}
+      packages: ${{ steps.contract.outputs.packages }}
       architectures: ${{ steps.contract.outputs.architectures }}
     env:
       RELEASE_TAG: ${{ needs.version.outputs.tag }}
@@ -171,6 +172,12 @@ jobs:
             echo 'sbom=true' >> "$GITHUB_OUTPUT"
           else
             echo 'sbom=false' >> "$GITHUB_OUTPUT"
+          fi
+          # A current workflow can resume tags that predate package distribution.
+          if [[ -f packaging/build.sh && -f packaging/architectures.txt && -f tools/package-install.sh ]]; then
+            echo 'packages=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'packages=false' >> "$GITHUB_OUTPUT"
           fi
           # These commits introduced the four- and six-architecture layouts.
           four=afcb24932126ee4a60e862dcce6e53978f740f92
@@ -316,6 +323,7 @@ jobs:
           RELEASE_ARCHITECTURES: ${{ steps.contract.outputs.architectures }}
           RELEASE_BOOTSTRAP: ${{ steps.contract.outputs.bootstrap }}
           RELEASE_SBOM: ${{ steps.contract.outputs.sbom }}
+          RELEASE_PACKAGE_SOURCE: ${{ steps.contract.outputs.packages }}
         run: |
           source_dir=$(mktemp -d)
           trap 'rm -rf "$source_dir"' EXIT
@@ -342,6 +350,10 @@ jobs:
           if [ -f tools/keenproxy.openwrt ]; then
             cp tools/keenproxy.openwrt dist/keenproxy.openwrt
             service_assets+=(keenproxy.openwrt)
+          fi
+          # Retain this candidate independently; only opted-in payloads checksum it.
+          if [[ "${RELEASE_PACKAGE_SOURCE:-false}" == true ]]; then
+            cp tools/package-install.sh dist/package-install.sh
           fi
           sbom_assets=()
           if [[ "$RELEASE_SBOM" == true ]]; then
@@ -406,14 +418,113 @@ jobs:
             dist/bootstrap.sh
             dist/S99keenproxy
             dist/keenproxy.openwrt
+            dist/package-install.sh
             dist/BUILD_INFO.txt
             dist/keenproxy.spdx.json
             dist/SHA256SUMS
 
-  publish:
+  packages:
     needs: [version, checks, assets]
+    if: >-
+      github.ref == 'refs/heads/main' && github.repository == 'ordo-systems/keen-proxy' &&
+      vars.ENABLE_PACKAGE_FEEDS == 'true' && needs.version.outputs.recovery == 'false' &&
+      needs.assets.outputs.packages == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
+    environment: release-packages
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.version.outputs.tag }}
+      RELEASE_REVISION: ${{ needs.version.outputs.revision }}
+    steps:
+      - name: Check out trusted packaging tools
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - name: Check out tagged package definitions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ env.RELEASE_REVISION }}
+          path: release-source
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-payload-${{ github.run_id }}
+          path: dist
+      - name: Validate tagged package inputs
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ -d release-source && ! -L release-source ]]
+          [[ "$(git -C release-source rev-parse HEAD)" == "$RELEASE_REVISION" ]]
+          # The trusted signer must also be present verbatim in the tagged source archive.
+          definitions=(packaging/build.sh packaging/lifecycle.sh packaging/architectures.txt tools/package-install.sh)
+          for path in packaging tools "${definitions[@]}"; do
+            if [[ -L "$path" || -L "release-source/$path" ]]; then
+              echo "Package definition cannot be a symbolic link: $path" >&2
+              exit 1
+            fi
+          done
+          for path in "${definitions[@]}"; do
+            if [[ ! -f "$path" || ! -f "release-source/$path" ]] || ! cmp -s "$path" "release-source/$path"; then
+              echo "Tagged package definition differs from the trusted workflow: $path" >&2
+              exit 1
+            fi
+          done
+          [[ -f dist/package-install.sh && ! -L dist/package-install.sh ]]
+          cmp dist/package-install.sh tools/package-install.sh
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+      - name: Set up pinned OpenWrt signing tools
+        run: |
+          sudo apt-get -qq update
+          sudo apt-get -qq install --no-install-recommends -y \
+            build-essential cmake meson ninja-build pkg-config libssl-dev zlib1g-dev zstd fakeroot openssl
+          bash packaging-ci/setup-tools.sh "$RUNNER_TEMP/package-bin"
+          echo "$RUNNER_TEMP/package-bin" >> "$GITHUB_PATH"
+      - name: Sign packages from the retained release binaries
+        env:
+          USIGN_SECRET: ${{ secrets.KEENPROXY_USIGN_SECRET_KEY }}
+          USIGN_PUBLIC: ${{ vars.KEENPROXY_USIGN_PUBLIC_KEY }}
+          APK_PRIVATE: ${{ secrets.KEENPROXY_APK_PRIVATE_KEY }}
+        run: |
+          umask 077
+          keys=$(mktemp -d)
+          trap 'rm -rf "$keys"' EXIT
+          : "${USIGN_SECRET:?Missing usign secret key}" "${USIGN_PUBLIC:?Missing usign public key}" \
+            "${APK_PRIVATE:?Missing APK private key}"
+          printf '%s\n' "$USIGN_SECRET" > "$keys/usign.sec"
+          printf '%s\n' "$USIGN_PUBLIC" > "$keys/usign.pub"
+          printf '%s\n' "$APK_PRIVATE" > "$keys/apk.pem"
+          unset USIGN_SECRET USIGN_PUBLIC APK_PRIVATE
+          KEENPROXY_USIGN_SECRET_KEY="$keys/usign.sec" \
+            KEENPROXY_USIGN_PUBLIC_KEY="$keys/usign.pub" \
+            KEENPROXY_APK_PRIVATE_KEY="$keys/apk.pem" \
+            bash "$GITHUB_WORKSPACE/packaging/build.sh" \
+              "$RELEASE_TAG" "$GITHUB_WORKSPACE/dist" "$RUNNER_TEMP/keenproxy-packages"
+      - name: Validate package release files
+        run: |
+          python3 -I packaging-ci/package-assets.py "$RELEASE_TAG" \
+            packaging/architectures.txt "$RUNNER_TEMP/keenproxy-packages" >/dev/null
+      - name: Retain the exact signed package payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-packages-${{ github.run_id }}
+          path: ${{ runner.temp }}/keenproxy-packages/
+          overwrite: true
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    needs: [version, checks, assets, packages]
+    # A disabled/unsupported package job is optional, a failed signing job is not.
+    if: >-
+      !cancelled() && needs.version.result == 'success' && needs.checks.result == 'success' &&
+      needs.assets.result == 'success' &&
+      (needs.packages.result == 'success' || needs.packages.result == 'skipped')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     permissions:
       contents: write
       # Sigstore-signed build provenance for new release payloads.
@@ -447,7 +558,28 @@ jobs:
         with:
           name: release-payload-${{ github.run_id }}
           path: dist
+      - name: Retrieve retained signed packages
+        if: needs.packages.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-packages-${{ github.run_id }}
+          path: ${{ runner.temp }}/keenproxy-packages
+      - name: Add signed packages, public keys, and installer to release checksums
+        if: needs.packages.result == 'success'
+        run: |
+          names=$(python3 -I packaging-ci/package-assets.py "$RELEASE_TAG" \
+            packaging/architectures.txt "$RUNNER_TEMP/keenproxy-packages" dist)
+          mapfile -t package_assets <<< "$names"
+          (cd dist && sha256sum "${package_assets[@]}" >> SHA256SUMS)
+      - name: Restore only the public package materials for a published tag
+        id: repair
+        if: env.RELEASE_RECOVERY == 'true' && needs.assets.outputs.packages == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tools/publish-release-assets.sh dist --restore-package-assets
       - name: Verify retained payload before attestation
+        env:
+          RELEASE_PACKAGES: ${{ needs.packages.result == 'success' || steps.repair.outputs.enabled == 'true' }}
         run: bash tools/publish-release-assets.sh dist --preflight
       - name: Select build provenance attestation
         id: provenance
@@ -469,4 +601,5 @@ jobs:
           subject-checksums: dist/SHA256SUMS
       - env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_PACKAGES: ${{ needs.packages.result == 'success' || steps.repair.outputs.enabled == 'true' }}
         run: bash tools/publish-release-assets.sh dist

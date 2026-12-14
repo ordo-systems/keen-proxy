@@ -261,10 +261,13 @@ export interface UpdatePreferences {
 export interface UpdateSelection {
   rollback: boolean
   target: string
+  migrate_to_package?: true
 }
 
 export interface UpdateStatus {
   available: boolean
+  package_managed?: boolean
+  package_migration_available?: boolean
   demo?: boolean
   current?: string
   previous?: string

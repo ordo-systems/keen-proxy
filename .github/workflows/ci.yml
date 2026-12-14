@@ -59,6 +59,21 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Go and installer tests
         run: make test
+      - name: Package installer and native package fixtures
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+        run: |
+          # A resumed tag that predates packages keeps its original test contract.
+          if [[ -n "$SOURCE_REF" && ! -f packaging/build.sh ]]; then
+            echo 'Tagged source predates package distribution.'
+            exit 0
+          fi
+          python3 -B -m unittest discover -s test/package-install -v
+          docker build --file test/packages/Dockerfile --tag keenproxy-package-fixture:local .
+          docker run --pull=never --rm --network none \
+            --mount "type=bind,source=$PWD,target=/workspace,readonly" \
+            keenproxy-package-fixture:local bash /workspace/test/packages/build.sh --native
+          bash test/package-e2e/run.sh
       - name: Go vet
         run: make vet
       - name: Frontend tests

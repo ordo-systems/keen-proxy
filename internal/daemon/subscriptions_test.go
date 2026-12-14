@@ -373,8 +373,13 @@ func TestManualBackupsRefresh(t *testing.T) {
 		t.Error("provider reshuffle changed config")
 	}
 	check(shuffled, first, second)
+	// A JSON client can explicitly send an empty array instead of omitting it.
+	shuffled.Subscriptions[0].ManualBackups = []string{}
+	if _, changed := stageRefreshedConfig(shuffled, "feed", parseServers(t, linkA, linkB, linkC)); changed {
+		t.Fatal("empty backup list triggered a redundant refresh Apply")
+	}
 
-	next, changed := stageRefreshedConfig(shuffled, "feed", parseServers(t, linkC, linkA, rotated))
+	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, linkC, linkA, rotated))
 	replacement := membersByLink(t, next)[rotated].ID
 	if !changed || replacement == "" || replacement == first {
 		t.Fatalf("rotated profile did not get a new ID: %q, previous %q", replacement, first)

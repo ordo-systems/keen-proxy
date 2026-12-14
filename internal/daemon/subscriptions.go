@@ -563,10 +563,19 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	}
 	// slices.Insert sizes the result with an overflow check of its own.
 	next.Connections = slices.Insert(kept, insert, fresh...)
-	changed = !reflect.DeepEqual(sub, cfg.SubscriptionByID(subID)) || !slices.EqualFunc(cfg.Connections, next.Connections, func(a, b model.Connection) bool {
+	changed = !sameSubscription(*sub, *cfg.SubscriptionByID(subID)) || !slices.EqualFunc(cfg.Connections, next.Connections, func(a, b model.Connection) bool {
 		return a.ID == b.ID && a.Name == b.Name && a.Disabled == b.Disabled && a.Subscription == b.Subscription
 	})
 	return next, changed
+}
+
+// An omitted backup list and an empty array both mean a pinned primary.
+func sameSubscription(a, b model.Subscription) bool {
+	if !slices.Equal(a.ManualBackups, b.ManualBackups) {
+		return false
+	}
+	a.ManualBackups, b.ManualBackups = nil, nil
+	return reflect.DeepEqual(a, b)
 }
 
 func firstMemberIndex(cfg *model.Config, subID string) int {

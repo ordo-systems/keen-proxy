@@ -170,12 +170,15 @@ class StressTests(unittest.TestCase):
         self.assertEqual(state["last"], 0.0)
 
     def test_blocked_send_does_not_drop_or_refresh_progress(self):
-        state = {"index": 0, "pending": b"abc", "verified": 8, "last": 2.0, "live": True}
+        state = {"index": 0, "pending": b"abc", "verified": 8, "last": 2.0, "live": True,
+                 "sent": 11, "last_sent_at": 3.0}
         sock = Echo(limit=0)
-        self.assertEqual(stress.write_ready(state, sock), 0)
+        self.assertEqual(stress.write_ready(state, sock, lambda: 99), 0)
         self.assertEqual(stress.read_ready(state, sock, 99, lambda: 99), 0)
         self.assertEqual(state["pending"], b"abc")
         self.assertEqual(state["last"], 2.0)
+        self.assertEqual(state["sent"], 11)
+        self.assertEqual(state["last_sent_at"], 3.0)
 
 
     def test_payload_mismatch_is_rejected_on_aligned_and_wrapped_spans(self):
@@ -511,8 +514,9 @@ class StressTests(unittest.TestCase):
 
         verify_after(0.0)
         verify_after(1.75)
-        self.assertEqual(stress.publication(ordered, [], monotonic(), 1)["last"], [100.0])
         published = stress.publication(ordered, [], 104.0, 1)
+        self.assertEqual(published["last"], [100.0])
+        self.assertEqual(published["last_verified_at"], [101.75])
         self.assertEqual(published["max_gap"], [1.75])
         idle = stress.bind_states([Echo()])[1]
         self.assertEqual(stress.publication(idle, [], 4.0, 1)["max_gap"], [0.0])
@@ -851,9 +855,24 @@ class StressTests(unittest.TestCase):
             process = Proc()
             stop = directory / "stop"
             run_state = {"client": (process, directory / "state.json", stop)}
-            state = live_state(10.0)
-            state["last"][23] = 7.9
-            state["local_ports"] = list(range(40000, 40032))
+            sockets = [Echo(limit=4) for _ in range(32)]
+            for index, sock in enumerate(sockets):
+                sock.getsockname = lambda index=index: ("192.0.2.1", 40000 + index)
+            lookup, ordered = stress.bind_states(sockets)
+            stress.pump_all(sockets, lookup, 7.9, lambda r, w, *_: (r, w, []), lambda: 7.9)
+            # Keep sending, but withhold one stream's echoes while all others
+            # advance. The ordinary load gate must still reject the run.
+            stress.pump_all(sockets, lookup, 10.0,
+                            lambda r, w, *_: (r[:23] + r[24:], w, []), lambda: 10.0)
+            state = stress.publication(ordered, [], 10.0, 2)
+            closed = {"at": 8.0, "peer_port": 50023,
+                      "reason": "eof", "operation": "recv", "stream_index": 23}
+            other = {"at": 9.0, "peer_port": 50001,
+                     "reason": "timeout", "operation": "sendall", "stream_index": 1}
+            scenario.save_json(directory / "server-active.json", {
+                "tcp_connections": 30, "closures": [closed, other],
+                "timeouts": [other], "timeout_count": 1,
+            })
             calls = []
 
             daemon, server = GoProc(45, directory / "keenproxy.log"), GoProc(46, directory / "sbserver.log")
@@ -901,6 +920,15 @@ class StressTests(unittest.TestCase):
             self.assertEqual(capture["stream_index"], 23)
             self.assertEqual(capture["observed_at"], 10.0)
             self.assertEqual(capture["publication"], state)
+            self.assertEqual(state["verified"][23], 4)
+            self.assertEqual(state["verified"][1], 8)
+            self.assertEqual(state["last_verified_at"][23], 7.9)
+            self.assertEqual(state["last_sent_at"][23], 10.0)
+            self.assertEqual(state["sent"][23], 8)
+            self.assertEqual(capture["echo"]["closures"], [
+                {**closed, "client_port": 40023}, {**other, "client_port": 40001},
+            ])
+            self.assertEqual(capture["echo"]["timeouts"], [{**other, "client_port": 40001}])
             self.assertEqual(capture["tcp"]["client"]["output"], "client: socket state")
             self.assertIn("timed out", capture["tcp"]["router"]["error"])
             self.assertEqual(capture["tcp"]["wan"]["output"], "wan: socket state")
@@ -991,6 +1019,7 @@ class StressTests(unittest.TestCase):
             self.assertEqual(recovery["errors_published_at"], 10.3)
             self.assertEqual(recovery["errors"], final["errors"])
             self.assertEqual(capture["echo"]["timeouts"], [{"at": closed, "peer_port": 50000}])
+            self.assertEqual(capture["echo"]["timeouts_omitted"], 0)
             self.assertFalse(capture["client_before_signal"]["running"])
             self.assertEqual(capture["client_before_signal"]["returncode"], 1)
 
@@ -1106,18 +1135,26 @@ class StressTests(unittest.TestCase):
             snapshot = stress.client_snapshot({"client": (Exiting(), Path(tmp) / "state.json", Path(tmp) / "stop")})
         self.assertEqual((snapshot["running"], snapshot["returncode"]), (True, None))
 
-    def test_echo_list_and_count_share_the_watch_cutoff(self):
+    def test_echo_cutoff_is_inclusive_and_distinct_from_truncation(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
+            at_cutoff = {"at": 100.0, "peer_port": 50000, "stream_index": 1}
+            after_cutoff = {"at": 101.0, "peer_port": 50001, "stream_index": 0}
+            invalid = [{"at": 99.0, "stream_index": index} for index in (-1, 2, True, "1", None)]
             scenario.save_json(directory / "server-active.json", {
-                "tcp_connections": 30, "timeout_count": 2,
-                "timeouts": [{"at": 99.0, "peer_port": 50000}, {"at": 101.0, "peer_port": 50001}],
+                "tcp_connections": 30, "timeout_count": 3,
+                "timeouts": [at_cutoff, after_cutoff],
+                "closures": [*invalid, at_cutoff, after_cutoff],
             })
             fixture = type("F", (), {"directory": directory})()
             recovery = {"ended_by": "deadline", "ended_at": 100.0}
-            echo = stress.echo_timeouts(fixture, recovery, monotonic=lambda: 102.0)
-            self.assertEqual(echo["timeouts"], [{"at": 99.0, "peer_port": 50000}])
-            self.assertEqual(echo["timeout_count"], 2)
+            echo = stress.echo_observations(fixture, recovery, {"local_ports": [40000, 40001]},
+                                            monotonic=lambda: 102.0)
+            matched = {**at_cutoff, "client_port": 40001}
+            self.assertEqual(echo["timeouts"], [matched])
+            self.assertEqual(echo["closures"], [*invalid, matched])
+            self.assertEqual(echo["timeout_count"], 3)
+            self.assertEqual(echo["timeouts_omitted"], 1)
             self.assertEqual(recovery["echo_timeouts_observed"], 1)
             self.assertEqual(recovery["ended_by"], "deadline")
 

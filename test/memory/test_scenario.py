@@ -1,4 +1,5 @@
 """Unit coverage for the Linux fixture's fail-closed boundaries."""
+import errno
 import importlib.util
 from pathlib import Path
 import json
@@ -11,6 +12,8 @@ import tempfile
 import unittest
 import threading
 from unittest.mock import patch
+
+import stress
 
 spec = importlib.util.spec_from_file_location("memory_scenario", Path(__file__).with_name("scenario.py"))
 scenario = importlib.util.module_from_spec(spec)
@@ -254,56 +257,132 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(calls, ["failed", "first"])
         cleanup.close()
 
-    def test_echo_server_records_the_connection_it_closes_on_timeout(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            active = Path(tmp) / "server-active.json"
-            port_path = Path(tmp) / "port"
-            # PORT 0 gives the TCP and UDP servers their own ephemeral ports.
-            # The child reports the TCP port only once it is listening.
-            launcher = ("import importlib.util, os, socketserver, sys\n"
-                        "spec = importlib.util.spec_from_file_location('s', sys.argv[1])\n"
-                        "s = importlib.util.module_from_spec(spec); spec.loader.exec_module(s)\n"
-                        "s.TARGETS, s.PORT, s.ECHO_IDLE_TIMEOUT = ('127.0.0.1',), 0, 0.2\n"
-                        "activate = socketserver.TCPServer.server_activate\n"
-                        "def report(self):\n"
-                        "    activate(self)\n"
-                        "    with open(sys.argv[2] + '.tmp', 'w') as out: out.write(str(self.server_address[1]))\n"
-                        "    os.replace(sys.argv[2] + '.tmp', sys.argv[2])\n"
-                        "socketserver.TCPServer.server_activate = report\n"
-                        "s.echo_server(sys.argv[3])\n")
-            server = subprocess.Popen([sys.executable, "-B", "-c", launcher,
-                                       str(Path(__file__).with_name("scenario.py")), str(port_path), str(active)])
-            self.addCleanup(lambda: server.poll() is None and (server.kill(), server.wait()))
-            listening = time.monotonic() + 5
-            while not port_path.exists() and time.monotonic() < listening and server.poll() is None:
-                time.sleep(0.05)
-            self.assertTrue(port_path.exists(), "echo server did not start listening")
-            port = int(port_path.read_text())
-            # The server's idle timer starts on accept, so the lower bound
-            # must precede the connection attempt.
-            before = time.monotonic()
-            client = socket.create_connection(("127.0.0.1", port), timeout=5)
-            self.addCleanup(client.close)
-            # Let the 0.2 s timeout fire before polling starts, as a
-            # descheduled test process would.
-            time.sleep(0.3)
-            deadline = time.monotonic() + 5
-            state = {}
-            # The event and the connection release are published separately.
-            while time.monotonic() < deadline and not (state.get("timeout_count") and state.get("tcp_connections") == 0):
-                time.sleep(0.05)
-                try:
-                    state = json.loads(active.read_text())
-                except (OSError, ValueError):
-                    state = {}
-            server.terminate()
-            server.wait(timeout=5)
-            self.assertEqual(state["timeout_count"], 1)
-            self.assertEqual(state["tcp_connections"], 0)
-            event = state["timeouts"][0]
-            self.assertEqual(event["peer_port"], client.getsockname()[1])
-            self.assertLessEqual(before, event["at"])
-            self.assertLessEqual(event["at"], time.monotonic())
+    def start_test_echo(self, *args, inject_errors=False):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        active, port_path = directory / "server-active.json", directory / "port"
+        # Report the ephemeral TCP port. Only the failure-path test wraps
+        # sendall to inject errors and lowers the closure retention limit.
+        launcher = (
+            "import errno, os, socket, socketserver, sys\n"
+            "sys.path.insert(0, sys.argv[1]); import scenario as s\n"
+            "s.TARGETS, s.PORT, s.ECHO_IDLE_TIMEOUT = ('127.0.0.1',), 0, 2\n"
+            "port_path = sys.argv[2]\n"
+            "activate, accept = socketserver.TCPServer.server_activate, socketserver.TCPServer.get_request\n"
+            "def report(self):\n"
+            "    activate(self)\n"
+            "    with open(port_path + '.tmp', 'w') as out: out.write(str(self.server_address[1]))\n"
+            "    os.replace(port_path + '.tmp', port_path)\n"
+            "class Request:\n"
+            "    def __init__(self, sock): self.sock = sock\n"
+            "    def __getattr__(self, name): return getattr(self.sock, name)\n"
+            "    def sendall(self, data):\n"
+            "        if data == b't': raise socket.timeout('blocked send')\n"
+            "        if data == b'r': raise ConnectionResetError(errno.ECONNRESET, 'reset')\n"
+            "        self.sock.sendall(data)\n"
+            "def wrapped_accept(self):\n"
+            "    sock, peer = accept(self)\n"
+            "    return Request(sock), peer\n"
+            "socketserver.TCPServer.server_activate = report\n"
+            "if sys.argv[3] == '1':\n"
+            "    socketserver.TCPServer.get_request = wrapped_accept\n"
+            "    s.ECHO_CLOSE_EVENTS = 4\n"
+            "sys.argv = [s.__file__, '_echo', *sys.argv[4:]]\n"
+            "s.main()\n")
+        server = subprocess.Popen([sys.executable, "-B", "-c", launcher, str(Path(__file__).parent),
+                                   str(port_path), str(int(inject_errors)), str(active), *args])
+        self.addCleanup(lambda: server.poll() is None and (server.kill(), server.wait()))
+        scenario.wait_for(port_path.exists, 5, "echo TCP listener")
+        return int(port_path.read_text()), active
+
+    def test_echo_server_records_recv_and_sendall_closures(self):
+        port, active = self.start_test_echo(stress.StressFixture.echo_stream_bytes.hex(), inject_errors=True)
+        before, before_unix = time.monotonic(), time.time()
+        peers = []
+        for marker, failure, reason, operation, stream in (
+            (b"\xd4", None, "timeout", "recv", 27),
+            (b"\x09", b"t", "timeout", "sendall", 0),
+            (b"\xd4", b"r", "os_error", "sendall", 27),
+            (b"\xd4", b"", "eof", "recv", 27),
+            (b"\xff", b"", "eof", "recv", None),
+        ):
+            with self.subTest(reason=reason, operation=operation, marker=marker):
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                    peer_port = client.getsockname()[1]
+                    client.sendall(marker)
+                    self.assertEqual(client.recv(1), marker)
+                    if failure == b"":
+                        client.shutdown(socket.SHUT_WR)
+                    elif failure:
+                        client.sendall(failure)
+                    self.assertEqual(client.recv(1), b"")
+                state = json.loads(active.read_text())
+                self.assertEqual(state["tcp_connections"], 0)
+                event = state["closures"][-1]
+                peers.append(peer_port)
+                self.assertNotIn("peer_address", event)
+                self.assertEqual(event["peer_port"], peer_port)
+                self.assertEqual(event["stream_index"], stream)
+                self.assertEqual((event["reason"], event["operation"]), (reason, operation))
+                self.assertEqual(event["errno"], errno.ECONNRESET if reason == "os_error" else None)
+                self.assertEqual((event["recv_bytes"], event["sent_bytes"]), (2 if failure else 1, 1))
+                for key in ("last_recv_at", "last_send_at"):
+                    self.assertLessEqual(before, event[key])
+                    self.assertLessEqual(event[key], event["at"])
+                self.assertLessEqual(event["at"], time.monotonic())
+                self.assertLessEqual(before_unix, event["unix_seconds"])
+                self.assertLessEqual(event["unix_seconds"], time.time())
+        self.assertEqual(state["timeout_count"], 2)
+        self.assertEqual([event["peer_port"] for event in state["timeouts"]], peers[:2])
+        self.assertEqual([event["peer_port"] for event in state["closures"]], peers[-4:])
+
+    def test_stress_echo_times_out_before_any_payload_arrives(self):
+        port, active = self.start_test_echo(stress.StressFixture.echo_stream_bytes.hex())
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+            peer_port = client.getsockname()[1]
+            self.assertEqual(client.recv(1), b"")
+        state = json.loads(active.read_text())
+        self.assertEqual(state["tcp_connections"], 0)
+        self.assertEqual(state["timeout_count"], 1)
+        event, = state["closures"]
+        self.assertEqual(state["timeouts"], [event])
+        self.assertEqual(event["peer_port"], peer_port)
+        self.assertEqual((event["reason"], event["operation"]), ("timeout", "recv"))
+        self.assertIsNone(event["stream_index"])
+        self.assertIsNone(event["last_recv_at"])
+        self.assertIsNone(event["last_send_at"])
+        self.assertEqual((event["recv_bytes"], event["sent_bytes"]), (0, 0))
+
+    def test_common_echo_does_not_assign_a_stress_stream(self):
+        port, active = self.start_test_echo()
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+            client.sendall(b"\xd4")
+            self.assertEqual(client.recv(1), b"\xd4")
+            client.shutdown(socket.SHUT_WR)
+            self.assertEqual(client.recv(1), b"")
+        event = json.loads(active.read_text())["closures"][-1]
+        self.assertIsNone(event["stream_index"])
+
+    def test_stress_echo_maps_every_payload_page_to_its_client_port(self):
+        port, active = self.start_test_echo(stress.StressFixture.echo_stream_bytes.hex())
+        ports = []
+        for page in stress.PAGES:
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                ports.append(client.getsockname()[1])
+                client.sendall(page)
+                client.shutdown(socket.SHUT_WR)
+                self.assertEqual(scenario.receive_exact(client, len(page)), page)
+                self.assertEqual(client.recv(1), b"")
+        observed = stress.echo_observations(SimpleNamespace(directory=active.parent), {}, {"local_ports": ports})
+        self.assertEqual(len(observed["closures"]), 32)
+        self.assertEqual(
+            [(event["stream_index"], event["peer_port"], event["client_port"]) for event in observed["closures"]],
+            [(index, peer_port, peer_port) for index, peer_port in enumerate(ports)],
+        )
+
+    def test_echo_server_rejects_duplicate_stream_markers_before_starting(self):
+        with patch.object(scenario, "save_json", side_effect=AssertionError("echo server started")):
+            with self.assertRaisesRegex(scenario.ScenarioError, "duplicate.*marker"):
+                scenario.echo_server("server-active.json", b"\x09\xff\x09")
 
 
 if __name__ == "__main__":

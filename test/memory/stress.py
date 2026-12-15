@@ -125,7 +125,7 @@ def verify_span(page, offset, chunk):
     return len(chunk)
 
 
-def write_ready(state, sock):
+def write_ready(state, sock, monotonic=time.monotonic):
     pending = state["pending"] or PAGES[state["index"]]
     try:
         sent = sock.send(pending)
@@ -133,6 +133,9 @@ def write_ready(state, sock):
         state["pending"] = pending
         return 0
     state["pending"] = pending[sent:]
+    if sent:
+        state["sent"] = state.get("sent", 0) + sent
+        state["last_sent_at"] = monotonic()
     return sent
 
 
@@ -161,7 +164,7 @@ def pump_all(sockets, lookup, now, select_fn, monotonic):
     if exceptional:
         raise StressError("socket exception during transfer")
     for sock in writable:
-        pump_one(write_ready, lookup[sock], sock)
+        pump_one(write_ready, lookup[sock], sock, monotonic)
     for sock in readable:
         pump_one(read_ready, lookup[sock], sock, now, monotonic)
 
@@ -180,6 +183,9 @@ def publication(states, errors, now, seq):
         "live": sum(1 for state in states if state["live"]),
         "verified": [state["verified"] for state in states],
         "last": [state["last"] for state in states],
+        "last_verified_at": [state.get("last_verified_at") for state in states],
+        "sent": [state.get("sent", 0) for state in states],
+        "last_sent_at": [state.get("last_sent_at") for state in states],
         "max_gap": [state.get("max_gap", 0.0) for state in states],
         "local_ports": [state["local_port"] for state in states],
         "published_at": now,
@@ -592,6 +598,8 @@ def apply_transport(config, server):
 class StressFixture(scenario.Fixture):
     """Use the shared fixture with stress transport and daemon limits."""
 
+    echo_stream_bytes = bytes(page[0] for page in PAGES)
+
     def launch(self, namespace, label, *args, check_health=True):
         return super().launch(namespace, label, *prefix_daemon(label, args), check_health=check_health)
 
@@ -851,24 +859,34 @@ def live_topology_snapshots(fixture):
     return snapshots
 
 
-def echo_timeouts(fixture, recovery, monotonic=time.monotonic):
-    """Echo closures up to the end of the recovery watch, as observations.
-
-    The echo server drops a connection after scenario.ECHO_IDLE_TIMEOUT
-    seconds of blocked I/O. It sees sbserver's outbound connections, so a
-    closure cannot be matched to a client stream through the tunnel and is
-    never reported as a cause; compare its time with `errors_published_at`.
-    The list and `recovery.echo_timeouts_observed` share one cutoff.
-    """
+def echo_observations(fixture, recovery, publication, monotonic=time.monotonic):
+    """Join WAN close observations to client ports without attributing cause."""
     until = recovery.get("ended_at", monotonic())
     try:
         state = json.loads((fixture.directory / "server-active.json").read_text())
     except Exception as exc:
         return {"error": "echo server state unreadable: " + str(exc)}
-    timeouts = [event for event in state.get("timeouts") or [] if event.get("at", until + 1) <= until]
+    ports = publication.get("local_ports", [])
+
+    def events(retained):
+        matched = []
+        for event in retained:
+            if event.get("at", until + 1) > until:
+                continue
+            index = event.get("stream_index")
+            if type(index) is int and 0 <= index < len(ports):
+                event = {**event, "client_port": ports[index]}
+            matched.append(event)
+        return matched
+
+    retained_timeouts = state.get("timeouts") or []
+    timeout_count = state.get("timeout_count", 0)
+    timeouts = events(retained_timeouts)
     if timeouts:
         recovery["echo_timeouts_observed"] = len(timeouts)
-    return {"timeouts": timeouts, "timeout_count": state.get("timeout_count", 0), "until": until}
+    return {"closures": events(state.get("closures") or []), "timeouts": timeouts,
+            "timeout_count": timeout_count, "timeouts_omitted": timeout_count - len(retained_timeouts),
+            "until": until}
 
 
 def client_snapshot(run_state):
@@ -1003,7 +1021,7 @@ def capture_live_stall(fixture, stall, run_state=None):
             capture["recovery"] = {"error": "stress client is not running"}
         else:
             capture["recovery"] = watch_recovery(lambda: read_state(client[1]), stall.index, stall.publication)
-        capture["echo"] = echo_timeouts(fixture, capture["recovery"])
+        capture["echo"] = echo_observations(fixture, capture["recovery"], stall.publication)
         capture["tcp_after_watch"] = tcp_snapshots(fixture)
         try:
             # Query the endpoint directly: fixture.stats() rejects the run when

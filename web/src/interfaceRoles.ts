@@ -55,7 +55,7 @@ export function lanRequestProblem(device?: RouterInterface): 'pending' | 'wan' |
   if (!device || device.missing) return 'pending'
   if (device.ingress !== 'unselected' && device.ingress !== 'active') return 'unverified'
   if (device.dns_vpn) return 'unverified'
-  if (!device.ipv4_subnets?.length) return device.ingress === 'unselected' ? 'pending' : 'unverified'
+  if (device.ingress === 'unselected' && !device.ipv4_subnets?.length) return 'pending'
 }
 
 // The selector can stage observed unselected links. Only typed entry can stage

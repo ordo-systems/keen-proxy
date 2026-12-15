@@ -63,6 +63,14 @@ test('a point-to-point link without subnet suggestions can be explicitly request
   }
 })
 
+test('an active point-to-point LAN can become primary without subnet suggestions', () => {
+  const peer: RouterInterface = { name: 'ppp-clients', up: true, ingress: 'active' }
+  const lan = { interface: 'br0', wan: '', additional_interfaces: [peer.name, 'br-guest'] }
+  assert.equal(setPrimaryInterface(lan, peer.name, { ...peer, discovery_warning: 'carries a default route' }), false)
+  assert.equal(setPrimaryInterface(lan, peer.name, peer), true)
+  assert.deepEqual(lan, { interface: peer.name, wan: '', additional_interfaces: ['br-guest'] })
+})
+
 test('Auto can clear an opaque or loopback legacy scalar without changing other WANs', () => {
   for (const name of ['lo', 'external link!']) {
     const lan = { interface: 'br0', wan: name, additional_wans: ['backup0'] }

@@ -155,6 +155,7 @@ func TestNDMSOffExcludedFromOverlappingSources(t *testing.T) {
 func TestNDMSScopedProfilesRouteOnlyAssignedGroups(t *testing.T) {
 	cfg, err := model.Parse([]byte(`
 intercept: {mode: tproxy}
+geoip: {databases: [{id: runetfreedom-ru, enabled: true}, {id: dbip, enabled: true}]}
 connections:
   - {id: first, type: link, link: "socks5://203.0.113.1:1080"}
   - {id: second, type: link, link: "socks5://203.0.113.2:1080"}
@@ -165,11 +166,13 @@ ndms_profiles:
   - {id: media}
 groups:
   - {name: Country, target: second, countries: [RU], ndms_profiles: [media]}
+  - {name: Category, target: second, categories: [test-category]}
   - {name: First, target: first, entries: [example.com], ndms_profiles: ["../web"]}
   - {name: Second, target: second, entries: [video.example.com], ndms_profiles: ["../web", media]}
   - {name: Media ports, target: second, udp_ports: ["3478", "50000-50100"], ndms_profiles: [media]}
   - {name: TLD, target: first, entries: ["*.ru"], ndms_profiles: ["../web"]}
   - {name: Global block, target: block, entries: [ads.test]}
+  - {name: Category block, target: block, categories: [blocked-category]}
 networks:
   - {name: LAN, cidr: 192.0.2.0/24, mode: split}
 clients:
@@ -242,12 +245,16 @@ clients:
 	const dnsOnlyIP = "203.0.113.11"
 	const blockIP = "203.0.113.12"
 	const otherDest = "203.0.113.13"
+	const categoryDest = "203.0.113.14"
+	const blockedCategoryDest = "203.0.113.15"
 	sets := maps.Clone(out.RuleSets)
 	maps.Copy(sets, DNSRuleSets(cfg, map[string][]string{
 		"www.example.ru": {dnsCountryIP, dnsOnlyIP},
 		"ads.test":       {blockIP},
 	}))
 	sets["geoip-ru.json"] = CountryRuleSet([]netip.Prefix{netip.MustParsePrefix(dnsCountryIP + "/32")})
+	sets["geocat-test-category.json"] = CountryRuleSet([]netip.Prefix{netip.MustParsePrefix(categoryDest + "/32")})
+	sets["geocat-blocked-category.json"] = CountryRuleSet([]netip.Prefix{netip.MustParsePrefix(blockedCategoryDest + "/32")})
 	for name, raw := range sets {
 		if filepath.Base(name) != name {
 			t.Fatalf("unsafe rule-set filename: %q", name)
@@ -304,6 +311,9 @@ clients:
 		{"web does not use cache with SNI", webIP, dnsOnlyIP, "unrelated.test", "direct"},
 		{"web DNS fallback precedes country for all groups", allIP, dnsCountryIP, "", "first"},
 		{"media uses country match", mediaIP, dnsCountryIP, "", "second"},
+		{"explicit split match beats earlier category route", manualIP, categoryDest, "www.example.com", "first"},
+		{"category route applies without explicit group", manualIP, categoryDest, "", "second"},
+		{"global category block beats explicit route", manualIP, blockedCategoryDest, "www.example.com", "reject"},
 		{"web skips country match", webIP, dnsCountryIP, "unrelated.test", "direct"},
 		{"global block applies to web", webIP, otherDest, "ads.test", "reject"},
 		{"block group does not generate DNS IP fallback for media", mediaIP, blockIP, "", "direct"},

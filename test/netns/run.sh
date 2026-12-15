@@ -1120,6 +1120,7 @@ apply_direct_source_policy() { # optional binding, phase label
 	api_get config | python3 -c '
 import json, sys
 c = json.load(sys.stdin)
+c["dns"].pop("bypass_sources", None)
 c["clients"] = [
     {"name": "Inherit source", "mac": "02:00:00:00:77:10", "ip": "192.168.77.10", "mode": "split"},
     {"name": "Use system source", "mac": "02:00:00:00:78:10", "ip": "192.168.78.10", "mode": "split"},
@@ -1137,19 +1138,93 @@ c["groups"] = [
     {"name": "UDP port to SOCKS", "target": "socks", "udp_ports": ["3980"]},
     {"name": "Explicit Direct", "target": "direct", "entries": ["198.51.100.4/32"]},
     {"name": "SOCKS", "target": "socks", "entries": ["198.51.100.4/31", "198.51.100.8/32"]},
-    {"name": "Block", "target": "block", "entries": ["198.51.100.7/32"]},
+    {"name": "Block", "target": "block", "entries": ["198.51.100.7/32", "ads.test"]},
     {"name": "Direct after Block", "target": "direct", "entries": ["198.51.100.6/31"]},
 ]
 print(json.dumps(c))
 ' "$1" | multi_lan_apply "$2"
 }
 
+probe_device_routes() ( # device mode on lan78, fresh source port base
+	marker=$(api_get 'journal/routes?limit=1' | python3 -c '
+import json, sys
+p = json.load(sys.stdin)
+print(p["generation"], p["entries"][0]["id"])
+') || fail "device routing journal marker ($1)"
+	peer78=198.51.100.2 dns_ns=client dns_ip=192.168.77.11
+	if [ "$1" = off ]; then
+		peer78=192.168.78.10 dns_ns=client78 dns_ip=192.168.78.10
+	fi
+	probe_direct_source client   192.168.77.10 198.51.100.5 /tmp/fallback-http.log 198.51.100.2 "$2"
+	probe_direct_source client78 192.168.78.10 198.51.100.5 /tmp/fallback-http.log "$peer78" "$(($2 + 1))"
+	probe_direct_source client   192.168.77.11 198.51.100.5 /tmp/fallback-http.log 192.168.77.11 "$(($2 + 2))"
+	if [ "$1" = off ]; then
+		probe_direct_source client78 192.168.78.10 198.51.100.7 /tmp/first-udp-http.log 192.168.78.10 "$(($2 + 5))"
+	fi
+	dns_port=$(($2 + 3))
+	for transport in udp tcp; do
+		dig_transport=+notcp
+		[ "$transport" = udp ] || dig_transport=+tcp
+		dns_name="device-$2-$transport.ads.test"
+		answer=$(ip netns exec "$dns_ns" dig "$dig_transport" +ignore -b "$dns_ip#$dns_port" +short +time=2 +tries=1 \
+			@198.51.100.3 "$dns_name" A) || fail "$transport DNS query from Off device $dns_ip"
+		[ "$answer" = 0.0.0.0 ] || fail "Off device $dns_ip $transport DNS was not blocked: '$answer'"
+		dns_port=$((dns_port + 1))
+	done
+
+	# All journaled flows are recorded before the probes receive replies.
+	# Match by client IP, not source port: REDIRECT can remap the TCP port.
+	api_get 'journal/routes?limit=50' | python3 -c '
+from collections import Counter
+import json, sys
+marker, mode, base, dns_ip = sys.argv[1:]
+generation, last_id = marker.split()
+last_id = int(last_id)
+p = json.load(sys.stdin)
+entries = p["entries"]
+assert p["generation"] == generation and entries, p
+assert not p["has_more"] or entries[-1]["id"] <= last_id, "device journal window truncated"
+fresh = [e for e in entries if e["id"] > last_id]
+
+def client_ip(e):
+    return e.get("client", "").split(":", 1)[0]
+
+dns_names = {f"device-{base}-{transport}.ads.test" for transport in ("udp", "tcp")}
+dns = [e for e in fresh if e.get("host") in dns_names]
+want_dns = [(name, dns_ip, "dns", "block", "manual") for name in dns_names]
+assert Counter((e.get("host"), client_ip(e), e.get("network"), e.get("outbound"), e.get("source"))
+               for e in dns) == Counter(want_dns), dns
+
+dst = "198.51.100.5"
+probe_clients = {"192.168.77.10", "192.168.77.11", "192.168.78.10"}
+targets = {dst, "198.51.100.7"}
+app = [e for e in fresh if e.get("host") not in dns_names
+       and (client_ip(e) in probe_clients or e.get("ip") in targets or e.get("host") in targets)]
+clients = ["192.168.77.10"]
+if mode == "split":
+    clients.append("192.168.78.10")
+want = [(c, n, "socks", dst) for c in clients for n in ("tcp", "udp")]
+assert Counter((client_ip(e), e.get("network"), e.get("outbound"), e.get("ip"))
+               for e in app) == Counter(want), app
+' "$marker" "$1" "$2" "$dns_ip" || fail "device routing journal ($1, source port base $2)"
+)
+
 # Exercise ordinary TPROXY with a fresh flow for each route.
 apply_direct_source_policy '' 'apply mixed routes without source binding'
 probe_direct_source client  192.168.77.10 198.51.100.4 /tmp/steam.log          198.51.100.1 22419
-probe_direct_source client  192.168.77.10 198.51.100.5 /tmp/fallback-http.log  198.51.100.2 22421
+probe_device_routes split 22430
 reject_direct_source client 192.168.77.10 198.51.100.7 /tmp/first-udp-http.log reject       22422
 ok "fresh TCP and UDP flows follow Direct, SOCKS and Block routes without Direct source binding"
+
+# Change only the selected device; leave the participating network and peer policies intact.
+api_get config | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+next(client for client in c["clients"] if client["ip"] == "192.168.78.10")["mode"] = "off"
+print(json.dumps(c))
+' | multi_lan_apply 'turn one Split device Off'
+probe_device_routes off 22440
+ok "Off bypasses the SOCKS and Block application routes but still logs DNS blocks over UDP and TCP"
 
 ip addr add 198.51.100.50/24 dev veth-w
 apply_direct_source_policy 198.51.100.50 'apply Direct source policy'
@@ -1159,8 +1234,7 @@ probe_direct_source client78 192.168.78.10 198.51.100.4 /tmp/steam.log          
 wait "$DIRECT_SOURCE_PID"
 probe_direct_source client   192.168.77.10 198.51.100.3 /tmp/http.log           198.51.100.50 22402
 probe_direct_source client78 192.168.78.10 198.51.100.3 /tmp/http.log           198.51.100.1  22403
-probe_direct_source client   192.168.77.10 198.51.100.5 /tmp/fallback-http.log  198.51.100.2  22404
-probe_direct_source client78 192.168.78.10 198.51.100.5 /tmp/fallback-http.log  198.51.100.2  22405
+probe_device_routes split 22450
 probe_direct_source wan      198.51.100.2  198.51.100.7 /tmp/first-udp-http.log 198.51.100.2  22408
 reject_direct_source client   192.168.77.10 198.51.100.7 /tmp/first-udp-http.log reject 22409
 reject_direct_source client78 192.168.78.10 198.51.100.7 /tmp/first-udp-http.log reject 22410

@@ -541,6 +541,149 @@ func TestApplyRefreshesNeighborsOnIngressChange(t *testing.T) {
 	check("watchdog", movedIP)
 }
 
+func TestApplyMACOnlyOffClientNeighbors(t *testing.T) {
+	holdMemoryLimit(t)
+	const (
+		mac    = "02:00:00:00:00:01"
+		ip     = "192.0.2.10"
+		subnet = "192.0.2.0/24"
+		lan    = "lan0"
+		header = "IP address HW type Flags HW address Mask Device\n"
+		label  = "Test device"
+	)
+	known := header + fmt.Sprintf("%s 0x1 0x2 %s * %s\n", ip, mac, lan)
+	addr := netip.MustParseAddr(ip)
+	bypass := "-A " + netfilter.ChainTCP + " -s " + ip + "/32 -j RETURN\n"
+	for _, tc := range []struct {
+		name                  string
+		beforeARP, afterARP   string // Empty input means the ARP file is unavailable.
+		beforeMode            model.Mode
+		changeIngress, reject bool
+		wantExcluded          bool
+		wantName              string
+	}{
+		{name: "learned after startup", beforeARP: header, afterARP: known, wantExcluded: true, wantName: label},
+		{name: "ARP unavailable with stale binding", beforeARP: known, beforeMode: model.ModeSplit, reject: true},
+		{name: "ARP unavailable without binding", beforeARP: header, reject: true},
+		{name: "ARP unavailable with ingress change", beforeARP: known, beforeMode: model.ModeSplit, changeIngress: true, reject: true},
+		{name: "partial ARP with oversized row", beforeARP: known, beforeMode: model.ModeSplit, afterARP: known + strings.Repeat("x", 128<<10) + "\n", reject: true},
+		{name: "ARP now empty", beforeARP: known, afterARP: header, beforeMode: model.ModeSplit},
+		{name: "unrelated DNS Apply", beforeARP: known, beforeMode: model.ModeOff, wantExcluded: true, wantName: label},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := WithActor(t.Context(), Actor{Who: "user"})
+			cfg := quietConfig(t)
+			cfg.LAN = model.LAN{Interface: lan, WAN: "wan0"}
+			cfg.Networks = []model.Network{{CIDR: subnet, Mode: model.ModeSplit}}
+			if tc.beforeMode != model.ModeInherit {
+				cfg.Clients = []model.Client{{MAC: mac, Name: label, Mode: tc.beforeMode}}
+			}
+			runner := &watchdogRunner{missing: true}
+			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+			t.Cleanup(d.shutdown)
+			writeARP := func(contents string) {
+				t.Helper()
+				var err error
+				if contents == "" {
+					err = os.Remove(d.opt.ARPPath)
+				} else {
+					err = os.WriteFile(d.opt.ARPPath, []byte(contents), 0o600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeARP(tc.beforeARP)
+			d.mu.Lock()
+			blocked, err := d.startLocked(ctx, d.applyLocked)
+			d.mu.Unlock()
+			if err != nil || blocked != nil {
+				t.Fatalf("startup: blocked=%t, err=%v", blocked != nil, err)
+			}
+			checkRules := func(phase, ingress string, excluded bool) {
+				t.Helper()
+				var want []netip.Addr
+				if excluded {
+					want = []netip.Addr{addr}
+				}
+				if !slices.Equal(d.plan.Excluded, want) {
+					t.Errorf("%s exclusions = %v, want %v", phase, d.plan.Excluded, want)
+				}
+				redirect := "-A " + netfilter.ChainTCP + " -i " + ingress + " -s " + subnet + " -p tcp -j REDIRECT"
+				i, j := strings.Index(runner.restoreInput, bypass), strings.Index(runner.restoreInput, redirect)
+				if j < 0 || (i >= 0) != excluded || i > j {
+					t.Errorf("%s: wrong client exception or subnet redirect (want exception=%t):\n%s", phase, excluded, runner.restoreInput)
+				}
+			}
+			checkRules("startup", lan, tc.beforeMode == model.ModeOff)
+			if tc.beforeARP == known && d.clientName(addr) != label {
+				t.Fatal("startup did not publish the observed client name")
+			}
+
+			writeARP(tc.afterARP)
+			before := d.Config()
+			next := d.Config()
+			if tc.changeIngress {
+				next.LAN.Interface = "lan1"
+			}
+			if tc.beforeMode == model.ModeOff {
+				next.DNS.FirefoxCanary = !next.DNS.FirefoxCanary
+			} else {
+				next.Clients = []model.Client{{MAC: mac, Name: label, Mode: model.ModeOff}}
+			}
+			if tc.reject {
+				readSaved := func() []byte {
+					t.Helper()
+					raw, err := os.ReadFile(d.opt.ConfigPath)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return raw
+				}
+				saved, restores := readSaved(), runner.applyCalls
+				var localLog bytes.Buffer
+				d.log = slog.New(slog.NewTextHandler(&localLog, nil))
+				err := d.Apply(ctx, next)
+				if got := d.Config(); got.Revision != before.Revision || got.LAN.Interface != lan ||
+					!slices.Equal(got.Clients, before.Clients) || runner.applyCalls != restores ||
+					!bytes.Equal(readSaved(), saved) {
+					t.Error("rejected Apply changed the active or saved configuration or installed firewall rules")
+				}
+				checkRules("rejected Apply", lan, false)
+				if err == nil || !strings.Contains(err.Error(), "ARP") || !strings.Contains(err.Error(), "retry") ||
+					strings.Contains(err.Error(), d.opt.ARPPath) {
+					t.Fatalf("want actionable ARP rejection without path, got %v", err)
+				}
+				if details := lastAudit(t, d, "Configuration rejected"); details != err.Error() {
+					t.Errorf("ARP rejection audit = %q, want %q", details, err)
+				}
+				if log := localLog.String(); !strings.Contains(log, "err=") || strings.Contains(log, d.opt.ARPPath) {
+					t.Errorf("expected a local ARP failure cause without path, got %q", log)
+				}
+				if got := d.clientName(addr); got != "" {
+					t.Errorf("journal retained unverified ownership: %q", got)
+				}
+				writeARP(strings.ReplaceAll(known, "* "+lan+"\n", "* "+next.LAN.Interface+"\n"))
+				if err := d.Apply(ctx, next); err != nil {
+					t.Fatalf("Apply retry with fresh ARP: %v", err)
+				}
+				if got := d.Config(); got.Revision == before.Revision || bytes.Equal(readSaved(), saved) {
+					t.Error("successful retry did not publish and persist the draft")
+				}
+				checkRules("retry", next.LAN.Interface, true)
+				return
+			}
+			if err := d.Apply(ctx, next); err != nil {
+				t.Fatal(err)
+			}
+			checkRules("immediate Apply", lan, tc.wantExcluded)
+			if got := d.clientName(addr); got != tc.wantName {
+				t.Errorf("client journal name = %q, want %q", got, tc.wantName)
+			}
+		})
+	}
+}
+
 func TestApplyAndWatchdogPreserveAmbiguousOff(t *testing.T) {
 	holdMemoryLimit(t)
 	ctx := t.Context()

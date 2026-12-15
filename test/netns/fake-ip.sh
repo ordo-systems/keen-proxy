@@ -316,3 +316,49 @@ json.dump(config, sys.stdout)
 ' | api config -X PUT -H 'Content-Type: application/json' --data-binary @- >/dev/null || fail 'failed activation consumed the last address-book slot'
 [ "$(eligible_dns +tcp last.fake.test)" = 198.18.16.0 ] || fail 'different name did not receive the last lifetime FakeIP'
 echo 'ok   a DNS bind failure leaves the accepted policy and the last unused FakeIP slot intact'
+
+# Keep the two learned addresses off the original participant's veth.
+(
+    ns=fake-ip-off
+    mac=02:00:00:00:77:14
+    ip netns add "$ns"
+    trap 'ip netns del "$ns"' EXIT
+    ip -n wan route add 192.168.77.14/31 via 198.51.100.1
+    trap 'rc=$?; ip -n wan route del 192.168.77.14/31 via 198.51.100.1 || rc=1; ip netns del "$ns" || rc=1; exit "$rc"' EXIT
+    ip link add veth-fake-off type veth peer name eth0 netns "$ns"
+    ip link set veth-fake-off master br0 up
+    ip -n "$ns" link set eth0 address "$mac" up
+    for source in 192.168.77.14 192.168.77.15; do
+        ip -n "$ns" addr add "$source/24" dev eth0
+    done
+    ip -n "$ns" route add default via 192.168.77.1
+    for source in 192.168.77.14 192.168.77.15; do
+        ping -c1 -W1 "$source" >/dev/null || fail "could not learn $source on br0"
+    done
+    awk -v mac="$mac" '
+        $3 == "0x2" && $4 == mac && $6 == "br0" { seen[$1] = 1 }
+        END { exit !(seen["192.168.77.14"] && seen["192.168.77.15"]) }
+    ' /proc/net/arp || fail 'expected two completed ARP rows for the same MAC on br0'
+
+    api config | python3 -c '
+import json, sys
+
+config = json.load(sys.stdin)
+config["clients"].append({"name": "Learned Off", "mac": sys.argv[1], "mode": "off"})
+json.dump(config, sys.stdout)
+' "$mac" | api config -X PUT -H 'Content-Type: application/json' --data-binary @- >/dev/null || fail 'learned Off Apply'
+    for source in 192.168.77.14 192.168.77.15; do
+        uri="/?fake-ip=learned-off-$source"
+        ip netns exec "$ns" curl --noproxy '*' --interface "$source" -fsS -m 5 \
+            "http://$real$uri" >/dev/null || fail "TCP from learned Off address $source"
+        awk -v peer="$source" -v uri="$uri" '$1 == peer && $7 == uri { found=1 } END { exit !found }' \
+            /tmp/hidden.log || fail "TCP from learned Off address $source was intercepted"
+    done
+    [ "$(eligible_dns +notcp direct.fake.test)" = "$fake_direct" ] || fail 'participant lost FakeIP after learned Off Apply'
+    for source in 192.168.77.14 192.168.77.15; do
+        answer=$(ip netns exec "$ns" dig +notcp +ignore -b "$source" +short +time=2 +tries=1 \
+            @192.168.77.1 direct.fake.test A) || fail "DNS from learned Off address $source"
+        [ "$answer" = "$real" ] || fail "learned Off address $source received '$answer', want '$real'"
+    done
+)
+echo 'ok   both addresses of one learned Off device bypass TCP and receive real A records while the participant keeps FakeIP'

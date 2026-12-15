@@ -634,6 +634,42 @@ func TestLateObservationKeepsOverflowHorizonWithoutDuplicate(t *testing.T) {
 	}
 }
 
+func TestLateObservationKeepsSingletonResolvedOverflow(t *testing.T) {
+	start := time.Unix(60000, 0)
+	now := start
+	c := New(func() time.Time { return now })
+	const name, reservedIP = "singleton.test", "203.0.113.200"
+	lines := []string{"singleton.test. 5 IN A 198.51.100.1"}
+	for i := 2; i <= 32; i++ {
+		lines = append(lines, fmt.Sprintf("singleton.test. 60 IN A 198.51.100.%d", i))
+	}
+	c.Observe(name, answer(lines...), "observed")
+	now = start.Add(time.Second)
+	c.Observe(name, answer("singleton.test. 30 IN A "+reservedIP), "resolved")
+
+	before := c.Snapshot([]string{name})
+	if len(before) != 1 || len(before[0].Addresses) != 32 {
+		t.Fatalf("client addresses did not fill the visible slots: %+v", before)
+	}
+	if _, visible := addressExpiry(before[0], reservedIP); visible {
+		t.Fatal("the resolved address was visible before a slot opened")
+	}
+
+	now = start.Add(2 * time.Second)
+	// This client reply arrived before the resolved answer but is committed later.
+	c.ObserveAt(name, answer("singleton.test. 60 IN A 198.51.100.2"), "observed", start.Add(500*time.Millisecond))
+	now = start.Add(5 * time.Second)
+	after := c.Snapshot([]string{name})
+	if len(after) != 1 {
+		t.Fatalf("the record disappeared when its first address expired: %+v", after)
+	}
+	expiry, visible := addressExpiry(after[0], reservedIP)
+	if !visible || !expiry.Equal(start.Add(31*time.Second)) {
+		t.Fatalf("resolved address after a slot opened: visible=%v, expiry=%v; want original expiry %v",
+			visible, expiry, start.Add(31*time.Second))
+	}
+}
+
 func TestAddressRevisionTracksMembershipAcrossObservationAndPrune(t *testing.T) {
 	now := time.Unix(50000, 0)
 	c := New(func() time.Time { return now })
@@ -1179,5 +1215,31 @@ func TestProbeCommitUsesFreedCapacity(t *testing.T) {
 	}
 	if c.Limited() {
 		t.Fatal("using freed capacity reported a capacity eviction")
+	}
+}
+
+func TestProbeCommitKeepsOtherReservedSlot(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := New(func() time.Time { return now })
+	c.SetErrorAt("oldest.test", "timeout", now.Add(-time.Second))
+	fillResolved(c, MaxRecords-1)
+
+	first, ok := c.Reserve("eviction.test", true)
+	if !ok {
+		t.Fatal("eviction-backed reservation refused")
+	}
+	c.Retain(func(name string, _ time.Time, _ bool) bool { return name != "n01000.test" })
+	second, ok := c.Reserve("free.test", false)
+	if !ok {
+		t.Fatal("reservation for the freed slot refused")
+	}
+	if _, stored := c.CommitAttempt(first, answer("eviction.test. 30 IN A 203.0.113.2"), "", now); !stored {
+		t.Fatal("eviction-backed reply was not stored")
+	}
+	if got := c.Snapshot([]string{"oldest.test"}); len(got) != 0 {
+		t.Error("eviction-backed reply used a slot already reserved by another lookup")
+	}
+	if _, stored := c.CommitAttempt(second, answer("free.test. 30 IN A 203.0.113.3"), "", now); !stored {
+		t.Fatal("the other lookup could not publish to its reserved slot")
 	}
 }

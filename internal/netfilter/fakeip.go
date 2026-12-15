@@ -24,25 +24,31 @@ func (f *Firewall) checkFakeIPPoolReject(ctx context.Context) error {
 // EnsureFakeIPPoolGuard repairs only the existing FORWARD pool fence while
 // DNS cannot be admitted. Never flush the owned chain or restore other tables.
 func (f *Firewall) EnsureFakeIPPoolGuard(ctx context.Context) error {
-	checkJump := func() error { return f.fakeIPFilter(ctx, "-C", "FORWARD", "-j", ChainQUIC) }
-	changed := false
-	if err := f.checkFakeIPPoolReject(ctx); err != nil {
-		if !jumpAbsent(err, forwardToQUIC) {
-			return fmt.Errorf("check FakeIP pool rejection: %w", err)
-		}
-		if err := f.fakeIPFilter(ctx, "-S", ChainQUIC); err != nil {
-			if !jumpAbsent(err, forwardToQUIC) {
-				return fmt.Errorf("check FakeIP filter chain: %w", err)
-			}
-			if err := f.fakeIPFilter(ctx, "-N", ChainQUIC); err != nil {
-				return fmt.Errorf("create FakeIP filter chain: %w", err)
-			}
-		}
-		if err := f.fakeIPFilter(ctx, append([]string{"-I", ChainQUIC, "1"}, fakeIPPoolReject()...)...); err != nil {
-			return fmt.Errorf("insert FakeIP pool rejection: %w", err)
-		}
-		changed = true
+	err := f.checkFakeIPPoolReject(ctx)
+	if err == nil {
+		return f.ensureFakeIPPoolJump(ctx, false)
 	}
+	if !jumpAbsent(err, forwardToQUIC) {
+		return fmt.Errorf("check FakeIP pool rejection: %w", err)
+	}
+	if err := f.fakeIPFilter(ctx, "-S", ChainQUIC); err != nil {
+		if !jumpAbsent(err, forwardToQUIC) {
+			return fmt.Errorf("check FakeIP filter chain: %w", err)
+		}
+		if err := f.fakeIPFilter(ctx, "-N", ChainQUIC); err != nil {
+			return fmt.Errorf("create FakeIP filter chain: %w", err)
+		}
+	}
+	if err := f.fakeIPFilter(ctx, append([]string{"-I", ChainQUIC, "1"}, fakeIPPoolReject()...)...); err != nil {
+		return fmt.Errorf("insert FakeIP pool rejection: %w", err)
+	}
+	return f.ensureFakeIPPoolJump(ctx, true)
+}
+
+// ensureFakeIPPoolJump connects the rejection rule to FORWARD and verifies
+// both pieces after any repair, including one made by the caller.
+func (f *Firewall) ensureFakeIPPoolJump(ctx context.Context, verify bool) error {
+	checkJump := func() error { return f.fakeIPFilter(ctx, "-C", "FORWARD", "-j", ChainQUIC) }
 	if err := checkJump(); err != nil {
 		if !jumpAbsent(err, forwardToQUIC) {
 			return fmt.Errorf("check FakeIP FORWARD jump: %w", err)
@@ -50,15 +56,16 @@ func (f *Firewall) EnsureFakeIPPoolGuard(ctx context.Context) error {
 		if err := f.fakeIPFilter(ctx, "-I", "FORWARD", "1", "-j", ChainQUIC); err != nil {
 			return describeJumpInsertFailure(ctx, forwardToQUIC, err)
 		}
-		changed = true
+		verify = true
 	}
-	if changed {
-		if err := f.checkFakeIPPoolReject(ctx); err != nil {
-			return fmt.Errorf("verify FakeIP pool rejection: %w", err)
-		}
-		if err := checkJump(); err != nil {
-			return fmt.Errorf("verify FakeIP FORWARD jump: %w", err)
-		}
+	if !verify {
+		return nil
+	}
+	if err := f.checkFakeIPPoolReject(ctx); err != nil {
+		return fmt.Errorf("verify FakeIP pool rejection: %w", err)
+	}
+	if err := checkJump(); err != nil {
+		return fmt.Errorf("verify FakeIP FORWARD jump: %w", err)
 	}
 	return nil
 }

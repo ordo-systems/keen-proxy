@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -517,83 +518,92 @@ func TestLocalDeliveryTrackerOnChangeInvalidatesImmediately(t *testing.T) {
 }
 
 func TestLocalDeliveryTrackerBackoffIgnoresRefreshBurst(t *testing.T) {
-	initial, err := newLocalDeliverySnapshot([]netip.Prefix{
-		netip.MustParsePrefix("192.168.77.1/32"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	updated, err := newLocalDeliverySnapshot([]netip.Prefix{
-		netip.MustParsePrefix("192.168.77.1/32"),
-		netip.MustParsePrefix("203.0.113.77/32"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		initial, err := newLocalDeliverySnapshot([]netip.Prefix{
+			netip.MustParsePrefix("192.168.77.1/32"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		updated, err := newLocalDeliverySnapshot([]netip.Prefix{
+			netip.MustParsePrefix("192.168.77.1/32"),
+			netip.MustParsePrefix("203.0.113.77/32"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	var (
-		onChangeFn func()
-		watchDone  = make(chan error, 1)
-		loadCall   atomic.Int32
-		allowLoad  atomic.Bool
-		useUpdated atomic.Bool
-	)
-	tracker := newLocalDeliveryTracker(
-		log.NewNOPFactory().Logger(),
-		func() (*localDeliverySnapshot, error) {
-			loadCall.Add(1)
-			if !allowLoad.Load() {
+		var (
+			onChangeFn   func()
+			watchDone    = make(chan error, 1)
+			loadCall     atomic.Int32
+			nextSnapshot atomic.Pointer[localDeliverySnapshot]
+		)
+		tracker := newLocalDeliveryTracker(
+			log.NewNOPFactory().Logger(),
+			func() (*localDeliverySnapshot, error) {
+				loadCall.Add(1)
+				if snapshot := nextSnapshot.Load(); snapshot != nil {
+					return snapshot, nil
+				}
 				return nil, errors.New("dump failed")
-			}
-			if useUpdated.Load() {
-				return updated, nil
-			}
-			return initial, nil
-		},
-		func(onChange, _, _ func()) (func(), <-chan error, error) {
-			onChangeFn = onChange
-			return func() { close(watchDone) }, watchDone, nil
-		},
-	)
-	tracker.retryInitial = 80 * time.Millisecond
-	tracker.retryMax = 160 * time.Millisecond
+			},
+			func(onChange, _, _ func()) (func(), <-chan error, error) {
+				onChangeFn = onChange
+				return func() { close(watchDone) }, watchDone, nil
+			},
+		)
+		const backoff = 80 * time.Millisecond
+		tracker.retryInitial = backoff
+		tracker.retryMax = 2 * backoff
+		tracker.Start()
+		defer tracker.Close()
+		synctest.Wait()
 
-	tracker.Start()
-	t.Cleanup(func() { _ = tracker.Close() })
+		remote := netip.MustParseAddr("198.51.100.2")
+		addedLocal := netip.MustParseAddr("203.0.113.77")
+		if !tracker.receives(remote) {
+			t.Fatal("initial failed dump must fail closed")
+		}
+		if got := loadCall.Load(); got != 1 {
+			t.Fatalf("initial load calls = %d, want 1", got)
+		}
 
-	remote := netip.MustParseAddr("198.51.100.2")
-	addedLocal := netip.MustParseAddr("203.0.113.77")
-	if !tracker.receives(remote) {
-		t.Fatal("initial failed dump must fail closed")
-	}
-	if got := loadCall.Load(); got != 1 {
-		t.Fatalf("expected 1 initial load call, got %d", got)
-	}
+		// Drain the refresh burst just before the retry deadline without advancing past it.
+		nextSnapshot.Store(initial)
+		<-time.After(backoff - time.Nanosecond)
+		for range 5 {
+			onChangeFn()
+			tracker.Refresh()
+		}
+		synctest.Wait()
+		if got := loadCall.Load(); got != 1 {
+			t.Fatalf("load calls after refresh burst before retry deadline = %d, want 1", got)
+		}
+		if !tracker.receives(remote) {
+			t.Fatal("tracker must remain fail closed before retry")
+		}
 
-	// Burst onChange and Refresh events while retry backoff is armed; none may
-	// bypass the backoff timer to call load() immediately.
-	for range 5 {
+		// The original retry deadline must restore the healthy snapshot without another refresh.
+		<-time.After(time.Nanosecond)
+		synctest.Wait()
+		if got := loadCall.Load(); got != 2 {
+			t.Fatalf("load calls at retry deadline = %d, want 2", got)
+		}
+		if tracker.receives(remote) || tracker.receives(addedLocal) {
+			t.Fatal("scheduled retry did not restore the initial snapshot")
+		}
+
+		// Once healthy, the watcher refresh must finish without advancing time.
+		nextSnapshot.Store(updated)
 		onChangeFn()
-		tracker.Refresh()
-	}
-	waitForCondition(t, time.Second, "worker to drain refresh burst during backoff", func() bool {
-		return len(tracker.refresh) == 0
-	})
-	if got := loadCall.Load(); got != 1 {
-		t.Fatalf("refresh burst during backoff triggered extra immediate loads: got %d, want 1", got)
-	}
-
-	// Allow the scheduled backoff retry to succeed.
-	allowLoad.Store(true)
-	waitForCondition(t, time.Second, "backoff retry to restore healthy state", func() bool {
-		return !tracker.receives(remote)
-	})
-
-	// Once healthy, immediate onChange refresh handling must resume.
-	useUpdated.Store(true)
-	onChangeFn()
-	waitForCondition(t, time.Second, "immediate refresh to resume after recovery", func() bool {
-		return !tracker.receives(remote) && tracker.receives(addedLocal)
+		synctest.Wait()
+		if got := loadCall.Load(); got != 3 {
+			t.Fatalf("load calls after healthy refresh = %d, want 3", got)
+		}
+		if tracker.receives(remote) || !tracker.receives(addedLocal) {
+			t.Fatal("immediate refresh did not publish the updated snapshot")
+		}
 	})
 }
 

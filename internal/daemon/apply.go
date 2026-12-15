@@ -163,182 +163,37 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		candidate := *cfg
 		cfg = &candidate
 	}
-	var confirmedTopology *netfilter.Topology
-	if save {
-		var err error
-		confirmedTopology, err = d.prepareLANConfirmationsLocked(ctx, cfg)
-		if err != nil {
-			d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
-			return err
-		}
+	reject := func(reason string) {
+		d.audit(by, "Configuration rejected", "config", "error", reason+from)
 	}
-	if err := d.checkScopeBackendTransitionLocked(cfg); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
-		return err
-	}
-	if cfg.Intercept.Mode == model.InterceptTProxy &&
-		(cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables || d.switchingToIPTablesLocked(cfg)) {
-		route := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
-		if err := d.preflightTProxyRoute(route); err != nil {
-			const stage = "preflight TPROXY policy routing"
-			d.audit(by, "Configuration rejected", "config", "error", stage+from)
-			return atConfigStage(fmt.Errorf("%s: %w", stage, err), stage)
-		}
-	}
-	if d.startupBlocked != nil {
-		if err := validateSavedDNSRouterVPN(cfg); err != nil {
-			return atConfigStage(err, "validate saved DNS interface")
-		}
-		// Do not activate a new plan over residual rules that no longer have listeners.
-		if !d.switchingToIPTablesLocked(cfg) {
-			if err := d.retryInactiveFirewallCleanupLocked(ctx); err != nil {
-				return err
-			}
-		}
-	}
-	if err := d.checkNativeSRS(cfg); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
-		return atConfigStage(err, "native SRS preflight")
-	}
-	if err := d.openWrtScopePreflight(ctx, cfg); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
-		return err
-	}
-	if err := d.tproxyPreflight(ctx, cfg, nil); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
-		return err
-	}
-	if err := d.applyAdmissionLocked(ctx); err != nil {
-		return err
-	}
-	topology, err := d.prepareTopologyLocked(ctx, cfg, confirmedTopology)
+	topology, err := d.prepareApplyTopologyLocked(ctx, cfg, save, reject)
 	if err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
 		return err
 	}
-	if names := cfg.FakeIPNames(); len(names) != 0 {
-		if err := d.eng.CheckExistingFakeIPCapacity(names); err != nil {
-			d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
-			return err
-		}
-	}
+
 	prev := d.cfg
 	changes := configChanges(prev, cfg)
 	activation := d.startupBlocked
 	neighbors := d.neighbors
-	var priorNativeIngress []string
-	if d.planOn && isNativeNFT(d.plan) {
-		priorNativeIngress = d.plan.Interfaces
-	}
-	previousIngress := d.topology.Ingress.Interfaces
-	if d.rollbackPending != nil {
-		previousIngress = d.rollbackIngress
-	}
-	ingressChanged := prev != nil && lanIngressChanged(prev.LAN, cfg.LAN)
-	runtimeIngressChanged := prev == nil || !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
-	multiLAN := len(cfg.LAN.AdditionalInterfaces) != 0
-	if save && addsMACOnlyOff(prev, cfg.Clients) {
-		// A new exclusion must not use a stale binding or be saved without
-		// checking for one. This supersedes any other reason to refresh ARP.
-		observed, err := d.observeNeighbors(topology.Ingress.Interfaces, multiLAN)
-		if err != nil {
-			const reason = "cannot apply MAC-only Off without a readable ARP table; retry when device discovery is available or set a static IPv4 address"
-			var pathErr *fs.PathError
-			if errors.As(err, &pathErr) {
-				err = pathErr.Err // The system log is also exposed in the panel.
-			}
-			d.log.Warn("ARP read failed during device Apply", "err", err)
-			d.audit(by, "Configuration rejected", "config", "error", reason+from)
-			return errors.New(reason)
-		}
-		d.neighbors = observed
-	} else if activation != nil || prev == nil || ingressChanged || runtimeIngressChanged || d.neighborUpdatePending || d.boundClientFencePending {
-		// Preserve best-effort refreshes for activation, ingress changes, and
-		// pending neighbor reconciliation when no new MAC-only Off is requested.
-		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, multiLAN)
+	rollback := d.captureApplyRollbackLocked(prev)
+	if err := d.refreshApplyNeighborsLocked(cfg, topology.Ingress.Interfaces, save); err != nil {
+		reject(err.Error())
+		return err
 	}
 	routing, _ := d.runtimeNDMSCandidateLocked(cfg)
-	// Candidate selectors may switch and prune members before the firewall
-	// commits. Keep the previous selection and probe history for rollback.
 	active, healthBefore := d.active, d.health
-	if prev != nil && (len(prev.Subscriptions) > 0 || len(cfg.Subscriptions) > 0) {
-		d.active = maps.Clone(active)
-		d.health = maps.Clone(healthBefore)
-		for _, sub := range cfg.Subscriptions {
-			if len(sub.ManualBackups) == 0 {
-				continue
-			}
-			if old := prev.SubscriptionByID(sub.ID); old == nil || old.Selected != sub.Selected {
-				delete(d.active, sub.ID)
-			}
-		}
-	}
+	d.stageApplySubscriptionSelectionsLocked(prev, cfg)
 	if err := d.applyProtectedLocked(ctx, cfg, topology, routing, true); err != nil {
 		d.active, d.health = active, healthBefore
 		// Keep the previous bindings unless the rollback topology changes their
 		// eligible interfaces. Never compile with neighbors from the draft.
 		d.neighbors = neighbors
-		if errors.Is(err, errNFTPreflight) || errors.Is(err, errIPTablesPreflight) ||
-			errors.Is(err, compile.ErrIngressRuleBudget) || errors.Is(err, compile.ErrOpenWrtScopeTopology) || errors.Is(err, compile.ErrSubscriptionProfile) ||
-			compile.RejectedSavedConnection(err) != nil {
-			d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
-			return err
+		err, entry := d.recoverProtectedApplyFailureLocked(err, rollback, activation != nil)
+		if entry != nil {
+			entry.Actor = by
+			entry.Details += from
+			d.auditEntry(*entry)
 		}
-		if errors.Is(err, engine.ErrRestartDeferred) {
-			// The engine rejected the swap before dependency publication.
-			return err
-		}
-		details := configFailureReason(err)
-		restore := journalRestoreFailure(err)
-		var rollbackRestore *journal.RestoreDiagnostic
-		if activation != nil {
-			d.log.Error("configuration failed to activate, interception remains inactive", "reason", details)
-			d.restoreInactiveLocked(prev)
-			details += "; interception remains inactive"
-		} else if prev != nil {
-			d.log.Error("new configuration failed to apply, restoring previous configuration", "reason", details)
-			// The request may have been canceled after changing interception.
-			parent := d.runCtx
-			if parent == nil {
-				parent = context.Background()
-			}
-			rollbackCtx, cancel := context.WithTimeout(parent, 10*time.Second)
-			rbErr := d.restoreConfigurationLocked(rollbackCtx, prev, previousIngress, priorNativeIngress)
-			cancel()
-			if rbErr != nil {
-				reason := configFailureReason(rbErr)
-				d.log.Error("rollback also failed", "reason", reason)
-				details += "; rollback also failed: " + reason
-				rollbackRestore = journalRestoreFailure(rbErr)
-				if !errors.Is(rbErr, errInstallInterception) {
-					// The previous plan is not prepared even if ingress did not
-					// change. Never allow a firewall-only retry of the draft.
-					if d.planOn && !d.planDetachPending {
-						if detachErr := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); detachErr != nil {
-							reason := configFailureReason(atConfigStage(detachErr, "detach interception rules"))
-							d.log.Warn("detach unready interception", "reason", reason)
-							details += "; detach failed: " + reason
-						}
-					}
-					// The draft may have opened a wider DNS listener.
-					d.closeDNSLocked()
-					d.plan = netfilter.Plan{Mode: d.plan.Mode, Backend: d.plan.Backend} // retain cleanup identity
-					d.planPending = false
-					d.cfg = prev
-					d.live.Store(prev)
-					d.rollbackPending = prev
-					d.rollbackIngress = previousIngress
-				}
-				err = &ApplyRollbackError{cause: err, detachFailed: d.planDetachPending}
-			} else {
-				details += "; previous configuration restored"
-			}
-		}
-		entry := journal.Entry{Actor: by, Action: "Configuration apply failed", Target: "config", Result: "error", Details: details + from}
-		if restore != nil || rollbackRestore != nil {
-			entry.FirewallApply = &journal.FirewallApplyDiagnostic{Restore: restore, RollbackRestore: rollbackRestore}
-		}
-		d.auditEntry(entry)
 		return err
 	}
 	d.neighborUpdatePending = false
@@ -360,21 +215,251 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	} else if save {
 		saveErr = d.persistConfig(cfg, false)
 	}
+	d.publishAppliedConfigLocked(prev, cfg, activation, saveErr)
+	if saveErr != nil {
+		d.audit(by, "Configuration applied but not saved", "config", "warn", configstore.DiagnosticReason(saveErr)+from)
+		return fmt.Errorf("%w: %w", ErrConfigNotSaved, saveErr)
+	}
+	action := "Apply configuration"
+	if save {
+		d.log.Info("configuration applied and saved")
+	} else {
+		action = "Activate saved configuration"
+		d.log.Info("saved configuration activated")
+	}
+	core := "core not restarted"
+	if d.coreRestarted {
+		core = "core restarted"
+	}
+	d.audit(by, action, "config", "ok", changes+"; "+core+from)
+	return nil
+}
+
+// prepareApplyTopologyLocked validates draft authority before any cleanup,
+// then establishes the topology and FakeIP capacity for the candidate.
+func (d *Daemon) prepareApplyTopologyLocked(ctx context.Context, cfg *model.Config, save bool, reject func(string)) (netfilter.Topology, error) {
+	var confirmedTopology *netfilter.Topology
+	if save {
+		var err error
+		confirmedTopology, err = d.prepareLANConfirmationsLocked(ctx, cfg)
+		if err != nil {
+			reject(configFailureReason(err))
+			return netfilter.Topology{}, err
+		}
+	}
+	if err := d.checkScopeBackendTransitionLocked(cfg); err != nil {
+		reject(err.Error())
+		return netfilter.Topology{}, err
+	}
+	if cfg.Intercept.Mode == model.InterceptTProxy &&
+		(cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables || d.switchingToIPTablesLocked(cfg)) {
+		route := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
+		if err := d.preflightTProxyRoute(route); err != nil {
+			const stage = "preflight TPROXY policy routing"
+			reject(stage)
+			return netfilter.Topology{}, atConfigStage(fmt.Errorf("%s: %w", stage, err), stage)
+		}
+	}
+	if d.startupBlocked != nil {
+		if err := validateSavedDNSRouterVPN(cfg); err != nil {
+			return netfilter.Topology{}, atConfigStage(err, "validate saved DNS interface")
+		}
+		// Do not activate a new plan over residual rules that no longer have listeners.
+		if !d.switchingToIPTablesLocked(cfg) {
+			if err := d.retryInactiveFirewallCleanupLocked(ctx); err != nil {
+				return netfilter.Topology{}, err
+			}
+		}
+	}
+	if err := d.checkNativeSRS(cfg); err != nil {
+		reject(err.Error())
+		return netfilter.Topology{}, atConfigStage(err, "native SRS preflight")
+	}
+	if err := d.openWrtScopePreflight(ctx, cfg); err != nil {
+		reject(configFailureReason(err))
+		return netfilter.Topology{}, err
+	}
+	if err := d.tproxyPreflight(ctx, cfg, nil); err != nil {
+		reject(configFailureReason(err))
+		return netfilter.Topology{}, err
+	}
+	if err := d.applyAdmissionLocked(ctx); err != nil {
+		return netfilter.Topology{}, err
+	}
+	topology, err := d.prepareTopologyLocked(ctx, cfg, confirmedTopology)
+	if err != nil {
+		reject(configFailureReason(err))
+		return netfilter.Topology{}, err
+	}
+	if names := cfg.FakeIPNames(); len(names) != 0 {
+		if err := d.eng.CheckExistingFakeIPCapacity(names); err != nil {
+			reject(configFailureReason(err))
+			return netfilter.Topology{}, err
+		}
+	}
+	return topology, nil
+}
+
+// refreshApplyNeighborsLocked requires fresh ARP for new MAC-only exclusions;
+// all other refreshes keep the existing best-effort policy.
+func (d *Daemon) refreshApplyNeighborsLocked(cfg *model.Config, ingress []string, save bool) error {
+	prev := d.cfg
+	multiLAN := len(cfg.LAN.AdditionalInterfaces) != 0
+	if save && addsMACOnlyOff(prev, cfg.Clients) {
+		observed, err := d.observeNeighbors(ingress, multiLAN)
+		if err != nil {
+			var pathErr *fs.PathError
+			if errors.As(err, &pathErr) {
+				err = pathErr.Err // The system log is also exposed in the panel.
+			}
+			d.log.Warn("ARP read failed during device Apply", "err", err)
+			return errors.New("cannot apply MAC-only Off without a readable ARP table; retry when device discovery is available or set a static IPv4 address")
+		}
+		d.neighbors = observed
+		return nil
+	}
+	if d.startupBlocked != nil || prev == nil || lanIngressChanged(prev.LAN, cfg.LAN) ||
+		!slices.Equal(ingress, d.plan.Interfaces) || d.neighborUpdatePending || d.boundClientFencePending {
+		d.neighbors = d.readNeighbors(ingress, multiLAN)
+	}
+	return nil
+}
+
+// stageApplySubscriptionSelectionsLocked isolates the selection and health maps
+// from candidate updates until the firewall commits.
+func (d *Daemon) stageApplySubscriptionSelectionsLocked(prev, cfg *model.Config) {
+	if prev == nil || (len(prev.Subscriptions) == 0 && len(cfg.Subscriptions) == 0) {
+		return
+	}
+	d.active = maps.Clone(d.active)
+	d.health = maps.Clone(d.health)
+	for _, sub := range cfg.Subscriptions {
+		if len(sub.ManualBackups) == 0 {
+			continue
+		}
+		if old := prev.SubscriptionByID(sub.ID); old == nil || old.Selected != sub.Selected {
+			delete(d.active, sub.ID)
+		}
+	}
+}
+
+// applyRollbackCheckpoint keeps the config and ingress needed to restore the
+// previous plan, even when the current topology is from a failed draft.
+type applyRollbackCheckpoint struct {
+	previous      *model.Config
+	ingress       []string
+	nativeIngress []string
+}
+
+func (d *Daemon) captureApplyRollbackLocked(prev *model.Config) applyRollbackCheckpoint {
+	checkpoint := applyRollbackCheckpoint{previous: prev}
+	if d.planOn && isNativeNFT(d.plan) {
+		checkpoint.nativeIngress = d.plan.Interfaces
+	}
+	checkpoint.ingress = d.topology.Ingress.Interfaces
+	if d.rollbackPending != nil {
+		checkpoint.ingress = d.rollbackIngress
+	}
+	return checkpoint
+}
+
+// recoverProtectedApplyFailureLocked classifies a protected apply failure,
+// restores runtime state if needed, and returns the audit entry to attribute.
+func (d *Daemon) recoverProtectedApplyFailureLocked(err error, rollback applyRollbackCheckpoint, activation bool) (error, *journal.Entry) {
+	if errors.Is(err, errNFTPreflight) || errors.Is(err, errIPTablesPreflight) ||
+		errors.Is(err, compile.ErrIngressRuleBudget) || errors.Is(err, compile.ErrOpenWrtScopeTopology) ||
+		errors.Is(err, compile.ErrSubscriptionProfile) || compile.RejectedSavedConnection(err) != nil {
+		return err, &journal.Entry{Action: "Configuration rejected", Target: "config", Result: "error", Details: configFailureReason(err)}
+	}
+	if errors.Is(err, engine.ErrRestartDeferred) {
+		// The engine rejected the swap before dependency publication.
+		return err, nil
+	}
+
+	details := configFailureReason(err)
+	restore := journalRestoreFailure(err)
+	var rollbackRestore *journal.RestoreDiagnostic
+	switch {
+	case activation:
+		d.log.Error("configuration failed to activate, interception remains inactive", "reason", details)
+		d.restoreInactiveLocked(rollback.previous)
+		details += "; interception remains inactive"
+	case rollback.previous != nil:
+		d.log.Error("new configuration failed to apply, restoring previous configuration", "reason", details)
+		if rbErr := d.tryApplyRollbackLocked(rollback); rbErr != nil {
+			reason := configFailureReason(rbErr)
+			d.log.Error("rollback also failed", "reason", reason)
+			details += "; rollback also failed: " + reason
+			rollbackRestore = journalRestoreFailure(rbErr)
+			if !errors.Is(rbErr, errInstallInterception) {
+				details += d.deferApplyRollbackLocked(rollback)
+			}
+			err = &ApplyRollbackError{cause: err, detachFailed: d.planDetachPending}
+		} else {
+			details += "; previous configuration restored"
+		}
+	}
+	entry := &journal.Entry{Action: "Configuration apply failed", Target: "config", Result: "error", Details: details}
+	if restore != nil || rollbackRestore != nil {
+		entry.FirewallApply = &journal.FirewallApplyDiagnostic{Restore: restore, RollbackRestore: rollbackRestore}
+	}
+	return err, entry
+}
+
+// tryApplyRollbackLocked bounds rollback by the daemon lifetime, not the
+// request lifetime: the request may be canceled after changing interception.
+func (d *Daemon) tryApplyRollbackLocked(rollback applyRollbackCheckpoint) error {
+	parent := d.runCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	rollbackCtx, cancel := context.WithTimeout(parent, 10*time.Second)
+	err := d.restoreConfigurationLocked(rollbackCtx, rollback.previous, rollback.ingress, rollback.nativeIngress)
+	cancel()
+	return err
+}
+
+// deferApplyRollbackLocked fences an unprepared plan and makes recovery
+// rebuild the previous configuration, not reinstall the draft's firewall.
+func (d *Daemon) deferApplyRollbackLocked(rollback applyRollbackCheckpoint) (auditSuffix string) {
+	if d.planOn && !d.planDetachPending {
+		if detachErr := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); detachErr != nil {
+			reason := configFailureReason(atConfigStage(detachErr, "detach interception rules"))
+			d.log.Warn("detach unready interception", "reason", reason)
+			auditSuffix = "; detach failed: " + reason
+		}
+	}
+	// The draft may have opened a wider DNS listener.
+	d.closeDNSLocked()
+	d.plan = netfilter.Plan{Mode: d.plan.Mode, Backend: d.plan.Backend} // retain cleanup identity
+	d.planPending = false
+	d.cfg = rollback.previous
+	d.live.Store(rollback.previous)
+	d.rollbackPending = rollback.previous
+	d.rollbackIngress = rollback.ingress
+	return auditSuffix
+}
+
+// publishAppliedConfigLocked advances the live revision and releases dependent
+// work only once the runtime is accepted, even when a live save must be retried.
+func (d *Daemon) publishAppliedConfigLocked(prev, cfg *model.Config, activation chan struct{}, saveErr error) {
 	d.journals.SetLogLevel(cfg.System.LogLevel)
 	d.unsaved = nil
 	if saveErr != nil {
 		d.unsaved = cfg
 	}
 	// Evidence belongs to the committed policy, not a draft that may roll back.
-	targetChanged := prev != nil && prev.Failover.URL != cfg.Failover.URL
-	if prev != nil && (targetChanged || probeDNSPolicyChanged(prev, cfg)) {
-		d.probeTargetGeneration++
-		d.probeAddr = probeAddress{}
-		d.dnsRecovery = dnsRecovery{}
-	}
-	if targetChanged {
-		clear(d.health)
-		clear(d.allDown)
+	if prev != nil {
+		targetChanged := prev.Failover.URL != cfg.Failover.URL
+		if targetChanged || probeDNSPolicyChanged(prev, cfg) {
+			d.probeTargetGeneration++
+			d.probeAddr = probeAddress{}
+			d.dnsRecovery = dnsRecovery{}
+		}
+		if targetChanged {
+			clear(d.health)
+			clear(d.allDown)
+		}
 	}
 	cfg.Revision = d.nextRevisionLocked()
 	d.syncSubscriptionSourcesLocked(prev, cfg)
@@ -404,23 +489,6 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	}
 	d.wakeSubs()
 	go d.refreshConnCountries(context.Background())
-	if saveErr != nil {
-		d.audit(by, "Configuration applied but not saved", "config", "warn", configstore.DiagnosticReason(saveErr)+from)
-		return fmt.Errorf("%w: %w", ErrConfigNotSaved, saveErr)
-	}
-	action := "Apply configuration"
-	if save {
-		d.log.Info("configuration applied and saved")
-	} else {
-		action = "Activate saved configuration"
-		d.log.Info("saved configuration activated")
-	}
-	core := "core not restarted"
-	if d.coreRestarted {
-		core = "core restarted"
-	}
-	d.audit(by, action, "config", "ok", changes+"; "+core+from)
-	return nil
 }
 
 // probeDNSPolicyChanged tests resolver and route authority, not listener-only
@@ -535,6 +603,8 @@ func (d *Daemon) applyLocked(ctx context.Context, cfg *model.Config) error {
 	return d.applyProtectedLocked(ctx, cfg, topology, routing, d.startingInterception)
 }
 
+// applyProtectedLocked prepares dependencies before committing interception.
+// The caller holds d.mu, owns rollback, and decides when to resume DNS admission.
 func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, topology netfilter.Topology, routing ndmsRouting, preflight bool) error {
 	prev := d.cfg
 	var timing startupTiming
@@ -547,8 +617,39 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	if err != nil {
 		return atConfigStage(err, "compile configuration")
 	}
-	if preflight && isNativeNFT(out.Plan) {
-		if err := d.preflightNFTLocked(ctx, out.Plan); err != nil {
+	if err := d.prepareProtectedFirewallLocked(ctx, cfg, out.Plan, preflight); err != nil {
+		return err
+	}
+
+	rebindScope := d.scopeDeviceChanged(topology)
+	memoryStaged, applied := false, false
+	defer func() {
+		if memoryStaged && !applied {
+			debug.SetMemoryLimit(d.memoryActive)
+		}
+	}()
+	restarted, err := d.applyProtectedCoreLocked(ctx, prev, cfg, out, rebindScope, timing, &memoryStaged)
+	if err != nil {
+		return err
+	}
+	if err := d.reconcileProtectedDNSLocked(cfg, topology.PrimaryIfIndex, out.Plan, rebindScope, restarted, timing); err != nil {
+		return err
+	}
+	if err := d.commitProtectedInterceptionLocked(ctx, cfg, topology, out.Plan, timing); err != nil {
+		return err
+	}
+	if d.startupBlocked == nil {
+		d.commitMemoryLimit(cfg)
+	}
+	d.ndms.accepted = routing
+	applied = true
+	return nil
+}
+
+// prepareProtectedFirewallLocked validates migrations before retiring residual hooks.
+func (d *Daemon) prepareProtectedFirewallLocked(ctx context.Context, cfg *model.Config, plan netfilter.Plan, preflight bool) error {
+	if preflight && isNativeNFT(plan) {
+		if err := d.preflightNFTLocked(ctx, plan); err != nil {
 			return err
 		}
 		if d.startingInterception {
@@ -557,67 +658,40 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 			}
 		}
 	}
-	if d.switchingToIPTablesLocked(cfg) {
-		if preflight {
-			// Validate the full candidate while native rules, listeners and
-			// policy routing are still in place.
-			if err := d.preflightIPTablesMigrationLocked(ctx, out.Plan); err != nil {
-				return err
-			}
-		}
-		if d.startupBlocked != nil {
-			if err := d.retryInactiveFirewallCleanupLocked(ctx); err != nil {
-				return err
-			}
-		} else if d.planDetachPending {
-			if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
-				return atConfigStage(err, "detach residual native interception rules")
-			}
+	if !d.switchingToIPTablesLocked(cfg) {
+		return nil
+	}
+	if preflight {
+		// Validate the full candidate while native rules, listeners and
+		// policy routing are still in place.
+		if err := d.preflightIPTablesMigrationLocked(ctx, plan); err != nil {
+			return err
 		}
 	}
-	rebindScope := d.scopeDeviceChanged(topology)
-	prepared := false
-	applied := false
-	defer func() {
-		if prepared && !applied {
-			debug.SetMemoryLimit(d.memoryActive)
-		}
-	}()
+	if d.startupBlocked != nil {
+		return d.retryInactiveFirewallCleanupLocked(ctx)
+	}
+	if d.planDetachPending {
+		return atConfigStage(d.detachFirewallLocked(ctx, firewallDetachTimeout), "detach residual native interception rules")
+	}
+	return nil
+}
+
+// applyProtectedCoreLocked publishes dependencies only after the restart gate.
+// memoryStaged lets the caller restore the process limit if any later phase fails.
+func (d *Daemon) applyProtectedCoreLocked(ctx context.Context, prev, cfg *model.Config, out compile.Output, rebindScope bool, timing startupTiming, memoryStaged *bool) (bool, error) {
 	var coreStarted time.Time
 	prepare := func() error {
 		if err := d.stageMemoryLimit(cfg); err != nil {
 			return err
 		}
-		prepared = true
-		d.dnsAdmission.Suspend()
-		d.invalidateFakeIP()
-		d.dnsResumeAfterFirewall = false
-		if rebindScope {
-			// Fence only the scope. Leave the ordinary entry jumps in place across
-			// the shared-core restart so other clients cannot fall through to direct.
-			guardCtx, cancel := context.WithTimeout(ctx, firewallDetachTimeout)
-			err := d.opt.Firewall.GuardOpenWrtScope(guardCtx, d.installedScope)
-			cancel()
-			if err != nil {
-				return atConfigStage(fmt.Errorf("guard scope before rebinding listeners: %w", err), "guard scope before rebinding listeners")
-			}
-		}
-		// Publishing can change the old plan's dependencies before iptables.
-		d.planPending = false
-		d.resetDomainGeneration()
-		if prev != nil && (d.startupBlocked != nil || d.rollbackPending != nil || d.geo.countryErr != nil || d.geo.categoryErr != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
-			d.reloadGeoLocked(cfg)
-		}
-		d.cfg = cfg
-		d.coreRestarted = false
-		phase := timing.begin("publish rule sets")
-		err := d.publishCompiledLocked(out)
-		timing.end("publish rule sets", phase, err == nil)
+		*memoryStaged = true
+		err := d.publishProtectedDependenciesLocked(ctx, prev, cfg, out, rebindScope, timing)
 		if err == nil {
 			// The engine reads the freshly published rule sets after prepare returns.
-			coreStarted = timing.begin("sing-box apply")
+			coreStarted = timing.begin(engineApplyStage)
 		}
-		return atConfigStage(err, "publish rule sets")
+		return err
 	}
 	coreCtx := engine.WithPostStartHook(ctx, d.reselectBeforeAdmission)
 	if rebindScope {
@@ -625,79 +699,127 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	}
 	restarted, err := d.eng.ApplyPrepared(coreCtx, out.SingBox, prepare)
 	if !coreStarted.IsZero() {
-		timing.end("sing-box apply", coreStarted, err == nil)
+		timing.end(engineApplyStage, coreStarted, err == nil)
 	}
 	if err != nil {
-		if prepared {
+		if *memoryStaged {
 			d.dependenciesPending = true
 		}
 		var staged *configStageError
 		if errors.As(err, &staged) {
-			return err
+			return false, err
 		}
-		return atConfigStage(err, engineApplyStage)
-	} else if restarted && prev != nil && d.startupBlocked == nil {
+		return false, atConfigStage(err, engineApplyStage)
+	}
+	if restarted && prev != nil && d.startupBlocked == nil {
 		d.coreRestarted = true
 		d.log.Info("sing-box core restarted with new configuration")
 	} else if !restarted {
 		// A manual pick may change even when the compiled bytes do not.
 		if err := d.reselectLocked(); err != nil {
-			return atConfigStage(err, engineApplyStage)
+			return false, atConfigStage(err, engineApplyStage)
 		}
 		d.publishRouteMetadataLocked()
 	}
 	d.dependenciesPending = false
 	d.domainFallback.Store(compile.NewDNSFallbackMatcher(cfg))
 	d.filters.Configure(cfg.Filters)
+	return restarted, nil
+}
 
-	if out.Plan.FakeIP && len(out.Plan.Interfaces) == 0 {
-		d.closeDNSLocked() // never expose a FakeIP listener on an excluded device
-	} else if d.dns == nil || d.rollbackPending != nil || rebindScope ||
-		(restarted && cfg.DNS.Route == "connection") ||
-		(cfg.OpenWrtScope != nil && d.dnsScoped == nil) ||
-		!reflect.DeepEqual(d.dnsPolicy.OpenWrtScope, cfg.OpenWrtScope) ||
-		(len(d.dnsPolicy.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
-		(out.Plan.FakeIP && (d.dnsPolicy.LAN.Interface != cfg.LAN.Interface || d.dnsBoundIfIndex != topology.PrimaryIfIndex)) ||
-		dnsFrontendChanged(d.dnsPolicy.DNS, cfg.DNS) || dnsGroupsChanged(d.dnsPolicy.Groups, cfg.Groups) ||
-		dnsRouterVPNPolicyChanged(d.dnsPolicy, cfg) ||
-		(cfg.DNS.Route == "connection" && dnsOutboundPrefix(d.dnsPolicy, cfg.DNS.Connection) != dnsOutboundPrefix(cfg, cfg.DNS.Connection)) {
-		d.closeDNSLocked()
-		phase = timing.begin("DNS listener")
-		err := d.startDNS(topology.PrimaryIfIndex)
-		timing.end("DNS listener", phase, err == nil)
+// publishProtectedDependenciesLocked runs inside the engine's prepare callback;
+// it must not call back into the engine while the engine mutex is held.
+func (d *Daemon) publishProtectedDependenciesLocked(ctx context.Context, prev, cfg *model.Config, out compile.Output, rebindScope bool, timing startupTiming) error {
+	d.dnsAdmission.Suspend()
+	d.invalidateFakeIP()
+	d.dnsResumeAfterFirewall = false
+	if rebindScope {
+		// Fence only the scope. Leave the ordinary entry jumps in place across
+		// the shared-core restart so other clients cannot fall through to direct.
+		guardCtx, cancel := context.WithTimeout(ctx, firewallDetachTimeout)
+		err := d.opt.Firewall.GuardOpenWrtScope(guardCtx, d.installedScope)
+		cancel()
 		if err != nil {
-			return atConfigStage(fmt.Errorf("DNS: %w", err), "DNS listener")
+			return atConfigStage(fmt.Errorf("guard scope before rebinding listeners: %w", err), "guard scope before rebinding listeners")
 		}
 	}
+	// Publishing can change the old plan's dependencies before iptables.
+	d.planPending = false
+	d.resetDomainGeneration()
+	if prev != nil && (d.startupBlocked != nil || d.rollbackPending != nil || d.geo.countryErr != nil || d.geo.categoryErr != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
+		d.reloadGeoLocked(cfg)
+	}
+	d.cfg = cfg
+	d.coreRestarted = false
+	phase := timing.begin("publish rule sets")
+	err := d.publishCompiledLocked(out)
+	timing.end("publish rule sets", phase, err == nil)
+	return atConfigStage(err, "publish rule sets")
+}
 
+// reconcileProtectedDNSLocked readies the listeners without opening admission.
+func (d *Daemon) reconcileProtectedDNSLocked(cfg *model.Config, primaryIfIndex int, plan netfilter.Plan, rebindScope, restarted bool, timing startupTiming) error {
+	if plan.FakeIP && len(plan.Interfaces) == 0 {
+		d.closeDNSLocked() // never expose a FakeIP listener on an excluded device
+		return nil
+	}
+	if !d.protectedDNSNeedsRestartLocked(cfg, primaryIfIndex, plan.FakeIP, rebindScope, restarted) {
+		return nil
+	}
+	d.closeDNSLocked()
+	phase := timing.begin("DNS listener")
+	err := d.startDNS(primaryIfIndex)
+	timing.end("DNS listener", phase, err == nil)
+	if err != nil {
+		return atConfigStage(fmt.Errorf("DNS: %w", err), "DNS listener")
+	}
+	return nil
+}
+
+// protectedDNSNeedsRestartLocked checks runtime readiness before reading the
+// retained listener policy, which is absent when there is no listener.
+func (d *Daemon) protectedDNSNeedsRestartLocked(cfg *model.Config, primaryIfIndex int, fakeIP, rebindScope, restarted bool) bool {
+	if d.dns == nil || d.rollbackPending != nil || rebindScope ||
+		(restarted && cfg.DNS.Route == "connection") ||
+		(cfg.OpenWrtScope != nil && d.dnsScoped == nil) {
+		return true
+	}
+	prev := d.dnsPolicy
+	return d.protectedDNSBindingChangedLocked(prev, cfg, primaryIfIndex, fakeIP) || protectedDNSPolicyChanged(prev, cfg)
+}
+
+// protectedDNSBindingChangedLocked compares the address family, scope and
+// physical interface needed by the bound inlets.
+func (d *Daemon) protectedDNSBindingChangedLocked(prev, cfg *model.Config, primaryIfIndex int, fakeIP bool) bool {
+	return !reflect.DeepEqual(prev.OpenWrtScope, cfg.OpenWrtScope) ||
+		(len(prev.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
+		(fakeIP && (prev.LAN.Interface != cfg.LAN.Interface || d.dnsBoundIfIndex != primaryIfIndex))
+}
+
+// protectedDNSPolicyChanged checks the policy captured when the listener started.
+func protectedDNSPolicyChanged(prev, cfg *model.Config) bool {
+	return dnsFrontendChanged(prev.DNS, cfg.DNS) || dnsGroupsChanged(prev.Groups, cfg.Groups) ||
+		dnsRouterVPNPolicyChanged(prev, cfg) ||
+		(cfg.DNS.Route == "connection" && dnsOutboundPrefix(prev, cfg.DNS.Connection) != dnsOutboundPrefix(cfg, cfg.DNS.Connection))
+}
+
+// commitProtectedInterceptionLocked changes the route and firewall only after
+// the candidate core and DNS dependencies are ready.
+func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *model.Config, topology netfilter.Topology, plan netfilter.Plan, timing startupTiming) error {
 	newRoute := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
 	wantRoute := cfg.Intercept.Mode == model.InterceptTProxy
-	oldNFT, newNFT := isNativeNFT(d.plan), isNativeNFT(out.Plan)
-	// A backend switch cannot have both sets of hooks installed. A native
-	// replacement can keep the old table until the transaction commits unless
-	// its policy route must be changed first.
-	if d.plan.Mode != "" && (oldNFT != newNFT || (!newNFT && d.plan.Mode != out.Plan.Mode) ||
-		(oldNFT && wantRoute && d.routeRelease != nil && newRoute != d.route)) {
-		if err := d.removePlanFirewall(); err != nil {
-			return atConfigStage(fmt.Errorf("remove previous interception: %w", err), "remove previous interception")
-		}
-	}
-	if newNFT && !oldNFT && !d.startingInterception {
-		// Check compatibility jumps only once the old backend's active hooks
-		// have been detached; before then they are expected to be present.
-		if err := d.detachResidualLegacyLocked(ctx); err != nil {
-			return atConfigStage(err, "detach residual legacy interception rules")
-		}
+	oldNFT, newNFT := isNativeNFT(d.plan), isNativeNFT(plan)
+	if err := d.detachPreviousProtectedFirewallLocked(ctx, plan, newRoute, wantRoute); err != nil {
+		return err
 	}
 	releaseAfterCommit := oldNFT && newNFT && !wantRoute
 	if d.routeRelease != nil && !releaseAfterCommit && (!wantRoute || newRoute != d.route) {
-		if err := d.removeRouteLocked(); err != nil {
-			d.firewallRun.failed("route_cleanup_failed")
-			return atConfigStage(err, "release previous TPROXY policy route")
+		if err := d.releasePreviousProtectedRouteLocked(); err != nil {
+			return err
 		}
 	}
 	if wantRoute && d.routeRelease == nil {
-		phase = timing.begin("TPROXY policy route")
+		phase := timing.begin("TPROXY policy route")
 		release, err := d.acquireTProxyRoute(newRoute)
 		timing.end("TPROXY policy route", phase, err == nil)
 		if err != nil {
@@ -706,47 +828,71 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.route, d.routeRelease = newRoute, release
 	}
 
-	d.plan = out.Plan
+	d.plan = plan
 	d.topology = topology
 	d.scopeBoundIfIndex = topology.ScopeIfIndex
 	d.rollbackPending = nil // The plan and dependencies are ready; firewall-only retries are safe.
 	d.rollbackIngress = nil
-	phase = timing.begin("firewall")
-	err = d.installFirewall(ctx)
+	phase := timing.begin("firewall")
+	err := d.installFirewall(ctx)
 	timing.end("firewall", phase, err == nil)
 	if err != nil {
-		if errors.Is(err, engine.ErrFakeIPStore) {
-			d.dependenciesPending = true
-			return atConfigStage(err, "provision FakeIP address book")
-		}
-		// Native commits are atomic. Removing the table here would destroy the
-		// previous working plan on failed same-backend updates.
-		if d.fakeIPWithoutIngress() {
-			// A failed empty plan must not leave the prior LAN redirects active
-			// or reopen forwarding of previously issued synthetic addresses.
-			if cleanupErr := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); cleanupErr != nil {
-				err = errors.Join(err, fmt.Errorf("detach failed interception: %w", cleanupErr))
-			}
-		} else if !newNFT && d.startupBlocked == nil && d.plan.OpenWrtScope == nil && !d.scopeMayExist {
-			if cleanupErr := d.removeFirewall(); cleanupErr != nil {
-				err = errors.Join(err, fmt.Errorf("remove failed interception: %w", cleanupErr))
-			}
-		}
-		d.planPending = true
-		return fmt.Errorf("%w: %w", errInstallInterception, err)
+		return d.failedProtectedFirewallInstallLocked(err, newNFT)
 	}
 	if releaseAfterCommit {
-		if err := d.removeRouteLocked(); err != nil {
-			d.firewallRun.failed("route_cleanup_failed")
-			return atConfigStage(err, "release previous TPROXY policy route")
+		return d.releasePreviousProtectedRouteLocked()
+	}
+	return nil
+}
+
+// detachPreviousProtectedFirewallLocked leaves the old native table installed
+// until its atomic replacement commits, unless the policy route must change first.
+func (d *Daemon) detachPreviousProtectedFirewallLocked(ctx context.Context, plan netfilter.Plan, newRoute netfilter.TProxyRoute, wantRoute bool) error {
+	oldNFT, newNFT := isNativeNFT(d.plan), isNativeNFT(plan)
+	// A backend switch cannot have both sets of hooks installed.
+	if d.plan.Mode != "" && (oldNFT != newNFT || (!newNFT && d.plan.Mode != plan.Mode) ||
+		(oldNFT && wantRoute && d.routeRelease != nil && newRoute != d.route)) {
+		if err := d.removePlanFirewall(); err != nil {
+			return atConfigStage(fmt.Errorf("remove previous interception: %w", err), "remove previous interception")
 		}
 	}
-	if d.startupBlocked == nil {
-		d.commitMemoryLimit(cfg)
+	if newNFT && !oldNFT && !d.startingInterception {
+		// Check compatibility jumps only once the old backend's active hooks
+		// have been detached; before then they are expected to be present.
+		return atConfigStage(d.detachResidualLegacyLocked(ctx), "detach residual legacy interception rules")
 	}
-	d.ndms.accepted = routing
-	applied = true
 	return nil
+}
+
+// releasePreviousProtectedRouteLocked reports failed cleanup without losing the lease.
+func (d *Daemon) releasePreviousProtectedRouteLocked() error {
+	if err := d.removeRouteLocked(); err != nil {
+		d.firewallRun.failed("route_cleanup_failed")
+		return atConfigStage(err, "release previous TPROXY policy route")
+	}
+	return nil
+}
+
+// failedProtectedFirewallInstallLocked keeps a safe prior atomic installation
+// intact while fencing or removing rules that cannot safely be left in place.
+func (d *Daemon) failedProtectedFirewallInstallLocked(err error, newNFT bool) error {
+	if errors.Is(err, engine.ErrFakeIPStore) {
+		d.dependenciesPending = true
+		return atConfigStage(err, "provision FakeIP address book")
+	}
+	if d.fakeIPWithoutIngress() {
+		// A failed empty plan must not leave the prior LAN redirects active
+		// or reopen forwarding of previously issued synthetic addresses.
+		if cleanupErr := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); cleanupErr != nil {
+			err = errors.Join(err, fmt.Errorf("detach failed interception: %w", cleanupErr))
+		}
+	} else if !newNFT && d.startupBlocked == nil && d.plan.OpenWrtScope == nil && !d.scopeMayExist {
+		if cleanupErr := d.removeFirewall(); cleanupErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove failed interception: %w", cleanupErr))
+		}
+	}
+	d.planPending = true
+	return fmt.Errorf("%w: %w", errInstallInterception, err)
 }
 
 // Every core start, including recovery and watchdog updates, must seed runtime

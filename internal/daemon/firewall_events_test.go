@@ -42,6 +42,36 @@ func TestFirewallEventRecoversBeforePolling(t *testing.T) {
 	})
 }
 
+func TestHealthyLegacyFirewallRecordsFW4Check(t *testing.T) {
+	ctx := t.Context()
+	d, runner := eventDaemon(t, time.Hour)
+	d.runCtx = ctx
+	d.cfg.Intercept.Mode = model.InterceptRedirect
+	d.plan.Mode = model.InterceptRedirect
+	runner.missing = false
+	if got := d.FirewallStatus(ctx); got.Backend != model.FirewallBackendIPTables || got.State != "active" || got.LastReconcile != nil {
+		t.Fatalf("expected healthy iptables rules before the first reconciliation: %+v", got)
+	}
+
+	notifyAndCheckFW4(t, d)
+	if got := d.FirewallStatus(ctx); got.State != "active" || got.LastReconcile == nil || runner.applyCalls != 0 {
+		t.Fatalf("healthy fw4 check should record a reconciliation without reinstalling: state=%s lastReconcile=%v restores=%d",
+			got.State, got.LastReconcile, runner.applyCalls)
+	}
+}
+
+// notifyAndCheckFW4 consumes the synchronous notification without a watchdog goroutine.
+func notifyAndCheckFW4(t *testing.T, d *Daemon) {
+	t.Helper()
+	d.NotifyFW4Change()
+	select {
+	case trigger := <-d.firewallWake:
+		d.checkFirewallEvent(t.Context(), trigger)
+	default:
+		t.Fatal("NotifyFW4Change did not queue a firewall check")
+	}
+}
+
 func testFirewallEventRecovery(t *testing.T, notify func(*Daemon), trigger string) {
 	t.Helper()
 	d, _ := eventDaemon(t, time.Hour)

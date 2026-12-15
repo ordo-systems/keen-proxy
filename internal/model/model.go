@@ -481,6 +481,13 @@ func (cn *Connection) RouterCarrierInterface() string {
 // Chain returns a connection and its fallbacks in priority order, or just the
 // connection if none are configured. Validate rejects cyclic chains.
 func (c *Config) Chain(id string) []string {
+	chain, _ := c.fallbackChain(id)
+	return chain
+}
+
+// fallbackChain stops before a repeated ID and returns it for validation.
+// As in Chain, the first connection with each ID supplies its fallback.
+func (c *Config) fallbackChain(id string) ([]string, string) {
 	chain := []string{id}
 	for cur := id; ; {
 		var next string
@@ -491,7 +498,7 @@ func (c *Config) Chain(id string) []string {
 			}
 		}
 		if next == "" || slices.Contains(chain, next) {
-			return chain
+			return chain, next
 		}
 		chain = append(chain, next)
 		cur = next
@@ -744,9 +751,9 @@ func (c *Config) ValidateImport() error {
 }
 
 func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
-	var errs []string
+	// Normalize before any checks and keep diagnostics in validation order.
+	errs := c.normalizeConnections()
 	add := func(format string, a ...any) { errs = append(errs, fmt.Sprintf(format, a...)) }
-	errs = append(errs, c.normalizeConnections()...)
 	c.validateFeatures(add)
 	c.GeoIP.validate(add)
 	if _, err := c.GeoIPDownloadConnection(); err != nil {
@@ -756,6 +763,33 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	c.validateNativeRuleSets(add)
 	c.LAN.validate(add)
 	c.validateOpenWrtScope(add)
+	c.validateFirewallBackend(add)
+	c.System.validate(add)
+	c.validateInterception(add)
+	c.validateAPIAccess(add)
+	c.DNS.validateUpstreams(add)
+
+	conns := c.validateConnections(allowRejectedLink, add)
+	c.Failover.validate(add)
+	profiles := c.validateNDMSProfiles(add)
+	c.validateGroups(conns, profiles, add)
+	c.validateNetworks(conns, add)
+	c.validateClients(conns, add)
+
+	if (c.API.TLSCertFile == "") != (c.API.TLSKeyFile == "") {
+		if len(errs) == 0 {
+			return ErrIncompletePanelTLS
+		}
+		return fmt.Errorf("invalid configuration:\n  %s\n  %w", strings.Join(errs, "\n  "), ErrIncompletePanelTLS)
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("invalid configuration:\n  %s", strings.Join(errs, "\n  "))
+	}
+	return nil
+}
+
+// validateFirewallBackend checks backend selection and its platform constraints.
+func (c *Config) validateFirewallBackend(add func(string, ...any)) {
 	switch backend := c.Firewall.EffectiveBackend(); backend {
 	case FirewallBackendIPTables:
 	case FirewallBackendNFTables:
@@ -765,15 +799,22 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	default:
 		add("firewall.backend: unknown backend %q", backend)
 	}
-	switch c.System.LogLevel {
+}
+
+// validate checks optional process settings without supplying defaults.
+func (s System) validate(add func(string, ...any)) {
+	switch s.LogLevel {
 	case "", "debug", "info", "warning", "error", "silent":
 	default:
 		add("system.log_level: expected debug, info, warning, error or silent")
 	}
-	if mib := c.System.MemoryLimitMiB; mib != nil && (*mib < 1 || *mib > maxMemoryLimitMiB) {
+	if mib := s.MemoryLimitMiB; mib != nil && (*mib < 1 || *mib > maxMemoryLimitMiB) {
 		add("system.memory_limit_mib: must be a positive integer no greater than %d", maxMemoryLimitMiB)
 	}
+}
 
+// validateInterception checks the firewall plan and the DNS inlet it redirects to.
+func (c *Config) validateInterception(add func(string, ...any)) {
 	switch c.Intercept.Mode {
 	case InterceptRedirect, InterceptTProxy:
 	default:
@@ -798,6 +839,11 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	if fakeIP && (c.Intercept.Mode != InterceptTProxy || len(c.LAN.AdditionalInterfaces) != 0 || c.OpenWrtScope != nil) {
 		add("fake_ip: requires TPROXY and a single ordinary LAN ingress")
 	}
+	c.validateDNSListener(fakeIP, add)
+}
+
+// validateDNSListener reports the first applicable listener error.
+func (c *Config) validateDNSListener(fakeIP bool, add func(string, ...any)) {
 	if listen, err := netip.ParseAddrPort(c.DNS.Listen); err != nil {
 		add("dns.listen: %v", err)
 	} else if c.Firewall.Backend == FirewallBackendNFTables && listen.Port() == 0 {
@@ -809,6 +855,10 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 	} else if c.Intercept.conflictsWithTCPRedirect(listen) {
 		add("dns.listen: port %d is reserved for TCP interception", listen.Port())
 	}
+}
+
+// validateAPIAccess checks the panel listener and its token-free sources.
+func (c *Config) validateAPIAccess(add func(string, ...any)) {
 	if listen, err := netip.ParseAddrPort(c.API.Listen); err != nil {
 		add("api.listen: %v", err)
 	} else if c.Intercept.conflictsWithTCPRedirect(listen) {
@@ -819,12 +869,20 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 			add("api.no_token_from[%d]: %q requires a network such as 192.168.1.0/24", i, s)
 		}
 	}
-	for i, u := range c.DNS.Upstreams {
+}
+
+// validateUpstreams checks syntax independently of the DNS routing policy.
+func (d DNS) validateUpstreams(add func(string, ...any)) {
+	for i, u := range d.Upstreams {
 		if _, err := ParseUpstream(u); err != nil {
 			add("dns.upstreams[%d]: %v", i, err)
 		}
 	}
+}
 
+// validateConnections checks IDs before subscription and per-connection checks.
+// The returned index keeps the last connection with each ID.
+func (c *Config) validateConnections(allowRejectedLink func(*Connection) bool, add func(string, ...any)) map[string]*Connection {
 	conns := make(map[string]*Connection, len(c.Connections))
 	var detourTargets map[string]bool
 	for i := range c.Connections {
@@ -857,60 +915,77 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 				add("%s: failover selector tag %q collides with a connection id", where, tag)
 			}
 		}
-		if cn.Detour != "" {
-			switch {
-			case cn.Detour == cn.ID:
-				add("%s: detour: cannot target the connection itself", where)
-			case cn.Detour == TargetDirect || cn.Detour == TargetBlock:
-				add("%s: detour: cannot target %q; use a standalone WireGuard, AmneziaWG, or router-interface connection", where, cn.Detour)
-			case carrier == nil:
-				add("%s: detour: unknown connection %q", where, cn.Detour)
-			case carrier.Subscription != "":
-				add("%s: detour: %q must be a standalone WireGuard or AmneziaWG connection or a standalone router-interface connection", where, cn.Detour)
-			case carrier.Detour != "":
-				// One typed edge per path. Checked even while the carrier is
-				// disabled, so enabling it cannot silently create A via B via C.
-				add("%s: detour: %q must not have a detour of its own; only one typed detour per path is supported", where, cn.Detour)
-			case carrier.Type != ConnWireGuard && carrier.Type != ConnAmneziaWG && !routerCarrier:
-				add("%s: detour: %q must be a standalone WireGuard or AmneziaWG connection or a standalone router-interface connection", where, cn.Detour)
-			}
-		}
-		switch {
-		case cn.Fallback == "" || cn.Fallback == TargetDirect:
-		case cn.Fallback == cn.ID:
-			add("%s: fallback cannot be the connection itself", where)
-		case cn.Fallback == TargetBlock:
-			add("%s: fallback must be a connection or direct, not block", where)
-		case conns[cn.Fallback] == nil:
-			add("%s: unknown fallback %q", where, cn.Fallback)
-		default:
-			// Chain stops before repeats; a fallback on its final member indicates a cycle.
-			chain := c.Chain(cn.ID)
-			if next := fallbackOf(c, chain[len(chain)-1]); next != "" {
-				add("%s: fallback cycle: %s → %s", where, strings.Join(chain, " → "), next)
-			}
+		validateDetourReference(where, cn, carrier, routerCarrier, add)
+		c.validateFallbackReference(where, cn, conns, add)
+	}
+	return conns
+}
+
+// validateDetourReference reports the first violation of the typed carrier contract.
+func validateDetourReference(where string, cn, carrier *Connection, routerCarrier bool, add func(string, ...any)) {
+	switch {
+	case cn.Detour == "":
+	case cn.Detour == cn.ID:
+		add("%s: detour: cannot target the connection itself", where)
+	case cn.Detour == TargetDirect || cn.Detour == TargetBlock:
+		add("%s: detour: cannot target %q; use a standalone WireGuard, AmneziaWG, or router-interface connection", where, cn.Detour)
+	case carrier == nil:
+		add("%s: detour: unknown connection %q", where, cn.Detour)
+	case carrier.Subscription != "":
+		add("%s: detour: %q must be a standalone WireGuard or AmneziaWG connection or a standalone router-interface connection", where, cn.Detour)
+	case carrier.Detour != "":
+		// One typed edge per path. Checked even while the carrier is
+		// disabled, so enabling it cannot silently create A via B via C.
+		add("%s: detour: %q must not have a detour of its own; only one typed detour per path is supported", where, cn.Detour)
+	case carrier.Type != ConnWireGuard && carrier.Type != ConnAmneziaWG && !routerCarrier:
+		add("%s: detour: %q must be a standalone WireGuard or AmneziaWG connection or a standalone router-interface connection", where, cn.Detour)
+	}
+}
+
+// validateFallbackReference checks the named edge before looking for a cycle.
+func (c *Config) validateFallbackReference(where string, cn *Connection, conns map[string]*Connection, add func(string, ...any)) {
+	switch {
+	case cn.Fallback == "" || cn.Fallback == TargetDirect:
+	case cn.Fallback == cn.ID:
+		add("%s: fallback cannot be the connection itself", where)
+	case cn.Fallback == TargetBlock:
+		add("%s: fallback must be a connection or direct, not block", where)
+	case conns[cn.Fallback] == nil:
+		add("%s: unknown fallback %q", where, cn.Fallback)
+	default:
+		if chain, repeat := c.fallbackChain(cn.ID); repeat != "" {
+			add("%s: fallback cycle: %s → %s", where, strings.Join(chain, " → "), repeat)
 		}
 	}
-	if _, _, err := ParseProbeURL(c.Failover.URL); err != nil {
+}
+
+// validate checks the probe destination and minimum failure/recovery windows.
+func (f Failover) validate(add func(string, ...any)) {
+	if _, _, err := ParseProbeURL(f.URL); err != nil {
 		add("failover.url: %v", err)
 	}
-	if c.Failover.Interval < 1 || c.Failover.DownAfter < c.Failover.Interval || c.Failover.UpAfter < c.Failover.Interval {
+	if f.Interval < 1 || f.DownAfter < f.Interval || f.UpAfter < f.Interval {
 		add("failover: interval must be at least 1 s; down_after and up_after must be at least interval")
 	}
-	target := func(where, t string, allowEmpty bool) {
-		if t == "" && allowEmpty {
-			return
-		}
-		cn := conns[t]
-		if cn != nil && cn.Subscription != "" {
-			add("%s: subscription member %q is managed by its feed; target the subscription instead", where, t)
-			return
-		}
-		if t != TargetDirect && t != TargetBlock && cn == nil && !c.subscriptionTarget(t) {
-			add("%s: unknown target %q", where, t)
-		}
-	}
+}
 
+// validateTarget checks the shared connection/subscription namespace for policies.
+func (c *Config) validateTarget(conns map[string]*Connection, where, t string, allowEmpty bool, add func(string, ...any)) {
+	if t == "" && allowEmpty {
+		return
+	}
+	cn := conns[t]
+	if cn != nil && cn.Subscription != "" {
+		add("%s: subscription member %q is managed by its feed; target the subscription instead", where, t)
+		return
+	}
+	if t != TargetDirect && t != TargetBlock && cn == nil && !c.subscriptionTarget(t) {
+		add("%s: unknown target %q", where, t)
+	}
+}
+
+// validateNDMSProfiles collects the policy IDs that routing groups may reference.
+func (c *Config) validateNDMSProfiles(add func(string, ...any)) map[string]bool {
 	if c.NDMSPolicy != "" && len(c.NDMSProfiles) != 0 {
 		add("ndms_policy and ndms_profiles cannot be used together")
 	}
@@ -924,10 +999,14 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 			profiles[p.ID] = true
 		}
 	}
+	return profiles
+}
 
+// validateGroups checks routing-group links before validating their selectors.
+func (c *Config) validateGroups(conns map[string]*Connection, profiles map[string]bool, add func(string, ...any)) {
 	for i, g := range c.Groups {
 		where := fmt.Sprintf("groups[%d] %q", i, g.Name)
-		target(where, g.Target, false)
+		c.validateTarget(conns, where, g.Target, false, add)
 		if g.SubscriptionMember != "" && (g.Preset == nil || !c.subscriptionTarget(g.Target)) {
 			add("%s: subscription_member requires a preset with a subscription target", where)
 		}
@@ -939,51 +1018,64 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 			}
 		}
 		if len(g.UDPPorts) != 0 {
-			if g.IsGeo() || len(g.Entries) != 0 || g.Preset != nil {
-				add("%s: udp_ports must be in a separate group without entries, countries, categories, or a preset", where)
-			}
-			if g.Target == TargetBlock {
-				add("%s: udp_ports cannot be used in a global blocking group", where)
-			}
-			if !g.Disabled && c.Intercept.Mode != InterceptTProxy {
-				add("%s: udp_ports requires TPROXY interception", where)
-			}
-			for j, raw := range g.UDPPorts {
-				if _, _, err := ParseUDPPortRange(raw); err != nil {
-					add("%s udp_ports[%d]: %v", where, j, err)
-				}
-			}
+			g.validateUDPPorts(where, c.Intercept.Mode, add)
 		}
-		if g.IsGeo() && len(g.Entries) > 0 {
-			add("%s: entries and countries or categories must be in separate groups", where)
-		}
-		if g.Except && !g.IsGeo() {
-			add("%s: except requires at least one country or category", where)
-		}
-		for j, cat := range g.Categories {
-			if !geoCategory.MatchString(cat) {
-				add("%s categories[%d]: %q requires a label of Latin letters, digits and hyphens, such as RU-BLOCKED", where, j, cat)
-			}
-		}
-		activeCategories := false
-		for range g.ActiveCategories() {
-			activeCategories = true
-			break
-		}
-		if activeCategories && !c.GeoIP.hasCategories() {
-			add("%s: categories require an enabled category database in geoip.databases", where)
-		}
-		for j, cc := range g.Countries {
-			if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' {
-				add("%s countries[%d]: %q requires an uppercase two-letter ISO code, such as RU", where, j, cc)
-			}
-		}
-		for j, e := range g.Entries {
-			if _, err := ParseEntry(e); err != nil {
-				add("%s entries[%d]: %v", where, j, err)
-			}
+		g.validateEntries(where, c.GeoIP, add)
+	}
+}
+
+// validateUDPPorts checks the restrictions unique to UDP selector groups.
+func (g Group) validateUDPPorts(where string, mode InterceptMode, add func(string, ...any)) {
+	if g.IsGeo() || len(g.Entries) != 0 || g.Preset != nil {
+		add("%s: udp_ports must be in a separate group without entries, countries, categories, or a preset", where)
+	}
+	if g.Target == TargetBlock {
+		add("%s: udp_ports cannot be used in a global blocking group", where)
+	}
+	if !g.Disabled && mode != InterceptTProxy {
+		add("%s: udp_ports requires TPROXY interception", where)
+	}
+	for j, raw := range g.UDPPorts {
+		if _, _, err := ParseUDPPortRange(raw); err != nil {
+			add("%s udp_ports[%d]: %v", where, j, err)
 		}
 	}
+}
+
+// validateEntries checks ordinary and GeoIP selector syntax, even when disabled.
+func (g Group) validateEntries(where string, geoIP GeoIP, add func(string, ...any)) {
+	if g.IsGeo() {
+		if len(g.Entries) > 0 {
+			add("%s: entries and countries or categories must be in separate groups", where)
+		}
+	} else if g.Except {
+		add("%s: except requires at least one country or category", where)
+	}
+	for j, cat := range g.Categories {
+		if !geoCategory.MatchString(cat) {
+			add("%s categories[%d]: %q requires a label of Latin letters, digits and hyphens, such as RU-BLOCKED", where, j, cat)
+		}
+	}
+	for range g.ActiveCategories() {
+		if !geoIP.hasCategories() {
+			add("%s: categories require an enabled category database in geoip.databases", where)
+		}
+		break
+	}
+	for j, cc := range g.Countries {
+		if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' {
+			add("%s countries[%d]: %q requires an uppercase two-letter ISO code, such as RU", where, j, cc)
+		}
+	}
+	for j, e := range g.Entries {
+		if _, err := ParseEntry(e); err != nil {
+			add("%s entries[%d]: %v", where, j, err)
+		}
+	}
+}
+
+// validateNetworks checks network match criteria and permissible routing modes.
+func (c *Config) validateNetworks(conns map[string]*Connection, add func(string, ...any)) {
 	for i, n := range c.Networks {
 		where := fmt.Sprintf("networks[%d] %q", i, n.Name)
 		validateDirectSources(fmt.Sprintf("networks[%d]", i), n.DirectSourceIPv4, n.DirectSourceIPv6, add)
@@ -991,11 +1083,15 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 			add("networks[%d].cidr: expected an IPv4 CIDR", i)
 		}
 		validateMode(where, n.Mode, false, add)
-		target(where, n.Target, n.Mode != ModeFull)
+		c.validateTarget(conns, where, n.Target, n.Mode != ModeFull, add)
 		if n.Target == TargetBlock {
 			add("%s: a whole network cannot target block; disable it with mode: off", where)
 		}
 	}
+}
+
+// validateClients checks device identity and compatible pins before their routing.
+func (c *Config) validateClients(conns map[string]*Connection, add func(string, ...any)) {
 	macs := map[string]bool{}
 	pinnedIPs := map[netip.Addr]int{}
 	for i, cl := range c.Clients {
@@ -1019,31 +1115,11 @@ func (c *Config) validate(allowRejectedLink func(*Connection) bool) error {
 			}
 		}
 		validateMode(where, cl.Mode, true, add)
-		target(where, cl.Target, true)
+		c.validateTarget(conns, where, cl.Target, true, add)
 		if cl.Target == TargetBlock {
 			add("%s: target block is not supported for devices", where)
 		}
 	}
-
-	if (c.API.TLSCertFile == "") != (c.API.TLSKeyFile == "") {
-		if len(errs) == 0 {
-			return ErrIncompletePanelTLS
-		}
-		return fmt.Errorf("invalid configuration:\n  %s\n  %w", strings.Join(errs, "\n  "), ErrIncompletePanelTLS)
-	}
-	if len(errs) > 0 {
-		return fmt.Errorf("invalid configuration:\n  %s", strings.Join(errs, "\n  "))
-	}
-	return nil
-}
-
-func fallbackOf(c *Config, id string) string {
-	for _, cn := range c.Connections {
-		if cn.ID == id {
-			return cn.Fallback
-		}
-	}
-	return ""
 }
 
 func validateMode(where string, m Mode, allowInherit bool, add func(string, ...any)) {

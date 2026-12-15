@@ -125,7 +125,7 @@ func TestStaleConfigRevisionRejected(t *testing.T) {
 }
 
 // An applied configuration whose YAML write failed stays live, is reported as
-// unsaved, and is persisted by a later retry without another engine restart.
+// unsaved, and is persisted by a later retry without reinstalling the firewall.
 func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	holdMemoryLimit(t)
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -133,7 +133,8 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	if err := os.Mkdir(cfgPath, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	d := newMemoryDaemon(t, cfgPath, &gateRunner{})
+	runner := &watchdogRunner{missing: true}
+	d := newMemoryDaemon(t, cfgPath, runner)
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
@@ -161,11 +162,17 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 		t.Error("status must report the pending save")
 	}
 
-	// Unblock the path; the retry persists without touching the engine again.
+	applies := runner.applyCalls
+	d.subscriptionTick(t.Context())
+	if !d.Status(t.Context()).SavePending {
+		t.Error("failed retry cleared the pending save")
+	}
+
+	// Unblock the path; the next tick should only persist the live configuration.
 	if err := os.Remove(cfgPath); err != nil {
 		t.Fatal(err)
 	}
-	d.retryPersistLocked()
+	d.subscriptionTick(t.Context())
 	persisted, err := configstore.Load(cfgPath)
 	if err != nil {
 		t.Fatalf("retry did not persist a valid config: %v", err)
@@ -175,6 +182,9 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	}
 	if d.Config().Revision != applied.Revision {
 		t.Fatal("writing an already live configuration changed its revision")
+	}
+	if runner.applyCalls != applies {
+		t.Errorf("persistence retries reapplied the firewall: restores=%d, want %d", runner.applyCalls, applies)
 	}
 	if st := d.Status(t.Context()); st.SavePending {
 		t.Error("status must clear the pending save after the retry")
@@ -571,15 +581,18 @@ func TestIdenticalFetchHonorsApplyBackoff(t *testing.T) {
 		t.Fatal("fixture should fail the activation preflight")
 	}
 	st := d.subs["feed"]
-	retry := st.nextApplyRetry
-	pending := st.pending
-	if pending == nil || !time.Now().Before(retry) {
+	retry, failures := st.nextApplyRetry, st.applyFailures
+	if st.pending == nil || st.pending.revision == "" || failures != 1 || !time.Now().Before(retry) {
 		t.Fatal("transient failure must keep the staged list and set backoff")
 	}
+	pendingRevision := st.pending.revision
 	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
 		t.Fatalf("an identical re-fetch must not retry activation yet: %v", err)
 	}
-	if st.nextApplyRetry != retry || st.pending != pending || st.applyFailures != 1 {
+	if st.pending == nil || st.pending.revision != pendingRevision {
+		t.Fatal("identical re-fetch invalidated the pending confirmation")
+	}
+	if !st.nextApplyRetry.Equal(retry) || st.applyFailures != failures {
 		t.Fatal("re-fetching identical content consumed an extra apply attempt")
 	}
 }

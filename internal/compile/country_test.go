@@ -26,6 +26,7 @@ groups:
   - {name: Direct banks, target: direct, entries: ["sberbank.ru"]}
   - {name: Except Russia and Belarus, target: fi, countries: [ru, BY], except: true}
   - {name: Country block, target: block, countries: [KP]}
+  - {name: Second Russia rule, target: direct, countries: [RU]}
 networks:
   - {name: Home, cidr: 192.168.7.0/24, mode: split}
 `

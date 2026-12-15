@@ -380,6 +380,11 @@ func TestPutConfigReturnsCommittedConfigWhileSavePending(t *testing.T) {
 	d.afterApply = func(cfg *model.Config) error {
 		cfg.Revision = "boot-4:3"
 		cfg.Groups[0].Entries[0] = "canonical.example"
+		// A background commit can publish a newer snapshot before the PUT responds.
+		next := *cfg
+		next.Revision = "boot-4:4"
+		next.Groups = []model.Group{{Name: "g", Target: "direct", Entries: []string{"later.example"}}}
+		d.cfg = &next
 		return errors.Join(daemon.ErrConfigNotSaved, errors.New("read-only file system"))
 	}
 

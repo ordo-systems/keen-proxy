@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -40,6 +41,7 @@ type watchdogRunner struct {
 	applyErr        error
 	applyErrAt      int
 	applyDelay      time.Duration
+	insertErr       error
 }
 
 func (r *watchdogRunner) Run(ctx context.Context, input string, name string, args ...string) error {
@@ -84,6 +86,9 @@ func (r *watchdogRunner) Run(ctx context.Context, input string, name string, arg
 			return errors.New("synthetic check failure")
 		}
 	case "-I":
+		if r.insertErr != nil {
+			return r.insertErr
+		}
 		r.missing = r.sticky
 		r.dropNextCheck = r.dropAfterInsert
 		r.dropAfterInsert = false
@@ -313,8 +318,13 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 			next.LAN.Interface = "lan-test"
 			next.DNS.BypassSources = []string{"192.0.2.54"}
 			runner.applyErr = &exec.ExitError{Stderr: []byte("iptables-restore: line 4 failed\n")}
-			if err := d.Apply(ctx, next); !errors.Is(err, runner.applyErr) {
+			err := d.Apply(ctx, next)
+			if !errors.Is(err, runner.applyErr) {
 				t.Fatalf("failed apply returned %v", err)
+			}
+			var rollbackErr *ApplyRollbackError
+			if !errors.As(err, &rollbackErr) {
+				t.Errorf("Apply did not report the failed rollback: %v", err)
 			}
 			entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 			latest := entries[0]
@@ -357,6 +367,136 @@ func TestWatchdogRecoversAfterFailedApplyAndRollback(t *testing.T) {
 				t.Fatal("shutdown left the recovered interception rules installed")
 			}
 		})
+	}
+}
+
+func TestApplyAuditsRestoreFailureWithSuccessfulRollback(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	runner := &watchdogRunner{missing: true}
+	d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), runner)
+	t.Cleanup(d.shutdown)
+	cfg := quietConfig(t)
+	cfg.DNS.BypassSources = []string{"192.0.2.53"}
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatalf("initial apply: %v", err)
+	}
+
+	next := d.Config()
+	next.DNS.BypassSources = []string{"192.0.2.54"}
+	runner.applyErr = &exec.ExitError{Stderr: []byte("iptables-restore: line 4 failed\n")}
+	runner.applyErrAt = runner.applyCalls + 1
+	err := d.Apply(ctx, next)
+	var rollbackErr *ApplyRollbackError
+	if !errors.Is(err, runner.applyErr) || errors.As(err, &rollbackErr) {
+		t.Fatalf("Apply should report only the draft restore failure, got %v", err)
+	}
+	if runner.applyCalls != runner.applyErrAt+1 || !d.Status(ctx).Firewall ||
+		!strings.Contains(runner.restoreInput, "-s 192.0.2.53/32") || strings.Contains(runner.restoreInput, "-s 192.0.2.54/32") {
+		t.Fatalf("previous firewall not restored: applies=%d, rules:\n%s", runner.applyCalls, runner.restoreInput)
+	}
+	entries := d.Journal(journal.Audit).Find(journal.Query{Text: "Configuration apply failed"}, nil).Entries
+	if len(entries) != 1 {
+		t.Fatalf("expected one failed apply audit entry, got %+v", entries)
+	}
+	diag := entries[0].FirewallApply
+	if diag == nil || diag.Restore == nil || diag.Restore.Line != 4 || diag.RollbackRestore != nil {
+		t.Fatalf("audit should retain only the draft restore failure on line 4: %+v", diag)
+	}
+}
+
+func TestApplyFailedRollbackDetachesOnlyLiveRules(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		draftRestoreFails bool
+	}{
+		{name: "draft DNS bind failed before touching the firewall"},
+		{name: "draft restore failure already cleaned up the firewall", draftRestoreFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			holdMemoryLimit(t)
+			ctx := t.Context()
+			cfg := quietConfig(t)
+			runner := &topologyDetachRunner{watchdogRunner: &watchdogRunner{missing: true}}
+			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+			t.Cleanup(d.shutdown)
+			if err := d.Apply(ctx, cfg); err != nil {
+				t.Fatal(err)
+			}
+			draft := d.Config()
+			var draftFailure error
+			if tc.draftRestoreFails {
+				draft.DNS.BypassSources = []string{"192.0.2.53"}
+				draftFailure = errors.New("draft restore failed")
+				runner.applyErr, runner.applyErrAt = draftFailure, runner.applyCalls+1
+			} else {
+				draft.DNS.Listen = occupyApplyDNSPort(t)
+				draftFailure = syscall.EADDRINUSE
+			}
+			readTopology := d.readTopology
+			d.readTopology = func(read *model.Config) (netfilter.Topology, error) {
+				if read.DNS.Listen == cfg.DNS.Listen && len(read.DNS.BypassSources) == 0 {
+					// After confirmed cleanup, subsequent firewall commands could
+					// fail independently while the rollback topology is unavailable.
+					runner.denyDetach = tc.draftRestoreFails
+					return netfilter.Topology{}, errors.New("rollback route dump interrupted")
+				}
+				return readTopology(read)
+			}
+			err := d.Apply(ctx, draft)
+			runner.denyDetach = false
+			var rollback *ApplyRollbackError
+			if !errors.Is(err, draftFailure) || !errors.As(err, &rollback) {
+				t.Fatalf("Apply returned %v, want the draft failure with a failed rollback", err)
+			}
+			if !runner.missing || rollback.detachFailed {
+				t.Fatalf("expected the TCP jump to be absent without a spurious detach failure: absent=%t, error=%v", runner.missing, err)
+			}
+			if got := d.Config(); got.DNS.Listen != cfg.DNS.Listen || len(got.DNS.BypassSources) != 0 {
+				t.Fatalf("failed rollback retained draft DNS configuration: %+v", got.DNS)
+			}
+		})
+	}
+}
+
+// occupyApplyDNSPort reserves UDP after probing TCP to avoid the active redirect range.
+func occupyApplyDNSPort(t *testing.T) string {
+	t.Helper()
+	udp, tcp := listenDNSPair(t)
+	t.Cleanup(func() { _ = udp.Close() })
+	if err := tcp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return udp.LocalAddr().String()
+}
+
+func TestApplyAuditsRollbackRestoreAfterDraftDNSFailure(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	cfg := quietConfig(t)
+	runner := &watchdogRunner{missing: true}
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+	t.Cleanup(d.shutdown)
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	draft := d.Config()
+	draft.DNS.Listen = occupyApplyDNSPort(t)
+	runner.applyErrAt = runner.applyCalls + 1
+	runner.applyErr = &exec.ExitError{Stderr: []byte("iptables-restore: line 4 failed\n")}
+	var rollback *ApplyRollbackError
+	if err := d.Apply(ctx, draft); !errors.Is(err, syscall.EADDRINUSE) || !errors.As(err, &rollback) {
+		t.Fatalf("Apply returned %v, want the draft DNS bind failure with a failed rollback", err)
+	}
+	entries := d.Journal(journal.Audit).Find(journal.Query{Text: "Configuration apply failed"}, nil).Entries
+	if len(entries) != 1 {
+		t.Fatalf("expected one failed apply audit entry, got %+v", entries)
+	}
+	diag := entries[0].FirewallApply
+	if diag == nil || diag.Restore != nil || diag.RollbackRestore == nil ||
+		diag.RollbackRestore.Line != 4 || diag.RollbackRestore.Table != "nat" || diag.RollbackRestore.Chain != netfilter.ChainDNS {
+		t.Fatalf("audit lost rollback-only restore failure: %+v", diag)
 	}
 }
 
@@ -896,6 +1036,22 @@ func TestFirewallRecoveryRetriesWhenRulesDisappearDuringVerification(t *testing.
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 	if runner.applyCalls != 2 || len(entries) != 1 || entries[0].Action != "Interception rules restored" || logs.Len() != 0 {
 		t.Fatalf("transient rebuild reported failure: applies=%d audit=%+v logs=%s", runner.applyCalls, entries, logs.String())
+	}
+}
+
+func TestFirewallRecoveryDoesNotRetryUnrelatedInsertFailure(t *testing.T) {
+	d, runner := eventDaemon(t, time.Hour)
+	runner.insertErr = &exec.Error{Name: "iptables", Err: exec.ErrNotFound}
+	d.checkFirewallEvent(t.Context(), "netfilter_hook")
+
+	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
+	if len(entries) != 1 || entries[0].Firewall == nil {
+		t.Fatalf("missing recovery evidence: %+v", entries)
+	}
+	event := entries[0].Firewall
+	if runner.applyCalls != 1 || event.Outcome != "apply_failed" || event.Insert == nil ||
+		event.Insert.Reason != "execution_failed" || event.Insert.Target != netfilter.ChainTCP || event.After != nil {
+		t.Fatalf("unrelated jump insertion failure should be reported without reinstalling: restores=%d, event=%+v", runner.applyCalls, event)
 	}
 }
 

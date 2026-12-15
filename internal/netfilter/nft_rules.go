@@ -63,94 +63,137 @@ func nftNormalizeL4Proto(rule []nftExpr) {
 // live JSON representation. It deliberately does not parse arbitrary nft rules.
 func nftRuleJSON(rule string) ([]nftExpr, error) {
 	var out []nftExpr
-	add := func(kind string, value any) { out = append(out, nftExpr{kind: value}) }
-	key := func(kind, name string) nftExpr { return nftExpr{kind: nftExpr{"key": name}} }
-	match := func(op string, left nftExpr, right any) {
-		add("match", nftExpr{"op": op, "left": left, "right": right})
-	}
-	port := func(n string) float64 {
-		value, _ := strconv.ParseUint(n, 10, 16)
-		return float64(value)
-	}
-	words := strings.Fields(rule)
-	take := func(n int) { words = words[n:] }
-	for len(words) != 0 {
-		switch {
-		case words[0] == "iifname" && len(words) >= 2:
-			iface, err := strconv.Unquote(words[1])
-			if err != nil {
-				return nil, fmt.Errorf("invalid rendered nft interface: %w", err)
-			}
-			match("==", key("meta", "iifname"), iface)
-			take(2)
-		case len(words) >= 6 && strings.Join(words[:6], " ") == nftDNSProto:
-			match("==", key("meta", "l4proto"), nftExpr{"set": []any{"tcp", "udp"}})
-			take(6)
-		case len(words) >= 3 && words[0] == "meta" && words[1] == "l4proto":
-			match("==", key("meta", "l4proto"), words[2])
-			take(3)
-		case len(words) >= 3 && words[0] == "ip" && (words[1] == "saddr" || words[1] == "daddr"):
-			var address any = words[2]
-			if prefix, err := netip.ParsePrefix(words[2]); err == nil {
-				address = prefix.Addr().String()
-				if prefix.Bits() != 32 {
-					address = nftExpr{"prefix": nftExpr{"addr": address, "len": float64(prefix.Bits())}}
-				}
-			}
-			match("==", nftExpr{"payload": nftExpr{"protocol": "ip", "field": words[1]}}, address)
-			take(3)
-		case len(words) >= 3 && words[1] == "dport" && (words[0] == "tcp" || words[0] == "udp" || words[0] == "th"):
-			var value any = port(words[2])
-			n := 3
-			if len(words) >= 6 && words[2] == "{" && words[5] == "}" {
-				n = 6
-				value = nftExpr{"set": []any{port(strings.TrimSuffix(words[3], ",")), port(words[4])}}
-			}
-			match("==", nftExpr{"payload": nftExpr{"protocol": words[0], "field": "dport"}}, value)
-			take(n)
-		case len(words) >= 4 && words[0] == "ct" && words[1] == "original" && words[2] == "proto-dst":
-			match("==", nftExpr{"ct": nftExpr{"key": "proto-dst", "dir": "original"}}, port(words[3]))
-			take(4)
-		case len(words) >= 3 && words[0] == "ct" && words[1] == "direction":
-			match("==", key("ct", "direction"), words[2])
-			take(3)
-		case len(words) >= 3 && words[0] == "ct" && words[1] == "status":
-			match("in", key("ct", "status"), words[2])
-			take(3)
-		case len(words) >= 4 && words[0] == "fib" && words[1] == "daddr" && words[2] == "type":
-			match("==", nftExpr{"fib": nftExpr{"result": "type", "flags": []any{"daddr"}}}, words[3])
-			take(4)
-		case len(words) == 3 && words[0] == "redirect" && words[1] == "to" && strings.HasPrefix(words[2], ":"):
-			first, last, ranged := strings.Cut(words[2][1:], "-")
-			var target any = port(first)
-			if ranged {
-				target = nftExpr{"range": []any{target, port(last)}}
-			}
-			add("redirect", nftExpr{"port": target})
-			take(3)
-		case len(words) == 11 && words[0] == "tproxy" && words[1] == "to" &&
-			strings.Join(words[3:9], " ") == "meta mark set meta mark |" && words[10] == "accept":
-			addr, err := netip.ParseAddrPort(words[2])
-			if err != nil {
-				return nil, fmt.Errorf("invalid rendered nft tproxy endpoint: %w", err)
-			}
-			mark, err := strconv.ParseUint(words[9], 0, 32)
-			if err != nil {
-				return nil, fmt.Errorf("invalid rendered nft tproxy mark: %w", err)
-			}
-			add("tproxy", nftExpr{"addr": addr.Addr().String(), "port": float64(addr.Port())})
-			add("mangle", nftExpr{"key": key("meta", "mark"), "value": nftExpr{"|": []any{key("meta", "mark"), float64(mark)}}})
-			add("accept", nil)
-			take(11)
-		case len(words) == 1 && words[0] == "return":
-			add("return", nil)
-			take(1)
-		case strings.Join(words, " ") == nftReject:
-			add("reject", nftExpr{"type": "icmp", "expr": "port-unreachable"})
-			take(len(words))
-		default:
-			return nil, fmt.Errorf("%w: unsupported rendered rule clause %q", errNFTUnsupportedOutput, words[0])
+	for words := strings.Fields(rule); len(words) != 0; {
+		predicate, consumed, err := nftPredicateJSON(words)
+		if err != nil {
+			return nil, err
 		}
+		if consumed == 0 {
+			return nftActionJSON(out, words)
+		}
+		out = append(out, predicate)
+		words = words[consumed:]
 	}
 	return out, nil
+}
+
+// nftPredicateJSON consumes one match expression. Zero consumption means the
+// remaining words must form a terminal action.
+func nftPredicateJSON(words []string) (nftExpr, int, error) {
+	if len(words) >= 2 && words[0] == "iifname" {
+		iface, err := strconv.Unquote(words[1])
+		if err != nil {
+			return nil, 0, fmt.Errorf("invalid rendered nft interface: %w", err)
+		}
+		return nftMatch("==", nftKey("meta", "iifname"), iface), 2, nil
+	}
+	if len(words) >= 4 {
+		switch [3]string{words[0], words[1], words[2]} {
+		case [3]string{"ct", "original", "proto-dst"}:
+			return nftMatch("==", nftExpr{"ct": nftExpr{"key": "proto-dst", "dir": "original"}}, nftPort(words[3])), 4, nil
+		case [3]string{"fib", "daddr", "type"}:
+			return nftMatch("==", nftExpr{"fib": nftExpr{"result": "type", "flags": []any{"daddr"}}}, words[3]), 4, nil
+		}
+	}
+	if len(words) < 3 {
+		return nil, 0, nil
+	}
+	switch [2]string{words[0], words[1]} {
+	case [2]string{"meta", "l4proto"}:
+		left := nftKey("meta", "l4proto")
+		if len(words) >= 6 && strings.Join(words[:6], " ") == nftDNSProto {
+			return nftMatch("==", left, nftExpr{"set": []any{"tcp", "udp"}}), 6, nil
+		}
+		return nftMatch("==", left, words[2]), 3, nil
+	case [2]string{"ip", "saddr"}, [2]string{"ip", "daddr"}:
+		return nftMatch("==", nftPayload("ip", words[1]), nftAddressJSON(words[2])), 3, nil
+	case [2]string{"tcp", "dport"}, [2]string{"udp", "dport"}, [2]string{"th", "dport"}:
+		left := nftPayload(words[0], "dport")
+		if len(words) >= 6 && words[2] == "{" && words[5] == "}" {
+			ports := []any{nftPort(strings.TrimSuffix(words[3], ",")), nftPort(words[4])}
+			return nftMatch("==", left, nftExpr{"set": ports}), 6, nil
+		}
+		return nftMatch("==", left, nftPort(words[2])), 3, nil
+	case [2]string{"ct", "direction"}:
+		return nftMatch("==", nftKey("ct", "direction"), words[2]), 3, nil
+	case [2]string{"ct", "status"}:
+		return nftMatch("in", nftKey("ct", "status"), words[2]), 3, nil
+	default:
+		return nil, 0, nil
+	}
+}
+
+// nftActionJSON requires an action to consume the entire remainder of the rule.
+func nftActionJSON(out []nftExpr, words []string) ([]nftExpr, error) {
+	switch words[0] {
+	case "redirect":
+		if len(words) == 3 && words[1] == "to" && strings.HasPrefix(words[2], ":") {
+			first, last, ranged := strings.Cut(words[2][1:], "-")
+			var target any = nftPort(first)
+			if ranged {
+				target = nftExpr{"range": []any{target, nftPort(last)}}
+			}
+			return append(out, nftExpr{"redirect": nftExpr{"port": target}}), nil
+		}
+	case "tproxy":
+		if len(words) == 11 && words[1] == "to" &&
+			strings.Join(words[3:9], " ") == "meta mark set meta mark |" && words[10] == "accept" {
+			return nftTProxyJSON(out, words[2], words[9])
+		}
+	case "return":
+		if len(words) == 1 {
+			return append(out, nftExpr{"return": nil}), nil
+		}
+	case "reject":
+		if strings.Join(words, " ") == nftReject {
+			return append(out, nftExpr{"reject": nftExpr{"type": "icmp", "expr": "port-unreachable"}}), nil
+		}
+	}
+	return nil, fmt.Errorf("%w: unsupported rendered rule clause %q", errNFTUnsupportedOutput, words[0])
+}
+
+// TPROXY is always followed by the mark update and accept in the same rule.
+func nftTProxyJSON(out []nftExpr, endpoint, markText string) ([]nftExpr, error) {
+	addr, err := netip.ParseAddrPort(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("invalid rendered nft tproxy endpoint: %w", err)
+	}
+	mark, err := strconv.ParseUint(markText, 0, 32)
+	if err != nil {
+		return nil, fmt.Errorf("invalid rendered nft tproxy mark: %w", err)
+	}
+	return append(out,
+		nftExpr{"tproxy": nftExpr{"addr": addr.Addr().String(), "port": float64(addr.Port())}},
+		nftExpr{"mangle": nftExpr{"key": nftKey("meta", "mark"), "value": nftExpr{"|": []any{nftKey("meta", "mark"), float64(mark)}}}},
+		nftExpr{"accept": nil},
+	), nil
+}
+
+func nftAddressJSON(text string) any {
+	prefix, err := netip.ParsePrefix(text)
+	if err != nil {
+		return text
+	}
+	addr := prefix.Addr().String()
+	if prefix.Bits() == 32 {
+		return addr
+	}
+	return nftExpr{"prefix": nftExpr{"addr": addr, "len": float64(prefix.Bits())}}
+}
+
+func nftPort(text string) float64 {
+	value, _ := strconv.ParseUint(text, 10, 16)
+	return float64(value)
+}
+
+func nftKey(kind, name string) nftExpr {
+	return nftExpr{kind: nftExpr{"key": name}}
+}
+
+func nftPayload(protocol, field string) nftExpr {
+	return nftExpr{"payload": nftExpr{"protocol": protocol, "field": field}}
+}
+
+func nftMatch(op string, left nftExpr, right any) nftExpr {
+	return nftExpr{"match": nftExpr{"op": op, "left": left, "right": right}}
 }

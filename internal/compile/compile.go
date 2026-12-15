@@ -349,168 +349,194 @@ func policies(in Input, plan *netfilter.Plan, splitClasses map[string]string) (c
 		p, _ := netip.ParsePrefix(n.CIDR)
 		networks = append(networks, policy{source: p.Masked(), mode: n.Mode, target: n.Target, directSource: n.DirectSource()})
 	}
-	multiLAN := len(c.LAN.AdditionalInterfaces) != 0
-	allowedIngress := make(map[string]bool, len(plan.Interfaces))
-	for _, name := range plan.Interfaces {
-		allowedIngress[name] = true
-	}
-	var owners map[netip.Addr]string
-	singleLANAliases := !multiLAN && len(in.Neighbors.Aliases) != 0
-	if len(c.Clients) != 0 || len(in.NDMSMembers) != 0 {
-		if multiLAN {
-			owners = devices.IPv4Owners(in.Neighbors)
-		} else if singleLANAliases {
-			owners = devices.IPv4OwnersWithAliases(in.Neighbors)
-		}
-	}
-	// Off addresses are excluded only after every active source is known: the
-	// first matching network may be Off while another subnet or client still
-	// intercepts the same address.
-	var excluded []excludedPolicy
-	var aliasExclusions []devices.ARPBinding
-	var activePinned map[netip.Addr]bool
-	var scopedClients scopeClientSources
+	sources := newPolicySources(in, plan)
 	for cl, class := range routingClients(in, splitClasses) {
-		var ip netip.Addr
-		var bindings []devices.ARPBinding
-		if cl.IP != "" {
-			var err error
-			ip, err = netip.ParseAddr(cl.IP)
-			if err != nil {
-				continue
-			}
-		} else {
-			mac, err := net.ParseMAC(cl.MAC)
-			if err != nil {
-				continue
-			}
-			key := mac.String()
-			binding, ok := in.Neighbors.Unique[key]
-			if multiLAN {
-				bindings = in.Neighbors.Multiple[key]
-				if len(bindings) == 0 && ok {
-					bindings = []devices.ARPBinding{binding}
-				}
-				if cl.Mode == model.ModeOff {
-					// Another ingress can host a different client at the same IPv4.
-					// Do not add these addresses to the global Off class.
-					for _, b := range bindings {
-						if allowedIngress[b.Interface] {
-							plan.ExcludedIngress = append(plan.ExcludedIngress, netfilter.IngressSource(b))
-							if plan.OpenWrtScope != nil && b.Interface == plan.OpenWrtScope.Ingress {
-								scopedClients.add(b.IP, model.ModeOff)
-							}
-						}
-					}
-					continue
-				}
-			} else if cl.Mode == model.ModeOff {
-				// The last row keeps its legacy policy. Additional addresses
-				// are bypass candidates only when no other MAC claims them.
-				for _, b := range in.Neighbors.Aliases[key] {
-					if allowedIngress[b.Interface] && owners[b.IP] == key {
-						aliasExclusions = append(aliasExclusions, b)
-					}
-				}
-			}
-			// The engine keys positive client policies by source IP. Do not
-			// install one when different MACs are known at that address.
-			if !ok || (multiLAN && owners[binding.IP] != key) {
-				continue
-			}
-			ip = binding.IP
+		source, ok := sources.resolveAddress(cl)
+		if !ok {
+			continue
 		}
+		i := slices.IndexFunc(networks, func(p policy) bool { return p.source.Contains(source.ip) })
 		var network *model.Network
-		var networkIndex int
-		for i := range networks {
-			if networks[i].source.Contains(ip) {
-				network = &c.Networks[i]
-				networkIndex = i + 1
-				break
-			}
+		if i >= 0 {
+			network = &c.Networks[i]
 		}
 		pol, ok := resolveClientPolicy(cl, class, network)
 		if !ok {
 			continue
 		}
-		pol.source = netip.PrefixFrom(ip, ip.BitLen())
-		mode := pol.mode
-		if (mode == model.ModeSplit || mode == model.ModeFull) && pol.directSource == (model.DirectSource{}) &&
+		pol.source = netip.PrefixFrom(source.ip, source.ip.BitLen())
+		if interceptsSource(pol.mode) && pol.directSource == (model.DirectSource{}) &&
 			(cl.DirectSourceIPv4 == "system" || cl.DirectSourceIPv6 == "system") {
-			pol.systemOverrideNetwork = networkIndex
+			pol.systemOverrideNetwork = i + 1
 		}
-		if scope := plan.OpenWrtScope; scope != nil &&
-			(cl.IP != "" || !multiLAN || slices.ContainsFunc(bindings, func(b devices.ARPBinding) bool {
-				return b.Interface == scope.Ingress && b.IP == ip
-			})) {
-			scopedClients.add(ip, mode)
+		sources.addClient(pol, source)
+	}
+	return sources.finish(networks), networks
+}
+
+func interceptsSource(mode model.Mode) bool {
+	return mode == model.ModeSplit || mode == model.ModeFull
+}
+
+// clientPolicySource distinguishes static addresses from learned addresses.
+// Only multi-LAN learned sources carry ingress bindings.
+type clientPolicySource struct {
+	ip       netip.Addr
+	bindings []devices.ARPBinding
+	pinned   bool
+}
+
+// policySources collects client policies and firewall sources. Off candidates
+// are finalized only after all participating sources and pins are known.
+type policySources struct {
+	plan           *netfilter.Plan
+	neighbors      devices.Neighbors
+	multiLAN       bool
+	allowedIngress map[string]bool
+	owners         map[netip.Addr]string
+
+	clients         []policy
+	off             []excludedPolicy
+	aliasExclusions []devices.ARPBinding
+	activePinned    map[netip.Addr]bool
+	scoped          scopeClientSources
+}
+
+func newPolicySources(in Input, plan *netfilter.Plan) policySources {
+	s := policySources{
+		plan: plan, neighbors: in.Neighbors,
+		multiLAN:       len(in.Config.LAN.AdditionalInterfaces) != 0,
+		allowedIngress: make(map[string]bool, len(plan.Interfaces)),
+	}
+	for _, name := range plan.Interfaces {
+		s.allowedIngress[name] = true
+	}
+	if len(in.Config.Clients) != 0 || len(in.NDMSMembers) != 0 {
+		switch {
+		case s.multiLAN:
+			s.owners = devices.IPv4Owners(s.neighbors)
+		case len(s.neighbors.Aliases) != 0:
+			s.owners = devices.IPv4OwnersWithAliases(s.neighbors)
 		}
-		if mode == model.ModeOff {
-			excluded = append(excluded, excludedPolicy{pol, cl.IP != ""})
-			continue
-		}
-		clients = append(clients, pol)
-		if mode != model.ModeSplit && mode != model.ModeFull {
-			continue
-		}
-		if singleLANAliases && cl.IP != "" {
-			if activePinned == nil {
-				activePinned = make(map[netip.Addr]bool)
-			}
-			activePinned[ip] = true
-		}
-		if len(bindings) == 0 {
-			plan.Sources = append(plan.Sources, pol.source)
-		} else {
-			// Positive client matches may originate only on observed ingress.
-			// An independently matching subnet rule still uses the shared
-			// engine, which cannot disambiguate reused IPv4 addresses.
-			for _, b := range bindings {
-				if allowedIngress[b.Interface] {
-					plan.SourcesIngress = append(plan.SourcesIngress, netfilter.IngressSource(b))
+	}
+	return s
+}
+
+// resolveAddress handles learned Off as an ingress exception before resolving
+// any address-wide policy; another ingress can host a different MAC at that IP.
+func (s *policySources) resolveAddress(cl model.Client) (clientPolicySource, bool) {
+	if cl.IP != "" {
+		ip, err := netip.ParseAddr(cl.IP)
+		return clientPolicySource{ip: ip, pinned: true}, err == nil
+	}
+	mac, err := net.ParseMAC(cl.MAC)
+	if err != nil {
+		return clientPolicySource{}, false
+	}
+	key := mac.String()
+	binding, ok := s.neighbors.Unique[key]
+	if !s.multiLAN {
+		// In single LAN the last row keeps its legacy address-wide policy.
+		// Additional addresses are bypass candidates only for explicit Off.
+		if cl.Mode == model.ModeOff {
+			for _, b := range s.neighbors.Aliases[key] {
+				if s.allowedIngress[b.Interface] && s.owners[b.IP] == key {
+					s.aliasExclusions = append(s.aliasExclusions, b)
 				}
 			}
 		}
+		return clientPolicySource{ip: binding.IP}, ok
 	}
+	bindings := s.neighbors.Multiple[key]
+	if len(bindings) == 0 && ok {
+		bindings = []devices.ARPBinding{binding}
+	}
+	if cl.Mode == model.ModeOff {
+		for _, b := range bindings {
+			s.excludeIngress(b)
+		}
+		return clientPolicySource{}, false
+	}
+	// The engine cannot disambiguate policies for different MACs at one IP.
+	return clientPolicySource{ip: binding.IP, bindings: bindings}, ok && s.owners[binding.IP] == key
+}
+
+func (s *policySources) excludeIngress(b devices.ARPBinding) {
+	if !s.allowedIngress[b.Interface] {
+		return
+	}
+	s.plan.ExcludedIngress = append(s.plan.ExcludedIngress, netfilter.IngressSource(b))
+	if scope := s.plan.OpenWrtScope; scope != nil && b.Interface == scope.Ingress {
+		s.scoped.add(b.IP, model.ModeOff)
+	}
+}
+
+func (s *policySources) addClient(p policy, source clientPolicySource) {
+	if scope := s.plan.OpenWrtScope; scope != nil &&
+		(len(source.bindings) == 0 || slices.Contains(source.bindings, devices.ARPBinding{IP: source.ip, Interface: scope.Ingress})) {
+		s.scoped.add(source.ip, p.mode)
+	}
+	if p.mode == model.ModeOff {
+		s.off = append(s.off, excludedPolicy{p, source.pinned})
+		return
+	}
+	s.clients = append(s.clients, p)
+	if !interceptsSource(p.mode) {
+		return
+	}
+	if source.pinned && !s.multiLAN && len(s.neighbors.Aliases) != 0 {
+		if s.activePinned == nil {
+			s.activePinned = make(map[netip.Addr]bool)
+		}
+		s.activePinned[source.ip] = true
+	}
+	if len(source.bindings) == 0 {
+		s.plan.Sources = append(s.plan.Sources, p.source)
+		return
+	}
+	// Multi-LAN learned positives intercept only on their observed ingress.
+	for _, b := range source.bindings {
+		if s.allowedIngress[b.Interface] {
+			s.plan.SourcesIngress = append(s.plan.SourcesIngress, netfilter.IngressSource(b))
+		}
+	}
+}
+
+func (s *policySources) finish(networks []policy) []policy {
+	plan := s.plan
 	for _, p := range networks {
-		if p.mode == model.ModeSplit || p.mode == model.ModeFull {
+		if interceptsSource(p.mode) {
 			plan.Sources = append(plan.Sources, p.source)
 		}
 	}
-	// The kernel matches the union of participating sources. An Off client must
-	// be excluded from every active source, not just the first matching network
-	// or the network selected for its address. A pinned Off address is global,
-	// so a learned host active at the same address is excluded even when no
-	// participating subnet covers it.
-	for _, off := range excluded {
+	// The kernel matches the union of participating sources. Pinned Off
+	// also excludes a learned host even when no active subnet covers it.
+	for _, off := range s.off {
 		addr := off.source.Addr()
-		if slices.ContainsFunc(plan.Sources, func(source netip.Prefix) bool { return source.Contains(addr) }) ||
+		if s.hasGlobalSource(addr) ||
 			(off.pinned && slices.ContainsFunc(plan.SourcesIngress, func(source netfilter.IngressSource) bool { return source.IP == addr })) {
 			plan.Excluded = append(plan.Excluded, addr)
-			clients = append(clients, off.policy)
+			s.clients = append(s.clients, off.policy)
 		}
 	}
-	for _, alias := range aliasExclusions {
-		// Respect pinned positives regardless of their position in the
-		// effective client list, and keep aliases out of the global Off class.
-		if activePinned[alias.IP] {
-			continue
-		}
-		plan.ExcludedIngress = append(plan.ExcludedIngress, netfilter.IngressSource(alias))
-		if plan.OpenWrtScope != nil && alias.Interface == plan.OpenWrtScope.Ingress {
-			scopedClients.add(alias.IP, model.ModeOff)
+	for _, alias := range s.aliasExclusions {
+		if !s.activePinned[alias.IP] {
+			s.excludeIngress(alias)
 		}
 	}
 	// Learned positives are suppressed on duplicate addresses, so only global
 	// sources can overlap a learned Off client.
 	plan.ExcludedIngress = slices.DeleteFunc(plan.ExcludedIngress, func(source netfilter.IngressSource) bool {
-		return !allowedIngress[source.Interface] ||
-			!slices.ContainsFunc(plan.Sources, func(p netip.Prefix) bool { return p.Contains(source.IP) })
+		return !s.allowedIngress[source.Interface] || !s.hasGlobalSource(source.IP)
 	})
 	if plan.OpenWrtScope != nil {
-		plan.OpenWrtScope.ExcludedSources = scopedClients.exclusions(networks)
+		plan.OpenWrtScope.ExcludedSources = s.scoped.exclusions(networks)
 	}
-	return clients, networks
+	return s.clients
+}
+
+func (s *policySources) hasGlobalSource(ip netip.Addr) bool {
+	return slices.ContainsFunc(s.plan.Sources, func(p netip.Prefix) bool { return p.Contains(ip) })
 }
 
 // resolveClientPolicy keeps source family inheritance independent of routing

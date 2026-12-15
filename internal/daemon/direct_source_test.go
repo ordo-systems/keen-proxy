@@ -172,6 +172,7 @@ func TestDirectSourceApplyRejectsConflictingPinnedClients(t *testing.T) {
 			}
 			cfg := quietConfig(t)
 			cfg.Networks = []model.Network{
+				{Name: "Unrelated", CIDR: "203.0.113.0/24", Mode: model.ModeSplit},
 				{Name: "First match", CIDR: "198.51.100.0/24", Mode: model.ModeSplit, DirectSourceIPv6: source},
 				{Name: "Later match", CIDR: "198.51.100.0/25", Mode: model.ModeSplit},
 			}

@@ -71,10 +71,15 @@ export function lanConfirmationCandidate(lan: LAN, name: string, device?: Router
 
 // Report whether the unchanged primary might rely on the kernel's legacy
 // single-LAN exception. Absence of current evidence is not a clean bill of health.
-export function legacyPrimaryRisk(applied: LAN | undefined, draft: LAN, device?: RouterInterface): 'reported' | 'unknown' | undefined {
+export function legacyPrimaryRisk(applied: LAN | undefined, draft: LAN, device?: RouterInterface): 'reported' | 'notConfirmable' | 'unknown' | undefined {
   if (!applied || applied.strict_ingress || hasAdditionalInterfaceRoles(applied) ||
       Object.keys(applied.confirmed_lans ?? {}).length || primaryIngress(draft) !== primaryIngress(applied)) return
-  return primaryConfirmationRisk(draft, 'active', device)
+  const risk = primaryConfirmationRisk(draft, 'active', device)
+  if (risk) return risk
+  // Installed compatibility can cover routes that cannot be confirmed.
+  // Discovery warnings do not say how the installed rules were admitted.
+  if (device?.legacy_ingress_exception === true && device.ingress === 'active' &&
+      !lanConfirmationCandidate(draft, primaryIngress(draft), device)) return 'notConfirmable'
 }
 
 // Removing the last additional role cannot switch off strict ingress or

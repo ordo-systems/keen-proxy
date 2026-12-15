@@ -495,12 +495,52 @@ resource_http() {
 }
 # These scenarios intentionally build each draft from the same baseline.
 # Authorize its replacement against the currently applied revision.
-apply_snapshot() {
+apply_snapshot() (
 	revision=$(api_get config | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])') || return 1
 	draft=$(python3 -c 'import json,sys; c=json.load(sys.stdin); c["revision"]=sys.argv[1]; print(json.dumps(c))' "$revision") || return 1
-	printf '%s\n' "$draft" | curl -fsS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-		--data-binary @- http://127.0.0.1:8086/api/config >/dev/null
-}
+	if response=$(printf '%s\n' "$draft" | curl --fail-with-body -sS -m 15 -X PUT \
+		-H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+		--data-binary @- --write-out '\n%{http_code}' http://127.0.0.1:8086/api/config); then
+		return 0
+	else
+		rc=$?
+	fi
+	if [ "$rc" = 22 ]; then
+		# Authenticated Apply errors can include raw local file or profile data.
+		# Print only a fixed diagnosis, never the request or free-form API text.
+		printf '%s\n' "$response" | python3 -c '
+import json, re, sys
+body, _, status = sys.stdin.read().rstrip("\n").rpartition("\n")
+status = status if re.fullmatch(r"[45][0-9]{2}", status) else "unknown"
+try:
+    error = json.loads(body).get("error", "")
+except (AttributeError, ValueError):
+    error = ""
+detail = error.casefold() if isinstance(error, str) else ""
+hints = (
+    "engine restart deferred: live traffic appeared",
+    "native SRS file is missing or damaged",
+    "native SRS activation requires completed startup recovery",
+    "configuration could not be applied; rollback failed",
+    "prepare runtime topology snapshot",
+    "preflight TPROXY policy routing",
+    "native nftables preflight",
+    "iptables migration preflight",
+    "configuration revision is stale",
+    "address already in use",
+    "address not available",
+    "context deadline exceeded",
+    "iptables-restore",
+    "lan.confirmed_lans",
+    "invalid configuration",
+)
+reason = next((hint for hint in hints if hint.casefold() in detail),
+              "unrecognized API reason (response omitted)")
+print(f"Apply failed (HTTP {status}): {reason}")
+' >&2 || :
+	fi
+	return "$rc"
+)
 python3 - "$ACTIVATION_TMP/baseline.json" "$ACTIVATION_TMP/resources.json" "$ACTIVATION_TMP" <<'PY'
 import json, pathlib, sys
 config = json.load(open(sys.argv[1]))

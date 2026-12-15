@@ -37,8 +37,8 @@ const loading = computed(() => !props.failed && props.interfaces === undefined)
 const review = ref<{ name: string; candidate: string }>()
 const riskAccepted = ref(false)
 const reviewCurrent = computed(() => !!review.value && candidateFor(review.value.name) === review.value.candidate)
-const legacyPrimaryNeedsReview = computed(() => !hasAdditionalInterfaceRoles(props.draft) &&
-  legacyPrimaryRisk(props.applied, props.draft, inventory.value.get(primary.value)) === 'reported')
+const legacyPrimaryRiskBeforeChange = computed(() => !hasAdditionalInterfaceRoles(props.draft)
+  ? legacyPrimaryRisk(props.applied, props.draft, inventory.value.get(primary.value)) : undefined)
 const typedName = computed(() => enteredName.value.trim())
 const formProblem = computed(() => {
   const name = typedName.value
@@ -238,8 +238,12 @@ function stageName() {
                   {{ t(`interfaceRoles.role.${role}`) }}
                 </option>
               </select>
-              <div v-if="candidateFor(name) || confirmationNote(name)" class="confirmation-row">
-                <small v-if="name === primary && legacyPrimaryNeedsReview" class="interface-warning">
+              <div v-if="candidateFor(name) || confirmationNote(name) || (name === primary && legacyPrimaryRiskBeforeChange === 'notConfirmable')"
+                class="confirmation-row">
+                <small v-if="name === primary && legacyPrimaryRiskBeforeChange === 'notConfirmable'" class="interface-warning">
+                  {{ t('interfaceRoles.confirmation.primarySkipNotConfirmable', { name }) }}
+                </small>
+                <small v-if="name === primary && legacyPrimaryRiskBeforeChange === 'reported'" class="interface-warning">
                   {{ t('interfaceRoles.confirmation.primarySkip', { name }) }}
                 </small>
                 <small v-if="confirmationNote(name)" :class="confirmationNote(name) === 'stale' ? 'interface-warning' : 'muted'">

@@ -17,7 +17,8 @@ const fakeIPReview = computed(() => fakeIPDraftReview(store.applied.value, store
 const legacyIngress = store.legacyIngressWarning
 const ingressWarningKey = computed(() => legacyIngress.value?.transition === 'remove'
   ? legacyIngress.value.risk === 'reported' ? 'primaryStillSkipped' : 'primaryMayStaySkipped'
-  : legacyIngress.value?.risk === 'reported' ? 'primarySkip' : 'primaryMaySkip')
+  : legacyIngress.value?.risk === 'notConfirmable' ? 'primarySkipNotConfirmable'
+    : legacyIngress.value?.risk === 'reported' ? 'primarySkip' : 'primaryMaySkip')
 const fakeIPPreviewLimit = 3
 const udpError = store.dnsUDPError
 const warnUDPOptIn = computed(() => !props.dnsWarningVisible && !!store.state.config?.dns.udp_fallback &&
@@ -79,7 +80,12 @@ function cancelToken() {
     </RouterLink>
     <NAlert v-if="legacyIngress" class="draft-ingress" type="warning" role="status">
       {{ t(`interfaceRoles.confirmation.${ingressWarningKey}`, { name: legacyIngress.name }) }}
-      <RouterLink :to="{ name: 'settings', query: { section: 'network' }, hash: '#expert-interface-settings' }">{{ t('interfaceRoles.confirmation.reviewNetwork') }}</RouterLink>
+      <RouterLink v-if="legacyIngress.risk === 'notConfirmable'" :to="{ name: 'settings', query: { section: 'network' } }">
+        {{ t('interfaceRoles.confirmation.networkSettings') }}
+      </RouterLink>
+      <RouterLink v-else :to="{ name: 'settings', query: { section: 'network' }, hash: '#expert-interface-settings' }">
+        {{ t('interfaceRoles.confirmation.reviewNetwork') }}
+      </RouterLink>
     </NAlert>
     <div class="draft-buttons">
       <NButton type="primary" :loading="store.state.applying" :disabled="applyBlocked"

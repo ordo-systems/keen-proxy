@@ -176,6 +176,60 @@ issue_264_fresh_single() {
 	issue_264_single_config legacy '{}'
 }
 
+issue_264_br0_exception() {
+	api_get interfaces | python3 -c '
+import json, re, sys
+br0 = next(row for row in json.load(sys.stdin) if row["name"] == "br0")
+state, candidate = sys.argv[1:]
+assert br0["ingress"] == state, br0
+assert br0.get("legacy_ingress_exception", False) is (state == "active"), br0
+assert not br0.get("lan_confirmation_unavailable"), br0
+if candidate == "none":
+    assert not br0.get("lan_confirmation_candidate"), br0
+else:
+    assert re.fullmatch(r"[0-9a-f]{64}", br0.get("lan_confirmation_candidate", "")), br0
+' "$@" || fail "#264 unexpected br0 compatibility or confirmation state"
+}
+
+# Add each extra route only while the daemon is stopped. Start from the same
+# legacy file each time; the only live transition is the normal strict Apply.
+issue_264_extra_default() ( # variant, fresh source port base
+	variant=$1 port=$2
+	family=-4 candidate=none
+	case "$variant" in
+		unreachable)
+			candidate=offered
+			set -- unreachable default table 4096 metric 4278198272
+			;;
+		IPv6)
+			family=-6
+			set -- default dev br0 table 4096 metric 1000
+			;;
+		'second IPv4')
+			# Table 4097 belongs to the unrelated live policy-only WAN.
+			set -- default dev br0 table 4098 scope link metric 1000
+			;;
+		*) fail "#264 unknown route variant: $variant" ;;
+	esac
+	ip "$family" route add "$@"
+	ip -4 route get 192.0.2.62 mark 0xffffaaa | grep -Fq 'dev br0 table 4096' ||
+		fail "#264 original marked route missing with $variant default"
+	issue_264_fresh_single
+	probe_lan client 192.168.77.10 0.0.0.0 198.51.100.1 "$port"
+	issue_264_br0_exception active "$candidate"
+
+	issue_264_draft '{}' br2 | multi_lan_apply "#264 add br2 with $variant default"
+	issue_264_config strict '{}' br2
+	probe_lan client   192.168.77.10 198.51.100.2 192.168.77.10 "$((port + 10))"
+	probe_lan client79 192.168.79.10 0.0.0.0      198.51.100.1  "$((port + 20))"
+	issue_264_br0_exception skipped "$candidate"
+
+	kill -TERM "$KPID"
+	wait "$KPID"
+	ip "$family" route del "$@"
+	issue_264_ok "legacy $variant default: br0 intercepts DNS/TCP/UDP; strict skips br0"
+)
+
 # Reproduce #264 with a real main default on eth3 and its secondary marked
 # default on the numbered br0, before starting from the untouched legacy file.
 kill -TERM "$KPID"
@@ -313,10 +367,15 @@ python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.bind("/var/run/n
 	wait "$KPID"
 )
 
+issue_264_extra_default unreachable 22820
+issue_264_extra_default IPv6 22850
+issue_264_extra_default 'second IPv4' 22880
+
 issue_264_start
 issue_264_config legacy '{}'
 probe_lan client 192.168.77.10 0.0.0.0 198.51.100.1 22570
 issue_264_interfaces 'legacy br0 only' 'br0:active:installed' 'br2:unselected:not configured' 'eth3:unselected:not configured'
+issue_264_br0_exception active offered
 issue_264_ok 'br0 only: desired br0 DNS/TCP/UDP interception observed'
 probe_lan client79 192.168.79.10 198.51.100.2 192.168.79.10 22670
 issue_264_ok 'br2 before Apply: native DNS/TCP/UDP forwarding observed'

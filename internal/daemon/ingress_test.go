@@ -220,6 +220,41 @@ func TestSingleIngressEligibilityChangesDNSAndDiscovery(t *testing.T) {
 	check(true)
 }
 
+func TestAppliedIngressRefreshesLegacyExceptionWithoutReinstall(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "br0"
+	runner := &watchdogRunner{}
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+	t.Cleanup(d.shutdown)
+	selection := netfilter.IngressSelection{Interfaces: []string{"br0"}, LegacyInterface: "br0"}
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{Ingress: selection}, nil
+	}
+	check := func(want string) {
+		t.Helper()
+		_, applied, known, _ := d.AppliedIngress()
+		if !known || !slices.Equal(applied.Interfaces, []string{"br0"}) || applied.LegacyInterface != want {
+			t.Errorf("applied ingress = %+v (known=%t), want br0 with legacy interface %q", applied, known, want)
+		}
+	}
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	check("br0")
+	applies := runner.applyCalls
+	selection.LegacyInterface = ""
+	d.watch(ctx)
+	check("")
+	selection.LegacyInterface = "br0"
+	d.checkFirewallEvent(ctx, "netfilter_hook")
+	check("br0")
+	if runner.applyCalls != applies {
+		t.Fatal("metadata-only eligibility changes reinstalled the same rules")
+	}
+}
+
 func TestIneligibleIngressReasonIsLoggedOnce(t *testing.T) {
 	holdMemoryLimit(t)
 	ctx := t.Context()

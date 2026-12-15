@@ -22,7 +22,7 @@ func confirmableDefaultRoutes(links []netlink.Link, routes []netlink.Route, dire
 	count := make(map[int]int)
 	tables := make(map[int]int)
 	for _, route := range routes {
-		if !isDefaultRoute(route) {
+		if !isDefaultRoute(route) || terminalDefault(route) {
 			continue
 		}
 		if isIPv4Default(route) {
@@ -43,8 +43,8 @@ func confirmableDefaultRoutes(links []netlink.Link, routes []netlink.Route, dire
 	for _, link := range links {
 		a := link.Attrs()
 		if route, ok := candidates[a.Index]; ok {
-			if count[a.Index] != 1 || tables[route.Table] != 1 || link.Type() != "bridge" ||
-				a.MasterIndex != 0 || a.ParentIndex != 0 || manual[a.Index] != "" || firmware[a.Index] != "" {
+			if count[a.Index] != 1 || tables[route.Table] != 1 || !standaloneBridge(link) ||
+				manual[a.Index] != "" || firmware[a.Index] != "" {
 				delete(candidates, a.Index)
 			}
 		}
@@ -56,13 +56,70 @@ func confirmableDefaultRoutes(links []netlink.Link, routes []netlink.Route, dire
 }
 
 func confirmableDefault(route netlink.Route) bool {
+	return isIPv4Default(route) && route.Scope == netlink.SCOPE_LINK && directCustomDefault(route)
+}
+
+func directCustomDefault(route netlink.Route) bool {
 	// Linux's reserved tables include the ordinary and fallback defaults.
-	// Only a custom table's direct, nonselective IPv4 FIB entry is eligible.
-	return route.Type == unix.RTN_UNICAST && isIPv4Default(route) && route.Scope == netlink.SCOPE_LINK &&
+	return route.Type == unix.RTN_UNICAST && route.LinkIndex > 0 &&
 		route.Table > unix.RT_TABLE_UNSPEC && (route.Table < unix.RT_TABLE_COMPAT || route.Table > unix.RT_TABLE_LOCAL) &&
 		route.ILinkIndex == 0 && route.Tos == 0 && route.Flags == 0 &&
 		len(route.Gw) == 0 && len(route.MultiPath) == 0 &&
 		route.Via == nil && route.Encap == nil && route.NewDst == nil && route.MPLSDst == nil
+}
+
+// These routes terminate a lookup without a forwarding path. Other route
+// types are not evidence that a table's default is exclusively on-link.
+func terminalDefault(route netlink.Route) bool {
+	switch route.Type {
+	case unix.RTN_UNREACHABLE, unix.RTN_BLACKHOLE, unix.RTN_PROHIBIT:
+		return true
+	default:
+		return false
+	}
+}
+
+func standaloneBridge(link netlink.Link) bool {
+	return link.Type() == "bridge" && link.Attrs().MasterIndex == 0 && link.Attrs().ParentIndex == 0
+}
+
+// legacyOnLinkDefaults permits extra direct custom defaults on the same
+// bridge only alongside its original IPv4 on-link shape. No other default
+// may compete in a selected family's table or reach the bridge's ports.
+func legacyOnLinkDefaults(links []netlink.Link, routes []netlink.Route, bridge int, direct map[int]string) bool {
+	for _, link := range links {
+		a := link.Attrs()
+		if a.MasterIndex == bridge && direct[a.Index] != "" {
+			return false
+		}
+	}
+	type table struct {
+		id   int
+		ipv4 bool
+	}
+	count := make(map[table]int)
+	var onLink []table
+	hasIPv4 := false
+	for _, route := range routes {
+		if !isDefaultRoute(route) || terminalDefault(route) {
+			continue
+		}
+		key := table{route.Table, isIPv4Default(route)}
+		count[key]++
+		if route.LinkIndex != bridge && route.ILinkIndex != bridge &&
+			!slices.ContainsFunc(route.MultiPath, func(hop *netlink.NexthopInfo) bool {
+				return hop != nil && hop.LinkIndex == bridge
+			}) {
+			continue
+		}
+		if route.LinkIndex != bridge || !directCustomDefault(route) ||
+			(route.Scope != netlink.SCOPE_LINK && (key.ipv4 || route.Scope != netlink.SCOPE_UNIVERSE)) {
+			return false
+		}
+		onLink = append(onLink, key)
+		hasIPv4 = hasIPv4 || key.ipv4
+	}
+	return hasIPv4 && !slices.ContainsFunc(onLink, func(key table) bool { return count[key] != 1 })
 }
 
 // LAN fingerprints deliberately omit transient flags and address lifetimes.
@@ -101,26 +158,9 @@ func lanConfirmationCandidates(links []netlink.Link, addrs map[int][]netlink.Add
 // of ports. A token never follows an interface merely because its name did.
 func lanConfirmationFingerprint(links []netlink.Link, bridge netlink.Link, route netlink.Route,
 	addrs map[int][]netlink.Addr, addrErr map[int]error) string {
-	identity, numbered := confirmationLinkIdentity(bridge, addrs, addrErr)
-	if identity.Index == 0 || !numbered {
+	identity, members, ok := knownBridgeIdentity(links, bridge, addrs, addrErr)
+	if !ok {
 		return ""
-	}
-	members := make([]lanLinkIdentity, 0)
-	memberIndexes := make(map[int]bool)
-	for _, link := range links {
-		if link.Attrs().MasterIndex == identity.Index {
-			member, _ := confirmationLinkIdentity(link, addrs, addrErr)
-			if member.Index == 0 || member.Index == identity.Index || memberIndexes[member.Index] {
-				return ""
-			}
-			memberIndexes[member.Index] = true
-			members = append(members, member)
-		}
-	}
-	for _, link := range links {
-		if memberIndexes[link.Attrs().MasterIndex] {
-			return ""
-		}
 	}
 	slices.SortFunc(members, func(a, b lanLinkIdentity) int { return a.Index - b.Index })
 	payload, err := json.Marshal(struct {
@@ -135,6 +175,34 @@ func lanConfirmationFingerprint(links []netlink.Link, bridge netlink.Link, route
 	}
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
+}
+
+// knownBridgeIdentity shares the bridge/address safety prerequisites without
+// coupling the legacy route decision to an expert confirmation token.
+func knownBridgeIdentity(links []netlink.Link, bridge netlink.Link,
+	addrs map[int][]netlink.Addr, addrErr map[int]error) (lanLinkIdentity, []lanLinkIdentity, bool) {
+	identity, numbered := confirmationLinkIdentity(bridge, addrs, addrErr)
+	if identity.Index == 0 || !numbered {
+		return lanLinkIdentity{}, nil, false
+	}
+	members := make([]lanLinkIdentity, 0)
+	memberIndexes := make(map[int]bool)
+	for _, link := range links {
+		if link.Attrs().MasterIndex == identity.Index {
+			member, _ := confirmationLinkIdentity(link, addrs, addrErr)
+			if member.Index == 0 || member.Index == identity.Index || memberIndexes[member.Index] {
+				return lanLinkIdentity{}, nil, false
+			}
+			memberIndexes[member.Index] = true
+			members = append(members, member)
+		}
+	}
+	for _, link := range links {
+		if memberIndexes[link.Attrs().MasterIndex] {
+			return lanLinkIdentity{}, nil, false
+		}
+	}
+	return identity, members, true
 }
 
 func confirmationLinkIdentity(link netlink.Link, addrs map[int][]netlink.Addr, addrErr map[int]error) (lanLinkIdentity, bool) {

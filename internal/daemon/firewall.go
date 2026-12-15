@@ -44,8 +44,9 @@ func (d *Daemon) AppliedIngress() (model.LAN, netfilter.IngressSelection, bool, 
 		return lan, netfilter.IngressSelection{}, false, scopeIngress
 	}
 	return lan, netfilter.IngressSelection{
-		Interfaces: slices.Clone(d.plan.Interfaces),
-		Skipped:    slices.Clone(d.topology.Ingress.Skipped),
+		Interfaces:      slices.Clone(d.plan.Interfaces),
+		Skipped:         slices.Clone(d.topology.Ingress.Skipped),
+		LegacyInterface: d.topology.Ingress.LegacyInterface,
 	}, true, scopeIngress
 }
 

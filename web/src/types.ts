@@ -412,6 +412,8 @@ export interface RouterInterface {
   discovery_warning?: string
   lan_confirmation_candidate?: string
   lan_confirmation_unavailable?: boolean
+  // The installed ingress was admitted by single-LAN compatibility.
+  legacy_ingress_exception?: true
   missing?: boolean
   ipv4_subnets?: string[]
   // The daemon verified this device as a router-managed outbound VPN that can

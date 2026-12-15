@@ -23,6 +23,25 @@ test('legacy risk distinguishes an active ambiguous primary from missing or supe
   assert.equal(legacyPrimaryRisk(saved, draft, { ...active, lan_confirmation_candidate: 'b'.repeat(64) }), undefined)
 })
 
+test('active legacy ingress can require a warning even when the router offers no confirmation', () => {
+  const saved = { interface: 'br0', wan: '' }
+  const draft: Config['lan'] = { ...saved, additional_wans: ['backup0'] }
+  const discoveryOnly: RouterInterface = {
+    name: 'br0', kind: 'bridge', up: true, role: 'wan', ingress: 'active', discovery_warning: 'carries a default route',
+  }
+  const legacy: RouterInterface = { ...discoveryOnly, legacy_ingress_exception: true }
+  const digest = 'a'.repeat(64)
+  assert.equal(legacyPrimaryRisk(saved, draft, discoveryOnly), undefined)
+  assert.equal(legacyPrimaryRisk(saved, draft, legacy), 'notConfirmable')
+  assert.equal(lanConfirmationCandidate(draft, 'br0', legacy), undefined)
+  assert.equal(stageLANConfirmation(draft, 'br0', digest, legacy), false)
+  assert.equal(legacyPrimaryRisk(saved, draft, { ...legacy, lan_confirmation_unavailable: true }), 'unknown')
+  const eligible: RouterInterface = { ...legacy, lan_confirmation_candidate: digest }
+  assert.equal(legacyPrimaryRisk(saved, draft, eligible), 'reported')
+  assert.equal(stageLANConfirmation(draft, 'br0', digest, eligible), true)
+  assert.equal(legacyPrimaryRisk(saved, draft, eligible), undefined)
+})
+
 test('removing the last standby does not mask an unconfirmed strict primary but leaves ordinary and confirmed LANs alone', () => {
   const saved = { interface: 'br0', wan: '', strict_ingress: true, additional_wans: ['backup0'] }
   const draft: Config['lan'] = { interface: 'br0', wan: '', strict_ingress: true }

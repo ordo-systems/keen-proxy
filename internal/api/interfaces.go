@@ -41,6 +41,7 @@ type routerInterface struct {
 	DiscoveryWarning           string   `json:"discovery_warning,omitempty"`            // current evidence, not installed state
 	LANConfirmationCandidate   string   `json:"lan_confirmation_candidate,omitempty"`   // current topology fingerprint, not consent
 	LANConfirmationUnavailable bool     `json:"lan_confirmation_unavailable,omitempty"` // topology could not be checked
+	LegacyIngressException     bool     `json:"legacy_ingress_exception,omitempty"`     // installed through legacy compatibility
 }
 
 func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
@@ -162,6 +163,7 @@ func describeInterfaces(rows []routerInterface, links []net.Interface, topology 
 			row.DNSVPN = dnsVPN(row.Name)
 		}
 		row.Ingress, row.IngressReason = interfaceIngress(*row, selected, applied, known)
+		row.LegacyIngressException = row.Ingress == "active" && row.Name == applied.LegacyInterface
 		row.DiscoveryWarning = warning
 	}
 	return rows

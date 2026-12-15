@@ -106,7 +106,7 @@ func snapshotProtectedPrefixes(links []netlink.Link, routes []netlink.Route, lan
 func snapshotIngress(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, lan model.LAN) IngressSelection {
 	manual := manualUplinks(links, lan)
 	protectLinkFamilies(links, manual)
-	protected, _ := ingressProtection(links, routes, manual, nil)
+	protected, _, _ := ingressProtection(links, routes, manual, nil, 0)
 	return ingressSelection(links, addrs, nil, lan, protected, false)
 }
 
@@ -293,13 +293,17 @@ func TestTopologyIssue264(t *testing.T) {
 	policyUplink := netlink.Route{
 		Type: unix.RTN_UNICAST, Table: 4097, LinkIndex: 6, Gw: net.IPv4(198, 18, 2, 1),
 	}
-	read := func(t *testing.T, lan model.LAN, more ...netlink.Route) Topology {
+	readWith := func(t *testing.T, lan model.LAN, roles wanroles.View, scope *model.OpenWrtScope, more ...netlink.Route) Topology {
 		t.Helper()
-		got, err := topologyFromSnapshot(links, slices.Concat(ordinary, more), addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+		got, err := topologyFromSnapshot(links, slices.Concat(ordinary, more), addrs, nil, roles, lan, scope, true, true, "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		return got
+	}
+	read := func(t *testing.T, lan model.LAN, more ...netlink.Route) Topology {
+		t.Helper()
+		return readWith(t, lan, wanroles.View{}, nil, more...)
 	}
 	check := func(t *testing.T, got Topology, index int, want ...string) {
 		t.Helper()
@@ -329,15 +333,103 @@ func TestTopologyIssue264(t *testing.T) {
 	t.Run("legacy single br0 with FakeIP binding", func(t *testing.T) {
 		control := read(t, single)
 		check(t, control, 2, "br0")
+		if control.Ingress.LegacyInterface != "" {
+			t.Fatalf("ordinary LAN was labeled as a legacy exception: %+v", control)
+		}
 		got := read(t, single, reported...)
 		check(t, got, 2, "br0")
 		candidate(t, got)
-		if got.ProtectedInterfaces["client-port"] == "" || got.ProtectedInterfaces["eth3"] == "" {
+		if got.Ingress.LegacyInterface != "br0" || got.ProtectedInterfaces["client-port"] == "" || got.ProtectedInterfaces["eth3"] == "" {
 			t.Fatalf("legacy exception removed an unrelated veto: %+v", got)
 		}
 		if !slices.Equal(got.ProtectedPrefixes, []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}) {
 			t.Fatalf("single-ingress DNAT destination protection changed: %v", got.ProtectedPrefixes)
 		}
+	})
+	t.Run("legacy direct defaults versus strict confirmation", func(t *testing.T) {
+		strict := single
+		strict.StrictIngress = true
+		token := candidate(t, read(t, strict, reported...))
+		unreachableMetric := uint32(4278198272)
+		for _, tt := range []struct {
+			name     string
+			extra    netlink.Route
+			terminal bool
+		}{
+			{"unreachable", netlink.Route{Type: unix.RTN_UNREACHABLE, Table: 4096, Priority: int(unreachableMetric)}, true},
+			{"blackhole", netlink.Route{Type: unix.RTN_BLACKHOLE, Table: 4096}, true},
+			{"prohibit", netlink.Route{Type: unix.RTN_PROHIBIT, Table: 4096}, true},
+			{"IPv6 custom default", netlink.Route{Type: unix.RTN_UNICAST, Family: netlink.FAMILY_V6, Table: 4096, LinkIndex: 2, Scope: netlink.SCOPE_UNIVERSE}, false},
+			{"second direct IPv4 custom default", netlink.Route{Type: unix.RTN_UNICAST, Table: 4097, LinkIndex: 2, Scope: netlink.SCOPE_LINK}, false},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				routes := slices.Concat(reported, []netlink.Route{tt.extra})
+				got := read(t, single, routes...)
+				check(t, got, 2, "br0")
+				if got.Ingress.LegacyInterface != "br0" || got.ProtectedInterfaces["client-port"] == "" ||
+					got.ProtectedInterfaces["eth3"] == "" {
+					t.Fatalf("expected a bridge-only legacy exception: %+v", got)
+				}
+				got = read(t, strict, routes...)
+				check(t, got, 0)
+				ambiguous(t, got)
+				if got.Ingress.LegacyInterface != "" {
+					t.Fatalf("strict mode admitted a legacy exception: %+v", got)
+				}
+				confirmed := strict
+				confirmed.ConfirmedLANs = map[string]string{"br0": token}
+				got = read(t, confirmed, routes...)
+				if tt.terminal {
+					check(t, got, 2, "br0")
+					if candidate(t, got) != token || got.Ingress.LegacyInterface != "" {
+						t.Fatalf("terminal default changed valid expert consent: %+v", got)
+					}
+				} else {
+					check(t, got, 0)
+					if len(got.LANConfirmationCandidates) != 0 || got.Ingress.LegacyInterface != "" {
+						t.Fatalf("additional forwarding default became confirmable: %+v", got)
+					}
+				}
+			})
+		}
+	})
+	t.Run("legacy never clears independent vetoes", func(t *testing.T) {
+		// Run the vetoes with both additional direct-default shapes present.
+		routes := slices.Concat(reported, []netlink.Route{
+			{Type: unix.RTN_UNICAST, Family: netlink.FAMILY_V6, Table: 4096, LinkIndex: 2},
+			{Type: unix.RTN_UNICAST, Table: 4097, LinkIndex: 2, Scope: netlink.SCOPE_LINK},
+		})
+		reject := func(t *testing.T, got Topology) {
+			t.Helper()
+			check(t, got, 0)
+			if got.Ingress.LegacyInterface != "" || got.ProtectedInterfaces["br0"] == "" || got.ScopeIfIndex != 0 {
+				t.Fatalf("legacy cleared an independent veto: %+v", got)
+			}
+		}
+		for _, tt := range []struct {
+			name  string
+			route netlink.Route
+		}{
+			{"reserve in main", netlink.Route{Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, LinkIndex: 2, Priority: 200}},
+			{"system fallback", netlink.Route{Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_DEFAULT, LinkIndex: 2, Scope: netlink.SCOPE_LINK}},
+			{"IPv6 gateway", netlink.Route{Type: unix.RTN_UNICAST, Family: netlink.FAMILY_V6, Table: 4098, LinkIndex: 2, Gw: net.ParseIP("fe80::1")}},
+			{"gateway elsewhere in same table", policyUplink},
+			{"unexpected route type in same table", netlink.Route{Type: unix.RTN_THROW, Table: 4096}},
+			{"multipath", netlink.Route{Type: unix.RTN_UNICAST, Table: 4098, MultiPath: []*netlink.NexthopInfo{{LinkIndex: 2}, {LinkIndex: 6}}}},
+			{"port route", netlink.Route{Type: unix.RTN_UNICAST, Table: 4098, LinkIndex: 7, Scope: netlink.SCOPE_LINK}},
+			{"incomplete", netlink.Route{Type: unix.RTN_UNICAST, Table: 4098, LinkIndex: 99}},
+		} {
+			t.Run(tt.name, func(t *testing.T) { reject(t, read(t, single, slices.Concat(routes, []netlink.Route{tt.route})...)) })
+		}
+		manual := single
+		manual.WAN = "client-port"
+		reject(t, read(t, manual, routes...))
+		reject(t, readWith(t, single, wanroles.View{Protected: map[string]string{"client-port": "Keenetic egress"}}, nil, routes...))
+		reject(t, readWith(t, single, wanroles.View{}, &model.OpenWrtScope{Ingress: "br0", DNSListen: "192.0.2.1:15354"}, routes...))
+		links[0].Attrs().MasterIndex = 3
+		reject(t, read(t, single, routes...))
+		links[0].Attrs().MasterIndex = 0
+		reject(t, read(t, single, netlink.Route{Type: unix.RTN_UNICAST, Family: netlink.FAMILY_V6, Table: 4096, LinkIndex: 2}))
 	})
 	t.Run("legacy disable conditions", func(t *testing.T) {
 		for _, lan := range []model.LAN{
@@ -349,6 +441,9 @@ func TestTopologyIssue264(t *testing.T) {
 			check(t, top, 0)
 			ambiguous(t, top)
 			candidate(t, top)
+			if top.Ingress.LegacyInterface != "" {
+				t.Fatalf("explicit ingress settings enabled legacy compatibility: %+v", top)
+			}
 		}
 	})
 	t.Run("br0 and br2", func(t *testing.T) {

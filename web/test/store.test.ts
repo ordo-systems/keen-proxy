@@ -1227,6 +1227,21 @@ test('available inventory from an earlier applied config cannot suppress the con
   assert.deepEqual(store.legacyIngressWarning.value, { risk: 'unknown', name: 'br0', transition: 'add' })
 })
 
+test('shared Apply warns when adding another interface would end legacy ingress that cannot be confirmed', async (t) => {
+  const active: RouterInterface = { name: 'br0', up: true, ingress: 'active', legacy_ingress_exception: true }
+  const read = t.mock.method(api, 'interfaces', async () => [active])
+  await store.readInterfaceInventory()
+  assert.equal(store.legacyIngressWarning.value, undefined)
+  assert.equal(setInterfaceRole(store.state.config!.lan, 'standby0', 'wan'), true)
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'notConfirmable', name: 'br0', transition: 'add' })
+  assert.equal(read.mock.callCount(), 1)
+
+  store.discard()
+  assert.equal(setInterfaceRole(store.state.config!.lan, 'br2', 'lan', { name: 'br2', up: true, ingress: 'unselected' }), true)
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'notConfirmable', name: 'br0', transition: 'add' })
+  assert.equal(read.mock.callCount(), 1)
+})
+
 test('strict primary removal has its own warning in shared Apply without extra inventory reads', async (t) => {
   const confirmed = 'a'.repeat(64)
   const saved = config()

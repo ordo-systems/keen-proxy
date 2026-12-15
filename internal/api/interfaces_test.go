@@ -390,6 +390,56 @@ func TestRouterInterfaceIngressUsesInstalledSnapshot(t *testing.T) {
 	}
 }
 
+func TestRouterInterfaceLegacyIngressException(t *testing.T) {
+	config := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1", "br-skipped", "br-missing"}}
+	rows := []routerInterface{
+		{Name: "br0", Kind: "bridge"},
+		{Name: "br1", Kind: "bridge"},
+		{Name: "br-skipped", Kind: "bridge"},
+		{Name: "br-unselected", Kind: "bridge"},
+	}
+	roles := wanroles.View{Protected: map[string]string{"br1": "ambiguous IPv4 default route"}}
+	for _, tc := range []struct {
+		name, legacy, marked string
+		known                bool
+	}{
+		{name: "active without a confirmation candidate", legacy: "br0", marked: "br0", known: true},
+		{name: "ordinary", known: true},
+		{name: "unknown", legacy: "br0"},
+		{name: "skipped", legacy: "br-skipped", known: true},
+		{name: "missing", legacy: "br-missing", known: true},
+		{name: "unselected", legacy: "br-unselected", known: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selection := netfilter.IngressSelection{
+				Interfaces:      []string{"br0", "br1", "br-missing", "br-unselected"},
+				Skipped:         []netfilter.IngressSkip{{Interface: "br-skipped", Reason: "ineligible"}},
+				LegacyInterface: tc.legacy,
+			}
+			got := describeInterfaces(append([]routerInterface(nil), rows...), nil, interfaceTopology{}, config, roles, selection, tc.known, nil)
+			raw, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire []map[string]any
+			if err := json.Unmarshal(raw, &wire); err != nil || len(wire) != len(rows)+1 {
+				t.Fatalf("unexpected inventory: %s (%v)", raw, err)
+			}
+			for _, row := range wire {
+				value, flagged := row["legacy_ingress_exception"]
+				_, candidate := row["lan_confirmation_candidate"]
+				if row["name"] == tc.marked {
+					if value != true || row["ingress"] != "active" || candidate {
+						t.Errorf("expected active legacy exception without a candidate: %v", row)
+					}
+				} else if flagged {
+					t.Errorf("unexpected legacy exception flag: %v", row)
+				}
+			}
+		})
+	}
+}
+
 func TestRouterInterfacePrefixes(t *testing.T) {
 	cidrs := []string{
 		"198.51.100.7/32", "10.20.0.2/24", "10.2.0.7/24", "100.64.0.1/10", "198.51.100.8/24",

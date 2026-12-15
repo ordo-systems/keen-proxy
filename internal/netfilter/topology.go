@@ -57,8 +57,9 @@ func scopedDirectCarrier(cfg *model.Config) string {
 // missing, unnumbered, or known provider links stay in the configuration but
 // are omitted from Interfaces until they become eligible.
 type IngressSelection struct {
-	Interfaces []string
-	Skipped    []IngressSkip
+	Interfaces      []string
+	Skipped         []IngressSkip
+	LegacyInterface string // selected solely by legacy secondary-default compatibility
 }
 
 // IngressSkip explains why one configured interface is not intercepted.

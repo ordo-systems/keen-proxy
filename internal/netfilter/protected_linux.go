@@ -124,19 +124,38 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 	if err != nil {
 		return Topology{}, err
 	}
-	protected, confirmable := ingressProtection(links, routes, manual, roles.Protected)
+	var legacyBridge netlink.Link
+	legacyIndex := 0
+	if legacy && singleIngress && !lan.StrictIngress && len(lan.ConfirmedLANs) == 0 && len(lan.AdditionalWANs) == 0 {
+		for _, link := range links {
+			if link.Attrs().Name == lan.Interface && standaloneBridge(link) {
+				legacyBridge, legacyIndex = link, link.Attrs().Index
+				break
+			}
+		}
+	}
+	protected, confirmable, legacyOnLink := ingressProtection(links, routes, manual, roles.Protected, legacyIndex)
 	candidates := lanConfirmationCandidates(links, addrs, addrErr, confirmable, lan, scope)
-	legacyException := legacy && singleIngress && !lan.StrictIngress && len(lan.ConfirmedLANs) == 0 && len(lan.AdditionalWANs) == 0
 	for name, fingerprint := range candidates {
-		if legacyException || lan.ConfirmedLANs[name] == fingerprint {
-			// Only the shortlisted bridge loses its own route veto. Default
-			// protection propagated to its ports must stay intact.
+		if lan.ConfirmedLANs[name] == fingerprint {
 			delete(protected, name)
 		} else if lan.ConfirmedLANs[name] != "" {
 			protected[name] += "; LAN confirmation no longer matches this topology"
 		}
 	}
+	if legacyOnLink {
+		if _, _, known := knownBridgeIdentity(links, legacyBridge, addrs, addrErr); known {
+			// Only the bridge loses its route veto; the default protection
+			// already propagated to its ports remains in force.
+			delete(protected, lan.Interface)
+		} else {
+			legacyOnLink = false
+		}
+	}
 	ingress := ingressSelection(links, addrs, addrErr, lan, protected, legacy && singleIngress)
+	if legacyOnLink && slices.Contains(ingress.Interfaces, lan.Interface) {
+		ingress.LegacyInterface = lan.Interface
+	}
 	topology := Topology{
 		ProtectedPrefixes:         prefixes,
 		ProtectedInterfaces:       protected,
@@ -328,7 +347,7 @@ func protectLinkFamilies(links []netlink.Link, protected map[int]string) {
 	}
 }
 
-func ingressProtection(links []netlink.Link, routes []netlink.Route, manual map[int]string, detected map[string]string) (map[string]string, map[int]netlink.Route) {
+func ingressProtection(links []netlink.Link, routes []netlink.Route, manual map[int]string, detected map[string]string, legacyIndex int) (map[string]string, map[int]netlink.Route, bool) {
 	egress, incomplete := defaultEgress(routes, true)
 	byRoute := make(map[int]string, len(egress))
 	for _, link := range links {
@@ -359,8 +378,11 @@ func ingressProtection(links []netlink.Link, routes []netlink.Route, manual map[
 		protectLinkFamilies(links, byFirmware)
 	}
 	var confirmable map[int]netlink.Route
+	legacyOnLink := false
 	if incomplete == nil {
 		confirmable = confirmableDefaultRoutes(links, routes, byRoute, manual, byFirmware)
+		legacyOnLink = legacyIndex > 0 && byRoute[legacyIndex] != "" && manual[legacyIndex] == "" && byFirmware[legacyIndex] == "" &&
+			legacyOnLinkDefaults(links, routes, legacyIndex, byRoute)
 	}
 	protectLinkFamilies(links, byRoute)
 	protected := make(map[string]string, len(manual)+len(byRoute)+len(byFirmware))
@@ -378,7 +400,7 @@ func ingressProtection(links []netlink.Link, routes []netlink.Route, manual map[
 			protected[a.Name] = incomplete.Error()
 		}
 	}
-	return protected, confirmable
+	return protected, confirmable, legacyOnLink
 }
 
 // Select the configured ingress and identify other LAN destinations by actual

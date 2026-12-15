@@ -32,6 +32,9 @@ standby Apply: strict single br0 forwards DNS/TCP/UDP natively
 standby removal: strict single br0 still forwards DNS/TCP/UDP natively
 single confirmation Apply: strict br0 intercepts DNS/TCP/UDP without br2
 single first Apply: standby and br0 consent persist; DNS/TCP/UDP intercepted before and after Apply and after restart
+legacy unreachable default: br0 intercepts DNS/TCP/UDP; strict skips br0
+legacy IPv6 default: br0 intercepts DNS/TCP/UDP; strict skips br0
+legacy second IPv4 default: br0 intercepts DNS/TCP/UDP; strict skips br0
 EVIDENCE
 [ "$status" -eq 0 ] || exit "$status"
 echo "PASS: #264 required packet evidence is present with no reported gap"

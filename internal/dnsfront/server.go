@@ -99,7 +99,7 @@ type Config struct {
 // Server owns UDP/TCP listeners, upstream cooldowns, and reusable resolver transports.
 type Server struct {
 	clientsMu  sync.Mutex
-	clients    map[string]*http.Client
+	clients    map[dohClientKey]*http.Client
 	lifetime   context.Context
 	cancel     context.CancelFunc
 	cfg        Config
@@ -119,8 +119,9 @@ type Server struct {
 // upstream adds a synchronized retry cooldown to one configured resolver.
 type upstream struct {
 	model.Upstream
-	mu        sync.Mutex
-	downUntil time.Time
+	mu              sync.Mutex
+	downUntil       time.Time
+	clientDownUntil [2]time.Time // Separate opt-in cooldowns: tunnel, then direct.
 }
 
 func (u *upstream) available(now time.Time) bool {
@@ -147,7 +148,7 @@ func New(cfg Config) *Server {
 		cfg.Blocked = func(string) bool { return false }
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{cfg: cfg, lifetime: ctx, cancel: cancel, clients: map[string]*http.Client{}}
+	s := &Server{cfg: cfg, lifetime: ctx, cancel: cancel, clients: map[dohClientKey]*http.Client{}}
 	if cfg.Observe != nil {
 		s.routeWait = make(chan struct{}, routeWaitSlots)
 	}
@@ -544,18 +545,15 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, fallback fallback
 	if len(req.Question) != 1 {
 		return reply(req, dns.RcodeFormatError), time.Time{}
 	}
-	udpFallback := fallback == clientFallback && s.hasUDPFallback()
-	if udpFallback && s.udpQueryCanceled(ctx) {
-		return reply(req, dns.RcodeServerFailure), time.Time{}
+	if fallback == clientFallback && s.hasUDPFallback() {
+		return s.resolveWithUDPFallback(ctx, req)
 	}
-	allTransportFailures := true
 	now := time.Now()
 	for _, u := range s.ups {
-		// With plaintext enabled, always give encryption a chance to recover.
-		if !udpFallback && !u.available(now) {
+		if !u.available(now) {
 			continue
 		}
-		resp, err := s.exchangeTransport(ctx, u.Upstream, req, false, udpFallback)
+		resp, err := s.exchangeTransport(ctx, u.Upstream, req, false, false)
 		if err == nil {
 			receivedAt := time.Now()
 			if s.cfg.OnRoute != nil {
@@ -567,19 +565,15 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, fallback fallback
 			}
 			return resp, receivedAt
 		}
-		if ctx.Err() != nil || udpFallback && (s.udpQueryCanceled(ctx) || errors.Is(err, context.Canceled)) {
+		if ctx.Err() != nil {
 			return reply(req, dns.RcodeServerFailure), time.Time{}
 		}
-		if !udpFallback {
-			u.markDown(now)
-			s.cfg.Log.Warn("upstream DNS did not respond, temporarily disabled", "upstream", u.Addr(), "kind", u.Kind, "err", err)
-		} else if isExchangeSetupError(err) {
-			allTransportFailures = false
-		}
+		u.markDown(now)
+		s.cfg.Log.Warn("upstream DNS did not respond, temporarily disabled", "upstream", u.Addr(), "kind", u.Kind, "err", err)
 	}
 	if s.cfg.DirectFallback {
 		for _, u := range s.ups {
-			resp, err := s.exchangeTransport(ctx, u.Upstream, req, true, udpFallback)
+			resp, err := s.exchangeTransport(ctx, u.Upstream, req, true, false)
 			if err == nil {
 				receivedAt := time.Now()
 				if s.cfg.OnRoute != nil {
@@ -587,30 +581,7 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, fallback fallback
 				}
 				return resp, receivedAt
 			}
-			if udpFallback && (s.udpQueryCanceled(ctx) || errors.Is(err, context.Canceled)) {
-				return reply(req, dns.RcodeServerFailure), time.Time{}
-			}
-			if udpFallback && isExchangeSetupError(err) {
-				allTransportFailures = false
-			}
 		}
-	}
-	if udpFallback {
-		if !allTransportFailures {
-			return reply(req, dns.RcodeServerFailure), time.Time{}
-		}
-		resp, err := s.exchangeUDPFallback(ctx, req)
-		if err == nil {
-			receivedAt := time.Now()
-			if s.cfg.OnRoute != nil {
-				s.cfg.OnRoute("udp-fallback")
-			}
-			return resp, receivedAt
-		}
-		if !s.udpQueryCanceled(ctx) && !errors.Is(err, context.Canceled) && s.allowWarning(&s.udpWarnAfter) {
-			s.cfg.Log.Warn("UDP DNS fallback failed", "reason", udpFallbackFailureReason(ctx, err))
-		}
-		return reply(req, dns.RcodeServerFailure), time.Time{}
 	}
 	if fallback != noPlaintextFallback && s.fallback.Port != 0 {
 		// Keep the fallback deadline visible after the transport cancels its own context.

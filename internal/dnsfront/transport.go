@@ -12,10 +12,12 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/miekg/dns"
@@ -70,11 +72,29 @@ func (c connectedDatagram) WriteTo(p []byte, addr net.Addr) (int, error) {
 // dialFunc dials an upstream socket; the address argument is ignored by upstreamDialer.
 type dialFunc = func(ctx context.Context, network, address string) (net.Conn, error)
 
+type dohClientKey struct {
+	upstream            model.Upstream
+	direct, udpFallback bool
+}
+
+type dohAttemptKey struct{}
+
+// dohAttempt bridges the request deadline to net/http's detached dial context.
+// The request may finish before a dial starts, so absence of a fresh attempt
+// cannot be counted as an encrypted failure.
+type dohAttempt struct {
+	deadline time.Time
+	started  atomic.Bool
+}
+
 // exchangeTransport uses configured or explicit direct dialing with bootstrap IPs and TLS identity.
 // It bounds response reads and retries truncated UDP answers over TCP.
 func (s *Server) exchangeTransport(ctx context.Context, u model.Upstream, req *dns.Msg, direct, udpFallback bool) (*dns.Msg, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 	defer cancel()
+	if udpFallback && ctx.Err() != nil {
+		return nil, exchangeSetupError{ctx.Err()}
+	}
 	host, open, err := s.upstreamDialer(u, direct)
 	if err != nil {
 		return nil, exchangeSetupError{err}
@@ -89,6 +109,15 @@ func (s *Server) exchangeTransport(ctx context.Context, u model.Upstream, req *d
 	}
 	if u.Kind == model.UpstreamHTTPS {
 		return s.exchangeDoH(ctx, u, host, req, direct, open, udpFallback)
+	}
+	if udpFallback {
+		dial := open
+		open = func(ctx context.Context, network, address string) (net.Conn, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, exchangeSetupError{err}
+			}
+			return dial(ctx, network, address)
+		}
 	}
 	return s.exchangeWire(ctx, u, req, open, true)
 }
@@ -136,17 +165,36 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 	if err != nil {
 		return nil, exchangeSetupError{err}
 	}
-	key := u.Addr() + u.Path + strconv.FormatBool(direct)
+	key := dohClientKey{u, direct, udpFallback}
 	s.clientsMu.Lock()
 	client := s.clients[key]
 	if client == nil {
 		tr := &http.Transport{DialContext: open, ForceAttemptHTTP2: true, MaxIdleConns: 4, MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second, TLSClientConfig: &tls.Config{ServerName: u.Host, MinVersion: tls.VersionTLS12, RootCAs: s.cfg.TLSRoots}}
+		if udpFallback {
+			// net/http keeps connection setup alive independently of a request.
+			// Restore each dial's own deadline and also cap the detached handshake.
+			tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				a, _ := ctx.Value(dohAttemptKey{}).(*dohAttempt)
+				if a == nil {
+					return nil, exchangeSetupError{errors.New("missing DoH attempt deadline")}
+				}
+				ctx, cancel := context.WithDeadline(ctx, a.deadline)
+				defer cancel()
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				a.started.Store(true)
+				return open(ctx, network, address)
+			}
+			tr.TLSHandshakeTimeout = s.encryptedAttemptLimit()
+		}
 		client = &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 		s.clients[key] = client
 	}
 	s.clientsMu.Unlock()
 
 	endpoint := "https://" + u.Addr() + u.Path
+	var attempt *dohAttempt
 	if udpFallback {
 		if !strings.HasPrefix(u.Path, "/") {
 			return nil, exchangeSetupError{errors.New("invalid DoH request URL")}
@@ -154,6 +202,15 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 		// The model stores a decoded path. Encode it as path data, not URL
 		// syntax that could reinterpret literal percent, question or hash signs.
 		endpoint = (&url.URL{Scheme: "https", Host: u.Addr(), Path: u.Path}).String()
+		deadline, _ := ctx.Deadline()
+		attempt = &dohAttempt{deadline: deadline}
+		ctx = httptrace.WithClientTrace(context.WithValue(ctx, dohAttemptKey{}, attempt), &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) {
+				if time.Now().Before(attempt.deadline) {
+					attempt.started.Store(true)
+				}
+			},
+		})
 	}
 	r, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(wire))
 	if err != nil || udpFallback && r.URL.Host != u.Addr() {
@@ -179,6 +236,9 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 		// The wrapper includes the URL, whose path may identify a private profile.
 		if cause := errors.Unwrap(err); cause != nil {
 			err = cause
+		}
+		if attempt != nil && !attempt.started.Load() {
+			return nil, exchangeSetupError{err}
 		}
 		return nil, err
 	}

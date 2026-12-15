@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"time"
 
 	"github.com/miekg/dns"
 
@@ -21,6 +22,11 @@ type udpAdmission struct {
 }
 
 var errUDPFallbackListener = errors.New("UDP fallback matches a DNS listener")
+
+const (
+	udpFallbackQueryLimit = 4 * time.Second
+	udpFallbackTLSBudget  = 3 * time.Second
+)
 
 // hasUDPFallback rejects incomplete configurations without changing legacy resolver behavior.
 func (s *Server) hasUDPFallback() bool {
@@ -42,6 +48,9 @@ func (s *Server) udpQueryCanceled(ctx context.Context) bool {
 	if ctx.Err() != nil || s.lifetime.Err() != nil {
 		return true
 	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return true
+	}
 	admission, _ := ctx.Value(udpAdmissionKey{}).(udpAdmission)
 	if admission.gate != nil && admission.generation == nil {
 		return true
@@ -52,6 +61,99 @@ func (s *Server) udpQueryCanceled(ctx context.Context) bool {
 	default:
 		return false
 	}
+}
+
+// encryptedAttempt snapshots cooldown for ordering only, never for deciding fallback.
+type encryptedAttempt struct {
+	*upstream
+	downUntil time.Time
+	cooled    bool
+}
+
+func (s *Server) encryptedAttempts(leg int) []encryptedAttempt {
+	attempts := make([]encryptedAttempt, 0, len(s.ups))
+	var cooled []encryptedAttempt
+	now := time.Now()
+	for _, u := range s.ups {
+		u.mu.Lock()
+		until := u.clientDownUntil[leg]
+		u.mu.Unlock()
+		a := encryptedAttempt{u, until, now.Before(until)}
+		if a.cooled {
+			cooled = append(cooled, a)
+		} else {
+			attempts = append(attempts, a)
+		}
+	}
+	return append(attempts, cooled...)
+}
+
+func (a encryptedAttempt) record(leg int, success bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if success {
+		a.clientDownUntil[leg] = time.Time{}
+	} else if !a.cooled && a.clientDownUntil[leg] == a.downUntil {
+		// Neither a cooled attempt nor a concurrent failure extends a cooldown.
+		a.clientDownUntil[leg] = time.Now().Add(downDuration)
+	}
+}
+
+func (s *Server) encryptedAttemptLimit() time.Duration {
+	return min(s.cfg.Timeout, udpFallbackTLSBudget/(2*time.Duration(len(s.ups))))
+}
+
+// resolveWithUDPFallback gives every encrypted candidate its own slot. Time
+// spent by the caller is never a reason to skip a slot and authorize plaintext.
+func (s *Server) resolveWithUDPFallback(caller context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
+	ctx, cancel := context.WithTimeout(caller, udpFallbackQueryLimit)
+	defer cancel()
+	failure := func() (*dns.Msg, time.Time) {
+		return reply(req, dns.RcodeServerFailure), time.Time{}
+	}
+	success := func(resp *dns.Msg, route string) (*dns.Msg, time.Time) {
+		receivedAt := time.Now()
+		if report := s.cfg.OnRoute; report != nil {
+			report(route)
+		}
+		return resp, receivedAt
+	}
+	attemptLimit := s.encryptedAttemptLimit()
+	allTransportFailures := true
+	for leg, route := range [2]string{s.cfg.Route, "direct-fallback"} {
+		for _, attempt := range s.encryptedAttempts(leg) {
+			if s.udpQueryCanceled(ctx) {
+				return failure()
+			}
+			attemptCtx, cancel := context.WithTimeout(ctx, attemptLimit)
+			resp, err := s.exchangeTransport(attemptCtx, attempt.Upstream, req, leg == 1, true)
+			cancel()
+			if err == nil {
+				attempt.record(leg, true)
+				return success(resp, route)
+			}
+			if s.udpQueryCanceled(ctx) || errors.Is(err, context.Canceled) {
+				return failure()
+			}
+			if isExchangeSetupError(err) {
+				allTransportFailures = false
+				continue
+			}
+			attempt.record(leg, false)
+		}
+	}
+	if !allTransportFailures || s.udpQueryCanceled(ctx) {
+		return failure()
+	}
+	resp, err := s.exchangeUDPFallback(ctx, req)
+	if err == nil {
+		return success(resp, "udp-fallback")
+	}
+	// Quiet on caller cancellation or policy retirement, not on our own timeout.
+	if !s.udpQueryCanceled(caller) && !errors.Is(err, context.Canceled) && s.allowWarning(&s.udpWarnAfter) {
+		s.cfg.Log.Warn("UDP DNS fallback failed", "reason", udpFallbackFailureReason(ctx, err))
+	}
+	return failure()
 }
 
 // admittedDatagram fences the outbound write, not the dial, audit, or reply wait.

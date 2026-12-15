@@ -72,13 +72,25 @@ export function lanConfirmationCandidate(lan: LAN, name: string, device?: Router
 // Report whether the unchanged primary might rely on the kernel's legacy
 // single-LAN exception. Absence of current evidence is not a clean bill of health.
 export function legacyPrimaryRisk(applied: LAN | undefined, draft: LAN, device?: RouterInterface): 'reported' | 'unknown' | undefined {
+  if (!applied || applied.strict_ingress || hasAdditionalInterfaceRoles(applied) ||
+      Object.keys(applied.confirmed_lans ?? {}).length || primaryIngress(draft) !== primaryIngress(applied)) return
+  return primaryConfirmationRisk(draft, 'active', device)
+}
+
+// Removing the last additional role cannot switch off strict ingress or
+// resume a skipped primary that still needs explicit confirmation.
+export function strictPrimaryRemovalRisk(applied: LAN, draft: LAN, device?: RouterInterface): 'reported' | 'unknown' | undefined {
+  if (!applied.strict_ingress || !hasAdditionalInterfaceRoles(applied) || hasAdditionalInterfaceRoles(draft) ||
+      primaryIngress(draft) !== primaryIngress(applied)) return
+  return primaryConfirmationRisk(draft, 'skipped', device)
+}
+
+function primaryConfirmationRisk(draft: LAN, state: 'active' | 'skipped', device?: RouterInterface): 'reported' | 'unknown' | undefined {
   const name = primaryIngress(draft)
-  if (!applied || applied.strict_ingress || applied.additional_interfaces?.length || applied.additional_wans?.length ||
-      Object.keys(applied.confirmed_lans ?? {}).length || name !== primaryIngress(applied)) return
   const candidate = lanConfirmationCandidate(draft, name, device)
   if (candidate && candidate === storedLANConfirmation(draft, name)) return
   if (device?.name !== name || device.lan_confirmation_unavailable || !device.ingress || device.ingress === 'unknown') return 'unknown'
-  if (candidate && device.ingress === 'active') return 'reported'
+  if (candidate && device.ingress === state) return 'reported'
 }
 
 export function hasAdditionalInterfaceRoles(lan: LAN): boolean {

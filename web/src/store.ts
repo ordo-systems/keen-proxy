@@ -4,7 +4,7 @@ import { ApiError } from './apiError'
 import { dnsUpstreamsIncomplete } from './dnsSettings'
 import { draftReview, matchGroups } from './draftReview'
 import { isLANClientIP, isLANNetworkCIDR } from './lanDiscovery'
-import { hasAdditionalInterfaceRoles, legacyPrimaryRisk, primaryIngress, sameInterfaceRoles, storedLANConfirmation } from './interfaceRoles'
+import { hasAdditionalInterfaceRoles, legacyPrimaryRisk, primaryIngress, sameInterfaceRoles, storedLANConfirmation, strictPrimaryRemovalRisk } from './interfaceRoles'
 import { openWrtScopeIssues } from './openwrtScope'
 import { t } from './i18n'
 import type { Client, Config, Device, Group, RouterInterface, Status } from './types'
@@ -281,9 +281,11 @@ export const store = {
   legacyIngressWarning: computed(() => {
     const applied = appliedConfig.value
     const draft = state.config?.lan
-    if (!applied || !draft || !hasAdditionalInterfaceRoles(draft)) return
-    const risk = legacyPrimaryRisk(applied.lan, draft, primaryInventory.value?.applied === applied ? primaryInventory.value.row : undefined)
-    if (risk) return { risk, name: primaryIngress(draft) }
+    if (!applied || !draft) return
+    const row = primaryInventory.value?.applied === applied ? primaryInventory.value.row : undefined
+    const adding = hasAdditionalInterfaceRoles(draft)
+    const risk = adding ? legacyPrimaryRisk(applied.lan, draft, row) : strictPrimaryRemovalRisk(applied.lan, draft, row)
+    if (risk) return { risk, name: primaryIngress(draft), transition: adding ? 'add' : 'remove' }
   }),
   async readInterfaceInventory() {
     const applied = appliedConfig.value
@@ -412,6 +414,8 @@ export const store = {
     pendingApply = undefined
     pendingScopeGroup.value = undefined
     devicesRequest++
+    inventoryRequest++
+    primaryInventory.value = undefined
     statusSettled = ++statusRequest
     state.applying = false
     removedOpenWrtScope.value = undefined

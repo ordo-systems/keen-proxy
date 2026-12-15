@@ -122,6 +122,28 @@ assert (lan.get("additional_interfaces") or []) == sys.argv[3:], lan
 ' "$@" || fail "#264 unexpected saved ingress configuration"
 }
 
+issue_264_single_config() { # "legacy"/"strict", confirmation map, then expected standby WANs
+	issue_264_config "$1" "$2"
+	shift 2
+	api_get config | python3 -c '
+import json, sys
+lan = json.load(sys.stdin)["lan"]
+assert (lan.get("additional_wans") or []) == sys.argv[1:], "unexpected saved standby WANs"
+' "$@" || fail "#264 unexpected single-ingress WAN configuration"
+}
+
+issue_264_standby_apply() ( # phase, confirmation map, then standby WANs (no ingress changes)
+	phase=$1
+	shift
+	api_get config | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+c["lan"]["confirmed_lans"] = json.loads(sys.argv[1])
+c["lan"]["additional_wans"] = sys.argv[2:]
+print(json.dumps(c))
+' "$@" | multi_lan_apply "$phase"
+)
+
 issue_264_digest() {
 	api_get interfaces | python3 -c '
 import json, re, sys
@@ -145,7 +167,14 @@ issue_264_reject() ( # phase, confirmation map, then requested additional ingres
 		{ cat "$issue_dir/rejected.json"; fail "#264 $phase did not reject the requested confirmation"; }
 )
 
-issue_264_ok() { ok "#264 $*" | tee -a "$issue_dir/evidence.log"; }
+issue_264_ok() { ok "#264 $*" | tee -a "$issue_evidence"; }
+
+issue_264_fresh_single() {
+	issue_dir=$(mktemp -d /tmp/wan-264-single.XXXXXX)
+	cp /tmp/wan-264-legacy.yaml "$issue_dir/config.yaml"
+	issue_264_start
+	issue_264_single_config legacy '{}'
+}
 
 # Reproduce #264 with a real main default on eth3 and its secondary marked
 # default on the numbered br0, before starting from the untouched legacy file.
@@ -154,7 +183,8 @@ wait "$KPID"
 issue_dir=$(mktemp -d /tmp/wan-264.XXXXXX)
 cp /tmp/wan-264-legacy.yaml "$issue_dir/config.yaml"
 grep -Fxq 'lan: {interface: br0}' "$issue_dir/config.yaml" || fail "#264 legacy fixture must have only br0"
-: >"$issue_dir/evidence.log"
+issue_evidence=$issue_dir/evidence.log
+: >"$issue_evidence"
 ip link set lan78 down
 ip link set lan78 name eth3
 ip link set eth3 up
@@ -232,6 +262,57 @@ SH
 chmod +x /bin/ndmc
 python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.bind("/var/run/ndm.core.socket")'
 
+# A separate store lets a WAN-list-only edit activate strict mode without
+# consuming the untouched legacy baseline for the br2 scenario below.
+(
+	issue_264_fresh_single
+	probe_lan client 192.168.77.10 0.0.0.0 198.51.100.1 22750
+	issue_264_standby_apply '#264 add unrelated standby to single br0' '{}' veth-w
+	issue_264_single_config strict '{}' veth-w
+	probe_lan client 192.168.77.10 198.51.100.2 192.168.77.10 22760
+	issue_264_interfaces 'single br0 after standby Apply' 'br0:skipped:table 4096' 'br2:unselected:not configured'
+	issue_264_ok 'standby Apply: strict single br0 forwards DNS/TCP/UDP natively'
+
+	issue_264_standby_apply '#264 remove last standby from single br0' '{}'
+	issue_264_single_config strict '{}'
+	probe_lan client 192.168.77.10 198.51.100.2 192.168.77.10 22770
+	issue_264_interfaces 'single br0 after standby removal' 'br0:skipped:table 4096' 'br2:unselected:not configured'
+	issue_264_ok 'standby removal: strict single br0 still forwards DNS/TCP/UDP natively'
+
+	digest=$(issue_264_digest) || fail "#264 single-ingress confirmation candidate"
+	confirmed="{\"br0\":\"$digest\"}"
+	issue_264_standby_apply '#264 confirm single br0 after standby removal' "$confirmed"
+	issue_264_single_config strict "$confirmed"
+	probe_lan client 192.168.77.10 0.0.0.0 198.51.100.1 22780
+	issue_264_interfaces 'confirmed single br0 after standby removal' 'br0:active:installed' 'br2:unselected:not configured'
+	issue_264_ok 'single confirmation Apply: strict br0 intercepts DNS/TCP/UDP without br2'
+	kill -TERM "$KPID"
+	wait "$KPID"
+)
+
+# The very first Apply may carry the WAN edit and the exact LAN confirmation
+# together. Probe on each side of Apply, not during the transition.
+(
+	issue_264_fresh_single
+	probe_lan client 192.168.77.10 0.0.0.0 198.51.100.1 22790
+	issue_264_interfaces 'single legacy br0 before combined Apply' 'br0:active:installed' 'br2:unselected:not configured'
+	digest=$(issue_264_digest) || fail "#264 legacy single-ingress confirmation candidate"
+	confirmed="{\"br0\":\"$digest\"}"
+	issue_264_standby_apply '#264 first Apply adds standby and confirms single br0' "$confirmed" veth-w
+	issue_264_single_config strict "$confirmed" veth-w
+	probe_lan client 192.168.77.10 0.0.0.0 198.51.100.1 22800
+	issue_264_interfaces 'single br0 after combined Apply' 'br0:active:installed' 'br2:unselected:not configured'
+	kill -TERM "$KPID"
+	wait "$KPID"
+	issue_264_start
+	issue_264_single_config strict "$confirmed" veth-w
+	probe_lan client 192.168.77.10 0.0.0.0 198.51.100.1 22810
+	issue_264_interfaces 'single br0 after combined Apply and restart' 'br0:active:installed' 'br2:unselected:not configured'
+	issue_264_ok 'single first Apply: standby and br0 consent persist; DNS/TCP/UDP intercepted before and after Apply and after restart'
+	kill -TERM "$KPID"
+	wait "$KPID"
+)
+
 issue_264_start
 issue_264_config legacy '{}'
 probe_lan client 192.168.77.10 0.0.0.0 198.51.100.1 22570
@@ -303,7 +384,7 @@ probe_lan client   192.168.77.10 0.0.0.0 198.51.100.1 22610
 probe_lan client79 192.168.79.10 0.0.0.0 198.51.100.1 22620
 issue_264_interfaces 'control without secondary default' 'br0:active:installed' 'br2:active:installed' 'eth3:unselected:not configured'
 issue_264_ok 'control without the secondary default intercepts DNS, TCP and UDP on both bridges'
-sh /work/test/netns/check-264.sh "$issue_dir/evidence.log"
+sh /work/test/netns/check-264.sh "$issue_evidence"
 
 kill -TERM "$KPID"
 wait "$KPID"

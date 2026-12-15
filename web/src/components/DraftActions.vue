@@ -15,6 +15,9 @@ const tokenError = ref('')
 const signingIn = ref(false)
 const fakeIPReview = computed(() => fakeIPDraftReview(store.applied.value, store.state.config))
 const legacyIngress = store.legacyIngressWarning
+const ingressWarningKey = computed(() => legacyIngress.value?.transition === 'remove'
+  ? legacyIngress.value.risk === 'reported' ? 'primaryStillSkipped' : 'primaryMayStaySkipped'
+  : legacyIngress.value?.risk === 'reported' ? 'primarySkip' : 'primaryMaySkip')
 const fakeIPPreviewLimit = 3
 const applyBlocked = computed(() => store.invalidOpenWrtScope.value || fakeIPReview.value.problems.length > 0)
 
@@ -66,9 +69,8 @@ function cancelToken() {
       {{ t('openwrtScope.invalidDraft') }}
     </RouterLink>
     <NAlert v-if="legacyIngress" class="draft-ingress" type="warning" role="status">
-      {{ t(legacyIngress.risk === 'reported' ? 'interfaceRoles.confirmation.primarySkip' : 'interfaceRoles.confirmation.primaryMaySkip',
-        { name: legacyIngress.name }) }}
-      <RouterLink :to="{ name: 'settings', query: { section: 'network' } }">{{ t('interfaceRoles.confirmation.reviewNetwork') }}</RouterLink>
+      {{ t(`interfaceRoles.confirmation.${ingressWarningKey}`, { name: legacyIngress.name }) }}
+      <RouterLink :to="{ name: 'settings', query: { section: 'network' }, hash: '#expert-interface-settings' }">{{ t('interfaceRoles.confirmation.reviewNetwork') }}</RouterLink>
     </NAlert>
     <div class="draft-buttons">
       <NButton type="primary" :loading="store.state.applying" :disabled="applyBlocked" @click="apply">

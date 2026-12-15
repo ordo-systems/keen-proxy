@@ -17,6 +17,7 @@ const props = defineProps<{
   interfaces?: RouterInterface[]
   failed: boolean
   applying: boolean
+  openExpert?: boolean
 }>()
 const emit = defineEmits<{ refresh: [] }>()
 const { t } = useI18n()
@@ -215,7 +216,7 @@ function stageName() {
       </section>
 
       <NAlert v-if="changed" type="info" role="status">{{ t('interfaceRoles.pendingApply') }}</NAlert>
-      <details class="interface-expert">
+      <details id="expert-interface-settings" class="interface-expert" :open="openExpert">
         <summary>{{ t('interfaceRoles.expert') }}</summary>
         <div class="expert-content">
           <p>{{ t('interfaceRoles.expertHint') }}</p>

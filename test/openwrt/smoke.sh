@@ -388,9 +388,12 @@ if [ "$(jsonfilter -i /tmp/current.json -e '@.lan.strict_ingress')" != true ]; t
     echo 'FAIL: standby removal did not retain strict ingress' >&2
     exit 1
 fi
-original_lan=$(jsonfilter -i /tmp/tproxy.json -e '@.lan')
-restored_lan=$(jsonfilter -i /tmp/current.json -e '@.lan' |
-    sed 's/,[[:space:]]*"strict_ingress"[[:space:]]*:[[:space:]]*true\([[:space:]]*}\)$/\1/')
+lan_without_strict_ingress() {
+    jsonfilter -i "$1" -e '@.lan' |
+        sed 's/,[[:space:]]*"strict_ingress"[[:space:]]*:[[:space:]]*true\([[:space:]]*}\)$/\1/'
+}
+original_lan=$(lan_without_strict_ingress /tmp/tproxy.json)
+restored_lan=$(lan_without_strict_ingress /tmp/current.json)
 if [ -z "$original_lan" ] || [ "$restored_lan" != "$original_lan" ]; then
     echo 'FAIL: restored LAN fields differ from startup independently of strict ingress' >&2
     exit 1

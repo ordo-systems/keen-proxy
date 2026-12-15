@@ -1139,7 +1139,7 @@ test('Clients discovery and backup WAN drafts share the legacy-primary warning w
   const read = t.mock.method(api, 'interfaces', async () => interfaces)
   assert.equal(store.legacyIngressWarning.value, undefined)
   assert.equal(setInterfaceRole(store.state.config!.lan, 'eth9', 'wan'), true)
-  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'unknown', name: 'br0' })
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'unknown', name: 'br0', transition: 'add' })
   assert.equal(read.mock.callCount(), 0)
   store.discard()
   assert.equal(store.legacyIngressWarning.value, undefined)
@@ -1148,9 +1148,9 @@ test('Clients discovery and backup WAN drafts share the legacy-primary warning w
   const [discovered] = discoveredLANs(inventory)
   setDiscoveredLANMode(store.state.config!, discovered!, 'Guests', 'split', { inventory })
   assert.deepEqual(store.state.config!.lan.additional_interfaces, ['br2'])
-  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'reported', name: 'br0' })
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'reported', name: 'br0', transition: 'add' })
   assert.equal(setInterfaceRole(store.state.config!.lan, 'eth9', 'wan'), true)
-  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'reported', name: 'br0' })
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'reported', name: 'br0', transition: 'add' })
   assert.equal(stageLANConfirmation(store.state.config!.lan, 'br0', evidence, interfaces[0]), true)
   assert.equal(store.legacyIngressWarning.value, undefined)
   assert.equal(read.mock.callCount(), 1)
@@ -1164,7 +1164,81 @@ test('available inventory from an earlier applied config cannot suppress the con
   late.resolve([{ name: 'br0', up: true, ingress: 'active' }])
   await read
   assert.equal(setInterfaceRole(store.state.config!.lan, 'eth9', 'wan'), true)
-  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'unknown', name: 'br0' })
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'unknown', name: 'br0', transition: 'add' })
+})
+
+test('strict primary removal has its own warning in shared Apply without extra inventory reads', async (t) => {
+  const confirmed = 'a'.repeat(64)
+  const saved = config()
+  saved.lan = { ...saved.lan, strict_ingress: true, additional_wans: ['standby0'] }
+  store.setDraft(saved)
+  store.state.saved = JSON.stringify(store.state.config)
+  const candidate: RouterInterface = { name: 'br0', up: true, role: 'wan', ingress: 'skipped', lan_confirmation_candidate: confirmed }
+  const read = t.mock.method(api, 'interfaces', async () => [candidate])
+
+  assert.equal(store.legacyIngressWarning.value, undefined)
+  assert.equal(setInterfaceRole(store.state.config!.lan, 'standby0', 'auto'), true)
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'unknown', name: 'br0', transition: 'remove' })
+  await store.readInterfaceInventory()
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'reported', name: 'br0', transition: 'remove' })
+  assert.equal(stageLANConfirmation(store.state.config!.lan, 'br0', confirmed, candidate), true)
+  assert.equal(store.legacyIngressWarning.value, undefined)
+  assert.equal(read.mock.callCount(), 1)
+})
+
+test('an unrelated standby and confirmation of the active legacy primary share one authenticated Apply', async (t) => {
+  const evidence = 'a'.repeat(64)
+  const br0: RouterInterface = { name: 'br0', up: true, role: 'wan', ingress: 'active', lan_confirmation_candidate: evidence }
+  t.mock.method(api, 'interfaces', async () => [br0])
+  t.mock.method(api, 'status', async () => status('2026-11-29T10:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  let authenticated = false
+  const writes: Config[] = []
+  t.mock.method(globalThis, 'fetch', async (path: string, init?: RequestInit) => {
+    if (path === '/api/login') {
+      assert.deepEqual(JSON.parse(init?.body as string), { token: 'fixture-token' })
+      authenticated = true
+      return Response.json({ ok: true })
+    }
+    assert.equal(path, '/api/config')
+    assert.equal(init?.method, 'PUT')
+    assert.equal(init?.credentials, 'same-origin')
+    assert.equal(authenticated, true)
+    const submitted = JSON.parse(init?.body as string) as Config
+    writes.push(submitted)
+    return Response.json({ ...submitted, lan: { ...submitted.lan, strict_ingress: true } })
+  })
+  await api.login('fixture-token')
+  await store.readInterfaceInventory()
+  const before = store.applied.value!.lan
+  assert.equal(setInterfaceRole(store.state.config!.lan, 'standby0', 'wan'), true)
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'reported', name: 'br0', transition: 'add' })
+  assert.equal(stageLANConfirmation(store.state.config!.lan, 'br0', evidence, br0), true)
+  assert.equal(store.legacyIngressWarning.value, undefined)
+  assert.deepEqual(store.applied.value!.lan, before)
+  assert.equal(writes.length, 0)
+  await store.apply()
+  assert.equal(writes.length, 1)
+  assert.deepEqual(writes[0]?.lan, { ...before, additional_wans: ['standby0'], confirmed_lans: { br0: evidence } })
+  assert.deepEqual(store.applied.value?.lan, { ...writes[0]!.lan, strict_ingress: true })
+})
+
+test('resetDraft invalidates both cached and pending primary inventory', async (t) => {
+  const prior: RouterInterface = { name: 'br0', up: true, ingress: 'active', lan_confirmation_candidate: 'a'.repeat(64) }
+  const reply = Promise.withResolvers<RouterInterface[]>()
+  const read = t.mock.method(api, 'interfaces', async () => [prior])
+  await store.readInterfaceInventory()
+  assert.equal(setInterfaceRole(store.state.config!.lan, 'standby0', 'wan'), true)
+  assert.equal(store.legacyIngressWarning.value?.risk, 'reported')
+  read.mock.mockImplementationOnce(() => reply.promise)
+  const pending = store.readInterfaceInventory()
+  store.resetDraft()
+  store.setDraft(config())
+  store.state.saved = JSON.stringify(store.state.config)
+  reply.resolve([prior])
+  await pending
+  assert.equal(setInterfaceRole(store.state.config!.lan, 'standby0', 'wan'), true)
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'unknown', name: 'br0', transition: 'add' })
 })
 
 test('a numbered secondary LAN can be requested while an ambiguous primary remains skipped', async (t) => {

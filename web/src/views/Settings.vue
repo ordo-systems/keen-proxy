@@ -63,7 +63,7 @@ const scopeRuntime = computed(() => {
 })
 watch([section, () => route.hash, scopeCapability], ([value, hash]) => {
   if (value !== 'network') return
-  if (hash === '#openwrt-scope-settings' || hash === '#interception-settings') {
+  if (hash === '#openwrt-scope-settings' || hash === '#interception-settings' || hash === '#expert-interface-settings') {
     const target = document.getElementById(hash.slice(1)) ??
       (hash === '#openwrt-scope-settings' ? document.getElementById('openwrt-scope-probe') : null)
     target?.scrollIntoView()
@@ -212,6 +212,7 @@ const themeOptions = computed(() => [
           <InterfaceRoleSettings
             :draft="cfg.lan" :applied="appliedLAN" :interfaces="routerInterfaces"
             :failed="inventoryFailed" :applying="store.state.applying" @refresh="refreshInventory"
+            :open-expert="route.hash === '#expert-interface-settings'"
           />
           <InterceptionBypassSettings :config="cfg" />
           <NAlert v-if="scopeCapability === 'failed'" id="openwrt-scope-probe" type="warning" role="status">

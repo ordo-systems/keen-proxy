@@ -28,6 +28,10 @@ confirmation Apply: both br0 and br2 intercept DNS/TCP/UDP
 restart: confirmed br0 and br2 still intercept DNS/TCP/UDP
 known WAN veto: both forged requests rejected; policy-only WAN forwards DNS/TCP/UDP natively
 topology veto: saved stale consent leaves br0 native and a new stale Apply is rejected
+standby Apply: strict single br0 forwards DNS/TCP/UDP natively
+standby removal: strict single br0 still forwards DNS/TCP/UDP natively
+single confirmation Apply: strict br0 intercepts DNS/TCP/UDP without br2
+single first Apply: standby and br0 consent persist; DNS/TCP/UDP intercepted before and after Apply and after restart
 EVIDENCE
 [ "$status" -eq 0 ] || exit "$status"
 echo "PASS: #264 required packet evidence is present with no reported gap"

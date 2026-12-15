@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { canRequestLAN, interfaceRoleRequest, lanConfirmationCandidate, lanRequestProblem, legacyPrimaryRisk, revokeLANConfirmation, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface, stageLANConfirmation } from '../src/interfaceRoles.ts'
+import { canRequestLAN, interfaceRoleRequest, lanConfirmationCandidate, lanRequestProblem, legacyPrimaryRisk, revokeLANConfirmation, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface, stageLANConfirmation, strictPrimaryRemovalRisk } from '../src/interfaceRoles.ts'
 import type { Config, RouterInterface } from '../src/types.ts'
 
 const guest: RouterInterface = { name: 'br-guest', up: true, role: 'lan', ingress: 'unselected', ipv4_subnets: ['192.0.2.0/24'] }
@@ -21,6 +21,19 @@ test('legacy risk distinguishes an active ambiguous primary from missing or supe
   draft.confirmed_lans = { br0: 'b'.repeat(64) }
   assert.equal(legacyPrimaryRisk(saved, draft, active), 'reported')
   assert.equal(legacyPrimaryRisk(saved, draft, { ...active, lan_confirmation_candidate: 'b'.repeat(64) }), undefined)
+})
+
+test('removing the last standby does not mask an unconfirmed strict primary but leaves ordinary and confirmed LANs alone', () => {
+  const saved = { interface: 'br0', wan: '', strict_ingress: true, additional_wans: ['backup0'] }
+  const draft: Config['lan'] = { interface: 'br0', wan: '', strict_ingress: true }
+  const digest = 'a'.repeat(64)
+  const skipped: RouterInterface = { ...uplink, name: 'br0', ingress: 'skipped', lan_confirmation_candidate: digest }
+  assert.equal(strictPrimaryRemovalRisk(saved, draft), 'unknown')
+  assert.equal(strictPrimaryRemovalRisk(saved, draft, skipped), 'reported')
+  assert.equal(strictPrimaryRemovalRisk(saved, { ...draft, additional_interfaces: [guest.name] }, skipped), undefined)
+  assert.equal(strictPrimaryRemovalRisk(saved, { ...draft, confirmed_lans: { br0: digest } }, skipped), undefined)
+  assert.equal(strictPrimaryRemovalRisk(saved, draft, { ...skipped, role: 'lan', ingress: 'active', lan_confirmation_candidate: undefined }), undefined)
+  assert.equal(strictPrimaryRemovalRisk({ ...saved, strict_ingress: false }, draft, skipped), undefined)
 })
 
 test('expert confirmation is limited to the exact selected LAN and evidence reviewed', () => {

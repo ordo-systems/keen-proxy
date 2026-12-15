@@ -218,7 +218,7 @@ func (l LAN) IsWAN(name string) bool {
 }
 
 func (l LAN) validate(add func(string, ...any)) {
-	wans := make(map[string]bool, len(l.AdditionalWANs)+1)
+	wans := make(map[string]bool)
 	if l.WAN != "" {
 		// The legacy scalar is an opaque exact-match exclusion, not a rule operand.
 		wans[l.WAN] = true

@@ -192,7 +192,7 @@ func testNFTSingleIngressTopology(t *testing.T) {
 		}
 		return top
 	}
-	snapshot(model.FirewallBackendIPTables, "", true)
+	snapshot(model.FirewallBackendIPTables, "interface is missing", false)
 	snapshot(model.FirewallBackendNFTables, "interface is missing", false)
 
 	link := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}
@@ -203,6 +203,7 @@ func testNFTSingleIngressTopology(t *testing.T) {
 		t.Fatal(err)
 	}
 	snapshot(model.FirewallBackendNFTables, "no IPv4 address", false)
+	snapshot(model.FirewallBackendIPTables, "no IPv4 address", false)
 	if err := netlink.AddrAdd(link, &netlink.Addr{IPNet: &net.IPNet{IP: net.IPv4(198, 51, 100, 1), Mask: net.CIDRMask(24, 32)}}); err != nil {
 		t.Fatal(err)
 	}

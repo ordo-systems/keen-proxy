@@ -14,6 +14,15 @@ const token = ref('')
 const tokenError = ref('')
 const signingIn = ref(false)
 const fakeIPReview = computed(() => fakeIPDraftReview(store.applied.value, store.state.config))
+const legacyIngress = store.legacyIngressWarning
+const ingressWarningKey = computed(() => {
+  const warning = legacyIngress.value
+  if (warning?.risk === 'notConfirmable') {
+    return warning.transition === 'remove' ? 'primaryStillSkippedNotConfirmable' : 'primarySkipNotConfirmable'
+  }
+  if (warning?.transition === 'remove') return warning.risk === 'reported' ? 'primaryStillSkipped' : 'primaryMayStaySkipped'
+  return warning?.risk === 'reported' ? 'primarySkip' : 'primaryMaySkip'
+})
 const fakeIPPreviewLimit = 3
 const udpError = store.dnsUDPError
 const warnUDPOptIn = computed(() => !props.dnsWarningVisible && !!store.state.config?.dns.udp_fallback &&
@@ -73,6 +82,15 @@ function cancelToken() {
     <RouterLink v-if="udpError" :to="{ name: 'settings', query: { section: 'dns' }, hash: '#dns-udp-fallback' }">
       {{ t(udpError) }}
     </RouterLink>
+    <NAlert v-if="legacyIngress" class="draft-ingress" type="warning" role="status">
+      {{ t(`interfaceRoles.confirmation.${ingressWarningKey}`, { name: legacyIngress.name }) }}
+      <RouterLink v-if="legacyIngress.risk === 'notConfirmable'" :to="{ name: 'settings', query: { section: 'network' } }">
+        {{ t('interfaceRoles.confirmation.networkSettings') }}
+      </RouterLink>
+      <RouterLink v-else :to="{ name: 'settings', query: { section: 'network' }, hash: '#expert-interface-settings' }">
+        {{ t('interfaceRoles.confirmation.reviewNetwork') }}
+      </RouterLink>
+    </NAlert>
     <div class="draft-buttons">
       <NButton type="primary" :loading="store.state.applying" :disabled="applyBlocked"
         :aria-describedby="warnUDPOptIn ? 'draft-udp-privacy' : undefined" @click="apply">
@@ -151,7 +169,7 @@ function cancelToken() {
   color: var(--muted);
 }
 .settings-draft .draft-buttons { flex-direction: row; }
-.draft-fake-ip, .draft-udp-warning { flex: 0 0 100%; min-width: 0; overflow-wrap: anywhere; }
+.draft-ingress, .draft-fake-ip, .draft-udp-warning { flex: 0 0 100%; min-width: 0; overflow-wrap: anywhere; }
 .draft-fake-ip ul { margin: 4px 0; padding-inline-start: 20px; }
 .draft-fake-ip p { margin: 4px 0; }
 .draft-fake-ip-links { display: flex; flex-wrap: wrap; gap: 4px 12px; }

@@ -1,5 +1,6 @@
 import { connectionChain } from './connectionDraft.ts'
 import { canonicalEntry } from './activation.ts'
+import { requestedLANs, requestedWANs } from './interfaceRoles.ts'
 import type { Config, Connection, DNSConfig, RouterInterface, Subscription } from './types'
 
 // Keep in sync with raw tunnel types accepted by internal/model/features.go.
@@ -65,15 +66,14 @@ export function dnsTunnelChoices<T extends { value: string }>(choices: T[], conn
 
 function dnsLANWAN(lan?: Config['lan']) {
   // The daemon defaults a cleared primary ingress to br0 before validating it.
-  return new Set([lan?.interface || 'br0', lan?.wan, ...(lan?.additional_interfaces ?? [])])
+  return new Set(lan ? [...requestedLANs(lan), ...requestedWANs(lan)] : ['br0'])
 }
 
-// Devices the daemon verified as outbound VPNs. Its LAN/WAN exclusion uses the
-// applied configuration, so also exclude the draft's own ingress and WAN names,
-// which may differ until the operator applies them.
+// Trust the daemon's DNS verification, not its separate ingress warning: a
+// policy uplink can still carry DNS. Also exclude explicit draft LAN/WAN names.
 export function dnsVPNInterfaces(interfaces: readonly RouterInterface[], lan?: Config['lan']): ReadonlySet<string> {
   const draftIngress = dnsLANWAN(lan)
-  return new Set(interfaces.filter(device => device.dns_vpn === true && !draftIngress.has(device.name)).map(device => device.name))
+  return new Set(interfaces.filter(device => !device.missing && device.dns_vpn === true && !draftIngress.has(device.name)).map(device => device.name))
 }
 
 // Keep existing resolver lists usable until the operator changes their order or contents.

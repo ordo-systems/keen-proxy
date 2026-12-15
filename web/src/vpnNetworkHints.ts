@@ -1,5 +1,6 @@
 import { canonicalEntry } from './activation.ts'
 import { inNet } from './lanDiscovery.ts'
+import { requestedLANs, requestedWANs } from './interfaceRoles.ts'
 import { routerInterfaceName } from './routerInterface.ts'
 import type { Config, RouterInterface } from './types'
 
@@ -19,11 +20,11 @@ function validPrefix(cidr: string): boolean {
 }
 
 export function isVPNIngress(name: string, lan: Draft['lan']): boolean {
-  return name === lan.interface || !!lan.additional_interfaces?.includes(name)
+  return requestedLANs(lan).includes(name)
 }
 
 function canUseHints(device: RouterInterface, lan: Draft['lan']): boolean {
-  if (device.name === lan.wan || device.name === 'lo' || device.role === 'wan' || device.role === 'lan') return false
+  if (device.missing || requestedWANs(lan).includes(device.name) || device.name === 'lo' || device.role === 'wan' || device.role === 'lan') return false
   return device.role === 'vpn-server' || (tunnelKinds.includes(device.kind ?? '') && isVPNIngress(device.name, lan))
 }
 

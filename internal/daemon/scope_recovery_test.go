@@ -168,6 +168,93 @@ func TestScopeTopologyDNSAddressLossGuardsWithoutRemovingOrdinaryRules(t *testin
 	}
 }
 
+func TestScopeTopologyCarrierConflictDropsScopedTCPAndRetriesOnReturn(t *testing.T) {
+	d, runner, eligible := scopeRecoveryDaemon(t, freeTCPPort(t), false)
+	core, ordinaryDNS := d.eng.Generation(), d.dns
+	conflict := eligible
+	conflict.ScopeIfIndex = 0
+	conflict.ScopeCarrierConflict = true
+	conflict.ScopeUnavailable = "scoped outbound interface is configured as WAN by alternate name"
+	noProbe := func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
+		t.Fatal("attempted to rebind scoped TCP while its carrier was excluded")
+		return nil
+	}
+	noDNS := func() error {
+		t.Fatal("attempted to bind scoped DNS before the scope was usable")
+		return nil
+	}
+	if _, ok := d.reconcileTopologyLocked(t.Context(), conflict, noProbe, noDNS); !ok {
+		t.Fatal("carrier conflict interrupted ordinary reconciliation")
+	}
+	assertGuardedScopeWithOrdinaryCore(t, d, runner, eligible)
+	// The fixture starts with an ordinary-only core. Keeping scoped TCP would
+	// attempt an unnecessary core restart (and a bind to the synthetic device).
+	if d.eng.Generation() != core || d.dns != ordinaryDNS {
+		t.Fatal("the carrier conflict attempted to start a scoped inlet")
+	}
+	if !strings.Contains(runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT") {
+		t.Fatal("ordinary interception on the scope ingress was lost")
+	}
+
+	probes := 0
+	if _, ok := d.reconcileTopologyLocked(t.Context(), eligible, func(_ context.Context, _ *netfilter.OpenWrtScopePlan, index int) error {
+		probes++
+		if index != eligible.ScopeIfIndex {
+			t.Errorf("scoped TCP retried on index %d, want %d", index, eligible.ScopeIfIndex)
+		}
+		return syscall.EADDRINUSE
+	}, noDNS); !ok || probes != 1 {
+		t.Fatalf("cleared carrier conflict did not allow a new bind attempt: ok=%t probes=%d", ok, probes)
+	}
+	assertGuardedScopeWithOrdinaryCore(t, d, runner, eligible)
+}
+
+func TestScopeTopologyProviderIngressDropsScopedTCPAndRetriesOnReturn(t *testing.T) {
+	d, runner, topology := scopeRecoveryDaemon(t, freeTCPPort(t), false)
+	ifIndex := topology.ScopeIfIndex
+	topology.ScopeIfIndex = 0
+	topology.Ingress = netfilter.IngressSelection{
+		Interfaces: []string{"br-home"},
+		Skipped:    []netfilter.IngressSkip{{Interface: "br-work", Reason: "provider default route"}},
+	}
+	topology.ProtectedInterfaces = map[string]string{"br-work": "provider default route"}
+	noProbe := func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
+		t.Fatal("attempted to rebind scoped TCP on protected ingress")
+		return nil
+	}
+	noDNS := func() error {
+		t.Fatal("attempted to bind scoped DNS before the scope was usable")
+		return nil
+	}
+	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, noProbe, noDNS); !ok {
+		t.Fatal("protected ingress interrupted ordinary reconciliation")
+	}
+	assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
+	_, applied, ok, scopeIngress := d.AppliedIngress()
+	if !ok || !slices.Equal(applied.Interfaces, []string{"br-home"}) || applied.Reason("br-work") == "" ||
+		scopeIngress != "br-work" {
+		t.Fatalf("unexpected applied ingress for protected scope: %+v (known=%t, scope=%q)", applied, ok, scopeIngress)
+	}
+
+	topology.ScopeIfIndex = ifIndex
+	topology.ProtectedInterfaces = nil
+	topology.Ingress = netfilter.IngressSelection{Interfaces: []string{"br-home", "br-work"}}
+	probes := 0
+	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, func(_ context.Context, _ *netfilter.OpenWrtScopePlan, index int) error {
+		probes++
+		if index != ifIndex {
+			t.Errorf("scoped TCP retried on index %d, want %d", index, ifIndex)
+		}
+		return syscall.EADDRINUSE
+	}, noDNS); !ok || probes != 1 {
+		t.Fatalf("eligible scope did not retry TCP binding: ok=%t probes=%d", ok, probes)
+	}
+	assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
+	if !strings.Contains(runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT") {
+		t.Fatal("ordinary interception did not return on the now-eligible scope ingress")
+	}
+}
+
 func TestScopeApplyRebindGuardsBeforePublicationWithoutDetachingJumps(t *testing.T) {
 	d, runner, topology := scopeRecoveryDaemon(t, freeTCPPort(t), false)
 	topology.ScopeIfIndex++
@@ -190,7 +277,22 @@ func TestScopeApplyRebindGuardsBeforePublicationWithoutDetachingJumps(t *testing
 	}
 }
 
-func TestScopeColdStartupRejectsMissingDNSAddress(t *testing.T) {
+func TestScopeColdStartupAndApplyRejectUnavailableScope(t *testing.T) {
+	for _, tc := range []struct {
+		reason          string
+		carrierConflict bool
+	}{
+		{reason: "scoped DNS listen address is not assigned to ingress"},
+		{reason: "scoped outbound interface is configured as WAN by alternate name", carrierConflict: true},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			checkScopeActivationRejectsUnavailable(t, tc.reason, tc.carrierConflict)
+		})
+	}
+}
+
+func checkScopeActivationRejectsUnavailable(t *testing.T, reason string, carrierConflict bool) {
+	t.Helper()
 	cfg := scopeRecoveryConfig(t, 10594)
 	cfg.Intercept.Mode = model.InterceptTProxy
 	cfg.Intercept.TCPPort = 10595
@@ -202,8 +304,9 @@ func TestScopeColdStartupRejectsMissingDNSAddress(t *testing.T) {
 	}
 	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{
-			Ingress:          netfilter.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()},
-			ScopeUnavailable: "scoped DNS listen address is not assigned to ingress",
+			Ingress:              netfilter.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()},
+			ScopeUnavailable:     reason,
+			ScopeCarrierConflict: carrierConflict,
 		}, nil
 	}
 	var activationErr error
@@ -215,8 +318,15 @@ func TestScopeColdStartupRejectsMissingDNSAddress(t *testing.T) {
 	d.mu.Unlock()
 	if err != nil || blocked == nil || !errors.Is(activationErr, compile.ErrOpenWrtScopeTopology) ||
 		runner.applyCalls != 0 || d.Status(t.Context()).DNS != "" {
-		t.Fatalf("startup with no scoped DNS address was not rejected before activation: blocked=%t err=%v activation=%v",
+		t.Fatalf("startup with unavailable scope was not rejected before activation: blocked=%t err=%v activation=%v",
 			blocked != nil, err, activationErr)
+	}
+	if _, _, known, scopeIngress := d.AppliedIngress(); known || scopeIngress != "br-work" {
+		t.Fatalf("blocked startup hid configured scope ingress: known=%t scope=%q", known, scopeIngress)
+	}
+	if err := d.Apply(t.Context(), d.Config()); !errors.Is(err, compile.ErrOpenWrtScopeTopology) ||
+		runner.applyCalls != 0 || d.Status(t.Context()).DNS != "" {
+		t.Fatalf("Apply with unavailable scope was not rejected before activation: %v", err)
 	}
 }
 

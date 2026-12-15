@@ -1,6 +1,8 @@
 import { canonicalEntry, entryIdentity } from './activation.ts'
 import { isUdpPortGroup } from './groups.ts'
+import { lanRequestProblem, requestedLANs, requestedWANs, validInterfaceName } from './interfaceRoles.ts'
 import type { Config, Connection, Group, RouterInterface } from './types.ts'
+export { primaryIngress } from './interfaceRoles.ts'
 
 // Mirrors internal/model/openwrt_scope.go for the panel's Apply guard.
 export type OpenWrtScopeField =
@@ -20,35 +22,17 @@ export interface OpenWrtScopeIssue {
   params?: Record<string, string | number>
 }
 
-const forbiddenInterfaceChars = '!"\',/:#\\*?[]'
-
-// The daemon accepts a Linux interface name up to IFNAMSIZ - 1 printable bytes.
-function validInterfaceName(name: string): boolean {
-  if (!name || name.length > 15 || name === '.' || name === '..' ||
-      name.startsWith('-') || name.endsWith('+')) return false
-  for (const ch of name) {
-    if (ch < '!' || ch > '~' || forbiddenInterfaceChars.includes(ch)) return false
-  }
-  return true
-}
-
-export function primaryIngress(lan: Config['lan']): string {
-  return lan.interface || 'br0' // model.Config.Defaults
-}
-
-function configuredIngress(config: Config): string[] {
-  return [primaryIngress(config.lan), ...(config.lan.additional_interfaces ?? [])]
-}
-
 export function scopeIngressOptions(config: Config, interfaces: RouterInterface[] | undefined) {
-  const names = new Set(configuredIngress(config).filter(name => name && name !== config.lan.wan && name !== 'lo'))
+  const wan = requestedWANs(config.lan)
+  const names = new Set(requestedLANs(config.lan).filter(name => name !== 'lo' && !wan.includes(name)))
   // Keep the selected value visible even if it is no longer in the LAN set.
   const selected = config.openwrt_scope?.ingress
   if (selected) names.add(selected)
   return [...names].map((name) => {
     const device = interfaces?.find(item => item.name === name)
     const label = device?.label?.trim()
-    const state = !interfaces ? undefined : !device ? 'missing' : !device.up ? 'down' : undefined
+    const state = wan.includes(name) || device?.ingress === 'skipped' || lanRequestProblem(device) === 'wan' ? 'blocked' :
+      !interfaces ? undefined : !device || device.missing ? 'missing' : !device.up ? 'down' : undefined
     return { value: name, label: label && label !== name ? `${label} (${name})` : name, state }
   })
 }
@@ -205,7 +189,7 @@ function scopeConnectionEligible(config: Config, connection: Connection | undefi
   if (!outbound || outbound.type !== 'direct' || Object.keys(outbound).length !== 2) return false
   const device = outbound.bind_interface
   if (typeof device !== 'string' || !validInterfaceName(device)) return false
-  return device !== 'lo' && device !== config.lan.wan && !configuredIngress(config).includes(device)
+  return device !== 'lo' && !requestedWANs(config.lan).includes(device) && !requestedLANs(config.lan).includes(device)
 }
 
 // Select a suitable group before entering private rules. That draft reservation
@@ -244,8 +228,8 @@ export function openWrtScopeIssueDetails(config: Config): OpenWrtScopeIssue[] {
     issues.push(issue('ndms', 'openwrtScope.issues.ndmsUnsupported'))
   }
 
-  const ingress = configuredIngress(config)
-  if (!validInterfaceName(scope.ingress) || scope.ingress === 'lo' || scope.ingress === config.lan.wan ||
+  const ingress = requestedLANs(config.lan)
+  if (!validInterfaceName(scope.ingress) || scope.ingress === 'lo' || requestedWANs(config.lan).includes(scope.ingress) ||
       !ingress.includes(scope.ingress)) {
     issues.push(issue('ingress', 'openwrtScope.issues.ingress'))
   }

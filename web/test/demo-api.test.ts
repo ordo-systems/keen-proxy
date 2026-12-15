@@ -247,7 +247,9 @@ test('demo validates then applies an interface profile without altering raw prof
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })
   const devices = await api.interfaces()
-  assert.deepEqual(devices, [
+  assert.equal(devices.find(device => device.name === original.lan.interface)?.ingress, 'unknown')
+  assert.ok(devices.filter(device => device.name !== original.lan.interface).every(device => device.ingress === 'unselected'))
+  assert.deepEqual(devices.map(({ ingress, ingress_reason, discovery_warning, ...device }) => device), [
     { name: 'br0', label: 'LAN', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.7.0/24'] },
     { name: 'br-guest', label: 'Guest', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.50.0/24'] },
     { name: 'eth3', label: 'Internet', up: true, kind: 'ether', role: 'wan', ipv4_subnets: ['198.51.100.0/24'] },
@@ -356,6 +358,58 @@ test('demo validates, applies and exports additional ingress interfaces in order
   draft.dns.listen = original.dns.listen
   assert.equal(Object.hasOwn((await api.saveConfig(draft)).lan, 'additional_interfaces'), false)
   assert.deepEqual((await api.previousConfig()).lan.additional_interfaces, names)
+})
+
+test('demo round-trips multiple manual WANs and distinguishes saved requests from runtime ingress', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = structuredClone(original)
+  draft.lan.wan = ''
+  draft.lan.additional_wans = ['wg0', 'future-wan0', 'future-wan-alternative-name']
+  draft.lan.additional_interfaces = ['future-lan0']
+  await api.validateConfig(draft)
+  assert.equal((await api.interfaces()).some(row => row.name === 'future-wan0'), false)
+  assert.deepEqual((await api.saveConfig(draft)).lan, draft.lan)
+  const rows = new Map((await api.interfaces()).map(row => [row.name, row]))
+  assert.equal(rows.get('wg0')?.dns_vpn, undefined)
+  assert.equal(rows.get('wg0')?.role, 'wan')
+  assert.equal(rows.get('wg0')?.discovery_warning, 'configured WAN interface')
+  assert.equal(rows.get('wg0')?.ingress_reason, 'Not configured for interception.')
+  assert.equal(rows.get('future-wan0')?.ingress, 'unselected')
+  assert.equal(rows.get('future-wan0')?.missing, true)
+  assert.equal(rows.get('future-lan0')?.ingress, 'unknown')
+  assert.equal(rows.get('future-lan0')?.missing, true)
+  assert.deepEqual((await readConfigExport(true)).lan.additional_wans, ['interface:3', 'interface:4', 'interface:5'])
+  for (const name of ['', 'lo', 'wg0', 'future-lan0', 'x'.repeat(128)]) {
+    draft.lan.additional_wans = ['wg0', name]
+    await assert.rejects(api.validateConfig(draft), /lan\.(additional_wans|additional_interfaces)/, name)
+  }
+  draft.lan.additional_wans = []
+  assert.equal(Object.hasOwn((await api.saveConfig(draft)).lan, 'additional_wans'), false)
+  for (const wan of ['lo', 'external link!']) {
+    draft.lan.wan = wan
+    assert.equal((await api.saveConfig(draft)).lan.wan, wan)
+  }
+})
+
+test('demo backup and support omit LAN confirmation evidence and retain strict ingress', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = structuredClone(original)
+  const name = 'private-lan'
+  const evidence = 'a'.repeat(64)
+  draft.lan.additional_interfaces = [name]
+  draft.lan.confirmed_lans = { [name]: evidence }
+  draft.lan.strict_ingress = true
+  await api.saveConfig(draft)
+  assert.deepEqual((await api.config()).lan.confirmed_lans, { [name]: evidence })
+  for (const redacted of [false, true]) {
+    const exported = await readConfigExport(redacted)
+    assert.equal(exported.lan.confirmed_lans, undefined)
+    assert.equal(exported.lan.strict_ingress, true)
+    assert.doesNotMatch(JSON.stringify(exported), new RegExp(evidence))
+    if (redacted) assert.doesNotMatch(JSON.stringify(exported), /private-lan/)
+  }
 })
 
 test('demo rejects incomplete bypass rules even when disabled and saves valid LAN scopes', async (t) => {

@@ -4,9 +4,10 @@ import { ApiError } from './apiError'
 import { dnsUDPOptInAvailable, dnsUpstreamsIncomplete, validDNSUDPEndpoint } from './dnsSettings'
 import { draftReview, matchGroups } from './draftReview'
 import { isLANClientIP, isLANNetworkCIDR } from './lanDiscovery'
+import { hasAdditionalInterfaceRoles, legacyPrimaryRisk, primaryIngress, sameInterfaceRoles, storedLANConfirmation, strictPrimaryRemovalRisk } from './interfaceRoles'
 import { openWrtScopeIssues } from './openwrtScope'
 import { t } from './i18n'
-import type { Client, Config, Device, Group, Status } from './types'
+import type { Client, Config, Device, Group, RouterInterface, Status } from './types'
 
 // All screens edit this shared draft; Apply sends it in one daemon reload.
 const state = reactive({
@@ -21,6 +22,10 @@ const state = reactive({
   tokenRequired: false,
 })
 const appliedConfig = computed(() => (state.saved ? (JSON.parse(state.saved) as Config) : null))
+// Shared Apply can use evidence from existing Settings and Clients reads. A
+// response for a previous applied config cannot establish the current risk.
+const primaryInventory = shallowRef<{ applied: Config; row?: RouterInterface }>()
+let inventoryRequest = 0
 // Explicit renames remember which saved occurrence the editable group came
 // from without persisting its review identity in the Apply payload.
 const renamedGroups = shallowRef(new WeakMap<Group, string>())
@@ -53,15 +58,6 @@ export function markConfiguredClient(client: Client) {
 
 export function isEditorOnlyClient(client: Client) {
   return editorOnlyClients.has(toRaw(client))
-}
-
-function sameIngress(a: Config['lan'], b: Config['lan']) {
-  // WAN is excluded from eligible ingress, so changing it can change the
-  // active interface set even when the configured LAN names stay the same.
-  if (a.interface !== b.interface || a.wan !== b.wan) return false
-  const left = new Set(a.additional_interfaces ?? [])
-  const right = new Set(b.additional_interfaces ?? [])
-  return left.size === right.size && [...left].every(name => right.has(name))
 }
 
 const invalidDNSUpstreams = computed(() => state.config !== null && dnsUpstreamsIncomplete(
@@ -136,7 +132,7 @@ function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> 
     }
     // Rows included in this successful save are configured devices now.
     for (const client of sentClients) markConfiguredClient(client)
-    if (!previousLAN || !sameIngress(previousLAN, cfg.lan)) {
+    if (!previousLAN || !sameInterfaceRoles(previousLAN, cfg.lan)) {
       void store.refreshDevices().catch(() => {}) // A failed refresh is not a failed save.
     }
     void store.refreshStatus().catch(() => {}) // A failed refresh is not a failed save.
@@ -169,6 +165,21 @@ export function panelTokenRefusal(e: unknown): boolean {
 // Records whether the current session entered from a trusted network.
 export const session = reactive({ trusted: false, network: '', ip: '' })
 
+// Backups can remove consent but cannot introduce it or undo a pending
+// revocation. Clone the preview before rebasing it onto the current revision.
+function prepareBackupDraft(preview: Config): Config {
+  const next = JSON.parse(JSON.stringify(preview)) as Config
+  const applied = appliedConfig.value?.lan
+  const draft = state.config?.lan
+  const offered = Object.entries(next.lan.confirmed_lans ?? {})
+  const retained = offered.filter(([name, digest]) =>
+    storedLANConfirmation(applied, name) === digest && storedLANConfirmation(draft, name) === digest)
+  if (retained.length) next.lan.confirmed_lans = Object.fromEntries(retained)
+  else delete next.lan.confirmed_lans
+  if (applied?.strict_ingress || draft?.strict_ingress || retained.length !== offered.length) next.lan.strict_ingress = true
+  return next
+}
+
 // Fill optional collections in place so draft editors can mutate them safely.
 // Null is inherit, same as omission. Do not invent an empty system object: that
 // would make an untouched older config differ from the saved baseline.
@@ -181,6 +192,8 @@ export function normalize(c: Config): Config {
   c.dns.upstreams ??= []
   if (c.dns.udp_fallback == null || c.dns.udp_fallback === '') delete c.dns.udp_fallback
   if (c.lan.additional_interfaces?.length === 0) delete c.lan.additional_interfaces
+  if (c.lan.additional_wans?.length === 0) delete c.lan.additional_wans
+  if (c.lan.confirmed_lans && !Object.keys(c.lan.confirmed_lans).length) delete c.lan.confirmed_lans
   for (const g of c.groups) g.entries ??= []
   for (const preset of c.local_presets ?? []) preset.entries ??= []
   c.filters ??= { sources:[],exceptions:[] }
@@ -273,6 +286,25 @@ export const store = {
   applied: appliedConfig,
   review: computed(() => draftReview(appliedConfig.value, state.config,
     group => renamedGroups.value.get(toRaw(group)))),
+  legacyIngressWarning: computed(() => {
+    const applied = appliedConfig.value
+    const draft = state.config?.lan
+    if (!applied || !draft) return
+    const row = primaryInventory.value?.applied === applied ? primaryInventory.value.row : undefined
+    const adding = hasAdditionalInterfaceRoles(draft)
+    const risk = adding ? legacyPrimaryRisk(applied.lan, draft, row) : strictPrimaryRemovalRisk(applied.lan, draft, row)
+    if (risk) return { risk, name: primaryIngress(draft), transition: adding ? 'add' : 'remove' }
+  }),
+  async readInterfaceInventory() {
+    const applied = appliedConfig.value
+    const request = ++inventoryRequest
+    primaryInventory.value = undefined
+    const rows = await api.interfaces()
+    if (applied && applied === appliedConfig.value && request === inventoryRequest) {
+      primaryInventory.value = { applied, row: rows.find(row => row.name === primaryIngress(applied.lan)) }
+    }
+    return rows
+  },
   invalidDNSUpstreams,
   dnsUDPError,
   invalidOpenWrtScope,
@@ -348,6 +380,7 @@ export const store = {
   // Replace only the draft; the saved snapshot remains the dirty-state baseline.
   setDraft(c: Config, { preserveUndo = false } = {}) {
     if (state.applying) return
+    if (!preserveUndo) c = prepareBackupDraft(c)
     // Backup previews may omit the runtime token; staging one is still an edit
     // to the current draft, not permission to overwrite a newer saved config.
     const revision = state.config?.revision
@@ -392,6 +425,8 @@ export const store = {
     pendingApply = undefined
     pendingScopeGroup.value = undefined
     devicesRequest++
+    inventoryRequest++
+    primaryInventory.value = undefined
     statusSettled = ++statusRequest
     state.applying = false
     removedOpenWrtScope.value = undefined

@@ -8,6 +8,7 @@ import { inspectFakeIPGroup } from '../fakeIP.ts'
 import { isGeoDownloadConnection } from '../geoip.ts'
 import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../groups.ts'
 import { inNet, isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
+import { validInterfaceName, validWANName } from '../interfaceRoles.ts'
 import { directSourceIP, directSourceKeys } from '../directSources.ts'
 import { validGeoSiteCatalogURL } from '../nativeRuleSets.ts'
 import { logLevels, maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DirectSourceAddress, type DirectSourceSettings, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
@@ -130,14 +131,27 @@ function validateIngress({ lan, dns, networks, clients }: Config) {
   const listen = dns.listen == null || dns.listen === '' ? '0.0.0.0:5354' : dns.listen
   const additional = lan.additional_interfaces ?? []
   if (!Array.isArray(additional)) throw new Error('lan.additional_interfaces: expected a list of interface names')
+  const additionalWANs = lan.additional_wans ?? []
+  if (!Array.isArray(additionalWANs)) throw new Error('lan.additional_wans: expected a list of interface names')
+  const wan = new Set<string>()
+  function checkWAN(field: string, name: string) {
+    if (typeof name !== 'string' || !validWANName(name)) {
+      throw new Error(`${field}: expected one non-loopback interface name`)
+    }
+    if (wan.has(name)) throw new Error(`${field}: duplicate interface ${JSON.stringify(name)}`)
+    wan.add(name)
+  }
+  // The legacy scalar remains an opaque exact-match exclusion.
+  if (lan.wan != null && typeof lan.wan !== 'string') throw new Error('lan.wan: expected a string')
+  if (lan.wan) wan.add(lan.wan)
+  additionalWANs.forEach((name, index) => checkWAN(`lan.additional_wans[${index}]`, name))
 
   const seen = new Set<string>()
   function check(field: string, name: string) {
-    if (typeof name !== 'string' || !name.length || name.length > 15 ||
-      name.startsWith('-') || name.endsWith('+') || name === '.' || name === '..' || /[^\x21-\x7e]|[!"',\/:#\\*?[\]]/.test(name)) {
+    if (typeof name !== 'string' || !validInterfaceName(name)) {
       throw new Error(`${field}: expected one interface name (use lan.additional_interfaces for more)`)
     }
-    if (name === 'lo' || name === lan.wan) throw new Error(`${field}: cannot use loopback or the configured WAN interface`)
+    if ((name === 'lo' && additional.length) || wan.has(name)) throw new Error(`${field}: cannot use loopback or the configured WAN interface`)
     if (seen.has(name)) throw new Error(`${field}: duplicate interface ${JSON.stringify(name)}`)
     seen.add(name)
   }
@@ -413,8 +427,10 @@ export function createDemo(now: () => number = () => Date.now()) {
       delete saved.api.tls_key_file
     }
     saved.lan.interface = primary
+    saved.lan.wan ??= ''
     saved.dns.listen = listen
     if (!saved.lan.additional_interfaces?.length) delete saved.lan.additional_interfaces
+    if (!saved.lan.additional_wans?.length) delete saved.lan.additional_wans
     if (!saved.geosite_url) delete saved.geosite_url
     for (const group of saved.groups ?? []) {
       if (!group.udp_ports?.length) delete group.udp_ports

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -208,6 +209,181 @@ func TestAdditionalLANInterfacesAPIAndBackup(t *testing.T) {
 	cleared := do(t, h, "PUT", "/api/config", `{"lan":{"interface":"br0","additional_interfaces":[]}}`, "secret", lan)
 	if cleared.Code != http.StatusOK || strings.Contains(cleared.Body.String(), "additional_interfaces") {
 		t.Fatalf("clear: %d %s", cleared.Code, cleared.Body)
+	}
+}
+
+func TestAdditionalWANsAPIAndBackup(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	const primary = " primary-wan+ "
+	preview := do(t, h, "POST", "/api/config/import", `{"yaml":"lan: {wan: '`+primary+`', additional_wans: [backup-wan, policy-wan]}"}`, s.Token, lan)
+	if preview.Code != http.StatusOK || d.applied != nil {
+		t.Fatalf("preview: %d %s", preview.Code, preview.Body)
+	}
+	if w := do(t, h, "PUT", "/api/config", preview.Body.String(), s.Token, lan); w.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", w.Code, w.Body)
+	}
+	current := do(t, h, "GET", "/api/config", "", s.Token, lan)
+	want := []string{"backup-wan", "policy-wan"}
+	var got struct {
+		LAN struct {
+			WAN  string   `json:"wan"`
+			More []string `json:"additional_wans"`
+		} `json:"lan"`
+	}
+	if err := json.Unmarshal(current.Body.Bytes(), &got); current.Code != http.StatusOK || err != nil ||
+		got.LAN.WAN != primary || !slices.Equal(got.LAN.More, want) {
+		t.Fatalf("GET: %d %s (%v)", current.Code, current.Body, err)
+	}
+
+	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
+	var support struct {
+		LAN struct {
+			WAN  string   `yaml:"wan"`
+			More []string `yaml:"additional_wans"`
+		} `yaml:"lan"`
+	}
+	if err := yaml.Unmarshal(redacted.Body.Bytes(), &support); redacted.Code != http.StatusOK || err != nil ||
+		support.LAN.WAN != "interface:2" || !slices.Equal(support.LAN.More, []string{"interface:3", "interface:4"}) ||
+		strings.Contains(redacted.Body.String(), "-wan") {
+		t.Fatalf("support export: %d %s (%v)", redacted.Code, redacted.Body, err)
+	}
+	backup := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
+	restored := previewYAMLBackup(t, h, backup, s.Token)
+	if restored.LAN.WAN != primary || !slices.Equal(restored.LAN.AdditionalWANs, want) {
+		t.Fatalf("portable backup after redaction lost WANs: %+v", restored.LAN)
+	}
+
+	bad := do(t, h, "PUT", "/api/config", `{"lan":{"wan":"","additional_wans":[null]}}`, s.Token, lan)
+	if bad.Code != http.StatusUnprocessableEntity || !strings.Contains(bad.Body.String(), "lan.additional_wans[0]") ||
+		d.cfg.LAN.WAN != primary || !slices.Equal(d.cfg.LAN.AdditionalWANs, want) {
+		t.Fatalf("null entry applied: %d %s", bad.Code, bad.Body)
+	}
+	bad = do(t, h, "PUT", "/api/config", `{"lan":{"wan":["ppp0"]}}`, s.Token, lan)
+	if bad.Code != http.StatusBadRequest || d.cfg.LAN.WAN != primary {
+		t.Fatalf("WAN accepted as array: %d %s", bad.Code, bad.Body)
+	}
+	cleared := do(t, h, "PUT", "/api/config", `{"lan":{"wan":"","additional_wans":[]}}`, s.Token, lan)
+	if cleared.Code != http.StatusOK || strings.Contains(cleared.Body.String(), "additional_wans") ||
+		!strings.Contains(cleared.Body.String(), `"wan":""`) {
+		t.Fatalf("clear: %d %s", cleared.Code, cleared.Body)
+	}
+}
+
+func TestLANConfirmationsAreNotPortable(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	const name = "private-lan"
+	digest := strings.Repeat("ab", 32)
+	cfg, err := model.Parse([]byte("lan: {interface: " + name + ", confirmed_lans: {" + name + ": " + digest + "}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.cfg = cfg
+	current := do(t, h, "GET", "/api/config", "", s.Token, lan)
+	if current.Code != http.StatusOK || !strings.Contains(current.Body.String(), `"confirmed_lans":{"`+name+`":"`+digest+`"}`) {
+		t.Fatalf("full configuration lost confirmation: %d %s", current.Code, current.Body)
+	}
+
+	backup := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
+	if backup.Code != http.StatusOK || !strings.Contains(backup.Body.String(), "strict_ingress: true") ||
+		strings.Contains(backup.Body.String(), "confirmed_lans") || strings.Contains(backup.Body.String(), digest) {
+		t.Fatalf("portable backup did not drop confirmation and require strict ingress: %d %s", backup.Code, backup.Body)
+	}
+	restored, err := json.Marshal(previewYAMLBackup(t, h, backup, s.Token))
+	if err != nil || !bytes.Contains(restored, []byte(`"strict_ingress":true`)) || bytes.Contains(restored, []byte(`"confirmed_lans"`)) {
+		t.Fatalf("portable preview lost strict ingress or introduced confirmation: %s (%v)", restored, err)
+	}
+
+	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
+	if redacted.Code != http.StatusOK || !strings.Contains(redacted.Body.String(), "redacted: true") ||
+		strings.Contains(redacted.Body.String(), "confirmed_lans") || strings.Contains(redacted.Body.String(), name) ||
+		strings.Contains(redacted.Body.String(), digest) {
+		t.Fatalf("support YAML exposed confirmation: %d %s", redacted.Code, redacted.Body)
+	}
+
+	for _, header := range []string{"", "schema_version: 2\ngroups: []\n"} {
+		injected := httptest.NewRecorder()
+		h.ServeHTTP(injected, yamlImportRequest(strings.NewReader(header+"lan: {interface: "+name+", confirmed_lans: {"+name+": "+digest+"}}"), s.Token))
+		if injected.Code != http.StatusBadRequest || !strings.Contains(injected.Body.String(), "lan.confirmed_lans") ||
+			strings.Contains(injected.Body.String(), digest) || d.applied != nil {
+			t.Fatalf("portable preview accepted or exposed injected confirmation: %d %s", injected.Code, injected.Body)
+		}
+	}
+	again := do(t, h, "GET", "/api/config", "", s.Token, lan)
+	if again.Code != http.StatusOK || again.Body.String() != current.Body.String() {
+		t.Fatalf("exports or preview changed the live configuration: %d %s", again.Code, again.Body)
+	}
+}
+
+type previousDraftDaemon struct {
+	*fakeDaemon
+	previous    *model.Config
+	configReads int
+}
+
+func (d *previousDraftDaemon) Config() *model.Config {
+	d.configReads++
+	return d.fakeDaemon.Config()
+}
+
+func (d *previousDraftDaemon) PreviousConfig() (*model.Config, error) {
+	return d.previous, nil
+}
+
+func TestPreviousConfigFiltersLANConfirmations(t *testing.T) {
+	old := strings.Repeat("a", 64)
+	changed := strings.Repeat("b", 64)
+	kept := strings.Repeat("c", 64)
+	stored := map[string]string{"br0": old, "br1": kept}
+	onlyKept := map[string]string{"br1": kept}
+	for _, tc := range []struct {
+		name       string
+		noCurrent  bool
+		grants     map[string]string
+		want       map[string]string
+		wantStrict bool
+	}{
+		{name: "revoked", grants: onlyKept, want: onlyKept, wantStrict: true},
+		{name: "no current grants", wantStrict: true},
+		{name: "no current snapshot", noCurrent: true, wantStrict: true},
+		{name: "changed", grants: map[string]string{"br0": changed, "br1": kept}, want: onlyKept, wantStrict: true},
+		{name: "identical grants", grants: map[string]string{"br0": old, "br1": kept, "br2": changed}, want: stored},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, d := newServer()
+			previous := &model.Config{LAN: model.LAN{
+				Interface: "br0", AdditionalInterfaces: []string{"br1"}, ConfirmedLANs: maps.Clone(stored),
+			}}
+			var wantRevision string
+			if tc.noCurrent {
+				d.cfg = nil
+			} else {
+				wantRevision = "live-revision"
+				d.cfg.Revision = wantRevision
+				d.cfg.LAN.AdditionalInterfaces = []string{"br1", "br2"}
+				d.cfg.LAN.ConfirmedLANs = maps.Clone(tc.grants)
+			}
+			dd := &previousDraftDaemon{fakeDaemon: d, previous: previous}
+			s.D = dd
+			w := do(t, s.Handler(), "GET", "/api/config/previous", "", s.Token, lan)
+			var draft model.Config
+			if err := json.Unmarshal(w.Body.Bytes(), &draft); err != nil || w.Code != http.StatusOK ||
+				draft.LAN.Interface != "br0" || !slices.Equal(draft.LAN.AdditionalInterfaces, []string{"br1"}) ||
+				!maps.Equal(draft.LAN.ConfirmedLANs, tc.want) || draft.LAN.StrictIngress != tc.wantStrict {
+				t.Fatalf("previous draft LAN did not retain only current grants: %d %s (%v)", w.Code, w.Body, err)
+			}
+			if draft.Revision != wantRevision || dd.configReads != 1 {
+				t.Fatalf("draft revision = %q after %d live reads, want %q from one live snapshot", draft.Revision, dd.configReads, wantRevision)
+			}
+			if previous.Revision != "" || previous.LAN.StrictIngress || !maps.Equal(previous.LAN.ConfirmedLANs, stored) {
+				t.Fatalf("previous snapshot changed: revision=%q LAN=%+v", previous.Revision, previous.LAN)
+			}
+			if d.applyCalls != 0 || (d.cfg != nil && (d.cfg.Revision != wantRevision || d.cfg.LAN.StrictIngress ||
+				!maps.Equal(d.cfg.LAN.ConfirmedLANs, tc.grants))) {
+				t.Fatal("reading previous draft changed the live configuration")
+			}
+		})
 	}
 }
 

@@ -32,7 +32,7 @@ func (d *Daemon) watch(ctx context.Context) {
 		// Rollback may stay pending while the previous ingress is unavailable.
 		// Keep its detached guard alive without depending on an fw4 event.
 		d.ensureDetachedScopeGuard(retryCtx)
-		if err := d.restoreConfigurationLocked(retryCtx, prev); err != nil {
+		if err := d.restoreConfigurationLocked(retryCtx, prev, d.rollbackIngress, nil); err != nil {
 			d.log.Error("retry previous configuration", "reason", configFailureReason(err))
 		}
 		return

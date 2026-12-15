@@ -45,6 +45,13 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, daemon.ErrConfigStarting.Error())
 		return
 	}
+	backup := *c
+	if len(backup.LAN.ConfirmedLANs) != 0 {
+		// Confirmations apply only to the router where they were granted.
+		backup.LAN.ConfirmedLANs = nil
+		backup.LAN.StrictIngress = true
+	}
+	c = &backup
 	name := "keenproxy-backup.yaml"
 	redacted := r.URL.Query().Get("redacted") == "1"
 	if redacted {
@@ -76,6 +83,9 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		cp.LAN.WAN = alias("interface", cp.LAN.WAN)
 		for i, name := range cp.LAN.AdditionalInterfaces {
 			cp.LAN.AdditionalInterfaces[i] = alias("interface", name)
+		}
+		for i, name := range cp.LAN.AdditionalWANs {
+			cp.LAN.AdditionalWANs[i] = alias("interface", name)
 		}
 		// Clients.vue can store a detected kernel name as a network label.
 		// Alias every network name in the support-only export without guessing
@@ -125,9 +135,7 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		name = "keenproxy-support-redacted.yaml"
 	} else {
 		// Change only the backup's wire version, not the live snapshot.
-		cp := *c
-		cp.SchemaVersion = portableSchemaVersion
-		c = &cp
+		c.SchemaVersion = portableSchemaVersion
 	}
 	raw, err := c.Marshal()
 	if err != nil {
@@ -160,6 +168,26 @@ func (s *Server) previousConfig(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "Previous configuration could not be read: "+configstore.DiagnosticReason(err))
 		return
+	}
+	if c != nil && len(c.LAN.ConfirmedLANs) != 0 {
+		// The stored snapshot remains intact for recovery. A restore draft
+		// must not resurrect confirmations that are no longer active.
+		draft := *c
+		var grants map[string]string
+		if current := s.D.Config(); current != nil {
+			grants = current.LAN.ConfirmedLANs
+			// A later change must make this draft stale, not regrant a confirmation.
+			draft.Revision = current.Revision
+		}
+		draft.LAN.ConfirmedLANs = make(map[string]string)
+		for name, digest := range c.LAN.ConfirmedLANs {
+			if active, ok := grants[name]; ok && active == digest {
+				draft.LAN.ConfirmedLANs[name] = digest
+			} else {
+				draft.LAN.StrictIngress = true
+			}
+		}
+		c = &draft
 	}
 	writeJSON(w, http.StatusOK, c)
 }

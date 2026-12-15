@@ -123,8 +123,13 @@ networks:
   - {name: LAN, cidr: 192.168.77.0/24, mode: split}
 YAML
 
+# Seed the #264 upgrade check before any Apply can mark ingress as strict.
+sed -e 's/^intercept: {mode: redirect}$/intercept: {mode: tproxy}/' \
+	-e 's/cidr: 192\.168\.77\.0\/24, mode: split/cidr: 192.168.0.0\/16, mode: split/' \
+	/tmp/config.yaml >/tmp/wan-264-legacy.yaml
+
 start_main() {
-	$KEENPROXY -config /tmp/config.yaml -rule-sets /tmp/rule-sets -watch 1s \
+	$KEENPROXY -config "${1:-/tmp/config.yaml}" -rule-sets "${2:-/tmp/rule-sets}" -watch 1s \
 		-iptables /usr/sbin/iptables -iptables-restore /usr/sbin/iptables-restore >>/tmp/keenproxy.log 2>&1 &
 	KPID=$!
 }
@@ -490,12 +495,52 @@ resource_http() {
 }
 # These scenarios intentionally build each draft from the same baseline.
 # Authorize its replacement against the currently applied revision.
-apply_snapshot() {
+apply_snapshot() (
 	revision=$(api_get config | python3 -c 'import json,sys; print(json.load(sys.stdin)["revision"])') || return 1
 	draft=$(python3 -c 'import json,sys; c=json.load(sys.stdin); c["revision"]=sys.argv[1]; print(json.dumps(c))' "$revision") || return 1
-	printf '%s\n' "$draft" | curl -fsS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-		--data-binary @- http://127.0.0.1:8086/api/config >/dev/null
-}
+	if response=$(printf '%s\n' "$draft" | curl --fail-with-body -sS -m 15 -X PUT \
+		-H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+		--data-binary @- --write-out '\n%{http_code}' http://127.0.0.1:8086/api/config); then
+		return 0
+	else
+		rc=$?
+	fi
+	if [ "$rc" = 22 ]; then
+		# Authenticated Apply errors can include raw local file or profile data.
+		# Print only a fixed diagnosis, never the request or free-form API text.
+		printf '%s\n' "$response" | python3 -c '
+import json, re, sys
+body, _, status = sys.stdin.read().rstrip("\n").rpartition("\n")
+status = status if re.fullmatch(r"[45][0-9]{2}", status) else "unknown"
+try:
+    error = json.loads(body).get("error", "")
+except (AttributeError, ValueError):
+    error = ""
+detail = error.casefold() if isinstance(error, str) else ""
+hints = (
+    "engine restart deferred: live traffic appeared",
+    "native SRS file is missing or damaged",
+    "native SRS activation requires completed startup recovery",
+    "configuration could not be applied; rollback failed",
+    "prepare runtime topology snapshot",
+    "preflight TPROXY policy routing",
+    "native nftables preflight",
+    "iptables migration preflight",
+    "configuration revision is stale",
+    "address already in use",
+    "address not available",
+    "context deadline exceeded",
+    "iptables-restore",
+    "lan.confirmed_lans",
+    "invalid configuration",
+)
+reason = next((hint for hint in hints if hint.casefold() in detail),
+              "unrecognized API reason (response omitted)")
+print(f"Apply failed (HTTP {status}): {reason}")
+' >&2 || :
+	fi
+	return "$rc"
+)
 python3 - "$ACTIVATION_TMP/baseline.json" "$ACTIVATION_TMP/resources.json" "$ACTIVATION_TMP" <<'PY'
 import json, pathlib, sys
 config = json.load(open(sys.argv[1]))
@@ -822,15 +867,17 @@ ok "activation: disabled primary and intermediate bypassed; all-off network/clie
 # (not a timeout) is the negative control for unselected and removed ingress.
 for net in 78 79; do
 	ip netns add "client$net"
+	iface="lan$net"
 	if [ "$net" = 79 ]; then
-		ip link add lan79 type bridge
+		iface=br2
+		ip link add br2 type bridge
 		ip link add veth-79 type veth peer name eth0 netns client79
-		ip link set veth-79 master lan79 up
+		ip link set veth-79 master br2 up
 	else
-		ip link add "lan$net" type veth peer name eth0 netns "client$net"
+		ip link add "$iface" type veth peer name eth0 netns "client$net"
 	fi
-	ip addr add "192.168.$net.1/24" dev "lan$net"
-	ip link set "lan$net" up
+	ip addr add "192.168.$net.1/24" dev "$iface"
+	ip link set "$iface" up
 	ip -n "client$net" addr add "192.168.$net.10/24" dev eth0
 	ip -n "client$net" link set eth0 up
 	ip -n "client$net" link set lo up
@@ -841,7 +888,7 @@ ip -n client78 addr add 192.168.78.11/24 dev eth0 # DNS bypass source on additio
 # Neither protected destination is private or covered by a source policy.
 ip addr add 192.0.2.1/24 dev br0
 ip -n client addr add 192.0.2.10/24 dev eth0
-ip addr add 198.18.79.1/24 dev lan79
+ip addr add 198.18.79.1/24 dev br2
 ip -n client79 addr add 198.18.79.10/24 dev eth0
 # A more-specific WAN route overlaps the primary LAN aggregate.
 ip route add 192.0.2.128/25 dev veth-w src 198.51.100.1
@@ -947,7 +994,7 @@ PY
 	ok "TCP, UDP, and QUIC from additional ingress respect the router's $iface forwarding deny"
 )
 check_inter_lan_deny client br0 192.0.2.10 192.0.2.0/24
-check_inter_lan_deny client79 lan79 198.18.79.10 198.18.79.0/24
+check_inter_lan_deny client79 br2 198.18.79.10 198.18.79.0/24
 
 ip netns exec wan python3 -u -c "$lan_http" 192.0.2.130 >/tmp/wan-carve-out.log 2>&1 &
 WAN_CARVE_PID=$!
@@ -963,7 +1010,7 @@ ip route del 192.0.2.128/25 dev veth-w
 ip -n client addr del 192.0.2.10/24 dev eth0
 ip addr del 192.0.2.1/24 dev br0
 ip -n client79 addr del 198.18.79.10/24 dev eth0
-ip addr del 198.18.79.1/24 dev lan79
+ip addr del 198.18.79.1/24 dev br2
 ok "an overlapping, more-specific connected WAN route still uses the proxy"
 
 # A bare main-table route (no matching interface address) can appear
@@ -987,7 +1034,7 @@ wait_protected_route 203.0.113.128/25 3 || fail "watchdog did not bypass a newly
 api_get config | python3 -c '
 import json, sys
 c = json.load(sys.stdin)
-c["lan"]["additional_interfaces"] = ["lan79"]
+c["lan"]["additional_interfaces"] = ["br2"]
 c["dns"]["listen"] = "0.0.0.0:8086"  # the panel already occupies this TCP listener
 print(json.dumps(c))
 ' | curl -sS -m 15 -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
@@ -999,11 +1046,16 @@ ip route del 203.0.113.128/25 dev lan78
 wait_protected_route 203.0.113.128/25 0 || fail "watchdog kept bypassing a removed prefix"
 ok "watchdog protects and retires bare directly connected routes on additional ingress"
 
-probe_lan() { # namespace, client IPv4, expected DNS answer, expected WAN peer, fresh source port base
+probe_lan() ( # namespace, client IPv4, expected DNS answer, expected WAN peer, fresh source port base
 	for transport in +notcp +tcp; do
+		name="$5-${transport#+}.ads.test"
 		answer=$(ip netns exec "$1" dig "$transport" -b "$2#$5" +short +time=2 +tries=1 \
-			@198.51.100.3 "$5.ads.test" A) || fail "DNS $transport from $2 (probe $5)"
+			@198.51.100.3 "$name" A) || fail "DNS $transport from $2 (probe $5)"
 		[ "$answer" = "$3" ] || fail "DNS $transport from $2 (probe $5): '$answer', want '$3'"
+		if [ "$3" = 198.51.100.2 ]; then
+			grep -Fq "query[A] $name from $2" /tmp/dnsmasq.log ||
+				fail "DNS $transport did not reach WAN from $2 (probe $5)"
+		fi
 	done
 	ip netns exec "$1" curl -fsS -m 3 --noproxy '*' --interface "$2" --local-port "$(($5 + 1))" \
 		"http://198.51.100.3/?multi-lan=$5" >/dev/null || fail "HTTP from $2 (probe $5)"
@@ -1022,12 +1074,25 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
     reply = s.recv(1024)
     assert reply == payload + b" " + peer.encode(), reply
 PY
-}
+)
 probe_lan client   192.168.77.10 0.0.0.0      198.51.100.1 22300
 probe_lan client78 192.168.78.10 0.0.0.0      198.51.100.1 22310
 probe_lan client78 192.168.78.11 198.51.100.2 198.51.100.1 22320
 probe_lan client79 192.168.79.10 198.51.100.2 192.168.79.10 22330
 ok "both selected ingress interfaces intercept DNS, TCP, and UDP TPROXY; DNS bypass and unselected ingress stay direct"
+
+wait_ingress() { # interface, "present" or "absent"
+	for i in $(seq 1 30); do
+		if iptables-save | grep -q " -i $1 "; then
+			[ "$2" = present ] && return 0
+		else
+			[ "$2" = absent ] && return 0
+		fi
+		sleep 0.2
+	done
+	return 1
+}
+. /work/test/netns/wan-exclusions.sh
 
 # Remove only the interface, keeping the eligible CIDR and TPROXY active.
 api_get config | python3 -c 'import json,sys; c=json.load(sys.stdin); del c["lan"]["additional_interfaces"]; print(json.dumps(c))' |
@@ -1469,17 +1534,6 @@ ip addr add 192.168.76.1/24 dev lan76
 # A dynamic completed neighbor (0x2) is what the ARP reader accepts; a
 # permanent entry (0x6) would never make the Off exclusion testable.
 ping -c1 -W1 192.168.76.10 >/dev/null || fail "router cannot ARP the numbered ingress client"
-wait_ingress() { # interface, "present" or "absent"
-	for i in $(seq 1 30); do
-		if iptables-save | grep -q " -i $1 "; then
-			[ "$2" = present ] && return 0
-		else
-			[ "$2" = absent ] && return 0
-		fi
-		sleep 0.2
-	done
-	return 1
-}
 wait_ingress lan76 present || { iptables-save; fail "numbered ingress did not gain rules"; }
 answer=$(ip netns exec client76 dig +short +time=2 +tries=1 @198.51.100.3 numbered.ads.test A)
 [ "$answer" = "0.0.0.0" ] || fail "numbered ingress DNS: '$answer'"

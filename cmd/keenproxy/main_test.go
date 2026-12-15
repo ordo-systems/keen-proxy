@@ -274,6 +274,13 @@ func TestDryRunReportsProtectedPrefixReadFailure(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "configured DNS address is not present") {
 		t.Fatalf("dry-run did not reject unavailable scope: %v", err)
 	}
+
+	_, err = dryRunOutput(configPath, "", dir, false, func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{ScopeCarrierConflict: true, ScopeUnavailable: "carrier tun-fixture is a WAN"}, nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "WAN") || strings.Contains(err.Error(), "tun-fixture") {
+		t.Fatalf("dry-run must explain the WAN conflict without naming the carrier: %v", err)
+	}
 }
 
 func TestDryRunRejectsUnverifiedRouterVPNForDNS(t *testing.T) {

@@ -25,7 +25,7 @@ const visible = {
   databases: ['name', 'position', 'enabled', 'kind'],
   ndms_profiles: ['all_groups'],
   api: ['listen', 'no_token_from'],
-  lan: ['interface', 'wan', 'additional_interfaces'],
+  lan: ['interface', 'wan', 'additional_interfaces', 'additional_wans', 'confirmed_lans'],
   intercept: ['mode', 'tcp_port', 'udp_port', 'fwmark', 'route_table'],
   dns: ['listen', 'route', 'connection', 'failure', 'block_encrypted', 'firefox_canary', 'bypass_sources'],
   filters: ['exceptions'],
@@ -77,6 +77,11 @@ function routeLabels(saved: Config, draft: Config) {
 
 function display(routes: Map<string, string>, field: string, value: unknown): string {
   if (value == null || value === '') return '—'
+  if (field === 'confirmed_lans' && typeof value === 'object') {
+    // Review the interfaces, not the opaque device evidence.
+    const names = Object.keys(value)
+    return names.length > 4 ? t('review.items', { n: names.length }) : names.map(label).join(', ') || '—'
+  }
   if (typeof value === 'boolean') return t(value ? 'review.on' : 'review.off')
   if (typeof value === 'number') return String(value)
   if (Array.isArray(value)) return value.length > 4 ? t('review.items', { n: value.length }) : value.map(label).join(', ') || '—'

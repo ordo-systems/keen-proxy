@@ -410,8 +410,11 @@ func compileDryRun(cfg *model.Config, configPath, arpPath, ruleSetDir string, re
 		return reject(fmt.Errorf("%s: %w", stage, err), stage+" failed")
 	}
 	if topology.ScopeUnavailable != "" {
-		return reject(fmt.Errorf("OpenWrt scope unavailable: %s", topology.ScopeUnavailable),
-			"OpenWrt scope unavailable: check the configured ingress and DNS listen address")
+		reason := "OpenWrt scope unavailable: check the configured ingress and DNS listen address"
+		if topology.ScopeCarrierConflict {
+			reason = "OpenWrt scope unavailable: the selected tunnel is configured as a WAN"
+		}
+		return reject(fmt.Errorf("OpenWrt scope unavailable: %s", topology.ScopeUnavailable), reason)
 	}
 	if topology.Ingress.Interfaces == nil {
 		topology.Ingress.Interfaces = cfg.LAN.IngressInterfaces()

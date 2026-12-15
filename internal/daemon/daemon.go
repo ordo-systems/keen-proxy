@@ -149,12 +149,13 @@ type Daemon struct {
 	checkTProxyRoute       func(netfilter.TProxyRoute) (bool, error)
 	preflightTProxyRoute   func(netfilter.TProxyRoute) error
 
-	plan           netfilter.Plan
-	planOn         bool           // entry jumps may be installed (also after a partial install)
-	planPending    bool           // installation failed after the plan and its dependencies were prepared
-	installedScope netfilter.Plan // last committed nft scope, independent of legacy plan rollback
-	scopeMayExist  bool           // includes startup orphans and transactions with uncertain completion
-	firewallRun    firewallReconciliation
+	plan             netfilter.Plan
+	planOn           bool           // entry jumps may be installed (also after a partial install)
+	planPending      bool           // installation failed after the plan and its dependencies were prepared
+	ingressInstalled bool           // the current plan's firewall installation is known
+	installedScope   netfilter.Plan // last committed nft scope, independent of legacy plan rollback
+	scopeMayExist    bool           // includes startup orphans and transactions with uncertain completion
+	firewallRun      firewallReconciliation
 	// dependenciesPending marks rule-set files or engine state that may be
 	// partially updated. Jumps stay detached until a full republish succeeds.
 	dependenciesPending bool
@@ -187,6 +188,7 @@ type Daemon struct {
 
 	// rollbackPending keeps the previous configuration until its plan dependencies are ready.
 	rollbackPending *model.Config
+	rollbackIngress []string // eligibility associated with the retained neighbor snapshot
 
 	// geoStore owns downloaded IP databases; geoWake triggers a check.
 	geoStore  *geoip.Store
@@ -563,10 +565,14 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	d.syncNativeSRSLocked(cfg)
 	d.live.Store(cfg)
 	d.publishClientsLocked(time.Now())
-	d.dnsAdmission.Resume()
-	d.log.Info("keenProxy started", "mode", cfg.Intercept.Mode, "sources", d.plan.SourceCount(), "dns", d.dns.Addr(), "startup_elapsed_ms", time.Since(started).Milliseconds())
+	dnsAddr := "inactive"
+	if d.dns != nil {
+		d.dnsAdmission.Resume()
+		dnsAddr = d.dns.Addr()
+	}
+	d.log.Info("keenProxy started", "mode", cfg.Intercept.Mode, "sources", d.plan.SourceCount(), "dns", dnsAddr, "startup_elapsed_ms", time.Since(started).Milliseconds())
 	d.audit("system", "Start keenProxy", "core", "ok",
-		fmt.Sprintf("interception %s, sources %d, DNS %s", cfg.Intercept.Mode, d.plan.SourceCount(), d.dns.Addr()))
+		fmt.Sprintf("interception %s, sources %d, DNS %s", cfg.Intercept.Mode, d.plan.SourceCount(), dnsAddr))
 	if ctx.Err() == nil && d.opt.OnStartupActive != nil {
 		d.opt.OnStartupActive()
 	}

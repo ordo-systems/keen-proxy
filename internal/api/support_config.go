@@ -25,6 +25,11 @@ func supportConfig(c *model.Config, alias func(kind, value string) string) any {
 			"additional_interfaces": supportList(c.LAN.AdditionalInterfaces, func(name string) string {
 				return p("interface", name)
 			}),
+			"additional_wans": supportList(c.LAN.AdditionalWANs, func(name string) string {
+				return p("interface", name)
+			}),
+			"confirmed_lan_count": len(c.LAN.ConfirmedLANs),
+			"strict_ingress":      c.LAN.StrictIngress,
 		},
 		"dns": p.dns(c.DNS),
 		"intercept": supportFields{

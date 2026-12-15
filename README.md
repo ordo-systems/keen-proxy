@@ -26,7 +26,7 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 
 ## What works today
 
-- Device and network policies across multiple IPv4 ingress interfaces: split routing, full tunneling, direct access, and per-device overrides identified by MAC address.
+- Device and network policies across multiple IPv4 ingress interfaces: split routing, full tunneling, direct access, and per-device overrides identified by MAC address. WAN assignments exclude uplinks from interception without changing provider priority.
 - Domain, IP/CIDR, UDP destination port (TPROXY), and IP database groups with configurable priority within each routing phase. Global block groups run first. Split routing also supports [binary sing-box rule sets](https://ordo-systems.github.io/keen-proxy/user-guide/#native-srs) from files or public HTTPS URLs.
 - Domain detection from TLS SNI or HTTP Host, with a bounded IPv4 DNS-answer cache as a fallback when the connection has no readable hostname.
 - WireGuard, AmneziaWG 2/3 single-peer `.conf` profiles, supported sing-box connection links, raw sing-box outbounds/endpoints, and embedded TrustTunnel.

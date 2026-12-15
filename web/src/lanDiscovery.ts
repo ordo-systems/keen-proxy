@@ -1,4 +1,5 @@
 import { normalizeMAC } from './mac.ts'
+import { lanRequestProblem, requestedLANs, requestedWANs } from './interfaceRoles.ts'
 import type { Config, Mode, Network, RouterInterface } from './types'
 
 function ip4(s: string): number | null {
@@ -44,7 +45,7 @@ interface DiscoveredLAN {
 export function discoveredLANs(inventory: readonly RouterInterface[]) {
   const subnets = new Map<string, DiscoveredLAN>()
   for (const device of inventory) {
-    if (device.role !== 'lan') continue
+    if (device.missing || device.role !== 'lan') continue
     for (const cidr of device.ipv4_subnets ?? []) {
       if (!range(cidr)) continue
       const subnet = subnets.get(cidr)
@@ -93,8 +94,9 @@ export function discoveredLANState(config: Draft, subnet: DiscoveredLAN, context
   const selected = range(subnet.cidr)!
   const [start, end] = selected
   const device = subnet.devices[0]
-  const ingress = device.name === config.lan.interface || !!config.lan.additional_interfaces?.includes(device.name)
-  const otherIngress = [config.lan.interface, ...(config.lan.additional_interfaces ?? [])].filter(name => name !== device.name)
+  const requested = requestedLANs(config.lan)
+  const ingress = requested.includes(device.name)
+  const otherIngress = requested.filter(name => name !== device.name)
   // An enrolled ingress need not be a LAN suggestion, but a host address
   // alone does not identify its client subnet.
   const unknownIngress = context.inventory !== undefined && otherIngress.some(name =>
@@ -103,7 +105,7 @@ export function discoveredLANState(config: Draft, subnet: DiscoveredLAN, context
       return bounds && bounds[0] !== bounds[1]
     })))
   const ingressSubnets = (context.inventory ?? [])
-    .filter(other => other.name !== device.name && (other.name === config.lan.interface || config.lan.additional_interfaces?.includes(other.name)))
+    .filter(other => otherIngress.includes(other.name))
     .flatMap(other => other.ipv4_subnets ?? [])
   const ingressRanges = ingressSubnets.flatMap(cidr => {
     const bounds = range(cidr)
@@ -133,7 +135,8 @@ export function discoveredLANState(config: Draft, subnet: DiscoveredLAN, context
     : subnet.devices.length > 1 ? 'ambiguous'
     : (subnet.overlapping || ingressRanges.some(known => overlaps(selected, known))) ? 'discoveredOverlap'
     : unknownIngress ? 'unknownIngress'
-    : device.name === config.lan.wan ? 'wan'
+    : requestedWANs(config.lan).includes(device.name) || lanRequestProblem(device) === 'wan' ? 'wan'
+    : device.ingress === 'skipped' || (!ingress && device.ingress && lanRequestProblem(device)) ? 'blockedIngress'
     : !ingress && otherPolicy ? 'otherPolicy'
     : !ingress && hasOtherClientPolicy(config, subnet, context, ingressSubnets) ? 'otherClient'
     : undefined

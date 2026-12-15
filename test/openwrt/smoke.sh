@@ -136,11 +136,22 @@ assert_tproxy_rule() {
     rules=$(iptables -w -t mangle -S PREROUTING)
     test "$(printf '%s\n' "$rules" | grep -cFx -- '-A PREROUTING -j KEENPROXY_UDP')" = 1
     rules=$(iptables -w -t mangle -S KEENPROXY_UDP)
-    printf '%s\n' "$rules" | grep -qF -- ' -j TPROXY '
+    printf '%s\n' "$rules" | grep -F -- ' -i kp-smoke-lan ' | grep -qF -- ' -j TPROXY '
+    rules=$(iptables-save)
+    if printf '%s\n' "$rules" | grep -E '^-A KEENPROXY_.* -j (REDIRECT|TPROXY|REJECT)( |$)' |
+        grep -vF -- ' -i kp-smoke-lan '; then
+        echo 'iptables interception must be scoped to the LAN, not either WAN' >&2
+        exit 1
+    fi
 }
 apply() { api -X PUT -H 'Content-Type: application/json' --data-binary "@$1" "$base/config" >/dev/null; }
+assert_manual_wans() {
+    test "$(jsonfilter -i "$1" -e '@.lan.wan')" = kp-smoke-wan
+    test "$(jsonfilter -i "$1" -e '@.lan.additional_wans[*]')" = kp-smoke-stby
+}
 
 # The legacy IPv4 inventory is not authoritative for this backend.
+test "$(jsonfilter -i /tmp/tproxy.json -e '@.lan.wan')" = kp-smoke-wan
 readiness=$(api "$base/diagnostics/tproxy")
 printf 'TPROXY readiness: %s\n' "$readiness"
 assert_active tproxy
@@ -184,6 +195,23 @@ assert_active tproxy
 assert_tproxy_rule
 echo 'OpenWrt: saved TPROXY and TPROXY → REDIRECT → TPROXY passed'
 
+# Use the existing veth facility to model a numbered standby with no default
+# route; a manual exclusion must not need netifd or Keenetic discovery.
+test ! -S /var/run/ndm.core.socket
+ip link add kp-smoke-stby type veth peer name kp-smoke-peer
+ip addr add 203.0.113.1/24 dev kp-smoke-stby
+ip link set kp-smoke-peer up
+ip link set kp-smoke-stby up
+api "$base/config" >/tmp/current.json
+sed 's/"wan"[[:space:]]*:[[:space:]]*"kp-smoke-wan"/&,"additional_wans":["kp-smoke-stby"]/' \
+    /tmp/current.json >/tmp/standby.json
+apply /tmp/standby.json
+api "$base/config" >/tmp/current.json
+assert_manual_wans /tmp/current.json
+assert_tproxy_rule
+probe_udp 198.51.100.10
+echo 'PASS: authenticated Apply adds a manual standby without intercepting either WAN in iptables'
+
 assert_no_nft_table() {
     tables=$(nft list tables)
     if printf '%s\n' "$tables" | grep -qxF "table $1 $2"; then
@@ -218,6 +246,11 @@ assert_native_interception() {
     assert_native_hook quic_guard 'type filter hook forward priority -5;' 'reject'
     hooks=$(nft list table ip keenproxy)
     test "$(printf '%s\n' "$hooks" | grep -cE '^[[:space:]]*type [^[:space:]]+ hook ')" = 4
+    if printf '%s\n' "$hooks" | grep -E '[[:space:]](redirect to|tproxy to|reject)([[:space:]]|$)' |
+        grep -vF 'iifname "kp-smoke-lan"'; then
+        echo 'Native nftables interception must be scoped to the LAN, not either WAN' >&2
+        exit 1
+    fi
     # Detached iptables chains may remain, but no jump can reach them.
     rules=$(iptables-save)
     if printf '%s\n' "$rules" | grep -Eq ' -(j|g) KEENPROXY_'; then
@@ -277,6 +310,8 @@ for i in $(seq 1 10); do
     sleep 1
 done
 assert_native_interception
+api "$base/config" >/tmp/current.json
+assert_manual_wans /tmp/current.json
 audit=$(api "$base/journal/audit?target=firewall&limit=1")
 event=$(printf '%s' "$audit" | jsonfilter -e '@.entries[0].id')
 test -n "$event"
@@ -334,12 +369,38 @@ traffic_pid=
 # daemon restart or a direct edit of either firewall.
 api "$base/config/previous" >/tmp/previous.json
 test "$(jsonfilter -i /tmp/previous.json -e '@.firewall.backend')" = iptables
+assert_manual_wans /tmp/previous.json
 apply /tmp/previous.json
 assert_firewall_status iptables
 assert_no_nft_table ip keenproxy
 assert_tproxy_rule
 probe_udp 198.51.100.10
 echo 'PASS: applying the previous config rolls back to iptables only'
+
+# Remove only the test standby from the latest draft. The WAN edit permanently
+# enabled strict ingress; every other LAN field must return to the startup value.
+api "$base/config" >/tmp/current.json
+sed 's/,[[:space:]]*"additional_wans"[[:space:]]*:[[:space:]]*\[[^]]*\]//' \
+    /tmp/current.json >/tmp/restore-lan.json
+apply /tmp/restore-lan.json
+api "$base/config" >/tmp/current.json
+if [ "$(jsonfilter -i /tmp/current.json -e '@.lan.strict_ingress')" != true ]; then
+    echo 'FAIL: standby removal did not retain strict ingress' >&2
+    exit 1
+fi
+lan_without_strict_ingress() {
+    jsonfilter -i "$1" -e '@.lan' |
+        sed 's/,[[:space:]]*"strict_ingress"[[:space:]]*:[[:space:]]*true\([[:space:]]*}\)$/\1/'
+}
+original_lan=$(lan_without_strict_ingress /tmp/tproxy.json)
+restored_lan=$(lan_without_strict_ingress /tmp/current.json)
+if [ -z "$original_lan" ] || [ "$restored_lan" != "$original_lan" ]; then
+    echo 'FAIL: restored LAN fields differ from startup independently of strict ingress' >&2
+    exit 1
+fi
+ip link del kp-smoke-stby
+assert_tproxy_rule
+probe_udp 198.51.100.10
 
 kill "$pid"
 wait "$pid"

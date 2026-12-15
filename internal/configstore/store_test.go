@@ -261,6 +261,60 @@ func TestPanelTLSPathsSurviveMigration(t *testing.T) {
 	}
 }
 
+func TestWANsSurviveMigrationAndSnapshots(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	putFile(t, path, []byte("lan: {interface: br0, wan: ' eth+ '}\n"))
+	if err := Migrate(path); err != nil {
+		t.Fatal(err)
+	}
+	wantLegacy := model.LAN{Interface: "br0", WAN: " eth+ "}
+	if got := loadCurrent(t, path).LAN; !reflect.DeepEqual(got, wantLegacy) {
+		t.Fatalf("migration changed legacy LAN: %+v", got)
+	}
+
+	cfg := parseFixture(t, []byte(`lan: {interface: br0, wan: "", additional_wans: [ppp0, eth4]}`))
+	saveConfig(t, path, cfg)
+	wantMulti := model.LAN{Interface: "br0"}
+	wantMulti.AdditionalWANs = []string{"ppp0", "eth4"}
+	if got := loadCurrent(t, path).LAN; !reflect.DeepEqual(got, wantMulti) {
+		t.Fatalf("managed settings lost WAN list: %+v", got)
+	}
+	if got := loadPrevious(t, path).LAN; !reflect.DeepEqual(got, wantLegacy) {
+		t.Fatalf("previous changed legacy WAN: %+v", got)
+	}
+
+	cfg.LAN.WAN = "eth3"
+	saveConfig(t, path, cfg)
+	if got := loadPrevious(t, path).LAN; !reflect.DeepEqual(got, wantMulti) {
+		t.Fatalf("previous lost WAN list or populated empty scalar: %+v", got)
+	}
+}
+
+func TestConfirmedLANsSurviveManagedSaveAndPrevious(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	digest := strings.Repeat("12ab", 16)
+	cfg := parseFixture(t, []byte("lan: {interface: br0, confirmed_lans: {br0: "+digest+"}, strict_ingress: true}"))
+	checkConfirmation := func(c *model.Config) {
+		t.Helper()
+		if !c.LAN.StrictIngress || !reflect.DeepEqual(c.LAN.ConfirmedLANs, map[string]string{"br0": digest}) {
+			t.Fatalf("stored LAN confirmation changed: %+v", c.LAN)
+		}
+	}
+	clone := cfg.Clone()
+	checkConfirmation(clone)
+	delete(clone.LAN.ConfirmedLANs, "br0")
+	checkConfirmation(cfg)
+
+	saveConfig(t, path, cfg)
+	checkConfirmation(loadCurrent(t, path))
+	cfg.LAN.ConfirmedLANs = nil
+	saveConfig(t, path, cfg)
+	if got := loadCurrent(t, path).LAN; len(got.ConfirmedLANs) != 0 || !got.StrictIngress {
+		t.Fatalf("revocation changed strict ingress or was not saved: %+v", got)
+	}
+	checkConfirmation(loadPrevious(t, path))
+}
+
 func TestDirectSourcesSurviveMigrationAndSnapshots(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	putFile(t, path, []byte(`

@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 
@@ -13,7 +14,7 @@ import (
 // A nil lookup uses kernel evidence; the offline demo supplies synthetic evidence.
 func ValidateDNSRouterVPN(cfg *model.Config, lookup func(string) bool) error {
 	if lookup == nil {
-		lookup = DNSRouterVPN
+		lookup = func(device string) bool { return VerifiedDNSRouterVPN(device, cfg.LAN) }
 	}
 	for _, device := range dnsRouterVPNs(cfg, cfg.DNS) {
 		if !lookup(device) {
@@ -27,7 +28,7 @@ func ValidateDNSRouterVPN(cfg *model.Config, lookup func(string) bool) error {
 // but keeps DNS interception active if a tunnel or its routes are not up yet.
 func validateSavedDNSRouterVPN(cfg *model.Config) error {
 	for _, device := range dnsRouterVPNs(cfg, cfg.DNS) {
-		if knownNonDNSVPN(device) {
+		if knownNonDNSVPN(device, cfg.LAN) {
 			return unavailableDNSVPN(device)
 		}
 	}
@@ -56,12 +57,25 @@ func dnsRouterVPNs(cfg *model.Config, dns model.DNS) map[string]string {
 	return devices
 }
 
+// The dialer retains the WAN exclusions from the listener's configuration.
+func dnsRouterVPNPolicyChanged(prev, next *model.Config) bool {
+	before, after := dnsRouterVPNs(prev, prev.DNS), dnsRouterVPNs(next, next.DNS)
+	return !maps.Equal(before, after) ||
+		len(after) != 0 && !slices.Equal(prev.LAN.WANInterfaces(), next.LAN.WANInterfaces())
+}
+
 func unavailableDNSVPN(device string) error {
 	return fmt.Errorf("DNS interface %q is not a verified outbound VPN", device)
 }
 
 func denyDNSDirect(context.Context, string, string, string) (net.Conn, error) {
 	return nil, fmt.Errorf("DNS: direct in connection chain, use an explicit fallback")
+}
+
+// A manual WAN exclusion also applies to the canonical name of that link.
+func dnsVPNExcluded(lan model.LAN, name string, aliases []string) bool {
+	return name == lan.Interface || slices.Contains(lan.AdditionalInterfaces, name) ||
+		lan.IsWAN(name) || slices.ContainsFunc(aliases, lan.IsWAN)
 }
 
 // dnsVPNDialer denies invalid saved configurations too, without preventing
@@ -77,9 +91,9 @@ func dnsVPNDialer(routes *model.Config, dns model.DNS) dnsDirectDial {
 			return denyDNSDirect(ctx, network, address, tag)
 		}
 		lan := routes.LAN
-		if device == lan.Interface || device == lan.WAN || slices.Contains(lan.AdditionalInterfaces, device) {
+		if dnsVPNExcluded(lan, device, nil) {
 			return nil, unavailableDNSVPN(device)
 		}
-		return dialDNSRouterVPN(ctx, network, address, device)
+		return dialDNSRouterVPN(ctx, network, address, device, lan)
 	}
 }

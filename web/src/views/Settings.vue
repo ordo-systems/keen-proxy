@@ -7,16 +7,16 @@ import UpdateSettings from '../components/UpdateSettings.vue'
 import SystemSettings from '../components/SystemSettings.vue'
 import OpenWrtScopeSettings from '../components/OpenWrtScopeSettings.vue'
 import InterceptionBypassSettings from '../components/InterceptionBypassSettings.vue'
+import InterfaceRoleSettings from '../components/InterfaceRoleSettings.vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { NButton, NCard, NForm, NFormItem, NInput, NInputNumber, NRadioGroup, NRadio, NDynamicInput, NAlert, NSelect, useMessage } from 'naive-ui'
-import { Shield, Network, MapPin, Unlock } from '@lucide/vue'
+import { Shield, MapPin, Unlock } from '@lucide/vue'
 import { api } from '../api'
 import { session, store } from '../store'
 import { LOCALES, locale, setLocale, type Locale } from '../i18n'
 import { themePreference, type ThemePreference } from '../theme'
 import { useTProxyReadiness } from '../useTProxyReadiness'
-import { primaryIngress } from '../openwrtScope'
 import { useOpenWrtScopeDiscovery } from '../useOpenWrtScopeDiscovery'
 import { isUdpPortGroup } from '../groups'
 
@@ -49,7 +49,13 @@ const {
   interfaces: routerInterfaces,
   capability: scopeCapability,
   retry: retryScopeDiscovery,
-} = useOpenWrtScopeDiscovery(() => section.value === 'network', api)
+  inventoryFailed,
+  refreshInventory,
+} = useOpenWrtScopeDiscovery(() => section.value === 'network', {
+  interfaces: store.readInterfaceInventory,
+  features: api.features,
+}, () => store.applied.value)
+const appliedLAN = computed(() => store.applied.value?.lan)
 const appliedScope = computed(() => store.applied.value?.openwrt_scope)
 const scopeRuntime = computed(() => {
   const { status, statusError } = store.state
@@ -61,36 +67,12 @@ watch([section, () => route.hash, scopeCapability], ([value, hash]) => {
     document.getElementById('dns-udp-fallback')?.scrollIntoView()
   }
   if (value !== 'network') return
-  if (hash === '#openwrt-scope-settings' || hash === '#interception-settings') {
+  if (hash === '#openwrt-scope-settings' || hash === '#interception-settings' || hash === '#expert-interface-settings') {
     const target = document.getElementById(hash.slice(1)) ??
       (hash === '#openwrt-scope-settings' ? document.getElementById('openwrt-scope-probe') : null)
     target?.scrollIntoView()
   }
 }, { immediate: true, flush: 'post' })
-
-const enteredInterface = ref('')
-const additionalInterfaces = computed<string[]>({
-  get: () => cfg.value.lan.additional_interfaces ?? [],
-  set: (names) => {
-    if (names.length > additionalInterfaces.value.length) enteredInterface.value = ''
-    if (names.length) cfg.value.lan.additional_interfaces = names
-    else delete cfg.value.lan.additional_interfaces
-  },
-})
-const additionalInterfaceOptions = computed(() => {
-  const { wan } = cfg.value.lan
-  const primary = primaryIngress(cfg.value.lan)
-  const interfaces = routerInterfaces.value ?? []
-  // Keep selected names removable, even when missing or recognized as WAN.
-  const names = new Set(additionalInterfaces.value)
-  const eligible = (name: string) => name !== primary && name !== wan && name !== 'lo'
-  const entered = enteredInterface.value
-  if (entered && eligible(entered) && !interfaces.some(row => row.name === entered && row.role === 'wan')) names.add(entered)
-  for (const { name, role } of interfaces) {
-    if (eligible(name) && role !== 'wan') names.add(name)
-  }
-  return Array.from(names, name => ({ value: name, label: name }))
-})
 
 const {
   result: tproxyResult,
@@ -231,31 +213,11 @@ const themeOptions = computed(() => [
             </NForm>
           </NCard>
 
-          <NCard size="small">
-            <template #header><span class="hdr"><Network :size="16" /> {{ t('settings.routerNet') }}</span></template>
-            <NForm label-placement="top">
-              <NFormItem :label="t('settings.lan')"><NInput v-model:value="cfg.lan.interface" class="mono" placeholder="br0" /></NFormItem>
-              <NFormItem :label="t('settings.additionalLAN')" :label-props="{ for: 'additional-lan' }">
-                <NSelect
-                  v-model:value="additionalInterfaces"
-                  :options="additionalInterfaceOptions"
-                  :filter="(input, option) => !input || option.value === input"
-                  :placeholder="t('settings.additionalLANPlaceholder')"
-                  :input-props="{ id: 'additional-lan', 'aria-describedby': 'additional-lan-hint', spellcheck: false }"
-                  multiple filterable show-on-focus
-                  @search="enteredInterface = $event"
-                  @update:show="shown => { if (!shown) enteredInterface = '' }"
-                />
-                <template #feedback>
-                  <span id="additional-lan-hint">
-                    {{ t('settings.additionalLANHint') }}<br />
-                    {{ t('settings.additionalLANDNSHint') }}
-                  </span>
-                </template>
-              </NFormItem>
-              <NFormItem :label="t('settings.wan')"><NInput v-model:value="cfg.lan.wan" class="mono" placeholder="eth3" /></NFormItem>
-            </NForm>
-          </NCard>
+          <InterfaceRoleSettings
+            :draft="cfg.lan" :applied="appliedLAN" :interfaces="routerInterfaces"
+            :failed="inventoryFailed" :applying="store.state.applying" @refresh="refreshInventory"
+            :open-expert="route.hash === '#expert-interface-settings'"
+          />
           <InterceptionBypassSettings :config="cfg" />
           <NAlert v-if="scopeCapability === 'failed'" id="openwrt-scope-probe" type="warning" role="status">
             {{ t('openwrtScope.capabilityFailed') }}

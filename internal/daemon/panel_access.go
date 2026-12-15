@@ -38,6 +38,7 @@ func CheckPanelAccess(ctx context.Context, current, next *model.Config) error {
 	// A token-exempt session must not disable the persistent audit trail.
 	if current == nil || current.System.EffectiveLogLevel() != next.System.EffectiveLogLevel() ||
 		!reflect.DeepEqual(current.API, next.API) ||
+		len(newLANConfirmations(current.LAN.ConfirmedLANs, next.LAN.ConfirmedLANs)) != 0 ||
 		dnsClientIPNeedsToken(current.DNS, next.DNS) || !dnsDestinationsApproved(current, next) ||
 		rawProfilesNeedToken(current, next) {
 		return ErrPanelAccess

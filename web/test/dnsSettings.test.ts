@@ -7,6 +7,20 @@ const primary = 'https://one.example/dns-query'
 const secondary = 'tls://two.example:853'
 const extra = '192.0.2.53'
 
+test('verified policy-only VPN remains a DNS choice until explicitly assigned a LAN or WAN role', () => {
+  const inventory: RouterInterface[] = [{ name: 'wg0', up: true, dns_vpn: true, role: 'wan', discovery_warning: 'ambiguous default route in table 4096' }]
+  const lan = { interface: 'br0', wan: '' }
+  const connections: Connection[] = [{ id: 'wg', name: 'WG', type: 'singbox', outbound: { type: 'direct', bind_interface: 'wg0' } }]
+  const choices = [{ value: 'wg' }]
+  const verified = dnsVPNInterfaces(inventory, lan)
+  assert.deepEqual(dnsTunnelChoices(choices, connections, 'direct', [], verified, lan), choices)
+  for (const assigned of [{ ...lan, additional_wans: ['wg0'] }, { ...lan, additional_interfaces: ['wg0'] }]) {
+    assert.deepEqual([...dnsVPNInterfaces(inventory, assigned)], [])
+    assert.deepEqual(dnsTunnelChoices(choices, connections, 'direct', [], verified, assigned), [])
+    assert.match(dnsTunnelError(connections, 'wg', 'direct', [], verified, assigned)!, /configured as LAN or WAN/)
+  }
+})
+
 test('UDP provider addresses become explicit port 53 endpoints only for usable literals', () => {
   assert.equal(dnsUDPProfileEndpoint('76.76.2.2'), '76.76.2.2:53')
   assert.equal(dnsUDPProfileEndpoint('2001:db8::53'), '[2001:db8::53]:53')

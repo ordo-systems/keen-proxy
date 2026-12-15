@@ -62,6 +62,15 @@ test('explicit LAN selection stages split and one ingress; off preserves DNS, in
   assert.equal(draft.networks[2].cidr, guest.cidr)
 })
 
+test('LAN discovery does not enroll a detected subnet whose interface was requested as WAN', () => {
+  const draft: Pick<Config, 'lan' | 'networks'> = config()
+  draft.lan.additional_wans = ['br-guest']
+  const before = structuredClone(draft)
+  assert.equal(discoveredLANState(draft, guest).blocked, 'wan')
+  setDiscoveredLANMode(draft, guest, 'Guest', 'split')
+  assert.deepEqual(draft, before)
+})
+
 test('selection reuses a matching edited policy and blocks broader, narrower and ambiguous subnets', () => {
   const draft: Pick<Config, 'lan' | 'networks'> = config()
   const existing = { name: 'My edited guest network', cidr: '192.168.50.99/24', mode: 'full' as const, target: 'nl' }

@@ -146,7 +146,7 @@ async function loadInventory() {
   inventoryFailed.value = false
   manualOverride.value = false
   try {
-    inventory.value = await api.interfaces()
+    inventory.value = await store.readInterfaceInventory()
   } catch {
     inventory.value = []
     inventoryFailed.value = true

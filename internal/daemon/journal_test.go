@@ -1,10 +1,42 @@
 package daemon
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
+
+func TestConfigChangesLANConsentAndWANExclusions(t *testing.T) {
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	before := &model.Config{LAN: model.LAN{
+		WAN: "private-old-wan", AdditionalWANs: []string{"private-old-backup"},
+		ConfirmedLANs: map[string]string{"private-revoked": a, "private-replaced": a, "private-unchanged": b},
+	}}
+	after := &model.Config{LAN: model.LAN{
+		WAN: "private-new-wan", AdditionalWANs: []string{"private-new-backup"},
+		StrictIngress: true, ConfirmedLANs: map[string]string{"private-added": a, "private-replaced": b, "private-unchanged": b},
+	}}
+	want := "primary WAN exclusion changed; additional WAN exclusions changed; strict ingress enabled; LAN confirmations: 1 granted, 1 changed, 1 revoked"
+	if got := configChanges(before, after); got != want {
+		t.Fatalf("audit summary = %q, want %q", got, want)
+	}
+	same := *after
+	same.LAN = after.Clone().LAN
+	if got := configChanges(after, &same); got != "no changes" {
+		t.Fatalf("unchanged consent and WAN exclusions reported as %q", got)
+	}
+	if got := configChanges(nil, &model.Config{LAN: model.LAN{
+		ConfirmedLANs: map[string]string{"private-added": a},
+	}}); got != "first start; LAN confirmations: 1 granted, 0 changed, 0 revoked" {
+		t.Fatalf("initial confirmation reported as %q", got)
+	}
+	if got := configChanges(&model.Config{}, &model.Config{LAN: model.LAN{
+		ConfirmedLANs: map[string]string{}, AdditionalWANs: []string{},
+	}}); got != "no changes" {
+		t.Fatalf("empty consent and WAN exclusions reported as %q", got)
+	}
+}
 
 func TestConfigChangesSubscriptionOrder(t *testing.T) {
 	before := &model.Config{}

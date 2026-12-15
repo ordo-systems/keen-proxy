@@ -10,19 +10,20 @@ import (
 // eligible ingress interfaces. Callers must use one snapshot per decision so
 // firewall rules cannot mix route and interface views from different moments.
 type Topology struct {
-	ProtectedPrefixes   []netip.Prefix
-	ProtectedInterfaces map[string]string // Linux names excluded by WAN or default-route evidence, with reasons
-	Ingress             IngressSelection
-	PrimaryIfIndex      int    // primary device for ordinary FakeIP DNS; zero if ineligible
-	ScopeIfIndex        int    // scoped socket device when both ingress and DNS address are eligible
-	ScopeUnavailable    string // scoped DNS address is unavailable on an otherwise eligible ingress
+	ProtectedPrefixes    []netip.Prefix
+	ProtectedInterfaces  map[string]string // Linux names excluded by WAN or default-route evidence, with reasons
+	Ingress              IngressSelection
+	PrimaryIfIndex       int    // primary device for ordinary FakeIP DNS; zero if ineligible
+	ScopeIfIndex         int    // scoped socket device when both ingress and DNS address are eligible
+	ScopeUnavailable     string // scoped DNS address or direct carrier is unavailable
+	ScopeCarrierConflict bool   // scoped direct carrier resolves to an explicitly configured WAN
 }
 
 // ReadConfigTopology uses the same snapshot policy for activation and dry-run.
 // On Linux, every backend checks live WAN protection even on a single LAN.
 func ReadConfigTopology(cfg *model.Config) (Topology, error) {
 	if cfg.OpenWrtScope != nil {
-		return ReadScopedTopology(cfg.LAN, cfg.OpenWrtScope)
+		return readScopedConfigTopology(cfg)
 	}
 	if len(cfg.FakeIPNames()) != 0 {
 		return readFakeIPTopology(cfg.LAN)
@@ -31,6 +32,21 @@ func ReadConfigTopology(cfg *model.Config) (Topology, error) {
 		return readNativeTopology(cfg.LAN)
 	}
 	return ReadTopology(cfg.LAN)
+}
+
+// scopedDirectCarrier selects the bound device of the scope's own direct
+// connection, not other group targets or the current default-route device.
+func scopedDirectCarrier(cfg *model.Config) string {
+	group := cfg.OpenWrtGroup()
+	if group == nil {
+		return ""
+	}
+	for i := range cfg.Connections {
+		if connection := &cfg.Connections[i]; connection.ID == group.Target {
+			return connection.RouterCarrierInterface()
+		}
+	}
+	return ""
 }
 
 // IngressSelection reports which configured client-facing interfaces can

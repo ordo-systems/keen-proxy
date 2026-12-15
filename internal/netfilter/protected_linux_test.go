@@ -97,11 +97,15 @@ func TestProtectedIPv4Routes(t *testing.T) {
 }
 
 func snapshotProtectedPrefixes(links []netlink.Link, routes []netlink.Route, lan model.LAN) ([]netip.Prefix, error) {
-	return protectedPrefixes(links, routes, lan, knownUplinks(links, lan, nil))
+	manual := manualUplinks(links, lan)
+	protectLinkFamilies(links, manual)
+	return protectedPrefixes(links, routes, lan, manual)
 }
 
 func snapshotIngress(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, lan model.LAN) IngressSelection {
-	protected := ingressProtection(links, routes, knownUplinks(links, lan, nil))
+	manual := manualUplinks(links, lan)
+	protectLinkFamilies(links, manual)
+	protected := ingressProtection(links, routes, manual, nil)
 	return ingressSelection(links, addrs, nil, lan, protected, false)
 }
 
@@ -288,7 +292,7 @@ func TestTopologyIssue264(t *testing.T) {
 	}
 	read := func(t *testing.T, lan model.LAN, more ...netlink.Route) Topology {
 		t.Helper()
-		got, err := topologyFromSnapshot(links, slices.Concat(ordinary, more), addrs, nil, wanroles.View{}, lan, nil, true, true)
+		got, err := topologyFromSnapshot(links, slices.Concat(ordinary, more), addrs, nil, wanroles.View{}, lan, nil, true, true, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -368,7 +372,7 @@ func TestTopologyWANRoleAndAliasIdentity(t *testing.T) {
 		Protected: map[string]string{"role-wan": "firmware provider role"},
 		Labels:    map[string]string{"br-home": "backup-alt"},
 	}
-	got, err := topologyFromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false)
+	got, err := topologyFromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, "")
 	if err != nil || !slices.Equal(got.Ingress.Interfaces, []string{"br-home"}) {
 		t.Fatalf("manual altname collision and detected provider protection: %+v (%v)", got, err)
 	}
@@ -383,10 +387,43 @@ func TestTopologyWANRoleAndAliasIdentity(t *testing.T) {
 	// Keeping the same display labels cannot keep a previous authorization or
 	// exclusion after the next structured role snapshot changes.
 	roles.Protected = map[string]string{"br-home": "firmware provider role"}
-	got, err = topologyFromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false)
+	got, err = topologyFromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, "")
 	if err != nil || !slices.Equal(got.Ingress.Interfaces, []string{"role-wan", "role-master"}) ||
 		got.ProtectedInterfaces["br-home"] == "" || got.ProtectedInterfaces["role-wan"] != "" {
 		t.Fatalf("fresh role snapshot did not replace previous evidence: %+v (%v)", got, err)
+	}
+}
+
+func TestTopologyFirmwareProtectionKeepsConnectedDestinations(t *testing.T) {
+	links := []netlink.Link{
+		testLink("bridge", 2, "br0", 0), testLink("bridge", 3, "br2", 0),
+		testLink("veth", 4, "br0-port", 2), testLink("device", 5, "eth3", 0),
+	}
+	links[0].Attrs().AltNames = []string{"home-bridge"}
+	addr := testIPv4("198.51.100.1/24")
+	addrs := map[int][]netlink.Addr{2: {addr}, 3: {testIPv4("192.0.2.1/24")}}
+	subnet := testIPv4("198.51.100.0/24")
+	routes := []netlink.Route{
+		{Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, LinkIndex: 2, Dst: subnet.IPNet, Scope: netlink.SCOPE_LINK},
+		{Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, LinkIndex: 5},
+		{Type: unix.RTN_UNICAST, Table: 4096, LinkIndex: 2, Scope: netlink.SCOPE_LINK, Priority: 1000},
+	}
+	lan := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br2"}}
+	want := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}
+	for _, roles := range []wanroles.View{
+		{}, {Protected: map[string]string{"br0": "conflicting Keenetic interface identity"}},
+		{Protected: map[string]string{"br0-port": "Keenetic policy egress"}},
+	} {
+		top, err := topologyFromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, "")
+		if err != nil || !slices.Equal(top.Ingress.Interfaces, []string{"br2"}) ||
+			!slices.Equal(top.ProtectedPrefixes, want) {
+			t.Fatalf("firmware ingress evidence changed connected destination protection: %+v (%v)", top, err)
+		}
+	}
+	lan.AdditionalWANs = []string{"home-bridge"}
+	top, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
+	if err != nil || len(top.ProtectedPrefixes) != 0 || !slices.Equal(top.Ingress.Interfaces, []string{"br2"}) {
+		t.Fatalf("explicit WAN must still remove its connected prefix exception: %+v (%v)", top, err)
 	}
 }
 
@@ -395,7 +432,7 @@ func TestTopologySinglePrimaryDisappearanceAndReturn(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		check := func(links []netlink.Link, addrs map[int][]netlink.Addr, wantIndex int, reason string) {
 			t.Helper()
-			got, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, nil, true, legacy)
+			got, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, nil, true, legacy, "")
 			if err != nil || got.PrimaryIfIndex != wantIndex || got.Ingress.Interfaces == nil ||
 				slices.Contains(got.Ingress.Interfaces, "br0") != (wantIndex != 0) || got.Ingress.Reason("br0") != reason {
 				t.Fatalf("legacy=%v, want primary=%d reason=%q, got %+v (%v)", legacy, wantIndex, reason, got, err)
@@ -480,7 +517,7 @@ func TestTopologyIPv6DefaultsProtectIngressOnly(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false)
+			got, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
 			if err != nil || !slices.Equal(got.Ingress.Interfaces, tt.want) ||
 				!slices.Equal(got.ProtectedPrefixes, []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}) {
 				t.Fatalf("want IPv4 destination protection and ingress %v, got %+v (%v)", tt.want, got, err)
@@ -575,13 +612,13 @@ func TestScopedDNSAddressLossKeepsOrdinaryIngress(t *testing.T) {
 		2: {testIPv4("192.168.6.1/24")},
 		3: {testIPv4("192.168.7.1/24"), dnsAddress},
 	}
-	start, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false)
+	start, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
 	if err != nil || start.ScopeIfIndex != 3 || start.ScopeUnavailable != "" {
 		t.Fatalf("scope address on its ingress should be ready: %+v (%v)", start, err)
 	}
 	addrs[3] = addrs[3][:1]
 	addrs[2] = append(addrs[2], dnsAddress) // The address on a different link cannot satisfy scope.
-	got, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false)
+	got, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
 	if err != nil || got.ScopeIfIndex != 0 || !strings.Contains(got.ScopeUnavailable, "192.168.7.5") {
 		t.Fatalf("lost scoped IPv4 should block scoped sockets: %+v (%v)", got, err)
 	}
@@ -590,13 +627,77 @@ func TestScopedDNSAddressLossKeepsOrdinaryIngress(t *testing.T) {
 	}
 	addrs[3] = append(addrs[3], dnsAddress)
 	uplink := []netlink.Route{{Type: unix.RTN_UNICAST, LinkIndex: 3, Table: 4242}}
-	got, err = topologyFromSnapshot(links, uplink, addrs, nil, wanroles.View{}, lan, scope, false, false)
+	got, err = topologyFromSnapshot(links, uplink, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
 	if err != nil || got.ScopeIfIndex != 0 || !strings.Contains(got.ProtectedInterfaces["br-work"], "4242") ||
 		!slices.Equal(got.Ingress.Interfaces, []string{"br-home"}) {
 		t.Fatalf("valid scoped address authorized a secondary default route: %+v (%v)", got, err)
 	}
-	got, err = topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false)
+	got, err = topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
 	if err != nil || got.ScopeIfIndex != 3 || !slices.Equal(got.Ingress.Interfaces, []string{"br-home", "br-work"}) {
 		t.Fatalf("scope did not recover when the conflicting route left: %+v (%v)", got, err)
+	}
+}
+
+func TestScopedDirectCarrierConflictsWithManualWANAltName(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		manual      string
+		carrier     string
+		altOnManual bool
+	}{
+		{"manual altname and canonical carrier", "wan-alt", "wg-vpn", true},
+		{"canonical manual and carrier altname", "eth3", "vpn-alt", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ingress := testLink("bridge", 2, "br-work", 0)
+			physical := testLink("device", 3, "eth3", 0)
+			tunnel := testLink("device", 4, "wg-vpn", 0)
+			from, to, alt := tunnel, physical, tt.carrier
+			if tt.altOnManual {
+				from, to, alt = physical, tunnel, tt.manual
+			}
+			from.Attrs().AltNames = []string{alt}
+			links := []netlink.Link{ingress, physical, tunnel}
+			addrs := map[int][]netlink.Addr{2: {testIPv4("192.168.7.5/24")}}
+			routes := []netlink.Route{{Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, LinkIndex: 4}}
+			cfg := &model.Config{
+				LAN:          model.LAN{Interface: "br-work", AdditionalWANs: []string{tt.manual}},
+				OpenWrtScope: &model.OpenWrtScope{Ingress: "br-work", Group: "scoped", DNSListen: "192.168.7.5:15354"},
+				Groups:       []model.Group{{Name: "other", Target: "other-direct"}, {Name: "scoped", Target: "scoped-direct"}},
+				Connections: []model.Connection{
+					{ID: "other-direct", Type: model.ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "eth3"}},
+					{ID: "scoped-direct", Type: model.ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": tt.carrier}},
+				},
+			}
+			snapshot := func() Topology {
+				t.Helper()
+				top, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, cfg.LAN,
+					cfg.OpenWrtScope, false, false, scopedDirectCarrier(cfg))
+				if err != nil || !slices.Equal(top.Ingress.Interfaces, []string{"br-work"}) {
+					t.Fatalf("scope carrier changed ordinary ingress: %+v (%v)", top, err)
+				}
+				return top
+			}
+			checkReady := func() {
+				t.Helper()
+				top := snapshot()
+				if top.ScopeCarrierConflict || top.ScopeIfIndex != 2 || top.ScopeUnavailable != "" ||
+					top.ProtectedInterfaces["wg-vpn"] == "" {
+					t.Fatalf("legitimate VPN default was treated as a manual-WAN conflict: %+v", top)
+				}
+			}
+			checkReady()
+			from.Attrs().AltNames = nil
+			to.Attrs().AltNames = []string{alt}
+			if top := snapshot(); !top.ScopeCarrierConflict || top.ScopeIfIndex != 0 ||
+				!strings.Contains(top.ScopeUnavailable, tt.carrier) ||
+				!strings.Contains(top.ScopeUnavailable, to.Attrs().Name) ||
+				!strings.Contains(top.ScopeUnavailable, "WAN") {
+				t.Fatalf("refresh accepted scope carrier on the same link as a manual WAN: %+v", top)
+			}
+			to.Attrs().AltNames = nil
+			from.Attrs().AltNames = []string{alt}
+			checkReady()
+		})
 	}
 }

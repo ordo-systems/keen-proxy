@@ -193,6 +193,9 @@ func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 		if !DNSRouterVPN(dnsWG) {
 			t.Fatal("the configuration-free VPN lookup lost its positive topology evidence")
 		}
+		if VerifiedDNSRouterVPN(dnsWG, excluded.LAN) {
+			t.Fatal("the configuration-aware VPN lookup ignored the WAN altname")
+		}
 		if err := ValidateDNSRouterVPN(excluded, nil); err == nil {
 			t.Fatal("Apply validation accepted a WireGuard device excluded by altname")
 		}

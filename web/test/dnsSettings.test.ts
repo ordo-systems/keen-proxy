@@ -7,12 +7,18 @@ const primary = 'https://one.example/dns-query'
 const secondary = 'tls://two.example:853'
 const extra = '192.0.2.53'
 
-test('a verified VPN requested as an additional WAN cannot carry DNS', () => {
-  const inventory: RouterInterface[] = [{ name: 'wg0', up: true, dns_vpn: true }]
-  const lan = { interface: 'br0', wan: '', additional_wans: ['wg0'] }
-  assert.deepEqual([...dnsVPNInterfaces(inventory, lan)], [])
+test('verified policy-only VPN remains a DNS choice until explicitly assigned a LAN or WAN role', () => {
+  const inventory: RouterInterface[] = [{ name: 'wg0', up: true, dns_vpn: true, role: 'wan', discovery_warning: 'ambiguous default route in table 4096' }]
+  const lan = { interface: 'br0', wan: '' }
   const connections: Connection[] = [{ id: 'wg', name: 'WG', type: 'singbox', outbound: { type: 'direct', bind_interface: 'wg0' } }]
-  assert.match(dnsTunnelError(connections, 'wg', 'direct', [], new Set(['wg0']), lan)!, /configured as LAN or WAN/)
+  const choices = [{ value: 'wg' }]
+  const verified = dnsVPNInterfaces(inventory, lan)
+  assert.deepEqual(dnsTunnelChoices(choices, connections, 'direct', [], verified, lan), choices)
+  for (const assigned of [{ ...lan, additional_wans: ['wg0'] }, { ...lan, additional_interfaces: ['wg0'] }]) {
+    assert.deepEqual([...dnsVPNInterfaces(inventory, assigned)], [])
+    assert.deepEqual(dnsTunnelChoices(choices, connections, 'direct', [], verified, assigned), [])
+    assert.match(dnsTunnelError(connections, 'wg', 'direct', [], verified, assigned)!, /configured as LAN or WAN/)
+  }
 })
 test('an unchanged legacy list does not block an unrelated edit', () => {
   assert.equal(dnsUpstreamsIncomplete([], []), false)

@@ -16,10 +16,11 @@ import (
 // unenslaved link with an IPv4 default route (including a policy table).
 // A name, tunnel-like device kind or WireGuard listen socket is not enough.
 func DNSRouterVPN(device string) bool {
-	return verifiedDNSRouterVPN(device, model.LAN{})
+	return VerifiedDNSRouterVPN(device, model.LAN{})
 }
 
-func verifiedDNSRouterVPN(device string, lan model.LAN) bool {
+// VerifiedDNSRouterVPN checks VPN topology and honors configured LAN and WAN roles.
+func VerifiedDNSRouterVPN(device string, lan model.LAN) bool {
 	h, err := dnsVPNNetlink()
 	if err != nil {
 		return false

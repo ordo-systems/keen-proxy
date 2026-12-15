@@ -26,16 +26,23 @@ const firewallDetachTimeout = time.Second
 const firewallStartupDetachTimeout = 10 * time.Second
 const firewallRemoveTimeout = 10 * time.Second
 
-// AppliedIngress snapshots the last reconciled interception, not a draft or
-// a fresh eligibility probe. A verified plan can have no eligible interfaces.
-func (d *Daemon) AppliedIngress() (netfilter.IngressSelection, bool) {
+// AppliedIngress snapshots the current LAN configuration and its installed
+// interception together. The LAN is returned even if the installed state is
+// unknown. A known plan can have no eligible interfaces.
+func (d *Daemon) AppliedIngress() (model.LAN, netfilter.IngressSelection, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	var lan model.LAN
+	if d.cfg != nil {
+		lan = d.cfg.LAN
+		lan.AdditionalInterfaces = slices.Clone(lan.AdditionalInterfaces)
+		lan.AdditionalWANs = slices.Clone(lan.AdditionalWANs)
+	}
 	if !d.ingressInstalled || !d.planOn || d.planPending || d.planDetachPending ||
 		d.dependenciesPending || d.rollbackPending != nil || d.startupBlocked != nil {
-		return netfilter.IngressSelection{}, false
+		return lan, netfilter.IngressSelection{}, false
 	}
-	return netfilter.IngressSelection{
+	return lan, netfilter.IngressSelection{
 		Interfaces: slices.Clone(d.plan.Interfaces),
 		Skipped:    slices.Clone(d.topology.Ingress.Skipped),
 	}, true

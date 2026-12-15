@@ -69,9 +69,8 @@ function dnsLANWAN(lan?: Config['lan']) {
   return new Set(lan ? [...requestedLANs(lan), ...requestedWANs(lan)] : ['br0'])
 }
 
-// Devices the daemon verified as outbound VPNs. Its LAN/WAN exclusion uses the
-// applied configuration, so also exclude the draft's own ingress and WAN names,
-// which may differ until the operator applies them.
+// Trust the daemon's DNS verification, not its separate ingress warning: a
+// policy uplink can still carry DNS. Also exclude explicit draft LAN/WAN names.
 export function dnsVPNInterfaces(interfaces: readonly RouterInterface[], lan?: Config['lan']): ReadonlySet<string> {
   const draftIngress = dnsLANWAN(lan)
   return new Set(interfaces.filter(device => !device.missing && device.dns_vpn === true && !draftIngress.has(device.name)).map(device => device.name))

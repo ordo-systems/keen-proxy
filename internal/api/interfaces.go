@@ -42,7 +42,7 @@ type routerInterface struct {
 
 func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if demo, ok := s.D.(*Demo); ok {
+	if _, demo := s.D.(*Demo); demo {
 		rows := []routerInterface{
 			{Name: "br0", Label: "LAN", Up: true, Kind: "bridge", Role: "lan", IPv4Subnets: []string{"192.168.7.0/24"}},
 			{Name: "br-guest", Label: "Guest", Up: true, Kind: "bridge", Role: "lan", IPv4Subnets: []string{"192.168.50.0/24"}},
@@ -50,7 +50,8 @@ func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 			{Name: "nwg0", Label: "Home WireGuard", Up: true, Kind: "wireguard", Role: "vpn-server", IPv4Subnets: []string{"10.20.0.0/24"}},
 			{Name: "wg0", Kind: "wireguard", Role: "vpn-candidate"},
 		}
-		writeJSON(w, http.StatusOK, describeInterfaces(rows, nil, interfaceTopology{}, demo.Config().LAN, wanroles.View{}, netfilter.IngressSelection{}, false, demoDNSVPN))
+		lan, applied, known := interfaceIngressSnapshot(s.D)
+		writeJSON(w, http.StatusOK, describeInterfaces(rows, nil, interfaceTopology{}, lan, wanroles.View{}, applied, known, demoDNSVPN))
 		return
 	}
 	links, err := net.Interfaces()
@@ -60,25 +61,29 @@ func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 	}
 	topology := readInterfaceTopology()
 	ndm, roles := readNDMInterfaces(r.Context(), links)
-	var lan model.LAN
-	if cfg := s.D.Config(); cfg != nil {
-		lan = cfg.LAN
-	}
-	var applied netfilter.IngressSelection
-	var known bool
-	if source, ok := s.D.(interface {
-		AppliedIngress() (netfilter.IngressSelection, bool)
-	}); ok {
-		applied, known = source.AppliedIngress()
-	}
+	lan, applied, known := interfaceIngressSnapshot(s.D)
 	rows := interfaceInventory(links, topology, ndm, lan, (*net.Interface).Addrs)
-	writeJSON(w, http.StatusOK, describeInterfaces(rows, links, topology, lan, roles, applied, known, daemon.DNSRouterVPN))
+	verifyDNSVPN := func(device string) bool { return daemon.VerifiedDNSRouterVPN(device, lan) }
+	writeJSON(w, http.StatusOK, describeInterfaces(rows, links, topology, lan, roles, applied, known, verifyDNSVPN))
+}
+
+// Keep the saved membership and installed snapshot in the same generation.
+func interfaceIngressSnapshot(d Daemon) (model.LAN, netfilter.IngressSelection, bool) {
+	if source, ok := d.(interface {
+		AppliedIngress() (model.LAN, netfilter.IngressSelection, bool)
+	}); ok {
+		return source.AppliedIngress()
+	}
+	if cfg := d.Config(); cfg != nil {
+		return cfg.LAN, netfilter.IngressSelection{}, false
+	}
+	return model.LAN{}, netfilter.IngressSelection{}, false
 }
 
 // describeInterfaces keeps discovery hints separate from the daemon's installed state.
 func describeInterfaces(rows []routerInterface, links []net.Interface, topology interfaceTopology, lan model.LAN, roles wanroles.View, applied netfilter.IngressSelection, known bool, dnsVPN func(string) bool) []routerInterface {
 	ingress := lan.IngressInterfaces()
-	warnings, aliases := interfaceUplinkWarnings(links, topology, lan, roles.Protected)
+	warnings, manualWAN, aliases := interfaceUplinkWarnings(links, topology, lan, roles.Protected)
 	names := make(map[string]bool, len(links)+len(rows))
 	for _, link := range links {
 		// In particular, omitted loopback devices are present, not missing.
@@ -115,7 +120,9 @@ func describeInterfaces(rows []routerInterface, links []net.Interface, topology 
 		case row.Role == "wan":
 			warning = "interface discovery reports uplink evidence"
 		}
-		if !row.Missing && row.Kind == "wireguard" && row.Role != "wan" && !selected {
+		// Firmware egress evidence protects LAN ingress but does not disqualify
+		// a verified outbound tunnel from carrying encrypted DNS.
+		if !row.Missing && row.Kind == "wireguard" && !selected && !lan.IsWAN(row.Name) && manualWAN[row.Name] == "" {
 			row.DNSVPN = dnsVPN(row.Name)
 		}
 		row.Ingress, row.IngressReason = interfaceIngress(*row, selected, applied, known)
@@ -608,11 +615,10 @@ func isVPNTunnelKind(kind string) bool {
 
 // interfaceUplinkWarnings projects WAN, firmware and default-route hints onto
 // connected master/port families. It does not establish who uses the routes.
-func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, lan model.LAN, detected map[string]string) (map[string]string, map[string]bool) {
+func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, lan model.LAN, detected map[string]string) (warnings, manualWAN map[string]string, aliases map[string]bool) {
 	names := make(map[int]string, len(links))
-	warnings := make(map[string]string, len(detected))
-	maps.Copy(warnings, detected)
-	aliases := make(map[string]bool)
+	manualWAN = make(map[string]string)
+	aliases = make(map[string]bool)
 	for _, link := range links {
 		info := topology.links[link.Index]
 		if info.name != link.Name {
@@ -621,12 +627,12 @@ func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, 
 		names[link.Index] = link.Name
 		for _, alias := range info.aliases {
 			if lan.IsWAN(alias) {
-				warnings[link.Name] = fmt.Sprintf("matches configured WAN alternative name %q", alias)
+				manualWAN[link.Name] = fmt.Sprintf("matches configured WAN alternative name %q", alias)
 				aliases[alias] = true
 			}
 		}
 		if lan.IsWAN(link.Name) {
-			warnings[link.Name] = "configured WAN interface"
+			manualWAN[link.Name] = "configured WAN interface"
 		}
 	}
 	neighbors := make(map[string][]string)
@@ -637,6 +643,12 @@ func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, 
 			neighbors[master] = append(neighbors[master], name)
 		}
 	}
+	// Keep manual exclusions distinct after propagation: these disqualify DNS
+	// carriers too, while independently discovered uplink evidence does not.
+	extendUplinkWarnings(manualWAN, neighbors)
+	warnings = make(map[string]string, len(detected)+len(manualWAN))
+	maps.Copy(warnings, detected)
+	maps.Copy(warnings, manualWAN)
 	for _, link := range links {
 		// An independent WireGuard link can legitimately use a default route
 		// for its DNS connection. The inventory already classifies standalone
@@ -645,6 +657,11 @@ func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, 
 			warnings[name] = "carries a default route"
 		}
 	}
+	extendUplinkWarnings(warnings, neighbors)
+	return warnings, manualWAN, aliases
+}
+
+func extendUplinkWarnings(warnings map[string]string, neighbors map[string][]string) {
 	for _, name := range slices.Sorted(maps.Keys(warnings)) {
 		reason := fmt.Sprintf("shares a master or port with %q: %s", name, warnings[name])
 		queue := []string{name}
@@ -659,7 +676,6 @@ func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, 
 			}
 		}
 	}
-	return warnings, aliases
 }
 
 // A bridge is a tunnel endpoint only when it has at least one port and all its

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { interfaceRoleRequest, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface } from '../src/interfaceRoles.ts'
+import { canRequestLAN, interfaceRoleRequest, lanRequestProblem, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface } from '../src/interfaceRoles.ts'
 import type { Config, RouterInterface } from '../src/types.ts'
 
 const guest: RouterInterface = { name: 'br-guest', up: true, role: 'lan', ingress: 'unselected', ipv4_subnets: ['192.0.2.0/24'] }
@@ -28,7 +28,7 @@ test('LAN selection rejects known uplinks and unverified links; stale entries re
   const lan: Config['lan'] = { interface: 'br0', wan: '', additional_interfaces: ['missing0'] }
   for (const device of [
     undefined, uplink, { ...guest, ingress: 'unknown' } as const, { ...guest, ingress: 'skipped' } as const,
-    { ...guest, ipv4_subnets: [] }, { ...guest, discovery_warning: 'ambiguous default route in table 4096' },
+    { ...guest, discovery_warning: 'ambiguous default route in table 4096' },
   ]) {
     assert.equal(setInterfaceRole(lan, device?.name ?? 'gone', 'lan', device), false)
   }
@@ -39,6 +39,28 @@ test('LAN selection rejects known uplinks and unverified links; stale entries re
   assert.equal(setPrimaryInterface(lan, uplink.name, uplink), false)
   assert.equal(setPrimaryInterface(lan, guest.name, guest), true)
   assert.deepEqual(lan, { interface: guest.name, wan: '' })
+})
+
+test('a point-to-point link without subnet suggestions can be explicitly requested through either input', () => {
+  const peer: RouterInterface = { name: 'ppp-clients', up: true, ingress: 'unselected' }
+  for (const typed of [false, true]) {
+    const lan: Config['lan'] = { interface: 'br0', wan: '' }
+    assert.equal(interfaceRoleRequest(lan, peer.name), 'auto')
+    assert.equal(lanRequestProblem(peer), 'pending')
+    assert.equal(canRequestLAN(peer, typed), true)
+    assert.equal(setInterfaceRole(lan, peer.name, 'lan', peer, typed), true)
+    assert.deepEqual(lan, { interface: 'br0', wan: '', additional_interfaces: [peer.name] })
+    assert.equal(peer.ingress, 'unselected')
+    for (const blocked of [
+      { ...peer, role: 'wan' } as const,
+      { ...peer, discovery_warning: 'carries a default route' },
+      { ...peer, ingress: 'skipped', ingress_reason: 'no IPv4 address' } as const,
+      { ...peer, ingress: 'unknown' } as const,
+    ]) {
+      assert.equal(canRequestLAN(blocked, typed), false)
+      assert.equal(setInterfaceRole({ interface: 'br0', wan: '' }, peer.name, 'lan', blocked, typed), false)
+    }
+  }
 })
 
 test('Auto can clear an opaque or loopback legacy scalar without changing other WANs', () => {

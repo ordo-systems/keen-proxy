@@ -12,7 +12,8 @@ import (
 // DNSRouterVPN returns false on platforms without Linux topology evidence.
 func DNSRouterVPN(string) bool { return false }
 
-func verifiedDNSRouterVPN(string, model.LAN) bool { return false }
+// VerifiedDNSRouterVPN returns false on platforms without Linux topology evidence.
+func VerifiedDNSRouterVPN(string, model.LAN) bool { return false }
 
 func knownNonDNSVPN(device string, _ model.LAN) bool {
 	_, err := net.InterfaceByName(device)

@@ -155,7 +155,7 @@ func TestSingleIngressEligibilityChangesDNSAndDiscovery(t *testing.T) {
 	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{Ingress: selection}, nil
 	}
-	if _, ok := d.AppliedIngress(); ok {
+	if _, _, ok := d.AppliedIngress(); ok {
 		t.Fatal("no ingress has been installed before Apply")
 	}
 	check := func(wantIntercept bool) {
@@ -169,7 +169,7 @@ func TestSingleIngressEligibilityChangesDNSAndDiscovery(t *testing.T) {
 		if got := len(d.Devices()); (got == 1) != wantIntercept {
 			t.Errorf("discovered %d devices; want visibility = %t", got, wantIntercept)
 		}
-		applied, ok := d.AppliedIngress()
+		_, applied, ok := d.AppliedIngress()
 		if !ok || !slices.Equal(applied.Interfaces, selection.Interfaces) || !slices.Equal(applied.Skipped, selection.Skipped) {
 			t.Errorf("applied ingress = %+v (known=%t), want %+v", applied, ok, selection)
 		}
@@ -179,7 +179,7 @@ func TestSingleIngressEligibilityChangesDNSAndDiscovery(t *testing.T) {
 		for i := range applied.Skipped {
 			applied.Skipped[i].Reason = "changed"
 		}
-		again, _ := d.AppliedIngress()
+		_, again, _ := d.AppliedIngress()
 		if slices.Contains(again.Interfaces, "changed") || again.Reason("br0") == "changed" {
 			t.Fatal("caller mutated the installed snapshot")
 		}
@@ -382,6 +382,8 @@ func TestTopologyUpdateFailureDetachesStaleInterception(t *testing.T) {
 	cfg := quietConfig(t)
 	cfg.LAN.Interface = "br0"
 	cfg.LAN.AdditionalInterfaces = []string{"br1"}
+	cfg.LAN.WAN = "wan0"
+	cfg.LAN.AdditionalWANs = []string{"wan1"}
 	cfg.DNS.Listen = "0.0.0.0:0"
 	runner := &watchdogRunner{}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
@@ -396,6 +398,25 @@ func TestTopologyUpdateFailureDetachesStaleInterception(t *testing.T) {
 	if !d.planOn {
 		t.Fatal("initial plan is not active")
 	}
+	checkSnapshot := func(wantKnown bool) {
+		t.Helper()
+		lan, got, known := d.AppliedIngress()
+		if known != wantKnown || known && !slices.Equal(got.Interfaces, []string{"br0"}) ||
+			!known && (len(got.Interfaces) != 0 || len(got.Skipped) != 0) {
+			t.Fatalf("ingress snapshot = %+v (known=%t), want known=%t", got, known, wantKnown)
+		}
+		if lan.Interface != "br0" || lan.WAN != "wan0" || !slices.Equal(lan.AdditionalInterfaces, []string{"br1"}) ||
+			!slices.Equal(lan.AdditionalWANs, []string{"wan1"}) {
+			t.Fatalf("snapshot did not include current LAN configuration: %+v", lan)
+		}
+		lan.AdditionalInterfaces[0] = "changed"
+		lan.AdditionalWANs[0] = "changed"
+		again, _, _ := d.AppliedIngress()
+		if again.AdditionalInterfaces[0] != "br1" || again.AdditionalWANs[0] != "wan1" {
+			t.Fatal("caller mutated the daemon's LAN configuration")
+		}
+	}
+	checkSnapshot(true)
 	eligible = []string{"br0", "br1"}
 	runner.applyErr = errors.New("reject unsafe topology update")
 	runner.applyErrAt = runner.applyCalls + 1
@@ -403,9 +424,7 @@ func TestTopologyUpdateFailureDetachesStaleInterception(t *testing.T) {
 	if d.planOn || !d.planPending || d.planDetachPending {
 		t.Fatalf("failed topology update was not confirmed detached: planOn=%t pending=%t detachPending=%t", d.planOn, d.planPending, d.planDetachPending)
 	}
-	if got, ok := d.AppliedIngress(); ok {
-		t.Fatalf("failed update published an applied ingress: %+v", got)
-	}
+	checkSnapshot(false)
 }
 
 func TestTopologyRevertWaitsForDependentRepublish(t *testing.T) {
@@ -618,7 +637,7 @@ func TestApplyRollbackUsesFreshIngressEligibility(t *testing.T) {
 	if len(d.Config().LAN.AdditionalWANs) != 0 {
 		t.Fatal("draft WAN exclusions became active")
 	}
-	applied, ok := d.AppliedIngress()
+	_, applied, ok := d.AppliedIngress()
 	if !ok || len(applied.Interfaces) != 0 || applied.Reason("br0") == "" ||
 		len(d.Devices()) != 0 || strings.Contains(runner.restoreInput, "-i br0 ") {
 		t.Fatalf("rollback readmitted an ineligible interface or exposed its neighbors: %+v (known=%t)", applied, ok)

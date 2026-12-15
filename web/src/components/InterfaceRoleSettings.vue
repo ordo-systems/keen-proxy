@@ -4,7 +4,7 @@ import { NAlert, NButton, NCard, NInput } from 'naive-ui'
 import { Network } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
 import {
-  interfaceRoleRequest, lanRequestProblem, primaryIngress, requestedLANs, requestedWANs, sameInterfaceRoles,
+  canRequestLAN, interfaceRoleRequest, lanRequestProblem, primaryIngress, requestedLANs, requestedWANs, sameInterfaceRoles,
   setInterfaceRole, setPrimaryInterface, validInterfaceName, validWANName, type InterfaceRoleRequest,
 } from '../interfaceRoles'
 import type { Config, RouterInterface } from '../types'
@@ -103,6 +103,7 @@ function rowNotice(name: string) {
   if (device?.missing) return 'missing'
   if (!device && props.interfaces !== undefined) return 'notListed'
   if (role === 'lan' && !device && props.failed) return 'unavailable'
+  if (device?.ingress === 'unselected' && role !== 'wan' && lanRequestProblem(device) === 'pending') return 'pendingSubnet'
   if (role === 'lan' && !savedLANs.value.includes(name) && lanRequestProblem(device) === 'unverified') return 'unverified'
   if (ingressReason(name).warning) return undefined
   if (device?.role === 'wan') return 'wanHint'
@@ -111,7 +112,7 @@ function rowNotice(name: string) {
 
 function roleDisabled(name: string, role: InterfaceRoleRequest) {
   if (role === 'lan') {
-    return primary.value === 'lo' || !!lanRequestProblem(inventory.value.get(name)) ||
+    return primary.value === 'lo' || !canRequestLAN(inventory.value.get(name)) ||
       savedWANs.value.includes(name) || requestedWANs(props.draft).includes(name)
   }
   return role === 'wan' && !validWANName(name)

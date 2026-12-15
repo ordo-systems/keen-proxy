@@ -30,6 +30,10 @@ func ReadScopedTopology(lan model.LAN, _ *model.OpenWrtScope) (Topology, error) 
 	return ReadTopology(lan)
 }
 
+func readScopedConfigTopology(cfg *model.Config) (Topology, error) {
+	return ReadScopedTopology(cfg.LAN, cfg.OpenWrtScope)
+}
+
 func readFakeIPTopology(lan model.LAN) (Topology, error) {
 	return ReadTopology(lan)
 }

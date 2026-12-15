@@ -237,7 +237,7 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 					Skipped:    []netfilter.IngressSkip{{Interface: "lan0", Reason: "provider default route"}},
 				}
 				d.checkFirewallEvent(t.Context(), "netfilter_hook")
-				applied, ok := d.AppliedIngress()
+				_, applied, ok := d.AppliedIngress()
 				if !ok || len(applied.Interfaces) != 0 || applied.Reason("lan0") == "" ||
 					d.Status(t.Context()).DNS != "" || d.clientFakeIP(peers[0]).Address != nil {
 					t.Fatalf("ineligible LAN still had FakeIP interception or DNS: ingress=%+v known=%t", applied, ok)

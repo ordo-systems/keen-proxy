@@ -14,7 +14,7 @@ import (
 // A nil lookup uses kernel evidence; the offline demo supplies synthetic evidence.
 func ValidateDNSRouterVPN(cfg *model.Config, lookup func(string) bool) error {
 	if lookup == nil {
-		lookup = func(device string) bool { return verifiedDNSRouterVPN(device, cfg.LAN) }
+		lookup = func(device string) bool { return VerifiedDNSRouterVPN(device, cfg.LAN) }
 	}
 	for _, device := range dnsRouterVPNs(cfg, cfg.DNS) {
 		if !lookup(device) {

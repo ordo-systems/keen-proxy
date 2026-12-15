@@ -206,11 +206,11 @@ func TestRouterInterfaceDefaultRouteMember(t *testing.T) {
 }
 
 func TestRouterInterfaceWANFamilyWarnings(t *testing.T) {
-	config := model.LAN{AdditionalWANs: []string{"manual-alt"}}
+	config := model.LAN{AdditionalWANs: []string{"manual-alt", "carrier-alt"}}
 	links := []net.Interface{
 		{Name: "manual-port", Index: 1}, {Name: "manual-bridge", Index: 2}, {Name: "manual-sibling", Index: 3},
 		{Name: "fw-port", Index: 4}, {Name: "fw-bridge", Index: 5}, {Name: "fw-sibling", Index: 6},
-		{Name: "wg-stale", Index: 7}, {Name: "wg-independent", Index: 8},
+		{Name: "wg-stale", Index: 7}, {Name: "wg-independent", Index: 8}, {Name: "manual-carrier", Index: 9},
 	}
 	topology := interfaceTopology{
 		links: map[int]kernelInterface{
@@ -222,18 +222,24 @@ func TestRouterInterfaceWANFamilyWarnings(t *testing.T) {
 			6: {name: "fw-sibling", kind: "wireguard", master: 5},
 			7: {name: "replaced-name", kind: "wireguard", master: 5},
 			8: {name: "wg-independent", kind: "wireguard"},
+			9: {name: "manual-carrier", kind: "wireguard", aliases: []string{"carrier-alt"}},
 		},
-		defaults:    map[int]bool{8: true},
+		defaults:    map[int]bool{8: true, 9: true},
 		routesKnown: true,
 	}
-	roles := wanroles.View{Protected: map[string]string{"fw-port": "firmware uplink evidence"}}
+	roles := wanroles.View{Protected: map[string]string{
+		"fw-port":        "firmware uplink evidence",
+		"manual-sibling": "Keenetic policy egress",
+		"wg-independent": "Keenetic policy egress",
+	}}
 	raw := interfaceInventory(links, topology, nil, config, nil)
-	got := describeInterfaces(raw, links, topology, config, roles, netfilter.IngressSelection{}, false, func(string) bool { return true })
+	verify := func(name string) bool { return name != "fw-sibling" } // The daemon does not verify enslaved WireGuard.
+	got := describeInterfaces(raw, links, topology, config, roles, netfilter.IngressSelection{}, false, verify)
 	if len(got) != len(links) {
 		t.Fatalf("a present alternative WAN name must not create a missing row: %+v", got)
 	}
 	for _, row := range got {
-		protected := strings.HasPrefix(row.Name, "manual-") || strings.HasPrefix(row.Name, "fw-")
+		protected := strings.HasPrefix(row.Name, "manual-") || strings.HasPrefix(row.Name, "fw-") || row.Name == "wg-independent"
 		if row.Ingress != "unselected" || (row.Role == "wan") != protected || row.DNSVPN != (row.Name == "wg-independent") ||
 			(row.DiscoveryWarning != "") != protected {
 			t.Errorf("unexpected discovery or DNS status: %+v", row)
@@ -440,26 +446,29 @@ func TestRouterInterfacesProduction(t *testing.T) {
 
 type installedIngressDaemon struct {
 	*fakeDaemon
-	snapshot netfilter.IngressSelection
-	known    bool
+	snapshotLAN model.LAN
+	snapshot    netfilter.IngressSelection
+	known       bool
 }
 
-func (d installedIngressDaemon) AppliedIngress() (netfilter.IngressSelection, bool) {
-	return d.snapshot, d.known
+func (d installedIngressDaemon) AppliedIngress() (model.LAN, netfilter.IngressSelection, bool) {
+	return d.snapshotLAN, d.snapshot, d.known
 }
 
 func TestRouterInterfacesAppliedSnapshot(t *testing.T) {
 	s, d := newServer()
 	const missingName = "kp-test-absent"
-	d.cfg.LAN.Interface = missingName
+	const staleName = "kp-test-stale"
+	d.cfg.LAN.Interface = staleName
 	for _, tc := range []struct {
 		known bool
 		want  string
 	}{{true, "skipped"}, {false, "unknown"}} {
 		s.D = installedIngressDaemon{
-			fakeDaemon: d,
-			snapshot:   netfilter.IngressSelection{Skipped: []netfilter.IngressSkip{{Interface: missingName, Reason: "interface is missing"}}},
-			known:      tc.known,
+			fakeDaemon:  d,
+			snapshotLAN: model.LAN{Interface: missingName},
+			snapshot:    netfilter.IngressSelection{Skipped: []netfilter.IngressSkip{{Interface: missingName, Reason: "interface is missing"}}},
+			known:       tc.known,
 		}
 		w := do(t, s.Handler(), "GET", "/api/interfaces", "", "secret", lan)
 		var rows []routerInterface
@@ -470,6 +479,9 @@ func TestRouterInterfacesAppliedSnapshot(t *testing.T) {
 		for _, row := range rows {
 			if row.Name == missingName {
 				got = row
+			}
+			if row.Name == staleName && row.Missing {
+				t.Errorf("inventory used Config() instead of the atomic snapshot: %+v", row)
 			}
 		}
 		if !got.Missing || got.Ingress != tc.want || !strings.Contains(strings.ToLower(got.IngressReason), "missing") {

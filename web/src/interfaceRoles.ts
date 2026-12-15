@@ -48,26 +48,29 @@ export function interfaceRoleRequest(lan: LAN, name: string): InterfaceRoleReque
   return 'auto'
 }
 
-// A numbered link does not need a LAN label. Missing names may be requested as
-// pending entries, never presented as eligible or active until verified.
+// Subnet hints may omit numbered point-to-point links. Such an unselected
+// link, like a missing name entered manually, can only be requested as pending.
 export function lanRequestProblem(device?: RouterInterface): 'pending' | 'wan' | 'unverified' | undefined {
   if (device?.role === 'wan' || device?.discovery_warning) return 'wan'
   if (!device || device.missing) return 'pending'
   if (device.ingress !== 'unselected' && device.ingress !== 'active') return 'unverified'
-  if (device.dns_vpn || !device.ipv4_subnets?.length) return 'unverified'
+  if (device.dns_vpn) return 'unverified'
+  if (!device.ipv4_subnets?.length) return device.ingress === 'unselected' ? 'pending' : 'unverified'
 }
 
-function canRequestLAN(device: RouterInterface | undefined, allowPending: boolean) {
+// The selector can stage observed unselected links. Only typed entry can stage
+// a missing name. Neither path bypasses the router's checks during Apply.
+export function canRequestLAN(device: RouterInterface | undefined, allowMissing = false): boolean {
   const problem = lanRequestProblem(device)
-  return !problem || (allowPending && problem === 'pending')
+  return !problem || (problem === 'pending' && (allowMissing || (!device?.missing && device?.ingress === 'unselected')))
 }
 
 // Changing one role never changes the primary LAN or promotes another WAN into
 // the legacy slot. New WANs use the additional list, even if the slot is empty.
-export function setInterfaceRole(lan: LAN, name: string, role: InterfaceRoleRequest, device?: RouterInterface, allowPending = false): boolean {
+export function setInterfaceRole(lan: LAN, name: string, role: InterfaceRoleRequest, device?: RouterInterface, allowMissing = false): boolean {
   if (name === primaryIngress(lan) || (role === 'wan' && !validWANName(name)) ||
       (role === 'lan' && (!validInterfaceName(name) || name === 'lo' || primaryIngress(lan) === 'lo' || requestedWANs(lan).includes(name) ||
-        !canRequestLAN(device, allowPending)))) return false
+        !canRequestLAN(device, allowMissing)))) return false
   if (role === interfaceRoleRequest(lan, name)) return true
   const alreadyWAN = lan.wan === name
   const additionalLANs = (lan.additional_interfaces ?? []).filter(entry => entry !== name)
@@ -84,9 +87,9 @@ export function setInterfaceRole(lan: LAN, name: string, role: InterfaceRoleRequ
 
 // A primary change is explicit. Never choose a different link as a side effect
 // of assigning WAN or Auto to another entry.
-export function setPrimaryInterface(lan: LAN, name: string, device?: RouterInterface, allowPending = false): boolean {
+export function setPrimaryInterface(lan: LAN, name: string, device?: RouterInterface, allowMissing = false): boolean {
   if (!validInterfaceName(name) || name === 'lo' || requestedWANs(lan).includes(name) ||
-      !canRequestLAN(device, allowPending)) return false
+      !canRequestLAN(device, allowMissing)) return false
   const additional = lan.additional_interfaces?.filter(entry => entry !== name)
   lan.interface = name
   if (additional?.length) lan.additional_interfaces = additional

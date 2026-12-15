@@ -340,7 +340,7 @@ func TestNativeFailedRollbackDetachesNewlyIneligibleIngress(t *testing.T) {
 			}
 			runner.commitErr = nil
 			d.watch(ctx)
-			applied, ok := d.AppliedIngress()
+			_, applied, ok := d.AppliedIngress()
 			if !runner.installed || !ok || len(applied.Interfaces) != 0 ||
 				strings.Contains(runner.lastNFTBatch, "th dport 53 redirect to :") {
 				t.Fatalf("watchdog restored a stale ingress: installed=%t ingress=%+v known=%t", runner.installed, applied, ok)

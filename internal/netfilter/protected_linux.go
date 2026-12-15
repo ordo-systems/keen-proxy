@@ -21,24 +21,28 @@ import (
 // ReadTopology resolves eligible ingress against a fresh link and route view.
 // Policy defaults protect ingress but do not grant destination exceptions.
 func ReadTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, false, true)
+	return readTopology(lan, nil, false, true, "")
 }
 
 // ReadScopedTopology verifies the dedicated DNS address on the eligible ingress,
 // even on installations with only one configured LAN interface.
 func ReadScopedTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
-	return readTopology(lan, scope, false, false)
+	return readTopology(lan, scope, false, false, "")
+}
+
+func readScopedConfigTopology(cfg *model.Config) (Topology, error) {
+	return readTopology(cfg.LAN, cfg.OpenWrtScope, false, false, scopedDirectCarrier(cfg))
 }
 
 func readFakeIPTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, true, true)
+	return readTopology(lan, nil, true, true, "")
 }
 
 func readNativeTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, false, false)
+	return readTopology(lan, nil, false, false, "")
 }
 
-func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy bool) (Topology, error) {
+func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy bool, scopeCarrier string) (Topology, error) {
 	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
 	if err != nil {
 		return Topology{}, err
@@ -74,7 +78,7 @@ func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy
 	if err != nil {
 		return Topology{}, err
 	}
-	return topologyFromSnapshot(links, routes, addrs, addrErr, roles, lan, scope, trackPrimary, legacy)
+	return topologyFromSnapshot(links, routes, addrs, addrErr, roles, lan, scope, trackPrimary, legacy, scopeCarrier)
 }
 
 // Keep IPv4 destination routes, but include unicast defaults in both families
@@ -105,8 +109,10 @@ func readTopologyRoutes(list func(int, *netlink.Route, uint64, func(netlink.Rout
 	return routes, nil
 }
 
-func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error, roles wanroles.View, lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy bool) (Topology, error) {
-	known := knownUplinks(links, lan, roles.Protected)
+func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error, roles wanroles.View, lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy bool, scopeCarrier string) (Topology, error) {
+	manual := manualUplinks(links, lan)
+	carrierReason := manualCarrierConflict(links, manual, scopeCarrier)
+	protectLinkFamilies(links, manual)
 	singleIngress := scope == nil && len(lan.AdditionalInterfaces) == 0
 	var prefixes []netip.Prefix
 	var err error
@@ -115,12 +121,14 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 		// adjacent destinations or the entire LAN subnet.
 		prefixes, err = localHostPrefixes(routes)
 	} else {
-		prefixes, err = protectedPrefixes(links, routes, lan, known)
+		// Firmware role evidence can veto ingress, not remove destination
+		// exclusions for connected LANs.
+		prefixes, err = protectedPrefixes(links, routes, lan, manual)
 	}
 	if err != nil {
 		return Topology{}, err
 	}
-	protected := ingressProtection(links, routes, known)
+	protected := ingressProtection(links, routes, manual, roles.Protected)
 	ingress := ingressSelection(links, addrs, addrErr, lan, protected, legacy && singleIngress)
 	topology := Topology{
 		ProtectedPrefixes:   prefixes,
@@ -134,6 +142,11 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 				break
 			}
 		}
+	}
+	if carrierReason != "" {
+		topology.ScopeCarrierConflict = true
+		topology.ScopeUnavailable = carrierReason
+		return topology, nil
 	}
 	if scope == nil || !slices.Contains(topology.Ingress.Interfaces, scope.Ingress) {
 		return topology, nil
@@ -227,15 +240,15 @@ func defaultEgress(routes []netlink.Route, forIngress bool) (map[int]int, error)
 	return egress, nil
 }
 
-// knownUplinks accepts exact Linux names and kernel alternative names, never
-// mutable interface descriptions. A colliding exclusion protects every match.
-func knownUplinks(links []netlink.Link, lan model.LAN, detected map[string]string) map[int]string {
-	known := make(map[int]string)
+// manualUplinks matches literal Linux names and kernel alternative names,
+// never mutable interface descriptions. All matches of a collision are kept.
+func manualUplinks(links []netlink.Link, lan model.LAN) map[int]string {
+	manual := make(map[int]string)
 	for _, name := range lan.WANInterfaces() {
 		var matches []int
 		for _, link := range links {
 			a := link.Attrs()
-			if name == a.Name || slices.Contains(a.AltNames, name) {
+			if linkHasName(a, name) {
 				matches = append(matches, a.Index)
 			}
 		}
@@ -244,17 +257,30 @@ func knownUplinks(links []netlink.Link, lan model.LAN, detected map[string]strin
 			reason = fmt.Sprintf("ambiguous configured WAN identity %q", name)
 		}
 		for _, index := range matches {
-			known[index] = reason
+			manual[index] = reason
 		}
+	}
+	return manual
+}
+
+func linkHasName(link *netlink.LinkAttrs, name string) bool {
+	return name == link.Name || slices.Contains(link.AltNames, name)
+}
+
+// Only an explicit WAN match on this very link disqualifies a scope carrier.
+// Port/master propagation, default routes and firmware role hints are not
+// direct manual exclusions of the carrier.
+func manualCarrierConflict(links []netlink.Link, manual map[int]string, carrier string) string {
+	if carrier == "" || len(manual) == 0 {
+		return ""
 	}
 	for _, link := range links {
 		a := link.Attrs()
-		if reason := detected[a.Name]; known[a.Index] == "" && reason != "" {
-			known[a.Index] = reason
+		if manual[a.Index] != "" && linkHasName(a, carrier) {
+			return fmt.Sprintf("scoped direct carrier %q uses explicitly configured WAN link %q", carrier, a.Name)
 		}
 	}
-	protectLinkFamilies(links, known)
-	return known
+	return ""
 }
 
 // protectLinkFamilies follows master/port edges in both directions. A port,
@@ -294,7 +320,7 @@ func protectLinkFamilies(links []netlink.Link, protected map[int]string) {
 	}
 }
 
-func ingressProtection(links []netlink.Link, routes []netlink.Route, known map[int]string) map[string]string {
+func ingressProtection(links []netlink.Link, routes []netlink.Route, manual map[int]string, detected map[string]string) map[string]string {
 	egress, incomplete := defaultEgress(routes, true)
 	byRoute := make(map[int]string, len(egress))
 	for _, link := range links {
@@ -315,10 +341,22 @@ func ingressProtection(links []netlink.Link, routes []netlink.Route, known map[i
 		incomplete = fmt.Errorf("default route egress is missing from link snapshot (table %d)", table)
 	}
 	protectLinkFamilies(links, byRoute)
-	protected := make(map[string]string, len(known)+len(byRoute))
+	byFirmware := make(map[int]string, len(detected))
+	if len(detected) != 0 {
+		for _, link := range links {
+			a := link.Attrs()
+			if reason := detected[a.Name]; reason != "" {
+				byFirmware[a.Index] = reason
+			}
+		}
+		protectLinkFamilies(links, byFirmware)
+	}
+	protected := make(map[string]string, len(manual)+len(byRoute)+len(byFirmware))
 	for _, link := range links {
 		a := link.Attrs()
-		if reason := known[a.Index]; reason != "" {
+		if reason := manual[a.Index]; reason != "" {
+			protected[a.Name] = reason
+		} else if reason := byFirmware[a.Index]; reason != "" {
 			protected[a.Name] = reason
 		} else if reason := byRoute[a.Index]; reason != "" {
 			protected[a.Name] = reason
@@ -333,7 +371,7 @@ func ingressProtection(links []netlink.Link, routes []netlink.Route, known map[i
 
 // Select the configured ingress and identify other LAN destinations by actual
 // Ethernet-facing bridges, never by names or by a default route's absence alone.
-func protectedLinks(links []netlink.Link, routes []netlink.Route, lan model.LAN, known map[int]string) (map[int]bool, error) {
+func protectedLinks(links []netlink.Link, routes []netlink.Route, lan model.LAN, manual map[int]string) (map[int]bool, error) {
 	egress, err := defaultEgress(routes, false)
 	if err != nil {
 		return nil, err
@@ -356,7 +394,7 @@ func protectedLinks(links []netlink.Link, routes []netlink.Route, lan model.LAN,
 	protected := make(map[int]bool)
 	for _, link := range links {
 		a := link.Attrs()
-		if a.Flags&net.FlagLoopback != 0 || known[a.Index] != "" {
+		if a.Flags&net.FlagLoopback != 0 || manual[a.Index] != "" {
 			continue
 		}
 		configured := a.Name == lan.Interface || slices.Contains(lan.AdditionalInterfaces, a.Name)

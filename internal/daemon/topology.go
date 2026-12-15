@@ -161,7 +161,7 @@ func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter
 		return netfilter.Topology{}, false
 	}
 	if topology.ScopeUnavailable != "" && topology.ScopeUnavailable != d.topology.ScopeUnavailable {
-		d.log.Warn("OpenWrt scoped DNS unavailable", "reason", topology.ScopeUnavailable)
+		d.log.Warn("OpenWrt scope unavailable", "reason", topology.ScopeUnavailable)
 	}
 	multiLAN := len(d.cfg.LAN.AdditionalInterfaces) != 0
 	ingressChanged := !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
@@ -311,7 +311,7 @@ func (d *Daemon) prepareScopeRefreshLocked(ctx context.Context, topology netfilt
 		return scopeRefresh{}, nil
 	}
 	guard := compile.ScopeGuardNone
-	if topology.ProtectedInterfaces[scope.Ingress] != "" {
+	if topology.ScopeCarrierConflict || topology.ProtectedInterfaces[scope.Ingress] != "" {
 		guard = compile.ScopeGuardDropTCP
 	} else if topology.ScopeIfIndex == 0 {
 		guard = d.guardKeepingBoundTCP()

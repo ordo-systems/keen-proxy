@@ -377,16 +377,24 @@ assert_tproxy_rule
 probe_udp 198.51.100.10
 echo 'PASS: applying the previous config rolls back to iptables only'
 
-# Remove only the test standby from the latest draft, preserving the existing
-# rollback above and restoring the original LAN configuration for later tests.
+# Remove only the test standby from the latest draft. The WAN edit permanently
+# enabled strict ingress; every other LAN field must return to the startup value.
 api "$base/config" >/tmp/current.json
 sed 's/,[[:space:]]*"additional_wans"[[:space:]]*:[[:space:]]*\[[^]]*\]//' \
     /tmp/current.json >/tmp/restore-lan.json
 apply /tmp/restore-lan.json
 api "$base/config" >/tmp/current.json
+if [ "$(jsonfilter -i /tmp/current.json -e '@.lan.strict_ingress')" != true ]; then
+    echo 'FAIL: standby removal did not retain strict ingress' >&2
+    exit 1
+fi
 original_lan=$(jsonfilter -i /tmp/tproxy.json -e '@.lan')
-test -n "$original_lan"
-test "$(jsonfilter -i /tmp/current.json -e '@.lan')" = "$original_lan"
+restored_lan=$(jsonfilter -i /tmp/current.json -e '@.lan' |
+    sed 's/,[[:space:]]*"strict_ingress"[[:space:]]*:[[:space:]]*true\([[:space:]]*}\)$/\1/')
+if [ -z "$original_lan" ] || [ "$restored_lan" != "$original_lan" ]; then
+    echo 'FAIL: restored LAN fields differ from startup independently of strict ingress' >&2
+    exit 1
+fi
 ip link del kp-smoke-stby
 assert_tproxy_rule
 probe_udp 198.51.100.10

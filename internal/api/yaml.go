@@ -168,6 +168,26 @@ func (s *Server) previousConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "Previous configuration could not be read: "+configstore.DiagnosticReason(err))
 		return
 	}
+	if c != nil && len(c.LAN.ConfirmedLANs) != 0 {
+		// The stored snapshot remains intact for recovery. A restore draft
+		// must not resurrect confirmations that are no longer active.
+		draft := *c
+		var grants map[string]string
+		if current := s.D.Config(); current != nil {
+			grants = current.LAN.ConfirmedLANs
+			// A later change must make this draft stale, not regrant a confirmation.
+			draft.Revision = current.Revision
+		}
+		draft.LAN.ConfirmedLANs = make(map[string]string)
+		for name, digest := range c.LAN.ConfirmedLANs {
+			if active, ok := grants[name]; ok && active == digest {
+				draft.LAN.ConfirmedLANs[name] = digest
+			} else {
+				draft.LAN.StrictIngress = true
+			}
+		}
+		c = &draft
+	}
 	writeJSON(w, http.StatusOK, c)
 }
 

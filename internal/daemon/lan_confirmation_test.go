@@ -1,8 +1,11 @@
 package daemon
 
 import (
+	"context"
 	"errors"
+	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -74,6 +77,108 @@ func TestApplyPersistsStrictIngressTransitions(t *testing.T) {
 					draft.LAN.StrictIngress, d.Config().LAN.StrictIngress, saved.LAN.StrictIngress, tc.wantStrict)
 			}
 		})
+	}
+}
+
+func TestApplyNativeToLegacyDoesNotGrantImplicitLANConsent(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "br-lan"
+	cfg.Firewall.Backend = model.FirewallBackendNFTables
+	port := freeTCPPort(t)
+	cfg.DNS.Listen = "127.0.0.1:" + strconv.Itoa(int(port))
+	path := writeSavedConfig(t, cfg)
+	runner := &nativeLifecycleRunner{dnsPort: port}
+	d := newMemoryDaemon(t, path, runner)
+	d.opt.Firewall.IPTables = filepath.Join(t.TempDir(), "no-iptables")
+	t.Cleanup(d.shutdown)
+	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+		// Model a confirmable bridge: native and strict legacy both exclude
+		// it; only legacy single-ingress compatibility opens interception.
+		eligible := []string{}
+		if cfg.Firewall.EffectiveBackend() == model.FirewallBackendIPTables && !cfg.LAN.StrictIngress {
+			eligible = []string{"br-lan"}
+		}
+		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
+	}
+	d.mu.Lock()
+	blocked, err := d.startLocked(ctx, d.applyLocked)
+	d.mu.Unlock()
+	if err != nil || blocked != nil {
+		t.Fatalf("native startup: blocked=%t error=%v", blocked != nil, err)
+	}
+	d.opt.Firewall.IPTables = availableIPTablesLegacy(t)
+
+	draft := d.Config()
+	draft.Firewall.Backend = model.FirewallBackendIPTables
+	if err := d.Apply(ctx, draft); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := configstore.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lan, ingress, known, _ := d.AppliedIngress()
+	if !draft.LAN.StrictIngress || !persisted.LAN.StrictIngress || !lan.StrictIngress || !known ||
+		len(ingress.Interfaces) != 0 || strings.Contains(runner.restoreInput, "-i br-lan ") {
+		t.Fatalf("migration granted implicit consent: strict response/disk/runtime=%t/%t/%t, ingress=%+v known=%t",
+			draft.LAN.StrictIngress, persisted.LAN.StrictIngress, lan.StrictIngress, ingress, known)
+	}
+}
+
+func TestNormalizeStrictIngressUsesEffectiveBackend(t *testing.T) {
+	before := &model.Config{LAN: model.LAN{Interface: "br-lan"}}
+	draft := *before
+	draft.Firewall.Backend = model.FirewallBackendIPTables
+	normalizeStrictIngress(&draft, before)
+	if draft.LAN.StrictIngress {
+		t.Fatal("spelling out the default backend latched strict ingress")
+	}
+	draft.Firewall.Backend = model.FirewallBackendNFTables
+	normalizeStrictIngress(&draft, before)
+	if !draft.LAN.StrictIngress {
+		t.Fatal("switching to a new effective backend did not latch strict ingress")
+	}
+}
+
+func TestApplyRemovingScopeDoesNotGrantImplicitLANConsent(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	cfg := scopeRecoveryConfig(t, freeTCPPort(t))
+	cfg.Intercept.Mode = model.InterceptTProxy
+	cfg.LAN.Interface, cfg.LAN.AdditionalInterfaces = cfg.OpenWrtScope.Ingress, nil
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &scopeRecoveryRunner{})
+	t.Cleanup(d.shutdown)
+	// A management-only startup is sufficient: the selected scope still
+	// determines prior consent even when its DNS address is unavailable.
+	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+		return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+	}
+	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+		snapshot := netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{}}}
+		if cfg.OpenWrtScope != nil {
+			snapshot.ScopeUnavailable = "scoped DNS address not assigned"
+		} else if !cfg.LAN.StrictIngress {
+			snapshot.Ingress.Interfaces = []string{cfg.LAN.Interface}
+		}
+		return snapshot, nil
+	}
+	d.mu.Lock()
+	blocked, err := d.startLocked(ctx, d.applyLocked)
+	d.mu.Unlock()
+	if err != nil || blocked == nil {
+		t.Fatalf("scoped startup: blocked=%t error=%v", blocked != nil, err)
+	}
+	draft := d.Config()
+	draft.OpenWrtScope = nil
+	draft.Intercept.Mode = model.InterceptRedirect
+	if err := d.Apply(ctx, draft); err != nil {
+		t.Fatal(err)
+	}
+	_, ingress, known, _ := d.AppliedIngress()
+	if !draft.LAN.StrictIngress || !known || len(ingress.Interfaces) != 0 {
+		t.Fatalf("scope removal granted implicit consent: strict=%t ingress=%+v known=%t", draft.LAN.StrictIngress, ingress, known)
 	}
 }
 

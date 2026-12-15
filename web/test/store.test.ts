@@ -12,6 +12,7 @@ import { moveGroup, udpPortsFromText } from '../src/groups.ts'
 import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
 import { addBackup, moveBackup, selectMember, setMode } from '../src/subscriptionOrder.ts'
 import { interfaceRoleRequest, revokeLANConfirmation, setInterfaceRole, stageLANConfirmation } from '../src/interfaceRoles.ts'
+import { discoveredLANs, setDiscoveredLANMode } from '../src/lanDiscovery.ts'
 import { useOpenWrtScopeDiscovery } from '../src/useOpenWrtScopeDiscovery.ts'
 import type { Client, Config, Device, RouterInterface, Session, Status } from '../src/types.ts'
 
@@ -1129,6 +1130,43 @@ test('additional WANs go through shared Apply, are reviewable, and refresh devic
   assert.equal(store.dirty.value, false)
 })
 
+test('Clients discovery and backup WAN drafts share the legacy-primary warning without another fetch', async (t) => {
+  const evidence = 'a'.repeat(64)
+  const interfaces: RouterInterface[] = [
+    { name: 'br0', up: true, role: 'wan', ingress: 'active', ipv4_subnets: ['192.0.2.0/24'], lan_confirmation_candidate: evidence },
+    { name: 'br2', up: true, role: 'lan', ingress: 'unselected', ipv4_subnets: ['198.51.100.0/24'] },
+  ]
+  const read = t.mock.method(api, 'interfaces', async () => interfaces)
+  assert.equal(store.legacyIngressWarning.value, undefined)
+  assert.equal(setInterfaceRole(store.state.config!.lan, 'eth9', 'wan'), true)
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'unknown', name: 'br0' })
+  assert.equal(read.mock.callCount(), 0)
+  store.discard()
+  assert.equal(store.legacyIngressWarning.value, undefined)
+
+  const inventory = await store.readInterfaceInventory()
+  const [discovered] = discoveredLANs(inventory)
+  setDiscoveredLANMode(store.state.config!, discovered!, 'Guests', 'split', { inventory })
+  assert.deepEqual(store.state.config!.lan.additional_interfaces, ['br2'])
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'reported', name: 'br0' })
+  assert.equal(setInterfaceRole(store.state.config!.lan, 'eth9', 'wan'), true)
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'reported', name: 'br0' })
+  assert.equal(stageLANConfirmation(store.state.config!.lan, 'br0', evidence, interfaces[0]), true)
+  assert.equal(store.legacyIngressWarning.value, undefined)
+  assert.equal(read.mock.callCount(), 1)
+})
+
+test('available inventory from an earlier applied config cannot suppress the conditional warning', async (t) => {
+  const late = Promise.withResolvers<RouterInterface[]>()
+  t.mock.method(api, 'interfaces', () => late.promise)
+  const read = store.readInterfaceInventory()
+  store.state.saved = JSON.stringify({ ...store.state.config, revision: 'later' })
+  late.resolve([{ name: 'br0', up: true, ingress: 'active' }])
+  await read
+  assert.equal(setInterfaceRole(store.state.config!.lan, 'eth9', 'wan'), true)
+  assert.deepEqual(store.legacyIngressWarning.value, { risk: 'unknown', name: 'br0' })
+})
+
 test('a numbered secondary LAN can be requested while an ambiguous primary remains skipped', async (t) => {
   const reason = 'ambiguous default route in table 4096'
   const br0: RouterInterface = { name: 'br0', up: true, ingress: 'skipped', ingress_reason: reason }
@@ -1464,6 +1502,64 @@ test('staging a previous configuration cannot drop the dirty draft base revision
   assert.equal(store.state.config!.lan.interface, 'br-backup')
   assert.equal(store.applied.value?.revision, 'rotation:a')
   assert.equal(store.dirty.value, true)
+})
+
+test('a stale Previous preview cannot restore LAN consent revoked in the draft or on the daemon', async (t) => {
+  const digest = 'a'.repeat(64)
+  const granted = { ...config(), revision: 'granted' }
+  granted.lan = { ...granted.lan, confirmed_lans: { br0: digest }, strict_ingress: true }
+  const preview = structuredClone(granted)
+  t.mock.method(api, 'config', async () => structuredClone(granted))
+  const save = t.mock.method(api, 'saveConfig', async (draft: Config) => ({ ...draft, revision: 'revoked' }))
+  t.mock.method(api, 'status', async () => status('2026-11-29T10:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  await store.load()
+
+  assert.equal(revokeLANConfirmation(store.state.config!.lan, 'br0'), true)
+  store.setDraft(preview)
+  assert.equal(store.state.config!.lan.confirmed_lans, undefined)
+  assert.deepEqual(store.applied.value?.lan.confirmed_lans, { br0: digest })
+  await store.apply()
+  assert.equal(save.mock.calls[0]?.arguments[0].lan.confirmed_lans, undefined)
+  assert.equal(store.applied.value?.lan.strict_ingress, true)
+
+  store.setDraft(preview)
+  assert.equal(store.state.config!.revision, 'revoked')
+  assert.deepEqual(store.state.config!.lan, { interface: 'br0', wan: 'eth0', strict_ingress: true })
+  assert.equal(store.dirty.value, false)
+  assert.deepEqual(preview, granted)
+})
+
+test('backup staging keeps identical current consent but not incompatible or draft-only grants', async (t) => {
+  const keep = 'a'.repeat(64), pending = 'b'.repeat(64), old = 'c'.repeat(64)
+  const current = config()
+  current.lan = { ...current.lan, additional_interfaces: ['br2', 'br3'], confirmed_lans: { br0: keep, br3: keep }, strict_ingress: true }
+  t.mock.method(api, 'config', async () => structuredClone(current))
+  t.mock.method(api, 'status', async () => status('2026-11-29T10:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  await store.load()
+  store.state.config!.lan.confirmed_lans = { ...current.lan.confirmed_lans, br2: pending }
+  const priorDraft = store.state.config!
+  const preview = structuredClone(current)
+  preview.lan.confirmed_lans = { br0: keep, br2: pending, br3: old }
+  delete preview.lan.strict_ingress
+
+  store.setDraft(preview)
+  assert.deepEqual(store.state.config!.lan.confirmed_lans, { br0: keep })
+  assert.equal(store.state.config!.lan.strict_ingress, true)
+  assert.deepEqual(priorDraft.lan.confirmed_lans, { br0: keep, br2: pending, br3: keep })
+  assert.deepEqual(store.applied.value?.lan, current.lan)
+  assert.deepEqual(preview.lan.confirmed_lans, { br0: keep, br2: pending, br3: old })
+})
+
+test('a preset preview remains part of the current draft and preserves its new LAN confirmation', () => {
+  const digest = 'a'.repeat(64)
+  const candidate: RouterInterface = { name: 'br0', up: true, lan_confirmation_candidate: digest }
+  assert.equal(stageLANConfirmation(store.state.config!.lan, 'br0', digest, candidate), true)
+  const preset = JSON.parse(JSON.stringify(store.state.config)) as Config
+  store.setDraft(preset, { preserveUndo: true })
+  assert.deepEqual(store.state.config!.lan.confirmed_lans, { br0: digest })
+  assert.equal(store.applied.value?.lan.confirmed_lans, undefined)
 })
 
 test('concurrent polls share one read and an explicit load reads after it', async (t) => {

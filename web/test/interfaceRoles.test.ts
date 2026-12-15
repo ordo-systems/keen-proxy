@@ -1,10 +1,27 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { canRequestLAN, interfaceRoleRequest, lanConfirmationCandidate, lanRequestProblem, revokeLANConfirmation, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface, stageLANConfirmation } from '../src/interfaceRoles.ts'
+import { canRequestLAN, interfaceRoleRequest, lanConfirmationCandidate, lanRequestProblem, legacyPrimaryRisk, revokeLANConfirmation, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface, stageLANConfirmation } from '../src/interfaceRoles.ts'
 import type { Config, RouterInterface } from '../src/types.ts'
 
 const guest: RouterInterface = { name: 'br-guest', up: true, role: 'lan', ingress: 'unselected', ipv4_subnets: ['192.0.2.0/24'] }
 const uplink: RouterInterface = { ...guest, name: 'eth9', role: 'wan' }
+
+test('legacy risk distinguishes an active ambiguous primary from missing or superseded evidence', () => {
+  const saved = { interface: 'br0', wan: '' }
+  const draft: Config['lan'] = { ...saved, additional_wans: ['backup0'] }
+  const digest = 'a'.repeat(64)
+  const active: RouterInterface = { ...uplink, name: 'br0', ingress: 'active', lan_confirmation_candidate: digest }
+  assert.equal(legacyPrimaryRisk(saved, draft), 'unknown')
+  assert.equal(legacyPrimaryRisk(saved, draft, { ...active, lan_confirmation_unavailable: true }), 'unknown')
+  assert.equal(legacyPrimaryRisk(saved, draft, active), 'reported')
+  assert.equal(legacyPrimaryRisk(saved, draft, { ...active, ingress: 'skipped' }), undefined)
+  assert.equal(legacyPrimaryRisk(saved, draft, { ...active, lan_confirmation_candidate: undefined }), undefined)
+  assert.equal(legacyPrimaryRisk({ ...saved, strict_ingress: true }, draft, active), undefined)
+  assert.equal(legacyPrimaryRisk(saved, { ...draft, interface: 'br1' }, active), undefined)
+  draft.confirmed_lans = { br0: 'b'.repeat(64) }
+  assert.equal(legacyPrimaryRisk(saved, draft, active), 'reported')
+  assert.equal(legacyPrimaryRisk(saved, draft, { ...active, lan_confirmation_candidate: 'b'.repeat(64) }), undefined)
+})
 
 test('expert confirmation is limited to the exact selected LAN and evidence reviewed', () => {
   const digest = 'a'.repeat(64)

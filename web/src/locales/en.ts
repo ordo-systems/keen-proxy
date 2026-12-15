@@ -1368,6 +1368,8 @@ const en: Messages = {
       stale: 'This confirmation no longer matches the information offered by the router. Review again or remove it.',
       unverified: 'Could not verify expert confirmation. Refresh the interface list.',
       primarySkip: 'Adding a LAN or backup WAN ends the single-LAN exception. With the current routes, interception on {name} will stop unless you confirm it before applying. Confirm only if you verified this is your LAN.',
+      primaryMaySkip: 'Adding a LAN or backup WAN may stop interception on {name} if the router detects an uplink conflict and there is no matching expert confirmation.',
+      reviewNetwork: 'Review network settings',
     },
     vpnHint: 'For a VPN server, also set a policy for its client subnet under Clients → New network.',
     ingress: { active: 'Active', skipped: 'Skipped', unselected: 'Not selected', unknown: 'Unknown' },

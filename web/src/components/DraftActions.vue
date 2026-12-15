@@ -14,6 +14,7 @@ const token = ref('')
 const tokenError = ref('')
 const signingIn = ref(false)
 const fakeIPReview = computed(() => fakeIPDraftReview(store.applied.value, store.state.config))
+const legacyIngress = store.legacyIngressWarning
 const fakeIPPreviewLimit = 3
 const applyBlocked = computed(() => store.invalidOpenWrtScope.value || fakeIPReview.value.problems.length > 0)
 
@@ -64,6 +65,11 @@ function cancelToken() {
     <RouterLink v-if="store.invalidOpenWrtScope.value" :to="{ name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }">
       {{ t('openwrtScope.invalidDraft') }}
     </RouterLink>
+    <NAlert v-if="legacyIngress" class="draft-ingress" type="warning" role="status">
+      {{ t(legacyIngress.risk === 'reported' ? 'interfaceRoles.confirmation.primarySkip' : 'interfaceRoles.confirmation.primaryMaySkip',
+        { name: legacyIngress.name }) }}
+      <RouterLink :to="{ name: 'settings', query: { section: 'network' } }">{{ t('interfaceRoles.confirmation.reviewNetwork') }}</RouterLink>
+    </NAlert>
     <div class="draft-buttons">
       <NButton type="primary" :loading="store.state.applying" :disabled="applyBlocked" @click="apply">
         <template #icon><Check :size="16" /></template>
@@ -141,7 +147,7 @@ function cancelToken() {
   color: var(--muted);
 }
 .settings-draft .draft-buttons { flex-direction: row; }
-.draft-fake-ip { flex: 0 0 100%; min-width: 0; overflow-wrap: anywhere; }
+.draft-ingress, .draft-fake-ip { flex: 0 0 100%; min-width: 0; overflow-wrap: anywhere; }
 .draft-fake-ip ul { margin: 4px 0; padding-inline-start: 20px; }
 .draft-fake-ip p { margin: 4px 0; }
 .draft-fake-ip-links { display: flex; flex-wrap: wrap; gap: 4px 12px; }

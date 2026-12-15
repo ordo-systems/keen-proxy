@@ -50,7 +50,10 @@ const {
   retry: retryScopeDiscovery,
   inventoryFailed,
   refreshInventory,
-} = useOpenWrtScopeDiscovery(() => section.value === 'network', api, () => store.applied.value)
+} = useOpenWrtScopeDiscovery(() => section.value === 'network', {
+  interfaces: store.readInterfaceInventory,
+  features: api.features,
+}, () => store.applied.value)
 const appliedLAN = computed(() => store.applied.value?.lan)
 const appliedScope = computed(() => store.applied.value?.openwrt_scope)
 const scopeRuntime = computed(() => {

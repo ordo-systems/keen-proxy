@@ -115,7 +115,7 @@ func connLabel(cfg *model.Config, id string) string {
 // configChanges summarizes configuration differences for the audit journal.
 func configChanges(prev, cfg *model.Config) string {
 	if prev == nil {
-		return "first start"
+		return strings.Join(appendLANConsentChanges([]string{"first start"}, model.LAN{}, cfg.LAN), "; ")
 	}
 	var parts []string
 	count := func(name string, a, b int, same bool) {
@@ -144,6 +144,7 @@ func configChanges(prev, cfg *model.Config) string {
 	if lanIngressChanged(prev.LAN, cfg.LAN) {
 		parts = append(parts, "LAN interfaces changed")
 	}
+	parts = appendLANConsentChanges(parts, prev.LAN, cfg.LAN)
 	if !reflect.DeepEqual(prev.DNS, cfg.DNS) {
 		parts = append(parts, "DNS changed")
 	}
@@ -179,6 +180,41 @@ func configChanges(prev, cfg *model.Config) string {
 		return "no changes"
 	}
 	return strings.Join(parts, "; ")
+}
+
+// appendLANConsentChanges reports only action counts and policy flags, never
+// interface names or device-bound confirmation fingerprints.
+func appendLANConsentChanges(parts []string, before, after model.LAN) []string {
+	if before.WAN != after.WAN {
+		parts = append(parts, "primary WAN exclusion changed")
+	}
+	if !slices.Equal(before.AdditionalWANs, after.AdditionalWANs) {
+		parts = append(parts, "additional WAN exclusions changed")
+	}
+	if before.StrictIngress != after.StrictIngress {
+		if after.StrictIngress {
+			parts = append(parts, "strict ingress enabled")
+		} else {
+			parts = append(parts, "strict ingress disabled")
+		}
+	}
+	var granted, changed, revoked int
+	for name, digest := range after.ConfirmedLANs {
+		if old, ok := before.ConfirmedLANs[name]; !ok {
+			granted++
+		} else if old != digest {
+			changed++
+		}
+	}
+	for name := range before.ConfirmedLANs {
+		if _, ok := after.ConfirmedLANs[name]; !ok {
+			revoked++
+		}
+	}
+	if granted+changed+revoked != 0 {
+		parts = append(parts, fmt.Sprintf("LAN confirmations: %d granted, %d changed, %d revoked", granted, changed, revoked))
+	}
+	return parts
 }
 
 func memoryLimitChange(prev, next *model.MemoryLimitMiB) string {

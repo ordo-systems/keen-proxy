@@ -18,14 +18,17 @@ func cloneLAN(lan model.LAN) model.LAN {
 	return lan
 }
 
-// normalizeStrictIngress prevents topology changes or a later revocation from
-// re-enabling the legacy exception. Draft fields never downgrade saved strictness.
-func normalizeStrictIngress(next *model.LAN, previous *model.Config) {
-	next.StrictIngress = next.StrictIngress || len(next.ConfirmedLANs) != 0
+// normalizeStrictIngress prevents changes in ingress policy from granting the
+// legacy exception. Draft fields never downgrade saved strictness.
+func normalizeStrictIngress(next, previous *model.Config) {
+	lan := &next.LAN
+	lan.StrictIngress = lan.StrictIngress || len(lan.ConfirmedLANs) != 0
 	if previous != nil {
-		lan := previous.LAN
-		next.StrictIngress = next.StrictIngress || lan.StrictIngress || len(lan.ConfirmedLANs) != 0 ||
-			lanIngressChanged(lan, *next) || !slices.Equal(lan.AdditionalWANs, next.AdditionalWANs)
+		before := previous.LAN
+		lan.StrictIngress = lan.StrictIngress || before.StrictIngress || len(before.ConfirmedLANs) != 0 ||
+			lanIngressChanged(before, *lan) || !slices.Equal(before.AdditionalWANs, lan.AdditionalWANs) ||
+			previous.Firewall.EffectiveBackend() != next.Firewall.EffectiveBackend() ||
+			(previous.OpenWrtScope != nil && next.OpenWrtScope == nil)
 	}
 }
 
@@ -44,7 +47,7 @@ func newLANConfirmations(previous, next map[string]string) []string {
 // prepareLANConfirmationsLocked checks new authority before any cleanup. The
 // caller reuses the same topology to compile; retained evidence can stay dormant.
 func (d *Daemon) prepareLANConfirmationsLocked(ctx context.Context, cfg *model.Config) (*netfilter.Topology, error) {
-	normalizeStrictIngress(&cfg.LAN, d.cfg)
+	normalizeStrictIngress(cfg, d.cfg)
 	var before map[string]string
 	if d.cfg != nil {
 		before = d.cfg.LAN.ConfirmedLANs

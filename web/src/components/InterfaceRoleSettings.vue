@@ -4,7 +4,8 @@ import { NAlert, NButton, NCard, NCheckbox, NInput, NModal } from 'naive-ui'
 import { Network } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
 import {
-  canRequestLAN, interfaceRoleRequest, lanConfirmationCandidate, lanRequestProblem, primaryIngress, requestedLANs, requestedWANs,
+  canRequestLAN, hasAdditionalInterfaceRoles, interfaceRoleRequest, lanConfirmationCandidate, lanRequestProblem, legacyPrimaryRisk,
+  primaryIngress, requestedLANs, requestedWANs,
   revokeLANConfirmation, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface, stageLANConfirmation, storedLANConfirmation,
   validInterfaceName, validWANName, type InterfaceRoleRequest,
 } from '../interfaceRoles'
@@ -35,16 +36,8 @@ const loading = computed(() => !props.failed && props.interfaces === undefined)
 const review = ref<{ name: string; candidate: string }>()
 const riskAccepted = ref(false)
 const reviewCurrent = computed(() => !!review.value && candidateFor(review.value.name) === review.value.candidate)
-const legacyPrimaryNeedsReview = computed(() => {
-  const { applied, draft } = props
-  if (!applied || applied.strict_ingress || applied.additional_interfaces?.length || applied.additional_wans?.length ||
-      Object.keys(applied.confirmed_lans ?? {}).length ||
-      primaryIngress(applied) !== primary.value || inventory.value.get(primary.value)?.ingress !== 'active') return false
-  const candidate = candidateFor(primary.value)
-  return !!candidate && candidate !== storedLANConfirmation(draft, primary.value)
-})
-const endingLegacyIngress = computed(() => legacyPrimaryNeedsReview.value &&
-  !!(props.draft.additional_interfaces?.length || props.draft.additional_wans?.length))
+const legacyPrimaryNeedsReview = computed(() => !hasAdditionalInterfaceRoles(props.draft) &&
+  legacyPrimaryRisk(props.applied, props.draft, inventory.value.get(primary.value)) === 'reported')
 const typedName = computed(() => enteredName.value.trim())
 const formProblem = computed(() => {
   const name = typedName.value
@@ -222,9 +215,6 @@ function stageName() {
       </section>
 
       <NAlert v-if="changed" type="info" role="status">{{ t('interfaceRoles.pendingApply') }}</NAlert>
-      <NAlert v-if="endingLegacyIngress" type="warning" role="status">
-        {{ t('interfaceRoles.confirmation.primarySkip', { name: primary }) }}
-      </NAlert>
       <details class="interface-expert">
         <summary>{{ t('interfaceRoles.expert') }}</summary>
         <div class="expert-content">
@@ -248,7 +238,7 @@ function stageName() {
                 </option>
               </select>
               <div v-if="candidateFor(name) || confirmationNote(name)" class="confirmation-row">
-                <small v-if="name === primary && legacyPrimaryNeedsReview && !endingLegacyIngress" class="interface-warning">
+                <small v-if="name === primary && legacyPrimaryNeedsReview" class="interface-warning">
                   {{ t('interfaceRoles.confirmation.primarySkip', { name }) }}
                 </small>
                 <small v-if="confirmationNote(name)" :class="confirmationNote(name) === 'stale' ? 'interface-warning' : 'muted'">

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -312,6 +313,77 @@ func TestLANConfirmationsAreNotPortable(t *testing.T) {
 	again := do(t, h, "GET", "/api/config", "", s.Token, lan)
 	if again.Code != http.StatusOK || again.Body.String() != current.Body.String() {
 		t.Fatalf("exports or preview changed the live configuration: %d %s", again.Code, again.Body)
+	}
+}
+
+type previousDraftDaemon struct {
+	*fakeDaemon
+	previous    *model.Config
+	configReads int
+}
+
+func (d *previousDraftDaemon) Config() *model.Config {
+	d.configReads++
+	return d.fakeDaemon.Config()
+}
+
+func (d *previousDraftDaemon) PreviousConfig() (*model.Config, error) {
+	return d.previous, nil
+}
+
+func TestPreviousConfigFiltersLANConfirmations(t *testing.T) {
+	old := strings.Repeat("a", 64)
+	changed := strings.Repeat("b", 64)
+	kept := strings.Repeat("c", 64)
+	stored := map[string]string{"br0": old, "br1": kept}
+	onlyKept := map[string]string{"br1": kept}
+	for _, tc := range []struct {
+		name       string
+		noCurrent  bool
+		grants     map[string]string
+		want       map[string]string
+		wantStrict bool
+	}{
+		{name: "revoked", grants: onlyKept, want: onlyKept, wantStrict: true},
+		{name: "no current grants", wantStrict: true},
+		{name: "no current snapshot", noCurrent: true, wantStrict: true},
+		{name: "changed", grants: map[string]string{"br0": changed, "br1": kept}, want: onlyKept, wantStrict: true},
+		{name: "identical grants", grants: map[string]string{"br0": old, "br1": kept, "br2": changed}, want: stored},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, d := newServer()
+			previous := &model.Config{LAN: model.LAN{
+				Interface: "br0", AdditionalInterfaces: []string{"br1"}, ConfirmedLANs: maps.Clone(stored),
+			}}
+			var wantRevision string
+			if tc.noCurrent {
+				d.cfg = nil
+			} else {
+				wantRevision = "live-revision"
+				d.cfg.Revision = wantRevision
+				d.cfg.LAN.AdditionalInterfaces = []string{"br1", "br2"}
+				d.cfg.LAN.ConfirmedLANs = maps.Clone(tc.grants)
+			}
+			dd := &previousDraftDaemon{fakeDaemon: d, previous: previous}
+			s.D = dd
+			w := do(t, s.Handler(), "GET", "/api/config/previous", "", s.Token, lan)
+			var draft model.Config
+			if err := json.Unmarshal(w.Body.Bytes(), &draft); err != nil || w.Code != http.StatusOK ||
+				draft.LAN.Interface != "br0" || !slices.Equal(draft.LAN.AdditionalInterfaces, []string{"br1"}) ||
+				!maps.Equal(draft.LAN.ConfirmedLANs, tc.want) || draft.LAN.StrictIngress != tc.wantStrict {
+				t.Fatalf("previous draft LAN did not retain only current grants: %d %s (%v)", w.Code, w.Body, err)
+			}
+			if draft.Revision != wantRevision || dd.configReads != 1 {
+				t.Fatalf("draft revision = %q after %d live reads, want %q from one live snapshot", draft.Revision, dd.configReads, wantRevision)
+			}
+			if previous.Revision != "" || previous.LAN.StrictIngress || !maps.Equal(previous.LAN.ConfirmedLANs, stored) {
+				t.Fatalf("previous snapshot changed: revision=%q LAN=%+v", previous.Revision, previous.LAN)
+			}
+			if d.applyCalls != 0 || (d.cfg != nil && (d.cfg.Revision != wantRevision || d.cfg.LAN.StrictIngress ||
+				!maps.Equal(d.cfg.LAN.ConfirmedLANs, tc.grants))) {
+				t.Fatal("reading previous draft changed the live configuration")
+			}
+		})
 	}
 }
 

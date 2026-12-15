@@ -40,6 +40,32 @@ const runtimePolicy = `policy, name = Policy0:
           interface: Policy
 `
 
+func TestRuntimeRetainsInventoryPolicyEgressWhenTopologyLosesFirmware(t *testing.T) {
+	r := &runtimeReader{}
+	ctx := context.Background()
+	links := testLinks("br3", "br0")
+	inventory := r.fromInventory(ctx, links, []byte(runtimeInterfaces), func() bool { return true },
+		func(ctx context.Context, command string) []byte {
+			if command != showPolicy {
+				t.Fatalf("inventory re-queried %q; only the policy query is needed", command)
+			}
+			if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > readBudget {
+				t.Fatal("inventory policy query has no bounded deadline")
+			}
+			return []byte(runtimePolicy)
+		}, func(context.Context) map[int][]netip.Addr { return map[int][]netip.Addr{} })
+	checkProtected(t, inventory, "br3")
+	if inventory.Labels["br0"] != "Home LAN" {
+		t.Fatalf("expected fresh inventory label, got %v", inventory.Labels)
+	}
+
+	got := runtimeFixture(r, ctx, links, false, "", "", nil)
+	checkProtected(t, got, "br3")
+	if !strings.HasPrefix(got.Protected["br3"], "retained ") || len(got.Labels) != 0 {
+		t.Fatalf("wanted retained policy egress without cached labels, got %+v", got)
+	}
+}
+
 func TestRuntimeRetainsOnlyNegativeEvidenceAcrossReadFailures(t *testing.T) {
 	links := testLinks("wwan0", "br3", "br4", "br5", "br0")
 	names := []string{"wwan0", "br3", "br4", "br5"}
@@ -224,18 +250,15 @@ func TestRuntimeOverlappingSnapshotsCannotClearNewEvidence(t *testing.T) {
 	r := &runtimeReader{}
 	ctx := context.Background()
 	links := testLinks("eth3")
-	checkProtected(t, runtimeFixture(r, ctx, links, true, directWAN, connectedPolicy, nil), "eth3")
 	waiting, release := make(chan struct{}), make(chan struct{})
 	done := make(chan View, 1)
 	go func() {
-		done <- r.read(ctx, links, func() bool { return true }, func(_ context.Context, command string) []byte {
-			if command == showInterfaces {
+		done <- r.fromInventory(ctx, links, []byte(directLocal), func() bool { return true },
+			func(context.Context, string) []byte {
 				close(waiting)
 				<-release
-				return []byte(directLocal)
-			}
-			return []byte(connectedPolicy)
-		}, nil)
+				return []byte(connectedPolicy)
+			}, nil)
 	}()
 	<-waiting
 	checkProtected(t, runtimeFixture(r, ctx, links, true, directWAN, connectedPolicy, nil), "eth3")

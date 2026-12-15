@@ -24,19 +24,11 @@ func Read(ctx context.Context, links []net.Interface) View {
 	return daemonRoles.read(ctx, links, ndmsReady, ndmc, localAddresses)
 }
 
-// FromInventory reuses a bounded show interface response already read by the
-// caller. Policy egress is still queried on an NDMS platform.
+// FromInventory reuses a bounded show interface response from the caller's
+// trusted local CLI. It still queries policy egress and shares Read's process
+// lifetime exclusions.
 func FromInventory(ctx context.Context, links []net.Interface, raw []byte) View {
-	if len(links) == 0 || ctx.Err() != nil {
-		return View{}
-	}
-	ctx, cancel := context.WithTimeout(ctx, readBudget)
-	defer cancel()
-	var query func(context.Context, string) []byte
-	if ndmsReady() {
-		query = ndmc
-	}
-	return inventoryView(ctx, links, raw, query, localAddresses)
+	return daemonRoles.fromInventory(ctx, links, raw, ndmsReady, ndmc, localAddresses)
 }
 
 func ndmsReady() bool {

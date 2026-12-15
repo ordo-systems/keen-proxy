@@ -16,6 +16,19 @@ type runtimeReader struct {
 	protected map[string]string
 }
 
+func (r *runtimeReader) fromInventory(ctx context.Context, links []net.Interface, raw []byte, ready func() bool,
+	query func(context.Context, string) []byte, addresses func(context.Context) map[int][]netip.Addr) View {
+	if len(links) == 0 || ctx.Err() != nil {
+		return View{}
+	}
+	ctx, cancel := context.WithTimeout(ctx, readBudget)
+	defer cancel()
+	if !ready() {
+		query = nil
+	}
+	return r.retain(inventoryView(ctx, links, raw, query, addresses))
+}
+
 func (r *runtimeReader) read(ctx context.Context, links []net.Interface, ready func() bool, query func(context.Context, string) []byte,
 	addresses func(context.Context) map[int][]netip.Addr) View {
 	var fresh View
@@ -24,7 +37,11 @@ func (r *runtimeReader) read(ctx context.Context, links []net.Interface, ready f
 		defer cancel()
 		fresh = inventoryView(ctx, links, query(ctx, showInterfaces), query, addresses)
 	}
+	return r.retain(fresh)
+}
 
+// retain merges completed snapshots after CLI and kernel reads have finished.
+func (r *runtimeReader) retain(fresh View) View {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// Fresh protection keys are drawn only from the caller's kernel links,

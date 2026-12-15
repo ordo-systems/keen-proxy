@@ -69,6 +69,22 @@ export function lanConfirmationCandidate(lan: LAN, name: string, device?: Router
       requestedLANs(lan).includes(name) && !requestedWANs(lan).includes(name) && validLANConfirmation(candidate)) return candidate
 }
 
+// Report whether the unchanged primary might rely on the kernel's legacy
+// single-LAN exception. Absence of current evidence is not a clean bill of health.
+export function legacyPrimaryRisk(applied: LAN | undefined, draft: LAN, device?: RouterInterface): 'reported' | 'unknown' | undefined {
+  const name = primaryIngress(draft)
+  if (!applied || applied.strict_ingress || applied.additional_interfaces?.length || applied.additional_wans?.length ||
+      Object.keys(applied.confirmed_lans ?? {}).length || name !== primaryIngress(applied)) return
+  const candidate = lanConfirmationCandidate(draft, name, device)
+  if (candidate && candidate === storedLANConfirmation(draft, name)) return
+  if (device?.name !== name || device.lan_confirmation_unavailable || !device.ingress || device.ingress === 'unknown') return 'unknown'
+  if (candidate && device.ingress === 'active') return 'reported'
+}
+
+export function hasAdditionalInterfaceRoles(lan: LAN): boolean {
+  return !!(lan.additional_interfaces?.length || lan.additional_wans?.length)
+}
+
 // Bind consent to the evidence shown when the expert review was opened.
 export function stageLANConfirmation(lan: LAN, name: string, reviewed: string, device?: RouterInterface): boolean {
   const candidate = lanConfirmationCandidate(lan, name, device)

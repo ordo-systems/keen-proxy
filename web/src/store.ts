@@ -4,10 +4,10 @@ import { ApiError } from './apiError'
 import { dnsUpstreamsIncomplete } from './dnsSettings'
 import { draftReview, matchGroups } from './draftReview'
 import { isLANClientIP, isLANNetworkCIDR } from './lanDiscovery'
-import { sameInterfaceRoles } from './interfaceRoles'
+import { hasAdditionalInterfaceRoles, legacyPrimaryRisk, primaryIngress, sameInterfaceRoles, storedLANConfirmation } from './interfaceRoles'
 import { openWrtScopeIssues } from './openwrtScope'
 import { t } from './i18n'
-import type { Client, Config, Device, Group, Status } from './types'
+import type { Client, Config, Device, Group, RouterInterface, Status } from './types'
 
 // All screens edit this shared draft; Apply sends it in one daemon reload.
 const state = reactive({
@@ -22,6 +22,10 @@ const state = reactive({
   tokenRequired: false,
 })
 const appliedConfig = computed(() => (state.saved ? (JSON.parse(state.saved) as Config) : null))
+// Shared Apply can use evidence from existing Settings and Clients reads. A
+// response for a previous applied config cannot establish the current risk.
+const primaryInventory = shallowRef<{ applied: Config; row?: RouterInterface }>()
+let inventoryRequest = 0
 // Explicit renames remember which saved occurrence the editable group came
 // from without persisting its review identity in the Apply payload.
 const renamedGroups = shallowRef(new WeakMap<Group, string>())
@@ -154,6 +158,21 @@ export function panelTokenRefusal(e: unknown): boolean {
 // Records whether the current session entered from a trusted network.
 export const session = reactive({ trusted: false, network: '', ip: '' })
 
+// Backups can remove consent but cannot introduce it or undo a pending
+// revocation. Clone the preview before rebasing it onto the current revision.
+function prepareBackupDraft(preview: Config): Config {
+  const next = JSON.parse(JSON.stringify(preview)) as Config
+  const applied = appliedConfig.value?.lan
+  const draft = state.config?.lan
+  const offered = Object.entries(next.lan.confirmed_lans ?? {})
+  const retained = offered.filter(([name, digest]) =>
+    storedLANConfirmation(applied, name) === digest && storedLANConfirmation(draft, name) === digest)
+  if (retained.length) next.lan.confirmed_lans = Object.fromEntries(retained)
+  else delete next.lan.confirmed_lans
+  if (applied?.strict_ingress || draft?.strict_ingress || retained.length !== offered.length) next.lan.strict_ingress = true
+  return next
+}
+
 // Fill optional collections in place so draft editors can mutate them safely.
 // Null is inherit, same as omission. Do not invent an empty system object: that
 // would make an untouched older config differ from the saved baseline.
@@ -259,6 +278,23 @@ export const store = {
   applied: appliedConfig,
   review: computed(() => draftReview(appliedConfig.value, state.config,
     group => renamedGroups.value.get(toRaw(group)))),
+  legacyIngressWarning: computed(() => {
+    const applied = appliedConfig.value
+    const draft = state.config?.lan
+    if (!applied || !draft || !hasAdditionalInterfaceRoles(draft)) return
+    const risk = legacyPrimaryRisk(applied.lan, draft, primaryInventory.value?.applied === applied ? primaryInventory.value.row : undefined)
+    if (risk) return { risk, name: primaryIngress(draft) }
+  }),
+  async readInterfaceInventory() {
+    const applied = appliedConfig.value
+    const request = ++inventoryRequest
+    primaryInventory.value = undefined
+    const rows = await api.interfaces()
+    if (applied && applied === appliedConfig.value && request === inventoryRequest) {
+      primaryInventory.value = { applied, row: rows.find(row => row.name === primaryIngress(applied.lan)) }
+    }
+    return rows
+  },
   invalidDNSUpstreams,
   invalidOpenWrtScope,
   groupRenameLocked,
@@ -333,6 +369,7 @@ export const store = {
   // Replace only the draft; the saved snapshot remains the dirty-state baseline.
   setDraft(c: Config, { preserveUndo = false } = {}) {
     if (state.applying) return
+    if (!preserveUndo) c = prepareBackupDraft(c)
     // Backup previews may omit the runtime token; staging one is still an edit
     // to the current draft, not permission to overwrite a newer saved config.
     const revision = state.config?.revision

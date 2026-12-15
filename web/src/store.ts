@@ -166,6 +166,7 @@ export function normalize(c: Config): Config {
   c.dns.upstreams ??= []
   if (c.lan.additional_interfaces?.length === 0) delete c.lan.additional_interfaces
   if (c.lan.additional_wans?.length === 0) delete c.lan.additional_wans
+  if (c.lan.confirmed_lans && !Object.keys(c.lan.confirmed_lans).length) delete c.lan.confirmed_lans
   for (const g of c.groups) g.entries ??= []
   for (const preset of c.local_presets ?? []) preset.entries ??= []
   c.filters ??= { sources:[],exceptions:[] }

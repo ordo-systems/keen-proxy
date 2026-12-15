@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"maps"
@@ -27,17 +28,19 @@ import (
 // routerInterface identifies a kernel device. Label is optional display metadata;
 // Up is the administrative link flag, not a reachability result.
 type routerInterface struct {
-	Name             string   `json:"name"`
-	Label            string   `json:"label,omitempty"`
-	Up               bool     `json:"up"`
-	Kind             string   `json:"kind,omitempty"`         // positively identified link type
-	Role             string   `json:"role,omitempty"`         // wan is an exclusion hint, not proof of provider use
-	IPv4Subnets      []string `json:"ipv4_subnets,omitempty"` // canonical directly assigned prefixes
-	DNSVPN           bool     `json:"dns_vpn,omitempty"`
-	Missing          bool     `json:"missing,omitempty"` // saved name absent from the kernel inventory
-	Ingress          string   `json:"ingress"`           // active, skipped, unselected or unknown
-	IngressReason    string   `json:"ingress_reason"`
-	DiscoveryWarning string   `json:"discovery_warning,omitempty"` // current evidence, not installed state
+	Name                       string   `json:"name"`
+	Label                      string   `json:"label,omitempty"`
+	Up                         bool     `json:"up"`
+	Kind                       string   `json:"kind,omitempty"`         // positively identified link type
+	Role                       string   `json:"role,omitempty"`         // wan is an exclusion hint, not proof of provider use
+	IPv4Subnets                []string `json:"ipv4_subnets,omitempty"` // canonical directly assigned prefixes
+	DNSVPN                     bool     `json:"dns_vpn,omitempty"`
+	Missing                    bool     `json:"missing,omitempty"` // saved name absent from the kernel inventory
+	Ingress                    string   `json:"ingress"`           // active, skipped, unselected or unknown
+	IngressReason              string   `json:"ingress_reason"`
+	DiscoveryWarning           string   `json:"discovery_warning,omitempty"`            // current evidence, not installed state
+	LANConfirmationCandidate   string   `json:"lan_confirmation_candidate,omitempty"`   // current topology fingerprint, not consent
+	LANConfirmationUnavailable bool     `json:"lan_confirmation_unavailable,omitempty"` // topology could not be checked
 }
 
 func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
@@ -50,7 +53,7 @@ func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 			{Name: "nwg0", Label: "Home WireGuard", Up: true, Kind: "wireguard", Role: "vpn-server", IPv4Subnets: []string{"10.20.0.0/24"}},
 			{Name: "wg0", Kind: "wireguard", Role: "vpn-candidate"},
 		}
-		lan, applied, known := interfaceIngressSnapshot(s.D)
+		lan, applied, known, _ := interfaceIngressSnapshot(s.D)
 		writeJSON(w, http.StatusOK, describeInterfaces(rows, nil, interfaceTopology{}, lan, wanroles.View{}, applied, known, demoDNSVPN))
 		return
 	}
@@ -61,23 +64,56 @@ func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 	}
 	topology := readInterfaceTopology()
 	ndm, roles := readNDMInterfaces(r.Context(), links)
-	lan, applied, known := interfaceIngressSnapshot(s.D)
+	lan, applied, known, scopedIngress := interfaceIngressSnapshot(s.D)
 	rows := interfaceInventory(links, topology, ndm, lan, (*net.Interface).Addrs)
 	verifyDNSVPN := func(device string) bool { return daemon.VerifiedDNSRouterVPN(device, lan) }
-	writeJSON(w, http.StatusOK, describeInterfaces(rows, links, topology, lan, roles, applied, known, verifyDNSVPN))
+	rows = describeInterfaces(rows, links, topology, lan, roles, applied, known, verifyDNSVPN)
+	addLANConfirmationCandidates(rows, lan, scopedIngress, netfilter.ReadTopology)
+	writeJSON(w, http.StatusOK, rows)
+}
+
+// Offer only a fresh netfilter candidate for an exact, present Linux ingress.
+// The installed status and discovery warnings remain independent of this hint.
+func addLANConfirmationCandidates(rows []routerInterface, lan model.LAN, scopedIngress string, readTopology func(model.LAN) (netfilter.Topology, error)) {
+	configured := lan.IngressInterfaces()
+	presentIngress := func(row routerInterface) bool {
+		return !row.Missing && row.Name != scopedIngress && slices.Contains(configured, row.Name)
+	}
+	if !slices.ContainsFunc(rows, presentIngress) {
+		return
+	}
+	topology, err := readTopology(lan)
+	for i := range rows {
+		row := &rows[i]
+		if !presentIngress(*row) {
+			continue
+		}
+		if err != nil {
+			row.LANConfirmationUnavailable = true
+			continue
+		}
+		candidate := topology.LANConfirmationCandidates[row.Name]
+		if len(candidate) == 2*sha256.Size && strings.Trim(candidate, "0123456789abcdef") == "" {
+			row.LANConfirmationCandidate = candidate
+		}
+	}
 }
 
 // Keep the saved membership and installed snapshot in the same generation.
-func interfaceIngressSnapshot(d Daemon) (model.LAN, netfilter.IngressSelection, bool) {
+func interfaceIngressSnapshot(d Daemon) (model.LAN, netfilter.IngressSelection, bool, string) {
 	if source, ok := d.(interface {
-		AppliedIngress() (model.LAN, netfilter.IngressSelection, bool)
+		AppliedIngress() (model.LAN, netfilter.IngressSelection, bool, string)
 	}); ok {
 		return source.AppliedIngress()
 	}
 	if cfg := d.Config(); cfg != nil {
-		return cfg.LAN, netfilter.IngressSelection{}, false
+		var scopedIngress string
+		if cfg.OpenWrtScope != nil {
+			scopedIngress = cfg.OpenWrtScope.Ingress
+		}
+		return cfg.LAN, netfilter.IngressSelection{}, false, scopedIngress
 	}
-	return model.LAN{}, netfilter.IngressSelection{}, false
+	return model.LAN{}, netfilter.IngressSelection{}, false, ""
 }
 
 // describeInterfaces keeps discovery hints separate from the daemon's installed state.

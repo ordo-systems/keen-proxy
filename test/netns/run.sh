@@ -122,8 +122,13 @@ networks:
   - {name: LAN, cidr: 192.168.77.0/24, mode: split}
 YAML
 
+# Seed the #264 upgrade check before any Apply can mark ingress as strict.
+sed -e 's/^intercept: {mode: redirect}$/intercept: {mode: tproxy}/' \
+	-e 's/cidr: 192\.168\.77\.0\/24, mode: split/cidr: 192.168.0.0\/16, mode: split/' \
+	/tmp/config.yaml >/tmp/wan-264-legacy.yaml
+
 start_main() {
-	$KEENPROXY -config /tmp/config.yaml -rule-sets /tmp/rule-sets -watch 1s \
+	$KEENPROXY -config "${1:-/tmp/config.yaml}" -rule-sets "${2:-/tmp/rule-sets}" -watch 1s \
 		-iptables /usr/sbin/iptables -iptables-restore /usr/sbin/iptables-restore >>/tmp/keenproxy.log 2>&1 &
 	KPID=$!
 }

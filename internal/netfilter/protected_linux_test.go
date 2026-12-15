@@ -1,6 +1,7 @@
 package netfilter
 
 import (
+	"encoding/hex"
 	"errors"
 	"net"
 	"net/netip"
@@ -105,7 +106,7 @@ func snapshotProtectedPrefixes(links []netlink.Link, routes []netlink.Route, lan
 func snapshotIngress(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, lan model.LAN) IngressSelection {
 	manual := manualUplinks(links, lan)
 	protectLinkFamilies(links, manual)
-	protected := ingressProtection(links, routes, manual, nil)
+	protected, _ := ingressProtection(links, routes, manual, nil)
 	return ingressSelection(links, addrs, nil, lan, protected, false)
 }
 
@@ -269,9 +270,11 @@ func TestTopologyIssue264(t *testing.T) {
 	links := []netlink.Link{
 		testLink("bridge", 2, "br0", 0), testLink("bridge", 3, "br2", 0),
 		testLink("device", 4, "eth3", 0), testLink("device", 5, "eth4", 0),
-		testLink("device", 6, "policy-uplink", 0),
+		testLink("device", 6, "policy-uplink", 0), testLink("veth", 7, "client-port", 2),
 	}
+	links[0].Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 2}
 	links[3].Attrs().AltNames = []string{"backup-admin"}
+	links[5].Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 7}
 	addrs := map[int][]netlink.Addr{
 		2: {testIPv4("192.0.2.1/24")}, 3: {testIPv4("198.51.100.1/24")},
 		4: {testIPv4("203.0.113.2/24")}, 5: {testIPv4("198.18.1.2/24")},
@@ -312,15 +315,40 @@ func TestTopologyIssue264(t *testing.T) {
 			t.Fatalf("br0 needs the unresolved table 4096 explanation, not a confirmed-WAN label: %+v", got)
 		}
 	}
+	candidate := func(t *testing.T, got Topology) string {
+		t.Helper()
+		fingerprint := got.LANConfirmationCandidates["br0"]
+		decoded, err := hex.DecodeString(fingerprint)
+		if err != nil || len(decoded) != 32 || fingerprint != strings.ToLower(fingerprint) ||
+			len(got.LANConfirmationCandidates) != 1 {
+			t.Fatalf("want exactly one SHA-256 LAN confirmation candidate for br0, got %+v", got.LANConfirmationCandidates)
+		}
+		return fingerprint
+	}
 	single := model.LAN{Interface: "br0"}
-	t.Run("single br0", func(t *testing.T) {
+	t.Run("legacy single br0 with FakeIP binding", func(t *testing.T) {
 		control := read(t, single)
 		check(t, control, 2, "br0")
 		got := read(t, single, reported...)
-		check(t, got, 0)
-		ambiguous(t, got)
+		check(t, got, 2, "br0")
+		candidate(t, got)
+		if got.ProtectedInterfaces["client-port"] == "" || got.ProtectedInterfaces["eth3"] == "" {
+			t.Fatalf("legacy exception removed an unrelated veto: %+v", got)
+		}
 		if !slices.Equal(got.ProtectedPrefixes, []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}) {
 			t.Fatalf("single-ingress DNAT destination protection changed: %v", got.ProtectedPrefixes)
+		}
+	})
+	t.Run("legacy disable conditions", func(t *testing.T) {
+		for _, lan := range []model.LAN{
+			{Interface: "br0", StrictIngress: true},
+			{Interface: "br0", AdditionalWANs: []string{"eth4"}},
+			{Interface: "br0", ConfirmedLANs: map[string]string{"br0": strings.Repeat("0", 64)}},
+		} {
+			top := read(t, lan, reported...)
+			check(t, top, 0)
+			ambiguous(t, top)
+			candidate(t, top)
 		}
 	})
 	t.Run("br0 and br2", func(t *testing.T) {
@@ -331,6 +359,10 @@ func TestTopologyIssue264(t *testing.T) {
 		got := read(t, multi, reported...)
 		check(t, got, 0, "br2")
 		ambiguous(t, got)
+		fingerprint := candidate(t, got)
+		if fromSingle := candidate(t, read(t, single, reported...)); fromSingle != fingerprint {
+			t.Fatalf("choosing another LAN changed the fingerprint: %q, %q", fingerprint, fromSingle)
+		}
 		if !slices.Equal(got.ProtectedPrefixes, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}) {
 			t.Fatalf("ambiguous ingress changed connected LAN destination protection: %v", got.ProtectedPrefixes)
 		}
@@ -346,7 +378,185 @@ func TestTopologyIssue264(t *testing.T) {
 				t.Errorf("%s reason = %q, want %q", name, reason, want)
 			}
 		}
+		multi.ConfirmedLANs = map[string]string{"br0": fingerprint}
+		multi.AdditionalInterfaces = append(multi.AdditionalInterfaces, "client-port")
+		confirmed := read(t, multi, append(slices.Clone(reported), policyUplink)...)
+		check(t, confirmed, 2, "br0", "br2")
+		for _, name := range []string{"eth3", "eth4", "policy-uplink", "client-port"} {
+			if confirmed.ProtectedInterfaces[name] == "" {
+				t.Fatalf("br0 confirmation leaked to %s: %+v", name, confirmed)
+			}
+		}
+		unchanged := links[5].Attrs().HardwareAddr
+		links[5].Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 1, 7}
+		changed := read(t, multi, reported...)
+		links[5].Attrs().HardwareAddr = unchanged
+		ambiguous(t, changed)
+		if candidate(t, changed) == fingerprint || !strings.Contains(changed.Ingress.Reason("br0"), "no longer matches") {
+			t.Fatalf("existing confirmation survived a replaced member: %+v", changed)
+		}
+		newMetric := slices.Clone(reported)
+		newMetric[0].Priority++
+		changed = read(t, multi, newMetric...)
+		ambiguous(t, changed)
+		if candidate(t, changed) == fingerprint {
+			t.Fatalf("existing confirmation survived a changed policy default: %+v", changed)
+		}
+		slices.Reverse(links)
+		reordered := read(t, multi, reported[1], reported[0])
+		slices.Reverse(links)
+		if candidate(t, reordered) != fingerprint || !slices.Equal(reordered.Ingress.Interfaces, []string{"br0", "br2", "policy-uplink"}) {
+			t.Fatalf("dump order changed confirmation: %+v", reordered)
+		}
 	})
+}
+
+func TestLANConfirmationRetainsIndependentVetoes(t *testing.T) {
+	makeLinks := func() []netlink.Link {
+		links := []netlink.Link{testLink("bridge", 2, "br0", 0), testLink("device", 3, "port", 2), testLink("device", 4, "wan", 0)}
+		for _, link := range links {
+			a := link.Attrs()
+			a.HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, byte(a.Index)}
+		}
+		links[1].Attrs().AltNames = []string{"port-alt"}
+		return links
+	}
+	direct := netlink.Route{Type: unix.RTN_UNICAST, Table: 700, LinkIndex: 2, Scope: netlink.SCOPE_LINK}
+	addresses := map[int][]netlink.Addr{2: {testIPv4("192.0.2.1/24")}}
+	topology := func(t *testing.T, links []netlink.Link, routes []netlink.Route, lan model.LAN, roles wanroles.View, scope *model.OpenWrtScope) Topology {
+		t.Helper()
+		got, err := topologyFromSnapshot(links, routes, addresses, nil, roles, lan, scope, true, true, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	lan := model.LAN{Interface: "br0", StrictIngress: true}
+	control := topology(t, makeLinks(), []netlink.Route{direct}, lan, wanroles.View{}, nil)
+	token := control.LANConfirmationCandidates["br0"]
+	if token == "" || len(control.Ingress.Interfaces) != 0 {
+		t.Fatalf("strict control must require confirmation: %+v", control)
+	}
+	lan.ConfirmedLANs = map[string]string{"br0": token}
+	type fixture struct {
+		links []netlink.Link
+		route []netlink.Route
+		lan   model.LAN
+		roles wanroles.View
+		scope *model.OpenWrtScope
+	}
+	// Each row changes exactly one source of hard protection, using the
+	// same valid token from the unmodified snapshot.
+	for name, change := range map[string]func(*fixture){
+		"main backup": func(f *fixture) {
+			f.route = append(f.route, netlink.Route{Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, LinkIndex: 2, Priority: 900})
+		},
+		"IPv6": func(f *fixture) {
+			f.route = append(f.route, netlink.Route{Type: unix.RTN_UNICAST, Table: 711, Family: netlink.FAMILY_V6, LinkIndex: 2})
+		},
+		"gateway": func(f *fixture) { f.route[0].Gw = net.IPv4(192, 0, 2, 2) },
+		"second policy default": func(f *fixture) {
+			second := f.route[0]
+			second.Table++
+			f.route = append(f.route, second)
+		},
+		"competing gateway in same table": func(f *fixture) {
+			f.route = append(f.route, netlink.Route{Type: unix.RTN_UNICAST, Table: direct.Table, LinkIndex: 4, Gw: net.IPv4(192, 0, 2, 2)})
+		},
+		"multipath": func(f *fixture) {
+			f.route = append(f.route, netlink.Route{Type: unix.RTN_UNICAST, Table: 711,
+				MultiPath: []*netlink.NexthopInfo{{LinkIndex: 2}, {LinkIndex: 4}}})
+		},
+		"port default": func(f *fixture) {
+			f.route = append(f.route, netlink.Route{Type: unix.RTN_UNICAST, Table: 711, LinkIndex: 3})
+		},
+		"firmware port policy": func(f *fixture) { f.roles.Protected = map[string]string{"port": "Keenetic policy egress"} },
+		"manual port altname":  func(f *fixture) { f.lan.WAN = "port-alt" },
+		"missing firmware-independent route identity": func(f *fixture) {
+			f.route = append(f.route, netlink.Route{Type: unix.RTN_UNICAST, Table: 711, LinkIndex: 99})
+		},
+		"no member MAC": func(f *fixture) { f.links[1].Attrs().HardwareAddr = nil },
+		"scoped ingress": func(f *fixture) {
+			f.scope = &model.OpenWrtScope{Ingress: "br0", DNSListen: "192.0.2.1:15354"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := fixture{links: makeLinks(), route: []netlink.Route{direct}, lan: lan}
+			change(&f)
+			got := topology(t, f.links, f.route, f.lan, f.roles, f.scope)
+			if len(got.Ingress.Interfaces) != 0 || got.PrimaryIfIndex != 0 || got.ScopeIfIndex != 0 ||
+				len(got.LANConfirmationCandidates) != 0 || got.ProtectedInterfaces["br0"] == "" {
+				t.Fatalf("LAN confirmation overrode independent evidence: %+v", got)
+			}
+		})
+	}
+}
+
+func TestLANConfirmationBindsBridgeIdentity(t *testing.T) {
+	type fixture struct {
+		links []netlink.Link
+		addrs map[int][]netlink.Addr
+		route netlink.Route
+	}
+	makeFixture := func() fixture {
+		links := []netlink.Link{testLink("bridge", 2, "br0", 0), testLink("device", 3, "port-a", 2), testLink("device", 4, "port-b", 2)}
+		for _, link := range links {
+			a := link.Attrs()
+			a.HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, byte(a.Index)}
+		}
+		return fixture{links, map[int][]netlink.Addr{2: {testIPv4("192.0.2.1/24"), testIPv4("198.51.100.1/24")}},
+			netlink.Route{Type: unix.RTN_UNICAST, Table: 700, LinkIndex: 2, Scope: netlink.SCOPE_LINK}}
+	}
+	lan := model.LAN{Interface: "br0", StrictIngress: true}
+	read := func(t *testing.T, f fixture) Topology {
+		t.Helper()
+		got, err := topologyFromSnapshot(f.links, []netlink.Route{f.route}, f.addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	token := read(t, makeFixture()).LANConfirmationCandidates["br0"]
+	if token == "" {
+		t.Fatal("baseline bridge was not confirmable")
+	}
+	lan.ConfirmedLANs = map[string]string{"br0": token}
+	for _, tt := range []struct {
+		name   string
+		change func(*fixture)
+		stable bool
+	}{
+		{"reordered dump", func(f *fixture) {
+			slices.Reverse(f.links)
+			slices.Reverse(f.addrs[2])
+		}, true},
+		{"same name with replacement ifindex", func(f *fixture) {
+			f.links[0].Attrs().Index, f.route.LinkIndex = 22, 22
+			for _, port := range f.links[1:] {
+				port.Attrs().MasterIndex = 22
+			}
+			f.addrs[22] = f.addrs[2]
+			delete(f.addrs, 2)
+		}, false},
+		{"changed bridge MAC", func(f *fixture) { f.links[0].Attrs().HardwareAddr[5] = 22 }, false},
+		{"changed bridge address", func(f *fixture) { f.addrs[2][0] = testIPv4("192.0.2.3/24") }, false},
+		{"changed port membership", func(f *fixture) { f.links[2].Attrs().MasterIndex = 0 }, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := makeFixture()
+			tt.change(&f)
+			got := read(t, f)
+			digest := got.LANConfirmationCandidates["br0"]
+			if tt.stable {
+				if digest != token || !slices.Equal(got.Ingress.Interfaces, []string{"br0"}) || got.PrimaryIfIndex != 2 {
+					t.Fatalf("reorder invalidated the same confirmed bridge: %+v", got)
+				}
+			} else if digest == "" || digest == token || len(got.Ingress.Interfaces) != 0 ||
+				got.PrimaryIfIndex != 0 || !strings.Contains(got.Ingress.Reason("br0"), "confirmation no longer matches") {
+				t.Fatalf("stale confirmation authorized a new topology: %+v", got)
+			}
+		})
+	}
 }
 
 func TestTopologyWANRoleAndAliasIdentity(t *testing.T) {

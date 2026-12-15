@@ -232,7 +232,15 @@ export interface Config {
     tls_key_file?: string
     no_token_from?: string[]
   }
-  lan: { interface: string; wan: string; additional_interfaces?: string[]; additional_wans?: string[] }
+  lan: {
+    interface: string
+    wan: string
+    additional_interfaces?: string[]
+    additional_wans?: string[]
+    // Opaque per-interface topology evidence obtained from the router.
+    confirmed_lans?: Record<string, string>
+    strict_ingress?: boolean
+  }
   dns: DNSConfig
   intercept: { mode: InterceptMode; tcp_port: number; udp_port: number; fwmark: number; route_table: number }
   interception_bypass?: {
@@ -402,6 +410,8 @@ export interface RouterInterface {
   ingress?: 'active' | 'skipped' | 'unselected' | 'unknown'
   ingress_reason?: string
   discovery_warning?: string
+  lan_confirmation_candidate?: string
+  lan_confirmation_unavailable?: boolean
   missing?: boolean
   ipv4_subnets?: string[]
   // The daemon verified this device as a router-managed outbound VPN that can

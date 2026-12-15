@@ -269,6 +269,52 @@ func TestAdditionalWANsAPIAndBackup(t *testing.T) {
 	}
 }
 
+func TestLANConfirmationsAreNotPortable(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	const name = "private-lan"
+	digest := strings.Repeat("ab", 32)
+	cfg, err := model.Parse([]byte("lan: {interface: " + name + ", confirmed_lans: {" + name + ": " + digest + "}}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.cfg = cfg
+	current := do(t, h, "GET", "/api/config", "", s.Token, lan)
+	if current.Code != http.StatusOK || !strings.Contains(current.Body.String(), `"confirmed_lans":{"`+name+`":"`+digest+`"}`) {
+		t.Fatalf("full configuration lost confirmation: %d %s", current.Code, current.Body)
+	}
+
+	backup := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
+	if backup.Code != http.StatusOK || !strings.Contains(backup.Body.String(), "strict_ingress: true") ||
+		strings.Contains(backup.Body.String(), "confirmed_lans") || strings.Contains(backup.Body.String(), digest) {
+		t.Fatalf("portable backup did not drop confirmation and require strict ingress: %d %s", backup.Code, backup.Body)
+	}
+	restored, err := json.Marshal(previewYAMLBackup(t, h, backup, s.Token))
+	if err != nil || !bytes.Contains(restored, []byte(`"strict_ingress":true`)) || bytes.Contains(restored, []byte(`"confirmed_lans"`)) {
+		t.Fatalf("portable preview lost strict ingress or introduced confirmation: %s (%v)", restored, err)
+	}
+
+	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
+	if redacted.Code != http.StatusOK || !strings.Contains(redacted.Body.String(), "redacted: true") ||
+		strings.Contains(redacted.Body.String(), "confirmed_lans") || strings.Contains(redacted.Body.String(), name) ||
+		strings.Contains(redacted.Body.String(), digest) {
+		t.Fatalf("support YAML exposed confirmation: %d %s", redacted.Code, redacted.Body)
+	}
+
+	for _, header := range []string{"", "schema_version: 2\ngroups: []\n"} {
+		injected := httptest.NewRecorder()
+		h.ServeHTTP(injected, yamlImportRequest(strings.NewReader(header+"lan: {interface: "+name+", confirmed_lans: {"+name+": "+digest+"}}"), s.Token))
+		if injected.Code != http.StatusBadRequest || !strings.Contains(injected.Body.String(), "lan.confirmed_lans") ||
+			strings.Contains(injected.Body.String(), digest) || d.applied != nil {
+			t.Fatalf("portable preview accepted or exposed injected confirmation: %d %s", injected.Code, injected.Body)
+		}
+	}
+	again := do(t, h, "GET", "/api/config", "", s.Token, lan)
+	if again.Code != http.StatusOK || again.Body.String() != current.Body.String() {
+		t.Fatalf("exports or preview changed the live configuration: %d %s", again.Code, again.Body)
+	}
+}
+
 func TestDNSBypassSourcesApplyAndExport(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()

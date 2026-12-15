@@ -391,6 +391,26 @@ test('demo round-trips multiple manual WANs and distinguishes saved requests fro
   }
 })
 
+test('demo backup and support omit LAN confirmation evidence and retain strict ingress', async (t) => {
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = structuredClone(original)
+  const name = 'private-lan'
+  const evidence = 'a'.repeat(64)
+  draft.lan.additional_interfaces = [name]
+  draft.lan.confirmed_lans = { [name]: evidence }
+  draft.lan.strict_ingress = true
+  await api.saveConfig(draft)
+  assert.deepEqual((await api.config()).lan.confirmed_lans, { [name]: evidence })
+  for (const redacted of [false, true]) {
+    const exported = await readConfigExport(redacted)
+    assert.equal(exported.lan.confirmed_lans, undefined)
+    assert.equal(exported.lan.strict_ingress, true)
+    assert.doesNotMatch(JSON.stringify(exported), new RegExp(evidence))
+    if (redacted) assert.doesNotMatch(JSON.stringify(exported), /private-lan/)
+  }
+})
+
 test('demo rejects incomplete bypass rules even when disabled and saves valid LAN scopes', async (t) => {
   const original = await api.config()
   t.after(async () => { await api.saveConfig(original) })

@@ -20,7 +20,7 @@ import (
 
 // prepareTopologyLocked reads one runtime snapshot before replacing the active
 // or pending plan. A failed snapshot must not be papered over with a stale view.
-func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config) (netfilter.Topology, error) {
+func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config, confirmed *netfilter.Topology) (netfilter.Topology, error) {
 	if err := ctx.Err(); err != nil {
 		return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 	}
@@ -32,19 +32,18 @@ func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config) (
 		}
 	}
 	var topology netfilter.Topology
-	if d.startupTopology != nil {
+	if confirmed != nil {
+		topology = *confirmed
+		d.logIngress(topology.Ingress)
+	} else if d.startupTopology != nil {
 		topology = *d.startupTopology
 		d.startupTopology = nil
 	} else {
 		var err error
-		topology, err = d.readTopology(cfg)
-		if err == nil {
-			err = ctx.Err()
-		}
+		topology, err = d.readApplyTopology(ctx, cfg)
 		if err != nil {
-			return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
+			return netfilter.Topology{}, err
 		}
-		d.normalizeTopology(&topology, cfg.LAN)
 		d.logIngress(topology.Ingress)
 	}
 	if topology.ScopeUnavailable != "" {
@@ -53,6 +52,19 @@ func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config) (
 	if topology.PrimaryIfIndex == 0 && len(cfg.FakeIPNames()) != 0 && len(topology.Ingress.Interfaces) != 0 {
 		return netfilter.Topology{}, fmt.Errorf("%w: FakeIP primary LAN interface %q is missing", errProtectionPreflight, cfg.LAN.Interface)
 	}
+	return topology, nil
+}
+
+// readApplyTopology gathers eligibility without changing the installed plan.
+func (d *Daemon) readApplyTopology(ctx context.Context, cfg *model.Config) (netfilter.Topology, error) {
+	topology, err := d.readTopology(cfg)
+	if err == nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
+	}
+	d.normalizeTopology(&topology, cfg.LAN)
 	return topology, nil
 }
 

@@ -11,7 +11,7 @@ import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts
 import { moveGroup, udpPortsFromText } from '../src/groups.ts'
 import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
 import { addBackup, moveBackup, selectMember, setMode } from '../src/subscriptionOrder.ts'
-import { interfaceRoleRequest, setInterfaceRole } from '../src/interfaceRoles.ts'
+import { interfaceRoleRequest, revokeLANConfirmation, setInterfaceRole, stageLANConfirmation } from '../src/interfaceRoles.ts'
 import { useOpenWrtScopeDiscovery } from '../src/useOpenWrtScopeDiscovery.ts'
 import type { Client, Config, Device, RouterInterface, Session, Status } from '../src/types.ts'
 
@@ -1165,6 +1165,44 @@ test('a numbered secondary LAN can be requested while an ambiguous primary remai
   readAfterApply.resolve(after)
   await readAfterApply.promise
   assert.deepEqual(discovery.interfaces.value, after)
+})
+
+test('expert confirmation uses shared draft, review, token-protected Apply and Discard', async (t) => {
+  const digest = 'a'.repeat(64)
+  const candidate: RouterInterface = { name: 'br0', up: true, role: 'wan', lan_confirmation_candidate: digest }
+  const br2: RouterInterface = { name: 'br2', up: true, ingress: 'unselected', ipv4_subnets: ['192.0.2.0/24'] }
+  const write = t.mock.method(api, 'saveConfig', async (draft: Config, token?: string) => {
+    if (draft.lan.confirmed_lans && !token) throw new ApiError(403, 'Panel token required', 'panel_token_required')
+    return { ...draft, lan: { ...draft.lan, strict_ingress: true } }
+  })
+  t.mock.method(api, 'status', async () => status('2026-11-29T10:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  assert.equal(stageLANConfirmation(store.state.config!.lan, 'br0', digest, candidate), true)
+  assert.equal(write.mock.callCount(), 0)
+  assert.equal(store.applied.value?.lan.confirmed_lans, undefined)
+  assert.match(JSON.stringify(store.review.value), /br0/)
+  assert.doesNotMatch(JSON.stringify(store.review.value), new RegExp(digest))
+  store.discard()
+  assert.equal(store.state.config!.lan.confirmed_lans, undefined)
+  assert.equal(store.dirty.value, false)
+
+  assert.equal(setInterfaceRole(store.state.config!.lan, 'br2', 'lan', br2), true)
+  assert.equal(stageLANConfirmation(store.state.config!.lan, 'br0', digest, candidate), true)
+  await assert.rejects(store.apply(), { code: 'panel_token_required' })
+  assert.equal(store.state.tokenRequired, true)
+  assert.equal(store.applied.value?.lan.confirmed_lans, undefined)
+  await store.applyWithToken('fixture-token')
+  const [submitted, token] = write.mock.calls[1]!.arguments
+  assert.equal(token, 'fixture-token')
+  assert.deepEqual(submitted.lan, { interface: 'br0', wan: 'eth0', confirmed_lans: { br0: digest }, additional_interfaces: ['br2'] })
+  assert.equal(store.applied.value?.lan.strict_ingress, true)
+  assert.equal(revokeLANConfirmation(store.state.config!.lan, 'br0'), true)
+  store.discard()
+  assert.deepEqual(store.state.config!.lan.confirmed_lans, { br0: digest })
+  assert.equal(revokeLANConfirmation(store.state.config!.lan, 'br0'), true)
+  await store.apply()
+  assert.equal(store.applied.value?.lan.confirmed_lans, undefined)
+  assert.equal(store.applied.value?.lan.strict_ingress, true)
 })
 
 test('Apply compares ingress with the saved baseline, not later draft edits', async (t) => {

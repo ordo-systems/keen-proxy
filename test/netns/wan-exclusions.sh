@@ -80,36 +80,81 @@ for check in sys.argv[1:]:
 isp = rows["eth3"]
 assert isp["role"] == "wan" and "Keenetic WAN role" in isp["discovery_warning"], isp
 # Only the live show ip policy response identifies this other uplink.
-policy = rows["veth-w"]
-assert policy["ingress"] == "unselected" and policy["role"] == "wan", policy
+policy = rows["kp-policy264"]
+assert policy["role"] == "wan", policy
 assert "Keenetic policy egress" in policy["discovery_warning"], policy
+assert not isp.get("lan_confirmation_candidate") and not policy.get("lan_confirmation_candidate"), (isp, policy)
 ' "$@" || fail "#264 $phase: interface API evidence"
 	grep -Fxq 'show ip policy' /tmp/wan-exclusions-ndmc.log || fail "#264 $phase: show ip policy was not invoked"
 )
 
-probe_issue_264() ( # phase, fresh source port base, expected br2 API state
-	answer=$(ip netns exec client dig -b 192.168.77.10 +short +time=2 +tries=1 \
-		@198.51.100.3 "$2-issue-264.ads.test" A) || fail "#264 $1 DNS probe"
-	br2_reason=installed
-	[ "$3" = active ] || br2_reason='not configured'
-	case "$answer" in
-	0.0.0.0)
-		probe_lan client 192.168.77.10 0.0.0.0 198.51.100.1 "$2"
-		issue_264_interfaces "$1" 'br0:active:installed' "br2:$3:$br2_reason" 'eth3:unselected:not configured'
-		ok "#264 $1: desired br0 DNS/TCP/UDP interception observed"
-		;;
-	198.51.100.2)
-		probe_lan client 192.168.77.10 198.51.100.2 192.168.77.10 "$2"
-		issue_264_interfaces "$1" 'br0:skipped:ambiguous|default route|table 4096' "br2:$3:$br2_reason" 'eth3:unselected:not configured'
-		echo "GAP #264 $1: desired br0 DNS/TCP/UDP interception; observed native forwarding with the secondary default"
-		;;
-	*) fail "#264 $1 returned unexpected DNS answer '$answer'" ;;
-	esac
+issue_264_start() {
+	start_main "$issue_dir/config.yaml" "$issue_dir/rules"
+	for i in $(seq 1 50); do
+		if api_get config >/dev/null 2>&1 && iptables-save | grep -q ' -i br0 '; then
+			return 0
+		fi
+		kill -0 "$KPID" 2>/dev/null || break
+		sleep 0.2
+	done
+	tail -30 /tmp/keenproxy.log
+	fail "#264 daemon did not start with br0 available"
+}
+
+issue_264_draft() { # confirmation map, then requested additional ingress names; use live revision
+	api_get config | python3 -c '
+import json, sys
+c = json.load(sys.stdin)
+lan = c["lan"]
+lan["additional_interfaces"] = sys.argv[2:]
+lan["confirmed_lans"] = json.loads(sys.argv[1])
+print(json.dumps(c))
+' "$@"
+}
+
+issue_264_config() { # "legacy"/"strict", confirmation map, then expected additional ingress names
+	api_get config | python3 -c '
+import json, sys
+lan = json.load(sys.stdin)["lan"]
+assert lan["interface"] == "br0" and lan.get("strict_ingress", False) == (sys.argv[1] == "strict"), lan
+assert (lan.get("confirmed_lans") or {}) == json.loads(sys.argv[2]), lan
+assert (lan.get("additional_interfaces") or []) == sys.argv[3:], lan
+' "$@" || fail "#264 unexpected saved ingress configuration"
+}
+
+issue_264_digest() {
+	api_get interfaces | python3 -c '
+import json, re, sys
+br0 = next(row for row in json.load(sys.stdin) if row["name"] == "br0")
+digest = br0.get("lan_confirmation_candidate", "")
+assert re.fullmatch(r"[0-9a-f]{64}", digest), "br0 must have a current confirmation candidate"
+print(digest)
+'
+}
+
+issue_264_reject() ( # phase, confirmation map, then requested additional ingress names
+	phase=$1
+	shift
+	issue_264_draft "$@" >"$issue_dir/rejected-draft.json" || fail "#264 $phase draft"
+	code=$(curl -sS -m 15 -o "$issue_dir/rejected.json" -w '%{http_code}' \
+		-X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+		--data-binary "@$issue_dir/rejected-draft.json" http://127.0.0.1:8086/api/config) ||
+		fail "#264 $phase request"
+	[ "$code" = 422 ] || { cat "$issue_dir/rejected.json"; fail "#264 $phase expected HTTP 422, got $code"; }
+	grep -Fq 'lan.confirmed_lans' "$issue_dir/rejected.json" ||
+		{ cat "$issue_dir/rejected.json"; fail "#264 $phase did not reject the requested confirmation"; }
 )
 
+issue_264_ok() { ok "#264 $*" | tee -a "$issue_dir/evidence.log"; }
+
 # Reproduce #264 with a real main default on eth3 and its secondary marked
-# default on the numbered br0. The NDMS fixture deliberately reports no
-# policy for the Linux-only table; the daemon still sees that table in netlink.
+# default on the numbered br0, before starting from the untouched legacy file.
+kill -TERM "$KPID"
+wait "$KPID"
+issue_dir=$(mktemp -d /tmp/wan-264.XXXXXX)
+cp /tmp/wan-264-legacy.yaml "$issue_dir/config.yaml"
+grep -Fxq 'lan: {interface: br0}' "$issue_dir/config.yaml" || fail "#264 legacy fixture must have only br0"
+: >"$issue_dir/evidence.log"
 ip link set lan78 down
 ip link set lan78 name eth3
 ip link set eth3 up
@@ -121,6 +166,24 @@ ip route add default dev br0 table 4096 scope link metric 1000
 ip rule add pref 100 fwmark 0xffffaaa lookup 4096
 ip route get 192.0.2.62 mark 0xffffaaa | grep -Fq 'dev br0 table 4096' ||
 	fail "#264 marked lookup did not select the secondary br0 default"
+
+# A distinct live policy-only WAN remains protected even when a user tries
+# expert confirmation. Unlike the br0 default, its separate table is in NDMS.
+ip netns add client264wan
+ip link add kp-policy264 type veth peer name eth0 netns client264wan
+ip addr add 192.168.74.1/24 dev kp-policy264
+ip link set kp-policy264 up
+ip -n client264wan addr add 192.168.74.10/24 dev eth0
+ip -n client264wan addr add 192.0.2.63/32 dev lo
+ip -n client264wan link set eth0 up
+ip -n client264wan link set lo up
+ip -n client264wan route add default via 192.168.74.1
+ip -n wan route add 192.168.74.0/24 via 198.51.100.1
+ip rule add pref 10444 to 192.0.2.63/32 lookup 4097
+ip route add default via 192.168.74.10 dev kp-policy264 table 4097
+ip route get 192.0.2.63 from 192.168.77.10 iif br0 | grep -Fq 'dev kp-policy264 table 4097' ||
+	fail "#264 policy-only WAN lookup"
+ip netns exec client ping -n -c1 -W2 192.0.2.63 >/dev/null || fail "#264 policy-only WAN cannot forward"
 
 [ ! -e /bin/ndmc ] && [ ! -e /var/run/ndm.core.socket ] || fail "#264 requires a disposable NDMS fixture"
 : >/tmp/wan-exclusions-ndmc.log
@@ -159,8 +222,8 @@ policy, name = Other:
     table: 4097
     route:
         destination: 0.0.0.0/0
-            gateway: 198.51.100.2
-          interface: veth-w
+            gateway: 192.168.74.10
+          interface: kp-policy264
 NDM
 	;;
 *) exit 2 ;;
@@ -169,32 +232,92 @@ SH
 chmod +x /bin/ndmc
 python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.bind("/var/run/ndm.core.socket")'
 
-wan_apply '#264 br0 only' br0 '' ''
-probe_issue_264 'br0 only' 22570 unselected
+issue_264_start
+issue_264_config legacy '{}'
+probe_lan client 192.168.77.10 0.0.0.0 198.51.100.1 22570
+issue_264_interfaces 'legacy br0 only' 'br0:active:installed' 'br2:unselected:not configured' 'eth3:unselected:not configured'
+issue_264_ok 'br0 only: desired br0 DNS/TCP/UDP interception observed'
 probe_lan client79 192.168.79.10 198.51.100.2 192.168.79.10 22670
-ok "#264 br2 before Apply: native DNS/TCP/UDP forwarding observed"
-wan_apply '#264 add br2' br0 '' '' br2
-probe_issue_264 'after adding br2 through Apply' 22580 active
+issue_264_ok 'br2 before Apply: native DNS/TCP/UDP forwarding observed'
+
+issue_264_draft '{}' br2 | multi_lan_apply '#264 add br2 without confirmation'
+issue_264_config strict '{}' br2
+probe_lan client 192.168.77.10 198.51.100.2 192.168.77.10 22580
 probe_lan client79 192.168.79.10 0.0.0.0 198.51.100.1 22590
-ok "#264 br2 after Apply: DNS/TCP/UDP interception observed"
-wan_apply '#264 main default WAN candidate' br0 '' '' br2 eth3
+issue_264_interfaces 'without confirmation' 'br0:skipped:table 4096' 'br2:active:installed'
+issue_264_ok 'without confirmation: br0 forwards DNS/TCP/UDP natively'
+issue_264_ok 'br2 after Apply: DNS/TCP/UDP interception observed'
+
+digest=$(issue_264_digest) || fail "#264 authenticated confirmation candidate"
+confirmed="{\"br0\":\"$digest\"}"
+issue_264_draft "$confirmed" br2 | multi_lan_apply '#264 confirm br0 through normal Apply'
+issue_264_config strict "$confirmed" br2
+probe_lan client   192.168.77.10 0.0.0.0 198.51.100.1 22680
+probe_lan client79 192.168.79.10 0.0.0.0 198.51.100.1 22690
+issue_264_interfaces 'after confirmation' 'br0:active:installed' 'br2:active:installed'
+issue_264_ok 'after adding br2 through Apply: desired br0 DNS/TCP/UDP interception observed'
+issue_264_ok 'confirmation Apply: both br0 and br2 intercept DNS/TCP/UDP'
+
+kill -TERM "$KPID"
+wait "$KPID"
+issue_264_start
+issue_264_config strict "$confirmed" br2
+probe_lan client   192.168.77.10 0.0.0.0 198.51.100.1 22700
+probe_lan client79 192.168.79.10 0.0.0.0 198.51.100.1 22710
+issue_264_interfaces 'after restart' 'br0:active:installed' 'br2:active:installed'
+issue_264_ok 'restart: confirmed br0 and br2 still intercept DNS/TCP/UDP'
+
+issue_264_draft "$confirmed" br2 eth3 kp-policy264 | multi_lan_apply '#264 request both known WANs as ordinary ingress'
+issue_264_reject 'forged main WAN confirmation' \
+	"{\"br0\":\"$digest\",\"eth3\":\"$digest\"}" br2 eth3 kp-policy264
+issue_264_reject 'forged policy-only WAN confirmation' \
+	"{\"br0\":\"$digest\",\"kp-policy264\":\"$digest\"}" br2 eth3 kp-policy264
+issue_264_config strict "$confirmed" br2 eth3 kp-policy264
 probe_lan client78 192.168.78.10 198.51.100.2 192.168.78.10 22600
-issue_264_interfaces 'main default WAN candidate' 'br2:active:installed' 'eth3:skipped:Keenetic WAN role'
-ok "#264 eth3: native DNS/TCP/UDP forwarding observed"
+probe_lan client264wan 192.168.74.10 198.51.100.2 192.168.74.10 22720
+issue_264_interfaces 'known WANs' 'br0:active:installed' 'br2:active:installed' \
+	'eth3:skipped:Keenetic WAN role' 'kp-policy264:skipped:Keenetic policy egress'
+issue_264_ok 'eth3: native DNS/TCP/UDP forwarding observed'
+issue_264_ok 'known WAN veto: both forged requests rejected; policy-only WAN forwards DNS/TCP/UDP natively'
+
+# Retaining consent must not silently authorize changed topology. Replace the
+# metric in the same table without creating a moment with no br0 default.
+ip route add default dev br0 table 4096 scope link metric 1001
+ip route del default dev br0 table 4096 scope link metric 1000
+wait_ingress br0 absent || { iptables-save; fail "#264 stale consent kept br0 rules"; }
+issue_264_config strict "$confirmed" br2 eth3 kp-policy264
+new_digest=$(issue_264_digest) || fail "#264 changed topology should offer a new candidate"
+[ "$new_digest" != "$digest" ] || fail "#264 route metric change did not invalidate consent"
+probe_lan client   192.168.77.10 198.51.100.2 192.168.77.10 22730
+probe_lan client79 192.168.79.10 0.0.0.0      198.51.100.1 22740
+issue_264_interfaces 'stale saved confirmation' 'br0:skipped:table 4096|confirmation no longer matches' 'br2:active:installed'
+issue_264_draft '{}' br2 eth3 kp-policy264 | multi_lan_apply '#264 remove stale confirmation'
+issue_264_reject 're-submitted stale br0 confirmation' "$confirmed" br2 eth3 kp-policy264
+issue_264_config strict '{}' br2 eth3 kp-policy264
+issue_264_ok 'topology veto: saved stale consent leaves br0 native and a new stale Apply is rejected'
 
 ip rule del pref 100 fwmark 0xffffaaa lookup 4096
-ip route del default dev br0 table 4096 scope link metric 1000
-wan_apply '#264 control without secondary default' br0 '' '' br2
+ip route del default dev br0 table 4096 scope link metric 1001
+issue_264_draft '{}' br2 | multi_lan_apply '#264 control without secondary default'
 probe_lan client   192.168.77.10 0.0.0.0 198.51.100.1 22610
 probe_lan client79 192.168.79.10 0.0.0.0 198.51.100.1 22620
 issue_264_interfaces 'control without secondary default' 'br0:active:installed' 'br2:active:installed' 'eth3:unselected:not configured'
-ok "#264 control without the secondary default intercepts DNS, TCP and UDP on both bridges"
+issue_264_ok 'control without the secondary default intercepts DNS, TCP and UDP on both bridges'
+sh /work/test/netns/check-264.sh "$issue_dir/evidence.log"
 
+kill -TERM "$KPID"
+wait "$KPID"
 rm /bin/ndmc /var/run/ndm.core.socket /tmp/wan-exclusions-ndmc.log
+ip rule del pref 10444
+ip route del default via 192.168.74.10 dev kp-policy264 table 4097
+ip -n wan route del 192.168.74.0/24 via 198.51.100.1
+ip netns del client264wan
 ip route del default via 192.168.78.10 dev eth3
 ip link set eth3 down
 ip link set eth3 name lan78
 ip link set lan78 up
+start_main
+wait_ingress br0 present || { tail -30 /tmp/keenproxy.log; fail "#264 original daemon did not recover"; }
 
 # Independent safety counterexample: Linux really sends traffic through this
 # policy-only WAN, even though its interface is a plausible numbered LAN.

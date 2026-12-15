@@ -45,6 +45,13 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, daemon.ErrConfigStarting.Error())
 		return
 	}
+	backup := *c
+	if len(backup.LAN.ConfirmedLANs) != 0 {
+		// Confirmations apply only to the router where they were granted.
+		backup.LAN.ConfirmedLANs = nil
+		backup.LAN.StrictIngress = true
+	}
+	c = &backup
 	name := "keenproxy-backup.yaml"
 	redacted := r.URL.Query().Get("redacted") == "1"
 	if redacted {
@@ -127,9 +134,7 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		name = "keenproxy-support-redacted.yaml"
 	} else {
 		// Change only the backup's wire version, not the live snapshot.
-		cp := *c
-		cp.SchemaVersion = portableSchemaVersion
-		c = &cp
+		c.SchemaVersion = portableSchemaVersion
 	}
 	raw, err := c.Marshal()
 	if err != nil {

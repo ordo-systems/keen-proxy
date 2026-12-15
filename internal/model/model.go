@@ -3,11 +3,13 @@
 package model
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
 	"fmt"
 	"io"
 	"iter"
+	"maps"
 	"net"
 	"net/netip"
 	"net/url"
@@ -165,6 +167,10 @@ type LAN struct {
 	AdditionalInterfaces lanInterfaceNames `yaml:"additional_interfaces,omitempty" json:"additional_interfaces,omitempty"`
 	// AdditionalWANs adds manual exclusions without selecting an egress route.
 	AdditionalWANs wanInterfaceNames `yaml:"additional_wans,omitempty" json:"additional_wans,omitempty"`
+	// ConfirmedLANs binds an expert confirmation to the selected ingress and its observed topology.
+	ConfirmedLANs map[string]string `yaml:"confirmed_lans,omitempty" json:"confirmed_lans,omitempty"`
+	// StrictIngress records that the daemon must not use legacy single-ingress compatibility.
+	StrictIngress bool `yaml:"strict_ingress,omitempty" json:"strict_ingress,omitempty"`
 }
 
 type lanInterfaceNames []string
@@ -251,7 +257,7 @@ func (l LAN) validate(add func(string, ...any)) {
 		// multi-LAN interception requires real client-facing links.
 		add("lan.interface: cannot use loopback or the configured WAN interface")
 	}
-	if len(l.AdditionalInterfaces) == 0 {
+	if len(l.AdditionalInterfaces) == 0 && len(l.ConfirmedLANs) == 0 {
 		return
 	}
 	seen := make(map[string]bool, len(l.AdditionalInterfaces))
@@ -266,6 +272,25 @@ func (l LAN) validate(add func(string, ...any)) {
 			add("%s: duplicate interface %q", field, name)
 		}
 		seen[name] = true
+	}
+	l.validateConfirmedLANs(seen, wans, add)
+}
+
+func (l LAN) validateConfirmedLANs(ingress, wans map[string]bool, add func(string, ...any)) {
+	for _, name := range slices.Sorted(maps.Keys(l.ConfirmedLANs)) {
+		field := fmt.Sprintf("lan.confirmed_lans[%q]", name)
+		switch {
+		case name == "lo" || !validIngressName(name):
+			add("%s: expected one non-loopback interface name", field)
+		case wans[name]:
+			add("%s: cannot confirm a configured WAN interface", field)
+		case !ingress[name]:
+			add("%s: expected a selected ingress interface", field)
+		}
+		digest := l.ConfirmedLANs[name]
+		if len(digest) != 2*sha256.Size || strings.Trim(digest, "0123456789abcdef") != "" {
+			add("%s: expected a SHA-256 digest of 64 lowercase hex characters", field)
+		}
 	}
 }
 
@@ -708,8 +733,11 @@ func (c *Config) Validate() error {
 }
 
 // ValidateImport checks a portable configuration before staging it. A backup
-// must not introduce rejected legacy links, even when they are switched off.
+// must not carry device-bound confirmations or rejected legacy links.
 func (c *Config) ValidateImport() error {
+	if len(c.LAN.ConfirmedLANs) != 0 {
+		return errors.New("lan.confirmed_lans: portable backups cannot include device-bound confirmations")
+	}
 	return c.validate(nil)
 }
 

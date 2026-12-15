@@ -492,7 +492,7 @@ KeenProxy checks kernel default routes, including policy tables. Optional Keenet
 
 KeenProxy retains NDMS exclusions by Linux name until the daemon restarts. A timeout or incomplete response cannot remove them. If you repurpose a provider port as LAN, first verify its role, routes and bridge membership, then restart KeenProxy to refresh the firmware exclusions. Applying a LAN request alone does not clear them.
 
-Only requested, eligible interfaces receive DNS and application interception rules, even with one LAN. Uplinks, their bridges and ports, missing interfaces and interfaces without IPv4 are excluded. Selecting **LAN** does not override an ambiguous policy default on `br0`; another eligible input such as `br2` can still work. Saved assignments survive disappearance. KeenProxy checks eligibility again when the interface returns.
+Only requested, eligible interfaces receive DNS and application interception rules. Uplinks, their bridges and ports, missing interfaces, and interfaces without IPv4 are excluded. Saved assignments survive disappearance, but KeenProxy checks eligibility again when the interface returns.
 
 Compare your draft with the last applied state shown in the panel or `GET /api/interfaces` (`ingress` and `ingress_reason`). An unknown state does not confirm interception. A separate `discovery_warning` describes current uplink evidence, not an installed rule.
 
@@ -505,6 +505,16 @@ A MAC-based rule adds interception only on interfaces where the client address w
 Keep inter-segment access rules on the router. For ordinary IPv4 TCP and UDP, including QUIC, KeenProxy skips interception for router-local addresses and directly attached destinations on configured ingress or detected non-uplink LAN bridges. It uses a snapshot of the kernel's local and main route tables, not a per-flow policy routing lookup. Route changes take effect after the next runtime check and do not undo interception of existing connections. Adding ingress does not change panel access. DNS interception and the encrypted-DNS guard are separate settings; they can apply even without a network policy.
 
 Before upgrading, keep a compatible YAML backup if you may return to a release without `additional_interfaces` or `additional_wans`. For a downgrade within the same storage format, restore that backup and check which uplinks the older version excludes. It cannot enforce additional manual WAN exclusions.
+
+#### Confirm an ambiguous LAN { #confirm-ambiguous-lan }
+
+An unchanged legacy `iptables` setup with one numbered LAN bridge (such as `br0`) and no `additional_wans` keeps interception if a direct IPv4 on-link default route in a secondary table is the only sign of a possible uplink. Adding a second LAN or adding a backup link to `lan.additional_wans` ends this exception: KeenProxy skips the ambiguous bridge unless you explicitly confirm it. Setting only `lan.wan` to an unrelated interface does not end the exception. Other eligible interfaces, such as `br2`, can still intercept. Selecting **LAN** alone is not confirmation.
+
+In **Settings → Network and interception → Expert interface settings**, choose **Review expert confirmation** for each affected interface. An unrecognized provider link can have the same on-link route, so the route alone does not establish that the bridge is a LAN. Check on the router that it serves local clients and does not carry provider traffic before accepting the warning and choosing **Confirm in draft**. A wrong confirmation can intercept provider DNS and eligible TCP or UDP traffic and cut off internet or router access. You can confirm and **Apply** before adding `br2`, or return and confirm the skipped bridge after adding it. Adding or changing a confirmation requires the panel token. If you entered without a token, supply it at the **Apply** prompt. Check the applied ingress state and test with new connections from the affected segment.
+
+Confirmation applies only to the current interface identity and topology. It cannot override a known WAN, an identified policy egress, or conflicting link membership. It does not create or change a route or assign a subnet policy. If the interface is repurposed or its identity or topology changes, choose **Remove confirmation** and **Apply**. Recheck the router and confirm again only if the interface is still a LAN and the panel offers confirmation. The saved confirmation survives a normal KeenProxy restart if the interface is unchanged; a router reboot can change its kernel interface index (`ifindex`), so check again after reboot.
+
+For API clients, `GET /api/interfaces` exposes `lan_confirmation_candidate` when a present, configured ingress interface can be confirmed. `lan_confirmation_unavailable: true` means the topology could not be checked, not that the interface is eligible. In the shared configuration, `lan.confirmed_lans` maps the canonical kernel name to the opaque candidate digest. Do not construct or reuse digests for other interfaces. KeenProxy manages `lan.strict_ingress` after changes to ingress or `lan.additional_wans`, or after confirmation, so that revoking a confirmation does not restore the legacy exception. Do not clear the flag to bypass the ingress check.
 
 ## 6. Review and Apply
 
@@ -607,6 +617,8 @@ Starting with `v1.0.0`, `config.yaml` keeps the non-rule settings and references
 Open **Settings → YAML configuration**. **Download full YAML** exports the applied configuration, including `interception_bypass` rules, not the draft. Groups are embedded and the file does not refer to KeenProxy's internal file paths. Native SRS bytes are not embedded. Keep the export private. The **Redacted support YAML** omits connection secrets, the GeoSite URL, and the entire `interception_bypass` list. It is not a restorable backup.
 
 To restore, use **Import file** or paste YAML and choose **Validate import**, then **Load into draft**, review, and **Apply**. The same flow accepts a `v1.0.0` portable export and a full YAML backup from a 0.x release without reading other configuration files from the router. **Restore previous YAML** previews the previous successfully saved snapshot, not a live configuration that has not been saved. **Load into draft** replaces the entire shared draft. The static demo uses JSON-compatible export and does not import YAML.
+
+A portable YAML backup preserves `lan.strict_ingress` but omits `lan.confirmed_lans`. Portable import rejects a populated `lan.confirmed_lans`. After restoring a backup, [review and reconfirm](#confirm-ambiguous-lan) any affected LAN interfaces on the router.
 
 In the Native SRS panel, download the `.srs` file matching each digest listed in the YAML, including any sets imported from URLs or derived from GeoSite. Keep those files with the YAML export. A catalog URL is not a copy of the derived files, and a new download from an unpinned URL may contain different bytes.
 

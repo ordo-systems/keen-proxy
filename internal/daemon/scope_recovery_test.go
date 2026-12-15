@@ -230,9 +230,10 @@ func TestScopeTopologyProviderIngressDropsScopedTCPAndRetriesOnReturn(t *testing
 		t.Fatal("protected ingress interrupted ordinary reconciliation")
 	}
 	assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
-	_, applied, ok := d.AppliedIngress()
-	if !ok || !slices.Equal(applied.Interfaces, []string{"br-home"}) || applied.Reason("br-work") == "" {
-		t.Fatalf("applied ingress includes the newly protected scope: %+v (known=%t)", applied, ok)
+	_, applied, ok, scopeIngress := d.AppliedIngress()
+	if !ok || !slices.Equal(applied.Interfaces, []string{"br-home"}) || applied.Reason("br-work") == "" ||
+		scopeIngress != "br-work" {
+		t.Fatalf("unexpected applied ingress for protected scope: %+v (known=%t, scope=%q)", applied, ok, scopeIngress)
 	}
 
 	topology.ScopeIfIndex = ifIndex
@@ -319,6 +320,9 @@ func checkScopeActivationRejectsUnavailable(t *testing.T, reason string, carrier
 		runner.applyCalls != 0 || d.Status(t.Context()).DNS != "" {
 		t.Fatalf("startup with unavailable scope was not rejected before activation: blocked=%t err=%v activation=%v",
 			blocked != nil, err, activationErr)
+	}
+	if _, _, known, scopeIngress := d.AppliedIngress(); known || scopeIngress != "br-work" {
+		t.Fatalf("blocked startup hid configured scope ingress: known=%t scope=%q", known, scopeIngress)
 	}
 	if err := d.Apply(t.Context(), d.Config()); !errors.Is(err, compile.ErrOpenWrtScopeTopology) ||
 		runner.applyCalls != 0 || d.Status(t.Context()).DNS != "" {

@@ -10,13 +10,16 @@ import (
 // eligible ingress interfaces. Callers must use one snapshot per decision so
 // firewall rules cannot mix route and interface views from different moments.
 type Topology struct {
-	ProtectedPrefixes    []netip.Prefix
-	ProtectedInterfaces  map[string]string // Linux names excluded by WAN or default-route evidence, with reasons
-	Ingress              IngressSelection
-	PrimaryIfIndex       int    // primary device for ordinary FakeIP DNS; zero if ineligible
-	ScopeIfIndex         int    // scoped socket device when both ingress and DNS address are eligible
-	ScopeUnavailable     string // scoped DNS address or direct carrier is unavailable
-	ScopeCarrierConflict bool   // scoped direct carrier resolves to an explicitly configured WAN
+	ProtectedPrefixes   []netip.Prefix
+	ProtectedInterfaces map[string]string // Linux names excluded by WAN or default-route evidence, with reasons
+	// LANConfirmationCandidates binds each configured ingress eligible for
+	// expert confirmation to this snapshot. Discovery is not authorization.
+	LANConfirmationCandidates map[string]string
+	Ingress                   IngressSelection
+	PrimaryIfIndex            int    // primary device for ordinary FakeIP DNS; zero if ineligible
+	ScopeIfIndex              int    // scoped socket device when both ingress and DNS address are eligible
+	ScopeUnavailable          string // scoped DNS address or direct carrier is unavailable
+	ScopeCarrierConflict      bool   // scoped direct carrier resolves to an explicitly configured WAN
 }
 
 // ReadConfigTopology uses the same snapshot policy for activation and dry-run.

@@ -26,26 +26,27 @@ const firewallDetachTimeout = time.Second
 const firewallStartupDetachTimeout = 10 * time.Second
 const firewallRemoveTimeout = 10 * time.Second
 
-// AppliedIngress snapshots the current LAN configuration and its installed
-// interception together. The LAN is returned even if the installed state is
-// unknown. A known plan can have no eligible interfaces.
-func (d *Daemon) AppliedIngress() (model.LAN, netfilter.IngressSelection, bool) {
+// AppliedIngress snapshots the configured LAN, installed interception, and
+// configured scope ingress together. A known plan can have no eligible interfaces.
+func (d *Daemon) AppliedIngress() (model.LAN, netfilter.IngressSelection, bool, string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var lan model.LAN
+	var scopeIngress string
 	if d.cfg != nil {
-		lan = d.cfg.LAN
-		lan.AdditionalInterfaces = slices.Clone(lan.AdditionalInterfaces)
-		lan.AdditionalWANs = slices.Clone(lan.AdditionalWANs)
+		lan = cloneLAN(d.cfg.LAN)
+		if d.cfg.OpenWrtScope != nil {
+			scopeIngress = d.cfg.OpenWrtScope.Ingress
+		}
 	}
 	if !d.ingressInstalled || !d.planOn || d.planPending || d.planDetachPending ||
 		d.dependenciesPending || d.rollbackPending != nil || d.startupBlocked != nil {
-		return lan, netfilter.IngressSelection{}, false
+		return lan, netfilter.IngressSelection{}, false, scopeIngress
 	}
 	return lan, netfilter.IngressSelection{
 		Interfaces: slices.Clone(d.plan.Interfaces),
 		Skipped:    slices.Clone(d.topology.Ingress.Skipped),
-	}, true
+	}, true, scopeIngress
 }
 
 func (d *Daemon) openWrtScopePreflight(ctx context.Context, cfg *model.Config) error {

@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { NAlert, NButton, NCard, NInput } from 'naive-ui'
+import { NAlert, NButton, NCard, NCheckbox, NInput, NModal } from 'naive-ui'
 import { Network } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
 import {
-  canRequestLAN, interfaceRoleRequest, lanRequestProblem, primaryIngress, requestedLANs, requestedWANs, sameInterfaceRoles,
-  setInterfaceRole, setPrimaryInterface, validInterfaceName, validWANName, type InterfaceRoleRequest,
+  canRequestLAN, interfaceRoleRequest, lanConfirmationCandidate, lanRequestProblem, primaryIngress, requestedLANs, requestedWANs,
+  revokeLANConfirmation, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface, stageLANConfirmation, storedLANConfirmation,
+  validInterfaceName, validWANName, type InterfaceRoleRequest,
 } from '../interfaceRoles'
 import type { Config, RouterInterface } from '../types'
 
@@ -31,6 +32,19 @@ const names = computed(() => Array.from(new Set([
 ])).filter(name => name !== 'lo' || name === primary.value || savedWANs.value.includes(name) || requestedWANs(props.draft).includes(name)))
 const changed = computed(() => !!props.applied && !sameInterfaceRoles(props.applied, props.draft))
 const loading = computed(() => !props.failed && props.interfaces === undefined)
+const review = ref<{ name: string; candidate: string }>()
+const riskAccepted = ref(false)
+const reviewCurrent = computed(() => !!review.value && candidateFor(review.value.name) === review.value.candidate)
+const legacyPrimaryNeedsReview = computed(() => {
+  const { applied, draft } = props
+  if (!applied || applied.strict_ingress || applied.additional_interfaces?.length || applied.additional_wans?.length ||
+      Object.keys(applied.confirmed_lans ?? {}).length ||
+      primaryIngress(applied) !== primary.value || inventory.value.get(primary.value)?.ingress !== 'active') return false
+  const candidate = candidateFor(primary.value)
+  return !!candidate && candidate !== storedLANConfirmation(draft, primary.value)
+})
+const endingLegacyIngress = computed(() => legacyPrimaryNeedsReview.value &&
+  !!(props.draft.additional_interfaces?.length || props.draft.additional_wans?.length))
 const typedName = computed(() => enteredName.value.trim())
 const formProblem = computed(() => {
   const name = typedName.value
@@ -67,6 +81,10 @@ const reasonKeys: Record<string, string> = {
 
 function translateReason(reason: string): string {
   if (Object.hasOwn(reasonKeys, reason)) return t(`interfaceRoles.reason.${reasonKeys[reason]}`)
+  const stale = '; LAN confirmation no longer matches this topology'
+  if (reason.endsWith(stale)) {
+    return t('interfaceRoles.reason.confirmationMismatch', { reason: translateReason(reason.slice(0, -stale.length)) })
+  }
   const retained = 'retained Keenetic protection (not freshly confirmed): '
   if (reason.startsWith(retained)) {
     return t('interfaceRoles.reason.keeneticRetained', { reason: translateReason(reason.slice(retained.length)) })
@@ -99,7 +117,9 @@ function ingressReason(name: string) {
 function rowNotice(name: string) {
   const device = inventory.value.get(name)
   const role = interfaceRoleRequest(props.draft, name)
-  if (role === 'lan' && (lanRequestProblem(device) === 'wan' || requestedWANs(props.draft).includes(name))) return 'wanConflict'
+  if (role === 'lan' && (lanRequestProblem(device) === 'wan' || requestedWANs(props.draft).includes(name))) {
+    return candidateFor(name) ? 'confirmationConflict' : 'wanConflict'
+  }
   if (device?.missing) return 'missing'
   if (!device && props.interfaces !== undefined) return 'notListed'
   if (role === 'lan' && !device && props.failed) return 'unavailable'
@@ -108,6 +128,33 @@ function rowNotice(name: string) {
   if (ingressReason(name).warning) return undefined
   if (device?.role === 'wan') return 'wanHint'
   return undefined
+}
+
+function candidateFor(name: string) {
+  return lanConfirmationCandidate(props.draft, name, inventory.value.get(name))
+}
+
+function confirmationNote(name: string) {
+  if (inventory.value.get(name)?.lan_confirmation_unavailable) return 'unverified'
+  const draft = storedLANConfirmation(props.draft, name)
+  const saved = storedLANConfirmation(props.applied, name)
+  if (!draft) return saved ? 'removed' : undefined
+  if (!props.interfaces) return 'unverified'
+  if (draft !== candidateFor(name)) return 'stale'
+  return draft === saved ? 'saved' : 'staged'
+}
+
+function reviewConfirmation(name: string) {
+  const candidate = candidateFor(name)
+  if (!candidate || props.applying) return
+  riskAccepted.value = false
+  review.value = { name, candidate }
+}
+
+function acceptConfirmation() {
+  if (!review.value || !riskAccepted.value || props.applying) return
+  const { name, candidate } = review.value
+  if (stageLANConfirmation(props.draft, name, candidate, inventory.value.get(name))) review.value = undefined
 }
 
 function roleDisabled(name: string, role: InterfaceRoleRequest) {
@@ -175,6 +222,9 @@ function stageName() {
       </section>
 
       <NAlert v-if="changed" type="info" role="status">{{ t('interfaceRoles.pendingApply') }}</NAlert>
+      <NAlert v-if="endingLegacyIngress" type="warning" role="status">
+        {{ t('interfaceRoles.confirmation.primarySkip', { name: primary }) }}
+      </NAlert>
       <details class="interface-expert">
         <summary>{{ t('interfaceRoles.expert') }}</summary>
         <div class="expert-content">
@@ -184,7 +234,7 @@ function stageName() {
               <div class="interface-identity">
                 <span>{{ inventory.get(name)?.label || name }}</span>
                 <small v-if="inventory.get(name)?.label && inventory.get(name)?.label !== name" class="mono muted">{{ name }}</small>
-                <small v-if="rowNotice(name)" :class="rowNotice(name) === 'wanConflict' ? 'interface-warning' : 'muted'">
+                <small v-if="rowNotice(name)" :class="['wanConflict', 'confirmationConflict'].includes(rowNotice(name) ?? '') ? 'interface-warning' : 'muted'">
                   {{ t(`interfaceRoles.${rowNotice(name)}`) }}
                 </small>
                 <small v-if="ingressReason(name).warning" class="interface-warning">{{ ingressReason(name).warning }}</small>
@@ -197,6 +247,24 @@ function stageName() {
                   {{ t(`interfaceRoles.role.${role}`) }}
                 </option>
               </select>
+              <div v-if="candidateFor(name) || confirmationNote(name)" class="confirmation-row">
+                <small v-if="name === primary && legacyPrimaryNeedsReview && !endingLegacyIngress" class="interface-warning">
+                  {{ t('interfaceRoles.confirmation.primarySkip', { name }) }}
+                </small>
+                <small v-if="confirmationNote(name)" :class="confirmationNote(name) === 'stale' ? 'interface-warning' : 'muted'">
+                  {{ t(`interfaceRoles.confirmation.${confirmationNote(name)}`) }}
+                </small>
+                <NButton v-if="candidateFor(name) && candidateFor(name) !== storedLANConfirmation(draft, name)" size="small"
+                  :disabled="applying" :aria-label="t('interfaceRoles.confirmation.reviewFor', { name })"
+                  @click="reviewConfirmation(name)">
+                  {{ t(storedLANConfirmation(draft, name) ? 'interfaceRoles.confirmation.reviewAgain' : 'interfaceRoles.confirmation.review') }}
+                </NButton>
+                <NButton v-if="storedLANConfirmation(draft, name)" size="small" :disabled="applying"
+                  :aria-label="t('interfaceRoles.confirmation.removeFor', { name })"
+                  @click="revokeLANConfirmation(draft, name)">
+                  {{ t('interfaceRoles.confirmation.remove') }}
+                </NButton>
+              </div>
             </li>
           </ul>
           <form class="named-interface" @submit.prevent="stageName">
@@ -224,6 +292,27 @@ function stageName() {
         </div>
       </details>
     </div>
+    <NModal :show="!!review" preset="card" :title="t('interfaceRoles.confirmation.title', { name: review?.name ?? '' })"
+      :aria-label="t('interfaceRoles.confirmation.title', { name: review?.name ?? '' })"
+      style="width: min(520px, 94vw)" @update:show="shown => { if (!shown) review = undefined }">
+      <div class="confirmation-dialog">
+        <NAlert type="warning">{{ t('interfaceRoles.confirmation.risk') }}</NAlert>
+        <p v-if="review && ingressReason(review.name).warning" class="interface-warning">
+          {{ t('interfaceRoles.discoveryWarning', { reason: ingressReason(review.name).warning }) }}
+        </p>
+        <p>{{ t('interfaceRoles.confirmation.scope') }}</p>
+        <NAlert v-if="!reviewCurrent" type="warning" role="status">{{ t('interfaceRoles.confirmation.reviewChanged') }}</NAlert>
+        <NCheckbox v-model:checked="riskAccepted" :disabled="!reviewCurrent || applying">{{ t('interfaceRoles.confirmation.acknowledge') }}</NCheckbox>
+      </div>
+      <template #footer>
+        <div class="confirmation-actions">
+          <NButton @click="review = undefined">{{ t('common.cancel') }}</NButton>
+          <NButton type="warning" :disabled="applying || !reviewCurrent || !riskAccepted" @click="acceptConfirmation">
+            {{ t('interfaceRoles.confirmation.stage') }}
+          </NButton>
+        </div>
+      </template>
+    </NModal>
   </NCard>
 </template>
 
@@ -265,6 +354,11 @@ function stageName() {
   padding: 4px 8px;
 }
 .role-control:disabled { opacity: 0.6; }
+.confirmation-row, .confirmation-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.confirmation-row { grid-column: 1 / -1; }
+.confirmation-actions { justify-content: flex-end; }
+.confirmation-dialog { display: grid; gap: 12px; }
+.confirmation-dialog p { margin: 0; }
 @media (pointer: coarse) { .role-control { min-height: 44px; } }
 @media (max-width: 420px) {
   .interface-row { grid-template-columns: minmax(0, 1fr) minmax(6rem, auto); }

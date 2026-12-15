@@ -1,10 +1,42 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { canRequestLAN, interfaceRoleRequest, lanRequestProblem, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface } from '../src/interfaceRoles.ts'
+import { canRequestLAN, interfaceRoleRequest, lanConfirmationCandidate, lanRequestProblem, revokeLANConfirmation, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface, stageLANConfirmation } from '../src/interfaceRoles.ts'
 import type { Config, RouterInterface } from '../src/types.ts'
 
 const guest: RouterInterface = { name: 'br-guest', up: true, role: 'lan', ingress: 'unselected', ipv4_subnets: ['192.0.2.0/24'] }
 const uplink: RouterInterface = { ...guest, name: 'eth9', role: 'wan' }
+
+test('expert confirmation is limited to the exact selected LAN and evidence reviewed', () => {
+  const digest = 'a'.repeat(64)
+  const candidate: RouterInterface = { ...uplink, name: 'br0', lan_confirmation_candidate: digest }
+  const lan: Config['lan'] = { interface: 'br0', wan: '', additional_interfaces: [guest.name] }
+
+  assert.equal(canRequestLAN(candidate), false)
+  assert.equal(lanConfirmationCandidate(lan, 'br0', candidate), digest)
+  assert.equal(stageLANConfirmation(lan, guest.name, digest, candidate), false)
+  assert.equal(stageLANConfirmation(lan, 'br0', digest, { ...candidate, lan_confirmation_unavailable: true }), false)
+  assert.equal(stageLANConfirmation(lan, 'br0', digest, { ...candidate, lan_confirmation_candidate: 'b'.repeat(64) }), false)
+  assert.equal(stageLANConfirmation(lan, 'br0', digest.toUpperCase(), { ...candidate, lan_confirmation_candidate: digest.toUpperCase() }), false)
+  assert.equal(stageLANConfirmation({ ...lan, wan: 'br0' }, 'br0', digest, candidate), false)
+  assert.equal(stageLANConfirmation({ ...lan, interface: 'br2' }, 'br0', digest, candidate), false)
+  assert.equal(lan.confirmed_lans, undefined)
+  assert.equal(stageLANConfirmation(lan, 'br0', digest, candidate), true)
+  assert.deepEqual(lan.confirmed_lans, { br0: digest })
+  assert.equal(revokeLANConfirmation(lan, 'br0'), true)
+  assert.equal(lan.confirmed_lans, undefined)
+})
+
+test('deselecting, changing role or replacing primary does not carry a confirmation forward', () => {
+  const evidence = 'a'.repeat(64)
+  for (const role of ['auto', 'wan'] as const) {
+    const lan = { interface: 'br0', wan: '', additional_interfaces: [guest.name], confirmed_lans: { br0: evidence, [guest.name]: evidence } }
+    assert.equal(setInterfaceRole(lan, guest.name, role), true)
+    assert.deepEqual(lan.confirmed_lans, { br0: evidence })
+  }
+  const lan: Config['lan'] = { interface: 'br0', wan: '', additional_interfaces: [guest.name], confirmed_lans: { br0: evidence, [guest.name]: evidence } }
+  assert.equal(setPrimaryInterface(lan, guest.name, guest), true)
+  assert.deepEqual(lan, { interface: guest.name, wan: '' })
+})
 
 test('Auto does not select inferred LANs and keeps the mandatory primary', () => {
   const lan = { interface: 'br0', wan: '' }

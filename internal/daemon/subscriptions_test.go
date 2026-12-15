@@ -927,6 +927,7 @@ func TestOversizedRefreshKeepsWorkingConfigAndRetries(t *testing.T) {
 	if err := d.Apply(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
+	committed := d.cfg
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -954,7 +955,7 @@ func TestOversizedRefreshKeepsWorkingConfigAndRetries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if d.cfg != cfg || d.live.Load() != cfg || !reflect.DeepEqual(before, after) || selectorNow(t, d, compile.SubscriptionTagPrefix+"feed") != oldMember {
+	if d.cfg != committed || d.live.Load() != committed || !reflect.DeepEqual(before, after) || selectorNow(t, d, compile.SubscriptionTagPrefix+"feed") != oldMember {
 		t.Fatal("oversized refresh changed working configuration, routing, or disk")
 	}
 
@@ -1166,6 +1167,7 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
+	committed := d.live.Load()
 	member := cfg.SubscriptionMembers("feed")[0]
 	// Apply starts background work that takes d.mu, so hold it for the
 	// *Locked calls exactly as production callers do.
@@ -1222,7 +1224,7 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	}
 	defer flow.Close()
 	after, err := configstore.Load(path)
-	if err != nil || !reflect.DeepEqual(before, after) || st.pending != pending || d.live.Load() != cfg || oldCore.Err() != nil {
+	if err != nil || !reflect.DeepEqual(before, after) || st.pending != pending || d.live.Load() != committed || oldCore.Err() != nil {
 		t.Fatal("late flow did not preserve the active configuration, core, and staged list")
 	}
 	if d.domainGeneration.Load() != generation || runner.attempts != attempts {

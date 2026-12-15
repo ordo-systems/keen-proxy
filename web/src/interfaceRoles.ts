@@ -38,14 +38,52 @@ export function sameInterfaceRoles(a: LAN, b: LAN): boolean {
     const names = new Set(left)
     return names.size === new Set(right).size && right.every(name => names.has(name))
   }
+  const confirmations = Object.entries(a.confirmed_lans ?? {})
   return primaryIngress(a) === primaryIngress(b) &&
-    sameNames(requestedLANs(a), requestedLANs(b)) && sameNames(requestedWANs(a), requestedWANs(b))
+    sameNames(requestedLANs(a), requestedLANs(b)) && sameNames(requestedWANs(a), requestedWANs(b)) &&
+    !!a.strict_ingress === !!b.strict_ingress &&
+    confirmations.length === Object.keys(b.confirmed_lans ?? {}).length &&
+    confirmations.every(([name, value]) => storedLANConfirmation(b, name) === value)
 }
 
 export function interfaceRoleRequest(lan: LAN, name: string): InterfaceRoleRequest {
   if (requestedLANs(lan).includes(name)) return 'lan'
   if (requestedWANs(lan).includes(name)) return 'wan'
   return 'auto'
+}
+
+export function validLANConfirmation(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-f\d]{64}$/.test(value)
+}
+
+export function storedLANConfirmation(lan: LAN | undefined, name: string): string | undefined {
+  const confirmations = lan?.confirmed_lans
+  return confirmations && Object.hasOwn(confirmations, name) ? confirmations[name] : undefined
+}
+
+// Only exact device evidence offered by the daemon can support the separate
+// expert decision. It does not relax either ordinary role selector.
+export function lanConfirmationCandidate(lan: LAN, name: string, device?: RouterInterface): string | undefined {
+  const candidate = device?.lan_confirmation_candidate
+  if (device?.name === name && !device.missing && !device.lan_confirmation_unavailable && name !== 'lo' && validInterfaceName(name) &&
+      requestedLANs(lan).includes(name) && !requestedWANs(lan).includes(name) && validLANConfirmation(candidate)) return candidate
+}
+
+// Bind consent to the evidence shown when the expert review was opened.
+export function stageLANConfirmation(lan: LAN, name: string, reviewed: string, device?: RouterInterface): boolean {
+  const candidate = lanConfirmationCandidate(lan, name, device)
+  if (!candidate || candidate !== reviewed) return false
+  lan.confirmed_lans = { ...lan.confirmed_lans, [name]: reviewed }
+  return true
+}
+
+export function revokeLANConfirmation(lan: LAN, name: string): boolean {
+  if (!lan.confirmed_lans || !Object.hasOwn(lan.confirmed_lans, name)) return false
+  const next = { ...lan.confirmed_lans }
+  delete next[name]
+  if (Object.keys(next).length) lan.confirmed_lans = next
+  else delete lan.confirmed_lans
+  return true
 }
 
 // Subnet hints may omit numbered point-to-point links. Such an unselected
@@ -72,6 +110,7 @@ export function setInterfaceRole(lan: LAN, name: string, role: InterfaceRoleRequ
       (role === 'lan' && (!validInterfaceName(name) || name === 'lo' || primaryIngress(lan) === 'lo' || requestedWANs(lan).includes(name) ||
         !canRequestLAN(device, allowMissing)))) return false
   if (role === interfaceRoleRequest(lan, name)) return true
+  revokeLANConfirmation(lan, name)
   const alreadyWAN = lan.wan === name
   const additionalLANs = (lan.additional_interfaces ?? []).filter(entry => entry !== name)
   const additionalWANs = (lan.additional_wans ?? []).filter(entry => entry !== name)
@@ -90,6 +129,11 @@ export function setInterfaceRole(lan: LAN, name: string, role: InterfaceRoleRequ
 export function setPrimaryInterface(lan: LAN, name: string, device?: RouterInterface, allowMissing = false): boolean {
   if (!validInterfaceName(name) || name === 'lo' || requestedWANs(lan).includes(name) ||
       !canRequestLAN(device, allowMissing)) return false
+  const previous = primaryIngress(lan)
+  if (name !== previous) {
+    revokeLANConfirmation(lan, previous)
+    revokeLANConfirmation(lan, name)
+  }
   const additional = lan.additional_interfaces?.filter(entry => entry !== name)
   lan.interface = name
   if (additional?.length) lan.additional_interfaces = additional

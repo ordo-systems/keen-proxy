@@ -59,8 +59,8 @@ func (d *Daemon) revisionToken(seq uint64) string {
 	return d.revisionEpoch + ":" + strconv.FormatUint(seq, 36)
 }
 
-// Apply validates, applies, and persists configuration. A live commit stamps
-// cfg with its new revision, even when an active daemon fails to save it.
+// Apply validates, applies, and persists configuration. A live commit returns
+// the canonical ingress mode and revision in cfg, even if saving fails.
 // Recovery from blocked startup commits only after saving.
 func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 	by, from := applyActor(ctx)
@@ -123,7 +123,17 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 			return err
 		}
 	}
-	return d.applyConfigLocked(ctx, cfg, true)
+	candidate := *cfg
+	candidate.LAN = cloneLAN(cfg.LAN)
+	if cfg.OpenWrtScope != nil {
+		scope := *cfg.OpenWrtScope
+		candidate.OpenWrtScope = &scope
+	}
+	err = d.applyConfigLocked(ctx, &candidate, true)
+	if err == nil || errors.Is(err, ErrConfigNotSaved) {
+		cfg.LAN.StrictIngress, cfg.Revision = candidate.LAN.StrictIngress, candidate.Revision
+	}
+	return err
 }
 
 func applyActor(ctx context.Context) (by, from string) {
@@ -147,6 +157,21 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		return err
 	}
 	by, from := applyActor(ctx)
+	if cfg == d.cfg {
+		// Saved recovery can reuse the current config; do not restamp an
+		// already published snapshot in place.
+		candidate := *cfg
+		cfg = &candidate
+	}
+	var confirmedTopology *netfilter.Topology
+	if save {
+		var err error
+		confirmedTopology, err = d.prepareLANConfirmationsLocked(ctx, cfg)
+		if err != nil {
+			d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
+			return err
+		}
+	}
 	if err := d.checkScopeBackendTransitionLocked(cfg); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return err
@@ -171,12 +196,6 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 			}
 		}
 	}
-	if cfg == d.cfg {
-		// Saved recovery can reuse the current config; do not restamp an
-		// already published snapshot in place.
-		candidate := *cfg
-		cfg = &candidate
-	}
 	if err := d.checkNativeSRS(cfg); err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
 		return atConfigStage(err, "native SRS preflight")
@@ -192,7 +211,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	if err := d.applyAdmissionLocked(ctx); err != nil {
 		return err
 	}
-	topology, err := d.prepareTopologyLocked(ctx, cfg)
+	topology, err := d.prepareTopologyLocked(ctx, cfg, confirmedTopology)
 	if err != nil {
 		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(err)+from)
 		return err
@@ -443,7 +462,7 @@ var errDaemonStopping = &configStageError{reason: "daemon is stopping"}
 // Both rollback entry points hand over to firewall-only recovery only once
 // the previous core and DNS listener are ready.
 func (d *Daemon) restoreConfigurationLocked(ctx context.Context, cfg *model.Config, previousIngress, priorNativeIngress []string) error {
-	topology, err := d.prepareTopologyLocked(ctx, cfg)
+	topology, err := d.prepareTopologyLocked(ctx, cfg, nil)
 	if err != nil {
 		return err
 	}
@@ -505,7 +524,7 @@ func addsMACOnlyOff(prev *model.Config, after []model.Client) bool {
 
 // applyLocked reconciles runtime state with cfg while d.mu is held.
 func (d *Daemon) applyLocked(ctx context.Context, cfg *model.Config) error {
-	topology, err := d.prepareTopologyLocked(ctx, cfg)
+	topology, err := d.prepareTopologyLocked(ctx, cfg, nil)
 	if err != nil {
 		return err
 	}

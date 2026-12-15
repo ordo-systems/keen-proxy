@@ -9,6 +9,7 @@ import (
 )
 
 func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T) {
+	confirmationDigest := strings.Repeat("bc", 32)
 	c := &model.Config{
 		SchemaVersion: 1,
 		API: model.API{
@@ -19,6 +20,8 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 			Interface: "PRIVATE-lan", WAN: "PRIVATE-wan",
 			AdditionalInterfaces: []string{"PRIVATE-guest", "PRIVATE-tunnel"},
 			AdditionalWANs:       []string{"PRIVATE-spare-wan", "PRIVATE-policy-wan"},
+			ConfirmedLANs:        map[string]string{"PRIVATE-tunnel": confirmationDigest},
+			StrictIngress:        true,
 		},
 		DNS: model.DNS{
 			Route: "connection", Connection: "PRIVATE-main", Failure: "strict",
@@ -100,7 +103,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 		t.Fatal(err)
 	}
 	output := string(raw)
-	for _, private := range []string{"geosite_url", "PRIVATE", "private-store.example", "192.0.2.", "198.51.100.", "203.0.113.", "02:00:00:00:00:", strings.Repeat("a", 64)} {
+	for _, private := range []string{"geosite_url", "confirmed_lans", confirmationDigest, "PRIVATE", "private-store.example", "192.0.2.", "198.51.100.", "203.0.113.", "02:00:00:00:00:", strings.Repeat("a", 64)} {
 		if strings.Contains(output, private) {
 			t.Errorf("projection exposed private value %q: %s", private, output)
 		}
@@ -108,6 +111,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 	for _, want := range []string{
 		`"additional_interfaces":["interface-guest","interface-tunnel"]`,
 		`"additional_wans":["interface-spare-wan","interface-policy-wan"]`,
+		`"confirmed_lan_count":1`, `"strict_ingress":true`,
 		`"ndms_policy_selected":true`,
 		`"restorable":false`, `"mode":"tproxy"`, `"mode":"full"`, `"mode":"off"`,
 		`"failure":"strict"`, `"transport":"https"`, `"port":8443`, `"transport":"udp"`, `"transport":"unknown"`,

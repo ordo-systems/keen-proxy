@@ -451,8 +451,8 @@ type installedIngressDaemon struct {
 	known       bool
 }
 
-func (d installedIngressDaemon) AppliedIngress() (model.LAN, netfilter.IngressSelection, bool) {
-	return d.snapshotLAN, d.snapshot, d.known
+func (d installedIngressDaemon) AppliedIngress() (model.LAN, netfilter.IngressSelection, bool, string) {
+	return d.snapshotLAN, d.snapshot, d.known, ""
 }
 
 func TestRouterInterfacesAppliedSnapshot(t *testing.T) {
@@ -486,6 +486,106 @@ func TestRouterInterfacesAppliedSnapshot(t *testing.T) {
 		}
 		if !got.Missing || got.Ingress != tc.want || !strings.Contains(strings.ToLower(got.IngressReason), "missing") {
 			t.Errorf("known=%v: wanted missing %q row, got %+v", tc.known, tc.want, got)
+		}
+	}
+}
+
+func TestRouterInterfaceLANConfirmationCandidates(t *testing.T) {
+	const fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	const warning = "ambiguous IPv4 default route in table 4096"
+	const lowLevelError = "private topology read details"
+	configured := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"br1", "br2", "br3", "br4", "br-scope", "br-gone"}}
+	rows := []routerInterface{
+		{Name: "br0", Role: "wan", Ingress: "skipped", DiscoveryWarning: warning},
+		{Name: "br1", Label: "marketing-name"},
+		{Name: "br2"},
+		{Name: "br3"},
+		{Name: "br4"},
+		{Name: "br-scope"},
+		{Name: "br-gone", Missing: true},
+		{Name: "br-other"},
+	}
+	candidates := map[string]string{
+		"br0":            fingerprint,
+		"marketing-name": fingerprint,
+		"br2":            strings.Repeat("x", 64),
+		"br3":            fingerprint[:63],
+		"br4":            strings.ToUpper(fingerprint),
+		"br-scope":       fingerprint,
+		"br-gone":        fingerprint,
+		"br-other":       fingerprint,
+	}
+	for _, readErr := range []error{nil, errors.New(lowLevelError)} {
+		got := append([]routerInterface(nil), rows...)
+		addLANConfirmationCandidates(got, configured, "br-scope", func(lan model.LAN) (netfilter.Topology, error) {
+			if lan.Interface != "br0" || !reflect.DeepEqual(lan.AdditionalInterfaces, configured.AdditionalInterfaces) {
+				t.Fatalf("unexpected topology request: %+v", lan)
+			}
+			return netfilter.Topology{LANConfirmationCandidates: candidates}, readErr
+		})
+		raw, err := json.Marshal(got)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), lowLevelError) {
+			t.Errorf("inventory leaked low-level topology error: %s", raw)
+		}
+		var wire []map[string]any
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range wire {
+			token, present := row["lan_confirmation_candidate"]
+			unavailable, flagged := row["lan_confirmation_unavailable"]
+			switch row["name"] {
+			case "br-scope", "br-gone", "br-other":
+				if flagged {
+					t.Errorf("unavailable flag on non-candidate row: %v", row)
+				}
+			default:
+				if readErr != nil && unavailable != true || readErr == nil && flagged {
+					t.Errorf("unexpected availability flag (read error %v): %v", readErr, row)
+				}
+			}
+			if row["name"] == "br0" && readErr == nil {
+				if token != fingerprint || row["ingress"] != "skipped" || row["role"] != "wan" || row["discovery_warning"] != warning {
+					t.Errorf("eligible row did not retain its warning and state: %v", row)
+				}
+			} else if present {
+				t.Errorf("unexpected candidate (read error %v): %v", readErr, row)
+			}
+		}
+	}
+}
+
+func TestLANConfirmationConfigRoundTrip(t *testing.T) {
+	s, d := newServer()
+	s.D = NewDemo(d.cfg)
+	h := s.Handler()
+	const fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, step := range []struct {
+		method, body, confirmation string
+		strict                     bool
+	}{
+		{http.MethodGet, "", "", false},
+		{http.MethodPut, `{"lan":{"interface":"br0","strict_ingress":true,"confirmed_lans":{"br0":"` + fingerprint + `"}}}`, fingerprint, true},
+		{http.MethodGet, "", fingerprint, true},
+		{http.MethodPut, `{"lan":{"interface":"br0","strict_ingress":true}}`, "", true},
+		{http.MethodGet, "", "", true},
+	} {
+		w := do(t, h, step.method, "/api/config", step.body, "secret", lan)
+		var got struct {
+			LAN struct {
+				StrictIngress bool              `json:"strict_ingress"`
+				ConfirmedLANs map[string]string `json:"confirmed_lans"`
+			} `json:"lan"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil {
+			t.Fatalf("%s /api/config: %d %s (%v)", step.method, w.Code, w.Body, err)
+		}
+		if got.LAN.StrictIngress != step.strict || got.LAN.ConfirmedLANs["br0"] != step.confirmation ||
+			step.confirmation == "" && len(got.LAN.ConfirmedLANs) != 0 {
+			t.Errorf("%s /api/config: inconsistent LAN confirmation state: %+v", step.method, got.LAN)
 		}
 	}
 }

@@ -246,6 +246,8 @@ export const api = {
   journalExportURL: (kind: JournalKind, _since: string) => download(demo.journal(kind, { limit: DEMO_JOURNAL_LIMIT }).entries.map(({ client_name, ...entry }) => entry), 'application/json'),
   configExportURL: (redacted = false) => {
     const config = demo.config()
+    // Interface evidence is local to this router and never part of a backup.
+    delete config.lan.confirmed_lans
     if (!redacted) return download(config, 'application/json')
 
     // Match the support-only field policy in internal/api/yaml.go. Copy only

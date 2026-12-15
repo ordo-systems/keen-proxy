@@ -233,10 +233,6 @@ func TestCLIBounds(t *testing.T) {
 				if exe != "/bin/ndmc" || !slices.Equal(args, []string{"-c", "show interface"}) {
 					t.Fatalf("unexpected CLI invocation: %q %q", exe, args)
 				}
-				if mode == "success" {
-					// The instrumented test binary can emit a coverage warning on exit.
-					return exec.CommandContext(ctx, "/usr/bin/printf", "fixture\\n")
-				}
 				return exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCLIHelper$", "--", mode)
 			})
 			if mode == "success" {
@@ -265,6 +261,10 @@ func TestCLIHelper(t *testing.T) {
 	case "exit-error":
 		fmt.Print("partial data\n")
 		os.Exit(1)
+	case "success":
+		fmt.Print("fixture\n")
+		// Keep Go's exit-time coverage warning off the helper's merged output.
+		_ = os.Stderr.Close()
 	}
 	os.Exit(0)
 }

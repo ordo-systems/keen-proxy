@@ -138,6 +138,45 @@ func TestFirewallBackendSaveLoad(t *testing.T) {
 	}
 }
 
+func TestDNSUDPFallbackSaveLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	putFile(t, path, []byte(`
+connections:
+  - id: tunnel
+    type: singbox
+    outbound: {type: socks, server: 192.0.2.10, server_port: 1080}
+dns:
+  route: connection
+  connection: tunnel
+  failure: direct
+  upstreams: ['https://192.0.2.53/dns-query']
+`))
+	if err := Migrate(path); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadCurrent(t, path)
+	if got := cfg.DNS.UDPFallback; got != "" {
+		t.Fatalf("fallback after migration = %q, want disabled", got)
+	}
+
+	const endpoint = "192.168.10.53:53"
+	cfg.DNS.UDPFallback = endpoint
+	saveConfig(t, path, cfg)
+	cfg = loadCurrent(t, path)
+	if got := cfg.DNS.UDPFallback; got != endpoint {
+		t.Fatalf("saved fallback = %q, want %q", got, endpoint)
+	}
+
+	cfg.DNS.UDPFallback = ""
+	saveConfig(t, path, cfg)
+	if got := loadCurrent(t, path).DNS.UDPFallback; got != "" {
+		t.Fatalf("fallback after clearing = %q, want disabled", got)
+	}
+	if got := loadPrevious(t, path).DNS.UDPFallback; got != endpoint {
+		t.Fatalf("previous fallback = %q, want %q", got, endpoint)
+	}
+}
+
 func saveConfig(t *testing.T, path string, cfg *model.Config) {
 	t.Helper()
 	if err := Save(path, cfg); err != nil {

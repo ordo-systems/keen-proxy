@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/miekg/dns"
@@ -23,6 +26,18 @@ import (
 // nextQueryID returns a cryptographically random DNS transaction ID.
 // Tests may override it to make upstream IDs deterministic.
 var nextQueryID = randomQueryID
+
+var errDNSResponseMismatch = errors.New("DNS response mismatch")
+
+// exchangeSetupError marks a local preparation failure, not a failed encrypted exchange.
+type exchangeSetupError struct{ error }
+
+func (e exchangeSetupError) Unwrap() error { return e.error }
+
+func isExchangeSetupError(err error) bool {
+	var setup exchangeSetupError
+	return errors.As(err, &setup)
+}
 
 func randomQueryID() (uint16, error) {
 	var b [2]byte
@@ -57,17 +72,25 @@ type dialFunc = func(ctx context.Context, network, address string) (net.Conn, er
 
 // exchangeTransport uses configured or explicit direct dialing with bootstrap IPs and TLS identity.
 // It bounds response reads and retries truncated UDP answers over TCP.
-func (s *Server) exchangeTransport(ctx context.Context, u model.Upstream, req *dns.Msg, direct bool) (*dns.Msg, error) {
+func (s *Server) exchangeTransport(ctx context.Context, u model.Upstream, req *dns.Msg, direct, udpFallback bool) (*dns.Msg, error) {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 	defer cancel()
 	host, open, err := s.upstreamDialer(u, direct)
 	if err != nil {
-		return nil, err
+		return nil, exchangeSetupError{err}
+	}
+	if udpFallback && (u.Host == "" || u.Port == 0) {
+		return nil, exchangeSetupError{errors.New("invalid encrypted DNS endpoint")}
+	}
+	if udpFallback && s.cfg.Bootstrap[u.Host] != "" {
+		if _, err := netip.ParseAddr(host); err != nil {
+			return nil, exchangeSetupError{errors.New("invalid DNS bootstrap address")}
+		}
 	}
 	if u.Kind == model.UpstreamHTTPS {
-		return s.exchangeDoH(ctx, u, host, req, direct, open)
+		return s.exchangeDoH(ctx, u, host, req, direct, open, udpFallback)
 	}
-	return s.exchangeWire(ctx, u, req, open)
+	return s.exchangeWire(ctx, u, req, open, true)
 }
 
 // exchangeSystem queries the legacy system resolver. That resolver is UDP-only
@@ -82,7 +105,7 @@ func (s *Server) exchangeSystem(ctx context.Context, u model.Upstream, req *dns.
 	if err != nil {
 		return nil, err
 	}
-	return s.exchangeWire(ctx, u, req, open)
+	return s.exchangeWire(ctx, u, req, open, true)
 }
 
 // upstreamDialer returns the socket host after bootstrap pinning and a dialer
@@ -106,12 +129,12 @@ func (s *Server) upstreamDialer(u model.Upstream, direct bool) (string, dialFunc
 
 // exchangeDoH posts one DNS message to a DoH upstream. host is the pinned socket
 // address, which client IP forwarding requires to be a unicast literal.
-func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string, req *dns.Msg, direct bool, open dialFunc) (*dns.Msg, error) {
+func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string, req *dns.Msg, direct bool, open dialFunc, udpFallback bool) (*dns.Msg, error) {
 	q := req.Copy()
 	q.Id = 0
 	wire, err := q.Pack()
 	if err != nil {
-		return nil, err
+		return nil, exchangeSetupError{err}
 	}
 	key := u.Addr() + u.Path + strconv.FormatBool(direct)
 	s.clientsMu.Lock()
@@ -123,9 +146,18 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 	}
 	s.clientsMu.Unlock()
 
-	r, err := http.NewRequestWithContext(ctx, "POST", "https://"+u.Addr()+u.Path, bytes.NewReader(wire))
-	if err != nil {
-		return nil, errors.New("invalid DoH request URL")
+	endpoint := "https://" + u.Addr() + u.Path
+	if udpFallback {
+		if !strings.HasPrefix(u.Path, "/") {
+			return nil, exchangeSetupError{errors.New("invalid DoH request URL")}
+		}
+		// The model stores a decoded path. Encode it as path data, not URL
+		// syntax that could reinterpret literal percent, question or hash signs.
+		endpoint = (&url.URL{Scheme: "https", Host: u.Addr(), Path: u.Path}).String()
+	}
+	r, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(wire))
+	if err != nil || udpFallback && r.URL.Host != u.Addr() {
+		return nil, exchangeSetupError{errors.New("invalid DoH request URL")}
 	}
 	r.Header.Set("Content-Type", "application/dns-message")
 	r.Header.Set("Accept", "application/dns-message")
@@ -134,7 +166,7 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 		addr, err := netip.ParseAddr(host)
 		ip := addr.Unmap()
 		if err != nil || addr.Zone() != "" || !(ip.IsLoopback() || ip.IsGlobalUnicast()) || s.cfg.Route != "direct" || direct || s.cfg.DialContext != nil {
-			return nil, fmt.Errorf("DNS client IP forwarding requires direct DoH with a unicast destination")
+			return nil, exchangeSetupError{errors.New("DNS client IP forwarding requires direct DoH with a unicast destination")}
 		}
 		if peer, _ := ctx.Value(clientKey{}).(string); peer != "" {
 			if addr, err := netip.ParseAddrPort(peer); err == nil {
@@ -151,10 +183,19 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 		return nil, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return nil, fmt.Errorf("DoH HTTP %d", res.StatusCode)
+	// Any 2xx may carry a valid DNS response (RFC 8484); legacy callers
+	// retain their 200-only policy.
+	if status := res.StatusCode; status != http.StatusOK && (!udpFallback || status < 200 || status >= 300) {
+		return nil, fmt.Errorf("DoH HTTP %d", status)
 	}
-	if ct := res.Header.Get("Content-Type"); ct != "application/dns-message" {
+	ct := res.Header.Get("Content-Type")
+	if udpFallback {
+		ct, _, err = mime.ParseMediaType(ct)
+		if err != nil {
+			return nil, errors.New("invalid DoH content type")
+		}
+	}
+	if ct != "application/dns-message" {
 		return nil, fmt.Errorf("DoH content type %q", ct)
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, 65536))
@@ -174,15 +215,15 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 	return resp, nil
 }
 
-// exchangeWire sends DNS over UDP or TLS and retries truncated UDP answers over TCP.
+// exchangeWire sends DNS over UDP or TLS. Legacy callers retry truncated UDP answers over TCP.
 // Each wire exchange uses a copied message with an independent random ID and
 // validates that the reply matches both that ID and the single question before
 // restoring the client's original ID.
-func (s *Server) exchangeWire(ctx context.Context, u model.Upstream, req *dns.Msg, open dialFunc) (*dns.Msg, error) {
+func (s *Server) exchangeWire(ctx context.Context, u model.Upstream, req *dns.Msg, open dialFunc, retryTCP bool) (*dns.Msg, error) {
 	exchange := func(network string) (*dns.Msg, error) {
 		id, err := nextQueryID()
 		if err != nil {
-			return nil, err
+			return nil, exchangeSetupError{err}
 		}
 		q := req.Copy()
 		q.Id = id
@@ -214,7 +255,7 @@ func (s *Server) exchangeWire(ctx context.Context, u model.Upstream, req *dns.Ms
 			return nil, err
 		}
 		if !validResponse(q, resp) {
-			return nil, errors.New("DNS response mismatch")
+			return nil, errDNSResponseMismatch
 		}
 		resp.Id = req.Id
 		return resp, nil
@@ -223,7 +264,7 @@ func (s *Server) exchangeWire(ctx context.Context, u model.Upstream, req *dns.Ms
 		return exchange("tcp")
 	}
 	resp, err := exchange("udp")
-	if err == nil && resp.Truncated {
+	if retryTCP && err == nil && resp.Truncated {
 		return exchange("tcp")
 	}
 	return resp, err

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -257,6 +259,23 @@ func (d *Daemon) dnsConfig(cfg model.DNS, routes *model.Config) dnsfront.Config 
 	return c
 }
 
+// dnsUDPFallbackEndpoint is used only for client listeners and explicit checks,
+// never for generic service or protected DNS resolution.
+func dnsUDPFallbackEndpoint(cfg model.DNS) netip.AddrPort {
+	if cfg.Route != "connection" || cfg.Failure != "direct" || cfg.UDPFallback == "" {
+		return netip.AddrPort{}
+	}
+	ip, _ := netip.ParseAddrPort(cfg.UDPFallback)
+	return ip
+}
+
+func scopedDNSListen(cfg *model.Config) string {
+	if cfg != nil && cfg.OpenWrtScope != nil {
+		return cfg.OpenWrtScope.DNSListen
+	}
+	return ""
+}
+
 // CheckDNS probes a validated draft through its DNS policy without applying it.
 func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, error) {
 	if err := cfg.Validate(); err != nil {
@@ -267,11 +286,26 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	// change which profile a probe dials.
 	routes := d.live.Load()
 	var gen engine.Generation
+	var policyGen *domainGeneration
+	var listen, otherListen string
+	udp := dnsUDPFallbackEndpoint(cfg.DNS)
 	if cfg.DNS.Route == "connection" {
 		d.mu.Lock()
 		routes = d.cfg
 		if d.startupBlocked == nil && d.rollbackPending == nil && !d.dependenciesPending {
 			gen = d.eng.Generation()
+		}
+		if udp.IsValid() {
+			policyGen = d.domainGeneration.Load()
+			// The draft has no socket; compare against the running inlets,
+			// including ports assigned by the kernel, not the draft addresses.
+			if d.dnsPolicy != nil && d.dns != nil {
+				listen = d.dns.Addr()
+			}
+			otherListen = scopedDNSListen(routes)
+			if d.dnsScoped != nil {
+				otherListen = d.dnsScoped.Addr()
+			}
 		}
 		d.mu.Unlock()
 	}
@@ -281,7 +315,31 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	c := d.dnsConfig(cfg.DNS, routes)
 	if cfg.DNS.Route == "connection" {
 		id := cfg.DNS.Connection
-		c.DialContext = d.scopedDNSDial(dnsOutboundPrefix(routes, id)+id, func(context.Context) engine.Generation { return gen }, dnsVPNDialer(routes, cfg.DNS))
+		tag := dnsOutboundPrefix(routes, id) + id
+		c.DialContext = d.scopedDNSDial(tag, func(context.Context) engine.Generation { return gen }, dnsVPNDialer(routes, cfg.DNS))
+		if udp.IsValid() {
+			c.UDPFallback = udp
+			c.UDPFallbackLocal = engine.LocalDelivery
+			c.Admission = &d.dnsAdmission
+			if listen != "" {
+				c.Listen = listen
+			}
+			c.UDPFallbackOtherListen = otherListen
+			c.AllowUDPFallback = func(context.Context) bool {
+				return gen != (engine.Generation{}) && gen == d.eng.Generation() &&
+					policyGen == d.domainGeneration.Load()
+			}
+			policyCtx, cancel := domainQueryContext(ctx, policyGen, gen)
+			defer cancel()
+			ctx = policyCtx
+			if _, coreCtx, _ := gen.DNSOutbound(tag); coreCtx != nil {
+				coreBound, cancel := context.WithCancel(ctx)
+				defer cancel()
+				stop := context.AfterFunc(coreCtx, cancel)
+				defer stop()
+				ctx = coreBound
+			}
+		}
 	}
 	route := ""
 	c.OnRoute = func(r string) { route = r }
@@ -290,7 +348,12 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
 	start := time.Now()
-	r, _ := s.ResolveRaw(ctx, q)
+	var r *dns.Msg
+	if udp.IsValid() {
+		r = s.Resolve(ctx, q)
+	} else {
+		r, _ = s.ResolveRaw(ctx, q)
+	}
 	check := DNSCheck{RCode: r.Rcode, Latency: time.Since(start).Milliseconds(), Route: route}
 	if r.Rcode != dns.RcodeSuccess {
 		check.Error = dns.RcodeToString[r.Rcode]
@@ -298,20 +361,59 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	return check, nil
 }
 
-// recordDNSRoute updates counters and journals transitions into or out of direct fallback.
-func (d *Daemon) recordDNSRoute(route string) {
+// recordUDPFallbackAttempt opens one audit episode even if the resolver never answers.
+func (d *Daemon) recordUDPFallbackAttempt(epoch uint64) {
 	d.featureMu.Lock()
+	if epoch != d.dnsStatusEpoch {
+		d.featureMu.Unlock()
+		return
+	}
+	first := !d.dnsUDPAttempted
+	d.dnsUDPAttempted = true
+	d.featureMu.Unlock()
+	if first {
+		d.audit("dns", "Unencrypted DNS fallback attempted", "dns", "warn", "Neither encrypted DNS route responded")
+	}
+}
+
+// retireDNSStatus rejects late protected lookups on a closed resolver. The
+// optional UDP route and episode are per-policy, unlike lifetime counters.
+func (d *Daemon) retireDNSStatus(udp bool) {
+	d.featureMu.Lock()
+	d.dnsStatusEpoch++
+	if udp {
+		d.dnsUDPAttempted = false
+		d.dnsInfo.Route, d.dnsInfo.Checked = "", time.Time{}
+	}
+	d.featureMu.Unlock()
+}
+
+// recordDNSRoute counts successful fallbacks and journals the return to encrypted DNS.
+func (d *Daemon) recordDNSRoute(epoch uint64, route string) {
+	d.featureMu.Lock()
+	if epoch != d.dnsStatusEpoch {
+		d.featureMu.Unlock()
+		return
+	}
 	prev := d.dnsInfo.Route
 	d.dnsInfo.Route = route
 	d.dnsInfo.Checked = time.Now()
-	if route == "direct-fallback" {
+	if route == "direct-fallback" || route == "udp-fallback" {
 		d.dnsInfo.Fallbacks++
 	}
+	encryptedRecovered := d.dnsUDPAttempted && (route == "direct-fallback" || strings.HasPrefix(route, "connection:"))
+	if encryptedRecovered {
+		d.dnsUDPAttempted = false
+	}
 	d.featureMu.Unlock()
+	if encryptedRecovered {
+		d.audit("dns", "Encrypted DNS restored", "dns", "ok", "An encrypted DNS route responded")
+		return
+	}
 	if prev != route && route == "direct-fallback" {
 		d.audit("dns", "Direct DNS fallback", "dns", "warn", "DNS tunnel did not respond: requests went directly to the encrypted resolver")
 	}
-	if prev == "direct-fallback" && route != prev {
+	if prev == "direct-fallback" && route != prev && route != "udp-fallback" {
 		d.audit("dns", "Restore selected DNS route", "dns", "ok", route)
 	}
 }

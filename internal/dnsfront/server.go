@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -30,7 +31,7 @@ const (
 	routeWaitPoll  = 25 * time.Millisecond
 	routeWaitSlots = 32
 
-	routeWarnInterval = time.Minute
+	dnsWarnInterval = time.Minute
 )
 
 // AnswerRoute checks a device answer against the active fallback rules.
@@ -54,11 +55,23 @@ type Config struct {
 	Bootstrap        map[string]string
 	RequireBootstrap bool
 	DirectFallback   bool
-	Route            string
-	OnRoute          func(string)
-	BlockReason      func(string) string
-	OnBlock          func(name, client, source string)
-	Observe          func(name string, response *dns.Msg, receivedAt time.Time) AnswerRoute
+	// UDPFallback is a literal direct endpoint, enabled only after both encrypted paths fail.
+	UDPFallback netip.AddrPort
+	// UDPFallbackOtherListen identifies a second local DNS listener to avoid looping into.
+	UDPFallbackOtherListen string
+	// UDPFallbackLocal identifies local delivery addresses behind wildcard listeners.
+	// It is authoritative when set and must treat uncertain destinations as local.
+	UDPFallbackLocal func(netip.Addr) bool
+	// AllowUDPFallback checks that the query still belongs to the active policy.
+	// It must be lock-free: the final check runs under the DNS admission read lock.
+	AllowUDPFallback func(context.Context) bool
+	// OnUDPFallback runs just before the plaintext attempt, even if it fails.
+	OnUDPFallback func()
+	Route         string
+	OnRoute       func(string)
+	BlockReason   func(string) string
+	OnBlock       func(name, client, source string)
+	Observe       func(name string, response *dns.Msg, receivedAt time.Time) AnswerRoute
 	// StripECH identifies names whose ordinary TLS name is needed for routing.
 	// Their HTTPS replies lose ECH. Complete CNAME chains crossing the policy
 	// boundary are replaced by records owned by the question on either side.
@@ -92,13 +105,15 @@ type Server struct {
 	cfg        Config
 	ups        []*upstream
 	fallback   model.Upstream
+	boundUDP   atomic.Pointer[netip.AddrPort]
 	udp        *dns.Server
 	udpWriteMu sync.Mutex
 	routeWait  chan struct{}
 	tcp        *dns.Server
 
-	routeWarnMu    sync.Mutex
+	warnMu         sync.Mutex
 	routeWarnAfter time.Time
+	udpWarnAfter   time.Time
 }
 
 // upstream adds a synchronized retry cooldown to one configured resolver.
@@ -171,6 +186,10 @@ func (s *Server) Start() error {
 	udpConn, tcpLn, err := listenDNS(udpNetwork, tcpNetwork, s.cfg.Listen, listenPacket, listen)
 	if err != nil {
 		return err
+	}
+	if s.cfg.UDPFallback.IsValid() {
+		bound := udpConn.LocalAddr().(*net.UDPAddr).AddrPort()
+		s.boundUDP.Store(&bound)
 	}
 	h := dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
 		s.serve(w, req, udpConn)
@@ -258,6 +277,9 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketCon
 			s.writeReply(w, req, reply(req, dns.RcodeServerFailure), time.Time{}, nil, nil, nil, udpConn)
 			return
 		}
+		if s.cfg.UDPFallback.IsValid() || s.cfg.SelectResolver != nil {
+			ctx = context.WithValue(ctx, udpAdmissionKey{}, udpAdmission{admission, generation})
+		}
 	}
 	ctx = context.WithValue(ctx, clientKey{}, w.RemoteAddr().String())
 	var fake FakeIPPolicy
@@ -273,7 +295,7 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketCon
 			fake = s.cfg.FakeIP(peer)
 		}
 	}
-	resp, receivedAt := s.resolve(ctx, req)
+	resp, receivedAt := s.resolve(ctx, req, clientFallback)
 	if rewritten, ok := rewriteFakeIP(req, resp, receivedAt, fake); ok {
 		s.writeReply(w, req, rewritten, time.Time{}, fake.Current, admission, generation, udpConn)
 		return
@@ -292,15 +314,20 @@ func (s *Server) serve(w dns.ResponseWriter, req *dns.Msg, udpConn net.PacketCon
 // Keep diagnostics outside the reply and admission locks, without logging
 // query names or turning a burst of unavailable routes into a burst of writes.
 func (s *Server) warnRouteRejection(reason string) {
-	s.routeWarnMu.Lock()
-	now := time.Now()
-	if now.Before(s.routeWarnAfter) {
-		s.routeWarnMu.Unlock()
-		return
+	if s.allowWarning(&s.routeWarnAfter) {
+		s.cfg.Log.Warn("DNS answer withheld: fallback route unavailable", "reason", reason)
 	}
-	s.routeWarnAfter = now.Add(routeWarnInterval)
-	s.routeWarnMu.Unlock()
-	s.cfg.Log.Warn("DNS answer withheld: fallback route unavailable", "reason", reason)
+}
+
+func (s *Server) allowWarning(next *time.Time) bool {
+	s.warnMu.Lock()
+	defer s.warnMu.Unlock()
+	now := time.Now()
+	if now.Before(*next) {
+		return false
+	}
+	*next = now.Add(dnsWarnInterval)
+	return true
 }
 
 // writeReply reports whether the reply for the current generation was sent.
@@ -423,7 +450,12 @@ func (s *Server) awaitRoute(route AnswerRoute, generation <-chan struct{}) strin
 // Observe borrows the message read-only, before TTL aging; receivedAt is
 // when the winning exchange completed, before route journaling.
 func (s *Server) Resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
-	resp, receivedAt := s.resolve(ctx, req)
+	if gate := s.cfg.Admission; gate != nil && s.hasUDPFallback() {
+		var generation <-chan struct{}
+		ctx, generation = gate.begin(ctx, s.cfg.SnapshotQuery)
+		ctx = context.WithValue(ctx, udpAdmissionKey{}, udpAdmission{gate, generation})
+	}
+	resp, receivedAt := s.resolve(ctx, req, clientFallback)
 	if s.shouldObserve(req, resp, receivedAt) {
 		s.cfg.Observe(req.Question[0].Name, resp, receivedAt)
 	}
@@ -433,7 +465,7 @@ func (s *Server) Resolve(ctx context.Context, req *dns.Msg) *dns.Msg {
 // resolve reports the upstream receipt time so the serving path can age TTLs
 // after route journaling and observation. Local synthetic responses carry a
 // zero receipt and are never treated as upstream time.
-func (s *Server) resolve(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
+func (s *Server) resolve(ctx context.Context, req *dns.Msg, fallback fallbackPolicy) (*dns.Msg, time.Time) {
 	if len(req.Question) != 1 {
 		return reply(req, dns.RcodeFormatError), time.Time{}
 	}
@@ -471,7 +503,7 @@ func (s *Server) resolve(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time
 		}
 	}
 
-	return resolver.resolveRaw(ctx, req, true)
+	return resolver.resolveRaw(ctx, req, fallback)
 }
 
 func (s *Server) shouldObserve(req, resp *dns.Msg, receivedAt time.Time) bool {
@@ -483,19 +515,27 @@ func (s *Server) shouldObserve(req, resp *dns.Msg, receivedAt time.Time) bool {
 // ResolveRaw uses configured upstreams without local synthetic block responses.
 // It reports the winning upstream receipt time; a synthetic failure has none.
 func (s *Server) ResolveRaw(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
-	return s.resolveRaw(ctx, req, true)
+	return s.resolveRaw(ctx, req, legacyFallback)
 }
 
 // ResolveProtected uses only the configured upstream path without falling back
 // to the plaintext system resolver.
 func (s *Server) ResolveProtected(ctx context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
-	return s.resolveRaw(ctx, req, false)
+	return s.resolveRaw(ctx, req, noPlaintextFallback)
 }
+
+type fallbackPolicy uint8
+
+const (
+	noPlaintextFallback fallbackPolicy = iota
+	legacyFallback
+	clientFallback // Only filtered client queries (including the explicit Check DNS probe).
+)
 
 // resolveRaw resolves through the configured upstreams and, on success, reports
 // the moment the winning exchange returned. The stamp precedes OnRoute so that
 // synchronous route journaling cannot skew it.
-func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, allowSystemFallback bool) (*dns.Msg, time.Time) {
+func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, fallback fallbackPolicy) (*dns.Msg, time.Time) {
 	cctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(s.lifetime, cancel)
@@ -504,12 +544,18 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, allowSystemFallba
 	if len(req.Question) != 1 {
 		return reply(req, dns.RcodeFormatError), time.Time{}
 	}
+	udpFallback := fallback == clientFallback && s.hasUDPFallback()
+	if udpFallback && s.udpQueryCanceled(ctx) {
+		return reply(req, dns.RcodeServerFailure), time.Time{}
+	}
+	allTransportFailures := true
 	now := time.Now()
 	for _, u := range s.ups {
-		if !u.available(now) {
+		// With plaintext enabled, always give encryption a chance to recover.
+		if !udpFallback && !u.available(now) {
 			continue
 		}
-		resp, err := s.exchange(ctx, u.Upstream, req)
+		resp, err := s.exchangeTransport(ctx, u.Upstream, req, false, udpFallback)
 		if err == nil {
 			receivedAt := time.Now()
 			if s.cfg.OnRoute != nil {
@@ -521,15 +567,19 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, allowSystemFallba
 			}
 			return resp, receivedAt
 		}
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || udpFallback && (s.udpQueryCanceled(ctx) || errors.Is(err, context.Canceled)) {
 			return reply(req, dns.RcodeServerFailure), time.Time{}
 		}
-		u.markDown(now)
-		s.cfg.Log.Warn("upstream DNS did not respond, temporarily disabled", "upstream", u.Addr(), "kind", u.Kind, "err", err)
+		if !udpFallback {
+			u.markDown(now)
+			s.cfg.Log.Warn("upstream DNS did not respond, temporarily disabled", "upstream", u.Addr(), "kind", u.Kind, "err", err)
+		} else if isExchangeSetupError(err) {
+			allTransportFailures = false
+		}
 	}
 	if s.cfg.DirectFallback {
 		for _, u := range s.ups {
-			resp, err := s.exchangeTransport(ctx, u.Upstream, req, true)
+			resp, err := s.exchangeTransport(ctx, u.Upstream, req, true, udpFallback)
 			if err == nil {
 				receivedAt := time.Now()
 				if s.cfg.OnRoute != nil {
@@ -537,9 +587,32 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, allowSystemFallba
 				}
 				return resp, receivedAt
 			}
+			if udpFallback && (s.udpQueryCanceled(ctx) || errors.Is(err, context.Canceled)) {
+				return reply(req, dns.RcodeServerFailure), time.Time{}
+			}
+			if udpFallback && isExchangeSetupError(err) {
+				allTransportFailures = false
+			}
 		}
 	}
-	if allowSystemFallback && s.fallback.Port != 0 {
+	if udpFallback {
+		if !allTransportFailures {
+			return reply(req, dns.RcodeServerFailure), time.Time{}
+		}
+		resp, err := s.exchangeUDPFallback(ctx, req)
+		if err == nil {
+			receivedAt := time.Now()
+			if s.cfg.OnRoute != nil {
+				s.cfg.OnRoute("udp-fallback")
+			}
+			return resp, receivedAt
+		}
+		if !s.udpQueryCanceled(ctx) && !errors.Is(err, context.Canceled) && s.allowWarning(&s.udpWarnAfter) {
+			s.cfg.Log.Warn("UDP DNS fallback failed", "reason", udpFallbackFailureReason(ctx, err))
+		}
+		return reply(req, dns.RcodeServerFailure), time.Time{}
+	}
+	if fallback != noPlaintextFallback && s.fallback.Port != 0 {
 		// Keep the fallback deadline visible after the transport cancels its own context.
 		fallbackCtx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 		defer cancel()
@@ -560,10 +633,6 @@ func (s *Server) resolveRaw(ctx context.Context, req *dns.Msg, allowSystemFallba
 		u.mu.Unlock()
 	}
 	return reply(req, dns.RcodeServerFailure), time.Time{}
-}
-
-func (s *Server) exchange(ctx context.Context, u model.Upstream, req *dns.Msg) (*dns.Msg, error) {
-	return s.exchangeTransport(ctx, u, req, false)
 }
 
 // ExchangeContext applies the initial deadline but does not interrupt an

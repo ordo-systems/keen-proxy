@@ -236,7 +236,6 @@ async function logout() {
           <div v-else class="empty-state">{{ t('ui.unknown') }}</div>
         </NSpin>
       </template>
-      <DraftActions v-if="ready && route.name === 'settings'" settings />
     </main>
     <footer v-if="build || attributions.length" class="panel-footer">
       <div class="footer-content">

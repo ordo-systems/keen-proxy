@@ -26,6 +26,7 @@ func (d *dnsAccessProbe) CheckDNS(context.Context, *model.Config) (daemon.DNSChe
 func TestDNSDestinationAuthorization(t *testing.T) {
 	const resolver = "approved.invalid"
 	const privateDoH = "https://" + resolver + "/dns-query"
+	const udpFallback = "[2001:db8::53]:5353"
 	legacy := func(c *model.Config) { c.DNS.Route = "" }
 	profiles := func(c *model.Config) {
 		c.Connections = []model.Connection{{ID: "edge", Type: model.ConnSingBox,
@@ -35,6 +36,14 @@ func TestDNSDestinationAuthorization(t *testing.T) {
 		c.DNS.Route, c.DNS.Connection, c.DNS.Failure = "connection", "edge", "strict"
 	}
 	appliedTunnel := func(c *model.Config) { profiles(c); tunnel(c) }
+	directFailure := func(c *model.Config) {
+		appliedTunnel(c)
+		c.DNS.Failure = "direct"
+	}
+	withUDPFallback := func(c *model.Config) {
+		directFailure(c)
+		c.DNS.UDPFallback = udpFallback
+	}
 	appliedFallback := func(c *model.Config) {
 		appliedTunnel(c)
 		c.Connections[0].Fallback = "backup"
@@ -136,6 +145,25 @@ func TestDNSDestinationAuthorization(t *testing.T) {
 		{name: "changed tunnel failure policy", setup: appliedTunnel, needsToken: true, edit: func(c *model.Config) {
 			c.DNS.Failure = "direct"
 		}},
+		{name: "enable UDP fallback even if public", setup: directFailure, needsToken: true, edit: func(c *model.Config) {
+			c.DNS.UDPFallback = "9.9.9.9:53"
+		}},
+		{name: "change UDP fallback address", setup: withUDPFallback, needsToken: true, edit: func(c *model.Config) {
+			c.DNS.UDPFallback = "[2001:db8::54]:5353"
+			c.DNS.Bootstrap["2001:db8::54"] = "2001:db8::53"
+		}},
+		{name: "change UDP fallback port", setup: withUDPFallback, needsToken: true, edit: func(c *model.Config) {
+			c.DNS.UDPFallback = "[2001:db8::53]:53"
+		}},
+		{name: "retain equivalent UDP fallback address", setup: withUDPFallback, edit: func(c *model.Config) {
+			c.DNS.UDPFallback = "[2001:0db8:0:0:0:0:0:53]:5353"
+		}},
+		{name: "retain same UDP fallback without applying bootstrap", setup: withUDPFallback, edit: func(c *model.Config) {
+			c.DNS.Bootstrap["2001:db8::53"] = "10.20.0.54"
+		}},
+		{name: "disable UDP fallback", setup: withUDPFallback, edit: func(c *model.Config) {
+			c.DNS.UDPFallback = ""
+		}},
 		{name: "change unrelated profile while checking tunnel", setup: appliedTunnel, edit: func(c *model.Config) {
 			c.Connections = append(c.Connections, model.Connection{
 				ID: "unrelated", Type: model.ConnSingBox,
@@ -199,6 +227,95 @@ func TestDNSDestinationAuthorization(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Import previews a draft; it must not grant permission to use a new endpoint.
+func TestDemoDNSUDPFallbackRoundTrip(t *testing.T) {
+	const endpoint = "10.20.0.54:5353"
+	const backup = `
+api:
+  no_token_from: [192.168.7.0/24]
+connections:
+  - {id: edge, type: link, link: "socks5://203.0.113.4:1080"}
+dns:
+  route: connection
+  connection: edge
+  failure: direct
+  upstreams: ["https://192.0.2.53/dns-query"]
+  udp_fallback: "` + endpoint + `"
+`
+	s, d := newServer()
+	d.cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
+	d.cfg.Connections = []model.Connection{{ID: "edge", Type: model.ConnLink, Link: "socks5://203.0.113.4:1080"}}
+	d.cfg.DNS.Route, d.cfg.DNS.Connection, d.cfg.DNS.Failure = "connection", "edge", "direct"
+	d.cfg.DNS.Upstreams = []string{"https://192.0.2.53/dns-query"}
+	s.D = NewDemo(d.cfg)
+	h := s.Handler()
+
+	assertEndpoint := func(w *httptest.ResponseRecorder, want string) {
+		t.Helper()
+		if w.Code != http.StatusOK {
+			t.Fatalf("configuration response: %d %s", w.Code, w.Body)
+		}
+		var wire struct {
+			DNS map[string]json.RawMessage `json:"dns"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &wire); err != nil || len(wire.DNS) == 0 {
+			t.Fatalf("missing DNS config: %s (%v)", w.Body, err)
+		}
+		raw, present := wire.DNS["udp_fallback"]
+		if want == "" && present || want != "" && string(raw) != `"`+want+`"` {
+			t.Fatalf("udp_fallback = %s (present=%t), want %q (empty is omitted)", raw, present, want)
+		}
+	}
+	get := func(path string) *httptest.ResponseRecorder {
+		return do(t, h, http.MethodGet, path, "", "", lan)
+	}
+	preview := func(text string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		r := yamlImportRequest(strings.NewReader(text), "")
+		r.Host = routerHost
+		r.Header.Del("Authorization")
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	assertEndpoint(get("/api/config"), "")
+	draft := preview(backup)
+	assertEndpoint(draft, endpoint)
+	for _, invalid := range []string{
+		strings.Replace(backup, "failure: direct", "failure: strict", 1),
+		strings.Replace(backup, endpoint, "resolver.example:53", 1),
+	} {
+		w := preview(invalid)
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "dns.udp_fallback") {
+			t.Fatalf("invalid UDP fallback import: %d %s", w.Code, w.Body)
+		}
+	}
+	for _, request := range [][2]string{{http.MethodPost, "/api/dns/check"}, {http.MethodPut, "/api/config"}} {
+		w := do(t, h, request[0], request[1], draft.Body.String(), "", lan)
+		assertDNSAccessStatus(t, w, http.StatusForbidden)
+	}
+	assertEndpoint(get("/api/config"), "")
+
+	applied := do(t, h, http.MethodPut, "/api/config", draft.Body.String(), s.Token, lan)
+	assertEndpoint(applied, endpoint)
+	assertEndpoint(get("/api/config"), endpoint)
+	full := get("/api/config/yaml")
+	if full.Code != http.StatusOK {
+		t.Fatalf("full backup: %d %s", full.Code, full.Body)
+	}
+	assertEndpoint(preview(full.Body.String()), endpoint)
+	redacted := get("/api/config/yaml?redacted=1")
+	if redacted.Code != http.StatusOK || strings.Contains(redacted.Body.String(), "udp_fallback") || strings.Contains(redacted.Body.String(), endpoint) {
+		t.Fatalf("support backup exposed UDP fallback: %d %s", redacted.Code, redacted.Body)
+	}
+	assertEndpoint(get("/api/config"), endpoint)
+
+	off := preview(strings.Replace(backup, `udp_fallback: "`+endpoint+`"`, "", 1))
+	assertEndpoint(off, "")
+	assertEndpoint(do(t, h, http.MethodPut, "/api/config", off.Body.String(), "", lan), "")
+	assertEndpoint(get("/api/config"), "")
 }
 
 func assertDNSAccessStatus(t *testing.T, w *httptest.ResponseRecorder, want int) {

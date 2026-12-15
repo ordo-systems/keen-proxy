@@ -1,7 +1,7 @@
 import { computed, reactive, ref, shallowRef, toRaw, watch } from 'vue'
 import { api } from './api'
 import { ApiError } from './apiError'
-import { dnsUpstreamsIncomplete } from './dnsSettings'
+import { dnsUDPOptInAvailable, dnsUpstreamsIncomplete, validDNSUDPEndpoint } from './dnsSettings'
 import { draftReview, matchGroups } from './draftReview'
 import { isLANClientIP, isLANNetworkCIDR } from './lanDiscovery'
 import { openWrtScopeIssues } from './openwrtScope'
@@ -68,6 +68,13 @@ const invalidDNSUpstreams = computed(() => state.config !== null && dnsUpstreams
   state.config.dns.upstreams,
   state.saved ? (JSON.parse(state.saved) as Config).dns.upstreams : [],
 ))
+const dnsUDPError = computed(() => {
+  const dns = state.config?.dns
+  if (dns?.udp_fallback === undefined) return
+  if (!dnsUDPOptInAvailable(dns)) return 'settings.dnsUDPPolicy'
+  if (!dns.udp_fallback) return 'settings.dnsUDPRequired'
+  if (!validDNSUDPEndpoint(dns.udp_fallback)) return 'settings.dnsUDPInvalid'
+})
 const invalidOpenWrtScope = computed(() => state.config !== null && openWrtScopeIssues(state.config).length !== 0)
 const groupRenameLocked = computed(() => state.applying || state.tokenRequired)
 
@@ -172,6 +179,7 @@ export function normalize(c: Config): Config {
   c.networks ??= []
   c.clients ??= []
   c.dns.upstreams ??= []
+  if (c.dns.udp_fallback == null || c.dns.udp_fallback === '') delete c.dns.udp_fallback
   if (c.lan.additional_interfaces?.length === 0) delete c.lan.additional_interfaces
   for (const g of c.groups) g.entries ??= []
   for (const preset of c.local_presets ?? []) preset.entries ??= []
@@ -266,6 +274,7 @@ export const store = {
   review: computed(() => draftReview(appliedConfig.value, state.config,
     group => renamedGroups.value.get(toRaw(group)))),
   invalidDNSUpstreams,
+  dnsUDPError,
   invalidOpenWrtScope,
   groupRenameLocked,
   canUndoOpenWrtScopeRemoval: computed(() => !!removedOpenWrtScope.value && !state.config?.openwrt_scope),
@@ -358,7 +367,9 @@ export const store = {
       })
     }
     const undo = preserveUndo && !c.openwrt_scope ? removedOpenWrtScope.value : undefined
+    const pendingUDP = preserveUndo && state.config?.dns.udp_fallback === ''
     const next = normalize(c)
+    if (pendingUDP && next.dns.udp_fallback === undefined && dnsUDPOptInAvailable(next.dns)) next.dns.udp_fallback = ''
     if (undo) {
       // The preview omits the removed field. Keep its draft position so Undo
       // can return to the exact saved serialization, even after staging a preset.
@@ -454,6 +465,7 @@ export const store = {
     if (pendingApply) return pendingApply
     if (!state.config || state.applying) return Promise.resolve()
     if (invalidDNSUpstreams.value) return Promise.reject(new Error(t('settings.dnsUpstreamsRequired')))
+    if (dnsUDPError.value) return Promise.reject(new Error(t(dnsUDPError.value)))
     if (invalidOpenWrtScope.value) return Promise.reject(new Error(t('openwrtScope.invalidDraft')))
     const invalidNetwork = state.config.networks?.findIndex(network => !isLANNetworkCIDR(network.cidr)) ?? -1
     if (invalidNetwork !== -1) return Promise.reject(new Error(`networks[${invalidNetwork}].cidr: ${t('clients.invalidNetworkCIDR')}`))

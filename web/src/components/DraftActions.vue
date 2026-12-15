@@ -7,7 +7,7 @@ import { panelTokenRefusal, store } from '../store'
 import { fakeIPDraftReview } from '../fakeIP'
 import DraftReview from './DraftReview.vue'
 
-defineProps<{ settings?: boolean }>()
+const props = defineProps<{ settings?: boolean; dnsWarningVisible?: boolean }>()
 const { t } = useI18n()
 const message = useMessage()
 const token = ref('')
@@ -15,7 +15,10 @@ const tokenError = ref('')
 const signingIn = ref(false)
 const fakeIPReview = computed(() => fakeIPDraftReview(store.applied.value, store.state.config))
 const fakeIPPreviewLimit = 3
-const applyBlocked = computed(() => store.invalidOpenWrtScope.value || fakeIPReview.value.problems.length > 0)
+const udpError = store.dnsUDPError
+const warnUDPOptIn = computed(() => !props.dnsWarningVisible && !!store.state.config?.dns.udp_fallback &&
+  !store.applied.value?.dns.udp_fallback)
+const applyBlocked = computed(() => !!udpError.value || store.invalidOpenWrtScope.value || fakeIPReview.value.problems.length > 0)
 
 function failed(error: unknown) {
   message.error((error as Error).message, { duration: 10000, closable: true })
@@ -60,12 +63,19 @@ function cancelToken() {
 
 <template>
   <div v-if="store.dirty.value" class="draft-strip" :class="{ 'settings-draft': settings }">
+    <NAlert v-if="warnUDPOptIn" id="draft-udp-privacy" class="draft-udp-warning" type="warning" role="alert">
+      {{ t('settings.dnsUDPPrivacy') }}
+    </NAlert>
     <span role="status">{{ t('ui.draft') }}</span>
     <RouterLink v-if="store.invalidOpenWrtScope.value" :to="{ name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }">
       {{ t('openwrtScope.invalidDraft') }}
     </RouterLink>
+    <RouterLink v-if="udpError" :to="{ name: 'settings', query: { section: 'dns' }, hash: '#dns-udp-fallback' }">
+      {{ t(udpError) }}
+    </RouterLink>
     <div class="draft-buttons">
-      <NButton type="primary" :loading="store.state.applying" :disabled="applyBlocked" @click="apply">
+      <NButton type="primary" :loading="store.state.applying" :disabled="applyBlocked"
+        :aria-describedby="warnUDPOptIn ? 'draft-udp-privacy' : undefined" @click="apply">
         <template #icon><Check :size="16" /></template>
         {{ t('common.apply') }}
       </NButton>
@@ -141,7 +151,7 @@ function cancelToken() {
   color: var(--muted);
 }
 .settings-draft .draft-buttons { flex-direction: row; }
-.draft-fake-ip { flex: 0 0 100%; min-width: 0; overflow-wrap: anywhere; }
+.draft-fake-ip, .draft-udp-warning { flex: 0 0 100%; min-width: 0; overflow-wrap: anywhere; }
 .draft-fake-ip ul { margin: 4px 0; padding-inline-start: 20px; }
 .draft-fake-ip p { margin: 4px 0; }
 .draft-fake-ip-links { display: flex; flex-wrap: wrap; gap: 4px 12px; }

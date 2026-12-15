@@ -764,6 +764,74 @@ test('demo rejects raw selectors in DNS chains and allows built-in Direct only w
   assert.equal((await api.config()).dns.failure, 'direct')
 })
 
+test('demo validates, stages and exports only an explicit unicast UDP DNS fallback', async (t) => {
+  t.mock.method(globalThis, 'fetch', () => assert.fail('demo must not send DNS traffic'))
+  const original = await api.config()
+  t.after(async () => { await api.saveConfig(original) })
+  const draft = await api.config()
+  Object.assign(draft.dns, { route: 'connection', connection: 'fi', failure: 'direct', udp_fallback: '' })
+  assert.equal((await api.validateConfig(draft)).ok, true)
+  assert.equal(Object.hasOwn((await api.saveConfig(draft)).dns, 'udp_fallback'), false)
+
+  for (const invalid of ['resolver.test:53', 'udp://192.168.7.53:53', '192.168.7.53', '192.168.7.53:0',
+    '192.168.7.53:65536', '192.168.7.053:53', '192.168.7.53:53\n', '0.0.0.0:53', '127.1.2.3:53',
+    '224.0.0.1:53', '169.254.1.2:53', '255.255.255.255:53', 'fd00::53:53', '[::]:53', '[::1]:53',
+    '[FF02::1]:53', '[fe90::53]:53', '[fd00::53%eth0]:53', '[::FFFF:192.168.7.53]:53', '[::FFFF:c000:235]:53']) {
+    draft.dns.udp_fallback = invalid
+    await assert.rejects(api.saveConfig(draft), /dns\.udp_fallback/, invalid)
+    assert.equal((await api.config()).dns.udp_fallback, undefined)
+  }
+
+  for (const endpoint of ['192.168.7.53:53', '[::ffff:0:c000:235]:53', '[fd00::53]:5353']) {
+    draft.dns.udp_fallback = endpoint
+    assert.equal((await api.validateConfig(draft)).ok, true)
+    assert.notEqual((await api.config()).dns.udp_fallback, endpoint)
+    assert.equal((await api.saveConfig(draft)).dns.udp_fallback, endpoint)
+    assert.equal((await readConfigExport()).dns.udp_fallback, endpoint)
+    assert.equal((await readConfigExport(true)).dns.udp_fallback, undefined)
+    assert.equal((await api.checkDNS(draft)).route, 'simulated: fi')
+  }
+
+  draft.dns.failure = 'strict'
+  await assert.rejects(api.checkDNS(draft), /dns\.udp_fallback/)
+  draft.dns.route = 'direct'
+  await assert.rejects(api.saveConfig(draft), /dns\.udp_fallback/)
+  assert.equal((await api.config()).dns.udp_fallback, '[fd00::53]:5353')
+})
+
+test('UDP DNS demo Apply and Check reject exact ordinary and scoped listener collisions', async (t) => {
+  const saved = await api.config()
+  t.after(async () => { await api.saveConfig(saved) })
+  const draft = structuredClone(saved)
+  Object.assign(draft.dns, { route: 'connection', connection: 'fi', failure: 'direct' })
+  const collision = /dns\.udp_fallback: must not target a configured DNS listener/
+  for (const [listen, fallback] of [
+    ['[FD00:0:0:0:0:0:0:53%eth0]:5354', '[fd00::53]:05354'],
+    ['[::ffff:c000:235]:5354', '192.0.2.53:5354'],
+  ] as const) {
+    draft.dns.listen = listen
+    draft.dns.udp_fallback = fallback
+    await assert.rejects(api.checkDNS(draft), collision)
+    await assert.rejects(api.saveConfig(draft), collision)
+    assert.deepEqual(await api.config(), saved)
+  }
+
+  draft.dns.listen = '0.0.0.0:5354'
+  draft.openwrt_scope = {
+    ingress: draft.lan.interface, group: draft.groups![0]!.name, dns_listen: '192.0.2.53:5354',
+    dns_upstream: 'udp://192.0.2.54:53', tcp_port: 18082, reply_mark: 12,
+  }
+  await assert.rejects(api.checkDNS(draft), collision)
+  await assert.rejects(api.saveConfig(draft), collision)
+  assert.deepEqual(await api.config(), saved)
+
+  // The static demo must not invent router interfaces or treat a wildcard
+  // listener alone as a collision, and ignores the same IP at a different port.
+  draft.openwrt_scope.dns_listen = '192.0.2.53:5355'
+  assert.equal((await api.checkDNS(draft)).rcode, 0)
+  assert.equal((await api.saveConfig(draft)).dns.udp_fallback, '192.0.2.53:5354')
+})
+
 test('demo Apply validates explicit DNS source bypasses without changing the saved config on failure', async (t) => {
   t.mock.method(globalThis, 'fetch', async () => { throw new Error('Unexpected network request') })
   const original = await api.config()

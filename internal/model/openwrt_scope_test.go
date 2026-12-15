@@ -50,6 +50,11 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		{"interception mark", func(c *Config) { c.OpenWrtScope.ReplyMark = c.Intercept.FWMark }, "openwrt_scope.reply_mark"},
 		{"zero conntrack zone", func(c *Config) { c.OpenWrtScope.ReplyMark = 1 << 16 }, "nonzero low 16 bits"},
 		{"DNS port collision", func(c *Config) { c.DNS.Listen = "0.0.0.0:15354" }, "listener port 15354 is already used"},
+		{"UDP fallback to scoped DNS", func(c *Config) {
+			c.DNS.Route, c.DNS.Connection, c.DNS.Failure = "connection", "work-vpn", "direct"
+			c.DNS.Upstreams = []string{"https://192.0.2.53/dns-query"}
+			c.DNS.UDPFallback = "192.0.2.5:15354"
+		}, "dns.udp_fallback: must not target a configured DNS listener"},
 		{"scoped TCP port overlaps redirect range end", func(c *Config) { c.OpenWrtScope.TCPPort = 7932 }, "listener port 7932 is already used"},
 		{"scoped DNS port overlaps redirect range", func(c *Config) { c.OpenWrtScope.DNSListen = "192.0.2.5:7903" }, "listener port 7903 is already used"},
 		{"redirect range overlaps scoped DNS guard", func(c *Config) { c.Intercept.TCPPort = 22 }, "intercept.tcp_port"},

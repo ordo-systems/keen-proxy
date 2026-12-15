@@ -25,7 +25,7 @@ var errUDPFallbackListener = errors.New("UDP fallback matches a DNS listener")
 
 const (
 	udpFallbackQueryLimit = 4 * time.Second
-	udpFallbackTLSBudget  = 3 * time.Second
+	udpFallbackLegBudget  = 1500 * time.Millisecond
 )
 
 // hasUDPFallback rejects incomplete configurations without changing legacy resolver behavior.
@@ -100,11 +100,13 @@ func (a encryptedAttempt) record(leg int, success bool) {
 }
 
 func (s *Server) encryptedAttemptLimit() time.Duration {
-	return min(s.cfg.Timeout, udpFallbackTLSBudget/(2*time.Duration(len(s.ups))))
+	// Extra upstreams share the leg budget without shrinking the normal slot.
+	return min(s.cfg.Timeout, udpFallbackLegBudget/time.Duration(min(len(s.ups), 2)))
 }
 
-// resolveWithUDPFallback gives every encrypted candidate its own slot. Time
-// spent by the caller is never a reason to skip a slot and authorize plaintext.
+// resolveWithUDPFallback requires an encrypted transport failure from every
+// candidate on both paths. A leg budget cannot turn incomplete coverage into
+// permission to send plaintext.
 func (s *Server) resolveWithUDPFallback(caller context.Context, req *dns.Msg) (*dns.Msg, time.Time) {
 	ctx, cancel := context.WithTimeout(caller, udpFallbackQueryLimit)
 	defer cancel()
@@ -119,13 +121,30 @@ func (s *Server) resolveWithUDPFallback(caller context.Context, req *dns.Msg) (*
 		return resp, receivedAt
 	}
 	attemptLimit := s.encryptedAttemptLimit()
+	boundLegs := len(s.ups) > 2
 	allTransportFailures := true
 	for leg, route := range [2]string{s.cfg.Route, "direct-fallback"} {
+		legCtx := ctx
+		if boundLegs {
+			// A spent tunnel budget must not take away the direct path's turn.
+			var cancelLeg context.CancelFunc
+			legCtx, cancelLeg = context.WithTimeout(ctx, udpFallbackLegBudget)
+			defer cancelLeg()
+		}
+		legDeadline, _ := legCtx.Deadline()
 		for _, attempt := range s.encryptedAttempts(leg) {
 			if s.udpQueryCanceled(ctx) {
 				return failure()
 			}
-			attemptCtx, cancel := context.WithTimeout(ctx, attemptLimit)
+			now := time.Now()
+			if boundLegs && !now.Before(legDeadline) {
+				allTransportFailures = false
+				break
+			}
+			deadline := now.Add(attemptLimit)
+			// Classify a clipped slot before I/O, not by its eventual timeout error.
+			clipped := boundLegs && legDeadline.Before(deadline)
+			attemptCtx, cancel := context.WithDeadline(legCtx, deadline)
 			resp, err := s.exchangeTransport(attemptCtx, attempt.Upstream, req, leg == 1, true)
 			cancel()
 			if err == nil {
@@ -135,7 +154,7 @@ func (s *Server) resolveWithUDPFallback(caller context.Context, req *dns.Msg) (*
 			if s.udpQueryCanceled(ctx) || errors.Is(err, context.Canceled) {
 				return failure()
 			}
-			if isExchangeSetupError(err) {
+			if clipped || isExchangeSetupError(err) {
 				allTransportFailures = false
 				continue
 			}

@@ -1254,6 +1254,7 @@ const en: Messages = {
     dnsConnectionInvalid: 'Choose a DNS connection compatible with the failure policy and the router interfaces.',
     dnsUDPOptIn: 'Allow unencrypted UDP DNS as a last resort',
     dnsUDPPrivacy: 'If you enable unencrypted UDP fallback, it runs only when neither encrypted path returns a DNS reply. Your internet provider can see the domains queried over UDP.',
+    dnsUDPLongList: 'With more than two servers, slow responses can leave some encrypted servers unchecked. KeenProxy still tries encrypted DNS directly. If neither encrypted path answers and some checks are incomplete, KeenProxy returns SERVFAIL without sending unencrypted DNS. Use one or two servers if you need UDP fallback when servers do not respond.',
     dnsUDPEndpoint: 'UDP DNS server address and port',
     dnsUDPRequired: 'Enter the UDP DNS server IP and port.',
     dnsUDPInvalid: 'Enter a unicast IP and a port from 1 to 65535. Put IPv6 addresses in brackets.',

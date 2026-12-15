@@ -39,6 +39,7 @@ const clientIPTarget = computed(() => dns.value.client_ip_upstream || clientIPRe
 const invalidUpstreams = store.invalidDNSUpstreams
 const udpOptInAvailable = computed(() => dnsUDPOptInAvailable(dns.value))
 const udpOptedIn = computed(() => udpOptInAvailable.value && dns.value.udp_fallback !== undefined)
+const longResolverList = computed(() => dns.value.upstreams.filter(server => server.trim()).length > 2)
 const udpError = store.dnsUDPError
 const profiles = ref<DNSProfile[]>([])
 const result = ref<DNSCheck>()
@@ -277,6 +278,7 @@ onMounted(async () => {
           <NAlert id="dns-udp-privacy" type="warning">
             {{ t('features.fallbackExplain') }}
             <p class="dns-udp-privacy-line">{{ t('settings.dnsUDPPrivacy') }}</p>
+            <p v-if="longResolverList" class="dns-udp-privacy-line">{{ t('settings.dnsUDPLongList') }}</p>
           </NAlert>
           <NCheckbox
             :checked="udpOptedIn"

@@ -47,8 +47,11 @@ test('removing the last standby does not mask an unconfirmed strict primary but 
   const draft: Config['lan'] = { interface: 'br0', wan: '', strict_ingress: true }
   const digest = 'a'.repeat(64)
   const skipped: RouterInterface = { ...uplink, name: 'br0', ingress: 'skipped', lan_confirmation_candidate: digest }
+  const noCandidate = { ...skipped, lan_confirmation_candidate: undefined }
   assert.equal(strictPrimaryRemovalRisk(saved, draft), 'unknown')
   assert.equal(strictPrimaryRemovalRisk(saved, draft, skipped), 'reported')
+  assert.equal(strictPrimaryRemovalRisk(saved, draft, noCandidate), 'notConfirmable')
+  assert.equal(strictPrimaryRemovalRisk(saved, draft, { ...noCandidate, lan_confirmation_unavailable: true }), 'unknown')
   assert.equal(strictPrimaryRemovalRisk(saved, { ...draft, additional_interfaces: [guest.name] }, skipped), undefined)
   assert.equal(strictPrimaryRemovalRisk(saved, { ...draft, confirmed_lans: { br0: digest } }, skipped), undefined)
   assert.equal(strictPrimaryRemovalRisk(saved, draft, { ...skipped, role: 'lan', ingress: 'active', lan_confirmation_candidate: undefined }), undefined)

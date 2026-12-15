@@ -1383,6 +1383,7 @@ const en: Messages = {
       primarySkipNotConfirmable: 'Adding a LAN or backup WAN ends the single-LAN exception and will stop interception on {name} with the current routes. Expert confirmation is not available for these routes. Removing the added interface later will not restore the exception.',
       primaryMaySkip: 'The current ingress state of {name} could not be verified. Adding a LAN or backup WAN ends the single-LAN exception, even if you remove it later. Interception may stop if the router detects an uplink conflict and there is no matching expert confirmation.',
       primaryStillSkipped: 'Removing the last additional LAN or backup WAN does not bring back the single-LAN exception or resume interception on {name} by itself. If you verified this is your LAN, expert confirmation can restore interception.',
+      primaryStillSkippedNotConfirmable: 'Removing the last additional interface will not restore the single-LAN exception. The router is currently skipping {name} and does not offer expert confirmation. Check why it was skipped in Network settings: interception may resume if removing the interface resolves the cause.',
       primaryMayStaySkipped: 'Removing the last additional LAN or backup WAN does not bring back the single-LAN exception. If an uplink conflict is blocking interception on {name}, removal alone will not resume it. Confirm only if you verified this is your LAN.',
       reviewNetwork: 'Network settings → Expert interface settings',
       networkSettings: 'Network settings',

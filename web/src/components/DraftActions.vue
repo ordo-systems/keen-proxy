@@ -15,10 +15,14 @@ const tokenError = ref('')
 const signingIn = ref(false)
 const fakeIPReview = computed(() => fakeIPDraftReview(store.applied.value, store.state.config))
 const legacyIngress = store.legacyIngressWarning
-const ingressWarningKey = computed(() => legacyIngress.value?.transition === 'remove'
-  ? legacyIngress.value.risk === 'reported' ? 'primaryStillSkipped' : 'primaryMayStaySkipped'
-  : legacyIngress.value?.risk === 'notConfirmable' ? 'primarySkipNotConfirmable'
-    : legacyIngress.value?.risk === 'reported' ? 'primarySkip' : 'primaryMaySkip')
+const ingressWarningKey = computed(() => {
+  const warning = legacyIngress.value
+  if (warning?.risk === 'notConfirmable') {
+    return warning.transition === 'remove' ? 'primaryStillSkippedNotConfirmable' : 'primarySkipNotConfirmable'
+  }
+  if (warning?.transition === 'remove') return warning.risk === 'reported' ? 'primaryStillSkipped' : 'primaryMayStaySkipped'
+  return warning?.risk === 'reported' ? 'primarySkip' : 'primaryMaySkip'
+})
 const fakeIPPreviewLimit = 3
 const udpError = store.dnsUDPError
 const warnUDPOptIn = computed(() => !props.dnsWarningVisible && !!store.state.config?.dns.udp_fallback &&

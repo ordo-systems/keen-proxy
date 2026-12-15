@@ -82,20 +82,21 @@ export function legacyPrimaryRisk(applied: LAN | undefined, draft: LAN, device?:
       !lanConfirmationCandidate(draft, primaryIngress(draft), device)) return 'notConfirmable'
 }
 
-// Removing the last additional role cannot switch off strict ingress or
-// resume a skipped primary that still needs explicit confirmation.
-export function strictPrimaryRemovalRisk(applied: LAN, draft: LAN, device?: RouterInterface): 'reported' | 'unknown' | undefined {
+// Removing the last additional role cannot switch off strict ingress.
+export function strictPrimaryRemovalRisk(applied: LAN, draft: LAN, device?: RouterInterface): 'reported' | 'notConfirmable' | 'unknown' | undefined {
   if (!applied.strict_ingress || !hasAdditionalInterfaceRoles(applied) || hasAdditionalInterfaceRoles(draft) ||
       primaryIngress(draft) !== primaryIngress(applied)) return
   return primaryConfirmationRisk(draft, 'skipped', device)
 }
 
-function primaryConfirmationRisk(draft: LAN, state: 'active' | 'skipped', device?: RouterInterface): 'reported' | 'unknown' | undefined {
+function primaryConfirmationRisk(draft: LAN, state: 'active' | 'skipped', device?: RouterInterface): 'reported' | 'notConfirmable' | 'unknown' | undefined {
   const name = primaryIngress(draft)
   const candidate = lanConfirmationCandidate(draft, name, device)
   if (candidate && candidate === storedLANConfirmation(draft, name)) return
   if (device?.name !== name || device.lan_confirmation_unavailable || !device.ingress || device.ingress === 'unknown') return 'unknown'
-  if (candidate && device.ingress === state) return 'reported'
+  if (device.ingress !== state) return
+  if (candidate) return 'reported'
+  if (state === 'skipped') return 'notConfirmable'
 }
 
 export function hasAdditionalInterfaceRoles(lan: LAN): boolean {

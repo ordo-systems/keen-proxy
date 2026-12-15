@@ -50,7 +50,7 @@ func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config) (
 	if topology.ScopeUnavailable != "" {
 		return netfilter.Topology{}, fmt.Errorf("%w: %s", compile.ErrOpenWrtScopeTopology, topology.ScopeUnavailable)
 	}
-	if topology.PrimaryIfIndex == 0 && len(cfg.FakeIPNames()) != 0 {
+	if topology.PrimaryIfIndex == 0 && len(cfg.FakeIPNames()) != 0 && len(topology.Ingress.Interfaces) != 0 {
 		return netfilter.Topology{}, fmt.Errorf("%w: FakeIP primary LAN interface %q is missing", errProtectionPreflight, cfg.LAN.Interface)
 	}
 	return topology, nil
@@ -124,9 +124,11 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 
 func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter.Topology, probeTCP scopeTCPProbe, startDNS func() error) (netfilter.Topology, bool) {
 	d.normalizeTopology(&topology, d.cfg.LAN)
-	fakeIPRebind := d.plan.FakeIP && (d.dns == nil || d.dnsBoundIfIndex != topology.PrimaryIfIndex)
-	if fakeIPRebind {
-		if topology.PrimaryIfIndex == 0 && !d.recoveringFakeIPDNS() {
+	d.logIngress(topology.Ingress)
+	fakeIPInactive := d.plan.FakeIP && len(topology.Ingress.Interfaces) == 0
+	fakeIPRebind := d.plan.FakeIP && !fakeIPInactive && (d.dns == nil || d.dnsBoundIfIndex != topology.PrimaryIfIndex)
+	if fakeIPRebind || (fakeIPInactive && d.dns != nil) {
+		if fakeIPRebind && topology.PrimaryIfIndex == 0 && !d.recoveringFakeIPDNS() {
 			d.log.Warn("primary LAN interface missing; FakeIP DNS fenced", "interface", d.cfg.LAN.Interface)
 		}
 		d.fenceFakeIPRecoveryLocked()
@@ -137,6 +139,9 @@ func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter
 	// Firmware can remove the fence again, including after both sockets are
 	// rebound but before the full interception plan passes verification.
 	if d.recoveringFakeIPDNS() && !d.keepFakeIPPoolGuard(ctx) {
+		if fakeIPInactive {
+			d.discardUnsafePlanLocked(ctx)
+		}
 		return netfilter.Topology{}, false
 	}
 	if fakeIPRebind {
@@ -155,13 +160,11 @@ func (d *Daemon) reconcileTopologyLocked(ctx context.Context, topology netfilter
 		d.discardUnsafePlanLocked(ctx)
 		return netfilter.Topology{}, false
 	}
-	d.logIngress(topology.Ingress)
 	if topology.ScopeUnavailable != "" && topology.ScopeUnavailable != d.topology.ScopeUnavailable {
 		d.log.Warn("OpenWrt scoped DNS unavailable", "reason", topology.ScopeUnavailable)
 	}
-	// Legacy single-ingress does not depend on the runtime interface snapshot.
 	multiLAN := len(d.cfg.LAN.AdditionalInterfaces) != 0
-	ingressChanged := (multiLAN || d.cfg.OpenWrtScope != nil || isNativeNFT(d.plan)) && !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
+	ingressChanged := !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
 	guardChanged := (scope.guard != compile.ScopeGuardNone) != d.plan.ScopeGuardOnly ||
 		(scope.guard == compile.ScopeGuardDropTCP && d.scopeBoundIfIndex != 0)
 	topologyChanged := protectedChanged || ingressChanged || guardChanged || scope.dnsReopened
@@ -308,7 +311,9 @@ func (d *Daemon) prepareScopeRefreshLocked(ctx context.Context, topology netfilt
 		return scopeRefresh{}, nil
 	}
 	guard := compile.ScopeGuardNone
-	if topology.ScopeIfIndex == 0 {
+	if topology.ProtectedInterfaces[scope.Ingress] != "" {
+		guard = compile.ScopeGuardDropTCP
+	} else if topology.ScopeIfIndex == 0 {
 		guard = d.guardKeepingBoundTCP()
 	}
 	if protectedChanged || (d.plan.ScopeGuardOnly && d.scopeBoundIfIndex == 0) {

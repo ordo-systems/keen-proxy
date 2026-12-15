@@ -224,6 +224,28 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 				t.Fatalf("watchdog did not apply the next runtime install: %d restores", runner.applyCalls)
 			}
 			assertDNS("after verified update", dns.RcodeSuccess, false)
+
+			if update == "topology" {
+				runner.onRestore = func(context.Context) {
+					if d.dns != nil || d.clientFakeIP(peers[0]).Address != nil {
+						t.Error("FakeIP could still answer while removing the now-ineligible ingress")
+					}
+				}
+				topology.PrimaryIfIndex = 0
+				topology.Ingress = netfilter.IngressSelection{
+					Interfaces: []string{},
+					Skipped:    []netfilter.IngressSkip{{Interface: "lan0", Reason: "provider default route"}},
+				}
+				d.checkFirewallEvent(t.Context(), "netfilter_hook")
+				applied, ok := d.AppliedIngress()
+				if !ok || len(applied.Interfaces) != 0 || applied.Reason("lan0") == "" ||
+					d.Status(t.Context()).DNS != "" || d.clientFakeIP(peers[0]).Address != nil {
+					t.Fatalf("ineligible LAN still had FakeIP interception or DNS: ingress=%+v known=%t", applied, ok)
+				}
+				if !strings.Contains(runner.restoreInput, "-d 198.18.0.0/15 -j REJECT") || strings.Contains(runner.restoreInput, "-i lan0 ") {
+					t.Fatalf("ineligible LAN lost the pool fence or retained interception:\n%s", runner.restoreInput)
+				}
+			}
 		})
 	}
 }
@@ -269,6 +291,7 @@ func TestFakeIPBoundDNSStaysFencedAcrossFailedInstallAndRetry(t *testing.T) {
 	d.plan.FakeIP = true
 	d.plan.DNSPort = 53
 	d.dnsBoundIfIndex, d.topology.PrimaryIfIndex = 43, 43
+	d.topology.Ingress.Interfaces = d.plan.Interfaces
 	d.dns = dnsfront.New(dnsfront.Config{Listen: "127.0.0.1:0", Admission: &d.dnsAdmission})
 	if err := d.dns.Start(); err != nil {
 		t.Fatal(err)

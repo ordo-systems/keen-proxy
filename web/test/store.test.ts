@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { register } from 'node:module'
 import { beforeEach, test } from 'node:test'
 import 'naive-ui'
+import { effectScope } from 'vue'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
 import { importConnections, suggestedConnectionName } from '../src/connectionDraft.ts'
@@ -10,7 +11,9 @@ import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts
 import { moveGroup, udpPortsFromText } from '../src/groups.ts'
 import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
 import { addBackup, moveBackup, selectMember, setMode } from '../src/subscriptionOrder.ts'
-import type { Client, Config, Device, Session, Status } from '../src/types.ts'
+import { interfaceRoleRequest, setInterfaceRole } from '../src/interfaceRoles.ts'
+import { useOpenWrtScopeDiscovery } from '../src/useOpenWrtScopeDiscovery.ts'
+import type { Client, Config, Device, RouterInterface, Session, Status } from '../src/types.ts'
 
 register('./local-ts-resolver.mjs', import.meta.url)
 // The store's startup imports need both the resolver and the document in place.
@@ -1109,6 +1112,59 @@ test('a WAN change refreshes devices and keeps edits made after send', async (t)
   assert.deepEqual(store.state.devices, listed)
   assert.equal(store.state.config!.lan.wan, 'eth2')
   assert.equal(store.applied.value?.lan.wan, 'eth1')
+})
+
+test('additional WANs go through shared Apply, are reviewable, and refresh devices', async (t) => {
+  const saved = t.mock.method(api, 'saveConfig', async (draft: Config) => draft)
+  t.mock.method(api, 'status', async () => status('2026-11-29T10:00:00Z'))
+  const devices = t.mock.method(api, 'devices', async () => [])
+  store.state.config!.lan.additional_wans = ['backup0', 'secondary0']
+  assert.ok(store.review.value.some(section => section.section === 'lan'))
+  assert.equal(store.applied.value?.lan.additional_wans, undefined)
+  assert.equal(saved.mock.callCount(), 0)
+  await store.apply()
+  assert.equal(saved.mock.callCount(), 1)
+  assert.deepEqual(store.applied.value?.lan, { interface: 'br0', wan: 'eth0', additional_wans: ['backup0', 'secondary0'] })
+  assert.equal(devices.mock.callCount(), 1)
+  assert.equal(store.dirty.value, false)
+})
+
+test('a numbered secondary LAN can be requested while an ambiguous primary remains skipped', async (t) => {
+  const reason = 'ambiguous default route in table 4096'
+  const br0: RouterInterface = { name: 'br0', up: true, ingress: 'skipped', ingress_reason: reason }
+  const br2: RouterInterface = { name: 'br2', up: true, ingress: 'unselected', ipv4_subnets: ['192.0.2.0/24'] }
+  const before = [br0, br2]
+  const after: RouterInterface[] = [br0, { ...br2, ingress: 'active' }]
+  const readAfterApply = Promise.withResolvers<RouterInterface[]>()
+  const interfaces = t.mock.fn(() => readAfterApply.promise)
+  interfaces.mock.mockImplementationOnce(async () => before)
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const discovery = scope.run(() => useOpenWrtScopeDiscovery(() => true, {
+    interfaces,
+    features: async () => ({ dns: { route: '', checked: '', fallbacks: 0, blocked: 0 }, filters: [] }),
+  }, () => store.applied.value))!
+  const write = t.mock.method(api, 'saveConfig', async (draft: Config) => draft)
+  t.mock.method(api, 'status', async () => status('2026-11-29T10:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  await Promise.resolve()
+  assert.deepEqual(discovery.interfaces.value, before)
+
+  const draft = store.state.config!.lan
+  assert.equal(interfaceRoleRequest(draft, 'br2'), 'auto')
+  assert.equal(setInterfaceRole(draft, 'br2', 'lan', br2), true)
+  assert.equal(interfaceRoleRequest(draft, 'br2'), 'lan')
+  assert.equal(write.mock.callCount(), 0)
+  assert.equal(store.applied.value?.lan.additional_interfaces, undefined)
+  assert.deepEqual(discovery.interfaces.value, before)
+
+  await store.apply()
+  assert.equal(write.mock.callCount(), 1)
+  assert.deepEqual(write.mock.calls[0]?.arguments[0].lan, { interface: 'br0', wan: 'eth0', additional_interfaces: ['br2'] })
+  assert.equal(discovery.interfaces.value, undefined)
+  readAfterApply.resolve(after)
+  await readAfterApply.promise
+  assert.deepEqual(discovery.interfaces.value, after)
 })
 
 test('Apply compares ingress with the saved baseline, not later draft edits', async (t) => {

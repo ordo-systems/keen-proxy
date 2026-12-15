@@ -37,7 +37,7 @@ type nativeLifecycleRunner struct {
 	lastNFTBatch            string
 	waitForCheck            bool
 	waitForApply            bool
-	onCommit                func()
+	onCommit                func(string)
 }
 
 func (r *nativeLifecycleRunner) Capture(ctx context.Context, name string, args ...string) ([]byte, error) {
@@ -137,7 +137,7 @@ func (r *nativeLifecycleRunner) Run(ctx context.Context, input, name string, arg
 		return ctx.Err()
 	}
 	if r.onCommit != nil {
-		r.onCommit()
+		r.onCommit(input)
 	}
 	if r.commitErr == nil {
 		r.installed = strings.Contains(input, "create table ip keenproxy ")
@@ -252,6 +252,103 @@ func TestNativeSingleIngressRecoversAfterInterfaceAppears(t *testing.T) {
 	}
 }
 
+func TestNativeFailedRollbackDetachesNewlyIneligibleIngress(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		provider    bool
+		detachFails bool
+	}{
+		{name: "unchanged eligibility preserves atomic fallback"},
+		{name: "provider failover detaches stale ingress", provider: true},
+		{name: "failed detach is retried before restoration", provider: true, detachFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			holdMemoryLimit(t)
+			ctx := t.Context()
+			cfg := quietConfig(t)
+			cfg.Firewall.Backend = model.FirewallBackendNFTables
+			cfg.LAN.Interface = "br-lan"
+			port := freeTCPPort(t)
+			cfg.DNS.Listen = "127.0.0.1:" + strconv.Itoa(int(port))
+			runner := &nativeLifecycleRunner{dnsPort: port}
+			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+			d.opt.Firewall.IPTables = filepath.Join(t.TempDir(), "no-iptables")
+			t.Cleanup(d.shutdown)
+			selection := netfilter.IngressSelection{Interfaces: []string{"br-lan"}}
+			if tc.detachFails {
+				selection.Interfaces = []string{}
+			}
+			d.readTopology = func(read *model.Config) (netfilter.Topology, error) {
+				if read.LAN.Interface == "br-draft" {
+					return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{}}}, nil
+				}
+				return netfilter.Topology{Ingress: selection}, nil
+			}
+			if err := d.Apply(ctx, cfg); err != nil {
+				t.Fatal(err)
+			}
+
+			commitFailure := errors.New("native atomic commit failed")
+			runner.commitErr = commitFailure
+			selection.Interfaces = []string{"br-lan"}
+			runner.onCommit = func(input string) {
+				switch runner.nftCommits {
+				case 2:
+					if tc.detachFails {
+						// The draft can commit before the command reports failure.
+						runner.installed, runner.lastNFTBatch = true, input
+					}
+					if tc.provider {
+						selection = netfilter.IngressSelection{Interfaces: []string{},
+							Skipped: []netfilter.IngressSkip{{Interface: "br-lan", Reason: "provider default route"}}}
+					}
+				case 4: // First detach after both the candidate and rollback failed.
+					if !tc.detachFails {
+						runner.commitErr = nil
+					}
+				}
+			}
+			draft := d.Config()
+			draft.DNS.FirefoxCanary = !draft.DNS.FirefoxCanary
+			if tc.provider && !tc.detachFails {
+				// This failed draft would not have intercepted on the old
+				// LAN; the stale table can only come from the prior plan.
+				draft.LAN.Interface = "br-draft"
+			}
+			var rollback *ApplyRollbackError
+			if err := d.Apply(ctx, draft); !errors.Is(err, commitFailure) || !errors.As(err, &rollback) {
+				t.Fatalf("Apply returned %v, want the failed rollback and original commit error", err)
+			}
+			if rollback.detachFailed != tc.detachFails || runner.installed != (!tc.provider || tc.detachFails) {
+				t.Fatalf("rollback: unsafe old table installed=%t, detach failed=%t", runner.installed, rollback.detachFailed)
+			}
+			if d.Config().DNS.FirefoxCanary != cfg.DNS.FirefoxCanary {
+				t.Fatal("draft config became active")
+			}
+			if !tc.provider {
+				if runner.nftCommits != 3 {
+					t.Fatal("safe same-backend rollback removed the previous table")
+				}
+				runner.commitErr = nil
+				return
+			}
+			if tc.detachFails {
+				d.checkFirewallEvent(ctx, "fw4_event")
+				if !runner.installed || runner.nftCommits != 5 {
+					t.Fatalf("retry bypassed the failed detach: installed=%t attempts=%d", runner.installed, runner.nftCommits)
+				}
+			}
+			runner.commitErr = nil
+			d.watch(ctx)
+			applied, ok := d.AppliedIngress()
+			if !runner.installed || !ok || len(applied.Interfaces) != 0 ||
+				strings.Contains(runner.lastNFTBatch, "th dport 53 redirect to :") {
+				t.Fatalf("watchdog restored a stale ingress: installed=%t ingress=%+v known=%t", runner.installed, applied, ok)
+			}
+		})
+	}
+}
+
 func TestLegacyOpenWrtStartupDoesNotRequireNFTJSON(t *testing.T) {
 	holdMemoryLimit(t)
 	ctx := t.Context()
@@ -306,7 +403,7 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 				runner.legacyJumps = true
 			case "commit":
 				runner.commitErr = failure
-				runner.onCommit = func() {
+				runner.onCommit = func(string) {
 					if !runner.missing {
 						t.Error("attempted native install while the legacy jump was still attached")
 					}

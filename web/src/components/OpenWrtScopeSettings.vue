@@ -70,7 +70,9 @@ function validationStatus(field: OpenWrtScopeField) {
 const ingressOptions = computed<SelectOption[]>(() =>
   scopeIngressOptions(props.config, props.interfaces).map(({ value, label, state }) => ({
     value,
-    label: state ? `${label} · ${t(state === 'down' ? 'openwrtScope.ingressDown' : 'openwrtScope.ingressMissing')}` : label,
+    disabled: state === 'blocked',
+    label: state ? `${label} · ${t(state === 'down' ? 'openwrtScope.ingressDown' :
+      state === 'blocked' ? 'openwrtScope.ingressBlocked' : 'openwrtScope.ingressMissing')}` : label,
   })),
 )
 

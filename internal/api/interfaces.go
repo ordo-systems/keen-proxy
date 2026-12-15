@@ -5,7 +5,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -18,30 +20,37 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/wanroles"
 )
 
 // routerInterface identifies a kernel device. Label is optional display metadata;
 // Up is the administrative link flag, not a reachability result.
 type routerInterface struct {
-	Name        string   `json:"name"`
-	Label       string   `json:"label,omitempty"`
-	Up          bool     `json:"up"`
-	Kind        string   `json:"kind,omitempty"`         // positively identified link type
-	Role        string   `json:"role,omitempty"`         // lan, wan, vpn-candidate or vpn-server
-	IPv4Subnets []string `json:"ipv4_subnets,omitempty"` // canonical directly assigned prefixes
-	DNSVPN      bool     `json:"dns_vpn,omitempty"`
+	Name             string   `json:"name"`
+	Label            string   `json:"label,omitempty"`
+	Up               bool     `json:"up"`
+	Kind             string   `json:"kind,omitempty"`         // positively identified link type
+	Role             string   `json:"role,omitempty"`         // wan is an exclusion hint, not proof of provider use
+	IPv4Subnets      []string `json:"ipv4_subnets,omitempty"` // canonical directly assigned prefixes
+	DNSVPN           bool     `json:"dns_vpn,omitempty"`
+	Missing          bool     `json:"missing,omitempty"` // saved name absent from the kernel inventory
+	Ingress          string   `json:"ingress"`           // active, skipped, unselected or unknown
+	IngressReason    string   `json:"ingress_reason"`
+	DiscoveryWarning string   `json:"discovery_warning,omitempty"` // current evidence, not installed state
 }
 
 func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if _, demo := s.D.(*Demo); demo {
-		writeJSON(w, http.StatusOK, []routerInterface{
+	if demo, ok := s.D.(*Demo); ok {
+		rows := []routerInterface{
 			{Name: "br0", Label: "LAN", Up: true, Kind: "bridge", Role: "lan", IPv4Subnets: []string{"192.168.7.0/24"}},
 			{Name: "br-guest", Label: "Guest", Up: true, Kind: "bridge", Role: "lan", IPv4Subnets: []string{"192.168.50.0/24"}},
 			{Name: "eth3", Label: "Internet", Up: true, Kind: "ether", Role: "wan", IPv4Subnets: []string{"198.51.100.0/24"}},
 			{Name: "nwg0", Label: "Home WireGuard", Up: true, Kind: "wireguard", Role: "vpn-server", IPv4Subnets: []string{"10.20.0.0/24"}},
-			{Name: "wg0", Kind: "wireguard", Role: "vpn-candidate", DNSVPN: true},
-		})
+			{Name: "wg0", Kind: "wireguard", Role: "vpn-candidate"},
+		}
+		writeJSON(w, http.StatusOK, describeInterfaces(rows, nil, interfaceTopology{}, demo.Config().LAN, wanroles.View{}, netfilter.IngressSelection{}, false, demoDNSVPN))
 		return
 	}
 	links, err := net.Interfaces()
@@ -49,19 +58,91 @@ func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "router interfaces unavailable")
 		return
 	}
+	topology := readInterfaceTopology()
+	ndm, roles := readNDMInterfaces(r.Context(), links)
 	var lan model.LAN
 	if cfg := s.D.Config(); cfg != nil {
 		lan = cfg.LAN
 	}
-	topology := readInterfaceTopology()
-	rows := interfaceInventory(links, topology, readNDMInterfaces(r.Context()), lan, (*net.Interface).Addrs)
-	for i := range rows {
-		if row := &rows[i]; row.Kind == "wireguard" && row.Name != lan.Interface && row.Name != lan.WAN &&
-			!slices.Contains(lan.AdditionalInterfaces, row.Name) {
-			row.DNSVPN = daemon.DNSRouterVPN(row.Name)
+	var applied netfilter.IngressSelection
+	var known bool
+	if source, ok := s.D.(interface {
+		AppliedIngress() (netfilter.IngressSelection, bool)
+	}); ok {
+		applied, known = source.AppliedIngress()
+	}
+	rows := interfaceInventory(links, topology, ndm, lan, (*net.Interface).Addrs)
+	writeJSON(w, http.StatusOK, describeInterfaces(rows, links, topology, lan, roles, applied, known, daemon.DNSRouterVPN))
+}
+
+// describeInterfaces keeps discovery hints separate from the daemon's installed state.
+func describeInterfaces(rows []routerInterface, links []net.Interface, topology interfaceTopology, lan model.LAN, roles wanroles.View, applied netfilter.IngressSelection, known bool, dnsVPN func(string) bool) []routerInterface {
+	ingress := lan.IngressInterfaces()
+	warnings, aliases := interfaceUplinkWarnings(links, topology, lan, roles.Protected)
+	names := make(map[string]bool, len(links)+len(rows))
+	for _, link := range links {
+		// In particular, omitted loopback devices are present, not missing.
+		names[link.Name] = true
+	}
+	for _, row := range rows {
+		names[row.Name] = true
+	}
+	wans := lan.WANInterfaces()
+	wans = slices.DeleteFunc(wans, func(name string) bool { return aliases[name] })
+	for _, name := range slices.Concat(ingress, wans) {
+		if name != "" && !names[name] {
+			rows = append(rows, routerInterface{Name: name, Missing: true})
+			names[name] = true
 		}
 	}
-	writeJSON(w, http.StatusOK, rows)
+	for i := range rows {
+		row := &rows[i]
+		selected := slices.Contains(ingress, row.Name)
+		var warning string
+		if !row.Missing {
+			warning = warnings[row.Name]
+			// A protected firmware identity without a label may be ambiguous.
+			// Do not replace that decision with legacy address-based metadata.
+			if label := roles.Labels[row.Name]; label != "" || roles.Protected[row.Name] != "" {
+				row.Label = label
+			}
+		}
+		switch {
+		case lan.IsWAN(row.Name):
+			row.Role, warning = "wan", "configured WAN interface"
+		case warning != "":
+			row.Role = "wan"
+		case row.Role == "wan":
+			warning = "interface discovery reports uplink evidence"
+		}
+		if !row.Missing && row.Kind == "wireguard" && row.Role != "wan" && !selected {
+			row.DNSVPN = dnsVPN(row.Name)
+		}
+		row.Ingress, row.IngressReason = interfaceIngress(*row, selected, applied, known)
+		row.DiscoveryWarning = warning
+	}
+	return rows
+}
+
+func interfaceIngress(row routerInterface, selected bool, applied netfilter.IngressSelection, known bool) (string, string) {
+	if !selected {
+		if row.Missing {
+			return "unselected", "Interface is missing and is not configured for interception."
+		}
+		return "unselected", "Not configured for interception."
+	}
+	if known {
+		if reason := applied.Reason(row.Name); reason != "" {
+			return "skipped", reason
+		}
+		if !row.Missing && slices.Contains(applied.Interfaces, row.Name) {
+			return "active", "Interception is installed on this interface."
+		}
+	}
+	if row.Missing {
+		return "unknown", "Interface is missing; installed ingress state is unknown."
+	}
+	return "unknown", "Installed ingress state is unknown."
 }
 
 // validateDNSRouterVPN substitutes topology only for the offline demo.
@@ -74,11 +155,11 @@ func (s *Server) validateDNSRouterVPN(cfg *model.Config) error {
 
 // readNDMInterfaces never runs a shell or consults PATH. Other firmware and
 // unavailable NDM both leave the kernel inventory usable.
-func readNDMInterfaces(ctx context.Context) map[netip.Addr]ndmInterface {
+func readNDMInterfaces(ctx context.Context, links []net.Interface) (map[netip.Addr]ndmInterface, wanroles.View) {
 	if info, err := os.Stat("/var/run/ndm.core.socket"); err != nil || info.Mode()&os.ModeSocket == 0 {
-		return nil
+		return nil, wanroles.View{}
 	}
-	return ndmInterfacesFromCLI(ctx, exec.CommandContext)
+	return ndmInterfacesFromCLI(ctx, links, exec.CommandContext)
 }
 
 const (
@@ -86,17 +167,18 @@ const (
 	ndmShowWireGuardServer = "show wireguard-server"
 )
 
-func ndmInterfacesFromCLI(ctx context.Context, commandContext func(context.Context, string, ...string) *exec.Cmd) map[netip.Addr]ndmInterface {
+func ndmInterfacesFromCLI(ctx context.Context, links []net.Interface, commandContext func(context.Context, string, ...string) *exec.Cmd) (map[netip.Addr]ndmInterface, wanroles.View) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	ndm := ndmInterfaces(readNDM(ctx, ndmShowInterfaces, commandContext))
+	raw := readNDM(ctx, ndmShowInterfaces, commandContext)
+	ndm := ndmInterfaces(raw)
 	for _, entry := range ndm {
 		if entry.record > 0 && entry.wireguard {
 			markNDMWireGuardServer(ndm, readNDM(ctx, ndmShowWireGuardServer, commandContext))
 			break
 		}
 	}
-	return ndm
+	return ndm, wanroles.FromInventory(ctx, links, raw)
 }
 
 func readNDM(ctx context.Context, command string, commandContext func(context.Context, string, ...string) *exec.Cmd) []byte {
@@ -133,6 +215,7 @@ func readNDM(ctx context.Context, command string, commandContext func(context.Co
 type ndmInterface struct {
 	record        int
 	id            string
+	systemName    string
 	label         string
 	wireguard     bool
 	defaultGW     bool
@@ -255,6 +338,12 @@ func parseNDMInterfaces(raw []byte, single bool) map[netip.Addr]ndmInterface {
 			if address.Is4() && !address.IsUnspecified() && !address.IsLoopback() && !slices.Contains(addresses, address) {
 				addresses = append(addresses, address)
 			}
+		case "system-name":
+			if info.systemName == "" {
+				info.systemName = value
+			} else if info.systemName != value {
+				info.systemName = " " // Conflicting names must not match a kernel link.
+			}
 		case "description":
 			info.label = ""
 			if len(value) <= 253 && strings.IndexFunc(value, unicode.IsControl) < 0 {
@@ -310,9 +399,10 @@ func markNDMWireGuardServer(ndm map[netip.Addr]ndmInterface, raw []byte) {
 }
 
 type kernelInterface struct {
-	name   string
-	kind   string
-	master int
+	name    string
+	kind    string
+	master  int
+	aliases []string
 }
 
 type interfaceTopology struct {
@@ -348,13 +438,8 @@ func interfaceInventory(links []net.Interface, topology interfaceTopology, ndm m
 		matches = make(map[string]ndmMatch)
 	}
 	tunnelBridges := tunnelOnlyBridges(topology.links)
-	uplinkMasters := uplinkBridgeMasters(links, topology)
-	var wanMaster int
 	for i := range links {
 		link := &links[i]
-		if info := topology.links[link.Index]; link.Name == lan.WAN && info.name == link.Name {
-			wanMaster = info.master
-		}
 		loopback := link.Flags&net.FlagLoopback != 0
 		if loopback && !needNDM {
 			continue
@@ -384,7 +469,9 @@ func interfaceInventory(links []net.Interface, topology interfaceTopology, ndm m
 		for _, ip := range ips {
 			addr := ip.prefix.Addr()
 			if info := ndm[addr]; info.record != 0 {
-				blockLAN = blockLAN || info.wireguard || info.defaultGW
+				if info.systemName == "" || info.systemName == link.Name {
+					blockLAN = blockLAN || info.wireguard || info.defaultGW
+				}
 				if owner, found := owners[addr]; found && owner != link.Name {
 					owners[addr] = ""
 				} else {
@@ -422,7 +509,7 @@ func interfaceInventory(links []net.Interface, topology interfaceTopology, ndm m
 		var serverRecord int
 		for addr, name := range owners {
 			info := ndm[addr]
-			if name == "" || info.record <= 0 {
+			if name == "" || info.record <= 0 || info.systemName != "" && info.systemName != name {
 				continue
 			}
 			match := matches[name]
@@ -437,7 +524,7 @@ func interfaceInventory(links []net.Interface, topology interfaceTopology, ndm m
 				}
 				info.vpnServer = false
 			}
-			if info.label != "" {
+			if info.label != "" && info.systemName == "" {
 				switch {
 				case match.label == "" && !match.labelConflict:
 					match.label = info.label
@@ -475,26 +562,20 @@ func interfaceInventory(links []net.Interface, topology interfaceTopology, ndm m
 		}
 		match := matches[raw.Name]
 		row.Label = match.label
-		uplink := uplinkMasters[raw.Index] || raw.Index > 0 && raw.Index == wanMaster
-		blockLAN := match.blockLAN || tunnelBridges[raw.Index] || uplink
-		classifyInterface(row, link, match.info, lan, topology.routesKnown, topology.defaults[raw.Index], blockLAN, uplink)
+		blockLAN := match.blockLAN || tunnelBridges[raw.Index]
+		classifyInterface(row, link, match.info, lan, topology.routesKnown, link.name != "" && topology.defaults[raw.Index], blockLAN)
 	}
 	slices.SortFunc(result, func(a, b routerInterface) int { return strings.Compare(a.Name, b.Name) })
 	return result
 }
 
-func classifyInterface(row *routerInterface, link kernelInterface, ndm ndmInterface, lan model.LAN, routesKnown, defaultRoute, blockLAN, uplink bool) {
+func classifyInterface(row *routerInterface, link kernelInterface, ndm ndmInterface, lan model.LAN, routesKnown, defaultRoute, blockLAN bool) {
 	row.Kind = link.kind
 	if row.Kind == "" && ndm.wireguard {
 		row.Kind = "wireguard"
 	}
 	switch {
-	case row.Name == lan.WAN:
-		row.Role = "wan"
-	case uplink:
-		// A configured WAN port or a default-route port marks its bridge master
-		// as an uplink. Expose that evidence so the picker cannot offer it as a
-		// new LAN, while saved ingress stays removable.
+	case lan.IsWAN(row.Name):
 		row.Role = "wan"
 	case ndm.vpnServer:
 		if row.Kind == "wireguard" && link.master == 0 {
@@ -525,26 +606,60 @@ func isVPNTunnelKind(kind string) bool {
 	return kind == "wireguard" || kind == "tun" || kind == "tap" || kind == "tuntap"
 }
 
-// A bridge with a default-route member faces an uplink. protectedLinks applies
-// the same rule, so automatic LAN discovery must not offer that bridge. The
-// member name must match the kernel snapshot; a stale index is not evidence.
-func uplinkBridgeMasters(links []net.Interface, topology interfaceTopology) map[int]bool {
+// interfaceUplinkWarnings projects WAN, firmware and default-route hints onto
+// connected master/port families. It does not establish who uses the routes.
+func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, lan model.LAN, detected map[string]string) (map[string]string, map[string]bool) {
 	names := make(map[int]string, len(links))
-	for i := range links {
-		names[links[i].Index] = links[i].Name
-	}
-	var masters map[int]bool
-	for index, isDefault := range topology.defaults {
-		member := topology.links[index]
-		if !isDefault || member.master <= 0 || names[index] != member.name {
-			continue
+	warnings := make(map[string]string, len(detected))
+	maps.Copy(warnings, detected)
+	aliases := make(map[string]bool)
+	for _, link := range links {
+		info := topology.links[link.Index]
+		if info.name != link.Name {
+			continue // Do not attribute an old kernel index to a replacement device.
 		}
-		if masters == nil {
-			masters = make(map[int]bool)
+		names[link.Index] = link.Name
+		for _, alias := range info.aliases {
+			if lan.IsWAN(alias) {
+				warnings[link.Name] = fmt.Sprintf("matches configured WAN alternative name %q", alias)
+				aliases[alias] = true
+			}
 		}
-		masters[member.master] = true
+		if lan.IsWAN(link.Name) {
+			warnings[link.Name] = "configured WAN interface"
+		}
 	}
-	return masters
+	neighbors := make(map[string][]string)
+	for _, link := range links {
+		name, master := names[link.Index], names[topology.links[link.Index].master]
+		if name != "" && master != "" {
+			neighbors[name] = append(neighbors[name], master)
+			neighbors[master] = append(neighbors[master], name)
+		}
+	}
+	for _, link := range links {
+		// An independent WireGuard link can legitimately use a default route
+		// for its DNS connection. The inventory already classifies standalone
+		// default routes; here the route warns about a whole master/port family.
+		if name := names[link.Index]; len(neighbors[name]) > 0 && topology.defaults[link.Index] && warnings[name] == "" {
+			warnings[name] = "carries a default route"
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(warnings)) {
+		reason := fmt.Sprintf("shares a master or port with %q: %s", name, warnings[name])
+		queue := []string{name}
+		for len(queue) > 0 {
+			at := queue[0]
+			queue = queue[1:]
+			for _, neighbor := range neighbors[at] {
+				if warnings[neighbor] == "" {
+					warnings[neighbor] = reason
+					queue = append(queue, neighbor)
+				}
+			}
+		}
+	}
+	return warnings, aliases
 }
 
 // A bridge is a tunnel endpoint only when it has at least one port and all its

@@ -1,0 +1,21 @@
+Interface, name = Home:
+             id: Bridge0
+    system-name: br0
+    description: Home segment
+        address: 192.0.2.1
+         global: no
+      defaultgw: no
+Interface, name = Guest:
+             id: Bridge2
+    system-name: br2
+    description: Guest segment
+        address: 198.51.100.1
+         global: no
+      defaultgw: no
+Interface, name = ISP:
+             id: GigabitEthernet0/Vlan2
+    system-name: eth3
+    description: Broadband
+        address: 203.0.113.2
+         global: yes
+      defaultgw: yes

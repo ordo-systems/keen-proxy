@@ -1,0 +1,81 @@
+import assert from 'node:assert/strict'
+import { test } from 'node:test'
+import { interfaceRoleRequest, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface } from '../src/interfaceRoles.ts'
+import type { Config, RouterInterface } from '../src/types.ts'
+
+const guest: RouterInterface = { name: 'br-guest', up: true, role: 'lan', ingress: 'unselected', ipv4_subnets: ['192.0.2.0/24'] }
+const uplink: RouterInterface = { ...guest, name: 'eth9', role: 'wan' }
+
+test('Auto does not select inferred LANs and keeps the mandatory primary', () => {
+  const lan = { interface: 'br0', wan: '' }
+  assert.equal(interfaceRoleRequest(lan, guest.name), 'auto')
+  assert.equal(setInterfaceRole(lan, 'br0', 'wan'), false)
+  assert.equal(setInterfaceRole(lan, 'br0', 'auto'), false)
+  assert.deepEqual(lan, { interface: 'br0', wan: '' })
+})
+
+test('adding or removing WANs never promotes entries into the legacy field', () => {
+  const lan: Config['lan'] = { interface: 'br0', wan: 'old0', additional_wans: ['backup0'] }
+  assert.equal(setInterfaceRole(lan, 'old0', 'auto'), true)
+  assert.equal(setInterfaceRole(lan, 'future0', 'wan'), true)
+  assert.equal(setInterfaceRole(lan, uplink.name, 'wan', uplink), true)
+  assert.deepEqual(lan, { interface: 'br0', wan: '', additional_wans: ['backup0', 'future0', 'eth9'] })
+  assert.equal(setInterfaceRole(lan, 'future0', 'auto'), true)
+  assert.deepEqual(lan.additional_wans, ['backup0', 'eth9'])
+})
+
+test('LAN selection rejects known uplinks and unverified links; stale entries remain removable', () => {
+  const lan: Config['lan'] = { interface: 'br0', wan: '', additional_interfaces: ['missing0'] }
+  for (const device of [
+    undefined, uplink, { ...guest, ingress: 'unknown' } as const, { ...guest, ingress: 'skipped' } as const,
+    { ...guest, ipv4_subnets: [] }, { ...guest, discovery_warning: 'ambiguous default route in table 4096' },
+  ]) {
+    assert.equal(setInterfaceRole(lan, device?.name ?? 'gone', 'lan', device), false)
+  }
+  assert.deepEqual(lan.additional_interfaces, ['missing0'])
+  assert.equal(setInterfaceRole(lan, 'missing0', 'auto'), true)
+  assert.equal(setInterfaceRole(lan, guest.name, 'lan', { ...guest, role: undefined }), true)
+  assert.deepEqual(lan.additional_interfaces, [guest.name])
+  assert.equal(setPrimaryInterface(lan, uplink.name, uplink), false)
+  assert.equal(setPrimaryInterface(lan, guest.name, guest), true)
+  assert.deepEqual(lan, { interface: guest.name, wan: '' })
+})
+
+test('Auto can clear an opaque or loopback legacy scalar without changing other WANs', () => {
+  for (const name of ['lo', 'external link!']) {
+    const lan = { interface: 'br0', wan: name, additional_wans: ['backup0'] }
+    assert.equal(interfaceRoleRequest(lan, name), 'wan')
+    assert.equal(setInterfaceRole(lan, name, 'auto'), true)
+    assert.deepEqual(lan, { interface: 'br0', wan: '', additional_wans: ['backup0'] })
+  }
+})
+
+test('WAN accepts literal Linux alternative names up to 127 bytes without extending LAN names', () => {
+  const name = 'x'.repeat(127)
+  const lan = { interface: 'br0', wan: '' }
+  assert.equal(setInterfaceRole(lan, name, 'lan', undefined, true), false)
+  assert.equal(setPrimaryInterface(lan, name, undefined, true), false)
+  assert.equal(setInterfaceRole(lan, name, 'wan'), true)
+  for (const invalid of [name + 'x', 'abc/alias', 'abc*alias', 'abc alias', 'lo']) {
+    assert.equal(setInterfaceRole(lan, invalid, 'wan'), false)
+  }
+  assert.deepEqual(lan, { interface: 'br0', wan: '', additional_wans: [name] })
+})
+
+test('typing a missing LAN is an explicit request; typed known WAN and unsafe aliases are rejected', () => {
+  const lan: Config['lan'] = { interface: 'br0', wan: 'external' }
+  assert.equal(setInterfaceRole(lan, 'offline0', 'lan', undefined, true), true)
+  assert.deepEqual(lan.additional_interfaces, ['offline0'])
+  assert.equal(setInterfaceRole(lan, uplink.name, 'lan', uplink, true), false)
+  assert.equal(setInterfaceRole(lan, 'external', 'lan', undefined, true), false)
+  assert.equal(setPrimaryInterface(lan, 'external', undefined, true), false)
+  assert.equal(setPrimaryInterface(lan, 'not a name', undefined, true), false)
+  assert.equal(setPrimaryInterface(lan, 'offline1', undefined, true), true)
+  assert.deepEqual(lan, { interface: 'offline1', wan: 'external', additional_interfaces: ['offline0'] })
+})
+
+test('applied and requested roles compare all WANs independently of list order', () => {
+  const lan = { interface: 'br0', wan: 'first', additional_wans: ['second', 'third'] }
+  assert.equal(sameInterfaceRoles(lan, { ...lan, additional_wans: ['third', 'second'] }), true)
+  assert.equal(sameInterfaceRoles(lan, { ...lan, additional_wans: ['third'] }), false)
+})

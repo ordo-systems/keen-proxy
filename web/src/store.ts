@@ -4,6 +4,7 @@ import { ApiError } from './apiError'
 import { dnsUpstreamsIncomplete } from './dnsSettings'
 import { draftReview, matchGroups } from './draftReview'
 import { isLANClientIP, isLANNetworkCIDR } from './lanDiscovery'
+import { sameInterfaceRoles } from './interfaceRoles'
 import { openWrtScopeIssues } from './openwrtScope'
 import { t } from './i18n'
 import type { Client, Config, Device, Group, Status } from './types'
@@ -53,15 +54,6 @@ export function markConfiguredClient(client: Client) {
 
 export function isEditorOnlyClient(client: Client) {
   return editorOnlyClients.has(toRaw(client))
-}
-
-function sameIngress(a: Config['lan'], b: Config['lan']) {
-  // WAN is excluded from eligible ingress, so changing it can change the
-  // active interface set even when the configured LAN names stay the same.
-  if (a.interface !== b.interface || a.wan !== b.wan) return false
-  const left = new Set(a.additional_interfaces ?? [])
-  const right = new Set(b.additional_interfaces ?? [])
-  return left.size === right.size && [...left].every(name => right.has(name))
 }
 
 const invalidDNSUpstreams = computed(() => state.config !== null && dnsUpstreamsIncomplete(
@@ -129,7 +121,7 @@ function sendDraft(request: DraftRequest, oneShotToken?: string): Promise<void> 
     }
     // Rows included in this successful save are configured devices now.
     for (const client of sentClients) markConfiguredClient(client)
-    if (!previousLAN || !sameIngress(previousLAN, cfg.lan)) {
+    if (!previousLAN || !sameInterfaceRoles(previousLAN, cfg.lan)) {
       void store.refreshDevices().catch(() => {}) // A failed refresh is not a failed save.
     }
     void store.refreshStatus().catch(() => {}) // A failed refresh is not a failed save.
@@ -173,6 +165,7 @@ export function normalize(c: Config): Config {
   c.clients ??= []
   c.dns.upstreams ??= []
   if (c.lan.additional_interfaces?.length === 0) delete c.lan.additional_interfaces
+  if (c.lan.additional_wans?.length === 0) delete c.lan.additional_wans
   for (const g of c.groups) g.entries ??= []
   for (const preset of c.local_presets ?? []) preset.entries ??= []
   c.filters ??= { sources:[],exceptions:[] }

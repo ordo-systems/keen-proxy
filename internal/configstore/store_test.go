@@ -222,6 +222,35 @@ func TestPanelTLSPathsSurviveMigration(t *testing.T) {
 	}
 }
 
+func TestWANsSurviveMigrationAndSnapshots(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	putFile(t, path, []byte("lan: {interface: br0, wan: ' eth+ '}\n"))
+	if err := Migrate(path); err != nil {
+		t.Fatal(err)
+	}
+	wantLegacy := model.LAN{Interface: "br0", WAN: " eth+ "}
+	if got := loadCurrent(t, path).LAN; !reflect.DeepEqual(got, wantLegacy) {
+		t.Fatalf("migration changed legacy LAN: %+v", got)
+	}
+
+	cfg := parseFixture(t, []byte(`lan: {interface: br0, wan: "", additional_wans: [ppp0, eth4]}`))
+	saveConfig(t, path, cfg)
+	wantMulti := model.LAN{Interface: "br0"}
+	wantMulti.AdditionalWANs = []string{"ppp0", "eth4"}
+	if got := loadCurrent(t, path).LAN; !reflect.DeepEqual(got, wantMulti) {
+		t.Fatalf("managed settings lost WAN list: %+v", got)
+	}
+	if got := loadPrevious(t, path).LAN; !reflect.DeepEqual(got, wantLegacy) {
+		t.Fatalf("previous changed legacy WAN: %+v", got)
+	}
+
+	cfg.LAN.WAN = "eth3"
+	saveConfig(t, path, cfg)
+	if got := loadPrevious(t, path).LAN; !reflect.DeepEqual(got, wantMulti) {
+		t.Fatalf("previous lost WAN list or populated empty scalar: %+v", got)
+	}
+}
+
 func TestDirectSourcesSurviveMigrationAndSnapshots(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	putFile(t, path, []byte(`

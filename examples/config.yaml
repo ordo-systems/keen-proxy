@@ -1,3 +1,5 @@
+# Optional lan.additional_wans: [eth2, usb0] excludes other providers from
+# interception without selecting an outgoing interface or changing priority.
 lan: {interface: br0, wan: eth3}
 dns: {upstreams: ["https://1.1.1.1/dns-query"]}
 intercept: {mode: tproxy}

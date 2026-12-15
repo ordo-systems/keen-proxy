@@ -7,6 +7,13 @@ const primary = 'https://one.example/dns-query'
 const secondary = 'tls://two.example:853'
 const extra = '192.0.2.53'
 
+test('a verified VPN requested as an additional WAN cannot carry DNS', () => {
+  const inventory: RouterInterface[] = [{ name: 'wg0', up: true, dns_vpn: true }]
+  const lan = { interface: 'br0', wan: '', additional_wans: ['wg0'] }
+  assert.deepEqual([...dnsVPNInterfaces(inventory, lan)], [])
+  const connections: Connection[] = [{ id: 'wg', name: 'WG', type: 'singbox', outbound: { type: 'direct', bind_interface: 'wg0' } }]
+  assert.match(dnsTunnelError(connections, 'wg', 'direct', [], new Set(['wg0']), lan)!, /configured as LAN or WAN/)
+})
 test('an unchanged legacy list does not block an unrelated edit', () => {
   assert.equal(dnsUpstreamsIncomplete([], []), false)
   assert.equal(dnsUpstreamsIncomplete([primary], [primary]), false)

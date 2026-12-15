@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/journal"
@@ -24,6 +25,21 @@ var errNFTReconcileTimeout = errors.New("native firewall reconciliation timed ou
 const firewallDetachTimeout = time.Second
 const firewallStartupDetachTimeout = 10 * time.Second
 const firewallRemoveTimeout = 10 * time.Second
+
+// AppliedIngress snapshots the last reconciled interception, not a draft or
+// a fresh eligibility probe. A verified plan can have no eligible interfaces.
+func (d *Daemon) AppliedIngress() (netfilter.IngressSelection, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.ingressInstalled || !d.planOn || d.planPending || d.planDetachPending ||
+		d.dependenciesPending || d.rollbackPending != nil || d.startupBlocked != nil {
+		return netfilter.IngressSelection{}, false
+	}
+	return netfilter.IngressSelection{
+		Interfaces: slices.Clone(d.plan.Interfaces),
+		Skipped:    slices.Clone(d.topology.Ingress.Skipped),
+	}, true
+}
 
 func (d *Daemon) openWrtScopePreflight(ctx context.Context, cfg *model.Config) error {
 	if cfg.OpenWrtScope == nil {
@@ -63,12 +79,17 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 		}
 	}
 	d.firewallRun.succeeded(true)
+	d.ingressInstalled = true
 	return nil
 }
 
 // A repair must verify the installed plan before publishing it to DNS.
 func (d *Daemon) installFirewallPlan(ctx context.Context) error {
+	d.ingressInstalled = false
 	d.invalidateFakeIP()
+	if d.fakeIPWithoutIngress() {
+		d.fenceFakeIPRecoveryLocked()
+	}
 	if isNativeNFT(d.plan) && ctx.Err() != nil {
 		d.planPending = true
 		return ctx.Err()
@@ -128,6 +149,7 @@ func (d *Daemon) installFirewallPlan(ctx context.Context) error {
 }
 
 func (d *Daemon) detachFirewallLocked(ctx context.Context, budget time.Duration) error {
+	d.ingressInstalled = false
 	d.invalidateFakeIP()
 	d.planDetachPending = true
 	ctx, cancel := context.WithTimeout(ctx, budget)
@@ -192,6 +214,9 @@ func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
 	}
 	started := time.Now()
 	before := d.opt.Firewall.Check(ctx, d.plan)
+	if before != nil {
+		d.ingressInstalled = false
+	}
 	event := &journal.FirewallEvent{Trigger: trigger, Before: journalFirewallCheck(before)}
 	switch {
 	case ctx.Err() != nil:
@@ -208,6 +233,7 @@ func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
 			if isNativeNFT(d.plan) || trigger == "fw4_event" {
 				d.firewallRun.succeeded(false)
 			}
+			d.ingressInstalled = true
 			d.resumeDNSAfterFirewallLocked()
 			return
 		}
@@ -236,6 +262,7 @@ func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
 	if event.Outcome == "restored" {
 		d.restored++
 		d.firewallRun.succeeded(true)
+		d.ingressInstalled = true
 		d.resumeDNSAfterFirewallLocked()
 	} else {
 		d.firewallRun.failed(event.Outcome)
@@ -248,7 +275,7 @@ func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
 }
 
 func (d *Daemon) resumeDNSAfterFirewallLocked() {
-	if d.dnsResumeAfterFirewall {
+	if d.dnsResumeAfterFirewall && !d.fakeIPWithoutIngress() {
 		d.dnsResumeAfterFirewall = false
 		d.dnsAdmission.Resume()
 	}
@@ -428,6 +455,7 @@ func (d *Daemon) reportManagementOnlyLocked(details string) {
 }
 
 func (d *Daemon) removePlanFirewall() error {
+	d.ingressInstalled = false
 	// Cleanup must also run after the serving context is canceled. A full
 	// Remove flushes and deletes owned chains, so it needs more than the short
 	// watchdog detach budget to leave clients fail-open.

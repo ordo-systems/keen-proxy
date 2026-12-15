@@ -6,19 +6,30 @@ export type OpenWrtScopeCapability = 'checking' | 'available' | 'unsupported' | 
 export function useOpenWrtScopeDiscovery(networkVisible: () => boolean, api: {
   interfaces(): Promise<RouterInterface[]>
   features(scope: true): Promise<FeatureStatus>
-}) {
+}, appliedConfig: () => unknown = () => undefined) {
   const interfaces = shallowRef<RouterInterface[]>()
+  const inventoryFailed = ref(false)
   const capability = ref<OpenWrtScopeCapability>('checking')
   const attempt = ref(0)
+  const inventoryAttempt = ref(0)
+
+  watch([networkVisible, appliedConfig, inventoryAttempt], ([visible], _, onCleanup) => {
+    if (!visible) return
+    let current = true
+    onCleanup(() => { current = false })
+    interfaces.value = undefined
+    inventoryFailed.value = false
+    void api.interfaces().then(
+      rows => { if (current) interfaces.value = rows },
+      () => { if (current) inventoryFailed.value = true },
+    )
+  }, { immediate: true, flush: 'sync' })
 
   watch([networkVisible, attempt], ([visible], _, onCleanup) => {
     if (!visible) return
     let current = true
     onCleanup(() => { current = false })
-    interfaces.value = undefined
     capability.value = 'checking'
-    // Suggestions are optional. A failed inventory is not an empty inventory.
-    void api.interfaces().then((rows) => { if (current) interfaces.value = rows }, () => {})
     void api.features(true).then((result) => {
       if (!current) return
       if (!result) capability.value = 'failed'
@@ -29,7 +40,8 @@ export function useOpenWrtScopeDiscovery(networkVisible: () => boolean, api: {
   }, { immediate: true, flush: 'sync' })
 
   return {
-    interfaces, capability,
+    interfaces, capability, inventoryFailed,
+    refreshInventory() { if (networkVisible()) inventoryAttempt.value++ },
     retry() { if (networkVisible() && capability.value === 'failed') attempt.value++ },
   }
 }

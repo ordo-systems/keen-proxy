@@ -1,0 +1,15 @@
+policy, name = Policy0, description = Broadband:
+     mark: fffffd00
+    table: 42
+    route:
+        destination: 192.0.2.0/24
+            gateway: 0.0.0.0
+          interface: Home
+    route:
+        destination: 198.51.100.0/24
+            gateway: 0.0.0.0
+          interface: Guest
+    route:
+        destination: 0.0.0.0/0
+            gateway: 203.0.113.1
+          interface: ISP

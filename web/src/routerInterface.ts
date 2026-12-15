@@ -1,5 +1,6 @@
 import type { Config, Connection, RouterInterface } from './types'
 import { slugify } from './wgconf.ts'
+import { requestedLANs, requestedWANs } from './interfaceRoles.ts'
 
 // Only outbounds that the simple editor can reproduce without losing settings.
 export function boundRouterInterface(connection: Connection): string | undefined {
@@ -25,8 +26,8 @@ export function routerInterfaceName(device: RouterInterface): string {
 }
 
 function canSelectInterface(device: RouterInterface, lan?: Config['lan'], showAll = false) {
-  return showAll || device.role === 'vpn-candidate' && device.name !== lan?.interface && device.name !== lan?.wan &&
-    !lan?.additional_interfaces?.includes(device.name)
+  return !device.missing && (showAll || device.role === 'vpn-candidate' &&
+    !requestedWANs(lan).includes(device.name) && !(lan && requestedLANs(lan).includes(device.name)))
 }
 
 export function routerVPNOptions(inventory: readonly RouterInterface[], retained?: string, lan?: Config['lan'], showAll = false) {

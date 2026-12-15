@@ -134,6 +134,92 @@ func TestIngressChangeRefreshesDNSWithoutParticipatingSources(t *testing.T) {
 	}
 }
 
+func TestSingleIngressEligibilityChangesDNSAndDiscovery(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "br0"
+	cfg.DNS.Listen = "0.0.0.0:0"
+	cfg.Networks = []model.Network{{Name: "LAN", CIDR: "192.168.77.0/24", Mode: model.ModeSplit}}
+	runner := &watchdogRunner{}
+	path := writeSavedConfig(t, cfg)
+	d := newMemoryDaemon(t, path, runner)
+	t.Cleanup(d.shutdown)
+	const arp = `IP address HW type Flags HW address Mask Device
+192.168.77.10 0x1 0x2 02:00:00:00:00:01 * br0
+`
+	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	selection := netfilter.IngressSelection{Interfaces: []string{"br0"}}
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{Ingress: selection}, nil
+	}
+	if _, ok := d.AppliedIngress(); ok {
+		t.Fatal("no ingress has been installed before Apply")
+	}
+	check := func(wantIntercept bool) {
+		t.Helper()
+		if got := strings.Contains(runner.restoreInput, "-A "+netfilter.ChainDNS+" -i br0 -p udp"); got != wantIntercept {
+			t.Errorf("DNS interception = %t, want %t", got, wantIntercept)
+		}
+		if got := strings.Contains(runner.restoreInput, "-i br0 -s 192.168.77.0/24 -p tcp -j REDIRECT"); got != wantIntercept {
+			t.Errorf("TCP interception = %t, want %t", got, wantIntercept)
+		}
+		if got := len(d.Devices()); (got == 1) != wantIntercept {
+			t.Errorf("discovered %d devices; want visibility = %t", got, wantIntercept)
+		}
+		applied, ok := d.AppliedIngress()
+		if !ok || !slices.Equal(applied.Interfaces, selection.Interfaces) || !slices.Equal(applied.Skipped, selection.Skipped) {
+			t.Errorf("applied ingress = %+v (known=%t), want %+v", applied, ok, selection)
+		}
+		for i := range applied.Interfaces {
+			applied.Interfaces[i] = "changed"
+		}
+		for i := range applied.Skipped {
+			applied.Skipped[i].Reason = "changed"
+		}
+		again, _ := d.AppliedIngress()
+		if slices.Contains(again.Interfaces, "changed") || again.Reason("br0") == "changed" {
+			t.Fatal("caller mutated the installed snapshot")
+		}
+	}
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	check(true)
+	selection = netfilter.IngressSelection{
+		Interfaces: []string{},
+		Skipped:    []netfilter.IngressSkip{{Interface: "br0", Reason: "provider default route"}},
+	}
+	d.checkFirewallEvent(ctx, "netfilter_hook")
+	check(false)
+	selection = netfilter.IngressSelection{
+		Interfaces: []string{},
+		Skipped:    []netfilter.IngressSkip{{Interface: "br0", Reason: "interface missing"}},
+	}
+	d.watch(ctx)
+	check(false)
+	arpPath := d.opt.ARPPath
+	d.shutdown()
+	d = newMemoryDaemon(t, path, runner)
+	d.opt.ARPPath = arpPath
+	t.Cleanup(d.shutdown)
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{Ingress: selection}, nil
+	}
+	d.mu.Lock()
+	blocked, err := d.startLocked(ctx, d.applyLocked)
+	d.mu.Unlock()
+	if err != nil || blocked != nil {
+		t.Fatalf("restart with no eligible ingress: blocked=%t error=%v", blocked != nil, err)
+	}
+	check(false)
+	selection = netfilter.IngressSelection{Interfaces: []string{"br0"}}
+	d.watch(ctx)
+	check(true)
+}
+
 func TestIneligibleIngressReasonIsLoggedOnce(t *testing.T) {
 	holdMemoryLimit(t)
 	ctx := t.Context()
@@ -317,6 +403,9 @@ func TestTopologyUpdateFailureDetachesStaleInterception(t *testing.T) {
 	if d.planOn || !d.planPending || d.planDetachPending {
 		t.Fatalf("failed topology update was not confirmed detached: planOn=%t pending=%t detachPending=%t", d.planOn, d.planPending, d.planDetachPending)
 	}
+	if got, ok := d.AppliedIngress(); ok {
+		t.Fatalf("failed update published an applied ingress: %+v", got)
+	}
 }
 
 func TestTopologyRevertWaitsForDependentRepublish(t *testing.T) {
@@ -488,6 +577,51 @@ func TestApplyRejectsAmbiguousTopologyWithoutReplacingPlan(t *testing.T) {
 	}
 	if d.cfg != accepted || d.plan.Render() != plan || !d.planOn {
 		t.Fatal("rejected topology changed the working configuration or plan")
+	}
+}
+
+func TestApplyRollbackUsesFreshIngressEligibility(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "br0"
+	cfg.Networks = []model.Network{{Name: "LAN", CIDR: "192.168.77.0/24", Mode: model.ModeSplit}}
+	runner := &watchdogRunner{}
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
+	t.Cleanup(d.shutdown)
+	const arp = `IP address HW type Flags HW address Mask Device
+192.168.77.10 0x1 0x2 02:00:00:00:00:01 * br0
+`
+	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	selection := netfilter.IngressSelection{Interfaces: []string{"br0"}}
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{Ingress: selection}, nil
+	}
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	draft := d.Config()
+	draft.LAN.AdditionalWANs = []string{"wan2"}
+	runner.applyErr = errors.New("reject draft")
+	runner.applyErrAt = runner.applyCalls + 1
+	runner.onRestore = func(context.Context) {
+		selection = netfilter.IngressSelection{
+			Interfaces: []string{},
+			Skipped:    []netfilter.IngressSkip{{Interface: "br0", Reason: "provider default route"}},
+		}
+	}
+	if err := d.Apply(ctx, draft); !errors.Is(err, runner.applyErr) {
+		t.Fatalf("failing draft returned %v", err)
+	}
+	if len(d.Config().LAN.AdditionalWANs) != 0 {
+		t.Fatal("draft WAN exclusions became active")
+	}
+	applied, ok := d.AppliedIngress()
+	if !ok || len(applied.Interfaces) != 0 || applied.Reason("br0") == "" ||
+		len(d.Devices()) != 0 || strings.Contains(runner.restoreInput, "-i br0 ") {
+		t.Fatalf("rollback readmitted an ineligible interface or exposed its neighbors: %+v (known=%t)", applied, ok)
 	}
 }
 

@@ -168,6 +168,51 @@ func TestScopeTopologyDNSAddressLossGuardsWithoutRemovingOrdinaryRules(t *testin
 	}
 }
 
+func TestScopeTopologyProviderIngressDropsScopedTCPAndRetriesOnReturn(t *testing.T) {
+	d, runner, topology := scopeRecoveryDaemon(t, freeTCPPort(t), false)
+	ifIndex := topology.ScopeIfIndex
+	topology.ScopeIfIndex = 0
+	topology.Ingress = netfilter.IngressSelection{
+		Interfaces: []string{"br-home"},
+		Skipped:    []netfilter.IngressSkip{{Interface: "br-work", Reason: "provider default route"}},
+	}
+	topology.ProtectedInterfaces = map[string]string{"br-work": "provider default route"}
+	noProbe := func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
+		t.Fatal("attempted to rebind scoped TCP on protected ingress")
+		return nil
+	}
+	noDNS := func() error {
+		t.Fatal("attempted to bind scoped DNS before the scope was usable")
+		return nil
+	}
+	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, noProbe, noDNS); !ok {
+		t.Fatal("protected ingress interrupted ordinary reconciliation")
+	}
+	assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
+	applied, ok := d.AppliedIngress()
+	if !ok || !slices.Equal(applied.Interfaces, []string{"br-home"}) || applied.Reason("br-work") == "" {
+		t.Fatalf("applied ingress includes the newly protected scope: %+v (known=%t)", applied, ok)
+	}
+
+	topology.ScopeIfIndex = ifIndex
+	topology.ProtectedInterfaces = nil
+	topology.Ingress = netfilter.IngressSelection{Interfaces: []string{"br-home", "br-work"}}
+	probes := 0
+	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, func(_ context.Context, _ *netfilter.OpenWrtScopePlan, index int) error {
+		probes++
+		if index != ifIndex {
+			t.Errorf("scoped TCP retried on index %d, want %d", index, ifIndex)
+		}
+		return syscall.EADDRINUSE
+	}, noDNS); !ok || probes != 1 {
+		t.Fatalf("eligible scope did not retry TCP binding: ok=%t probes=%d", ok, probes)
+	}
+	assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
+	if !strings.Contains(runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT") {
+		t.Fatal("ordinary interception did not return on the now-eligible scope ingress")
+	}
+}
+
 func TestScopeApplyRebindGuardsBeforePublicationWithoutDetachingJumps(t *testing.T) {
 	d, runner, topology := scopeRecoveryDaemon(t, freeTCPPort(t), false)
 	topology.ScopeIfIndex++

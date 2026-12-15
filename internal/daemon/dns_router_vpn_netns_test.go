@@ -90,7 +90,7 @@ func TestRouterVPNDNSEgress(t *testing.T) {
 
 func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 	t.Helper()
-	host, _, err := net.SplitHostPort(endpoint)
+	host, port, err := net.SplitHostPort(endpoint)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,6 +179,36 @@ func checkRouterVPNDNS(t *testing.T, endpoint, dotEndpoint string) {
 	controlWAN(wan, "wan-before.router-dns.test.")
 	query(frontend, "healthy.router-dns.test.", dnsVPNAnswer)
 	probe(cfg, dns.RcodeSuccess, "connection:router-vpn")
+	t.Run("manual WAN altname blocks canonical DNS VPN", func(t *testing.T) {
+		const alias = "dns-wan-backup"
+		cmd := exec.CommandContext(t.Context(), "ip", "link", "property", "add", "dev", dnsWG, "altname", alias)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Skipf("cannot add an altname in the disposable namespace: %v: %s", err, out)
+		}
+		excluded := cfg.Clone()
+		excluded.LAN.AdditionalWANs = []string{alias}
+		if err := excluded.Validate(); err != nil {
+			t.Fatalf("the alias exclusion must reach the runtime identity check: %v", err)
+		}
+		if !DNSRouterVPN(dnsWG) {
+			t.Fatal("the configuration-free VPN lookup lost its positive topology evidence")
+		}
+		if err := ValidateDNSRouterVPN(excluded, nil); err == nil {
+			t.Fatal("Apply validation accepted a WireGuard device excluded by altname")
+		}
+		if err := validateSavedDNSRouterVPN(excluded); err == nil {
+			t.Fatal("saved VPN validation accepted a WireGuard device excluded by altname")
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		conn, err := dnsVPNDialer(excluded, excluded.DNS)(ctx, "tcp", net.JoinHostPort(dnsResolver, port), "router-vpn")
+		if conn != nil {
+			conn.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "not a verified outbound VPN") {
+			t.Fatalf("the actual socket dial did not reject the excluded VPN: %v", err)
+		}
+	})
 	fallback := cfg.Clone()
 	fallback.DNS.Failure = "direct"
 	query(startFrontend(fallback), "healthy-fallback.router-dns.test.", dnsVPNAnswer)

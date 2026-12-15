@@ -207,6 +207,14 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	changes := configChanges(prev, cfg)
 	activation := d.startupBlocked
 	neighbors := d.neighbors
+	var priorNativeIngress []string
+	if d.planOn && isNativeNFT(d.plan) {
+		priorNativeIngress = d.plan.Interfaces
+	}
+	previousIngress := d.topology.Ingress.Interfaces
+	if d.rollbackPending != nil {
+		previousIngress = d.rollbackIngress
+	}
 	ingressChanged := prev != nil && lanIngressChanged(prev.LAN, cfg.LAN)
 	runtimeIngressChanged := prev == nil || !slices.Equal(topology.Ingress.Interfaces, d.plan.Interfaces)
 	multiLAN := len(cfg.LAN.AdditionalInterfaces) != 0
@@ -248,8 +256,8 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	}
 	if err := d.applyProtectedLocked(ctx, cfg, topology, routing, true); err != nil {
 		d.active, d.health = active, healthBefore
-		// Rollback must compile from the previous snapshot, not from draft ingress
-		// or a second ARP scan.
+		// Keep the previous bindings unless the rollback topology changes their
+		// eligible interfaces. Never compile with neighbors from the draft.
 		d.neighbors = neighbors
 		if errors.Is(err, errNFTPreflight) || errors.Is(err, errIPTablesPreflight) ||
 			errors.Is(err, compile.ErrIngressRuleBudget) || errors.Is(err, compile.ErrOpenWrtScopeTopology) || errors.Is(err, compile.ErrSubscriptionProfile) ||
@@ -276,7 +284,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 				parent = context.Background()
 			}
 			rollbackCtx, cancel := context.WithTimeout(parent, 10*time.Second)
-			rbErr := d.restoreConfigurationLocked(rollbackCtx, prev)
+			rbErr := d.restoreConfigurationLocked(rollbackCtx, prev, previousIngress, priorNativeIngress)
 			cancel()
 			if rbErr != nil {
 				reason := configFailureReason(rbErr)
@@ -300,6 +308,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 					d.cfg = prev
 					d.live.Store(prev)
 					d.rollbackPending = prev
+					d.rollbackIngress = previousIngress
 				}
 				err = &ApplyRollbackError{cause: err, detachFailed: d.planDetachPending}
 			} else {
@@ -354,7 +363,9 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	d.trackRemovedConnectionsLocked(prev, cfg)
 	d.live.Store(cfg)
 	d.publishClientsLocked(time.Now())
-	d.dnsAdmission.Resume()
+	if !d.fakeIPWithoutIngress() {
+		d.dnsAdmission.Resume()
+	}
 	d.recoveryConfigStale = false // The saved root and the retained configuration agree again.
 	if activation != nil {
 		d.startupBlocked = nil
@@ -402,7 +413,7 @@ func probeDNSPolicyChanged(prev, next *model.Config) bool {
 		return true
 	}
 	return b.Route == "connection" && (!dnsRouteMatches(prev, next) ||
-		lanIngressChanged(prev.LAN, next.LAN) || prev.LAN.WAN != next.LAN.WAN)
+		lanIngressChanged(prev.LAN, next.LAN) || !slices.Equal(prev.LAN.WANInterfaces(), next.LAN.WANInterfaces()))
 }
 
 // finishRecoveryApplyLocked saves a management-only recovery before spending
@@ -431,11 +442,35 @@ var errDaemonStopping = &configStageError{reason: "daemon is stopping"}
 
 // Both rollback entry points hand over to firewall-only recovery only once
 // the previous core and DNS listener are ready.
-func (d *Daemon) restoreConfigurationLocked(ctx context.Context, cfg *model.Config) error {
-	err := d.applyLocked(ctx, cfg)
+func (d *Daemon) restoreConfigurationLocked(ctx context.Context, cfg *model.Config, previousIngress, priorNativeIngress []string) error {
+	topology, err := d.prepareTopologyLocked(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	var draftNativeIngress []string
+	if d.planOn && isNativeNFT(d.plan) {
+		draftNativeIngress = d.plan.Interfaces
+	}
+	neighbors := d.neighbors
+	if !slices.Equal(previousIngress, topology.Ingress.Interfaces) {
+		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
+	}
+	err = d.applyProtectedLocked(ctx, cfg, topology, d.ndms.acceptedFor(cfg), false)
 	if errors.Is(err, errInstallInterception) {
 		d.dnsResumeAfterFirewall = true
-	} else if err == nil {
+		noLongerEligible := func(name string) bool { return !slices.Contains(topology.Ingress.Interfaces, name) }
+		if isNativeNFT(d.plan) && (slices.ContainsFunc(priorNativeIngress, noLongerEligible) ||
+			slices.ContainsFunc(draftNativeIngress, noLongerEligible)) {
+			// A failed atomic restore can leave either table installed.
+			// Keep the prepared rollback plan pending, but never repair it
+			// until the stale native table is confirmed detached.
+			if detachErr := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); detachErr != nil {
+				err = errors.Join(err, atConfigStage(detachErr, "detach stale native interception"))
+			}
+		}
+	} else if err != nil {
+		d.neighbors = neighbors
+	} else if !d.fakeIPWithoutIngress() {
 		d.dnsAdmission.Resume()
 	}
 	return err
@@ -596,14 +631,16 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	d.domainFallback.Store(compile.NewDNSFallbackMatcher(cfg))
 	d.filters.Configure(cfg.Filters)
 
-	if d.dns == nil || d.rollbackPending != nil || rebindScope ||
+	if out.Plan.FakeIP && len(out.Plan.Interfaces) == 0 {
+		d.closeDNSLocked() // never expose a FakeIP listener on an excluded device
+	} else if d.dns == nil || d.rollbackPending != nil || rebindScope ||
 		(restarted && cfg.DNS.Route == "connection") ||
 		(cfg.OpenWrtScope != nil && d.dnsScoped == nil) ||
 		!reflect.DeepEqual(d.dnsPolicy.OpenWrtScope, cfg.OpenWrtScope) ||
 		(len(d.dnsPolicy.LAN.AdditionalInterfaces) != 0) != (len(cfg.LAN.AdditionalInterfaces) != 0) ||
 		(out.Plan.FakeIP && (d.dnsPolicy.LAN.Interface != cfg.LAN.Interface || d.dnsBoundIfIndex != topology.PrimaryIfIndex)) ||
 		dnsFrontendChanged(d.dnsPolicy.DNS, cfg.DNS) || dnsGroupsChanged(d.dnsPolicy.Groups, cfg.Groups) ||
-		!reflect.DeepEqual(dnsRouterVPNs(d.dnsPolicy, d.dnsPolicy.DNS), dnsRouterVPNs(cfg, cfg.DNS)) ||
+		dnsRouterVPNPolicyChanged(d.dnsPolicy, cfg) ||
 		(cfg.DNS.Route == "connection" && dnsOutboundPrefix(d.dnsPolicy, cfg.DNS.Connection) != dnsOutboundPrefix(cfg, cfg.DNS.Connection)) {
 		d.closeDNSLocked()
 		phase = timing.begin("DNS listener")
@@ -654,6 +691,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	d.topology = topology
 	d.scopeBoundIfIndex = topology.ScopeIfIndex
 	d.rollbackPending = nil // The plan and dependencies are ready; firewall-only retries are safe.
+	d.rollbackIngress = nil
 	phase = timing.begin("firewall")
 	err = d.installFirewall(ctx)
 	timing.end("firewall", phase, err == nil)
@@ -664,7 +702,13 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		}
 		// Native commits are atomic. Removing the table here would destroy the
 		// previous working plan on failed same-backend updates.
-		if !newNFT && d.startupBlocked == nil && d.plan.OpenWrtScope == nil && !d.scopeMayExist {
+		if d.fakeIPWithoutIngress() {
+			// A failed empty plan must not leave the prior LAN redirects active
+			// or reopen forwarding of previously issued synthetic addresses.
+			if cleanupErr := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("detach failed interception: %w", cleanupErr))
+			}
+		} else if !newNFT && d.startupBlocked == nil && d.plan.OpenWrtScope == nil && !d.scopeMayExist {
 			if cleanupErr := d.removeFirewall(); cleanupErr != nil {
 				err = errors.Join(err, fmt.Errorf("remove failed interception: %w", cleanupErr))
 			}

@@ -470,21 +470,32 @@ KeenProxy uses firmware-reported WireGuard server information when it can match 
 
 To route traffic from that subnet, explicitly [select the tunnel as ingress](#multiple-lan-interfaces) if needed, enable the subnet policy, and Apply. If no hint is available, you can still configure the interface and subnet manually. The subnet policy matches source addresses on selected ingress interfaces; it is not tied to a single interface.
 
-### Use more than one LAN interface { #multiple-lan-interfaces }
+### Choose LAN and WAN interfaces { #multiple-lan-interfaces }
 
-Multi-LAN interception is available since `v0.12.0`. In **Settings → Network and interception**, retain the primary LAN interface and choose each other client-facing interface under **Additional ingress interfaces**. To add an interface that is not listed, type its kernel name and press Enter. For example:
+In **Settings → Network and interception**, keep the primary LAN interface and mark any other client-facing interfaces as **LAN**. In the expert settings, mark each provider interface as **WAN**, including standby links. **Auto** clears a manual assignment; it does not add the interface to LAN. Changes stay in the shared draft until you choose **Apply**. For example:
 
 ```yaml
 lan:
   interface: br0
   additional_interfaces: [br1, br2, nwg0]
+  wan: eth3
+  additional_wans: [eth2, usb0]
 dns:
   listen: 0.0.0.0:5354
 ```
 
 Use separate literal names, not a comma-separated field value. In **Settings → DNS → Advanced settings → DNS front-end address**, use an IPv4 wildcard listener such as `0.0.0.0:5354`, the default when no address is set. KeenProxy does not change the binding automatically. The interface list restricts interception, not direct access to the listener. Restrict that port in the router's firewall to trusted clients.
 
-The additional ingress picker excludes known uplinks, including bridges with a port used by the default route. In multiple-interface mode, an interface that is missing or has no IPv4 address can remain configured, but KeenProxy does not intercept on it until it is eligible. This applies to DNS interception as well as application traffic.
+`lan.wan` remains a single name. The optional `lan.additional_wans` list adds exclusions without changing the outgoing interface or provider priority. For WAN exclusions you can use Linux alternative names (up to 127 bytes); for LAN use kernel interface names (up to 15 bytes). Display labels are not identities.
+
+KeenProxy checks kernel default routes, including policy tables. Optional Keenetic NDMS information can identify additional uplinks but cannot cancel a kernel or manual exclusion. Assign standby links explicitly: after a restart without firmware data, an idle link may have no route identifying it as a provider.
+
+KeenProxy retains NDMS exclusions by Linux name until the daemon restarts. A timeout or incomplete response cannot remove them. If you repurpose a provider port as LAN, first verify its role, routes and bridge membership, then restart KeenProxy to refresh the firmware exclusions. Applying a LAN request alone does not clear them.
+
+Only requested, eligible interfaces receive DNS and application interception rules, even with one LAN. Uplinks, their bridges and ports, missing interfaces and interfaces without IPv4 are excluded. Selecting **LAN** does not override an ambiguous policy default on `br0`; another eligible input such as `br2` can still work. Saved assignments survive disappearance. KeenProxy checks eligibility again when the interface returns.
+
+Compare your draft with the last applied state shown in the panel or `GET /api/interfaces` (`ingress` and `ingress_reason`). An unknown state does not confirm interception. A separate `discovery_warning` describes current uplink evidence, not an installed rule.
+
 If the discovered client addresses expand the interface-scoped rules beyond the firewall budget, KeenProxy rejects the new plan rather than dropping individual exclusions.
 
 The list selects where IPv4 traffic can be intercepted; it does not assign a routing policy. Add each participating IPv4 subnet under **Connections → Clients** and apply once. For clients of a WireGuard server on the router, select its ingress interface and add the tunnel subnet. Those clients can route by subnet without appearing in the MAC-based device list. Use distinct subnets if you need different policies.
@@ -493,7 +504,7 @@ A MAC-based rule adds interception only on interfaces where the client address w
 
 Keep inter-segment access rules on the router. For ordinary IPv4 TCP and UDP, including QUIC, KeenProxy skips interception for router-local addresses and directly attached destinations on configured ingress or detected non-uplink LAN bridges. It uses a snapshot of the kernel's local and main route tables, not a per-flow policy routing lookup. Route changes take effect after the next runtime check and do not undo interception of existing connections. Adding ingress does not change panel access. DNS interception and the encrypted-DNS guard are separate settings; they can apply even without a network policy.
 
-Keep a compatible YAML backup from before upgrading and before enabling additional interfaces if you may return to a release that does not recognize `additional_interfaces`. For a downgrade within the same storage format, restore that backup or clear the list and Apply first.
+Before upgrading, keep a compatible YAML backup if you may return to a release without `additional_interfaces` or `additional_wans`. For a downgrade within the same storage format, restore that backup and check which uplinks the older version excludes. It cannot enforce additional manual WAN exclusions.
 
 ## 6. Review and Apply
 

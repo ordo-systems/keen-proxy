@@ -20,6 +20,10 @@ const invalidDNSConnection = computed(() => dns.value.route === 'connection' && 
 let inventoryRequest = 0
 async function loadInterfaces() {
   const request = ++inventoryRequest
+  // Verification belongs to the applied snapshot; do not keep admitting an
+  // old carrier while a new LAN/WAN classification is being read.
+  interfaces.value = []
+  inventoryFailed.value = false
   try {
     const inventory = await api.interfaces()
     if (request !== inventoryRequest) return
@@ -33,7 +37,8 @@ async function loadInterfaces() {
 }
 watch([() => props.active, store.applied], ([active]) => {
   if (active) void loadInterfaces()
-}, { immediate: true })
+  else inventoryRequest++
+}, { immediate: true, flush: 'sync' })
 const clientIPResolver = computed(() => eligibleDoHResolver(dns.value))
 const clientIPTarget = computed(() => dns.value.client_ip_upstream || clientIPResolver.value?.url)
 const invalidUpstreams = store.invalidDNSUpstreams

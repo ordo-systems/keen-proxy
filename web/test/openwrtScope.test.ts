@@ -50,6 +50,13 @@ test('absent and valid scoped inlets do not block Apply', () => {
   assert.deepEqual(openWrtScopeIssueDetails(config), [])
 })
 
+test('additional WAN names cannot be used for OpenWrt scope ingress or carriers', () => {
+  const config = base()
+  config.lan.additional_wans = ['tun0', 'br-lan']
+  assert.equal(scopeGroupEligible(config, config.groups![0]!), false)
+  assert.ok(openWrtScopeIssueDetails(config).some(issue => issue.field === 'ingress'))
+})
+
 test('a group with native rule sets cannot be reserved for scoped ingress', () => {
   const config = withGroup({ native_rule_sets: ['list-1'] })
   assert.equal(scopeGroupChoice(config, config.groups![0]!), undefined)
@@ -354,6 +361,25 @@ test('Network re-entry requests a fresh inventory and ignores previous responses
   await Promise.all([older.promise, olderProbe.promise])
   assert.deepEqual(discovery.interfaces.value, expected)
   assert.equal(discovery.capability.value, 'available')
+})
+
+test('a new applied config invalidates in-flight ingress reports without repeating the scope probe', async (t) => {
+  const scope = effectScope()
+  t.after(() => scope.stop())
+  const revision = ref('old')
+  const prior = Promise.withResolvers<RouterInterface[]>()
+  const current: RouterInterface[] = [{ name: 'br0', up: true, ingress: 'skipped', ingress_reason: 'no IPv4 address' }]
+  const interfaces = t.mock.fn(async () => current)
+  interfaces.mock.mockImplementationOnce(() => prior.promise)
+  const features = t.mock.fn(async () => featureStatus)
+  const discovery = scope.run(() => useOpenWrtScopeDiscovery(() => true, { interfaces, features }, () => revision.value))!
+  revision.value = 'new'
+  assert.equal(discovery.interfaces.value, undefined)
+  await Promise.resolve()
+  prior.resolve([{ name: 'br0', up: true, ingress: 'active' }])
+  await prior.promise
+  assert.deepEqual(discovery.interfaces.value, current)
+  assert.equal(features.mock.callCount(), 1)
 })
 
 test('Network capability can retry transport and native probe failures, not unsupported or demo responses', async (t) => {

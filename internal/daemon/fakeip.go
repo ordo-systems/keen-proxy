@@ -47,6 +47,10 @@ func (d *Daemon) recoveringFakeIPDNS() bool {
 	return d.plan.FakeIP && d.dnsResumeAfterFirewall
 }
 
+func (d *Daemon) fakeIPWithoutIngress() bool {
+	return d.plan.FakeIP && len(d.plan.Interfaces) == 0
+}
+
 func (d *Daemon) fenceFakeIPRecoveryLocked() {
 	if d.plan.FakeIP {
 		d.dnsAdmission.Suspend()
@@ -58,7 +62,7 @@ func (d *Daemon) fenceFakeIPRecoveryLocked() {
 // activateFakeIP is the last fallible runtime activation step. Call only once
 // the accepted DNS sockets, policy route and verified firewall are in place.
 func (d *Daemon) activateFakeIP() error {
-	if !d.plan.FakeIP {
+	if !d.plan.FakeIP || d.fakeIPWithoutIngress() {
 		return nil
 	}
 	if len(d.plan.Interfaces) != 1 || d.dns == nil ||

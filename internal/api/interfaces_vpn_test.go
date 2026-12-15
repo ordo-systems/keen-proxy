@@ -117,7 +117,7 @@ func TestNDMInterfacesCLIStatus(t *testing.T) {
 			}
 			var commands []string
 			var sharedDeadline time.Time
-			ndm := ndmInterfacesFromCLI(ctx, func(ctx context.Context, program string, args ...string) *exec.Cmd {
+			ndm, _ := ndmInterfacesFromCLI(ctx, nil, func(ctx context.Context, program string, args ...string) *exec.Cmd {
 				if program != "/bin/ndmc" || len(args) != 2 || args[0] != "-c" {
 					t.Fatalf("unexpected command: %q %v", program, args)
 				}

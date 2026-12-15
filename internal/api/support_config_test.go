@@ -15,7 +15,11 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 			Listen: "192.0.2.9:8086", TokenFile: "/opt/PRIVATE-token", NoTokenFrom: []string{"192.0.2.0/24"},
 			TLSCertFile: "/opt/PRIVATE-panel-cert", TLSKeyFile: "/opt/PRIVATE-panel-key",
 		},
-		LAN: model.LAN{Interface: "PRIVATE-lan", WAN: "PRIVATE-wan", AdditionalInterfaces: []string{"PRIVATE-guest", "PRIVATE-tunnel"}},
+		LAN: model.LAN{
+			Interface: "PRIVATE-lan", WAN: "PRIVATE-wan",
+			AdditionalInterfaces: []string{"PRIVATE-guest", "PRIVATE-tunnel"},
+			AdditionalWANs:       []string{"PRIVATE-spare-wan", "PRIVATE-policy-wan"},
+		},
 		DNS: model.DNS{
 			Route: "connection", Connection: "PRIVATE-main", Failure: "strict",
 			Upstreams: []string{"https://PRIVATE-resolver.example:8443/PRIVATE-query?token=PRIVATE-query-token", "198.51.100.8", "PRIVATE-invalid-resolver"},
@@ -63,6 +67,10 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 			return "interface-guest"
 		case "interface:PRIVATE-tunnel":
 			return "interface-tunnel"
+		case "interface:PRIVATE-spare-wan":
+			return "interface-spare-wan"
+		case "interface:PRIVATE-policy-wan":
+			return "interface-policy-wan"
 		case "connection:PRIVATE-main":
 			return "connection-one"
 		case "connection:PRIVATE-spare":
@@ -99,6 +107,7 @@ func TestSupportConfigKeepsPolicyTopologyWithoutExposingUserValues(t *testing.T)
 	}
 	for _, want := range []string{
 		`"additional_interfaces":["interface-guest","interface-tunnel"]`,
+		`"additional_wans":["interface-spare-wan","interface-policy-wan"]`,
 		`"ndms_policy_selected":true`,
 		`"restorable":false`, `"mode":"tproxy"`, `"mode":"full"`, `"mode":"off"`,
 		`"failure":"strict"`, `"transport":"https"`, `"port":8443`, `"transport":"udp"`, `"transport":"unknown"`,

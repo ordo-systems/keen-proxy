@@ -44,7 +44,7 @@ func (c *Config) validateOpenWrtScope(add func(string, ...any)) {
 		add("openwrt_scope: cannot be combined with Keenetic NDMS policies or profiles")
 	}
 	ingress := c.LAN.IngressInterfaces()
-	if !slices.Contains(ingress, s.Ingress) || !validIngressName(s.Ingress) || s.Ingress == "lo" || s.Ingress == c.LAN.WAN {
+	if !slices.Contains(ingress, s.Ingress) || !validIngressName(s.Ingress) || s.Ingress == "lo" || c.LAN.IsWAN(s.Ingress) {
 		add("openwrt_scope.ingress: expected a configured client interface other than loopback or WAN")
 	}
 	if uint16(s.ReplyMark) == 0 || s.ReplyMark&c.Intercept.FWMark == c.Intercept.FWMark {
@@ -121,7 +121,7 @@ func (c *Config) validateOpenWrtScope(add func(string, ...any)) {
 		device, _ := cn.Outbound["bind_interface"].(string)
 		if cn.Type == ConnSingBox && !cn.Disabled && cn.Subscription == "" && cn.Fallback == "" && kind == "direct" &&
 			len(cn.Outbound) == 2 && validIngressName(device) && device != "lo" &&
-			device != c.LAN.WAN && !slices.Contains(ingress, device) {
+			!c.LAN.IsWAN(device) && !slices.Contains(ingress, device) {
 			return
 		}
 	}

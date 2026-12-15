@@ -7,6 +7,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -15,26 +16,32 @@ import (
 // unenslaved link with an IPv4 default route (including a policy table).
 // A name, tunnel-like device kind or WireGuard listen socket is not enough.
 func DNSRouterVPN(device string) bool {
+	return verifiedDNSRouterVPN(device, model.LAN{})
+}
+
+func verifiedDNSRouterVPN(device string, lan model.LAN) bool {
 	h, err := dnsVPNNetlink()
 	if err != nil {
 		return false
 	}
 	defer h.Close()
-	return dnsVPNIndex(h, device) != 0
+	return dnsVPNIndex(h, device, lan) != 0
 }
 
-func knownNonDNSVPN(device string) bool {
+func knownNonDNSVPN(device string, lan model.LAN) bool {
 	h, err := dnsVPNNetlink()
 	if err != nil {
 		return false
 	}
 	defer h.Close()
 	link, err := h.LinkByName(device)
-	return err == nil && !dnsVPNLink(link, device)
+	return err == nil && !dnsVPNLink(link, device, lan)
 }
 
-func dnsVPNLink(link netlink.Link, device string) bool {
-	return link.Type() == "wireguard" && link.Attrs().MasterIndex == 0 && link.Attrs().Name == device
+func dnsVPNLink(link netlink.Link, device string, lan model.LAN) bool {
+	attrs := link.Attrs()
+	return link.Type() == "wireguard" && attrs.MasterIndex == 0 && attrs.Name == device &&
+		!dnsVPNExcluded(lan, attrs.Name, attrs.AltNames)
 }
 
 func dnsVPNNetlink() (*netlink.Handle, error) {
@@ -49,9 +56,9 @@ func dnsVPNNetlink() (*netlink.Handle, error) {
 	return h, nil
 }
 
-func dnsVPNIndex(h *netlink.Handle, device string) int {
+func dnsVPNIndex(h *netlink.Handle, device string, lan model.LAN) int {
 	link, err := h.LinkByName(device)
-	if err != nil || !dnsVPNLink(link, device) {
+	if err != nil || !dnsVPNLink(link, device, lan) {
 		return 0
 	}
 	index := link.Attrs().Index
@@ -71,7 +78,7 @@ func dnsVPNIndex(h *netlink.Handle, device string) int {
 // dialDNSRouterVPN checks current device identity and binds the actual socket.
 // sing-box's general interface dialer intentionally skips binding for some
 // special addresses; encrypted DNS must have no such escape hatch.
-func dialDNSRouterVPN(ctx context.Context, network, address, device string) (net.Conn, error) {
+func dialDNSRouterVPN(ctx context.Context, network, address, device string, lan model.LAN) (net.Conn, error) {
 	target, err := netip.ParseAddrPort(address)
 	if err != nil || !target.Addr().Unmap().IsGlobalUnicast() || target.Addr().Zone() != "" {
 		return nil, unavailableDNSVPN(device)
@@ -82,7 +89,7 @@ func dialDNSRouterVPN(ctx context.Context, network, address, device string) (net
 			return err
 		}
 		defer h.Close()
-		index := dnsVPNIndex(h, device)
+		index := dnsVPNIndex(h, device, lan)
 		if index == 0 {
 			return unavailableDNSVPN(device)
 		}
@@ -105,7 +112,7 @@ func dialDNSRouterVPN(ctx context.Context, network, address, device string) (net
 			return bindErr
 		}
 		link, err := h.LinkByName(device)
-		if err != nil || link.Attrs().Index != index || link.Type() != "wireguard" || link.Attrs().MasterIndex != 0 {
+		if err != nil || link.Attrs().Index != index || !dnsVPNLink(link, device, lan) {
 			return unavailableDNSVPN(device)
 		}
 		return nil

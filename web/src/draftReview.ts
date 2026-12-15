@@ -25,7 +25,7 @@ const visible = {
   databases: ['name', 'position', 'enabled', 'kind'],
   ndms_profiles: ['all_groups'],
   api: ['listen', 'no_token_from'],
-  lan: ['interface', 'wan', 'additional_interfaces'],
+  lan: ['interface', 'wan', 'additional_interfaces', 'additional_wans'],
   intercept: ['mode', 'tcp_port', 'udp_port', 'fwmark', 'route_table'],
   dns: ['listen', 'route', 'connection', 'failure', 'block_encrypted', 'firefox_canary', 'bypass_sources'],
   filters: ['exceptions'],

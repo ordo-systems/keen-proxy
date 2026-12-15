@@ -28,6 +28,7 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		{"native firewall", func(c *Config) { c.Firewall.Backend = "nftables" }, "openwrt_scope: cannot be combined with firewall.backend nftables"},
 		{"wrong inlet", func(c *Config) { c.OpenWrtScope.Ingress = "not-lan" }, "openwrt_scope.ingress"},
 		{"WAN inlet", func(c *Config) { c.LAN.WAN = c.OpenWrtScope.Ingress }, "openwrt_scope.ingress"},
+		{"additional WAN inlet", func(c *Config) { c.LAN.AdditionalWANs = []string{c.OpenWrtScope.Ingress} }, "openwrt_scope.ingress"},
 		{"legacy NDMS", func(c *Config) { c.NDMSPolicy = "Policy0" }, "cannot be combined with Keenetic NDMS"},
 		{"NDMS profiles", func(c *Config) { c.NDMSProfiles = []NDMSProfile{{ID: "Policy0"}} }, "cannot be combined with Keenetic NDMS"},
 		{"public resolver", func(c *Config) { c.OpenWrtScope.DNSUpstream = "udp://203.0.113.53" }, "openwrt_scope.dns_upstream"},
@@ -38,6 +39,9 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		{"IPv6 private prefix", func(c *Config) { c.Groups[0].Entries[1] = "fd00::/64" }, "wholly within a private IPv4 range"},
 		{"local DNS address", func(c *Config) { c.OpenWrtScope.DNSListen = "10.77.0.5:15354" }, "overlaps the scoped DNS listener"},
 		{"WAN interface", func(c *Config) { c.Connections[0].Outbound["bind_interface"] = c.LAN.WAN }, "bound to a separate tunnel interface"},
+		{"additional WAN interface", func(c *Config) {
+			c.LAN.AdditionalWANs = []string{"oc-work"}
+		}, "bound to a separate tunnel interface"},
 		{"native rules reserved for Split", func(c *Config) {
 			c.NativeRuleSets = []NativeRuleSet{{ID: "work", Name: "Work", Digest: nativeTestDigest}}
 			c.Groups[0].NativeRuleSets = []string{"work"}

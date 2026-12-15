@@ -23,7 +23,7 @@ func readInterfaceTopology() interfaceTopology {
 	result := interfaceTopology{links: make(map[int]kernelInterface, len(links))}
 	for _, link := range links {
 		attrs := link.Attrs()
-		result.links[attrs.Index] = kernelInterface{name: attrs.Name, kind: kernelLinkKind(link), master: attrs.MasterIndex}
+		result.links[attrs.Index] = kernelInterface{name: attrs.Name, kind: kernelLinkKind(link), master: attrs.MasterIndex, aliases: attrs.AltNames}
 	}
 	// Interface.Addrs dumps the full Linux address table for each link.
 	// A single snapshot also distinguishes peer routes from local addresses.

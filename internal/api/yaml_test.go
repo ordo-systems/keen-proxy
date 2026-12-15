@@ -211,6 +211,64 @@ func TestAdditionalLANInterfacesAPIAndBackup(t *testing.T) {
 	}
 }
 
+func TestAdditionalWANsAPIAndBackup(t *testing.T) {
+	s, d := newServer()
+	h := s.Handler()
+	const primary = " primary-wan+ "
+	preview := do(t, h, "POST", "/api/config/import", `{"yaml":"lan: {wan: '`+primary+`', additional_wans: [backup-wan, policy-wan]}"}`, s.Token, lan)
+	if preview.Code != http.StatusOK || d.applied != nil {
+		t.Fatalf("preview: %d %s", preview.Code, preview.Body)
+	}
+	if w := do(t, h, "PUT", "/api/config", preview.Body.String(), s.Token, lan); w.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", w.Code, w.Body)
+	}
+	current := do(t, h, "GET", "/api/config", "", s.Token, lan)
+	want := []string{"backup-wan", "policy-wan"}
+	var got struct {
+		LAN struct {
+			WAN  string   `json:"wan"`
+			More []string `json:"additional_wans"`
+		} `json:"lan"`
+	}
+	if err := json.Unmarshal(current.Body.Bytes(), &got); current.Code != http.StatusOK || err != nil ||
+		got.LAN.WAN != primary || !slices.Equal(got.LAN.More, want) {
+		t.Fatalf("GET: %d %s (%v)", current.Code, current.Body, err)
+	}
+
+	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", s.Token, lan)
+	var support struct {
+		LAN struct {
+			WAN  string   `yaml:"wan"`
+			More []string `yaml:"additional_wans"`
+		} `yaml:"lan"`
+	}
+	if err := yaml.Unmarshal(redacted.Body.Bytes(), &support); redacted.Code != http.StatusOK || err != nil ||
+		support.LAN.WAN != "interface:2" || !slices.Equal(support.LAN.More, []string{"interface:3", "interface:4"}) ||
+		strings.Contains(redacted.Body.String(), "-wan") {
+		t.Fatalf("support export: %d %s (%v)", redacted.Code, redacted.Body, err)
+	}
+	backup := do(t, h, "GET", "/api/config/yaml", "", s.Token, lan)
+	restored := previewYAMLBackup(t, h, backup, s.Token)
+	if restored.LAN.WAN != primary || !slices.Equal(restored.LAN.AdditionalWANs, want) {
+		t.Fatalf("portable backup after redaction lost WANs: %+v", restored.LAN)
+	}
+
+	bad := do(t, h, "PUT", "/api/config", `{"lan":{"wan":"","additional_wans":[null]}}`, s.Token, lan)
+	if bad.Code != http.StatusUnprocessableEntity || !strings.Contains(bad.Body.String(), "lan.additional_wans[0]") ||
+		d.cfg.LAN.WAN != primary || !slices.Equal(d.cfg.LAN.AdditionalWANs, want) {
+		t.Fatalf("null entry applied: %d %s", bad.Code, bad.Body)
+	}
+	bad = do(t, h, "PUT", "/api/config", `{"lan":{"wan":["ppp0"]}}`, s.Token, lan)
+	if bad.Code != http.StatusBadRequest || d.cfg.LAN.WAN != primary {
+		t.Fatalf("WAN accepted as array: %d %s", bad.Code, bad.Body)
+	}
+	cleared := do(t, h, "PUT", "/api/config", `{"lan":{"wan":"","additional_wans":[]}}`, s.Token, lan)
+	if cleared.Code != http.StatusOK || strings.Contains(cleared.Body.String(), "additional_wans") ||
+		!strings.Contains(cleared.Body.String(), `"wan":""`) {
+		t.Fatalf("clear: %d %s", cleared.Code, cleared.Body)
+	}
+}
+
 func TestDNSBypassSourcesApplyAndExport(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()

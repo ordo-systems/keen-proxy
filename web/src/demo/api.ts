@@ -1,5 +1,6 @@
 import { catalog, createDemo, demoDirectSources, demoDNSVPNDevices } from './model.ts'
 import { directSourceKeys } from '../directSources.ts'
+import { requestedLANs, requestedWANs } from '../interfaceRoles.ts'
 import { normalizeMAC } from '../mac.ts'
 import { ndmsProfileParticipates, ndmsRoutingProfiles } from '../ndmsPolicy.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
@@ -60,6 +61,7 @@ function redactIdentifiers(config: Config) {
   lan.interface = alias('interface', lan.interface)
   lan.wan = alias('interface', lan.wan)
   if (lan.additional_interfaces) lan.additional_interfaces = lan.additional_interfaces.map(name => alias('interface', name))
+  if (lan.additional_wans) lan.additional_wans = lan.additional_wans.map(name => alias('interface', name))
   // A detected kernel name can be stored as a network label. Alias every
   // network name in the support-only export; ordinary backups keep originals.
   for (const network of networks ?? []) network.name = alias('network', network.name)
@@ -199,13 +201,35 @@ export const api = {
       }
     })
   },
-  interfaces: async (): Promise<RouterInterface[]> => [
-    { name: 'br0', label: 'LAN', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.7.0/24'] },
-    { name: 'br-guest', label: 'Guest', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.50.0/24'] },
-    { name: 'eth3', label: 'Internet', up: true, kind: 'ether', role: 'wan', ipv4_subnets: ['198.51.100.0/24'] },
-    { name: 'nwg0', label: 'Home WireGuard', up: true, kind: 'wireguard', role: 'vpn-server', ipv4_subnets: ['10.20.0.0/24'] },
-    { name: 'wg0', up: false, kind: 'wireguard', role: 'vpn-candidate', dns_vpn: demoDNSVPNDevices.wg0 === true },
-  ],
+  interfaces: async (): Promise<RouterInterface[]> => {
+    const { lan } = demo.config()
+    const ingress = new Set(requestedLANs(lan))
+    const wan = new Set(requestedWANs(lan))
+    const rows: RouterInterface[] = [
+      { name: 'br0', label: 'LAN', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.7.0/24'] },
+      { name: 'br-guest', label: 'Guest', up: true, kind: 'bridge', role: 'lan', ipv4_subnets: ['192.168.50.0/24'] },
+      { name: 'eth3', label: 'Internet', up: true, kind: 'ether', role: 'wan', ipv4_subnets: ['198.51.100.0/24'] },
+      { name: 'nwg0', label: 'Home WireGuard', up: true, kind: 'wireguard', role: 'vpn-server', ipv4_subnets: ['10.20.0.0/24'] },
+      { name: 'wg0', up: false, kind: 'wireguard', role: 'vpn-candidate' },
+    ]
+    for (const name of new Set([...ingress, ...wan])) {
+      if (!rows.some(row => row.name === name)) rows.push({ name, up: false, missing: true })
+    }
+    for (const row of rows) {
+      const selected = ingress.has(row.name)
+      row.ingress = selected ? 'unknown' : 'unselected'
+      row.ingress_reason = selected
+        ? row.missing ? 'Interface is missing; installed ingress state is unknown.' : 'Installed ingress state is unknown.'
+        : row.missing ? 'Interface is missing and is not configured for interception.' : 'Not configured for interception.'
+      if (wan.has(row.name)) row.role = 'wan'
+      if (row.role === 'wan') {
+        row.discovery_warning = wan.has(row.name) ? 'configured WAN interface' : 'interface discovery reports uplink evidence'
+      } else if (!selected && Object.hasOwn(demoDNSVPNDevices, row.name)) {
+        row.dns_vpn = true
+      }
+    }
+    return rows
+  },
   parseLink: async (link: string) => parseLink(link),
   subscriptionPreview: async (_url: string, _sendHWID: boolean): Promise<SubscriptionPreview> => { throw new Error('Subscription preview requires the router backend.') },
   subscriptionRefresh: async (_id: string, _force = false) => ({ ok: true }),

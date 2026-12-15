@@ -124,7 +124,7 @@ func (c *Config) validateFeatures(add func(string, ...any)) {
 					continue
 				}
 				if device := cn.RouterCarrierInterface(); device != "" {
-					if device == c.LAN.Interface || device == c.LAN.WAN || slices.Contains(c.LAN.AdditionalInterfaces, device) {
+					if device == c.LAN.Interface || c.LAN.IsWAN(device) || slices.Contains(c.LAN.AdditionalInterfaces, device) {
 						add("dns.connection: interface %q is configured as LAN or WAN", device)
 					}
 					continue // The daemon verifies the device before admitting or dialing it.

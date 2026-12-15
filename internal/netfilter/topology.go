@@ -10,15 +10,16 @@ import (
 // eligible ingress interfaces. Callers must use one snapshot per decision so
 // firewall rules cannot mix route and interface views from different moments.
 type Topology struct {
-	ProtectedPrefixes []netip.Prefix
-	Ingress           IngressSelection
-	PrimaryIfIndex    int    // primary device for ordinary FakeIP DNS; zero if absent
-	ScopeIfIndex      int    // scoped socket device when both ingress and DNS address are eligible
-	ScopeUnavailable  string // scoped DNS address is unavailable on an otherwise eligible ingress
+	ProtectedPrefixes   []netip.Prefix
+	ProtectedInterfaces map[string]string // Linux names excluded by WAN or default-route evidence, with reasons
+	Ingress             IngressSelection
+	PrimaryIfIndex      int    // primary device for ordinary FakeIP DNS; zero if ineligible
+	ScopeIfIndex        int    // scoped socket device when both ingress and DNS address are eligible
+	ScopeUnavailable    string // scoped DNS address is unavailable on an otherwise eligible ingress
 }
 
 // ReadConfigTopology uses the same snapshot policy for activation and dry-run.
-// A scope or the native backend needs the kernel view even on a single LAN.
+// On Linux, every backend checks live WAN protection even on a single LAN.
 func ReadConfigTopology(cfg *model.Config) (Topology, error) {
 	if cfg.OpenWrtScope != nil {
 		return ReadScopedTopology(cfg.LAN, cfg.OpenWrtScope)

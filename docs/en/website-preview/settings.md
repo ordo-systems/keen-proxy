@@ -19,7 +19,7 @@ Use the gear icon to open settings that affect the router, plus a few preference
 
 ## Example: include a second LAN in Split routing
 
-1. Make a [backup](backup.html). In **Network and interception**, keep the primary **LAN interface** and add the second client-facing interface under **Additional ingress interfaces**. This tells KeenProxy where to intercept; it does not give the new network a policy.
+1. Make a [backup](backup.html). In **Network and interception**, keep the primary **LAN interface** and mark the second client-facing interface as **LAN**. This tells KeenProxy where to intercept; it does not give the new network a policy.
 2. Add or enable the separate IPv4 subnet in [Clients](clients.html) and choose **Split**. If using DNS interception across interfaces, check the [listener and firewall requirements](https://ordo-systems.github.io/keen-proxy/user-guide/#multiple-lan-interfaces) before applying. Do not select the WAN as an ingress interface.
 3. Review the shared draft and **Apply**. From the second LAN, check a matching and an unmatched site using fresh connections. Compare the exits in [Logs](journal.html) and verify that the sites load.
 

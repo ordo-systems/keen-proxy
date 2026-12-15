@@ -161,24 +161,36 @@ func (a API) NoTokenPrefixes() []netip.Prefix {
 // LAN identifies the client-facing and provider network interfaces.
 type LAN struct {
 	Interface            string            `yaml:"interface" json:"interface"` // primary ingress and panel URL
-	WAN                  string            `yaml:"wan" json:"wan"`             // provider interface excluded from interception
+	WAN                  string            `yaml:"wan" json:"wan"`             // optional primary manual exclusion
 	AdditionalInterfaces lanInterfaceNames `yaml:"additional_interfaces,omitempty" json:"additional_interfaces,omitempty"`
+	// AdditionalWANs adds manual exclusions without selecting an egress route.
+	AdditionalWANs wanInterfaceNames `yaml:"additional_wans,omitempty" json:"additional_wans,omitempty"`
 }
 
 type lanInterfaceNames []string
 
-// UnmarshalYAML stops YAML from coercing numbers or silently skipping nulls.
 func (names *lanInterfaceNames) UnmarshalYAML(node *yaml.Node) error {
+	return decodeInterfaceNames(node, "lan.additional_interfaces", (*[]string)(names))
+}
+
+type wanInterfaceNames []string
+
+func (names *wanInterfaceNames) UnmarshalYAML(node *yaml.Node) error {
+	return decodeInterfaceNames(node, "lan.additional_wans", (*[]string)(names))
+}
+
+// decodeInterfaceNames stops YAML from coercing numbers or skipping null members.
+func decodeInterfaceNames(node *yaml.Node, field string, names *[]string) error {
 	if node.Kind != yaml.SequenceNode {
-		return fmt.Errorf("lan.additional_interfaces: expected a list of interface names")
+		return fmt.Errorf("%s: expected a list of interface names", field)
 	}
-	out := make(lanInterfaceNames, len(node.Content))
+	out := make([]string, len(node.Content))
 	for i, entry := range node.Content {
 		if entry.Kind == yaml.AliasNode {
 			entry = entry.Alias
 		}
 		if entry == nil || entry.Kind != yaml.ScalarNode || entry.ShortTag() != "!!str" {
-			return fmt.Errorf("lan.additional_interfaces[%d]: expected an interface name string", i)
+			return fmt.Errorf("%s[%d]: expected an interface name string", field, i)
 		}
 		out[i] = entry.Value
 	}
@@ -191,7 +203,38 @@ func (l LAN) IngressInterfaces() []string {
 	return slices.Concat([]string{l.Interface}, l.AdditionalInterfaces)
 }
 
+// WANInterfaces returns the manual interception exclusions, with the primary
+// WAN first when set and without aliasing the configuration slice.
+func (l LAN) WANInterfaces() []string {
+	if l.WAN == "" {
+		return slices.Clone(l.AdditionalWANs)
+	}
+	return slices.Concat([]string{l.WAN}, l.AdditionalWANs)
+}
+
+// IsWAN reports whether name is a configured manual WAN exclusion.
+func (l LAN) IsWAN(name string) bool {
+	return name != "" && (name == l.WAN || slices.Contains(l.AdditionalWANs, name))
+}
+
 func (l LAN) validate(add func(string, ...any)) {
+	wans := make(map[string]bool, len(l.AdditionalWANs)+1)
+	if l.WAN != "" {
+		// The legacy scalar is an opaque exact-match exclusion, not a rule operand.
+		wans[l.WAN] = true
+	}
+	for i, name := range l.AdditionalWANs {
+		field := fmt.Sprintf("lan.additional_wans[%d]", i)
+		// Exclusions can match Linux alternate names (128 bytes including NUL).
+		if name == "lo" || !validLiteralInterfaceName(name, 127) {
+			add("%s: expected one non-loopback interface name", field)
+		}
+		if wans[name] {
+			add("%s: duplicate interface %q", field, name)
+		}
+		wans[name] = true
+	}
+
 	// Literal names are validated before runtime topology: a missing link is
 	// allowed but never receives interception rules.
 	checkName := func(field, name string) {
@@ -201,7 +244,7 @@ func (l LAN) validate(add func(string, ...any)) {
 	}
 	checkName("lan.interface", l.Interface)
 	switch {
-	case l.Interface == l.WAN:
+	case wans[l.Interface]:
 		add("lan.interface: cannot use loopback or the configured WAN interface")
 	case l.Interface == "lo" && len(l.AdditionalInterfaces) != 0:
 		// Keep the historical single-ingress loopback setup loadable, but
@@ -216,7 +259,7 @@ func (l LAN) validate(add func(string, ...any)) {
 	for i, name := range l.AdditionalInterfaces {
 		field := fmt.Sprintf("lan.additional_interfaces[%d]", i)
 		checkName(field, name)
-		if name == "lo" || name == l.WAN {
+		if name == "lo" || wans[name] {
 			add("%s: cannot use loopback or the configured WAN interface", field)
 		}
 		if seen[name] {
@@ -228,7 +271,11 @@ func (l LAN) validate(add func(string, ...any)) {
 
 // Restrict names to literal Linux interface tokens safe for iptables-restore.
 func validIngressName(name string) bool {
-	if len(name) == 0 || len(name) > 15 || name == "." || name == ".." || name[0] == '-' || name[len(name)-1] == '+' {
+	return validLiteralInterfaceName(name, 15)
+}
+
+func validLiteralInterfaceName(name string, maxBytes int) bool {
+	if len(name) == 0 || len(name) > maxBytes || name == "." || name == ".." || name[0] == '-' || name[len(name)-1] == '+' {
 		return false
 	}
 	for _, ch := range name {

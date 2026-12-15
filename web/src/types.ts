@@ -232,7 +232,7 @@ export interface Config {
     tls_key_file?: string
     no_token_from?: string[]
   }
-  lan: { interface: string; wan: string; additional_interfaces?: string[] }
+  lan: { interface: string; wan: string; additional_interfaces?: string[]; additional_wans?: string[] }
   dns: DNSConfig
   intercept: { mode: InterceptMode; tcp_port: number; udp_port: number; fwmark: number; route_table: number }
   interception_bypass?: {
@@ -398,6 +398,11 @@ export interface RouterInterface {
   up: boolean
   kind?: string
   role?: 'lan' | 'wan' | 'vpn-candidate' | 'vpn-server'
+  // Applied ingress is separate from the inventory role and the local draft.
+  ingress?: 'active' | 'skipped' | 'unselected' | 'unknown'
+  ingress_reason?: string
+  discovery_warning?: string
+  missing?: boolean
   ipv4_subnets?: string[]
   // The daemon verified this device as a router-managed outbound VPN that can
   // carry DNS. Absent or false means unverified and ineligible.

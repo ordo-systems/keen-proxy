@@ -31,6 +31,13 @@ test('declared servers and explicitly selected tunnels stay separate from LAN an
   assert.deepEqual(vpnHintInterfaces([], config.lan), [])
 })
 
+test('additional WAN requests remove interfaces from ordinary VPN selectors', () => {
+  const config = draft()
+  config.lan.additional_wans = ['srv', 'wg0']
+  assert.deepEqual(vpnHintInterfaces(inventory, config.lan), [])
+  assert.deepEqual(routerVPNOptions(inventory, undefined, config.lan), [])
+})
+
 test('VPN drafts require an explicit interface and canonical non-overlapping CIDR', () => {
   const config = draft()
   config.networks!.push({ name: 'Manual', cidr: '10.25.0.33/27', mode: 'off' })

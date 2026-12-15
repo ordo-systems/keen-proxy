@@ -77,6 +77,9 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		for i, name := range cp.LAN.AdditionalInterfaces {
 			cp.LAN.AdditionalInterfaces[i] = alias("interface", name)
 		}
+		for i, name := range cp.LAN.AdditionalWANs {
+			cp.LAN.AdditionalWANs[i] = alias("interface", name)
+		}
 		// Clients.vue can store a detected kernel name as a network label.
 		// Alias every network name in the support-only export without guessing
 		// where the label came from; ordinary backups keep the original.

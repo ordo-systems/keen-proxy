@@ -36,6 +36,7 @@ func supportEntry(kind journal.Kind, e journal.Entry, alias supportAlias) journa
 			"Apply configuration", "Configuration rejected", "Configuration apply failed",
 			"Configuration applied but not saved", "Device addresses updated", "Interception rules restored",
 			"Interception rules not restored", "Direct DNS fallback", "Restore selected DNS route",
+			"Unencrypted DNS fallback attempted", "Encrypted DNS restored",
 			"IP database updated", "IP database update failed", "DNS query blocked",
 			"Switch to fallback", "No working connection", "Return to primary", "Return to higher priority",
 			daemon.FirmwareModuleLoadAction, daemon.FirmwareModuleAutoloadAction)

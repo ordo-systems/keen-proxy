@@ -96,6 +96,66 @@ test('browser demo reviews multiple screens locally and clears them on Apply', a
   assert.equal(store.dirty.value, false)
 })
 
+test('UDP DNS opt-in blocks blank Apply and never restores the old address on policy changes', async (t) => {
+  const { changeDNSFailure, editDNSResolver, setDNSUDPOptIn } = await import('../src/dnsSettings.ts')
+  const draft = config()
+  Object.assign(draft.dns, { route: 'connection', connection: 'work', failure: 'direct', udp_fallback: '' })
+  store.setDraft(draft)
+  store.state.saved = JSON.stringify(store.state.config)
+  assert.equal(store.state.config!.dns.udp_fallback, undefined, 'an empty imported value is off')
+  const dns = store.state.config!.dns
+  const save = t.mock.method(api, 'saveConfig', async (c: Config) => c)
+  t.mock.method(api, 'status', async () => status('2026-11-30T21:00:00Z'))
+  t.mock.method(api, 'devices', async () => [])
+  setDNSUDPOptIn(dns, true)
+  assert.equal(store.dirty.value, true)
+  await assert.rejects(store.apply())
+  dns.udp_fallback = 'dns.example:53'
+  await assert.rejects(store.apply())
+  assert.equal(save.mock.callCount(), 0)
+
+  dns.udp_fallback = '[fd00::53]:53'
+  changeDNSFailure(dns, 'strict')
+  changeDNSFailure(dns, 'direct')
+  assert.equal(dns.udp_fallback, undefined)
+  dns.udp_fallback = '192.168.1.53:53'
+  editDNSResolver(dns, { route: 'direct' })
+  editDNSResolver(dns, { route: 'connection' })
+  assert.equal(dns.udp_fallback, undefined)
+
+  setDNSUDPOptIn(dns, true)
+  dns.udp_fallback = '[fd00::53]:53'
+  await store.apply()
+  assert.equal(store.applied.value!.dns.udp_fallback, '[fd00::53]:53')
+  setDNSUDPOptIn(store.state.config!.dns, false)
+  await store.apply()
+  assert.equal(Object.hasOwn(store.applied.value!.dns, 'udp_fallback'), false)
+})
+
+test('UDP DNS changes in a staged backup are identified without revealing the address', async () => {
+  const { t } = await import('../src/i18n.ts')
+  const saved = config()
+  Object.assign(saved.dns, { route: 'connection', connection: 'work', failure: 'direct' })
+  store.setDraft(saved)
+  store.state.saved = JSON.stringify(store.state.config)
+  const title = t('review.fields.udp_fallback')
+  const before = '192.168.7.53:53'
+  const after = '[fd00::53]:53'
+  const stage = (value: string) => store.setDraft({ ...saved, dns: { ...saved.dns, udp_fallback: value } })
+  const details = () => {
+    const text = store.review.value.find(row => row.section === 'dns')?.rows[0]?.details ?? []
+    assert.ok(!JSON.stringify(text).includes(before) && !JSON.stringify(text).includes(after))
+    return text
+  }
+  stage(before)
+  assert.deepEqual(details(), [`${title}: ${t('review.off')} → ${t('review.on')}`])
+  store.state.saved = JSON.stringify(store.state.config)
+  stage(after)
+  assert.deepEqual(details(), [`${title}: ${t('review.endpointChanged')}`])
+  stage('')
+  assert.deepEqual(details(), [`${title}: ${t('review.on')} → ${t('review.off')}`])
+})
+
 test('review compares the saved snapshot by identity without discovery, revision or sort noise', () => {
   const c = scopedConfig()
   c.groups!.push({ name: 'Books', target: 'direct', entries: ['books.example'] })

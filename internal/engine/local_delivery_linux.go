@@ -19,10 +19,10 @@ const localDeliveryNetlinkGroups = unix.RTMGRP_IPV4_ROUTE | unix.RTMGRP_IPV6_ROU
 type routeListFilteredIter func(family int, filter *netlink.Route, filterMask uint64, f func(netlink.Route) bool) error
 
 func newPlatformLocalDelivery(logger log.ContextLogger) *localDeliveryTracker {
-	return newLocalDeliveryTracker(logger, loadLinuxLocalDelivery, watchLinuxLocalDelivery)
+	return newLocalDeliveryTracker(logger, loadPlatformLocalDelivery, watchLinuxLocalDelivery)
 }
 
-func loadLinuxLocalDelivery() (*localDeliverySnapshot, error) {
+func loadPlatformLocalDelivery() (*localDeliverySnapshot, error) {
 	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
 	if err != nil {
 		return nil, err

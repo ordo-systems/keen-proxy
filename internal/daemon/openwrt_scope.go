@@ -102,6 +102,12 @@ func (d *Daemon) startScopedDNS(cfg dnsfront.Config) error {
 		}, nil),
 	})
 	domains := scopedDomains(group)
+	if cfg.UDPFallback.IsValid() {
+		cfg.UDPFallbackOtherListen = cfg.Listen
+		if d.dns != nil {
+			cfg.UDPFallbackOtherListen = d.dns.Addr()
+		}
+	}
 	cfg.Listen = s.DNSListen
 	cfg.IPv4Only = true
 	cfg.BindInterface = s.Ingress
@@ -176,6 +182,7 @@ func (d *Daemon) closeDNSLocked() {
 	if d.dns != nil {
 		d.dns.Close()
 	}
+	d.retireDNSStatus(d.dnsPolicy != nil && d.dnsPolicy.DNS.UDPFallback != "")
 	d.dns, d.dnsPolicy = nil, nil
 	d.dnsBoundIfIndex = 0
 }

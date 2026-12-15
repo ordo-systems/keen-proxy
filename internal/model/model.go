@@ -337,6 +337,8 @@ type DNS struct {
 	Route      string `yaml:"route,omitempty" json:"route,omitempty"`
 	Connection string `yaml:"connection,omitempty" json:"connection,omitempty"`
 	Failure    string `yaml:"failure,omitempty" json:"failure,omitempty"`
+	// UDPFallback opts into a literal UDP resolver after direct encrypted fallback fails.
+	UDPFallback string `yaml:"udp_fallback,omitempty" json:"udp_fallback,omitempty"`
 	// BypassSources exempts listed LAN source addresses from IPv4 port 53 interception.
 	BypassSources []string `yaml:"bypass_sources,omitempty" json:"bypass_sources,omitempty"`
 	// ClientIPUpstream opts the exact, sole trusted DoH URL into receiving client identity.

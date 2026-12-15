@@ -12,6 +12,8 @@ Choose **Primary DNS** and optionally a different **Secondary DNS**. The seconda
 - **Via connection** uses an eligible connection or subscription and requires encrypted DNS (DoH or DoT). With **Strict: fail if unavailable**, DNS fails if the selected path is unavailable. **Allow encrypted direct fallback** lets KeenProxy retry the same encrypted servers directly instead.
 - **Legacy (system fallback)** can use the router's resolver if the configured ones don't respond.
 
+With **Via connection** and **Allow encrypted direct fallback**, you can separately enable unencrypted UDP fallback. It is off by default. In **UDP fallback server**, choose a provider or select **Custom DNS server** and enter its IP address and port. Then **Apply** the draft to use it for client queries that pass DNS filtering. KeenProxy uses it only if both encrypted paths fail at the transport level, not when a resolver returns a DNS error reply. Your ISP can read the names sent over this UDP leg. **Check DNS** can send its fixed `example.com` query in plaintext to the draft UDP resolver under the same failure conditions, even before **Apply**.
+
 In the two explicit modes (**Direct** and **Via connection**), a resolver specified by hostname needs a **Bootstrap IP** so KeenProxy can reach it without first asking DNS for its address. The provider picker fills known addresses.
 
 ## Example: send intercepted DNS via an existing tunnel
@@ -24,4 +26,4 @@ In the two explicit modes (**Direct** and **Via connection**), a resolver specif
 
 If KeenProxy sends a LAN resolver's queries back to that resolver, open **Advanced settings → Bypass DNS interception for source IPs**, enter the resolver's own IPv4 address (not its upstream), and apply. Remove the entry and apply again to restore interception. The encrypted-DNS controls cannot stop every app's DoH or cover IPv6. See the [full DNS guide](https://ordo-systems.github.io/keen-proxy/routing/#dns) before relying on them.
 
-Use **Discard** to undo a pending draft. If the DNS settings are already live, restore the previous resolvers, route and failure policy, then **Apply** and retry from the device.
+Use **Discard** to undo a pending draft. If the DNS settings are already live, restore the previous resolvers, route and fallback settings, then **Apply** and retry from the device.

@@ -158,6 +158,17 @@ export function draftReview(saved: Config | null, draft: Config | null, renamedF
         const to = b && Reflect.get(b, field)
         if (JSON.stringify(from) === JSON.stringify(to)) continue
         if (field === key || (field === 'name' && change !== 'changed')) continue
+        if (section === 'dns' && field === 'udp_fallback') {
+          // Explain opting in without sending either private endpoint to the view.
+          const wasEnabled = !!from
+          const isEnabled = !!to
+          if (wasEnabled || isEnabled) {
+            const text = wasEnabled === isEnabled ? t('review.endpointChanged')
+              : `${t(wasEnabled ? 'review.on' : 'review.off')} → ${t(isEnabled ? 'review.on' : 'review.off')}`
+            details.push(`${t('review.fields.udp_fallback')}: ${text}`)
+          }
+          continue
+        }
         const fields: readonly string[] = visible[section]
         if (!fields.includes(field)) {
           hidden = true

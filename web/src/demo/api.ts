@@ -265,6 +265,7 @@ export const api = {
     delete config.api.tls_key_file
     config.dns.upstreams = ['REDACTED']
     delete config.dns.client_ip_upstream
+    delete config.dns.udp_fallback
     delete config.dns.bypass_sources
     delete config.openwrt_scope
     delete config.interception_bypass

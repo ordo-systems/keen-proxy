@@ -59,6 +59,32 @@ func (d DNS) validClientIPUpstream() bool {
 	return err == nil && addr.Zone() == "" && (ip.IsLoopback() || ip.IsGlobalUnicast())
 }
 
+// validateDNSUDPFallback checks static policy and literal listener addresses.
+// The runtime must also check interface addresses, including wildcard listeners.
+func (c *Config) validateDNSUDPFallback(add func(string, ...any)) {
+	d := c.DNS
+	if d.UDPFallback == "" {
+		return
+	}
+	if d.Route != "connection" || d.Failure != "direct" {
+		add("dns.udp_fallback: requires route=connection and failure=direct")
+		return
+	}
+	endpoint, err := netip.ParseAddrPort(d.UDPFallback)
+	ip := endpoint.Addr()
+	if err != nil || endpoint.Port() == 0 || !ip.IsGlobalUnicast() || ip.Zone() != "" || ip.Is4In6() {
+		add("dns.udp_fallback: expected a literal unicast IP and port 1–65535 (bracket IPv6)")
+		return
+	}
+	targetsListener := func(raw string) bool {
+		listen, _ := netip.ParseAddrPort(raw)
+		return listen.Port() == endpoint.Port() && listen.Addr().Unmap().WithZone("") == ip
+	}
+	if targetsListener(d.Listen) || c.OpenWrtScope != nil && targetsListener(c.OpenWrtScope.DNSListen) {
+		add("dns.udp_fallback: must not target a configured DNS listener")
+	}
+}
+
 // validateFeatures checks schema, DNS route safety, filter sources, and preset metadata.
 func (c *Config) validateFeatures(add func(string, ...any)) {
 	if c.SchemaVersion != 1 {
@@ -92,6 +118,7 @@ func (c *Config) validateFeatures(add func(string, ...any)) {
 			add("dns.fallback: %v", err)
 		}
 	}
+	c.validateDNSUDPFallback(add)
 	if d.Route != "" {
 		if len(d.Upstreams) == 0 {
 			add("dns.upstreams: at least one server is required")

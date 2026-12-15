@@ -66,6 +66,8 @@ type Daemon struct {
 	filters           *filterlist.Manager
 	featureMu         sync.Mutex
 	dnsInfo           DNSInfo
+	dnsStatusEpoch    uint64 // fences resolver callbacks across listener replacement; protected by featureMu
+	dnsUDPAttempted   bool   // open plaintext fallback episode, protected by featureMu
 	domains           *domaincache.Cache
 	domainSlots       chan struct{}
 	domainWake        chan struct{}
@@ -588,6 +590,9 @@ func (d *Daemon) startDNS(primaryIfIndex int) error {
 		s.Close()
 		return err
 	}
+	if cfg.UDPFallback.IsValid() {
+		cfg.Listen = s.Addr() // exact ordinary inlet for the scoped listener's recursion guard
+	}
 	if err := d.startScopedDNS(cfg); err != nil {
 		s.Close()
 		return err
@@ -607,6 +612,19 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 	}
 	m := lists.New(blocks)
 	cfg := d.dnsConfig(d.cfg.DNS, d.cfg)
+	d.featureMu.Lock()
+	epoch := d.dnsStatusEpoch
+	d.featureMu.Unlock()
+	cfg.UDPFallback = dnsUDPFallbackEndpoint(d.cfg.DNS)
+	if cfg.UDPFallback.IsValid() {
+		cfg.UDPFallbackOtherListen = scopedDNSListen(d.cfg)
+		cfg.UDPFallbackLocal = engine.LocalDelivery
+		cfg.AllowUDPFallback = func(ctx context.Context) bool {
+			gen, _ := ctx.Value(dnsQueryGenerationKey{}).(engine.Generation)
+			return gen != (engine.Generation{}) && gen == d.eng.Generation()
+		}
+		cfg.OnUDPFallback = func() { d.recordUDPFallbackAttempt(epoch) }
+	}
 	cfg.Admission = &d.dnsAdmission
 	if d.cfg.DNS.Route == "connection" {
 		cfg.SnapshotQuery = d.snapshotDNSQuery
@@ -630,7 +648,7 @@ func (d *Daemon) dnsListenerConfig() dnsfront.Config {
 		}
 		return d.filters.Match(name)
 	}
-	cfg.OnRoute = d.recordDNSRoute
+	cfg.OnRoute = func(route string) { d.recordDNSRoute(epoch, route) }
 	cfg.OnBlock = d.recordDNSBlock
 	return cfg
 }

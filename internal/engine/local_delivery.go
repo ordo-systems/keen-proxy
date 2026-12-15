@@ -18,6 +18,13 @@ const (
 
 var ipv4LimitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
 
+// LocalDelivery reports whether a destination may reach a local listener. It
+// reads fresh routing state for infrequent recursion checks and fails closed.
+func LocalDelivery(addr netip.Addr) bool {
+	snapshot, err := loadPlatformLocalDelivery()
+	return err != nil || snapshot.receives(addr)
+}
+
 // localDeliverySnapshot is an immutable view of destinations delivered locally
 // by this host under normal routing (excluding TPROXY policy tables). A nil or
 // invalid snapshot fails closed so uncertain listener-port flows are never

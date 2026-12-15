@@ -9,10 +9,10 @@ import (
 )
 
 func newPlatformLocalDelivery(logger log.ContextLogger) *localDeliveryTracker {
-	return newLocalDeliveryTracker(logger, loadInterfaceLocalDelivery, nil)
+	return newLocalDeliveryTracker(logger, loadPlatformLocalDelivery, nil)
 }
 
-func loadInterfaceLocalDelivery() (*localDeliverySnapshot, error) {
+func loadPlatformLocalDelivery() (*localDeliverySnapshot, error) {
 	assigned, err := net.InterfaceAddrs()
 	if err != nil {
 		return nil, err

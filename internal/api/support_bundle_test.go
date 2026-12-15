@@ -70,6 +70,47 @@ func readSupportBundle(t *testing.T, s *Server) map[string]string {
 	return files
 }
 
+func TestSupportBundlePreservesDNSUDPFallbackEventsWithoutPrivateDetails(t *testing.T) {
+	const endpoint = "10.20.0.54:5353"
+	s, d := newServer()
+	d.cfg.DNS.UDPFallback = endpoint
+	d.journals[journal.Audit].Add(journal.Entry{
+		Actor: "dns", Action: "Unencrypted DNS fallback attempted", Target: "dns", Result: "warn",
+		Details: "timeout at " + endpoint + " for private-query.example",
+	})
+	d.journals[journal.Audit].Add(journal.Entry{
+		Actor: "dns", Action: "Encrypted DNS restored", Target: "dns", Result: "ok",
+		Details: "private-resolver.example",
+	})
+	files := readSupportBundle(t, s)
+	for name, data := range files {
+		for _, private := range []string{"10.20.0.54", "private-query.example", "private-resolver.example"} {
+			if strings.Contains(data, private) {
+				t.Errorf("%s exposes %q", name, private)
+			}
+		}
+	}
+	details := map[string]string{
+		"Unencrypted DNS fallback attempted": "timeout",
+		"Encrypted DNS restored":             "",
+	}
+	dec := json.NewDecoder(strings.NewReader(files["journals/audit.jsonl"]))
+	for dec.More() {
+		var event journal.Entry
+		if err := dec.Decode(&event); err != nil {
+			t.Fatal(err)
+		}
+		want, ok := details[event.Action]
+		if !ok || event.Actor != "dns" || event.Target != "dns" || event.Details != want {
+			t.Fatalf("unexpected support event: %+v", event)
+		}
+		delete(details, event.Action)
+	}
+	if len(details) != 0 {
+		t.Fatalf("missing support events: %v", details)
+	}
+}
+
 func TestSupportBundleInterceptionBypass(t *testing.T) {
 	const primary, guest = "private-lan", "private-guest"
 	const source, destination = "192.0.2.0/28", "198.51.100.27"

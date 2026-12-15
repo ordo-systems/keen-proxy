@@ -174,6 +174,14 @@ func dnsDestinationsApproved(current, next *model.Config) bool {
 	if after.Route == "" && after.Fallback != "" && !sameDNSFallback(before, after) {
 		return false
 	}
+	// The opt-in UDP fallback uses the literal endpoint, never a bootstrap pin.
+	if after.UDPFallback != "" {
+		old, oldErr := netip.ParseAddrPort(before.UDPFallback)
+		next, nextErr := netip.ParseAddrPort(after.UDPFallback)
+		if oldErr != nil || nextErr != nil || old != next {
+			return false
+		}
+	}
 	var approved map[dnsDestination]struct{}
 	for _, raw := range after.Upstreams {
 		u, err := model.ParseUpstream(raw)

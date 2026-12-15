@@ -110,6 +110,26 @@ The KeenProxy DNS listener may return `SERVFAIL` while **Apply** switches the ru
 
 Use your router's actual network test procedure to evaluate UDP/TCP interception and encrypted-DNS handling. Applications can use their own resolvers. The UI and demo do not establish universal DNS-leak protection.
 
+### Unencrypted UDP fallback { #dns-udp-fallback }
+
+This last resort is available only with **Via connection** and **Allow encrypted direct fallback** (`dns.route: connection`, `dns.failure: direct`). In **Settings → DNS**, select **Allow unencrypted UDP DNS as a last resort**. No server is selected by default, and choosing a provider for the primary DNS servers does not set the UDP fallback. In **UDP fallback server**, choose a UDP provider from the catalog or select **Custom DNS server** and enter its IP address and port. Selecting a provider only sets its numeric IP address and port in the draft; it does not run **Check DNS** or **Apply**. Review the draft and choose **Apply**. The saved address and port work without the catalog. Your ISP or anyone else on the network path can read the queried names on this unencrypted leg.
+
+For each client query that KeenProxy forwards upstream after DNS filtering, it tries the configured encrypted resolvers through the connection first, then directly if needed. KeenProxy tries the configured UDP resolver directly only if every configured encrypted resolver has failed at the transport level on both paths. A valid DNS reply, including `SERVFAIL`, `REFUSED`, or `NXDOMAIN`, ends the retries. The fallback does not bypass DNS filtering or routing policy.
+
+With UDP fallback enabled, KeenProxy allows up to 4 seconds for upstream resolution, budgeting 1.5 seconds per encrypted path (3 seconds total). On each path, one configured resolver gets up to 1.5 seconds; with two or more, each attempt gets up to 750 ms. Fast failures leave time to try more resolvers within the path budget.
+
+If the tunnel path runs out of time, KeenProxy still tries the direct encrypted path. In a shortened attempt, a non-timeout transport error before the deadline counts as a failure for UDP fallback and follows the usual cooldown rules; a timeout does not count. If neither path returns a valid reply and the path budget caused any attempt to be skipped or to run out of time before its normal deadline, KeenProxy returns `SERVFAIL` without sending a UDP query. Configure one or two encrypted resolvers if you need UDP fallback when none of them responds.
+
+A transport failure starts a 30-second cooldown for that resolver on that path only. Cooldown changes only the order: on each encrypted path, KeenProxy tries resolvers outside cooldown first. A valid reply immediately restores the resolver's priority on that path; further failures during cooldown do not extend it.
+
+If the UDP resolver returns a truncated reply (the TC flag is set), KeenProxy passes it on without retrying that resolver over TCP. If the client retries over TCP to KeenProxy, the same DNS fallback policy applies: if the query reaches the fallback resolver again, KeenProxy still uses UDP upstream. Large answers, such as DNSKEY records or large TXT records, may therefore remain truncated even when the client retries over TCP.
+
+Client queries use only applied settings. The explicit **Check DNS** action tests the draft and can send its fixed `example.com` query in plaintext to the draft UDP resolver before **Apply** if both encrypted paths fail. Protected connection probes, background domain refreshes, domain previews, GeoIP lookups, internal FakeIP lookups for real IPv4 addresses, and other service calls do not use this UDP fallback. In a tokenless session, enabling the fallback or changing its address or port requires the panel token for both the check and **Apply**.
+
+In YAML, `dns.udp_fallback` takes a literal unicast IP and a numeric port from 1 to 65535. Private IPs are allowed. Example address formats are `192.0.2.53:53` and `[2001:db8::53]:53`; replace these documentation addresses with your resolver's address. IPv6 requires brackets. Hostnames, IPv6 zones, IPv4-mapped IPv6, loopback, link-local, multicast, unspecified addresses, and addresses pointing to a KeenProxy DNS listener are not allowed.
+
+Turn the option off and apply to remove the UDP fallback. In YAML, omit the field or set it to `""` to leave it off. Older configurations without this field keep their existing behavior. This is separate from the legacy system-resolver fallback (`dns.fallback`) and does not change strict mode.
+
 ### FakeIP { #fake-ip }
 
 FakeIP lets KeenProxy recover the domain from a synthetic IPv4 address even when the application connection has no readable hostname. Enable it [in the group editor](user-guide.md#group-fake-ip), not in DNS settings. In YAML, `groups[].fake_ip` is optional and defaults to `false`.

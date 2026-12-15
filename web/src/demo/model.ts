@@ -3,7 +3,7 @@ import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
 import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit, simulatedSubscription } from '../activation.ts'
 import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
-import { dnsTunnelError, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL } from '../dnsSettings.ts'
+import { dnsTunnelError, dnsUDPListenerConflict, dnsUDPOptInAvailable, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL, validDNSUDPEndpoint } from '../dnsSettings.ts'
 import { inspectFakeIPGroup } from '../fakeIP.ts'
 import { isGeoDownloadConnection } from '../geoip.ts'
 import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../groups.ts'
@@ -88,8 +88,15 @@ function isResolverIP(value: unknown): boolean {
 }
 
 // The router requires encrypted upstreams for tunnel DNS and IP pins for names.
-function validateDNSUpstreams(dns: Config['dns']) {
-  const { upstreams, bootstrap, route, client_ip_upstream } = dns
+function validateDNSUpstreams(dns: Config['dns'], scopedDNSListen?: string) {
+  const { upstreams, bootstrap, route, client_ip_upstream, udp_fallback, listen } = dns
+  if (udp_fallback != null && udp_fallback !== '') {
+    if (!dnsUDPOptInAvailable(dns)) throw new Error('dns.udp_fallback: requires route=connection and failure=direct')
+    if (!validDNSUDPEndpoint(udp_fallback)) throw new Error('dns.udp_fallback: expected a unicast IP address and nonzero port')
+    if (dnsUDPListenerConflict(udp_fallback, listen, scopedDNSListen)) {
+      throw new Error('dns.udp_fallback: must not target a configured DNS listener')
+    }
+  }
   if (client_ip_upstream != null && client_ip_upstream !== '') {
     if (route !== 'direct' || upstreams?.length !== 1 || upstreams[0] !== client_ip_upstream) {
       throw new Error('dns.client_ip_upstream: must match the sole upstream with route=direct')
@@ -317,7 +324,7 @@ function validate(config: Config) {
       dnsVPNInterfaces(demoDNSVPNInterfaces, config.lan), config.lan)
     if (error) throw new Error(error)
   }
-  validateDNSUpstreams(config.dns)
+  validateDNSUpstreams(config.dns, config.openwrt_scope?.dns_listen)
   const sources = config.dns.bypass_sources
   if (sources != null && !Array.isArray(sources)) throw new Error('dns.bypass_sources: expected a list of unicast IPv4 addresses')
   for (const [index, source] of sources?.entries() ?? []) {
@@ -415,6 +422,7 @@ export function createDemo(now: () => number = () => Date.now()) {
     }
     if (!saved.dns.bypass_sources?.length) delete saved.dns.bypass_sources
     if (!saved.dns.client_ip_upstream) delete saved.dns.client_ip_upstream
+    if (!saved.dns.udp_fallback) delete saved.dns.udp_fallback
     // Null is inherit. Persist omission, never zero.
     if (saved.system == null || saved.system.memory_limit_mib == null) {
       if (saved.system) delete saved.system.memory_limit_mib

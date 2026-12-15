@@ -84,6 +84,69 @@ export function dnsUpstreamsIncomplete(current: string[], saved: string[]): bool
   return !primary || (current.length > 1 && (!secondary || primary === secondary))
 }
 
+// Plain DNS is an optional third leg, never a primary or strict-mode resolver.
+export function dnsUDPOptInAvailable(dns: DNSConfig): boolean {
+  return dns.route === 'connection' && dns.failure === 'direct'
+}
+
+// Only an explicit check can create an empty endpoint in the local draft.
+// Apply rejects that incomplete draft; imported/saved empty values mean off.
+export function setDNSUDPOptIn(dns: DNSConfig, enabled: boolean) {
+  if (enabled && dnsUDPOptInAvailable(dns)) dns.udp_fallback ??= ''
+  else delete dns.udp_fallback
+}
+
+export function changeDNSFailure(dns: DNSConfig, failure: DNSConfig['failure']) {
+  dns.failure = failure
+  if (!dnsUDPOptInAvailable(dns)) delete dns.udp_fallback
+}
+
+// canonicalEntry spells mapped addresses with a dotted IPv4 tail.
+const mappedIPv4Prefix = /^::ffff:(?=\d+\.)/
+
+function literalDNSAddrPort(raw: unknown) {
+  if (typeof raw !== 'string') return
+  const endpoint = /^(?:([\d.]+)|\[([\da-f:.]+)(%[\s\S]+)?\]):(\d+)$/i.exec(raw)
+  if (!endpoint || endpoint[0] !== raw) return
+  const [, v4, v6, zone, portText] = endpoint
+  const port = Number(portText)
+  if (port > 65535 || (v6 !== undefined && !v6.includes(':'))) return
+  const ip = canonicalEntry(v4 ?? v6!)
+  if (ip.type !== 'ip_cidr') return
+  return { host: ip.value.split('/', 1)[0]!, port, zone }
+}
+
+// Match the server's literal unicast endpoint checks, while allowing private IPs.
+export function validDNSUDPEndpoint(raw: unknown): boolean {
+  const endpoint = literalDNSAddrPort(raw)
+  if (!endpoint || !endpoint.port || endpoint.zone) return false
+  const { host } = endpoint
+  if (!host.includes(':')) {
+    const first = Number(host.split('.', 1)[0])
+    return first !== 127 && !(first >= 224 && first <= 239) &&
+      !host.startsWith('169.254.') && host !== '0.0.0.0' && host !== '255.255.255.255'
+  }
+  return host !== '::' && host !== '::1' && !/^(?:fe[89ab][\da-f]:|ff[\da-f]{2}:)/i.test(host) &&
+    !mappedIPv4Prefix.test(host)
+}
+
+// Catalog UDP addresses are bare literals; encrypted bootstrap addresses are not UDP choices.
+export function dnsUDPProfileEndpoint(ip?: string): string | undefined {
+  if (!ip) return
+  const endpoint = ip.includes(':') ? `[${ip}]:53` : `${ip}:53`
+  if (validDNSUDPEndpoint(endpoint)) return endpoint
+}
+
+// The static check compares concrete addresses only; detecting wildcard/self
+// collisions needs the real router's interface and listener inventory.
+export function dnsUDPListenerConflict(fallback: string, ...listenAddresses: (string | undefined)[]): boolean {
+  const endpoint = literalDNSAddrPort(fallback)
+  return !!endpoint && listenAddresses.some(raw => {
+    const listen = literalDNSAddrPort(raw)
+    return listen?.port === endpoint.port && listen.host.replace(mappedIPv4Prefix, '') === endpoint.host
+  })
+}
+
 // Opaque URLs preserve host names for exact bootstrap lookups, unlike HTTPS URL normalization.
 export function parseResolverURL(raw: string): { protocol: string; host: string; port: string } | undefined {
   const scheme = /^(https|tls|udp):\/\//i.exec(raw)?.[1]
@@ -134,6 +197,7 @@ export function eligibleDoHResolver({ route, upstreams, bootstrap }: DNSConfig) 
 export function editDNSResolver(dns: DNSConfig, changes: Partial<Pick<DNSConfig, 'upstreams' | 'route' | 'bootstrap'>>) {
   const prior = dns.client_ip_upstream ? eligibleDoHResolver(dns) : undefined
   Object.assign(dns, changes)
+  if (Object.hasOwn(changes, 'route') && !dnsUDPOptInAvailable(dns)) delete dns.udp_fallback
   if (!dns.client_ip_upstream) return
   const current = eligibleDoHResolver(dns)
   if (!current || current.url !== dns.client_ip_upstream || current.url !== prior?.url || current.address !== prior.address) {

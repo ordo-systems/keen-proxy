@@ -64,7 +64,7 @@ func (s *Server) ResolveFakeIP(ctx context.Context, req *dns.Msg, peer netip.Add
 		}
 		ctx = context.WithValue(ctx, clientKey{}, peer.String())
 	}
-	upstream, when := s.resolve(ctx, req)
+	upstream, when := s.resolve(ctx, req, legacyFallback)
 	if when.IsZero() || upstream.Rcode != dns.RcodeSuccess || upstream.Truncated {
 		return nil, errors.New("FakeIP real resolution failed")
 	}

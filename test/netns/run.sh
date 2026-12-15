@@ -52,6 +52,7 @@ ip netns exec wan dnsmasq -k --no-resolv --no-hosts --listen-address=198.51.100.
 	--local-ttl=5 --address=/fallback.test/198.51.100.5 --address=/unrelated.test/198.51.100.5 \
 	--host-record=first-udp.cold.test,198.51.100.7,30 --host-record=first-tcp.cold.test,198.51.100.8,30 \
 	--host-record=direct.fake.test,tunnel.fake.test,ip-rule.fake.test,203.0.113.80,60 \
+	--host-record=example.com,198.51.100.2,60 \
 	--dns-rr="fallback.test,65,$ECH_RDATA" --dns-rr="unrelated.test,65,$ECH_RDATA" \
 	--address=/example.test/198.51.100.2 --address=/ads.test/198.51.100.2 --log-queries --log-facility=/tmp/dnsmasq.log &
 ip netns exec wan python3 -u -m http.server 80 --bind 198.51.100.3 >/tmp/http.log 2>&1 &
@@ -730,6 +731,86 @@ apply_snapshot <"$ACTIVATION_TMP/baseline.json" || fail "restore baseline after 
 native_srs_http restored "$srs_match" 198.51.100.1
 native_srs_http restored "$srs_other" 198.51.100.1
 ok "native SRS survives restart and Previous Apply without re-upload; removing it restores baseline routing"
+
+# --- Optional plaintext DNS fallback after tunnel and direct DoT fail.
+udp_fallback_draft() {
+	python3 - "$ACTIVATION_TMP/baseline.json" "$1" <<'PY'
+import json, sys
+
+with open(sys.argv[1]) as f:
+    config = json.load(f)
+# Keep the local block, but remove routing groups that cause DNS prefetch.
+config["groups"] = [g for g in config["groups"] if g["target"] == "block"]
+dns = config["dns"]
+# The existing WAN resolver also listens on 53; sharing its port is allowed.
+dns.update(listen="0.0.0.0:53", route="connection", connection="vless", failure="direct",
+           upstreams=["tls://198.51.100.3:8853"])
+dns.pop("udp_fallback", None)
+if sys.argv[2]:
+    dns["udp_fallback"] = sys.argv[2]
+print(json.dumps(config))
+PY
+}
+udp_fallback_seen() ( # name, cumulative WAN datagrams, resolver queries
+	packets=$(ip netns exec wan iptables -w -t mangle -n -v -x -L PREROUTING |
+		awk '$3 == "DNS_UDP_FALLBACK_SEEN" {print $1}')
+	[ "$packets" = "$2" ] || fail "DNS UDP fallback $1: expected $2 cumulative WAN datagrams, got '$packets'"
+	awk -v start="$udp_fallback_log_start" -v name="$1" -v want="$3" '
+		NR > start && NF >= 4 && $(NF-3) == "query[A]" && $(NF-2) == name {
+			seen++
+			if ($NF != "198.51.100.1") wrong_peer = 1
+		}
+		END {exit (wrong_peer || seen != want)}
+	' /tmp/dnsmasq.log || fail "DNS UDP fallback $1: expected $3 WAN resolver queries from the router"
+)
+udp_fallback_query() ( # name, status, answer, cumulative WAN datagrams, resolver queries
+	reply=$(ip netns exec client dig -b 192.168.77.10 +notcp +ignore +noedns \
+		+noall +comments +answer +time=12 +tries=1 @198.51.100.3 "$1" A) || fail "DNS UDP fallback query $1"
+	printf '%s\n' "$reply" | grep -Fq "status: $2," || fail "DNS UDP fallback $1: expected $2, got $reply"
+	answer=$(printf '%s\n' "$reply" | awk '$4 == "A" {print $5}')
+	[ "$answer" = "$3" ] || fail "DNS UDP fallback $1: expected answer '$3', got '$answer'"
+	udp_fallback_seen "$1" "$4" "$5"
+)
+
+# TCP 8853 is closed in WAN. Observe actual arriving UDP datagrams on eth0,
+# separately from dnsmasq's query/peer log (which also sees locally relayed queries).
+udp_fallback_draft '' >"$ACTIVATION_TMP/dns-udp-off.json"
+udp_fallback_draft '198.51.100.3:53' >"$ACTIVATION_TMP/dns-udp-on.json"
+apply_snapshot <"$ACTIVATION_TMP/dns-udp-off.json" || fail "apply encrypted DNS without UDP fallback"
+udp_fallback_log_start=$(wc -l </tmp/dnsmasq.log)
+ip netns exec wan iptables -w -t mangle -N DNS_UDP_FALLBACK_SEEN
+ip netns exec wan iptables -w -t mangle -A PREROUTING -i eth0 -d 198.51.100.3 -p udp --dport 53 -j DNS_UDP_FALLBACK_SEEN
+udp_fallback_query udp-fallback-before.example.test SERVFAIL '' 0 0
+api_post dns/check "$(cat "$ACTIVATION_TMP/dns-udp-on.json")" | python3 -c '
+import json, sys
+probe = json.load(sys.stdin)
+assert probe["rcode"] == 0 and probe["route"] == "udp-fallback", probe
+' || fail "DNS check through draft UDP fallback"
+udp_fallback_seen example.com 1 1
+udp_fallback_query udp-fallback-unapplied.example.test SERVFAIL '' 1 0
+apply_snapshot <"$ACTIVATION_TMP/dns-udp-on.json" || fail "enable UDP DNS fallback through Apply"
+udp_fallback_query udp-fallback-enabled.example.test NOERROR 198.51.100.2 2 1
+udp_fallback_query udp-fallback-blocked.ads.test NOERROR 0.0.0.0 2 0
+apply_snapshot <"$ACTIVATION_TMP/dns-udp-off.json" || fail "disable UDP DNS fallback through Apply"
+udp_fallback_query udp-fallback-after.example.test SERVFAIL '' 2 0
+
+# Add a kernel local route after Apply, without assigning an interface address.
+# Count and reject any attempted self-send before it can recurse into the listener.
+udp_fallback_draft '203.0.113.77:53' >"$ACTIVATION_TMP/dns-udp-self.json"
+iptables -w -I OUTPUT -d 203.0.113.77 -p udp --dport 53 -m comment --comment DNS_UDP_FALLBACK_SELF -j REJECT
+apply_snapshot <"$ACTIVATION_TMP/dns-udp-self.json" || fail "apply UDP DNS fallback before local route exists"
+ip route add local 203.0.113.77/32 dev lo
+udp_fallback_query udp-fallback-self.example.test SERVFAIL '' 2 0
+self_packets=$(iptables -w -n -v -x -L OUTPUT | awk '$3 == "REJECT" && /DNS_UDP_FALLBACK_SELF/ {print $1}')
+[ "$self_packets" = 0 ] || fail "DNS UDP fallback attempted self-delivery ($self_packets datagrams)"
+ip route del local 203.0.113.77/32 dev lo
+iptables -w -D OUTPUT -d 203.0.113.77 -p udp --dport 53 -m comment --comment DNS_UDP_FALLBACK_SELF -j REJECT
+
+ip netns exec wan iptables -w -t mangle -D PREROUTING -i eth0 -d 198.51.100.3 -p udp --dport 53 -j DNS_UDP_FALLBACK_SEEN
+ip netns exec wan iptables -w -t mangle -X DNS_UDP_FALLBACK_SEEN
+apply_snapshot <"$ACTIVATION_TMP/baseline.json" || fail "restore configuration after UDP DNS fallback"
+ok "DNS UDP fallback: only the explicit draft probe and the enabled client query reached WAN, one datagram each"
+ok "DNS UDP fallback: remote listener-numbered port works, kernel local route sends no self datagrams"
 
 activation_cleanup
 ACTIVATION_TMP=""

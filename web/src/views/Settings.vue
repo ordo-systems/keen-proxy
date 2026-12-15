@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
 import DNSSettings from '../components/DNSSettings.vue'
+import DraftActions from '../components/DraftActions.vue'
 import YAMLSettings from '../components/YAMLSettings.vue'
 import UpdateSettings from '../components/UpdateSettings.vue'
 import SystemSettings from '../components/SystemSettings.vue'
@@ -56,6 +57,9 @@ const scopeRuntime = computed(() => {
   return appliedScope.value && !statusError && status?.config_revision === revision ? status?.openwrt_scope : undefined
 })
 watch([section, () => route.hash, scopeCapability], ([value, hash]) => {
+  if (value === 'dns' && hash === '#dns-udp-fallback') {
+    document.getElementById('dns-udp-fallback')?.scrollIntoView()
+  }
   if (value !== 'network') return
   if (hash === '#openwrt-scope-settings' || hash === '#interception-settings') {
     const target = document.getElementById(hash.slice(1)) ??
@@ -323,6 +327,7 @@ const themeOptions = computed(() => [
         <div class="settings-fields"><SystemSettings /></div>
       </section>
     </div>
+    <DraftActions settings :dns-warning-visible="section === 'dns'" />
   </div>
 </template>
 

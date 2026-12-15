@@ -1,11 +1,20 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { dnsTunnelChoices, dnsTunnelError, dnsVPNInterfaces, dnsUpstreamsIncomplete, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../src/dnsSettings.ts'
+import { dnsTunnelChoices, dnsTunnelError, dnsUDPProfileEndpoint, dnsVPNInterfaces, dnsUpstreamsIncomplete, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../src/dnsSettings.ts'
 import type { Connection, DNSConfig, RouterInterface } from '../src/types'
 
 const primary = 'https://one.example/dns-query'
 const secondary = 'tls://two.example:853'
 const extra = '192.0.2.53'
+
+test('UDP provider addresses become explicit port 53 endpoints only for usable literals', () => {
+  assert.equal(dnsUDPProfileEndpoint('76.76.2.2'), '76.76.2.2:53')
+  assert.equal(dnsUDPProfileEndpoint('2001:db8::53'), '[2001:db8::53]:53')
+  for (const address of ['', undefined, 'dns.example', 'https://192.0.2.53/dns-query',
+    '192.0.2.53:5353', '127.0.0.1', '224.0.0.1', 'fe80::53%eth0', '::ffff:192.0.2.53']) {
+    assert.equal(dnsUDPProfileEndpoint(address), undefined, address)
+  }
+})
 
 test('an unchanged legacy list does not block an unrelated edit', () => {
   assert.equal(dnsUpstreamsIncomplete([], []), false)

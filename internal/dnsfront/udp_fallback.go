@@ -142,10 +142,11 @@ func (s *Server) resolveWithUDPFallback(caller context.Context, req *dns.Msg) (*
 				break
 			}
 			deadline := now.Add(attemptLimit)
-			// Classify a clipped slot before I/O, not by its eventual timeout error.
 			clipped := boundLegs && legDeadline.Before(deadline)
 			attemptCtx, cancel := context.WithDeadline(legCtx, deadline)
 			resp, err := s.exchangeTransport(attemptCtx, attempt.Upstream, req, leg == 1, true)
+			// Socket deadlines can fire before the context timer reports expiry.
+			legExpired := boundLegs && (!time.Now().Before(legDeadline) || legCtx.Err() != nil)
 			cancel()
 			if err == nil {
 				attempt.record(leg, true)
@@ -154,7 +155,8 @@ func (s *Server) resolveWithUDPFallback(caller context.Context, req *dns.Msg) (*
 			if s.udpQueryCanceled(ctx) || errors.Is(err, context.Canceled) {
 				return failure()
 			}
-			if clipped || isExchangeSetupError(err) {
+			// A shortened slot can prove an explicit failure, but not a timeout.
+			if legExpired || (clipped && isExchangeTimeout(err)) || isExchangeSetupError(err) {
 				allTransportFailures = false
 				continue
 			}

@@ -118,7 +118,7 @@ For each client query that KeenProxy forwards upstream after DNS filtering, it t
 
 With UDP fallback enabled, KeenProxy allows up to 4 seconds for upstream resolution, budgeting 1.5 seconds per encrypted path (3 seconds total). On each path, one configured resolver gets up to 1.5 seconds; with two or more, each attempt gets up to 750 ms. Fast failures leave time to try more resolvers within the path budget.
 
-If the tunnel path runs out of time, KeenProxy still tries the direct encrypted path. If neither path returns a valid reply and any attempt was skipped or cut short by the path budget, KeenProxy returns `SERVFAIL` without sending a UDP query. Configure one or two encrypted resolvers if you need UDP fallback when none of them responds.
+If the tunnel path runs out of time, KeenProxy still tries the direct encrypted path. In a shortened attempt, a non-timeout transport error before the deadline counts as a failure for UDP fallback and follows the usual cooldown rules; a timeout does not count. If neither path returns a valid reply and the path budget caused any attempt to be skipped or to run out of time before its normal deadline, KeenProxy returns `SERVFAIL` without sending a UDP query. Configure one or two encrypted resolvers if you need UDP fallback when none of them responds.
 
 A transport failure starts a 30-second cooldown for that resolver on that path only. Cooldown changes only the order: on each encrypted path, KeenProxy tries resolvers outside cooldown first. A valid reply immediately restores the resolver's priority on that path; further failures during cooldown do not extend it.
 

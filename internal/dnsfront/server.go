@@ -769,13 +769,17 @@ func fallbackFailureReason(ctx context.Context, err error) string {
 	if cause := ctx.Err(); cause != nil {
 		err = cause
 	}
-	var timeout net.Error
 	switch {
 	case errors.Is(err, context.Canceled):
 		return "canceled"
-	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &timeout) && timeout.Timeout():
+	case isExchangeTimeout(err):
 		return "timeout"
 	default:
 		return "transport"
 	}
+}
+
+func isExchangeTimeout(err error) bool {
+	var timeout net.Error
+	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout())
 }

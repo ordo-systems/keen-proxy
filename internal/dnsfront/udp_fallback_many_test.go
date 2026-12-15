@@ -2,8 +2,10 @@ package dnsfront
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"testing"
@@ -23,6 +25,10 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 		fastFailure
 		clippedLast
 		clippedLastFast
+		clippedLastValid
+		clippedLastSetup
+		clippedLastNetTimeout
+		clippedLastLateError
 	)
 	const incomplete, some = -1, -2
 	fixtures := make(chan struct{}, 4) // Each case opens several TLS listeners.
@@ -40,7 +46,12 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 				{"fast-direct-control", slowAnswer, fastAnswer, directIP, some, 1},
 				{"incomplete-tunnel", silent, fastFailure, "", incomplete, size},
 				{"clipped-direct", fastFailure, clippedLast, "", size, size},
-				{"clipped-direct-fast", fastFailure, clippedLastFast, "", size, size},
+				{"clipped-direct-fast", fastFailure, clippedLastFast, udpIP, size, size},
+				{"clipped-direct-valid", fastFailure, clippedLastValid, directIP, size, size},
+				{"clipped-direct-canceled", fastFailure, clippedLast, "", size, size},
+				{"clipped-setup", clippedLastSetup, clippedLastSetup, "", size - 1, size - 1},
+				{"clipped-tunnel-net-timeout", clippedLastNetTimeout, fastFailure, "", size - 1, size},
+				{"clipped-tunnel-late-error", clippedLastLateError, fastFailure, "", size - 1, size},
 				{"both-silent", silent, silent, "", incomplete, incomplete},
 				{"all-fail-fast", fastFailure, fastFailure, udpIP, size, size},
 				{"caller-canceled", silent, silent, "", 1, 0},
@@ -51,14 +62,25 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 				if tc.name == "caller-canceled" && size != 6 {
 					continue
 				}
-				if tc.name == "clipped-direct-fast" && (protocol != "doh" || size != 4) {
+				if tc.tunnel == clippedLastLateError {
+					if protocol != "dot" || size != 4 {
+						continue
+					}
+				} else if strings.HasPrefix(tc.name, "clipped-") && tc.name != "clipped-direct" && (protocol != "doh" || size != 4) {
 					continue
 				}
 				t.Run(fmt.Sprintf("%s/%d/%s", protocol, size, tc.name), func(t *testing.T) {
 					t.Parallel()
 					fixtures <- struct{}{}
 					t.Cleanup(func() { <-fixtures }) // Release after the listeners close.
-					started := make(chan struct{})
+					cancelReady := make(chan struct{})
+					cancelAt := ""
+					switch tc.name {
+					case "caller-canceled":
+						cancelAt = "tunnel1"
+					case "clipped-direct-canceled":
+						cancelAt = fmt.Sprintf("direct%d", size)
+					}
 					var first sync.Once
 					var mu sync.Mutex
 					var events []fallbackSocketEvent
@@ -66,7 +88,9 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 						mu.Lock()
 						events = append(events, fallbackSocketEvent{stage, time.Now()})
 						mu.Unlock()
-						first.Do(func() { close(started) })
+						if stage == cancelAt {
+							first.Do(func() { close(cancelReady) })
+						}
 					}
 					handle := func(leg string, i int, m mode, ip string) func(*dns.Msg) *dns.Msg {
 						return func(q *dns.Msg) *dns.Msg {
@@ -86,11 +110,20 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 							case slowAnswer:
 								time.Sleep(900 * time.Millisecond)
 							case fastAnswer:
-							case clippedLast, clippedLastFast, fastFailure:
-								if m == clippedLast && i == size-1 {
-									return nil
+							case clippedLast, clippedLastFast, clippedLastValid, clippedLastSetup, clippedLastNetTimeout, clippedLastLateError, fastFailure:
+								if i == size-1 {
+									switch m {
+									case clippedLast:
+										return nil
+									case clippedLastValid:
+										return makeAReply(q, ip)
+									}
 								}
-								if m != fastFailure && i < 2 {
+								if m == clippedLastLateError {
+									if i == 0 {
+										return nil // Let a full slot elapse on the real TLS socket.
+									}
+								} else if m != fastFailure && i < 2 {
 									// Leave time to reach the last server, but less than one full slot.
 									time.Sleep(500 * time.Millisecond)
 								}
@@ -104,6 +137,7 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 						}
 					}
 					tunnelAddrs := make(map[string]string, size)
+					var lastAddr string
 					cfg := Config{
 						Bootstrap:        make(map[string]string),
 						RequireBootstrap: true,
@@ -111,6 +145,31 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 						Route:            "connection:fixture",
 						DirectFallback:   true,
 						DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+							if addr == lastAddr {
+								switch tc.tunnel {
+								case clippedLastNetTimeout:
+									record("tunnel-last-dial")
+									if ctx.Err() != nil {
+										t.Errorf("fixture timeout occurred after the attempt expired: %v", ctx.Err())
+									}
+									return nil, &net.OpError{Op: "dial", Net: network, Err: os.ErrDeadlineExceeded}
+								case clippedLastLateError:
+									deadline, ok := ctx.Deadline()
+									remaining := time.Until(deadline)
+									if !ok || remaining <= 0 || remaining >= 750*time.Millisecond || ctx.Err() != nil {
+										t.Errorf("expected a live, shortened slot for the last tunnel dial, remaining=%s, err=%v", remaining, ctx.Err())
+										return nil, errors.New("fixture did not reach a shortened slot")
+									}
+									<-ctx.Done()
+									if ctx.Err() != context.DeadlineExceeded || time.Now().Before(deadline) {
+										t.Errorf("expected the shortened deadline to pass before returning a dial error, got %v", ctx.Err())
+									}
+									record("tunnel-last-dial")
+									t.Logf("last tunnel dial: remaining at entry=%s, context at error=%v", remaining.Round(time.Millisecond), ctx.Err())
+									// A synchronous DoT dial can return a non-timeout error after expiry.
+									return nil, errors.New("fixture tunnel dial failed after the leg deadline")
+								}
+							}
 							return (&net.Dialer{}).DialContext(ctx, network, tunnelAddrs[addr])
 						},
 					}
@@ -120,7 +179,11 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 						cfg.Upstreams = append(cfg.Upstreams, direct)
 						cfg.TLSRoots = roots // All TLS fixtures use the same httptest certificate.
 						cfg.Bootstrap[direct.Host] = "127.0.0.1"
-						tunnelAddrs[fallbackLoopback(direct).String()] = fallbackLoopback(tunnel).String()
+						lastAddr = fallbackLoopback(direct).String()
+						tunnelAddrs[lastAddr] = fallbackLoopback(tunnel).String()
+					}
+					if tc.direct == clippedLastSetup {
+						cfg.Upstreams[size-1].Path = "relative%path"
 					}
 					cfg.UDPFallback = fallbackLoopback(startUDPTCPUpstream(t, func(network string, q *dns.Msg) *dns.Msg {
 						record(network)
@@ -135,13 +198,13 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 					start := time.Now()
 					var resp *dns.Msg
 					var err error
-					if tc.name == "caller-canceled" {
+					if cancelAt != "" {
 						ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 						defer cancel()
 						result := make(chan *dns.Msg, 1)
 						go func() { result <- s.Resolve(ctx, q) }()
 						select {
-						case <-started:
+						case <-cancelReady:
 							cancel()
 						case <-ctx.Done():
 							t.Fatal("cancellation test never reached an encrypted resolver")
@@ -202,6 +265,23 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 					t.Logf("client=%s (%v); first UDP=%s; traffic=%v; counts=%v", elapsed.Round(time.Millisecond), err, firstUDP, traffic, counts)
 					checkLeg("tunnel", tc.tunnelN)
 					checkLeg("direct", tc.directN)
+					if (tc.tunnel == clippedLastNetTimeout || tc.tunnel == clippedLastLateError) && counts["tunnel-last-dial"] != 1 {
+						t.Errorf("want one failed last tunnel dial, got %v", traffic)
+					}
+					if strings.HasPrefix(tc.name, "clipped-") {
+						last := s.ups[size-1]
+						last.mu.Lock()
+						until := last.clientDownUntil
+						last.mu.Unlock()
+						for leg, m := range []mode{tc.tunnel, tc.direct} {
+							if m != fastFailure {
+								wantCooldown := m == clippedLastFast
+								if got := until[leg].After(time.Now()); got != wantCooldown {
+									t.Errorf("last endpoint leg %d in cooldown = %v, want %v", leg, got, wantCooldown)
+								}
+							}
+						}
+					}
 					if tc.wantIP == udpIP {
 						if counts["udp"] != 1 || traffic[len(traffic)-1] != "udp" {
 							t.Errorf("want one UDP request after all encrypted requests, got %v", traffic)

@@ -4,7 +4,7 @@ import { useI18n } from 'vue-i18n'
 import { NAlert, NButton, NCheckbox, NDynamicInput, NForm, NFormItem, NInput, NModal, NSelect } from 'naive-ui'
 import { api } from '../api'
 import { panelTokenRefusal, store, selectableConnections, selectableSubscriptions } from '../store'
-import { changeDNSFailure, dnsTunnelChoices, dnsTunnelError, dnsUDPOptInAvailable, dnsVPNInterfaces, editDNSResolver, eligibleDoHResolver, selectDNSResolver, setDNSUDPOptIn } from '../dnsSettings'
+import { changeDNSFailure, dnsTunnelChoices, dnsTunnelError, dnsUDPOptInAvailable, dnsUDPProfileEndpoint, dnsVPNInterfaces, editDNSResolver, eligibleDoHResolver, selectDNSResolver, setDNSUDPOptIn } from '../dnsSettings'
 import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig, RouterInterface } from '../types'
 const props = defineProps<{ active: boolean }>()
 const { t } = useI18n()
@@ -54,11 +54,24 @@ const slots = [
 ] as const
 const customResolver = 'custom'
 const customSlots = ref(new Set<number>())
+const customUDP = ref(false)
 const resolverOptions = computed(() => profiles.value.flatMap((profile) => [
   { label: profile.name + ' · DoH', value: profile.doh, bootstrapIP: profile.bootstrap_ip ?? profile.ip, filtering: profile.filtering, source: profile.source },
   { label: profile.name + ' · DoT', value: profile.dot, bootstrapIP: profile.bootstrap_ip ?? profile.ip, filtering: profile.filtering, source: profile.source },
   { label: profile.name + ' · UDP', value: profile.ip, bootstrapIP: undefined, filtering: profile.filtering, source: profile.source },
 ]))
+const udpProfileChoices = computed(() => profiles.value.flatMap(({ ip, name, filtering }) => {
+  const endpoint = dnsUDPProfileEndpoint(ip)
+  return endpoint ? [resolverChoice({ label: `${name} · UDP`, value: endpoint, filtering })] : []
+}))
+const udpChoices = computed(() => [customChoice(), ...udpProfileChoices.value])
+const udpSelection = computed(() => {
+  const endpoint = dns.value.udp_fallback
+  if (customUDP.value) return customResolver
+  if (!endpoint) return null
+  return udpProfileChoices.value.some(({ value }) => value === endpoint) ? endpoint : customResolver
+})
+const isCustomUDP = computed(() => udpSelection.value === customResolver)
 const additional = computed({
   get: () => dns.value.upstreams.slice(2),
   set: (servers: string[]) => editDNSResolver(dns.value, { upstreams: [...dns.value.upstreams.slice(0, 2), ...servers] }),
@@ -70,13 +83,7 @@ const bypassSources = computed({
     else delete dns.value.bypass_sources
   },
 })
-const choices = computed(() => [
-  { label: t('settings.customDNS'), value: customResolver },
-  ...resolverOptions.value.map((option) => ({
-    label: option.label + ' · ' + t('features.filterKinds.' + option.filtering),
-    value: option.value,
-  })),
-])
+const choices = computed(() => [customChoice(), ...resolverOptions.value.map(resolverChoice)])
 const selectedResolvers = computed(() => slots.map(({ index }) =>
   selectedResolversFor(dns.value.upstreams[index] ?? ''),
 ))
@@ -104,7 +111,31 @@ function selectedResolversFor(endpoint: string) {
   return resolverOptions.value.find(({ value }) => value === endpoint)
 }
 
+function customChoice() {
+  return { label: t('settings.customDNS'), value: customResolver }
+}
+
+function resolverChoice({ label, value, filtering }: { label: string; value: string; filtering: string }) {
+  return { label: `${label} · ${t('features.filterKinds.' + filtering)}`, value }
+}
+
+function chooseUDP(value: string) {
+  if (!udpOptedIn.value) return
+  if (value === customResolver) {
+    customUDP.value = true
+  } else if (udpProfileChoices.value.some(choice => choice.value === value)) {
+    customUDP.value = false
+    dns.value.udp_fallback = value
+  }
+}
+
+function editUDP(value: string) {
+  customUDP.value = true
+  dns.value.udp_fallback = value.trim()
+}
+
 watch(cfg, () => customSlots.value.clear())
+watch([dns, udpOptedIn], () => { customUDP.value = false })
 watch(dns, () => {
   result.value = undefined
   cancelToken()
@@ -214,7 +245,7 @@ async function runCheck(snapshot: string, oneShotToken?: string) {
 onMounted(async () => {
   // Resolver metadata is independent of router discovery.
   try {
-    profiles.value = (await api.catalog()).dns
+    profiles.value = (await api.catalog()).dns ?? []
     status.value = await api.features()
   } catch (err) {
     error.value = (err as Error).message
@@ -285,8 +316,27 @@ onMounted(async () => {
             aria-describedby="dns-udp-privacy"
             @update:checked="setDNSUDPOptIn(dns, $event)"
           >{{ t('settings.dnsUDPOptIn') }}</NCheckbox>
-          <NFormItem v-if="udpOptedIn" :label="t('settings.dnsUDPEndpoint')" required
-            :validation-status="udpError ? 'error' : undefined">
+          <NFormItem v-if="udpOptedIn" :label="t('settings.dnsUDPProvider')" required
+            :validation-status="udpError && !isCustomUDP ? 'error' : undefined">
+            <NSelect
+              :value="udpSelection"
+              :options="udpChoices"
+              :placeholder="t('settings.dnsChoose')"
+              :input-props="{
+                'aria-label': t('settings.dnsUDPProvider'),
+                'aria-required': 'true',
+                'aria-invalid': udpError && !isCustomUDP ? 'true' : undefined,
+                'aria-describedby': !isCustomUDP ? 'dns-udp-provider-hint' : undefined,
+              }"
+              filterable
+              @update:value="chooseUDP"
+            />
+            <template v-if="!isCustomUDP" #feedback>
+              <span id="dns-udp-provider-hint">{{ udpError ? t(udpError) : udpSelection }}</span>
+            </template>
+          </NFormItem>
+          <NFormItem v-if="udpOptedIn && isCustomUDP" :label="t('settings.dnsUDPEndpoint')" required
+            :validation-status="udpError ? 'error' : undefined" @focusin="customUDP = true">
             <NInput
               :value="dns.udp_fallback"
               :input-props="{
@@ -297,7 +347,7 @@ onMounted(async () => {
                 autocomplete: 'off',
                 spellcheck: false,
               }"
-              @update:value="dns.udp_fallback = $event.trim()"
+              @update:value="editUDP"
             />
             <template #feedback>
               <span id="dns-udp-endpoint-hint">{{ t(udpError || 'settings.dnsUDPAddressHint') }}</span>

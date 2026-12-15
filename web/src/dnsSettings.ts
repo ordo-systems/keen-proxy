@@ -130,6 +130,13 @@ export function validDNSUDPEndpoint(raw: unknown): boolean {
     !mappedIPv4Prefix.test(host)
 }
 
+// Catalog UDP addresses are bare literals; encrypted bootstrap addresses are not UDP choices.
+export function dnsUDPProfileEndpoint(ip?: string): string | undefined {
+  if (!ip) return
+  const endpoint = ip.includes(':') ? `[${ip}]:53` : `${ip}:53`
+  if (validDNSUDPEndpoint(endpoint)) return endpoint
+}
+
 // The static check compares concrete addresses only; detecting wildcard/self
 // collisions needs the real router's interface and listener inventory.
 export function dnsUDPListenerConflict(fallback: string, ...listenAddresses: (string | undefined)[]): boolean {

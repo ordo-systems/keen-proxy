@@ -5,6 +5,7 @@ import { api, setUnauthorizedHandler } from '../src/demo/api.ts'
 import release from '../src/demo/release.json' with { type: 'json' }
 import { demoRevision, demoVersion } from '../src/demo/updates.ts'
 import { manualConnection } from '../src/connectionDraft.ts'
+import { dnsUDPProfileEndpoint, setDNSUDPOptIn } from '../src/dnsSettings.ts'
 import { ndmsSelectable } from '../src/ndmsPolicy.ts'
 import { routerInterfaceName } from '../src/routerInterface.ts'
 import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts'
@@ -797,6 +798,28 @@ test('demo validates, stages and exports only an explicit unicast UDP DNS fallba
   draft.dns.route = 'direct'
   await assert.rejects(api.saveConfig(draft), /dns\.udp_fallback/)
   assert.equal((await api.config()).dns.udp_fallback, '[fd00::53]:5353')
+})
+
+test('the demo saves a UDP provider endpoint without changing the encrypted servers or their pins', async (t) => {
+  const saved = await api.config()
+  t.after(async () => { await api.saveConfig(saved) })
+  const draft = structuredClone(saved)
+  Object.assign(draft.dns, { route: 'connection', connection: 'fi', failure: 'direct' })
+  setDNSUDPOptIn(draft.dns, true)
+  assert.equal(draft.dns.udp_fallback, '')
+  const profile = (await api.catalog()).dns.find(({ id }) => id === 'controld-ads')!
+  const endpoint = dnsUDPProfileEndpoint(profile.ip)
+  assert.equal(endpoint, '76.76.2.2:53')
+  assert.notEqual(endpoint, `${profile.bootstrap_ip}:53`)
+  draft.dns.udp_fallback = endpoint
+  assert.deepEqual(await api.config(), saved)
+  assert.equal((await api.checkDNS(draft)).rcode, 0)
+  assert.deepEqual(await api.config(), saved)
+  await api.saveConfig(draft)
+  assert.deepEqual((await api.config()).dns, draft.dns)
+  setDNSUDPOptIn(draft.dns, false)
+  await api.saveConfig(draft)
+  assert.equal((await api.config()).dns.udp_fallback, undefined)
 })
 
 test('UDP DNS demo Apply and Check reject exact ordinary and scoped listener collisions', async (t) => {

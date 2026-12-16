@@ -121,45 +121,16 @@ func interfaceIngressSnapshot(d Daemon) (model.LAN, netfilter.IngressSelection, 
 func describeInterfaces(rows []routerInterface, links []net.Interface, topology interfaceTopology, lan model.LAN, roles wanroles.View, applied netfilter.IngressSelection, known bool, dnsVPN func(string) bool) []routerInterface {
 	ingress := lan.IngressInterfaces()
 	warnings, manualWAN, aliases := interfaceUplinkWarnings(links, topology, lan, roles.Protected)
-	names := make(map[string]bool, len(links)+len(rows))
-	for _, link := range links {
-		// In particular, omitted loopback devices are present, not missing.
-		names[link.Name] = true
-	}
-	for _, row := range rows {
-		names[row.Name] = true
-	}
-	wans := lan.WANInterfaces()
-	wans = slices.DeleteFunc(wans, func(name string) bool { return aliases[name] })
-	for _, name := range slices.Concat(ingress, wans) {
-		if name != "" && !names[name] {
-			rows = append(rows, routerInterface{Name: name, Missing: true})
-			names[name] = true
-		}
-	}
+	wans := slices.DeleteFunc(lan.WANInterfaces(), func(name string) bool { return aliases[name] })
+	rows = appendMissingInterfaceRows(rows, links, slices.Concat(ingress, wans))
 	for i := range rows {
 		row := &rows[i]
 		selected := slices.Contains(ingress, row.Name)
-		var warning string
-		if !row.Missing {
-			warning = warnings[row.Name]
-			// A protected firmware identity without a label may be ambiguous.
-			// Do not replace that decision with legacy address-based metadata.
-			if label := roles.Labels[row.Name]; label != "" || roles.Protected[row.Name] != "" {
-				row.Label = label
-			}
-		}
-		switch {
-		case lan.IsWAN(row.Name):
-			row.Role, warning = "wan", "configured WAN interface"
-		case warning != "":
-			row.Role = "wan"
-		case row.Role == "wan":
-			warning = "interface discovery reports uplink evidence"
-		}
+		configuredWAN := lan.IsWAN(row.Name)
+		warning := interfaceDiscoveryWarning(row, configuredWAN, warnings, roles)
 		// Firmware egress evidence protects LAN ingress but does not disqualify
 		// a verified outbound tunnel from carrying encrypted DNS.
-		if !row.Missing && row.Kind == "wireguard" && !selected && !lan.IsWAN(row.Name) && manualWAN[row.Name] == "" {
+		if !row.Missing && row.Kind == "wireguard" && !selected && !configuredWAN && manualWAN[row.Name] == "" {
 			row.DNSVPN = dnsVPN(row.Name)
 		}
 		row.Ingress, row.IngressReason = interfaceIngress(*row, selected, applied, known)
@@ -167,6 +138,51 @@ func describeInterfaces(rows []routerInterface, links []net.Interface, topology 
 		row.DiscoveryWarning = warning
 	}
 	return rows
+}
+
+// appendMissingInterfaceRows preserves inventory order and adds each absent
+// configured name once, in configuration order.
+func appendMissingInterfaceRows(rows []routerInterface, links []net.Interface, configured []string) []routerInterface {
+	names := make(map[string]bool, len(links)+len(rows)+1)
+	names[""] = true // An unset configured name must not create a placeholder.
+	for _, link := range links {
+		// In particular, omitted loopback devices are present, not missing.
+		names[link.Name] = true
+	}
+	for _, row := range rows {
+		names[row.Name] = true
+	}
+	for _, name := range configured {
+		if !names[name] {
+			rows = append(rows, routerInterface{Name: name, Missing: true})
+			names[name] = true
+		}
+	}
+	return rows
+}
+
+// interfaceDiscoveryWarning applies label and role evidence independently of
+// the installed ingress status and returns the highest-priority warning.
+func interfaceDiscoveryWarning(row *routerInterface, configuredWAN bool, warnings map[string]string, roles wanroles.View) string {
+	var warning string
+	if !row.Missing {
+		warning = warnings[row.Name]
+		// A protected firmware identity without a label may be ambiguous.
+		// Do not replace that decision with legacy address-based metadata.
+		if label := roles.Labels[row.Name]; label != "" || roles.Protected[row.Name] != "" {
+			row.Label = label
+		}
+	}
+	switch {
+	case configuredWAN:
+		row.Role = "wan"
+		return "configured WAN interface"
+	case warning != "":
+		row.Role = "wan"
+	case row.Role == "wan":
+		return "interface discovery reports uplink evidence"
+	}
+	return warning
 }
 
 func interfaceIngress(row routerInterface, selected bool, applied netfilter.IngressSelection, known bool) (string, string) {
@@ -686,6 +702,7 @@ func classifyInventory(rows []routerInterface, links []net.Interface, topology i
 	}
 }
 
+// classifyInterface applies link role evidence in priority order.
 func classifyInterface(row *routerInterface, link kernelInterface, ndm ndmInterface, lan model.LAN, routesKnown, defaultRoute, blockLAN bool) {
 	row.Kind = link.kind
 	if row.Kind == "" && ndm.wireguard {
@@ -694,28 +711,42 @@ func classifyInterface(row *routerInterface, link kernelInterface, ndm ndmInterf
 	switch {
 	case lan.IsWAN(row.Name):
 		row.Role = "wan"
-	case ndm.vpnServer:
-		if row.Kind == "wireguard" && link.master == 0 {
+	case ndm.vpnServer, isVPNTunnelKind(row.Kind):
+		classifyVPNInterface(row, link.master, ndm.vpnServer, lan)
+	case !ndm.wireguard:
+		// Contradictory kind evidence rules out both LAN and WAN inference.
+		classifyUplinkOrLAN(row, link.master, lan.Interface, defaultRoute || ndm.defaultGW, routesKnown && !blockLAN)
+	}
+}
+
+// classifyVPNInterface only assigns a VPN role to standalone links.
+func classifyVPNInterface(row *routerInterface, master int, server bool, lan model.LAN) {
+	if master != 0 {
+		return
+	}
+	switch {
+	case server:
+		if row.Kind == "wireguard" {
 			row.Role = "vpn-server"
 		}
-	case isVPNTunnelKind(row.Kind):
-		// Neither the kernel kind nor NDM's Wireguard type says which way
-		// traffic goes. Explicitly enrolled ingress isn't an outbound suggestion.
-		if link.master == 0 && row.Name != lan.Interface && !slices.Contains(lan.AdditionalInterfaces, row.Name) {
-			row.Role = "vpn-candidate"
-		}
-	case ndm.wireguard:
-		// Contradictory evidence is not a safe LAN suggestion.
+	case row.Name != lan.Interface && !slices.Contains(lan.AdditionalInterfaces, row.Name):
+		// Tunnel kind alone does not establish traffic direction.
+		row.Role = "vpn-candidate"
+	}
+}
+
+// classifyUplinkOrLAN infers roles only for the supported LAN-capable kinds.
+func classifyUplinkOrLAN(row *routerInterface, master int, primaryLAN string, uplink, lanAllowed bool) {
+	switch row.Kind {
+	case "ether", "bridge", "vlan", "bond":
 	default:
-		switch row.Kind {
-		case "ether", "bridge", "vlan", "bond":
-			switch {
-			case defaultRoute || ndm.defaultGW:
-				row.Role = "wan"
-			case routesKnown && !blockLAN && link.master == 0 && (row.Kind == "bridge" || row.Name == lan.Interface):
-				row.Role = "lan"
-			}
-		}
+		return
+	}
+	switch {
+	case uplink:
+		row.Role = "wan"
+	case lanAllowed && master == 0 && (row.Kind == "bridge" || row.Name == primaryLAN):
+		row.Role = "lan"
 	}
 }
 

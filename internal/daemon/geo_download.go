@@ -130,10 +130,7 @@ func (d *Daemon) openGeoClientLocked(a *geoUpdate, cfg *model.Config) (*http.Cli
 	if cn.Disabled {
 		return nil, fmt.Errorf("GeoIP download connection %q is disabled", cn.ID)
 	}
-	if d.startupBlocked != nil || d.rollbackPending != nil || d.dependenciesPending {
-		return nil, fmt.Errorf("GeoIP download connection %q is not running", cn.ID)
-	}
-	out, engCtx, ok := d.eng.Outbound(cn.ID)
+	out, engCtx, ok := d.geoDownloadOutboundLocked(cn.ID)
 	if !ok {
 		return nil, fmt.Errorf("GeoIP download connection %q is not running", cn.ID)
 	}
@@ -154,6 +151,14 @@ func (d *Daemon) openGeoClientLocked(a *geoUpdate, cfg *model.Config) (*http.Cli
 	stopEngine := context.AfterFunc(engCtx, func() { a.cancel(errGeoEngineClosed) })
 	a.close = func() { stopEngine(); closeClient() }
 	return client, nil
+}
+
+// geoDownloadOutboundLocked exposes only the selected outbound of a ready runtime.
+func (d *Daemon) geoDownloadOutboundLocked(tag string) (adapter.Outbound, context.Context, bool) {
+	if d.startupBlocked != nil || d.rollbackPending != nil || d.dependenciesPending {
+		return nil, nil, false
+	}
+	return d.eng.Outbound(tag)
 }
 
 // newGeoDirectClient retains normal proxy, TLS and redirect behavior, but never
@@ -346,7 +351,7 @@ func geoDialHost(ctx context.Context, resolver *dnsfront.Server, host string, di
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
 		}
-		if r.Rcode != dns.RcodeSuccess || r.Truncated || len(r.Question) != 1 || r.Question[0] != q.Question[0] {
+		if !geoUsableDNSAnswer(q.Question[0], r) {
 			dnsErr = fmt.Errorf("GeoIP DNS lookup for %s did not return a usable %s answer (%s)", host, dns.TypeToString[kind], dns.RcodeToString[r.Rcode])
 			continue
 		}
@@ -365,6 +370,11 @@ func geoDialHost(ctx context.Context, resolver *dnsfront.Server, host string, di
 		return nil, dnsErr
 	}
 	return nil, fmt.Errorf("GeoIP DNS returned no addresses for %s", host)
+}
+
+// geoUsableDNSAnswer requires a complete success that echoes the exact question.
+func geoUsableDNSAnswer(q dns.Question, r *dns.Msg) bool {
+	return r.Rcode == dns.RcodeSuccess && !r.Truncated && len(r.Question) == 1 && r.Question[0] == q
 }
 
 // geoAnswerIPs accepts addresses from the question's own alias chain, not

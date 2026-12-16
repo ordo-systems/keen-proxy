@@ -363,6 +363,23 @@ func (d *Daemon) prepareScopeRefreshLocked(ctx context.Context, topology netfilt
 	if d.cfg.OpenWrtScope == nil || scope == nil {
 		return scopeRefresh{}, nil
 	}
+	if guard := d.scopeTopologyGuardLocked(scope, topology, protectedChanged); guard != compile.ScopeGuardNone {
+		if !d.plan.ScopeGuardOnly || d.dnsScoped != nil {
+			if err := d.fenceScopedDNSLocked(ctx); err != nil {
+				return scopeRefresh{}, err
+			}
+		}
+		return scopeRefresh{guard: guard}, nil
+	}
+	tcpRebind := d.scopeBoundIfIndex != topology.ScopeIfIndex
+	if !tcpRebind && d.dnsScoped != nil {
+		return scopeRefresh{}, nil
+	}
+	return d.rebindScopeListenersLocked(ctx, scope, topology.ScopeIfIndex, tcpRebind, probeTCP, startDNS)
+}
+
+// scopeTopologyGuardLocked selects degradation independently of bind attempts.
+func (d *Daemon) scopeTopologyGuardLocked(scope *netfilter.OpenWrtScopePlan, topology netfilter.Topology, protectedChanged bool) compile.ScopeGuard {
 	guard := compile.ScopeGuardNone
 	if topology.ScopeCarrierConflict || topology.ProtectedInterfaces[scope.Ingress] != "" {
 		guard = compile.ScopeGuardDropTCP
@@ -371,49 +388,66 @@ func (d *Daemon) prepareScopeRefreshLocked(ctx context.Context, topology netfilt
 	}
 	if protectedChanged || (d.plan.ScopeGuardOnly && d.scopeBoundIfIndex == 0) {
 		if dst, local := compile.OpenWrtScopeOverlap(scope.Destinations, topology.ProtectedPrefixes); local.IsValid() {
-			guard = compile.ScopeGuardDropTCP
 			if protectedChanged {
 				d.log.Warn("OpenWrt scope overlaps protected destination", "destination", dst, "protected", local)
 			}
+			return compile.ScopeGuardDropTCP
 		}
 	}
-	tcpRebind := guard == compile.ScopeGuardNone && d.scopeBoundIfIndex != topology.ScopeIfIndex
-	dnsRebind := guard == compile.ScopeGuardNone && (d.dnsScoped == nil || tcpRebind)
-	if (!d.plan.ScopeGuardOnly && (guard != compile.ScopeGuardNone || dnsRebind)) ||
-		(guard != compile.ScopeGuardNone && d.dnsScoped != nil) {
-		if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.installedScope); err != nil {
+	return guard
+}
+
+// rebindScopeListenersLocked fences an active scope first. For an already
+// guarded scope, probe before reinstalling the guard, but open DNS only after it.
+func (d *Daemon) rebindScopeListenersLocked(ctx context.Context, scope *netfilter.OpenWrtScopePlan, ifIndex int, tcpRebind bool, probeTCP scopeTCPProbe, startDNS func() error) (scopeRefresh, error) {
+	if !d.plan.ScopeGuardOnly {
+		if err := d.fenceScopedDNSLocked(ctx); err != nil {
 			return scopeRefresh{}, err
 		}
-		d.closeScopedDNSLocked()
 	}
-	if !dnsRebind {
-		return scopeRefresh{guard: guard}, nil
-	}
-	if tcpRebind {
-		// Avoid stopping a healthy ordinary core for a known conflict. A
-		// successful probe is advisory: another listener can still win the bind.
-		if err := probeTCP(ctx, scope, topology.ScopeIfIndex); err != nil {
-			if !d.plan.ScopeGuardOnly || d.scopeBoundIfIndex != 0 || d.topology.ScopeIfIndex != topology.ScopeIfIndex {
-				d.log.Warn("OpenWrt scoped TCP bind preflight", "err", err)
-			}
-			return scopeRefresh{guard: compile.ScopeGuardDropTCP}, nil
-		}
+	if tcpRebind && !d.scopeTCPPreflightLocked(ctx, scope, ifIndex, probeTCP) {
+		return scopeRefresh{guard: compile.ScopeGuardDropTCP}, nil
 	}
 	if d.plan.ScopeGuardOnly {
 		// The guarded table could have been removed since the last watchdog
 		// pass. Put the guard back before opening any candidate listener.
-		if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.installedScope); err != nil {
+		if err := d.fenceScopedDNSLocked(ctx); err != nil {
 			return scopeRefresh{}, err
 		}
-		d.closeScopedDNSLocked()
 	}
 	if err := startDNS(); err != nil {
-		if !d.plan.ScopeGuardOnly || d.topology.ScopeIfIndex != topology.ScopeIfIndex {
+		if d.shouldLogScopeBindFailure(ifIndex) {
 			d.log.Warn("rebind OpenWrt scoped DNS", "err", err)
 		}
 		return scopeRefresh{guard: d.guardKeepingBoundTCP()}, nil
 	}
 	return scopeRefresh{tcpRebind: tcpRebind, dnsReopened: true}, nil
+}
+
+// scopeTCPPreflightLocked avoids stopping a healthy ordinary core for a known
+// conflict. A successful probe is advisory: another listener can win the bind.
+func (d *Daemon) scopeTCPPreflightLocked(ctx context.Context, scope *netfilter.OpenWrtScopePlan, ifIndex int, probeTCP scopeTCPProbe) bool {
+	if err := probeTCP(ctx, scope, ifIndex); err != nil {
+		if d.shouldLogScopeBindFailure(ifIndex) || d.scopeBoundIfIndex != 0 {
+			d.log.Warn("OpenWrt scoped TCP bind preflight", "err", err)
+		}
+		return false
+	}
+	return true
+}
+
+// shouldLogScopeBindFailure suppresses repeat warnings on the same guarded index.
+func (d *Daemon) shouldLogScopeBindFailure(ifIndex int) bool {
+	return !d.plan.ScopeGuardOnly || d.topology.ScopeIfIndex != ifIndex
+}
+
+// fenceScopedDNSLocked leaves scoped DNS in place if installing the guard fails.
+func (d *Daemon) fenceScopedDNSLocked(ctx context.Context) error {
+	if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.installedScope); err != nil {
+		return err
+	}
+	d.closeScopedDNSLocked()
+	return nil
 }
 
 func probeScopedTCP(ctx context.Context, scope *netfilter.OpenWrtScopePlan, ifIndex int) error {

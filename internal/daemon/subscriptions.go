@@ -100,10 +100,21 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	for _, id := range d.prepareSubscriptionTick(ctx) {
+		if ctx.Err() != nil {
+			return
+		}
+		d.refreshSubscription(ctx, id, "periodic")
+	}
+}
+
+// prepareSubscriptionTick completes maintenance and snapshots the due feeds
+// in configuration order, all before releasing the lock for refreshes.
+func (d *Daemon) prepareSubscriptionTick(ctx context.Context) []string {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.cfg == nil || d.startupBlocked != nil || d.closed {
-		d.mu.Unlock()
-		return
+		return nil
 	}
 	d.retryPersistLocked()
 	d.retireRemovedLocked()
@@ -114,32 +125,39 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 			continue
 		}
 		st := d.subStateLocked(s.ID)
-		if st.pending != nil {
-			d.applyPendingLocked(ctx, s.ID, false)
-		}
-		// Downloads stay eligible while a revision is stuck in apply backoff:
-		// the provider may publish a list the current config accepts.
-		if st.cancelFetch != nil || now.Before(st.nextRetry) {
-			continue
-		}
-		switch {
-		case st.pending == nil && len(d.cfg.SubscriptionMembers(s.ID)) == 0:
-			due = append(due, s.ID)
-		case s.AutoUpdate && (st.lastCheck.IsZero() || now.Sub(st.lastCheck) >= time.Duration(s.RefreshInterval)*time.Second):
-			due = append(due, s.ID)
-		case s.AutoUpdate && d.subscriptionInUseLocked(s.ID) && d.subscriptionDownLocked(s.ID, now) && now.Sub(st.healthFetch) >= healthFetchCooldown:
-			st.healthFetch = now
+		d.applyPendingLocked(ctx, s.ID, false)
+		if d.subscriptionRefreshDueLocked(s, st, now) {
 			due = append(due, s.ID)
 		}
 	}
-	d.mu.Unlock()
+	return due
+}
 
-	for _, id := range due {
-		if ctx.Err() != nil {
-			return
-		}
-		d.refreshSubscription(ctx, id, "periodic")
+// subscriptionRefreshDueLocked prefers initial and periodic checks, and
+// leaves downloads eligible even when activation has its own backoff.
+func (d *Daemon) subscriptionRefreshDueLocked(s model.Subscription, st *subState, now time.Time) bool {
+	if st.cancelFetch != nil || now.Before(st.nextRetry) {
+		return false
 	}
+	if st.pending == nil && len(d.cfg.SubscriptionMembers(s.ID)) == 0 {
+		return true
+	}
+	if !s.AutoUpdate {
+		return false
+	}
+	return st.lastCheck.IsZero() ||
+		now.Sub(st.lastCheck) >= time.Duration(s.RefreshInterval)*time.Second ||
+		d.reserveSubscriptionHealthRefreshLocked(s.ID, st, now)
+}
+
+// reserveSubscriptionHealthRefreshLocked consumes the cooldown when a feed
+// is scheduled, using configured references rather than observed traffic.
+func (d *Daemon) reserveSubscriptionHealthRefreshLocked(id string, st *subState, now time.Time) bool {
+	if d.subscriptionInUseLocked(id) && d.subscriptionDownLocked(id, now) && now.Sub(st.healthFetch) >= healthFetchCooldown {
+		st.healthFetch = now
+		return true
+	}
+	return false
 }
 
 func (d *Daemon) subStateLocked(id string) *subState {
@@ -448,18 +466,14 @@ func (d *Daemon) checkRefreshedConfigSizeLocked(cfg *model.Config) error {
 // Full profiles and unambiguous 1.0 JSON projections retain user intent.
 // A credential rotation can carry intent only when unambiguous. Engine restarts
 // are decided later from the compiled input and the live-flow checks.
-func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscription.Server) (next *model.Config, changed bool) {
-	next = cfg.Clone()
+func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscription.Server) (*model.Config, bool) {
+	next := cfg.Clone()
 	sub := next.SubscriptionByID(subID)
-	old := map[string]model.Connection{}
-	oldByProfile := make(map[[32]byte]string)
-	used := make(map[string]bool, len(next.Connections))
-	prefix := subID + "-m-"
 	backupIndex := make(map[string]int, len(sub.ManualBackups))
 	for i, id := range sub.ManualBackups {
 		backupIndex[id] = i
-		sub.ManualBackups[i] = ""
 	}
+	clear(sub.ManualBackups)
 	// Only unambiguous matches may inherit a position in the manual order.
 	remap := func(previousID, id string) {
 		if sub.Selected == previousID {
@@ -469,30 +483,75 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 			sub.ManualBackups[i] = id
 		}
 	}
-	var hasIntent, hasLegacyJSONIntent bool
-	kept := make([]model.Connection, 0, len(next.Connections))
-	for _, cn := range next.Connections {
-		used[cn.ID] = true
-		if cn.Subscription == subID {
-			old[cn.ID] = cn
-			key := (subscription.Server{Link: cn.Link, Outbound: cn.Outbound}).ProfileKey()
-			if _, duplicate := oldByProfile[key]; duplicate {
-				oldByProfile[key] = ""
-			} else {
-				oldByProfile[key] = cn.ID
-			}
-			_, backup := backupIndex[cn.ID]
-			intent := cn.Disabled || cn.ID == sub.Selected || backup
-			hasIntent = hasIntent || intent
-			hasLegacyJSONIntent = hasLegacyJSONIntent || (intent && cn.Type == model.ConnSingBox && !strings.HasPrefix(cn.ID, prefix))
+
+	index := refreshMemberIndex{
+		old:          make(map[string]model.Connection),
+		oldByProfile: make(map[[32]byte]string),
+		used:         make(map[string]bool, len(next.Connections)),
+		prefix:       subID + "-m-",
+	}
+	kept, insert := index.partition(next.Connections, sub, backupIndex)
+	fresh := index.materialize(subID, servers, remap)
+	finishRefreshedSelection(sub, fresh)
+	// Choose the initial manual member in feed order, then store a stable
+	// order so subsequent provider reshuffles do not restart the engine.
+	sort.Slice(fresh, func(i, j int) bool { return fresh[i].ID < fresh[j].ID })
+	// slices.Insert sizes the result with an overflow check of its own.
+	next.Connections = slices.Insert(kept, insert, fresh...)
+	return next, !sameSubscription(*sub, *cfg.SubscriptionByID(subID)) || !sameRefreshedConnections(cfg.Connections, next.Connections)
+}
+
+// refreshMemberIndex tracks profile matches and reserves every existing ID,
+// including standalone connections and members of other subscriptions.
+type refreshMemberIndex struct {
+	old                 map[string]model.Connection
+	oldByProfile        map[[32]byte]string
+	used                map[string]bool
+	prefix              string
+	hasIntent           bool
+	hasLegacyJSONIntent bool
+}
+
+// partition leaves unrelated connections in their original order and locates
+// the previous feed position (or the end for a new feed).
+func (m *refreshMemberIndex) partition(conns []model.Connection, sub *model.Subscription, backupIndex map[string]int) ([]model.Connection, int) {
+	kept := make([]model.Connection, 0, len(conns))
+	insert := len(conns)
+	for i, cn := range conns {
+		m.used[cn.ID] = true
+		if cn.Subscription != sub.ID {
+			kept = append(kept, cn)
 			continue
 		}
-		kept = append(kept, cn)
+		insert = min(insert, i)
+		_, backup := backupIndex[cn.ID]
+		m.indexOldMember(cn, sub.Selected, backup)
 	}
+	return kept, insert
+}
+
+func (m *refreshMemberIndex) indexOldMember(cn model.Connection, selected string, backup bool) {
+	m.old[cn.ID] = cn
+	key := (subscription.Server{Link: cn.Link, Outbound: cn.Outbound}).ProfileKey()
+	if _, duplicate := m.oldByProfile[key]; duplicate {
+		m.oldByProfile[key] = ""
+	} else {
+		m.oldByProfile[key] = cn.ID
+	}
+	if cn.Disabled || cn.ID == selected || backup {
+		m.hasIntent = true
+		if cn.Type == model.ConnSingBox && !strings.HasPrefix(cn.ID, m.prefix) {
+			m.hasLegacyJSONIntent = true
+		}
+	}
+}
+
+// materialize keeps feed order until the initial manual selection is made.
+func (m *refreshMemberIndex) materialize(subID string, servers []subscription.Server, remap func(string, string)) []model.Connection {
 	var keys [][32]byte
 	var legacyHandled map[string]bool
-	if hasLegacyJSONIntent {
-		keys, legacyHandled = matchLegacyJSONProfiles(old, oldByProfile, servers, prefix)
+	if m.hasLegacyJSONIntent {
+		keys, legacyHandled = matchLegacyJSONProfiles(m.old, m.oldByProfile, servers, m.prefix)
 	}
 	var rotated bool
 	fresh := make([]model.Connection, 0, len(servers))
@@ -504,69 +563,78 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 		} else {
 			key = s.ProfileKey()
 		}
-		previousID := oldByProfile[key]
-		id := previousID
-		if !strings.HasPrefix(id, prefix) {
-			// A persisted ID must not reveal a fingerprint of credentials.
-			for {
-				id = prefix + strings.ToLower(rand.Text())
-				if !used[id] {
-					break
-				}
-			}
-			used[id] = true
-		}
-		cn := model.Connection{ID: id, Name: s.Name, Subscription: subID}
-		if s.Link != "" {
-			cn.Type, cn.Link = model.ConnLink, s.Link
-		} else {
-			cn.Type, cn.Outbound = model.ConnSingBox, s.Outbound
-		}
-		if prev, matched := old[previousID]; matched {
+		previousID := m.oldByProfile[key]
+		id := m.memberID(previousID)
+		cn := refreshedConnection(s, subID, id)
+		if prev, matched := m.old[previousID]; matched {
 			cn.Disabled = prev.Disabled
 			remap(previousID, id)
 		} else {
 			rotated = true
 		}
-		if cn.Name == "" {
-			cn.Name = subscriptionServerName(s, id)
-		}
 		exact = append(exact, previousID != "")
 		fresh = append(fresh, cn)
 	}
-	if rotated && hasIntent {
-		carryRotationIntent(old, fresh, exact, legacyHandled, remap)
+	if rotated && m.hasIntent {
+		carryRotationIntent(m.old, fresh, exact, legacyHandled, remap)
 	}
+	return fresh
+}
+
+// memberID reuses opaque IDs for exact matches. New persisted IDs must not
+// reveal a fingerprint of credentials.
+func (m *refreshMemberIndex) memberID(previousID string) string {
+	if strings.HasPrefix(previousID, m.prefix) {
+		return previousID
+	}
+	for {
+		id := m.prefix + strings.ToLower(rand.Text())
+		if !m.used[id] {
+			m.used[id] = true
+			return id
+		}
+	}
+}
+
+func refreshedConnection(s subscription.Server, subID, id string) model.Connection {
+	cn := model.Connection{ID: id, Name: subscriptionServerName(s, id), Subscription: subID}
+	if s.Link != "" {
+		cn.Type, cn.Link = model.ConnLink, s.Link
+	} else {
+		cn.Type, cn.Outbound = model.ConnSingBox, s.Outbound
+	}
+	return cn
+}
+
+// finishRefreshedSelection discards unmatched backups without changing the
+// remaining failover order and leaves a lost manual pin blocked.
+func finishRefreshedSelection(sub *model.Subscription, fresh []model.Connection) {
 	sub.ManualBackups = slices.DeleteFunc(sub.ManualBackups, func(id string) bool { return id == "" })
 	if len(sub.ManualBackups) == 0 {
 		sub.ManualBackups = nil
 	}
-
-	if sub.Mode == model.SubscriptionManual && !sub.SelectionRequired {
-		switch {
-		case sub.Selected == "" && len(fresh) > 0:
+	if sub.Mode != model.SubscriptionManual || sub.SelectionRequired {
+		return
+	}
+	if sub.Selected == "" {
+		if len(fresh) > 0 {
 			// Only first materialization is allowed to make a manual choice.
 			sub.Selected = fresh[0].ID
-		case sub.Selected != "" && !slices.ContainsFunc(fresh, func(cn model.Connection) bool { return cn.ID == sub.Selected }):
-			sub.Selected, sub.SelectionRequired = "", true
-			sub.ManualBackups = nil
 		}
+		return
 	}
-	// Choose the initial manual member in feed order, then store a stable
-	// order so subsequent provider reshuffles do not restart the engine.
-	sort.Slice(fresh, func(i, j int) bool { return fresh[i].ID < fresh[j].ID })
+	if !slices.ContainsFunc(fresh, func(cn model.Connection) bool { return cn.ID == sub.Selected }) {
+		sub.Selected, sub.SelectionRequired = "", true
+		sub.ManualBackups = nil
+	}
+}
 
-	// Keep members where the feed lived before, for readable YAML.
-	insert := len(kept)
-	if first := firstMemberIndex(cfg, subID); first >= 0 && first < insert {
-		insert = first
-	}
-	// slices.Insert sizes the result with an overflow check of its own.
-	next.Connections = slices.Insert(kept, insert, fresh...)
-	changed = !sameSubscription(*sub, *cfg.SubscriptionByID(subID)) || !slices.EqualFunc(cfg.Connections, next.Connections, func(a, b model.Connection) bool {
+// Profile changes get a new ID, so only membership and editable metadata
+// matter when deciding whether to stage an apply.
+func sameRefreshedConnections(a, b []model.Connection) bool {
+	return slices.EqualFunc(a, b, func(a, b model.Connection) bool {
 		return a.ID == b.ID && a.Name == b.Name && a.Disabled == b.Disabled && a.Subscription == b.Subscription
 	})
-	return next, changed
 }
 
 // An omitted backup list and an empty array both mean a pinned primary.
@@ -578,16 +646,10 @@ func sameSubscription(a, b model.Subscription) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-func firstMemberIndex(cfg *model.Config, subID string) int {
-	for i, cn := range cfg.Connections {
-		if cn.Subscription == subID {
-			return i
-		}
-	}
-	return -1
-}
-
 func subscriptionServerName(s subscription.Server, fallback string) string {
+	if s.Name != "" {
+		return s.Name
+	}
 	if o, err := s.ParseOutbound(); err == nil {
 		if host, _ := o["server"].(string); host != "" {
 			return host
@@ -601,20 +663,7 @@ func subscriptionServerName(s subscription.Server, fallback string) string {
 // not gain options. An ambiguous legacy key must not fall through to credential
 // rotation, nor may a successful match hand its intent to a second member.
 func matchLegacyJSONProfiles(old map[string]model.Connection, oldByProfile map[[32]byte]string, servers []subscription.Server, prefix string) ([][32]byte, map[string]bool) {
-	candidates := make(map[[32]byte]int)
-	for i, s := range servers {
-		if key, added := s.LegacyJSONProfileKey(); added {
-			id := oldByProfile[key]
-			if id == "" || old[id].Type != model.ConnSingBox || strings.HasPrefix(id, prefix) {
-				continue
-			}
-			if _, duplicate := candidates[key]; duplicate {
-				candidates[key] = -1
-			} else {
-				candidates[key] = i
-			}
-		}
-	}
+	candidates := legacyJSONCandidates(old, oldByProfile, servers, prefix)
 	if len(candidates) == 0 {
 		return nil, nil
 	}
@@ -646,20 +695,31 @@ func matchLegacyJSONProfiles(old map[string]model.Connection, oldByProfile map[[
 	return keys, handled
 }
 
+// legacyJSONCandidates identifies old legacy members targeted by an expanded
+// profile. A negative candidate records multiple such provider profiles.
+func legacyJSONCandidates(old map[string]model.Connection, oldByProfile map[[32]byte]string, servers []subscription.Server, prefix string) map[[32]byte]int {
+	candidates := make(map[[32]byte]int)
+	for i, s := range servers {
+		if key, added := s.LegacyJSONProfileKey(); added {
+			id := oldByProfile[key]
+			if id == "" || old[id].Type != model.ConnSingBox || strings.HasPrefix(id, prefix) {
+				continue
+			}
+			if _, duplicate := candidates[key]; duplicate {
+				candidates[key] = -1
+			} else {
+				candidates[key] = i
+			}
+		}
+	}
+	return candidates
+}
+
 // carryRotationIntent matches credentials changed on an otherwise identical
 // profile, and only when that profile is unique on both sides. Stronger profile
 // matches, including legacy projections, take precedence.
 func carryRotationIntent(old map[string]model.Connection, fresh []model.Connection, exact []bool, legacyHandled map[string]bool, remap func(string, string)) {
-	oldIDs := make(map[string]string, len(old))
-	for id, cn := range old {
-		if key := connectionRotationKey(cn); key != "" {
-			if _, duplicate := oldIDs[key]; duplicate {
-				oldIDs[key] = ""
-			} else {
-				oldIDs[key] = id
-			}
-		}
-	}
+	oldIDs := uniqueRotationIDs(old)
 	newIndices := make(map[string]int, len(fresh))
 	for i, cn := range fresh {
 		if key := connectionRotationKey(cn); oldIDs[key] != "" {
@@ -681,6 +741,24 @@ func carryRotationIntent(old map[string]model.Connection, fresh []model.Connecti
 	}
 }
 
+// uniqueRotationIDs records the old member ID for each unambiguous rotation
+// key; an empty ID excludes duplicate keys.
+func uniqueRotationIDs(old map[string]model.Connection) map[string]string {
+	ids := make(map[string]string, len(old))
+	for id, cn := range old {
+		if key := connectionRotationKey(cn); key != "" {
+			if _, duplicate := ids[key]; duplicate {
+				ids[key] = ""
+			} else {
+				ids[key] = id
+			}
+		}
+	}
+	return ids
+}
+
+// connectionRotationKey keeps endpoint and transport identity without client
+// credentials. Raw outbounds can be shared with the provider's parsed result.
 func connectionRotationKey(cn model.Connection) string {
 	s := subscription.Server{Link: cn.Link, Outbound: cn.Outbound}
 	o, err := s.ParseOutbound()
@@ -688,22 +766,15 @@ func connectionRotationKey(cn model.Connection) string {
 	if err != nil || host == "" || (o["server_port"] == nil && o["server_ports"] == nil) {
 		return ""
 	}
-	identity := make(map[string]any, len(o))
-	for k, v := range o {
-		switch k {
-		case "tag", "uuid", "username", "password", "auth", "auth_str", "obfs_password":
-			// Keep TLS and transport identity, not client credentials.
-		case "obfs":
-			if fields, ok := v.(map[string]any); ok {
-				if _, hasPassword := fields["password"]; hasPassword {
-					fields = maps.Clone(fields)
-					delete(fields, "password")
-				}
-				v = fields
-			}
-			identity[k] = v
-		default:
-			identity[k] = v
+	identity := maps.Clone(o)
+	for _, field := range [...]string{"tag", "uuid", "username", "password", "auth", "auth_str", "obfs_password"} {
+		delete(identity, field)
+	}
+	if fields, ok := o["obfs"].(map[string]any); ok {
+		if _, hasPassword := fields["password"]; hasPassword {
+			fields = maps.Clone(fields)
+			delete(fields, "password")
+			identity["obfs"] = fields
 		}
 	}
 	raw, err := json.Marshal(identity)
@@ -727,9 +798,19 @@ func pickSubscription(sc compile.SubscriptionChain, cur string, hs map[string]*h
 	if !slices.Contains(sc.Members, cur) {
 		cur = sc.Members[0]
 	}
+	best, bestLatency := fastestSubscriptionMember(sc.Members, hs)
+	if best != "" && shouldSwitchSubscription(hs[cur], bestLatency, now, downAfter) {
+		return best
+	}
+	return cur
+}
+
+// fastestSubscriptionMember considers confirmed successes and keeps the first
+// member on a latency tie.
+func fastestSubscriptionMember(members []string, hs map[string]*health) (string, time.Duration) {
 	best := ""
 	var bestLatency time.Duration
-	for _, m := range sc.Members {
+	for _, m := range members {
 		h := hs[m]
 		if !h.healthy() {
 			continue
@@ -738,18 +819,16 @@ func pickSubscription(sc compile.SubscriptionChain, cur string, hs map[string]*h
 			best, bestLatency = m, h.latency
 		}
 	}
-	h := hs[cur]
-	if h.healthy() {
-		// A substantial margin avoids flapping between close servers.
-		if best != "" && best != cur && bestLatency*2 < h.latency && h.latency-bestLatency > 50*time.Millisecond {
-			return best
-		}
-		return cur
+	return best, bestLatency
+}
+
+// shouldSwitchSubscription treats an inconclusive probe as neither up nor down
+// and requires a substantial latency improvement over a responsive current.
+func shouldSwitchSubscription(current *health, bestLatency time.Duration, now time.Time, downAfter time.Duration) bool {
+	if !current.healthy() {
+		return current.down(now, downAfter)
 	}
-	if h != nil && h.down(now, downAfter) && best != "" {
-		return best
-	}
-	return cur
+	return bestLatency*2 < current.latency && current.latency-bestLatency > 50*time.Millisecond
 }
 
 // switchSubscriptionsLocked selects each subscription's active member.

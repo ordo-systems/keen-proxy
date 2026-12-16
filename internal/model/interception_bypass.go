@@ -40,54 +40,84 @@ func (c *Config) BypassMatches(fakeIPActive bool) ([]BypassMatch, error) {
 	remaining := limit
 	var matches []BypassMatch
 	for i, r := range c.InterceptionBypass {
-		if strings.TrimSpace(r.Name) == "" {
-			return nil, fmt.Errorf("[%d].name is required", i)
-		}
-		if r.Interface != "" && (!validIngressName(r.Interface) || !slices.Contains(interfaces, r.Interface)) {
-			return nil, fmt.Errorf("[%d].interface must be a configured LAN interface", i)
-		}
-		if len(r.Protocols) == 0 || len(r.Protocols) > 2 || (len(r.Protocols) == 2 && r.Protocols[0] == r.Protocols[1]) {
-			return nil, fmt.Errorf("[%d].protocols must contain tcp, udp or both without duplicates", i)
-		}
-		for _, proto := range r.Protocols {
-			if proto != "tcp" && proto != "udp" {
-				return nil, fmt.Errorf("[%d].protocols: expected tcp or udp", i)
-			}
-		}
-		if len(r.Sources) == 0 || len(r.Destinations) == 0 {
-			return nil, fmt.Errorf("[%d] requires sources and destinations", i)
+		if err := r.validateBypassShape(i, interfaces); err != nil {
+			return nil, err
 		}
 		if len(r.Sources) > remaining/len(r.Destinations)/len(r.Protocols) {
 			return nil, fmt.Errorf("[%d] exceeds the limit of %d source/destination/protocol combinations", i, limit)
 		}
 		remaining -= len(r.Sources) * len(r.Destinations) * len(r.Protocols)
-		sources, err := bypassPrefixes(r.Sources)
+		sources, destinations, err := r.bypassNetworks(i)
 		if err != nil {
-			return nil, fmt.Errorf("[%d].sources: %w", i, err)
-		}
-		destinations, err := bypassPrefixes(r.Destinations)
-		if err != nil {
-			return nil, fmt.Errorf("[%d].destinations: %w", i, err)
+			return nil, err
 		}
 		if !r.Enabled {
 			continue
 		}
 		if fakeIPActive {
-			for _, dst := range destinations {
-				if dst.Overlaps(fakeip.Prefix) {
-					return nil, fmt.Errorf("[%d].destinations: %w (%s)", i, ErrFakeIPPoolConflict, dst)
-				}
+			first := slices.IndexFunc(destinations, func(dst netip.Prefix) bool {
+				return dst.Overlaps(fakeip.Prefix)
+			})
+			if first >= 0 {
+				return nil, fmt.Errorf("[%d].destinations: %w (%s)", i, ErrFakeIPPoolConflict, destinations[first])
 			}
 		}
-		for _, proto := range r.Protocols {
-			for _, src := range sources {
-				for _, dst := range destinations {
-					matches = append(matches, BypassMatch{r.Interface, proto, src, dst})
-				}
+		matches = r.appendBypassMatches(matches, sources, destinations)
+	}
+	return matches, nil
+}
+
+// validateBypassShape checks metadata and nonempty axes before bounding expansion.
+func (r InterceptionBypass) validateBypassShape(i int, interfaces []string) error {
+	if strings.TrimSpace(r.Name) == "" {
+		return fmt.Errorf("[%d].name is required", i)
+	}
+	if r.Interface != "" && (!validIngressName(r.Interface) || !slices.Contains(interfaces, r.Interface)) {
+		return fmt.Errorf("[%d].interface must be a configured LAN interface", i)
+	}
+	if err := validateBypassProtocols(i, r.Protocols); err != nil {
+		return err
+	}
+	if len(r.Sources) == 0 || len(r.Destinations) == 0 {
+		return fmt.Errorf("[%d] requires sources and destinations", i)
+	}
+	return nil
+}
+
+func validateBypassProtocols(i int, protocols []string) error {
+	if len(protocols) == 0 || len(protocols) > 2 || slices.Contains(protocols[1:], protocols[0]) {
+		return fmt.Errorf("[%d].protocols must contain tcp, udp or both without duplicates", i)
+	}
+	for _, proto := range protocols {
+		if proto != "tcp" && proto != "udp" {
+			return fmt.Errorf("[%d].protocols: expected tcp or udp", i)
+		}
+	}
+	return nil
+}
+
+// bypassNetworks validates both axes even for disabled rules.
+func (r InterceptionBypass) bypassNetworks(i int) ([]netip.Prefix, []netip.Prefix, error) {
+	sources, err := bypassPrefixes(r.Sources)
+	if err != nil {
+		return nil, nil, fmt.Errorf("[%d].sources: %w", i, err)
+	}
+	destinations, err := bypassPrefixes(r.Destinations)
+	if err != nil {
+		return nil, nil, fmt.Errorf("[%d].destinations: %w", i, err)
+	}
+	return sources, destinations, nil
+}
+
+func (r InterceptionBypass) appendBypassMatches(matches []BypassMatch, sources, destinations []netip.Prefix) []BypassMatch {
+	for _, proto := range r.Protocols {
+		for _, src := range sources {
+			for _, dst := range destinations {
+				matches = append(matches, BypassMatch{r.Interface, proto, src, dst})
 			}
 		}
 	}
-	return matches, nil
+	return matches
 }
 
 // ScopedBypassCount counts returns emitted once for a specific LAN, not per source policy.

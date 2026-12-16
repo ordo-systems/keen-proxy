@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"net/url"
+	"slices"
 )
 
 // Subscription selection modes.
@@ -98,6 +99,7 @@ func (c *Config) defaultsSubscriptions() {
 	}
 }
 
+// validateSubscriptions reports definition errors before cross-reference errors.
 func (c *Config) validateSubscriptions(add func(string, ...any), conns map[string]*Connection) {
 	subs := map[string]bool{}
 	for i, s := range c.Subscriptions {
@@ -113,49 +115,83 @@ func (c *Config) validateSubscriptions(add func(string, ...any), conns map[strin
 			add("%s: id collides with a connection; targets share one namespace", where)
 		}
 		subs[s.ID] = true
-		if u, err := url.Parse(s.URL); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			add("%s: url must be http:// or https://", where)
-		}
-		switch s.Mode {
-		case SubscriptionAuto:
-			if len(s.ManualBackups) != 0 {
-				add("%s: manual_backups is only used in manual mode", where)
-			}
-			if s.Selected != "" {
-				add("%s: selected is only used in manual mode", where)
-			}
-			if s.SelectionRequired {
-				add("%s: selection_required is only used in manual mode", where)
-			}
-		case SubscriptionManual:
-			if len(s.ManualBackups) != 0 && s.Selected == "" {
-				add("%s: manual_backups requires selected", where)
-			}
-			seen := map[string]bool{s.Selected: true}
-			for _, id := range s.ManualBackups {
-				if cn := conns[id]; cn == nil || cn.Subscription != s.ID || seen[id] {
-					add("%s: manual_backups must contain distinct members other than selected", where)
-					break
-				}
-				seen[id] = true
-			}
-			switch {
-			case s.SelectionRequired && s.Selected != "":
-				add("%s: selection_required and selected are mutually exclusive", where)
-			case !s.SelectionRequired && s.Selected == "" && len(c.SubscriptionMembers(s.ID)) > 0:
-				add("%s: manual mode requires selected", where)
-			}
-		default:
-			add("%s: unknown mode %q (auto or manual)", where, s.Mode)
-		}
+		c.validateSubscriptionSettings(s, where, add, conns)
 		if s.AutoUpdate && s.RefreshInterval < 60 {
 			add("%s: refresh_interval must be at least 60 s", where)
 		}
 	}
+	memberCounts := c.validateSubscriptionMembers(add, subs)
+	c.validateSubscriptionSelectorTags(add)
+	c.validateSubscriptionFallbacks(add, memberCounts)
+	c.validateSubscriptionSelections(add)
+}
+
+func validSubscriptionURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// validateSubscriptionSettings checks the feed URL and selection settings.
+func (c *Config) validateSubscriptionSettings(s Subscription, where string, add func(string, ...any), conns map[string]*Connection) {
+	if !validSubscriptionURL(s.URL) {
+		add("%s: url must be http:// or https://", where)
+	}
+	switch s.Mode {
+	case SubscriptionAuto:
+		if len(s.ManualBackups) != 0 {
+			add("%s: manual_backups is only used in manual mode", where)
+		}
+		if s.Selected != "" {
+			add("%s: selected is only used in manual mode", where)
+		}
+		if s.SelectionRequired {
+			add("%s: selection_required is only used in manual mode", where)
+		}
+	case SubscriptionManual:
+		c.validateManualSubscription(s, where, add, conns)
+	default:
+		add("%s: unknown mode %q (auto or manual)", where, s.Mode)
+	}
+}
+
+// validateManualSubscription keeps a fresh or selection-required feed editable
+// without a primary, but only a pinned feed may have backups.
+func (c *Config) validateManualSubscription(s Subscription, where string, add func(string, ...any), conns map[string]*Connection) {
+	if len(s.ManualBackups) != 0 && s.Selected == "" {
+		add("%s: manual_backups requires selected", where)
+	}
+	if !s.validManualBackups(conns) {
+		add("%s: manual_backups must contain distinct members other than selected", where)
+	}
+	if s.Selected != "" {
+		if s.SelectionRequired {
+			add("%s: selection_required and selected are mutually exclusive", where)
+		}
+	} else if !s.SelectionRequired && slices.ContainsFunc(c.Connections, func(cn Connection) bool { return cn.Subscription == s.ID }) {
+		add("%s: manual mode requires selected", where)
+	}
+}
+
+func (s Subscription) validManualBackups(conns map[string]*Connection) bool {
+	seen := map[string]bool{s.Selected: true}
+	for _, id := range s.ManualBackups {
+		if cn := conns[id]; cn == nil || cn.Subscription != s.ID || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
+}
+
+// validateSubscriptionMembers counts even orphaned and duplicate members so
+// fallback diagnostics can report every colliding definition.
+func (c *Config) validateSubscriptionMembers(add func(string, ...any), subs map[string]bool) map[string]int {
+	counts := map[string]int{}
 	for i, cn := range c.Connections {
 		if cn.Subscription == "" {
 			continue
 		}
+		counts[cn.ID]++
 		where := fmt.Sprintf("connections[%d] %q", i, cn.ID)
 		if !subs[cn.Subscription] {
 			add("%s: unknown subscription %q", where, cn.Subscription)
@@ -164,8 +200,11 @@ func (c *Config) validateSubscriptions(add func(string, ...any), conns map[strin
 			add("%s: subscription members cannot have a fallback; the subscription selects the exit", where)
 		}
 	}
-	// The compiler names each subscription selector subscription-<id>; a
-	// standalone connection with that exact ID would duplicate the engine tag.
+	return counts
+}
+
+// validateSubscriptionSelectorTags guards the compiler's generated engine tags.
+func (c *Config) validateSubscriptionSelectorTags(add func(string, ...any)) {
 	for i, s := range c.Subscriptions {
 		generated := "subscription-" + s.ID
 		for _, cn := range c.Connections {
@@ -174,26 +213,29 @@ func (c *Config) validateSubscriptions(add func(string, ...any), conns map[strin
 			}
 		}
 	}
+}
+
+func (c *Config) validateSubscriptionFallbacks(add func(string, ...any), memberCounts map[string]int) {
 	for i, cn := range c.Connections {
 		if cn.Fallback == "" {
 			continue
 		}
-		for _, member := range c.Connections {
-			if member.ID == cn.Fallback && member.Subscription != "" {
-				add("connections[%d] %q: fallback cannot target subscription member %q; target the subscription instead", i, cn.ID, cn.Fallback)
-			}
+		for range memberCounts[cn.Fallback] {
+			add("connections[%d] %q: fallback cannot target subscription member %q; target the subscription instead", i, cn.ID, cn.Fallback)
 		}
 	}
+}
+
+// validateSubscriptionSelections accepts a selected ID if any definition is a
+// member, even if a duplicate with that ID is already known to be invalid.
+func (c *Config) validateSubscriptionSelections(add func(string, ...any)) {
 	for i, s := range c.Subscriptions {
 		if s.Mode != SubscriptionManual || s.Selected == "" {
 			continue
 		}
-		found := false
-		for _, cn := range c.Connections {
-			if cn.ID == s.Selected && cn.Subscription == s.ID {
-				found = true
-			}
-		}
+		found := slices.ContainsFunc(c.Connections, func(cn Connection) bool {
+			return cn.ID == s.Selected && cn.Subscription == s.ID
+		})
 		if !found {
 			add("subscriptions[%d] %q: selected %q must be a member connection", i, s.ID, s.Selected)
 		}

@@ -113,12 +113,11 @@ func (d *Daemon) runConfigMigration(ctx context.Context, activated <-chan struct
 	var lastReason string
 	for {
 		d.mu.Lock()
-		if d.closed || ctx.Err() != nil || (!d.migrationPending && !d.saveDurabilityUncertain) {
+		if !d.configMigrationRunnableLocked(ctx) {
 			d.mu.Unlock()
 			return
 		}
-		confirming := d.saveDurabilityUncertain
-		if !confirming && activated != nil {
+		if !d.saveDurabilityUncertain && activated != nil {
 			d.mu.Unlock()
 			select {
 			case <-activated:
@@ -128,57 +127,70 @@ func (d *Daemon) runConfigMigration(ctx context.Context, activated <-chan struct
 				return
 			}
 		}
-		var reason string
-		lockHeld := false
-		if confirming {
-			if err := d.confirmConfigStorageLocked(); err != nil {
-				reason = "could not confirm the configuration write on disk"
-			}
-		} else if unlock, err := d.lockConfigUpgrade(); err == nil {
-			err := configstore.Migrate(d.opt.ConfigPath)
-			unlock()
-			d.recordConfigDurability(err)
-			switch {
-			case err == nil:
-				d.retryPersistLocked()
-			case errors.Is(err, configstore.ErrDurabilityUncertain):
-				reason = "could not confirm the configuration write on disk"
-			default:
-				reason = "could not validate or write the saved configuration"
-			}
-		} else if errors.Is(err, os.ErrExist) {
-			lockHeld = true
-			reason = "keenproxy-install.lock is already held"
-		} else {
-			reason = "could not acquire keenproxy-install.lock"
-		}
+		message, retryAfter := d.tryConfigMigrationLocked()
 		d.mu.Unlock()
-		if reason == "" {
-			if confirming {
-				d.log.Info("configuration storage check complete")
-			} else {
-				d.log.Info("configuration storage migration complete")
-			}
+		if retryAfter == 0 {
+			d.log.Info(message)
 			lastReason = ""
 			continue
 		}
-		// The system journal also renders slog attributes as plain text.
-		// Keep parser and filesystem error text out of this background log.
-		if reason != lastReason {
-			d.log.Warn("configuration storage pending", "reason", reason)
-			lastReason = reason
-		}
-		delay := 30 * time.Second
-		if lockHeld {
-			delay = time.Second
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !d.waitForConfigMigrationRetry(ctx, retryAfter, message, lastReason) {
 			return
-		case <-timer.C:
 		}
+		lastReason = message
+	}
+}
+
+// Check for shutdown and outstanding storage work while holding d.mu.
+func (d *Daemon) configMigrationRunnableLocked(ctx context.Context) bool {
+	return !d.closed && ctx.Err() == nil && (d.migrationPending || d.saveDurabilityUncertain)
+}
+
+// Return safe text for the journal and a nonzero delay only when retrying.
+// The system journal renders slog attributes as plain text, so never return
+// raw parser or filesystem errors.
+func (d *Daemon) tryConfigMigrationLocked() (message string, retryAfter time.Duration) {
+	const retry = 30 * time.Second
+	const unconfirmed = "could not confirm the configuration write on disk"
+	if d.saveDurabilityUncertain {
+		if err := d.confirmConfigStorageLocked(); err != nil {
+			return unconfirmed, retry
+		}
+		return "configuration storage check complete", 0
+	}
+	unlock, err := d.lockConfigUpgrade()
+	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return "keenproxy-install.lock is already held", time.Second
+		}
+		return "could not acquire keenproxy-install.lock", retry
+	}
+	err = configstore.Migrate(d.opt.ConfigPath)
+	unlock()
+	d.recordConfigDurability(err)
+	switch {
+	case err == nil:
+		d.retryPersistLocked()
+		return "configuration storage migration complete", 0
+	case d.saveDurabilityUncertain:
+		return unconfirmed, retry
+	default:
+		return "could not validate or write the saved configuration", retry
+	}
+}
+
+// Delays and warning emission run without the daemon mutex.
+func (d *Daemon) waitForConfigMigrationRetry(ctx context.Context, delay time.Duration, reason, lastReason string) bool {
+	if reason != lastReason {
+		d.log.Warn("configuration storage pending", "reason", reason)
+	}
+	timer := time.NewTimer(delay)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 

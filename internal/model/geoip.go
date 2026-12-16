@@ -180,25 +180,35 @@ func (g GeoIP) validate(add func(string, ...any)) {
 		if utf8.RuneCountInString(d.Name) > 64 {
 			add("%s: name is longer than 64 characters", where)
 		}
-		if d.IsBuiltin() {
-			if d.URL != "" || d.File != "" || d.Name != "" || d.Kind != "" {
-				add("%s: built-in databases cannot change name, kind, url or file", where)
-			}
-			continue
-		}
-		if d.Kind != "" && d.Kind != GeoIPKindCategory {
-			add("%s: kind can only be %q", where, GeoIPKindCategory)
-		}
-		switch {
-		case (d.URL == "") == (d.File == ""):
-			add("%s: set either url or file", where)
-		case d.URL != "":
-			u, err := url.Parse(d.URL)
-			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
-				add("%s: requires an HTTPS URL without user name or password", where)
-			}
-		case !filepath.IsAbs(d.File):
-			add("%s: file must be an absolute path", where)
-		}
+		d.validateSource(where, add)
 	}
+}
+
+// validateSource leaves built-in source metadata to the catalog.
+func (d GeoIPDatabase) validateSource(where string, add func(string, ...any)) {
+	if d.IsBuiltin() {
+		if d != (GeoIPDatabase{ID: d.ID, Enabled: d.Enabled}) {
+			add("%s: built-in databases cannot change name, kind, url or file", where)
+		}
+		return
+	}
+	if d.Kind != "" && d.Kind != GeoIPKindCategory {
+		add("%s: kind can only be %q", where, GeoIPKindCategory)
+	}
+	switch {
+	case (d.URL == "") == (d.File == ""):
+		add("%s: set either url or file", where)
+	case d.URL != "":
+		if !validGeoIPDatabaseURL(d.URL) {
+			add("%s: requires an HTTPS URL without user name or password", where)
+		}
+	case !filepath.IsAbs(d.File):
+		add("%s: file must be an absolute path", where)
+	}
+}
+
+// validGeoIPDatabaseURL checks URL form without resolving or contacting the host.
+func validGeoIPDatabaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
 }

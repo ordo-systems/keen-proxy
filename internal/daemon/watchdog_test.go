@@ -66,6 +66,9 @@ func (r *watchdogRunner) Run(ctx context.Context, input string, name string, arg
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if len(args) < 4 {
+		return fmt.Errorf("unexpected short firewall command: %s %v", name, args)
+	}
 	if args[3] == "-D" {
 		if args[len(args)-1] == netfilter.ChainTCP && !r.missing {
 			r.missing = true

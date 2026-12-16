@@ -71,41 +71,72 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 	if d.opt.InitialConfig != nil {
 		return ErrConfigStarting
 	}
+	reject := func(reason string) {
+		d.audit(by, "Configuration rejected", "config", "error", reason+from)
+	}
 	if cfg.Revision != "" && (d.cfg == nil || cfg.Revision != d.cfg.Revision) {
-		d.audit(by, "Configuration rejected", "config", "error", "stale configuration revision"+from)
+		reject("stale configuration revision")
 		return fmt.Errorf("%w: reload the panel and reapply your edits", ErrStaleConfig)
 	}
+	if err := d.preflightApplyDraftLocked(ctx, cfg, reject); err != nil {
+		return err
+	}
+	candidate := *cfg
+	candidate.LAN = cloneLAN(cfg.LAN)
+	if cfg.OpenWrtScope != nil {
+		scope := *cfg.OpenWrtScope
+		candidate.OpenWrtScope = &scope
+	}
+	err := d.applyConfigLocked(ctx, &candidate, true)
+	if err == nil || errors.Is(err, ErrConfigNotSaved) {
+		cfg.LAN.StrictIngress, cfg.Revision = candidate.LAN.StrictIngress, candidate.Revision
+	}
+	return err
+}
+
+// preflightApplyDraftLocked authorizes the edit before normalizing subscriptions
+// and validating against the current configuration.
+func (d *Daemon) preflightApplyDraftLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
 	if err := CheckPanelAccess(ctx, d.cfg, cfg); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", ErrPanelAccess.Error()+from)
+		reject(ErrPanelAccess.Error())
 		return err
 	}
 	prepareSubscriptionChanges(d.cfg, cfg)
 	if err := cfg.ValidateDraftAgainst(func() *model.Config { return d.cfg }); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", "validate configuration"+from)
+		reject("validate configuration")
 		return err
 	}
+	return d.preflightApplySourcesLocked(ctx, cfg, reject)
+}
+
+// preflightApplySourcesLocked checks router addresses and interfaces and
+// prevents retained GeoSite selections from silently changing feed or parser.
+func (d *Daemon) preflightApplySourcesLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
 	if err := ValidateDirectSources(cfg, d.DirectSources); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		reject(err.Error())
 		return err
 	}
 	if err := ValidateDNSRouterVPN(cfg, nil); err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+		reject(err.Error())
 		return err
 	}
-	// Retained GeoSite IDs must keep their source and parser so existing group
-	// references cannot silently start following an ordinary SRS feed.
 	for _, source := range cfg.NativeRuleSets {
 		if prior, ok := nativeSRSSource(d.cfg, source.ID); ok && prior.GeoSiteTags != "" &&
 			(source.GeoSiteTags == "" || source.URL != prior.URL) {
 			err := errors.New("converting or retargeting GeoSite selections requires recreating them with new IDs")
-			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+			reject(err.Error())
 			return err
 		}
 	}
-	// Compile first so protocol errors do not disturb the running configuration.
+	return d.preflightApplyPlanLocked(ctx, cfg, reject)
+}
+
+// preflightApplyPlanLocked catches compile errors and validates transports the
+// compiler temporarily replaced with block outbounds, before changing runtime state.
+func (d *Daemon) preflightApplyPlanLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
 	plan, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir, NativeRuleSetDir: d.nativeSRSDir})
 	if err != nil {
-		d.audit(by, "Configuration rejected", "config", "error", configFailureReason(atConfigStage(err, "compile configuration"))+from)
+		reject(configFailureReason(atConfigStage(err, "compile configuration")))
 		return err
 	}
 	if plan.BlockedRouterTransports {
@@ -119,21 +150,11 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 			}
 			// Constructor errors may contain secrets from connection parameters.
 			err = errors.New("core rejected connection parameters: check type, required fields, and keys")
-			d.audit(by, "Configuration rejected", "config", "error", err.Error()+from)
+			reject(err.Error())
 			return err
 		}
 	}
-	candidate := *cfg
-	candidate.LAN = cloneLAN(cfg.LAN)
-	if cfg.OpenWrtScope != nil {
-		scope := *cfg.OpenWrtScope
-		candidate.OpenWrtScope = &scope
-	}
-	err = d.applyConfigLocked(ctx, &candidate, true)
-	if err == nil || errors.Is(err, ErrConfigNotSaved) {
-		cfg.LAN.StrictIngress, cfg.Revision = candidate.LAN.StrictIngress, candidate.Revision
-	}
-	return err
+	return nil
 }
 
 func applyActor(ctx context.Context) (by, from string) {
@@ -247,40 +268,7 @@ func (d *Daemon) prepareApplyTopologyLocked(ctx context.Context, cfg *model.Conf
 			return netfilter.Topology{}, err
 		}
 	}
-	if err := d.checkScopeBackendTransitionLocked(cfg); err != nil {
-		reject(err.Error())
-		return netfilter.Topology{}, err
-	}
-	if cfg.Intercept.Mode == model.InterceptTProxy &&
-		(cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables || d.switchingToIPTablesLocked(cfg)) {
-		route := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
-		if err := d.preflightTProxyRoute(route); err != nil {
-			const stage = "preflight TPROXY policy routing"
-			reject(stage)
-			return netfilter.Topology{}, atConfigStage(fmt.Errorf("%s: %w", stage, err), stage)
-		}
-	}
-	if d.startupBlocked != nil {
-		if err := validateSavedDNSRouterVPN(cfg); err != nil {
-			return netfilter.Topology{}, atConfigStage(err, "validate saved DNS interface")
-		}
-		// Do not activate a new plan over residual rules that no longer have listeners.
-		if !d.switchingToIPTablesLocked(cfg) {
-			if err := d.retryInactiveFirewallCleanupLocked(ctx); err != nil {
-				return netfilter.Topology{}, err
-			}
-		}
-	}
-	if err := d.checkNativeSRS(cfg); err != nil {
-		reject(err.Error())
-		return netfilter.Topology{}, atConfigStage(err, "native SRS preflight")
-	}
-	if err := d.openWrtScopePreflight(ctx, cfg); err != nil {
-		reject(configFailureReason(err))
-		return netfilter.Topology{}, err
-	}
-	if err := d.tproxyPreflight(ctx, cfg, nil); err != nil {
-		reject(configFailureReason(err))
+	if err := d.preflightApplyRuntimeLocked(ctx, cfg, reject); err != nil {
 		return netfilter.Topology{}, err
 	}
 	if err := d.applyAdmissionLocked(ctx); err != nil {
@@ -298,6 +286,56 @@ func (d *Daemon) prepareApplyTopologyLocked(ctx context.Context, cfg *model.Conf
 		}
 	}
 	return topology, nil
+}
+
+// preflightApplyRuntimeLocked checks activation prerequisites in order, before
+// consuming the final topology snapshot.
+func (d *Daemon) preflightApplyRuntimeLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
+	if err := d.prepareApplyFirewallLocked(ctx, cfg, reject); err != nil {
+		return err
+	}
+	if err := d.checkNativeSRS(cfg); err != nil {
+		reject(err.Error())
+		return atConfigStage(err, "native SRS preflight")
+	}
+	if err := d.openWrtScopePreflight(ctx, cfg); err != nil {
+		reject(configFailureReason(err))
+		return err
+	}
+	if err := d.tproxyPreflight(ctx, cfg, nil); err != nil {
+		reject(configFailureReason(err))
+		return err
+	}
+	return nil
+}
+
+// prepareApplyFirewallLocked checks backend transitions before cleaning up
+// blocked startup state. Reverse migrations defer cleanup to the commit path.
+func (d *Daemon) prepareApplyFirewallLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
+	if err := d.checkScopeBackendTransitionLocked(cfg); err != nil {
+		reject(err.Error())
+		return err
+	}
+	if cfg.Intercept.Mode == model.InterceptTProxy &&
+		(cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables || d.switchingToIPTablesLocked(cfg)) {
+		route := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
+		if err := d.preflightTProxyRoute(route); err != nil {
+			const stage = "preflight TPROXY policy routing"
+			reject(stage)
+			return atConfigStage(fmt.Errorf("%s: %w", stage, err), stage)
+		}
+	}
+	if d.startupBlocked == nil {
+		return nil
+	}
+	if err := validateSavedDNSRouterVPN(cfg); err != nil {
+		return atConfigStage(err, "validate saved DNS interface")
+	}
+	if d.switchingToIPTablesLocked(cfg) {
+		return nil
+	}
+	// Do not activate a new plan over residual rules that no longer have listeners.
+	return d.retryInactiveFirewallCleanupLocked(ctx)
 }
 
 // refreshApplyNeighborsLocked requires fresh ARP for new MAC-only exclusions;
@@ -813,19 +851,8 @@ func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *mod
 		return err
 	}
 	releaseAfterCommit := oldNFT && newNFT && !wantRoute
-	if d.routeRelease != nil && !releaseAfterCommit && (!wantRoute || newRoute != d.route) {
-		if err := d.releasePreviousProtectedRouteLocked(); err != nil {
-			return err
-		}
-	}
-	if wantRoute && d.routeRelease == nil {
-		phase := timing.begin("TPROXY policy route")
-		release, err := d.acquireTProxyRoute(newRoute)
-		timing.end("TPROXY policy route", phase, err == nil)
-		if err != nil {
-			return fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
-		}
-		d.route, d.routeRelease = newRoute, release
+	if err := d.prepareProtectedPolicyRouteLocked(newRoute, wantRoute, releaseAfterCommit, timing); err != nil {
+		return err
 	}
 
 	d.plan = plan
@@ -845,13 +872,31 @@ func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *mod
 	return nil
 }
 
+// prepareProtectedPolicyRouteLocked reuses a matching lease or replaces it
+// before publishing the candidate plan. An atomic native downgrade keeps its
+// old lease until the replacement firewall has been verified.
+func (d *Daemon) prepareProtectedPolicyRouteLocked(route netfilter.TProxyRoute, wantRoute, releaseAfterCommit bool, timing startupTiming) error {
+	if releaseAfterCommit || (wantRoute && d.routeRelease != nil && d.route == route) {
+		return nil
+	}
+	if err := d.releasePreviousProtectedRouteLocked(); err != nil || !wantRoute {
+		return err
+	}
+	phase := timing.begin("TPROXY policy route")
+	release, err := d.acquireTProxyRoute(route)
+	timing.end("TPROXY policy route", phase, err == nil)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
+	}
+	d.route, d.routeRelease = route, release
+	return nil
+}
+
 // detachPreviousProtectedFirewallLocked leaves the old native table installed
 // until its atomic replacement commits, unless the policy route must change first.
 func (d *Daemon) detachPreviousProtectedFirewallLocked(ctx context.Context, plan netfilter.Plan, newRoute netfilter.TProxyRoute, wantRoute bool) error {
 	oldNFT, newNFT := isNativeNFT(d.plan), isNativeNFT(plan)
-	// A backend switch cannot have both sets of hooks installed.
-	if d.plan.Mode != "" && (oldNFT != newNFT || (!newNFT && d.plan.Mode != plan.Mode) ||
-		(oldNFT && wantRoute && d.routeRelease != nil && newRoute != d.route)) {
+	if d.protectedFirewallNeedsDetachLocked(plan, newRoute, wantRoute) {
 		if err := d.removePlanFirewall(); err != nil {
 			return atConfigStage(fmt.Errorf("remove previous interception: %w", err), "remove previous interception")
 		}
@@ -862,6 +907,22 @@ func (d *Daemon) detachPreviousProtectedFirewallLocked(ctx context.Context, plan
 		return atConfigStage(d.detachResidualLegacyLocked(ctx), "detach residual legacy interception rules")
 	}
 	return nil
+}
+
+// protectedFirewallNeedsDetachLocked preserves atomic native updates unless
+// they must retire the old hooks before replacing a live policy route.
+func (d *Daemon) protectedFirewallNeedsDetachLocked(plan netfilter.Plan, route netfilter.TProxyRoute, wantRoute bool) bool {
+	if d.plan.Mode == "" {
+		return false
+	}
+	switch {
+	case isNativeNFT(d.plan) != isNativeNFT(plan):
+		return true // A backend switch cannot have both sets of hooks installed.
+	case isNativeNFT(plan):
+		return wantRoute && d.routeRelease != nil && route != d.route
+	default:
+		return d.plan.Mode != plan.Mode
+	}
 }
 
 // releasePreviousProtectedRouteLocked reports failed cleanup without losing the lease.

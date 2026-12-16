@@ -115,45 +115,23 @@ func connLabel(cfg *model.Config, id string) string {
 // configChanges summarizes configuration differences for the audit journal.
 func configChanges(prev, cfg *model.Config) string {
 	if prev == nil {
-		return strings.Join(appendLANConsentChanges([]string{"first start"}, model.LAN{}, cfg.LAN), "; ")
+		parts := configChangeSummary{"first start"}
+		parts.addLANConsentChanges(model.LAN{}, cfg.LAN)
+		return strings.Join(parts, "; ")
 	}
-	var parts []string
-	count := func(name string, a, b int, same bool) {
-		switch {
-		case a != b:
-			parts = append(parts, fmt.Sprintf("%s: %d → %d", name, a, b))
-		case !same:
-			parts = append(parts, name+" changed")
-		}
-	}
-	count("connections", len(prev.Connections), len(cfg.Connections), reflect.DeepEqual(prev.Connections, cfg.Connections))
-	count("subscriptions", len(prev.Subscriptions), len(cfg.Subscriptions), slices.EqualFunc(prev.Subscriptions, cfg.Subscriptions, sameSubscription))
-	count("groups", len(prev.Groups), len(cfg.Groups), reflect.DeepEqual(prev.Groups, cfg.Groups))
-	count("networks", len(prev.Networks), len(cfg.Networks), reflect.DeepEqual(prev.Networks, cfg.Networks))
-	count("devices", len(prev.Clients), len(cfg.Clients), reflect.DeepEqual(prev.Clients, cfg.Clients))
-	if prev.NDMSPolicy != cfg.NDMSPolicy || !slices.Equal(prev.NDMSProfiles, cfg.NDMSProfiles) {
-		parts = append(parts, "NDMS policy selection changed")
-	}
-	if prev.NDMSInheritUnassigned != cfg.NDMSInheritUnassigned {
-		if cfg.NDMSInheritUnassigned {
-			parts = append(parts, "NDMS subnet inheritance enabled")
-		} else {
-			parts = append(parts, "NDMS subnet inheritance disabled")
-		}
-	}
-	if lanIngressChanged(prev.LAN, cfg.LAN) {
-		parts = append(parts, "LAN interfaces changed")
-	}
-	parts = appendLANConsentChanges(parts, prev.LAN, cfg.LAN)
-	if !reflect.DeepEqual(prev.DNS, cfg.DNS) {
-		parts = append(parts, "DNS changed")
-	}
-	if !reflect.DeepEqual(prev.Intercept, cfg.Intercept) {
-		parts = append(parts, "interception changed")
-	}
-	if !reflect.DeepEqual(prev.InterceptionBypass, cfg.InterceptionBypass) {
-		parts = append(parts, "interception bypass changed")
-	}
+	var parts configChangeSummary
+	parts.addCollection("connections", len(prev.Connections), len(cfg.Connections), reflect.DeepEqual(prev.Connections, cfg.Connections))
+	parts.addCollection("subscriptions", len(prev.Subscriptions), len(cfg.Subscriptions), slices.EqualFunc(prev.Subscriptions, cfg.Subscriptions, sameSubscription))
+	parts.addCollection("groups", len(prev.Groups), len(cfg.Groups), reflect.DeepEqual(prev.Groups, cfg.Groups))
+	parts.addCollection("networks", len(prev.Networks), len(cfg.Networks), reflect.DeepEqual(prev.Networks, cfg.Networks))
+	parts.addCollection("devices", len(prev.Clients), len(cfg.Clients), reflect.DeepEqual(prev.Clients, cfg.Clients))
+	parts.addIf(prev.NDMSPolicy != cfg.NDMSPolicy || !slices.Equal(prev.NDMSProfiles, cfg.NDMSProfiles), "NDMS policy selection changed")
+	parts.addToggle("NDMS subnet inheritance", prev.NDMSInheritUnassigned, cfg.NDMSInheritUnassigned)
+	parts.addIf(lanIngressChanged(prev.LAN, cfg.LAN), "LAN interfaces changed")
+	parts.addLANConsentChanges(prev.LAN, cfg.LAN)
+	parts.addIf(!reflect.DeepEqual(prev.DNS, cfg.DNS), "DNS changed")
+	parts.addIf(!reflect.DeepEqual(prev.Intercept, cfg.Intercept), "interception changed")
+	parts.addIf(!reflect.DeepEqual(prev.InterceptionBypass, cfg.InterceptionBypass), "interception bypass changed")
 	if before, after := prev.Firewall.EffectiveBackend(), cfg.Firewall.EffectiveBackend(); before != after {
 		parts = append(parts, fmt.Sprintf("firewall backend: %s → %s", before, after))
 	}
@@ -164,15 +142,9 @@ func configChanges(prev, cfg *model.Config) string {
 			parts = append(parts, "tokenless login from "+strings.Join(cfg.API.NoTokenFrom, ", "))
 		}
 	}
-	if !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases) {
-		parts = append(parts, "country database changed")
-	}
-	if geoDownloadID(prev) != geoDownloadID(cfg) {
-		parts = append(parts, "IP database download route changed")
-	}
-	if prev.System.EffectiveLogLevel() != cfg.System.EffectiveLogLevel() {
-		parts = append(parts, "journal file log level changed")
-	}
+	parts.addIf(!slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases), "country database changed")
+	parts.addIf(geoDownloadID(prev) != geoDownloadID(cfg), "IP database download route changed")
+	parts.addIf(prev.System.EffectiveLogLevel() != cfg.System.EffectiveLogLevel(), "journal file log level changed")
 	if !reflect.DeepEqual(prev.System.MemoryLimitMiB, cfg.System.MemoryLimitMiB) {
 		parts = append(parts, memoryLimitChange(prev.System.MemoryLimitMiB, cfg.System.MemoryLimitMiB))
 	}
@@ -182,22 +154,42 @@ func configChanges(prev, cfg *model.Config) string {
 	return strings.Join(parts, "; ")
 }
 
-// appendLANConsentChanges reports only action counts and policy flags, never
+// configChangeSummary collects audit messages in configuration reporting order.
+type configChangeSummary []string
+
+func (parts *configChangeSummary) addIf(changed bool, message string) {
+	if changed {
+		*parts = append(*parts, message)
+	}
+}
+
+// addCollection reports a size change instead of a content change when both apply.
+func (parts *configChangeSummary) addCollection(name string, before, after int, same bool) {
+	switch {
+	case before != after:
+		*parts = append(*parts, fmt.Sprintf("%s: %d → %d", name, before, after))
+	case !same:
+		*parts = append(*parts, name+" changed")
+	}
+}
+
+func (parts *configChangeSummary) addToggle(name string, before, after bool) {
+	if before == after {
+		return
+	}
+	if after {
+		*parts = append(*parts, name+" enabled")
+	} else {
+		*parts = append(*parts, name+" disabled")
+	}
+}
+
+// addLANConsentChanges reports only action counts and policy flags, never
 // interface names or device-bound confirmation fingerprints.
-func appendLANConsentChanges(parts []string, before, after model.LAN) []string {
-	if before.WAN != after.WAN {
-		parts = append(parts, "primary WAN exclusion changed")
-	}
-	if !slices.Equal(before.AdditionalWANs, after.AdditionalWANs) {
-		parts = append(parts, "additional WAN exclusions changed")
-	}
-	if before.StrictIngress != after.StrictIngress {
-		if after.StrictIngress {
-			parts = append(parts, "strict ingress enabled")
-		} else {
-			parts = append(parts, "strict ingress disabled")
-		}
-	}
+func (parts *configChangeSummary) addLANConsentChanges(before, after model.LAN) {
+	parts.addIf(before.WAN != after.WAN, "primary WAN exclusion changed")
+	parts.addIf(!slices.Equal(before.AdditionalWANs, after.AdditionalWANs), "additional WAN exclusions changed")
+	parts.addToggle("strict ingress", before.StrictIngress, after.StrictIngress)
 	var granted, changed, revoked int
 	for name, digest := range after.ConfirmedLANs {
 		if old, ok := before.ConfirmedLANs[name]; !ok {
@@ -212,9 +204,8 @@ func appendLANConsentChanges(parts []string, before, after model.LAN) []string {
 		}
 	}
 	if granted+changed+revoked != 0 {
-		parts = append(parts, fmt.Sprintf("LAN confirmations: %d granted, %d changed, %d revoked", granted, changed, revoked))
+		*parts = append(*parts, fmt.Sprintf("LAN confirmations: %d granted, %d changed, %d revoked", granted, changed, revoked))
 	}
-	return parts
 }
 
 func memoryLimitChange(prev, next *model.MemoryLimitMiB) string {

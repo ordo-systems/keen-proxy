@@ -87,17 +87,15 @@ func nftPredicateJSON(words []string) (nftExpr, int, error) {
 		}
 		return nftMatch("==", nftKey("meta", "iifname"), iface), 2, nil
 	}
-	if len(words) >= 4 {
-		switch [3]string{words[0], words[1], words[2]} {
-		case [3]string{"ct", "original", "proto-dst"}:
-			return nftMatch("==", nftExpr{"ct": nftExpr{"key": "proto-dst", "dir": "original"}}, nftPort(words[3])), 4, nil
-		case [3]string{"fib", "daddr", "type"}:
-			return nftMatch("==", nftExpr{"fib": nftExpr{"result": "type", "flags": []any{"daddr"}}}, words[3]), 4, nil
-		}
-	}
 	if len(words) < 3 {
 		return nil, 0, nil
 	}
+	return nftFieldPredicateJSON(words)
+}
+
+// Field predicates start with a two-word key. Longer keys are disjoint from
+// these and need a fourth word before they can consume anything.
+func nftFieldPredicateJSON(words []string) (nftExpr, int, error) {
 	switch [2]string{words[0], words[1]} {
 	case [2]string{"meta", "l4proto"}:
 		left := nftKey("meta", "l4proto")
@@ -108,19 +106,36 @@ func nftPredicateJSON(words []string) (nftExpr, int, error) {
 	case [2]string{"ip", "saddr"}, [2]string{"ip", "daddr"}:
 		return nftMatch("==", nftPayload("ip", words[1]), nftAddressJSON(words[2])), 3, nil
 	case [2]string{"tcp", "dport"}, [2]string{"udp", "dport"}, [2]string{"th", "dport"}:
-		left := nftPayload(words[0], "dport")
-		if len(words) >= 6 && words[2] == "{" && words[5] == "}" {
-			ports := []any{nftPort(strings.TrimSuffix(words[3], ",")), nftPort(words[4])}
-			return nftMatch("==", left, nftExpr{"set": ports}), 6, nil
-		}
-		return nftMatch("==", left, nftPort(words[2])), 3, nil
+		return nftDestinationPortPredicateJSON(words)
 	case [2]string{"ct", "direction"}:
 		return nftMatch("==", nftKey("ct", "direction"), words[2]), 3, nil
 	case [2]string{"ct", "status"}:
 		return nftMatch("in", nftKey("ct", "status"), words[2]), 3, nil
-	default:
-		return nil, 0, nil
 	}
+	return nftQualifiedPredicateJSON(words)
+}
+
+// Only the renderer's two-port set is recognized; other values are scalar.
+func nftDestinationPortPredicateJSON(words []string) (nftExpr, int, error) {
+	left := nftPayload(words[0], "dport")
+	if len(words) >= 6 && words[2] == "{" && words[5] == "}" {
+		ports := []any{nftPort(strings.TrimSuffix(words[3], ",")), nftPort(words[4])}
+		return nftMatch("==", left, nftExpr{"set": ports}), 6, nil
+	}
+	return nftMatch("==", left, nftPort(words[2])), 3, nil
+}
+
+// The conntrack tuple and FIB lookup use a three-word key before the value.
+func nftQualifiedPredicateJSON(words []string) (nftExpr, int, error) {
+	if len(words) >= 4 {
+		switch [3]string{words[0], words[1], words[2]} {
+		case [3]string{"ct", "original", "proto-dst"}:
+			return nftMatch("==", nftExpr{"ct": nftExpr{"key": "proto-dst", "dir": "original"}}, nftPort(words[3])), 4, nil
+		case [3]string{"fib", "daddr", "type"}:
+			return nftMatch("==", nftExpr{"fib": nftExpr{"result": "type", "flags": []any{"daddr"}}}, words[3]), 4, nil
+		}
+	}
+	return nil, 0, nil
 }
 
 // nftActionJSON requires an action to consume the entire remainder of the rule.

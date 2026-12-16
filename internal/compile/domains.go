@@ -144,82 +144,97 @@ func hasDNSFallback(g *model.Group) bool {
 // Records must contain fresh cache addresses indexed by normalized DNS names.
 // Empty sets match nothing.
 func DNSRuleSets(c *model.Config, records map[string][]string) map[string][]byte {
-	groupIndex := make([]int, 0, len(c.Groups))
-	for gi, g := range ordinaryGroups(c) {
+	groups := make([]*model.Group, 0, len(c.Groups))
+	for _, g := range ordinaryGroups(c) {
 		if hasDNSFallback(g) {
-			groupIndex = append(groupIndex, gi)
+			groups = append(groups, g)
 		}
 	}
-	cidrs := make([][]string, len(groupIndex))
-	if len(records) > 0 {
-		roots := map[string][]int{}
-		for i, gi := range groupIndex {
-			for raw := range c.Groups[gi].ActiveEntries() {
-				e, err := model.ParseEntry(raw)
-				if err == nil && e.Kind == model.EntryDomain {
-					roots[e.Domain] = append(roots[e.Domain], i)
-				}
-			}
-		}
-		if len(roots) > 0 {
-			seen := make([]map[[4]byte]bool, len(groupIndex))
-			matched := make([]bool, len(groupIndex))
-			hits := make([]int, 0, len(groupIndex))
-			for name, ips := range records {
-				for suffix := name; ; {
-					for _, i := range roots[suffix] {
-						if !matched[i] {
-							matched[i] = true
-							hits = append(hits, i)
-						}
-					}
-					_, rest, ok := strings.Cut(suffix, ".")
-					if !ok {
-						break
-					}
-					suffix = rest
-				}
-				if len(hits) == 0 {
-					continue
-				}
-				for _, ip := range ips {
-					a, err := netip.ParseAddr(ip)
-					if err != nil || !a.Is4() {
-						continue
-					}
-					key := a.As4()
-					var prefix string
-					for _, i := range hits {
-						m := seen[i]
-						if m == nil {
-							m = map[[4]byte]bool{}
-							seen[i] = m
-						}
-						if m[key] {
-							continue
-						}
-						m[key] = true
-						if prefix == "" {
-							prefix = netip.PrefixFrom(a, 32).String()
-						}
-						cidrs[i] = append(cidrs[i], prefix)
-					}
-				}
-				for _, i := range hits {
-					matched[i] = false
-				}
-				hits = hits[:0]
-			}
-		}
-	}
-	out := make(map[string][]byte, len(groupIndex))
-	for i, gi := range groupIndex {
+	cidrs := make([][]string, len(groups))
+	populateDNSRuleSetCIDRs(groups, records, cidrs)
+
+	out := make(map[string][]byte, len(groups))
+	for i, g := range groups {
 		p := cidrs[i]
 		sort.Strings(p)
 		if len(p) == 0 {
 			p = []string{noSource}
 		}
-		out[DomainTag(c.Groups[gi])+".json"], _ = json.Marshal(obj{"version": 3, "rules": []obj{{"ip_cidr": p}}})
+		out[DomainTag(*g)+".json"], _ = json.Marshal(obj{"version": 3, "rules": []obj{{"ip_cidr": p}}})
 	}
 	return out
+}
+
+// populateDNSRuleSetCIDRs indexes the active roots before scanning the cache once.
+func populateDNSRuleSetCIDRs(groups []*model.Group, records map[string][]string, cidrs [][]string) {
+	if len(records) == 0 {
+		return
+	}
+	roots := map[string][]int{}
+	for i, g := range groups {
+		for raw := range g.ActiveEntries() {
+			e, err := model.ParseEntry(raw)
+			if err == nil && e.Kind == model.EntryDomain {
+				roots[e.Domain] = append(roots[e.Domain], i)
+			}
+		}
+	}
+	if len(roots) == 0 {
+		return
+	}
+	seen := make([]map[[4]byte]bool, len(groups))
+	matched := make([]bool, len(groups))
+	hits := make([]int, 0, len(groups))
+	for name, ips := range records {
+		hits = dnsRuleSetRecordGroups(name, roots, matched, hits[:0])
+		if len(hits) > 0 {
+			appendDNSRuleSetAddresses(ips, hits, seen, cidrs)
+		}
+	}
+}
+
+// dnsRuleSetRecordGroups deduplicates overlapping roots for one raw cache name.
+// The marks and hit buffer are reused across records.
+func dnsRuleSetRecordGroups(name string, roots map[string][]int, matched []bool, hits []int) []int {
+	for suffix, more := name, true; more; {
+		for _, i := range roots[suffix] {
+			if !matched[i] {
+				matched[i] = true
+				hits = append(hits, i)
+			}
+		}
+		_, suffix, more = strings.Cut(suffix, ".")
+	}
+	for _, i := range hits {
+		matched[i] = false
+	}
+	return hits
+}
+
+// appendDNSRuleSetAddresses deduplicates IPv4 addresses per group across records.
+// The formatted prefix is shared between groups accepting the same answer.
+func appendDNSRuleSetAddresses(ips []string, hits []int, seen []map[[4]byte]bool, cidrs [][]string) {
+	for _, ip := range ips {
+		a, err := netip.ParseAddr(ip)
+		if err != nil || !a.Is4() {
+			continue
+		}
+		key := a.As4()
+		var prefix string
+		for _, i := range hits {
+			m := seen[i]
+			if m == nil {
+				m = map[[4]byte]bool{}
+				seen[i] = m
+			}
+			if m[key] {
+				continue
+			}
+			m[key] = true
+			if prefix == "" {
+				prefix = netip.PrefixFrom(a, 32).String()
+			}
+			cidrs[i] = append(cidrs[i], prefix)
+		}
+	}
 }

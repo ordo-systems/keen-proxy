@@ -3,9 +3,9 @@ package daemon
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -32,17 +32,25 @@ func TestRunReportsInterceptionCleanup(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			holdMemoryLimit(t)
+			// Native nftables needs a fixed DNS port. Reserve both transports
+			// before choosing the TCP interception range.
+			udp, tcp := listenDNSPair(t)
+			defer udp.Close()
+			defer tcp.Close()
 			cfg := quietConfig(t)
 			cfg.Firewall.Backend = model.FirewallBackendNFTables
 			cfg.LAN.Interface = "br-lan"
-			port := freeTCPPort(t)
-			cfg.DNS.Listen = "127.0.0.1:" + strconv.Itoa(int(port))
-			runner := &nativeLifecycleRunner{dnsPort: port}
+			cfg.DNS.Listen = tcp.Addr().String()
+			runner := &nativeLifecycleRunner{dnsPort: netip.MustParseAddrPort(cfg.DNS.Listen).Port()}
 			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 			d.opt.Firewall.IPTables = filepath.Join(t.TempDir(), "no-iptables")
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			done := make(chan error, 1)
+			// Release as late as possible; another bind can still win before DNS starts.
+			if err := errors.Join(udp.Close(), tcp.Close()); err != nil {
+				t.Fatalf("release DNS port reservation: %v", err)
+			}
 			go func() { done <- d.Run(ctx) }()
 			waitStarted(t, d, done, d.memoryDefault)
 

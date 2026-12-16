@@ -29,53 +29,58 @@ func describeRestoreFailure(err error, rules string, wait bool) *RestoreFailure 
 	if !errors.As(err, &exit) {
 		return f
 	}
-	if exit.ProcessState != nil {
-		f.ExitCode = exit.ExitCode()
-	}
+	f.ExitCode = exit.ExitCode()
 	match := restoreLineFailure.FindSubmatch(exit.Stderr)
 	if match == nil {
 		return f
 	}
-	var number []byte
-	for _, group := range match[1:] {
-		if len(group) > 0 {
-			number = group
-			break
-		}
-	}
-	n, err := strconv.Atoi(string(number))
-	if err != nil || n <= 0 {
+	// Each supported diagnostic populates exactly one line-number capture.
+	number := string(match[1]) + string(match[2]) + string(match[3])
+	n, parseErr := strconv.Atoi(number)
+	if parseErr != nil || n == 0 {
 		return f
 	}
 	f.Line = n
-	var table string
+	table, line := restoreLineContext(rules, n)
+	if line != "" {
+		// Journal entries outlive this invocation; retain only the labels.
+		f.Table = strings.Clone(table)
+		f.describeRestoreOperation(line)
+	}
+	return f
+}
+
+// restoreLineContext finds the one-based input line and its table before any
+// COMMIT on that line closes the table.
+func restoreLineContext(rules string, n int) (table, line string) {
 	for line := range strings.SplitSeq(rules, "\n") {
 		if name, ok := strings.CutPrefix(line, "*"); ok {
 			table = name
 		}
 		n--
-		if n == 0 && line != "" {
-			// Journal entries outlive this invocation; retain only the labels.
-			f.Table = strings.Clone(table)
-			switch fields := strings.Fields(line); {
-			case strings.HasPrefix(line, "*"):
-				f.Operation = "table"
-			case line == "COMMIT":
-				f.Operation = "commit"
-			case strings.HasPrefix(line, ":"):
-				f.Operation, f.Chain = "declare_chain", strings.Clone(fields[0][1:])
-			case len(fields) >= 2 && fields[0] == "-A":
-				f.Operation, f.Chain = "append_rule", strings.Clone(fields[1])
-				if _, tail, ok := strings.Cut(line, " -j "); ok {
-					target, _, _ := strings.Cut(tail, " ")
-					f.Target = strings.Clone(target)
-				}
-			}
-			break
+		if n == 0 {
+			return table, line
 		}
 		if line == "COMMIT" {
 			table = ""
 		}
 	}
-	return f
+	return "", ""
+}
+
+// describeRestoreOperation retains only the operation and its relevant labels.
+func (f *RestoreFailure) describeRestoreOperation(line string) {
+	switch fields := strings.Fields(line); {
+	case strings.HasPrefix(line, "*"):
+		f.Operation = "table"
+	case line == "COMMIT":
+		f.Operation = "commit"
+	case strings.HasPrefix(line, ":"):
+		f.Operation, f.Chain = "declare_chain", strings.Clone(fields[0][1:])
+	case len(fields) >= 2 && fields[0] == "-A":
+		f.Operation, f.Chain = "append_rule", strings.Clone(fields[1])
+		_, tail, _ := strings.Cut(line, " -j ")
+		target, _, _ := strings.Cut(tail, " ")
+		f.Target = strings.Clone(target)
+	}
 }

@@ -61,40 +61,50 @@ func (e *savedRecoveryActivationError) Error() string {
 
 func (e *savedRecoveryActivationError) Unwrap() error { return e.cause }
 
+// configFailureReason gives recovery and known public errors priority over
+// stage diagnostics. It never falls back to the original error text.
 func configFailureReason(err error) string {
-	var staged *configStageError
 	var savedFailure *savedRecoveryActivationError
-	reason := "apply interception configuration"
-	switch {
-	case errors.As(err, &savedFailure):
+	if errors.As(err, &savedFailure) {
 		return savedFailure.Error()
-	case errors.Is(err, fakeip.ErrExhausted):
-		return fakeip.ErrExhausted.Error()
-	case errors.Is(err, engine.ErrFakeIPStore):
-		return engine.ErrFakeIPStore.Error()
-	case errors.Is(err, compile.ErrIngressRuleBudget):
-		return compile.ErrIngressRuleBudget.Error()
-	case errors.Is(err, compile.ErrOpenWrtScopeTopology):
-		return compile.ErrOpenWrtScopeTopology.Error()
-	case errors.Is(err, compile.ErrSubscriptionProfile):
-		return compile.ErrSubscriptionProfile.Error()
-	case errors.Is(err, geoip.ErrTooManyNetworks):
-		return geoip.ErrTooManyNetworks.Error()
-	case errors.Is(err, geoip.ErrDatabaseTooLarge):
-		return geoip.ErrDatabaseTooLarge.Error()
-	case errors.Is(err, geoip.ErrInvalidTree):
-		return geoip.ErrInvalidTree.Error()
-	case compile.RejectedSavedConnection(err) != nil:
-		return compile.RejectedSavedConnection(err).Error()
-	case errors.As(err, &staged):
-		reason = staged.reason
-	case errors.Is(err, errProtectionPreflight):
-		reason = errProtectionPreflight.Error()
-	case errors.Is(err, errPolicyRouteAcquisition):
-		reason = errPolicyRouteAcquisition.Error()
-	case errors.Is(err, errInstallInterception):
-		reason = errInstallInterception.Error()
 	}
+	for _, public := range [...]error{
+		fakeip.ErrExhausted,
+		engine.ErrFakeIPStore,
+		compile.ErrIngressRuleBudget,
+		compile.ErrOpenWrtScopeTopology,
+		compile.ErrSubscriptionProfile,
+		geoip.ErrTooManyNetworks,
+		geoip.ErrDatabaseTooLarge,
+		geoip.ErrInvalidTree,
+	} {
+		if errors.Is(err, public) {
+			return public.Error()
+		}
+	}
+	if compile.RejectedSavedConnection(err) != nil {
+		return compile.RejectedSavedConnection(err).Error()
+	}
+	return configFailureWithDetail(err, configFailureStage(err))
+}
+
+// configFailureStage prefers an explicit stage over inferred sentinels, even
+// if the sentinel appears first in a joined error.
+func configFailureStage(err error) string {
+	var staged *configStageError
+	if errors.As(err, &staged) {
+		return staged.reason
+	}
+	for _, stage := range [...]error{errProtectionPreflight, errPolicyRouteAcquisition, errInstallInterception} {
+		if errors.Is(err, stage) {
+			return stage.Error()
+		}
+	}
+	return "apply interception configuration"
+}
+
+// configFailureWithDetail reports firewall metadata before generic causes.
+func configFailureWithDetail(err error, reason string) string {
 	var restore *netfilter.RestoreFailure
 	if errors.As(err, &restore) {
 		if restore.Line > 0 {
@@ -112,15 +122,18 @@ func configFailureReason(err error) string {
 		}
 		return fmt.Sprintf("%s: could not insert firewall jump (%s)", reason, jump.Reason)
 	}
-	switch {
-	case errors.Is(err, context.DeadlineExceeded):
-		return reason + ": timed out"
-	case errors.Is(err, context.Canceled):
-		return reason + ": canceled"
-	case errors.Is(err, syscall.EADDRINUSE):
-		return reason + ": address already in use"
-	case errors.Is(err, syscall.EADDRNOTAVAIL):
-		return reason + ": address not available"
+	for _, detail := range [...]struct {
+		cause  error
+		suffix string
+	}{
+		{context.DeadlineExceeded, "timed out"},
+		{context.Canceled, "canceled"},
+		{syscall.EADDRINUSE, "address already in use"},
+		{syscall.EADDRNOTAVAIL, "address not available"},
+	} {
+		if errors.Is(err, detail.cause) {
+			return reason + ": " + detail.suffix
+		}
 	}
 	return reason
 }

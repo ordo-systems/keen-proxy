@@ -31,75 +31,125 @@ func (f *Firewall) CheckNFTLegacyJumps(ctx context.Context) error {
 	return nil
 }
 
-// verifyNFTLegacyDetached follows the possible chain transitions, not individual
-// packet matches. A legacy target on any reachable path is unsafe to ignore.
+// nftLegacyGraph indexes one table dump before interpreting any reachable rule.
+type nftLegacyGraph struct {
+	table      nftLiveTable
+	foundTable bool
+	chains     map[string]bool
+	rules      map[string][]nftExpr
+	maps       map[string][]any
+	roots      []string
+}
+
+// verifyNFTLegacyDetached rejects incomplete table observations before checking
+// for legacy interception reachable from a base hook.
 func verifyNFTLegacyDetached(table nftLiveTable, objects []map[string]json.RawMessage) error {
-	chains := map[string]bool{}
-	rules := map[string][]nftExpr{}
-	maps := map[string][]any{}
-	var roots []string
-	foundTable := false
+	g := nftLegacyGraph{
+		table:  table,
+		chains: map[string]bool{},
+		rules:  map[string][]nftExpr{},
+		maps:   map[string][]any{},
+	}
 	for _, obj := range objects {
-		switch {
-		case obj["table"] != nil:
-			var got nftLiveTable
-			err := json.Unmarshal(obj["table"], &got)
-			if err != nil || foundTable || got.Family != "ip" || got.Name != table.Name || got.Handle == 0 || got.Handle != table.Handle {
-				return fmt.Errorf("%w: invalid legacy table identity", errNFTUnsupportedOutput)
-			}
-			foundTable = true
-		case obj["chain"] != nil:
-			var c nftLiveChain
-			err := json.Unmarshal(obj["chain"], &c)
-			if err != nil || c.Family != "ip" || c.Table != table.Name || c.Name == "" || chains[c.Name] {
-				return fmt.Errorf("%w: invalid legacy chain", errNFTUnsupportedOutput)
-			}
-			chains[c.Name] = true
-			if c.Hook != "" {
-				roots = append(roots, c.Name)
-			}
-		case obj["rule"] != nil:
-			var rule struct {
-				Family, Table, Chain string
-				Expr                 []nftExpr
-			}
-			err := json.Unmarshal(obj["rule"], &rule)
-			if err != nil || rule.Family != "ip" || rule.Table != table.Name || rule.Chain == "" || len(rule.Expr) == 0 {
-				return fmt.Errorf("%w: invalid legacy rule", errNFTUnsupportedOutput)
-			}
-			rules[rule.Chain] = append(rules[rule.Chain], rule.Expr...)
-		case obj["map"] != nil:
-			var m struct {
-				Family, Table, Name, Map string
-				Elem                     []any
-			}
-			err := json.Unmarshal(obj["map"], &m)
-			if err != nil || m.Family != "ip" || m.Table != table.Name || m.Name == "" {
-				return fmt.Errorf("%w: invalid legacy map", errNFTUnsupportedOutput)
-			}
-			if m.Map == "verdict" {
-				maps[m.Name] = m.Elem
-			}
+		if err := g.readObject(obj); err != nil {
+			return err
 		}
 	}
-	if !foundTable {
+	if !g.foundTable {
 		return fmt.Errorf("%w: legacy table missing from its dump", errNFTUnsupportedOutput)
 	}
-	for chain := range rules {
-		if !chains[chain] {
+	for chain := range g.rules {
+		if !g.chains[chain] {
 			return fmt.Errorf("%w: legacy rule has no chain", errNFTUnsupportedOutput)
 		}
 	}
+	return g.checkReachable()
+}
+
+// readObject validates the object kinds used by the legacy reachability check.
+func (g *nftLegacyGraph) readObject(obj map[string]json.RawMessage) error {
+	switch {
+	case obj["table"] != nil:
+		return g.readTable(obj["table"])
+	case obj["chain"] != nil:
+		return g.readChain(obj["chain"])
+	case obj["rule"] != nil:
+		return g.readRule(obj["rule"])
+	case obj["map"] != nil:
+		return g.readMap(obj["map"])
+	}
+	return nil
+}
+
+func (g *nftLegacyGraph) belongsToTable(family, name string) bool {
+	return nftTableID{family, name} == nftTableID{"ip", g.table.Name}
+}
+
+func (g *nftLegacyGraph) readTable(raw json.RawMessage) error {
+	var got nftLiveTable
+	err := json.Unmarshal(raw, &got)
+	if err != nil || g.foundTable || !g.belongsToTable(got.Family, got.Name) || got.Handle == 0 || got.Handle != g.table.Handle {
+		return fmt.Errorf("%w: invalid legacy table identity", errNFTUnsupportedOutput)
+	}
+	g.foundTable = true
+	return nil
+}
+
+func (g *nftLegacyGraph) readChain(raw json.RawMessage) error {
+	var c nftLiveChain
+	err := json.Unmarshal(raw, &c)
+	if err != nil || !g.belongsToTable(c.Family, c.Table) || c.Name == "" || g.chains[c.Name] {
+		return fmt.Errorf("%w: invalid legacy chain", errNFTUnsupportedOutput)
+	}
+	g.chains[c.Name] = true
+	if c.Hook != "" {
+		g.roots = append(g.roots, c.Name)
+	}
+	return nil
+}
+
+func (g *nftLegacyGraph) readRule(raw json.RawMessage) error {
+	var rule struct {
+		Family, Table, Chain string
+		Expr                 []nftExpr
+	}
+	err := json.Unmarshal(raw, &rule)
+	if err != nil || !g.belongsToTable(rule.Family, rule.Table) || rule.Chain == "" || len(rule.Expr) == 0 {
+		return fmt.Errorf("%w: invalid legacy rule", errNFTUnsupportedOutput)
+	}
+	g.rules[rule.Chain] = append(g.rules[rule.Chain], rule.Expr...)
+	return nil
+}
+
+func (g *nftLegacyGraph) readMap(raw json.RawMessage) error {
+	var m struct {
+		Family, Table, Name, Map string
+		Elem                     []any
+	}
+	err := json.Unmarshal(raw, &m)
+	if err != nil || !g.belongsToTable(m.Family, m.Table) || m.Name == "" {
+		return fmt.Errorf("%w: invalid legacy map", errNFTUnsupportedOutput)
+	}
+	if m.Map == "verdict" {
+		g.maps[m.Name] = m.Elem
+	}
+	return nil
+}
+
+// checkReachable follows possible chain transitions rather than packet matches.
+// Use the roots as a stack to preserve which diagnostic is reported first.
+func (g *nftLegacyGraph) checkReachable() error {
+	pending := g.roots
 	seen := map[string]bool{}
-	for len(roots) != 0 {
-		name := roots[len(roots)-1]
-		roots = roots[:len(roots)-1]
+	for len(pending) != 0 {
+		name := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
 		if seen[name] {
 			continue
 		}
 		seen[name] = true
-		for _, expr := range rules[name] {
-			targets, err := nftLegacyTargets(expr, maps)
+		for _, expr := range g.rules[name] {
+			targets, err := nftLegacyTargets(expr, g.maps)
 			if err != nil {
 				return err
 			}
@@ -107,10 +157,10 @@ func verifyNFTLegacyDetached(table nftLiveTable, objects []map[string]json.RawMe
 				if strings.HasPrefix(target, "KEENPROXY_") {
 					return fmt.Errorf("legacy interception chain %s is reachable from a base hook", target)
 				}
-				if !chains[target] {
+				if !g.chains[target] {
 					return fmt.Errorf("%w: legacy verdict target has no chain", errNFTUnsupportedOutput)
 				}
-				roots = append(roots, target)
+				pending = append(pending, target)
 			}
 		}
 	}
@@ -121,31 +171,42 @@ func nftLegacyTargets(expr nftExpr, maps map[string][]any) ([]string, error) {
 	if len(expr) != 1 {
 		return nil, fmt.Errorf("%w: invalid legacy expression", errNFTUnsupportedOutput)
 	}
-	for _, name := range []string{"jump", "goto"} {
-		if verdict, present := expr[name]; present {
-			v, _ := verdict.(nftExpr)
+	for name, raw := range expr {
+		switch name {
+		case "jump", "goto":
+			v, _ := raw.(nftExpr)
 			target, ok := v["target"].(string)
 			if !ok || target == "" {
 				return nil, fmt.Errorf("%w: invalid legacy %s target", errNFTUnsupportedOutput, name)
 			}
 			return []string{target}, nil
+		case "vmap":
+			return nftLegacyMapTargets(raw, maps)
 		}
 	}
-	vmap, present := expr["vmap"]
-	if !present {
-		return nil, nil
-	}
-	v, _ := vmap.(nftExpr)
-	var elems []any
-	var ok bool
+	return nil, nil
+}
+
+// nftLegacyMapElements resolves both named and inline verdict maps. A declared
+// map with no elements is distinct from a missing map.
+func nftLegacyMapElements(raw any, maps map[string][]any) ([]any, bool) {
+	v, _ := raw.(nftExpr)
 	switch data := v["data"].(type) {
 	case string:
 		if name, named := strings.CutPrefix(data, "@"); named {
-			elems, ok = maps[name]
+			elems, ok := maps[name]
+			return elems, ok
 		}
 	case nftExpr:
-		elems, ok = data["set"].([]any)
+		elems, ok := data["set"].([]any)
+		return elems, ok
 	}
+	return nil, false
+}
+
+// nftLegacyMapTargets decodes the whole map before its targets are visited.
+func nftLegacyMapTargets(raw any, maps map[string][]any) ([]string, error) {
+	elems, ok := nftLegacyMapElements(raw, maps)
 	if !ok {
 		return nil, fmt.Errorf("%w: invalid legacy verdict map reference", errNFTUnsupportedOutput)
 	}

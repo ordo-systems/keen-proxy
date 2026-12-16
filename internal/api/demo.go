@@ -112,59 +112,84 @@ func (d *Demo) Status(context.Context) daemon.Status {
 	for _, g := range d.cfg.Groups {
 		st.Entries += len(g.Entries)
 	}
-	st.GeoIP = daemon.GeoInfo{}
+	st.GeoIP = d.statusGeoLocked()
+	st.ConnCountries, st.Health = d.statusConnectionsLocked()
+	st.Failover = d.statusFailoverLocked(st.Health)
+	st.Subscriptions = d.demoSubscriptions()
+	return st
+}
+
+// statusGeoLocked summarizes only the enabled databases present in the demo.
+func (d *Demo) statusGeoLocked() daemon.GeoInfo {
+	var geo daemon.GeoInfo
 	for _, db := range d.cfg.GeoIP.Databases {
 		if !db.Enabled || !d.geoPresent(db) {
 			continue
 		}
 		if db.IsCategory() {
-			st.GeoIP.Categories++
-		} else {
-			st.GeoIP.Active++
-			if b, ok := geoip.FindBuiltin(db.ID); ok && b.Attribution != "" {
-				st.GeoIP.Attributions = append(st.GeoIP.Attributions, daemon.GeoAttribution{Text: b.Attribution, URL: b.AttributionURL})
-			}
+			geo.Categories++
+			continue
+		}
+		geo.Active++
+		if b, ok := geoip.FindBuiltin(db.ID); ok && b.Attribution != "" {
+			geo.Attributions = append(geo.Attributions, daemon.GeoAttribution{Text: b.Attribution, URL: b.AttributionURL})
 		}
 	}
-	if st.GeoIP.Active > 0 {
-		st.GeoIP.Loaded, st.GeoIP.Built, st.GeoIP.Type = true, time.Now().Format("2006-01")+"-01", "Synthetic demo"
+	if geo.Active > 0 {
+		geo.Loaded, geo.Built, geo.Type = true, time.Now().Format("2006-01")+"-01", "Synthetic demo"
 	} else {
-		st.GeoIP.Error = "no country databases are available"
+		geo.Error = "no country databases are available"
 	}
-	st.ConnCountries = map[string]string{}
-	st.Health = map[string]daemon.ConnHealth{}
+	return geo
+}
+
+// statusConnectionsLocked builds fresh observations in configuration order.
+func (d *Demo) statusConnectionsLocked() (map[string]string, map[string]daemon.ConnHealth) {
+	countries := map[string]string{}
+	health := map[string]daemon.ConnHealth{}
 	demoCountries := []string{"FI", "NL", "DE", "SE", "EE", "LV"}
 	for i, c := range d.cfg.Connections {
 		if issue := demoConnectionIssue(d.cfg, c.ID); issue != "" {
-			st.Health[c.ID] = daemon.ConnHealth{Error: issue}
+			health[c.ID] = daemon.ConnHealth{Error: issue}
 			continue
 		}
-		st.ConnCountries[c.ID] = demoCountries[i%len(demoCountries)]
-		st.Health[c.ID] = daemon.ConnHealth{OK: true, Checked: time.Now().Add(-4 * time.Second), Since: d.started, Latency: int64(60 + 23*i)}
+		countries[c.ID] = demoCountries[i%len(demoCountries)]
+		health[c.ID] = d.statusHealthyConnection(i)
 	}
-	// Simulate failure of the first connection and traffic through its fallback.
+	return countries, health
+}
+
+// statusFailoverLocked simulates the first connection's failure in its chain.
+// Chain observations overwrite base health, with later chains taking precedence.
+func (d *Demo) statusFailoverLocked(health map[string]daemon.ConnHealth) map[string]daemon.FailoverInfo {
+	var failover map[string]daemon.FailoverInfo
 	for _, c := range d.cfg.Connections {
 		if c.Fallback == "" && demoConnectionIssue(d.cfg, c.ID) == "" {
 			continue
 		}
-		if st.Failover == nil {
-			st.Failover = map[string]daemon.FailoverInfo{}
+		if failover == nil {
+			failover = map[string]daemon.FailoverInfo{}
 		}
 		chain := demoChain(d.cfg, c.ID)
-		st.Failover[c.ID] = daemon.FailoverInfo{Active: demoChainExit(d.cfg, c.ID, chain), Chain: chain}
+		failover[c.ID] = daemon.FailoverInfo{Active: demoChainExit(d.cfg, c.ID, chain), Chain: chain}
 		for j, m := range chain {
-			if m == model.TargetDirect || m == model.TargetBlock {
+			switch m {
+			case model.TargetDirect, model.TargetBlock:
 				continue
 			}
-			h := daemon.ConnHealth{OK: true, Checked: time.Now().Add(-4 * time.Second), Since: d.started, Latency: int64(60 + 23*j)}
+			h := d.statusHealthyConnection(j)
 			if m == d.cfg.Connections[0].ID {
 				h = daemon.ConnHealth{Checked: h.Checked, Since: time.Now().Add(-3 * time.Minute), Error: "dial tcp 203.0.113.10:51820: i/o timeout"}
 			}
-			st.Health[m] = h
+			health[m] = h
 		}
 	}
-	st.Subscriptions = d.demoSubscriptions()
-	return st
+	return failover
+}
+
+// statusHealthyConnection models a successful probe at the given list position.
+func (d *Demo) statusHealthyConnection(index int) daemon.ConnHealth {
+	return daemon.ConnHealth{OK: true, Checked: time.Now().Add(-4 * time.Second), Since: d.started, Latency: int64(60 + 23*index)}
 }
 
 // Devices returns synthetic LAN neighbors for the client view.

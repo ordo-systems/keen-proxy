@@ -166,6 +166,23 @@ func (p Plan) validateNFTRender() error {
 		return fmt.Errorf("nftables does not support fake_ip")
 	case p.OpenWrtScope != nil || p.ScopeGuardOnly:
 		return fmt.Errorf("nftables does not support openwrt_scope")
+	}
+	if err := p.validateNFTModeAndPorts(); err != nil {
+		return err
+	}
+	if !nftAllValid(nftBypassMatchValid, p.InterceptionBypass) {
+		return fmt.Errorf("invalid nftables interception bypass")
+	}
+	for _, in := range p.Interfaces {
+		if !nftLiteralInterface(in) {
+			return fmt.Errorf("invalid nftables interface %q", in)
+		}
+	}
+	return p.validateNFTAddresses()
+}
+
+func (p Plan) validateNFTModeAndPorts() error {
+	switch {
 	case p.Mode != model.InterceptRedirect && p.Mode != model.InterceptTProxy:
 		return fmt.Errorf("invalid nftables interception mode")
 	case len(p.Interfaces) != 0 && p.DNSPort == 0, p.SourceCount() != 0 && p.TCPPort == 0:
@@ -173,38 +190,41 @@ func (p Plan) validateNFTRender() error {
 	case p.Mode == model.InterceptTProxy && (p.UDPPort == 0 || p.FWMark == 0):
 		return fmt.Errorf("missing nftables TPROXY port or mark")
 	}
-	for _, m := range p.InterceptionBypass {
-		if (m.Interface != "" && !nftLiteralInterface(m.Interface)) || !m.Source.Addr().Is4() || !m.Destination.Addr().Is4() {
-			return fmt.Errorf("invalid nftables interception bypass")
-		}
+	return nil
+}
+
+func nftBypassMatchValid(m model.BypassMatch) bool {
+	return (m.Interface == "" || nftLiteralInterface(m.Interface)) &&
+		m.Source.Addr().Is4() && m.Destination.Addr().Is4()
+}
+
+func (p Plan) validateNFTAddresses() error {
+	if !nftAllValid(func(s IngressSource) bool {
+		return s.IP.Is4() && nftLiteralInterface(s.Interface)
+	}, p.SourcesIngress, p.ExcludedIngress) {
+		return fmt.Errorf("invalid nftables ingress source")
 	}
-	for _, in := range p.Interfaces {
-		if !nftLiteralInterface(in) {
-			return fmt.Errorf("invalid nftables interface %q", in)
-		}
+	if !nftAllValid(netip.Addr.Is4, p.Excluded, p.DNSBypassSources) {
+		return fmt.Errorf("invalid nftables IPv4 source address")
 	}
-	for _, sources := range [][]IngressSource{p.SourcesIngress, p.ExcludedIngress} {
-		for _, s := range sources {
-			if !s.IP.Is4() || !nftLiteralInterface(s.Interface) {
-				return fmt.Errorf("invalid nftables ingress source")
-			}
-		}
-	}
-	for _, sources := range [][]netip.Addr{p.Excluded, p.DNSBypassSources} {
-		for _, ip := range sources {
-			if !ip.Is4() {
-				return fmt.Errorf("invalid nftables IPv4 source address")
-			}
-		}
-	}
-	for _, prefixes := range [][]netip.Prefix{p.Sources, p.Bypass, p.ProtectedPrefixes} {
-		for _, prefix := range prefixes {
-			if !prefix.IsValid() || !prefix.Addr().Is4() {
-				return fmt.Errorf("invalid nftables IPv4 prefix")
-			}
-		}
+	if !nftAllValid(func(prefix netip.Prefix) bool {
+		return prefix.IsValid() && prefix.Addr().Is4()
+	}, p.Sources, p.Bypass, p.ProtectedPrefixes) {
+		return fmt.Errorf("invalid nftables IPv4 prefix")
 	}
 	return nil
+}
+
+// nftAllValid checks related lists without allocating a combined slice.
+func nftAllValid[T any](valid func(T) bool, groups ...[]T) bool {
+	for _, group := range groups {
+		for _, value := range group {
+			if !valid(value) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func nftLiteralInterface(in string) bool {

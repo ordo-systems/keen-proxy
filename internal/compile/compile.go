@@ -193,6 +193,7 @@ type excludedPolicy struct {
 }
 
 // Compile builds runtime artifacts from a configuration that has passed Validate.
+// A rejected configuration returns no installable artifacts.
 func Compile(in Input) (Output, error) {
 	c := in.Config
 	scope, err := compileOpenWrtScope(in)
@@ -203,65 +204,20 @@ func Compile(in Input) (Output, error) {
 	if err != nil {
 		return Output{}, err
 	}
-	bypass := netfilter.DefaultBypass()
-	for _, a := range conns.servers {
-		bypass = append(bypass, netip.PrefixFrom(a, 32))
-	}
 	fakeIPNames := c.FakeIPNames()
-	matches, err := c.BypassMatches(len(fakeIPNames) != 0)
+	plan, err := compileFirewallPlan(in, scope, conns.servers, len(fakeIPNames) != 0)
 	if err != nil {
-		return Output{}, fmt.Errorf("interception_bypass: %w", err)
+		return Output{}, err
 	}
-	if len(fakeIPNames) != 0 {
-		for _, prefixes := range [][]netip.Prefix{bypass, in.ProtectedPrefixes} {
-			for _, prefix := range prefixes {
-				if prefix.Overlaps(fakeip.Prefix) {
-					return Output{}, fmt.Errorf("fake_ip: %w (%s and %s)", ErrFakeIPPoolConflict, fakeip.Prefix, prefix)
-				}
-			}
-		}
-	}
-	var dnsBypass []netip.Addr
-	if len(c.DNS.BypassSources) > 0 {
-		dnsBypass = make([]netip.Addr, 0, len(c.DNS.BypassSources))
-		seen := make(map[netip.Addr]struct{}, len(c.DNS.BypassSources))
-		for _, source := range c.DNS.BypassSources {
-			addr, _ := netip.ParseAddr(source) // validated by model
-			if _, exists := seen[addr]; exists {
-				continue
-			}
-			seen[addr] = struct{}{}
-			dnsBypass = append(dnsBypass, addr)
-		}
-	}
-	interfaces := c.LAN.IngressInterfaces()
-	if in.IngressInterfaces != nil {
-		interfaces = in.IngressInterfaces
-	}
-	plan := netfilter.Plan{
-		Backend:           c.Firewall.EffectiveBackend(),
-		FakeIP:            len(fakeIPNames) != 0,
-		BlockEncryptedDNS: c.DNS.BlockEncrypted,
-		DNSBypassSources:  dnsBypass,
-		Mode:              c.Intercept.Mode,
-		Interfaces:        interfaces,
-		DNSPort:           mustPort(c.DNS.Listen),
-		TCPPort:           c.Intercept.TCPPort,
-		UDPPort:           c.Intercept.UDPPort,
-		FWMark:            c.Intercept.FWMark,
-		Bypass:            bypass,
-		ProtectedPrefixes: in.ProtectedPrefixes,
 
-		InterceptionBypass: matches,
-	}
-	if scope != nil {
-		plan.OpenWrtScope = &scope.plan
-		plan.ScopeGuardOnly = scope.guard != ScopeGuardNone
-	}
 	classes, splitClasses := clientClasses(c)
 	clients, networks := policies(in, &plan, splitClasses)
 	if plan.ScopeGuardOnly {
+		// Keep accepted exceptions even when the scoped engine inlet goes away.
 		scope.plan.ExcludedSources = in.AcceptedScope.ExcludedSources
+		if scope.guard == ScopeGuardDropTCP {
+			scope = nil
+		}
 	}
 	inline := inlineClientRules(c)
 	budgetErr := checkIngressRuleBudget(c, &plan)
@@ -272,38 +228,29 @@ func Compile(in Input) (Output, error) {
 	chains, tags := failover(c)
 	subChains := subscriptions(c, tags)
 	direct := newDirectRouting(c, chains, tags)
-	var conflictingClients []string
-	if inline {
-		conflictingClients = conflictingClientSources(clients)
-	}
 	classes, classBases, err := direct.populateClientClasses(classes, clients, inline)
 	if err != nil {
 		return Output{}, err
 	}
+	var conflictingClients []string
 	var members map[string][]string
 	if inline {
+		conflictingClients = conflictingClientSources(clients)
 		members = direct.boundClientMembers(classes, clients, networks, conflictingClients)
 	}
 	if budgetErr != nil {
+		// Return membership for quarantine, but never an installable plan.
 		return Output{}, &IngressRuleBudgetMembership{err: budgetErr, Members: members}
 	}
-	if scope != nil && scope.guard == ScopeGuardDropTCP {
-		scope = nil
-	}
+
 	engineConfig, geo := singBox(c, in.RuleSetDir, in.NativeRuleSetDir, networks, classes, conflictingClients, conns, chains, subChains, direct, scope, fakeIPNames, inline)
 	sb, err := json.MarshalIndent(engineConfig, "", "  ")
 	if err != nil {
 		return Output{}, err
 	}
-	sets := DNSRuleSets(c, nil)
-	if !inline {
-		local, err := clientRuleSets(classes)
-		if err != nil {
-			return Output{}, err
-		}
-		for name, raw := range local {
-			sets[name] = raw
-		}
+	sets, err := compileRuleSets(c, classes, inline)
+	if err != nil {
+		return Output{}, err
 	}
 	sourceTags, selectorHeads := direct.metadata()
 	return Output{
@@ -322,6 +269,87 @@ func Compile(in Input) (Output, error) {
 		BlockedRouterTransports: conns.blockedRouterTransports,
 		Plan:                    plan,
 	}, nil
+}
+
+// compileFirewallPlan checks destination exemptions before resolving source policy.
+func compileFirewallPlan(in Input, scope *compiledOpenWrtScope, servers []netip.Addr, fakeIPActive bool) (netfilter.Plan, error) {
+	c := in.Config
+	bypass := netfilter.DefaultBypass()
+	for _, addr := range servers {
+		bypass = append(bypass, netip.PrefixFrom(addr, 32))
+	}
+	matches, err := c.BypassMatches(fakeIPActive)
+	if err != nil {
+		return netfilter.Plan{}, fmt.Errorf("interception_bypass: %w", err)
+	}
+	if fakeIPActive {
+		for _, prefixes := range [][]netip.Prefix{bypass, in.ProtectedPrefixes} {
+			for _, prefix := range prefixes {
+				if prefix.Overlaps(fakeip.Prefix) {
+					return netfilter.Plan{}, fmt.Errorf("fake_ip: %w (%s and %s)", ErrFakeIPPoolConflict, fakeip.Prefix, prefix)
+				}
+			}
+		}
+	}
+	interfaces := in.IngressInterfaces
+	if interfaces == nil {
+		interfaces = c.LAN.IngressInterfaces()
+	}
+	plan := netfilter.Plan{
+		Backend:            c.Firewall.EffectiveBackend(),
+		FakeIP:             fakeIPActive,
+		BlockEncryptedDNS:  c.DNS.BlockEncrypted,
+		DNSBypassSources:   dnsBypassAddresses(c.DNS.BypassSources),
+		Mode:               c.Intercept.Mode,
+		Interfaces:         interfaces,
+		DNSPort:            mustPort(c.DNS.Listen),
+		TCPPort:            c.Intercept.TCPPort,
+		UDPPort:            c.Intercept.UDPPort,
+		FWMark:             c.Intercept.FWMark,
+		Bypass:             bypass,
+		ProtectedPrefixes:  in.ProtectedPrefixes,
+		InterceptionBypass: matches,
+	}
+	if scope != nil {
+		plan.OpenWrtScope = &scope.plan
+		plan.ScopeGuardOnly = scope.guard != ScopeGuardNone
+	}
+	return plan, nil
+}
+
+// dnsBypassAddresses keeps the first occurrence of each validated source.
+func dnsBypassAddresses(sources []string) []netip.Addr {
+	if len(sources) == 0 {
+		return nil
+	}
+	addrs := make([]netip.Addr, 0, len(sources))
+	seen := make(map[netip.Addr]struct{}, len(sources))
+	for _, source := range sources {
+		addr, _ := netip.ParseAddr(source) // validated by model
+		if _, exists := seen[addr]; exists {
+			continue
+		}
+		seen[addr] = struct{}{}
+		addrs = append(addrs, addr)
+	}
+	return addrs
+}
+
+// compileRuleSets always publishes the DNS sets, but only unbound clients
+// get watched files; inline clients change together with the engine.
+func compileRuleSets(c *model.Config, classes []clientSourceClass, inline bool) (map[string][]byte, error) {
+	sets := DNSRuleSets(c, nil)
+	if inline {
+		return sets, nil
+	}
+	local, err := clientRuleSets(classes)
+	if err != nil {
+		return nil, err
+	}
+	for name, raw := range local {
+		sets[name] = raw
+	}
+	return sets, nil
 }
 
 // checkIngressRuleBudget rejects a resolved multi-interface or scoped plan that exceeds
@@ -561,76 +589,80 @@ func resolveClientPolicy(cl model.Client, class string, network *model.Network) 
 // without modifying or copying the persisted client list.
 func routingClients(in Input, splitClasses map[string]string) iter.Seq2[model.Client, string] {
 	return func(yield func(model.Client, string) bool) {
-		// Without an accepted overlay every persisted row is authoritative.
-		if len(in.NDMSMembers) == 0 {
-			for _, cl := range in.Config.Clients {
-				if !yield(cl, "") {
-					return
-				}
-			}
-			return
-		}
-		// Only an explicit mode or target is a manual routing override. An
-		// identity-only row (name and/or pinned address) keeps its settings but
-		// yields routing to the NDMS overlay when the overlay knows the MAC.
-		var override, identity map[string]bool
-		if len(in.Config.Clients) != 0 {
-			override = make(map[string]bool, len(in.Config.Clients))
-			identity = make(map[string]bool, len(in.Config.Clients))
-		}
-		overlayMode := func(class string) model.Mode {
-			if class != "" {
-				return model.ModeSplit
-			}
-			return model.ModeOff
+		hasOverlay := len(in.NDMSMembers) != 0
+		var persisted map[string]bool
+		if hasOverlay && len(in.Config.Clients) != 0 {
+			persisted = make(map[string]bool, len(in.Config.Clients))
 		}
 		for _, cl := range in.Config.Clients {
 			class := ""
-			key := ""
-			if mac, err := net.ParseMAC(cl.MAC); err == nil {
-				key = mac.String()
-			}
-			if cl.Mode != model.ModeInherit || cl.Target != "" {
-				if override != nil && key != "" {
-					override[key] = true
-				}
-			} else {
-				if identity != nil && key != "" {
-					identity[key] = true
-				}
-				if profile, ok := in.NDMSMembers[key]; ok && key != "" {
-					class = splitClasses[profile]
-					cl.Mode = overlayMode(class)
-				}
+			if persisted != nil {
+				cl, class = routePersistedClient(cl, persisted, in.NDMSMembers, splitClasses)
 			}
 			if !yield(cl, class) {
 				return
 			}
 		}
-		// NDMS never supplies or pins IPs. Sort only currently bound
-		// overlay MACs so offline hosts do not grow the runtime plan.
-		var bound []string
-		for mac := range in.Neighbors.Unique {
-			if _, known := in.NDMSMembers[mac]; known && !override[mac] && !identity[mac] {
-				bound = append(bound, mac)
-			}
+		if !hasOverlay {
+			return
 		}
-		for mac, bindings := range in.Neighbors.Multiple {
-			if _, unique := in.Neighbors.Unique[mac]; unique || len(bindings) == 0 {
-				continue
-			}
-			if _, known := in.NDMSMembers[mac]; known && !override[mac] && !identity[mac] {
-				bound = append(bound, mac)
-			}
-		}
-		slices.Sort(bound)
-		for _, mac := range bound {
+		for _, mac := range boundOverlayMACs(in, persisted) {
 			class := splitClasses[in.NDMSMembers[mac]]
-			if !yield(model.Client{MAC: mac, Mode: overlayMode(class)}, class) {
+			if !yield(model.Client{MAC: mac, Mode: ndmsOverlayMode(class)}, class) {
 				return
 			}
 		}
 	}
+}
+
+// routePersistedClient reserves the MAC for the persisted row. Only identity
+// rows without an explicit mode or target delegate routing to the overlay.
+func routePersistedClient(cl model.Client, persisted map[string]bool, members, splitClasses map[string]string) (model.Client, string) {
+	mac, err := net.ParseMAC(cl.MAC)
+	if err != nil {
+		return cl, ""
+	}
+	key := mac.String()
+	persisted[key] = true
+	if cl.Mode != model.ModeInherit || cl.Target != "" {
+		return cl, ""
+	}
+	profile, known := members[key]
+	if !known {
+		return cl, ""
+	}
+	class := splitClasses[profile]
+	cl.Mode = ndmsOverlayMode(class)
+	return cl, class
+}
+
+// boundOverlayMACs sorts only currently bound MACs without a persisted row:
+// NDMS does not supply addresses, and offline hosts must not grow the plan.
+func boundOverlayMACs(in Input, persisted map[string]bool) []string {
+	overlayOnly := func(mac string) bool {
+		_, known := in.NDMSMembers[mac]
+		return known && !persisted[mac]
+	}
+	var bound []string
+	for mac := range in.Neighbors.Unique {
+		if overlayOnly(mac) {
+			bound = append(bound, mac)
+		}
+	}
+	for mac, bindings := range in.Neighbors.Multiple {
+		if _, unique := in.Neighbors.Unique[mac]; !unique && len(bindings) != 0 && overlayOnly(mac) {
+			bound = append(bound, mac)
+		}
+	}
+	slices.Sort(bound)
+	return bound
+}
+
+func ndmsOverlayMode(class string) model.Mode {
+	if class != "" {
+		return model.ModeSplit
+	}
+	return model.ModeOff
 }
 
 // obj is a JSON-shaped engine configuration node.
@@ -895,133 +927,167 @@ const NativeRuleSetTagPrefix = "native-srs-"
 type geoCodes struct{ countries, categories []string }
 
 // groupRuleSets shares match sets across sources. Routed tiers are explicit
-// entries, DNS-to-IP fallback, native binaries, then IP-database groups.
+// entries and UDP ports, DNS-to-IP fallback, native binaries, then IP-database groups.
 func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, routed []groupSet, geo geoCodes) {
-	var countryBlock, countryRouted, nativeRouted []groupSet
-	seen := map[string]bool{}
+	decl := groupRuleSetDeclarations{localTags: make(map[string]bool)}
+	var explicit, database groupSetTier
 	for i, g := range ordinaryGroups(c) {
+		gs := groupSet{target: g.Target, group: i}
 		if g.IsGeo() {
-			gs := groupSet{target: g.Target, group: i, invert: g.Except}
-			add := func(prefix, code string, list *[]string) {
-				tag := prefix + strings.ToLower(code)
-				gs.tags = append(gs.tags, tag)
-				if !seen[tag] {
-					seen[tag] = true
-					*list = append(*list, code)
-					sets = append(sets, obj{"type": "local", "tag": tag, "format": "source", "path": filepath.Join(dir, tag+".json")})
-				}
-			}
-			for cc := range g.ActiveCountries() {
-				add(CountryTagPrefix, cc, &geo.countries)
-			}
-			for cat := range g.ActiveCategories() {
-				add(CategoryTagPrefix, cat, &geo.categories)
-			}
-			if len(gs.tags) == 0 {
-				continue
-			}
-			if g.Target == model.TargetBlock {
-				countryBlock = append(countryBlock, gs)
-			} else {
-				countryRouted = append(countryRouted, gs)
+			gs.tags = decl.geoTags(g, dir, &geo)
+			if len(gs.tags) != 0 {
+				gs.invert = g.Except
+				database.add(gs)
 			}
 			continue
 		}
-		if len(g.UDPPorts) != 0 {
-			// Share the match across source policies without changing interception
-			// or involving the address sets populated by DNS.
-			if c.Intercept.Mode != model.InterceptTProxy || g.Target == model.TargetBlock {
-				continue
-			}
-			ranges := make([]string, 0, len(g.UDPPorts))
-			for _, raw := range g.UDPPorts {
-				start, end, err := model.ParseUDPPortRange(raw)
-				if err != nil {
-					break
-				}
-				ranges = append(ranges, strconv.Itoa(int(start))+":"+strconv.Itoa(int(end)))
-			}
-			if len(ranges) != len(g.UDPPorts) {
-				continue
-			}
+		if rule := groupInlineRule(g, c.Intercept.Mode); rule != nil {
 			tag := "group-" + strconv.Itoa(i)
-			sets = append(sets, obj{"type": "inline", "tag": tag, "rules": []obj{{"network": "udp", "port_range": ranges}}})
-			routed = append(routed, groupSet{tags: []string{tag}, target: g.Target, group: i})
-			continue
-		}
-		var domains, cidrs []string
-		for raw := range g.ActiveEntries() {
-			e, err := model.ParseEntry(raw)
-			if err != nil {
-				continue
-			}
-			if e.Kind == model.EntryDomain {
-				domains = append(domains, e.Domain)
-			} else {
-				cidrs = append(cidrs, e.Prefix.String())
-			}
-		}
-		if len(domains) == 0 && len(cidrs) == 0 {
-			continue
-		}
-		rule := obj{}
-		if len(domains) > 0 {
-			rule["domain_suffix"] = domains
-		}
-		if len(cidrs) > 0 {
-			rule["ip_cidr"] = cidrs
-		}
-		tag := "group-" + strconv.Itoa(i)
-		sets = append(sets, obj{"type": "inline", "tag": tag, "rules": []obj{rule}})
-		gs := groupSet{tags: []string{tag}, target: g.Target, group: i}
-		if g.Target == model.TargetBlock {
-			block = append(block, gs)
-		} else {
-			routed = append(routed, gs)
+			decl.sets = append(decl.sets, obj{"type": "inline", "tag": tag, "rules": []obj{rule}})
+			gs.tags = []string{tag}
+			explicit.add(gs)
 		}
 	}
 
-	var dnsRouted []groupSet
-	declaredDNS := map[string]bool{}
-	nativeDigests := make(map[string]string, len(c.NativeRuleSets))
+	dns, native := decl.fallbackGroups(c, dir, nativeDir)
+	sort.Strings(geo.countries)
+	sort.Strings(geo.categories)
+	routed = append(explicit.routed, dns...)
+	routed = append(routed, native...)
+	routed = append(routed, database.routed...)
+	// Resolve pins after classification: a missing member blocks only this
+	// route's sources, never the global blocking tier.
+	for i := range routed {
+		routed[i].target = c.GroupTarget(&c.Groups[routed[i].group])
+	}
+	return decl.sets, append(explicit.block, database.block...), routed, geo
+}
+
+// groupSetTier classifies global blocks by their configured target, not a resolved pin.
+type groupSetTier struct{ block, routed []groupSet }
+
+func (t *groupSetTier) add(gs groupSet) {
+	if gs.target == model.TargetBlock {
+		t.block = append(t.block, gs)
+	} else {
+		t.routed = append(t.routed, gs)
+	}
+}
+
+// groupRuleSetDeclarations emits each file-backed tag once in first-use order.
+type groupRuleSetDeclarations struct {
+	sets      []obj
+	localTags map[string]bool
+}
+
+func (d *groupRuleSetDeclarations) local(tag, format string, path func() string) bool {
+	if d.localTags[tag] {
+		return false
+	}
+	d.localTags[tag] = true
+	d.sets = append(d.sets, obj{"type": "local", "tag": tag, "format": format, "path": path()})
+	return true
+}
+
+// geoTags keeps configured match order while requesting each database file once.
+func (d *groupRuleSetDeclarations) geoTags(g *model.Group, dir string, geo *geoCodes) []string {
+	var tags []string
+	add := func(prefix, code string, list *[]string) {
+		tag := prefix + strings.ToLower(code)
+		tags = append(tags, tag)
+		if d.local(tag, "source", func() string { return filepath.Join(dir, tag+".json") }) {
+			*list = append(*list, code)
+		}
+	}
+	for cc := range g.ActiveCountries() {
+		add(CountryTagPrefix, cc, &geo.countries)
+	}
+	for cat := range g.ActiveCategories() {
+		add(CategoryTagPrefix, cat, &geo.categories)
+	}
+	return tags
+}
+
+// groupInlineRule builds the explicit match independently of DNS fallback.
+func groupInlineRule(g *model.Group, mode model.InterceptMode) obj {
+	if len(g.UDPPorts) != 0 {
+		return udpGroupRule(g, mode)
+	}
+	var domains, cidrs []string
+	for raw := range g.ActiveEntries() {
+		e, err := model.ParseEntry(raw)
+		if err != nil {
+			continue
+		}
+		if e.Kind == model.EntryDomain {
+			domains = append(domains, e.Domain)
+		} else {
+			cidrs = append(cidrs, e.Prefix.String())
+		}
+	}
+	if len(domains) == 0 && len(cidrs) == 0 {
+		return nil
+	}
+	rule := obj{}
+	if len(domains) > 0 {
+		rule["domain_suffix"] = domains
+	}
+	if len(cidrs) > 0 {
+		rule["ip_cidr"] = cidrs
+	}
+	return rule
+}
+
+// udpGroupRule shares the port match without changing interception policy.
+func udpGroupRule(g *model.Group, mode model.InterceptMode) obj {
+	if mode != model.InterceptTProxy || g.Target == model.TargetBlock {
+		return nil
+	}
+	ranges := make([]string, 0, len(g.UDPPorts))
+	for _, raw := range g.UDPPorts {
+		start, end, err := model.ParseUDPPortRange(raw)
+		if err != nil {
+			return nil
+		}
+		ranges = append(ranges, strconv.Itoa(int(start))+":"+strconv.Itoa(int(end)))
+	}
+	return obj{"network": "udp", "port_range": ranges}
+}
+
+// fallbackGroups emits DNS and native declarations in per-group order even
+// though DNS and native matches run in separate routing tiers.
+func (d *groupRuleSetDeclarations) fallbackGroups(c *model.Config, dir, nativeDir string) (dns, native []groupSet) {
+	digests := make(map[string]string, len(c.NativeRuleSets))
 	for _, s := range c.NativeRuleSets {
-		nativeDigests[s.ID] = s.Digest
+		digests[s.ID] = s.Digest
 	}
 	for i, g := range ordinaryGroups(c) {
 		if !hasDNSFallback(g) {
 			continue
 		}
 		tag := DomainTag(*g)
-		if !declaredDNS[tag] {
-			sets = append(sets, obj{"type": "local", "tag": tag, "format": "source", "path": filepath.Join(dir, tag+".json")})
-			declaredDNS[tag] = true
-		}
-		dnsRouted = append(dnsRouted, groupSet{tags: []string{tag}, target: g.Target, group: i, dns: true})
+		d.local(tag, "source", func() string { return filepath.Join(dir, tag+".json") })
+		dns = append(dns, groupSet{tags: []string{tag}, group: i, dns: true})
 		if len(g.NativeRuleSets) != 0 {
-			gs := groupSet{target: g.Target, group: i, native: true, tags: make([]string, 0, len(g.NativeRuleSets))}
-			for _, id := range g.NativeRuleSets {
-				digest := nativeDigests[id] // references were validated by model
-				tag := NativeRuleSetTagPrefix + digest
-				if !seen[tag] {
-					sets = append(sets, obj{"type": "local", "tag": tag, "format": "binary", "path": model.NativeRuleSetPath(nativeDir, digest)})
-					seen[tag] = true
-				}
-				if !slices.Contains(gs.tags, tag) {
-					gs.tags = append(gs.tags, tag)
-				}
-			}
-			nativeRouted = append(nativeRouted, gs)
+			tags := d.nativeTags(g.NativeRuleSets, digests, nativeDir)
+			native = append(native, groupSet{tags: tags, group: i, native: true})
 		}
 	}
-	sort.Strings(geo.countries)
-	sort.Strings(geo.categories)
-	routed = append(append(append(routed, dnsRouted...), nativeRouted...), countryRouted...)
-	// Resolve pins after classification: a missing member blocks only this
-	// route's sources, never the global blocking tier.
-	for i := range routed {
-		routed[i].target = c.GroupTarget(&c.Groups[routed[i].group])
+	return dns, native
+}
+
+// nativeTags retains attachment order while collapsing aliases for one digest.
+func (d *groupRuleSetDeclarations) nativeTags(ids []string, digests map[string]string, dir string) []string {
+	tags := make([]string, 0, len(ids))
+	for _, id := range ids {
+		digest := digests[id] // references were validated by model
+		tag := NativeRuleSetTagPrefix + digest
+		d.local(tag, "binary", func() string { return model.NativeRuleSetPath(dir, digest) })
+		if !slices.Contains(tags, tag) {
+			tags = append(tags, tag)
+		}
 	}
-	return sets, append(block, countryBlock...), routed, geo
+	return tags
 }
 
 // sourceRules preserves policy order while merging adjacent policies with

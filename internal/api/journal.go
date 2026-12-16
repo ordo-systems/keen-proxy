@@ -88,30 +88,14 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	for {
-		active := s.journalStreams.Load()
-		if active >= maxJournalStreams {
-			writeError(w, http.StatusServiceUnavailable, "too many journal streams")
-			return
-		}
-		if s.journalStreams.CompareAndSwap(active, active+1) {
-			break
-		}
+	if !s.reserveJournalStream() {
+		writeError(w, http.StatusServiceUnavailable, "too many journal streams")
+		return
 	}
 	defer s.journalStreams.Add(-1)
 
 	controller := http.NewResponseController(w)
-	setDeadline := func() error {
-		return controller.SetWriteDeadline(time.Now().Add(journalWriteTimeout))
-	}
-	flush := func() error {
-		if err := controller.Flush(); err != nil {
-			return err
-		}
-		// A deadline is only needed during writes, not between events.
-		return controller.SetWriteDeadline(time.Time{})
-	}
-	if err := setDeadline(); err != nil {
+	if err := setJournalWriteDeadline(controller); err != nil {
 		writeError(w, http.StatusInternalServerError, "streaming not supported")
 		return
 	}
@@ -120,10 +104,42 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no")
 	ch, cancel := j.Subscribe()
 	defer cancel()
-	if _, err := io.WriteString(w, ": ok\n\n"); err != nil || flush() != nil {
+	if _, err := io.WriteString(w, ": ok\n\n"); finishJournalWrite(controller, err) != nil {
 		return
 	}
-	generation := j.Generation()
+	s.sendJournalEvents(w, r, controller, ch, j.Generation())
+}
+
+// reserveJournalStream claims one slot without exceeding the shared cap.
+func (s *Server) reserveJournalStream() bool {
+	for {
+		active := s.journalStreams.Load()
+		if active >= maxJournalStreams {
+			return false
+		}
+		if s.journalStreams.CompareAndSwap(active, active+1) {
+			return true
+		}
+	}
+}
+
+func setJournalWriteDeadline(controller *http.ResponseController) error {
+	return controller.SetWriteDeadline(time.Now().Add(journalWriteTimeout))
+}
+
+// finishJournalWrite flushes successful writes and clears the deadline only after a successful flush.
+func finishJournalWrite(controller *http.ResponseController, err error) error {
+	if err != nil {
+		return err
+	}
+	if err := controller.Flush(); err != nil {
+		return err
+	}
+	return controller.SetWriteDeadline(time.Time{})
+}
+
+// sendJournalEvents rechecks access at each heartbeat or entry batch.
+func (s *Server) sendJournalEvents(w http.ResponseWriter, r *http.Request, controller *http.ResponseController, ch <-chan journal.Entry, generation string) {
 	eventPrefix := "id: " + generation + "\ndata: "
 	// EventSource can retain an earlier ID across reconnects. Tag each payload too.
 	writeEntry := func(entry journal.Entry) error {
@@ -136,38 +152,45 @@ func (s *Server) journalStream(w http.ResponseWriter, r *http.Request) {
 	}
 	ping := time.NewTicker(20 * time.Second)
 	defer ping.Stop()
-	// A browser can keep EventSource open across logout or session expiry.
 	for {
+		var first journal.Entry
+		hasEntry := false
 		select {
 		case <-r.Context().Done():
 			// net/http may write a final frame after the handler returns.
-			_ = setDeadline()
+			_ = setJournalWriteDeadline(controller)
 			return
 		case <-ping.C:
-			if setDeadline() != nil || !s.panelAuthorized(r) {
-				return
-			}
-			if _, err := io.WriteString(w, ": ping\n\n"); err != nil {
-				return
-			}
-		case e := <-ch:
-			if setDeadline() != nil || !s.panelAuthorized(r) {
-				return
-			}
-			if err := writeEntry(e); err != nil {
-				return
-			}
-			// Batch writes to avoid flushing once per entry under load.
-			for n := len(ch); n > 0; n-- {
-				if err := writeEntry(<-ch); err != nil {
-					return
-				}
-			}
+		case first = <-ch:
+			hasEntry = true
 		}
-		if flush() != nil {
+		// A browser can keep EventSource open across logout or session expiry.
+		if setJournalWriteDeadline(controller) != nil || !s.panelAuthorized(r) {
+			return
+		}
+		var err error
+		if hasEntry {
+			err = writeJournalBatch(ch, first, writeEntry)
+		} else {
+			_, err = io.WriteString(w, ": ping\n\n")
+		}
+		if finishJournalWrite(controller, err) != nil {
 			return
 		}
 	}
+}
+
+// writeJournalBatch includes only the entries buffered after the first write.
+func writeJournalBatch(ch <-chan journal.Entry, first journal.Entry, writeEntry func(journal.Entry) error) error {
+	if err := writeEntry(first); err != nil {
+		return err
+	}
+	for n := len(ch); n > 0; n-- {
+		if err := writeEntry(<-ch); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // journalExport writes a redacted text export for since (default: 24h),

@@ -80,20 +80,39 @@ func (d *Demo) addDemoRoute(t time.Time) {
 	d.mu.Unlock()
 	ip := demoClients[rand.IntN(len(demoClients))]
 	e := journal.Entry{DestinationPort: 443, Time: t, Client: ip + ":" + strconv.Itoa(40000+rand.IntN(25000)), Network: "tcp"}
-	var owner string
-	for _, dev := range d.Devices() {
-		if dev.IP == ip {
-			if owner != "" && owner != dev.MAC {
-				e.ClientName = ""
-				break
-			}
-			owner = dev.MAC
-			e.ClientName = cmp.Or(dev.Client, dev.RouterLabel, dev.Hostname)
-		}
-	}
+	e.ClientName = d.demoRouteClientName(ip)
 	if rand.IntN(6) == 0 {
 		e.Network = "udp"
 	}
+	e.Host, e.Outbound, e.RuleRaw = demoRouteDestination(cfg)
+	e.IP = fmt.Sprintf("%d.%d.%d.%d", 5+rand.IntN(200), rand.IntN(255), rand.IntN(255), 1+rand.IntN(254))
+	e.Rule = journal.DescribeRule(cfg, e.RuleRaw)
+	d.journals[journal.Routes].Add(e)
+	if t.Unix()%3 == 0 {
+		// A browser often opens several connections to the same destination.
+		e.Client = ip + ":" + strconv.Itoa(65000+rand.IntN(500))
+		e.Time = t.Add(time.Millisecond)
+		d.journals[journal.Routes].Add(e)
+	}
+}
+
+// demoRouteClientName only attributes an address to a single device owner.
+func (d *Demo) demoRouteClientName(ip string) string {
+	var owner, name string
+	for _, dev := range d.Devices() {
+		if dev.IP != ip {
+			continue
+		}
+		if owner != "" && owner != dev.MAC {
+			return ""
+		}
+		owner, name = dev.MAC, cmp.Or(dev.Client, dev.RouterLabel, dev.Hostname)
+	}
+	return name
+}
+
+// demoRouteGroups keeps original indices for group rule labels.
+func demoRouteGroups(cfg *model.Config) []int {
 	var groups []int
 	for i, g := range cfg.Groups {
 		if g.Target == model.TargetBlock {
@@ -104,50 +123,55 @@ func (d *Demo) addDemoRoute(t time.Time) {
 			break
 		}
 	}
+	return groups
+}
+
+// demoRouteDestination chooses an explicit match or a domestic/foreign sample.
+func demoRouteDestination(cfg *model.Config) (host, outbound, rule string) {
+	groups := demoRouteGroups(cfg)
 	source := "source_ip_cidr=192.168.7.0/24"
 	if len(cfg.Networks) > 0 {
 		source = "source_ip_cidr=" + cfg.Networks[0].CIDR
 	}
-	switch r := rand.IntN(10); {
-	case r < 6 && len(groups) > 0:
+	r := rand.IntN(10)
+	if r < 6 && len(groups) > 0 {
 		gi := groups[rand.IntN(len(groups))]
 		g := cfg.Groups[gi]
 		entries := slices.Collect(g.ActiveEntries())
-		e.Host = entries[rand.IntN(len(entries))]
+		host = entries[rand.IntN(len(entries))]
 		if rand.IntN(2) == 0 {
-			e.Host = "www." + e.Host
+			host = "www." + host
 		}
-		e.Outbound = demoActive(cfg, cfg.GroupTarget(&g))
-		e.RuleRaw = source + " rule_set=group-" + strconv.Itoa(gi)
-	case r < 8:
-		e.Host = []string{"ya.ru", "mail.ru", "vk.com", "gosuslugi.ru", "ozon.ru", "dzen.ru"}[rand.IntN(6)]
-		e.Outbound = "direct"
-		e.RuleRaw = source
-		for _, g := range cfg.Groups {
-			if g.IsGeo() && g.Except && tagsOf(g) != "[]" {
-				e.RuleRaw = "" // A Russian address misses the inverted country rule and uses final.
-			}
+		return host, demoActive(cfg, cfg.GroupTarget(&g)), source + " rule_set=group-" + strconv.Itoa(gi)
+	}
+
+	geo, tags := demoRouteGeoException(cfg)
+	if r < 8 {
+		host = []string{"ya.ru", "mail.ru", "vk.com", "gosuslugi.ru", "ozon.ru", "dzen.ru"}[rand.IntN(6)]
+		if geo != nil {
+			source = "" // A Russian address misses the inverted country rule and uses final.
 		}
-	default:
-		e.Host = []string{"api.github.com", "cdn.jsdelivr.net", "fonts.gstatic.com", "discord.com", "www.figma.com"}[rand.IntN(5)]
-		e.Outbound, e.RuleRaw = "direct", source
-		for _, g := range cfg.Groups {
-			if g.IsGeo() && g.Except && tagsOf(g) != "[]" {
-				e.Outbound = demoActive(cfg, cfg.GroupTarget(&g))
-				e.RuleRaw = source + " && !(rule_set=" + tagsOf(g) + ")"
-				break
-			}
+		return host, model.TargetDirect, source
+	}
+	host = []string{"api.github.com", "cdn.jsdelivr.net", "fonts.gstatic.com", "discord.com", "www.figma.com"}[rand.IntN(5)]
+	if geo != nil {
+		return host, demoActive(cfg, cfg.GroupTarget(geo)), source + " && !(rule_set=" + tags + ")"
+	}
+	return host, model.TargetDirect, source
+}
+
+// demoRouteGeoException finds the first inverted group with active geo selectors.
+func demoRouteGeoException(cfg *model.Config) (*model.Group, string) {
+	for i := range cfg.Groups {
+		g := &cfg.Groups[i]
+		if !g.Except {
+			continue
+		}
+		if tags := tagsOf(*g); tags != "[]" {
+			return g, tags
 		}
 	}
-	e.IP = fmt.Sprintf("%d.%d.%d.%d", 5+rand.IntN(200), rand.IntN(255), rand.IntN(255), 1+rand.IntN(254))
-	e.Rule = journal.DescribeRule(cfg, e.RuleRaw)
-	d.journals[journal.Routes].Add(e)
-	if t.Unix()%3 == 0 {
-		// A browser often opens several connections to the same destination.
-		e.Client = strings.Split(e.Client, ":")[0] + ":" + strconv.Itoa(65000+rand.IntN(500))
-		e.Time = t.Add(time.Millisecond)
-		d.journals[journal.Routes].Add(e)
-	}
+	return nil, ""
 }
 
 func tagsOf(g model.Group) string {

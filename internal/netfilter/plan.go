@@ -159,58 +159,46 @@ func (p Plan) tcpRedirectPorts() string {
 func (p Plan) Render() string {
 	var b strings.Builder
 	w := func(format string, a ...any) { fmt.Fprintf(&b, format+"\n", a...) }
-	writeDestinationReturns := func(chain string, bypass []netip.Prefix) {
-		for _, d := range bypass {
-			w("-A %s -d %s -j RETURN", chain, d)
-		}
-		for _, d := range p.ProtectedPrefixes {
-			if slices.ContainsFunc(bypass, func(b netip.Prefix) bool {
-				return b.Bits() <= d.Bits() && b.Contains(d.Addr())
-			}) {
-				continue
-			}
-			w("-A %s -d %s -j RETURN", chain, d)
-		}
-	}
-	writeSourceReturns := func(chain string) {
-		for _, e := range p.Excluded {
-			w("-A %s -s %s -j RETURN", chain, host(e))
-		}
-		for _, e := range p.ExcludedIngress {
-			w("-A %s -i %s -s %s -j RETURN", chain, e.Interface, host(e.IP))
-		}
-	}
-	writeBypass := func(chain, protocol string) {
-		for _, m := range p.InterceptionBypass {
-			if m.Protocol != protocol {
-				continue
-			}
-			in := ""
-			if m.Interface != "" {
-				in = " -i " + m.Interface
-			}
-			w("-A %s%s -s %s -d %s -j RETURN", chain, in, m.Source, m.Destination)
-		}
-	}
-	forEachSource := func(write func(iface, cidr string)) {
-		for _, s := range p.SourcesIngress {
-			write(s.Interface, host(s.IP))
-		}
-		for _, in := range p.Interfaces {
-			for _, s := range p.Sources {
-				write(in, s.String())
-			}
-		}
-	}
 	hasSources := p.SourceCount() > 0
+	p.writeNAT(w, hasSources)
+	if p.Mode == model.InterceptTProxy {
+		p.writeMangle(w, hasSources)
+	}
+	p.writeFilter(w, hasSources)
+	return b.String()
+}
 
+type restoreLine func(format string, args ...any)
+
+func (p Plan) writeNAT(w restoreLine, hasSources bool) {
 	w("*nat")
 	w(":%s - [0:0]", ChainDNS)
 	w(":%s - [0:0]", ChainTCP)
+	p.writeDNSRedirects(w)
+	if hasSources {
+		p.writeDestinationReturns(w, ChainTCP, p.Bypass)
+		p.writeSourceReturns(w, ChainTCP)
+		// Port 53 belongs to the DNS chain even if TCP's PREROUTING jump comes first.
+		w("-A %s -p tcp -m tcp --dport 53 -j RETURN", ChainTCP)
+		ports := p.tcpRedirectPorts()
+		p.writeProtocolBypass(w, ChainTCP, "tcp")
+		p.forEachRenderSource(func(in, source string) {
+			w("-A %s -i %s -s %s -p tcp -j REDIRECT --to-ports %s", ChainTCP, in, source, ports)
+		})
+	}
+	w("COMMIT")
+}
+
+// isScopedIngress identifies the DNS inlet served by the separate OpenWrt table.
+func (p Plan) isScopedIngress(in string) bool {
+	return p.OpenWrtScope != nil && in == p.OpenWrtScope.Ingress
+}
+
+func (p Plan) writeDNSRedirects(w restoreLine) {
 	for _, in := range p.Interfaces {
 		// The separate OpenWrt table DNATs this DNS inlet before ordinary nat.
 		// Falling back to the ordinary redirect would leak the scoped queries.
-		if p.OpenWrtScope != nil && in == p.OpenWrtScope.Ingress {
+		if p.isScopedIngress(in) {
 			continue
 		}
 		for _, source := range p.DNSBypassSources {
@@ -223,39 +211,29 @@ func (p Plan) Render() string {
 			w("-A %s -i %s -p %s -m %s --dport 53 -j REDIRECT --to-ports %d", ChainDNS, in, proto, proto, p.DNSPort)
 		}
 	}
+}
+
+func (p Plan) writeMangle(w restoreLine, hasSources bool) {
+	w("*mangle")
+	w(":%s - [0:0]", ChainUDP)
 	if hasSources {
-		writeDestinationReturns(ChainTCP, p.Bypass)
-		writeSourceReturns(ChainTCP)
-		// Port 53 belongs to the DNS chain even if TCP's PREROUTING jump comes first.
-		w("-A %s -p tcp -m tcp --dport 53 -j RETURN", ChainTCP)
-		ports := p.tcpRedirectPorts()
-		writeBypass(ChainTCP, "tcp")
-		forEachSource(func(in, source string) {
-			w("-A %s -i %s -s %s -p tcp -j REDIRECT --to-ports %s", ChainTCP, in, source, ports)
+		mark := fmt.Sprintf("0x%x/0x%x", p.FWMark, p.FWMark)
+		p.writeDestinationReturns(w, ChainUDP, p.Bypass)
+		w("-A %s -p udp -m udp --dport 53 -j RETURN", ChainUDP)
+		w("-A %s -p udp -m udp --dport 443 -j RETURN", ChainUDP) // QUIC is rejected in the filter table
+		p.writeSourceReturns(w, ChainUDP)
+		// A reply to a port forward must reach native reverse NAT.
+		w("-A %s -p udp -m conntrack --ctstate DNAT --ctdir REPLY -j RETURN", ChainUDP)
+		p.writeProtocolBypass(w, ChainUDP, "udp")
+		p.forEachRenderSource(func(in, source string) {
+			w("-A %s -i %s -s %s -p udp -j TPROXY --on-port %d --on-ip 127.0.0.1 --tproxy-mark %s",
+				ChainUDP, in, source, p.UDPPort, mark)
 		})
 	}
 	w("COMMIT")
+}
 
-	if p.Mode == model.InterceptTProxy {
-		mark := fmt.Sprintf("0x%x/0x%x", p.FWMark, p.FWMark)
-		w("*mangle")
-		w(":%s - [0:0]", ChainUDP)
-		if hasSources {
-			writeDestinationReturns(ChainUDP, p.Bypass)
-			w("-A %s -p udp -m udp --dport 53 -j RETURN", ChainUDP)
-			w("-A %s -p udp -m udp --dport 443 -j RETURN", ChainUDP) // QUIC is rejected in the filter table
-			writeSourceReturns(ChainUDP)
-			// A reply to a port forward must reach native reverse NAT.
-			w("-A %s -p udp -m conntrack --ctstate DNAT --ctdir REPLY -j RETURN", ChainUDP)
-			writeBypass(ChainUDP, "udp")
-			forEachSource(func(in, source string) {
-				w("-A %s -i %s -s %s -p udp -j TPROXY --on-port %d --on-ip 127.0.0.1 --tproxy-mark %s",
-					ChainUDP, in, source, p.UDPPort, mark)
-			})
-		}
-		w("COMMIT")
-	}
-
+func (p Plan) writeFilter(w restoreLine, hasSources bool) {
 	w("*filter")
 	w(":%s - [0:0]", ChainQUIC)
 	w(":%s - [0:0]", ChainDNSGuard)
@@ -264,68 +242,136 @@ func (p Plan) Render() string {
 		// forward stale synthetic destinations from a now-excluded client.
 		w("-A %s %s", ChainQUIC, strings.Join(fakeIPPoolReject(), " "))
 	}
-	const originalDNS = "-m conntrack --ctdir ORIGINAL --ctorigdstport 53"
 	if scope := p.OpenWrtScope; scope != nil {
-		// Fence the listener even without the nft scope table. Allow only the
-		// scoped DNS DNAT before the endpoint and general port 853 rejects.
-		for _, proto := range []string{"udp", "tcp"} {
-			if !p.ScopeGuardOnly {
-				w("-A %s -i %s -p %s -d %s --dport %d %s --ctstate DNAT -j RETURN",
-					ChainDNSGuard, scope.Ingress, proto, scope.DNSListen.Addr(), scope.DNSListen.Port(), originalDNS)
+		p.writeScopeListenerGuard(w, scope)
+		p.writeEncryptedDNSGuard(w)
+		p.writeScopeFallback(w, scope)
+	} else {
+		p.writeEncryptedDNSGuard(w)
+	}
+	p.writeQUICRejects(w, hasSources)
+	w("COMMIT")
+}
+
+const originalDNS = "-m conntrack --ctdir ORIGINAL --ctorigdstport 53"
+
+// writeScopeListenerGuard fences the listener even without the nft scope table.
+// The scoped DNS DNAT exception precedes both endpoint and general port 853 rejects.
+func (p Plan) writeScopeListenerGuard(w restoreLine, scope *OpenWrtScopePlan) {
+	for _, proto := range []string{"udp", "tcp"} {
+		if !p.ScopeGuardOnly {
+			w("-A %s -i %s -p %s -d %s --dport %d %s --ctstate DNAT -j RETURN",
+				ChainDNSGuard, scope.Ingress, proto, scope.DNSListen.Addr(), scope.DNSListen.Port(), originalDNS)
+		}
+		w("-A %s -p %s -d %s --dport %d -j REJECT",
+			ChainDNSGuard, proto, scope.DNSListen.Addr(), scope.DNSListen.Port())
+	}
+}
+
+func (p Plan) writeEncryptedDNSGuard(w restoreLine) {
+	if !p.BlockEncryptedDNS {
+		return
+	}
+	for _, in := range p.Interfaces {
+		allowRedirect := p.DNSPort == 853 && !p.isScopedIngress(in)
+		for _, proto := range []string{"tcp", "udp"} {
+			if allowRedirect {
+				// DNSGuard serves INPUT and FORWARD. Only the router may
+				// receive a plaintext port 53 redirect to port 853.
+				w("-A %s -i %s -p %s --dport 853 %s --ctstate DNAT -j RETURN",
+					ChainDNSGuard, in, proto, originalDNS)
+				w("-A %s -i %s -p %s --dport 853 %s --ctstate DNAT -j REJECT",
+					ChainQUIC, in, proto, originalDNS)
 			}
-			w("-A %s -p %s -d %s --dport %d -j REJECT",
-				ChainDNSGuard, proto, scope.DNSListen.Addr(), scope.DNSListen.Port())
+			w("-A %s -i %s -p %s --dport 853 -j REJECT", ChainDNSGuard, in, proto)
+			w("-A %s -i %s -p %s -m conntrack --ctdir ORIGINAL --ctorigdstport 853 -j REJECT", ChainDNSGuard, in, proto)
 		}
 	}
-	if p.BlockEncryptedDNS {
-		for _, in := range p.Interfaces {
-			for _, proto := range []string{"tcp", "udp"} {
-				if p.DNSPort == 853 && (p.OpenWrtScope == nil || in != p.OpenWrtScope.Ingress) {
-					// DNSGuard serves INPUT and FORWARD. Only the router may
-					// receive a plaintext port 53 redirect to port 853.
-					w("-A %s -i %s -p %s --dport 853 %s --ctstate DNAT -j RETURN",
-						ChainDNSGuard, in, proto, originalDNS)
-					w("-A %s -i %s -p %s --dport 853 %s --ctstate DNAT -j REJECT",
-						ChainQUIC, in, proto, originalDNS)
-				}
-				w("-A %s -i %s -p %s --dport 853 -j REJECT", ChainDNSGuard, in, proto)
-				w("-A %s -i %s -p %s -m conntrack --ctdir ORIGINAL --ctorigdstport 853 -j REJECT", ChainDNSGuard, in, proto)
-			}
+}
+
+// writeScopeFallback keeps DNS and application TCP fenced if the nft scope table is lost.
+func (p Plan) writeScopeFallback(w restoreLine, scope *OpenWrtScopePlan) {
+	for _, proto := range []string{"udp", "tcp"} {
+		for _, source := range p.DNSBypassSources {
+			src := host(source)
+			w("-A %s -i %s -s %s -p %s --dport 53 -j RETURN", ChainDNSGuard, scope.Ingress, src, proto)
+			w("-A %s -i %s -s %s -p %s %s -j RETURN", ChainDNSGuard, scope.Ingress, src, proto, originalDNS)
 		}
+		w("-A %s -i %s -p %s --dport 53 -j REJECT", ChainDNSGuard, scope.Ingress, proto)
+		w("-A %s -i %s -p %s %s -j REJECT", ChainDNSGuard, scope.Ingress, proto, originalDNS)
 	}
-	if scope := p.OpenWrtScope; scope != nil {
-		for _, proto := range []string{"udp", "tcp"} {
-			for _, source := range p.DNSBypassSources {
-				w("-A %s -i %s -s %s -p %s --dport 53 -j RETURN", ChainDNSGuard, scope.Ingress, host(source), proto)
-				w("-A %s -i %s -s %s -p %s %s -j RETURN", ChainDNSGuard, scope.Ingress, host(source), proto, originalDNS)
-			}
-			w("-A %s -i %s -p %s --dport 53 -j REJECT", ChainDNSGuard, scope.Ingress, proto)
-			w("-A %s -i %s -p %s %s -j REJECT", ChainDNSGuard, scope.Ingress, proto, originalDNS)
-		}
-		// Properly intercepted TCP goes to INPUT, not this FORWARD-only
-		// chain. Keep the scope from routing directly if its nft table is lost.
-		for _, source := range scope.ExcludedSources {
-			w("-A %s -i %s -s %s -p tcp -j RETURN", ChainQUIC, scope.Ingress, source)
-		}
-		for _, dest := range scope.Destinations {
-			w("-A %s -i %s -p tcp -m conntrack --ctdir ORIGINAL --ctorigdst %s ! --ctorigdstport 53 -j DROP", ChainQUIC, scope.Ingress, dest)
-			w("-A %s -i %s -p tcp -d %s ! --dport 53 -m conntrack --ctstate INVALID,UNTRACKED -j DROP", ChainQUIC, scope.Ingress, dest)
-		}
+	// Properly intercepted TCP goes to INPUT, not this FORWARD-only chain.
+	for _, source := range scope.ExcludedSources {
+		w("-A %s -i %s -s %s -p tcp -j RETURN", ChainQUIC, scope.Ingress, source)
 	}
-	if hasSources {
-		writeDestinationReturns(ChainQUIC, nil)
+	for _, dest := range scope.Destinations {
+		w("-A %s -i %s -p tcp -m conntrack --ctdir ORIGINAL --ctorigdst %s ! --ctorigdstport 53 -j DROP", ChainQUIC, scope.Ingress, dest)
+		w("-A %s -i %s -p tcp -d %s ! --dport 53 -m conntrack --ctstate INVALID,UNTRACKED -j DROP", ChainQUIC, scope.Ingress, dest)
 	}
-	writeSourceReturns(ChainQUIC)
-	if hasSources {
-		// FORWARD sees the translated destination. Leave both directions of
-		// native port forwards (including hairpin) to the router firewall.
-		w("-A %s -p udp --dport 443 -m conntrack --ctstate DNAT -j RETURN", ChainQUIC)
+}
+
+func (p Plan) writeQUICRejects(w restoreLine, hasSources bool) {
+	if !hasSources {
+		p.writeSourceReturns(w, ChainQUIC)
+		return
 	}
-	forEachSource(func(in, source string) {
+	p.writeDestinationReturns(w, ChainQUIC, nil)
+	p.writeSourceReturns(w, ChainQUIC)
+	// FORWARD sees the translated destination. Leave both directions of
+	// native port forwards (including hairpin) to the router firewall.
+	w("-A %s -p udp --dport 443 -m conntrack --ctstate DNAT -j RETURN", ChainQUIC)
+	p.forEachRenderSource(func(in, source string) {
 		w("-A %s -i %s -s %s -p udp -m udp --dport 443 -j REJECT --reject-with icmp-port-unreachable", ChainQUIC, in, source)
 	})
-	w("COMMIT")
-	return b.String()
+}
+
+// writeDestinationReturns adds protected prefixes unless bypass already covers them.
+func (p Plan) writeDestinationReturns(w restoreLine, chain string, bypass []netip.Prefix) {
+	for _, d := range bypass {
+		w("-A %s -d %s -j RETURN", chain, d)
+	}
+	for _, d := range p.ProtectedPrefixes {
+		if slices.ContainsFunc(bypass, func(b netip.Prefix) bool {
+			return b.Bits() <= d.Bits() && b.Contains(d.Addr())
+		}) {
+			continue
+		}
+		w("-A %s -d %s -j RETURN", chain, d)
+	}
+}
+
+func (p Plan) writeSourceReturns(w restoreLine, chain string) {
+	for _, e := range p.Excluded {
+		w("-A %s -s %s -j RETURN", chain, host(e))
+	}
+	for _, e := range p.ExcludedIngress {
+		w("-A %s -i %s -s %s -j RETURN", chain, e.Interface, host(e.IP))
+	}
+}
+
+func (p Plan) writeProtocolBypass(w restoreLine, chain, protocol string) {
+	for _, m := range p.InterceptionBypass {
+		if m.Protocol != protocol {
+			continue
+		}
+		in := ""
+		if m.Interface != "" {
+			in = " -i " + m.Interface
+		}
+		w("-A %s%s -s %s -d %s -j RETURN", chain, in, m.Source, m.Destination)
+	}
+}
+
+// forEachRenderSource emits learned sources first, then global sources per ingress.
+func (p Plan) forEachRenderSource(write func(iface, cidr string)) {
+	for _, s := range p.SourcesIngress {
+		write(s.Interface, host(s.IP))
+	}
+	for _, in := range p.Interfaces {
+		for _, s := range p.Sources {
+			write(in, s.String())
+		}
+	}
 }
 
 func host(a netip.Addr) string {

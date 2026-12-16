@@ -162,6 +162,8 @@ func dnsSelectorCanDial(ctx context.Context, group adapter.OutboundGroup) bool {
 	return true
 }
 
+// dialDNSOutbound admits a route in its captured generation and hands the
+// caller a connection whose lifetime is bound to that generation.
 func dialDNSOutbound(ctx context.Context, network, address, id string, out adapter.Outbound, engCtx context.Context, ok bool, direct dnsDirectDial) (net.Conn, error) {
 	if !ok {
 		return nil, fmt.Errorf("DNS connection %s is not running", id)
@@ -183,48 +185,11 @@ func dialDNSOutbound(ctx context.Context, network, address, id string, out adapt
 	if err != nil {
 		return nil, err
 	}
-	var dctx context.Context
-	var cancel context.CancelFunc
-	if deadline, ok := ctx.Deadline(); ok {
-		dctx, cancel = context.WithDeadline(engCtx, deadline)
-	} else {
-		dctx, cancel = context.WithCancel(engCtx)
-	}
-	stop := context.AfterFunc(ctx, cancel)
-	var conn net.Conn
-	var detach func()
-	group, grouped := out.(adapter.OutboundGroup)
-	nativeSelector := grouped && direct != nil && dnsSelectorCanDial(engCtx, group)
-	if direct != nil {
-		switch {
-		case nativeSelector:
-			// Native selector dialing registers the DNS socket as internal,
-			// so a subscription switch retires it without touching client flows.
-			conn, err = out.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
-		case leaf.Type() == "direct":
-			conn, err = direct(dctx, network, address, leaf.Tag())
-		default:
-			// Dial exactly the checked leaf if reselection could bypass the guard.
-			conn, err = leaf.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
-		}
-		if err == nil && grouped {
-			if !nativeSelector {
-				detach = group.AttachConnection(conn)
-			}
-			if stats.Resolve(out) != leaf {
-				_ = conn.Close()
-				if detach != nil {
-					detach()
-				}
-				err = fmt.Errorf("DNS connection %s changed during dial", id)
-			}
-		}
-	} else {
-		conn, err = out.DialContext(dctx, network, M.ParseSocksaddrHostPort(host, uint16(p)))
-	}
+	dctx, release := dnsOutboundDialContext(ctx, engCtx)
+	dst := M.ParseSocksaddrHostPort(host, uint16(p))
+	conn, detach, err := openDNSOutbound(dctx, engCtx, network, address, id, dst, out, leaf, direct)
 	if err != nil {
-		stop()
-		cancel()
+		release()
 		return nil, err
 	}
 	closeOnEngineStop := context.AfterFunc(engCtx, func() { _ = conn.Close() })
@@ -233,9 +198,69 @@ func dialDNSOutbound(ctx context.Context, network, address, id string, out adapt
 		if detach != nil {
 			detach()
 		}
+		release()
+	}}, nil
+}
+
+// dnsOutboundDialContext keeps engine services available to the dial while
+// forwarding query cancellation without binding the pooled socket to the query.
+func dnsOutboundDialContext(ctx, engCtx context.Context) (context.Context, func()) {
+	var dialCtx context.Context
+	var cancel context.CancelFunc
+	if deadline, ok := ctx.Deadline(); ok {
+		dialCtx, cancel = context.WithDeadline(engCtx, deadline)
+	} else {
+		dialCtx, cancel = context.WithCancel(engCtx)
+	}
+	stop := context.AfterFunc(ctx, cancel)
+	return dialCtx, func() {
 		stop()
 		cancel()
-	}}, nil
+	}
+}
+
+// openDNSOutbound uses the original outbound for unguarded callers. A guarded
+// dial uses the checked leaf unless the selector itself is safe to dial.
+func openDNSOutbound(ctx, engCtx context.Context, network, address, id string, dst M.Socksaddr, out, leaf adapter.Outbound, direct dnsDirectDial) (net.Conn, func(), error) {
+	if direct == nil {
+		conn, err := out.DialContext(ctx, network, dst)
+		return conn, nil, err
+	}
+	group, grouped := out.(adapter.OutboundGroup)
+	native := grouped && dnsSelectorCanDial(engCtx, group)
+	var conn net.Conn
+	var err error
+	switch {
+	case native:
+		// Native selector dials register the socket as internal, so a
+		// subscription switch retires it without touching client flows.
+		conn, err = out.DialContext(ctx, network, dst)
+	case leaf.Type() == "direct":
+		conn, err = direct(ctx, network, address, leaf.Tag())
+	default:
+		conn, err = leaf.DialContext(ctx, network, dst)
+	}
+	if err != nil || !grouped {
+		return conn, nil, err
+	}
+	return claimDNSOutboundGroupConn(group, leaf, conn, id, native)
+}
+
+// claimDNSOutboundGroupConn tracks guarded leaf dials before checking whether
+// reselection retired them. Native dials already registered the connection.
+func claimDNSOutboundGroupConn(group adapter.OutboundGroup, leaf adapter.Outbound, conn net.Conn, id string, native bool) (net.Conn, func(), error) {
+	var detach func()
+	if !native {
+		detach = group.AttachConnection(conn)
+	}
+	if stats.Resolve(group) == leaf {
+		return conn, detach, nil
+	}
+	_ = conn.Close()
+	if detach != nil {
+		detach()
+	}
+	return nil, nil, fmt.Errorf("DNS connection %s changed during dial", id)
 }
 
 // dnsConfig translates validated DNS policy into frontend transports and fallback behavior.
@@ -281,33 +306,12 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	if err := cfg.Validate(); err != nil {
 		return DNSCheck{}, err
 	}
-	// Match the live route to the exact engine instance that owns its profile.
-	// An Apply may replace that instance while a probe runs, but it may not
-	// change which profile a probe dials.
 	routes := d.live.Load()
-	var gen engine.Generation
-	var policyGen *domainGeneration
-	var listen, otherListen string
 	udp := dnsUDPFallbackEndpoint(cfg.DNS)
+	var runtime dnsCheckRuntime
 	if cfg.DNS.Route == "connection" {
-		d.mu.Lock()
-		routes = d.cfg
-		if d.startupBlocked == nil && d.rollbackPending == nil && !d.dependenciesPending {
-			gen = d.eng.Generation()
-		}
-		if udp.IsValid() {
-			policyGen = d.domainGeneration.Load()
-			// The draft has no socket; compare against the running inlets,
-			// including ports assigned by the kernel, not the draft addresses.
-			if d.dnsPolicy != nil && d.dns != nil {
-				listen = d.dns.Addr()
-			}
-			otherListen = scopedDNSListen(routes)
-			if d.dnsScoped != nil {
-				otherListen = d.dnsScoped.Addr()
-			}
-		}
-		d.mu.Unlock()
+		runtime = d.snapshotDNSCheckRuntime(udp.IsValid())
+		routes = runtime.routes
 	}
 	if err := CheckDNSProbeAccess(ctx, routes, cfg); err != nil {
 		return DNSCheck{}, err
@@ -316,31 +320,75 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	if cfg.DNS.Route == "connection" {
 		id := cfg.DNS.Connection
 		tag := dnsOutboundPrefix(routes, id) + id
-		c.DialContext = d.scopedDNSDial(tag, func(context.Context) engine.Generation { return gen }, dnsVPNDialer(routes, cfg.DNS))
+		c.DialContext = d.scopedDNSDial(tag, func(context.Context) engine.Generation { return runtime.gen }, dnsVPNDialer(routes, cfg.DNS))
 		if udp.IsValid() {
-			c.UDPFallback = udp
-			c.UDPFallbackLocal = engine.LocalDelivery
-			c.Admission = &d.dnsAdmission
-			if listen != "" {
-				c.Listen = listen
-			}
-			c.UDPFallbackOtherListen = otherListen
-			c.AllowUDPFallback = func(context.Context) bool {
-				return gen != (engine.Generation{}) && gen == d.eng.Generation() &&
-					policyGen == d.domainGeneration.Load()
-			}
-			policyCtx, cancel := domainQueryContext(ctx, policyGen, gen)
-			defer cancel()
-			ctx = policyCtx
-			if _, coreCtx, _ := gen.DNSOutbound(tag); coreCtx != nil {
-				coreBound, cancel := context.WithCancel(ctx)
-				defer cancel()
-				stop := context.AfterFunc(coreCtx, cancel)
-				defer stop()
-				ctx = coreBound
-			}
+			return d.checkDNSWithUDPFallback(ctx, c, udp, tag, runtime), nil
 		}
 	}
+	return resolveDNSCheck(ctx, c, udp.IsValid()), nil
+}
+
+// dnsCheckRuntime pairs the applied profiles with their exact engine instance
+// and, for UDP fallback, the active policy and listener addresses.
+type dnsCheckRuntime struct {
+	routes              *model.Config
+	gen                 engine.Generation
+	policy              *domainGeneration
+	listen, otherListen string
+}
+
+// snapshotDNSCheckRuntime captures a consistent view without holding the
+// daemon lock during authorization or DNS transport work.
+func (d *Daemon) snapshotDNSCheckRuntime(udp bool) dnsCheckRuntime {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	runtime := dnsCheckRuntime{routes: d.cfg}
+	if d.startupBlocked == nil && d.rollbackPending == nil && !d.dependenciesPending {
+		runtime.gen = d.eng.Generation()
+	}
+	if !udp {
+		return runtime
+	}
+	runtime.policy = d.domainGeneration.Load()
+	// The draft has no socket. Use running inlets, including kernel-assigned ports.
+	if d.dnsPolicy != nil && d.dns != nil {
+		runtime.listen = d.dns.Addr()
+	}
+	runtime.otherListen = scopedDNSListen(runtime.routes)
+	if d.dnsScoped != nil {
+		runtime.otherListen = d.dnsScoped.Addr()
+	}
+	return runtime
+}
+
+// checkDNSWithUDPFallback binds fallback to the captured policy and core.
+func (d *Daemon) checkDNSWithUDPFallback(ctx context.Context, c dnsfront.Config, udp netip.AddrPort, tag string, runtime dnsCheckRuntime) DNSCheck {
+	c.UDPFallback = udp
+	c.UDPFallbackLocal = engine.LocalDelivery
+	c.Admission = &d.dnsAdmission
+	if runtime.listen != "" {
+		c.Listen = runtime.listen
+	}
+	c.UDPFallbackOtherListen = runtime.otherListen
+	gen := runtime.gen
+	c.AllowUDPFallback = func(context.Context) bool {
+		return gen != (engine.Generation{}) && gen == d.eng.Generation() &&
+			runtime.policy == d.domainGeneration.Load()
+	}
+	ctx, cancel := domainQueryContext(ctx, runtime.policy, gen)
+	defer cancel()
+	if _, coreCtx, _ := gen.DNSOutbound(tag); coreCtx != nil {
+		coreBound, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(coreCtx, cancel)
+		defer stop()
+		ctx = coreBound
+	}
+	return resolveDNSCheck(ctx, c, true)
+}
+
+// resolveDNSCheck owns the short-lived resolver and reports the winning route.
+func resolveDNSCheck(ctx context.Context, c dnsfront.Config, clientPolicy bool) DNSCheck {
 	route := ""
 	c.OnRoute = func(r string) { route = r }
 	s := dnsfront.New(c)
@@ -349,7 +397,7 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	q.SetQuestion("example.com.", dns.TypeA)
 	start := time.Now()
 	var r *dns.Msg
-	if udp.IsValid() {
+	if clientPolicy {
 		r = s.Resolve(ctx, q)
 	} else {
 		r, _ = s.ResolveRaw(ctx, q)
@@ -358,7 +406,7 @@ func (d *Daemon) CheckDNS(ctx context.Context, cfg *model.Config) (DNSCheck, err
 	if r.Rcode != dns.RcodeSuccess {
 		check.Error = dns.RcodeToString[r.Rcode]
 	}
-	return check, nil
+	return check
 }
 
 // recordUDPFallbackAttempt opens one audit episode even if the resolver never answers.

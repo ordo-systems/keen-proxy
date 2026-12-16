@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/devices"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
 
 // watch refreshes topology and neighbor addresses and restores missing interception rules.
@@ -41,6 +43,12 @@ func (d *Daemon) watch(ctx context.Context) {
 	if !ok {
 		return
 	}
+	d.refreshWatchdogNeighborsLocked(ctx, topology)
+}
+
+// refreshWatchdogNeighborsLocked builds a candidate only when routing inputs
+// changed or an earlier compile needs retry. Otherwise repair the accepted plan.
+func (d *Daemon) refreshWatchdogNeighborsLocked(ctx context.Context, topology netfilter.Topology) {
 	n := d.readNeighbors(topology.Ingress.Interfaces, len(d.cfg.LAN.AdditionalInterfaces) != 0)
 	uniqueChanged := !maps.Equal(n.Unique, d.neighbors.Unique)
 	routing, ndmsChanged := d.runtimeNDMSCandidateLocked(d.cfg)
@@ -48,105 +56,129 @@ func (d *Daemon) watch(ctx context.Context) {
 		// Raw host IDs may change without changing the installed projection.
 		d.ndms.accepted = routing
 	}
-	if ndmsChanged || d.neighborUpdatePending || uniqueChanged ||
+	changed := ndmsChanged || d.neighborUpdatePending || uniqueChanged ||
 		!maps.EqualFunc(n.Multiple, d.neighbors.Multiple, slices.Equal) ||
-		!maps.EqualFunc(n.Aliases, d.neighbors.Aliases, slices.Equal) {
-		previous := d.neighbors
-		d.neighbors = n
-		// Compile and publish separately: a rejected compile leaves the
-		// accepted artifacts untouched, while a partial publication must stay
-		// detached until every rule-set is rewritten.
-		out, err := d.compileRuntimeConfigLocked(d.cfg, topology, routing, d.currentScopeGuard())
-		if err != nil {
-			d.neighbors = previous
-			d.neighborUpdatePending = true
-			d.log.Error("recompile", "err", err)
-			if errors.Is(err, compile.ErrIngressRuleBudget) {
-				var rejected *compile.IngressRuleBudgetMembership
-				if errors.As(err, &rejected) {
-					d.quarantineStaleBoundSourcesLocked(rejected.Members)
-				}
-				// No files changed; the last accepted plan can still be repaired.
-				d.checkFirewall(ctx, "watchdog")
-			}
-			return
+		!maps.EqualFunc(n.Aliases, d.neighbors.Aliases, slices.Equal)
+	if !changed {
+		d.checkFirewall(ctx, "watchdog")
+		return
+	}
+	previous := d.neighbors
+	d.neighbors = n
+	out, err := d.compileRuntimeConfigLocked(d.cfg, topology, routing, d.currentScopeGuard())
+	if err != nil {
+		d.neighbors = previous
+		d.rejectWatchdogNeighborCompileLocked(ctx, err)
+		return
+	}
+	d.neighborUpdatePending = false
+	if !d.applyWatchdogNeighborCoreLocked(ctx, out, previous, ndmsChanged) {
+		return
+	}
+	d.commitWatchdogNeighborPlanLocked(ctx, out.Plan, previous, routing, ndmsChanged, uniqueChanged)
+}
+
+// rejectWatchdogNeighborCompileLocked marks ARP for retry. A budget rejection
+// can fence retired sources, but the last accepted firewall can still be repaired.
+func (d *Daemon) rejectWatchdogNeighborCompileLocked(ctx context.Context, err error) {
+	d.neighborUpdatePending = true
+	d.log.Error("recompile", "err", err)
+	if errors.Is(err, compile.ErrIngressRuleBudget) {
+		var rejected *compile.IngressRuleBudgetMembership
+		if errors.As(err, &rejected) {
+			d.quarantineStaleBoundSourcesLocked(rejected.Members)
 		}
-		d.neighborUpdatePending = false
-		if out.InlineClientRules {
-			d.quarantineStaleBoundSourcesLocked(out.BoundClientMembers)
+		d.checkFirewall(ctx, "watchdog")
+	}
+}
+
+// applyWatchdogNeighborCoreLocked publishes before replacing the core. An
+// ordinary file-backed update may still proceed when core replacement fails.
+func (d *Daemon) applyWatchdogNeighborCoreLocked(ctx context.Context, out compile.Output, previous devices.Neighbors, ndmsChanged bool) bool {
+	if out.InlineClientRules {
+		d.quarantineStaleBoundSourcesLocked(out.BoundClientMembers)
+	}
+	// Keep DNS from answering through the old policy after rule-set
+	// publication or a core restart changes that policy's dependencies.
+	d.fenceFakeIPRecoveryLocked()
+	previousChains := d.chains
+	if err := d.publishCompiledLocked(out); err != nil {
+		d.neighbors = previous
+		d.dependenciesPending = true
+		d.log.Error("publish address update", "err", err)
+		d.discardUnsafePlanLocked(ctx)
+		return false
+	}
+	previousCore := d.eng.Generation()
+	// Ordinary addresses reload through watched files. With Direct
+	// source binding the entire class snapshot swaps with the core.
+	restarted, err := d.applyCoreLocked(ctx, out.SingBox)
+	if err == nil {
+		if restarted {
+			d.log.Warn("sing-box configuration changed after address updates, core restarted")
 		}
-		// Keep DNS from answering through the old policy after rule-set
-		// publication or a core restart changes that policy's dependencies.
-		d.fenceFakeIPRecoveryLocked()
-		previousChains := d.chains
-		if err := d.publishCompiledLocked(out); err != nil {
-			d.neighbors = previous
+		return true
+	}
+	d.log.Error("restart sing-box", "err", err)
+	if out.InlineClientRules {
+		d.neighbors = previous
+		d.chains = previousChains
+		d.dependenciesPending = true
+		// Keep interception for the accepted plan until retry. It
+		// cannot cover a newly learned IP outside that plan.
+		d.repairQuarantinedInterceptionLocked(ctx, previousCore)
+		return false
+	}
+	if ndmsChanged || out.Plan.OpenWrtScope != nil || out.Plan.FakeIP {
+		d.neighbors = previous
+		d.dependenciesPending = true
+		d.discardUnsafePlanLocked(ctx)
+		return false
+	}
+	return true
+}
+
+// commitWatchdogNeighborPlanLocked admits a changed NDMS projection only after
+// installation. Ordinary address changes can leave the plan for firewall retry.
+func (d *Daemon) commitWatchdogNeighborPlanLocked(ctx context.Context, plan netfilter.Plan, previous devices.Neighbors, routing ndmsRouting, ndmsChanged, uniqueChanged bool) {
+	currentUnique := d.neighbors.Unique
+	previousPlan := d.plan
+	d.plan = plan
+	if ndmsChanged {
+		// A firewall-only retry must never promote a rejected overlay.
+		// Rebuild the last accepted dependencies before admitting traffic.
+		if err := d.installFirewall(ctx); err != nil {
+			d.neighbors, d.plan = previous, previousPlan
 			d.dependenciesPending = true
-			d.log.Error("publish address update", "err", err)
+			d.log.Error("NDMS routing update could not be installed")
 			d.discardUnsafePlanLocked(ctx)
 			return
 		}
-		previousPlan := d.plan
-		previousCore := d.eng.Generation()
-		// Ordinary addresses reload through watched files. With Direct
-		// source binding the entire class snapshot swaps with the core.
-		if restarted, err := d.applyCoreLocked(ctx, out.SingBox); err != nil {
-			d.log.Error("restart sing-box", "err", err)
-			if out.InlineClientRules {
-				d.neighbors = previous
-				d.chains = previousChains
-				d.dependenciesPending = true
-				// Keep interception for the accepted plan until retry. It
-				// cannot cover a newly learned IP outside that plan.
-				d.repairQuarantinedInterceptionLocked(ctx, previousCore)
-				return
-			}
-			if ndmsChanged || out.Plan.OpenWrtScope != nil || out.Plan.FakeIP {
-				d.neighbors = previous
-				d.dependenciesPending = true
-				d.discardUnsafePlanLocked(ctx)
-				return
-			}
-		} else if restarted {
-			d.log.Warn("sing-box configuration changed after address updates, core restarted")
+		d.ndms.accepted = routing
+	}
+	if uniqueChanged {
+		if details := neighborsChange(previous.Unique, currentUnique); details != "" {
+			d.audit("watchdog", "Device addresses updated", "clients", "info", details)
 		}
-		d.plan = out.Plan
-		if ndmsChanged {
-			// A firewall-only retry must never promote a rejected overlay.
-			// Rebuild the last accepted dependencies before admitting traffic.
-			if err := d.installFirewall(ctx); err != nil {
-				d.neighbors, d.plan = previous, previousPlan
-				d.dependenciesPending = true
-				d.log.Error("NDMS routing update could not be installed")
-				d.discardUnsafePlanLocked(ctx)
-				return
-			}
-			d.ndms.accepted = routing
-		}
-		if uniqueChanged {
-			if details := neighborsChange(previous.Unique, n.Unique); details != "" {
-				d.audit("watchdog", "Device addresses updated", "clients", "info", details)
-			}
-		}
-		if !ndmsChanged && !d.planPending {
-			if err := d.installFirewall(ctx); err != nil {
-				if ctx.Err() == nil {
-					d.log.Error("rule update", "err", err)
-				}
-				return
-			}
-		}
-		if !d.planPending {
-			d.clearBoundClientFenceLocked()
-			// A FakeIP install includes verification; other pending DNS
-			// recovery still belongs to the existing firewall checks.
-			if d.recoveringFakeIPDNS() {
-				d.resumeDNSAfterFirewallLocked()
+	}
+	if d.planPending {
+		d.checkFirewall(ctx, "watchdog")
+		return
+	}
+	if !ndmsChanged {
+		if err := d.installFirewall(ctx); err != nil {
+			if ctx.Err() == nil {
+				d.log.Error("rule update", "err", err)
 			}
 			return
 		}
 	}
-	d.checkFirewall(ctx, "watchdog")
+	d.clearBoundClientFenceLocked()
+	// A FakeIP install includes verification; other pending DNS
+	// recovery still belongs to the existing firewall checks.
+	if d.recoveringFakeIPDNS() {
+		d.resumeDNSAfterFirewallLocked()
+	}
 }
 
 // discardUnsafePlanLocked confirms removal of entry jumps after a failed

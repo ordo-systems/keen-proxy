@@ -620,9 +620,7 @@ type Client struct {
 
 // Defaults fills unset fields and normalizes country codes before validation.
 func (c *Config) Defaults() {
-	if c.SchemaVersion == 0 {
-		c.SchemaVersion = 1
-	}
+	setDefaultIfZero(&c.SchemaVersion, 1)
 	c.GeoIP.defaults()
 	for i := range c.Groups {
 		g := &c.Groups[i]
@@ -632,52 +630,32 @@ func (c *Config) Defaults() {
 			}
 		}
 	}
-	if c.API.Listen == "" {
-		c.API.Listen = "0.0.0.0:8086"
-	}
-	if c.API.TokenFile == "" {
-		c.API.TokenFile = "/opt/etc/keenproxy/token"
-	}
-	if c.LAN.Interface == "" {
-		c.LAN.Interface = "br0"
-	}
-	if c.DNS.Listen == "" {
-		c.DNS.Listen = "0.0.0.0:5354"
-	}
-	if c.DNS.Fallback == "" {
-		c.DNS.Fallback = "127.0.0.1:53"
-	}
-	if c.Failover.URL == "" {
-		// Plain HTTP avoids requiring root certificates that may be absent
-		// on the router.
-		c.Failover.URL = "http://cp.cloudflare.com/generate_204"
-	}
-	if c.Failover.Interval == 0 {
-		c.Failover.Interval = 15
-	}
-	if c.Failover.DownAfter == 0 {
-		c.Failover.DownAfter = 60
-	}
-	if c.Failover.UpAfter == 0 {
-		c.Failover.UpAfter = 120
-	}
-	if c.Intercept.Mode == "" {
-		c.Intercept.Mode = InterceptRedirect
-	}
-	if c.Intercept.TCPPort == 0 {
-		c.Intercept.TCPPort = 7901
-	}
-	if c.Intercept.UDPPort == 0 {
-		c.Intercept.UDPPort = 7902
-	}
-	if c.Intercept.FWMark == 0 {
-		c.Intercept.FWMark = 0x2000
-	}
-	if c.Intercept.RouteTable == 0 {
-		c.Intercept.RouteTable = 120
-	}
+	setDefaultIfZero(&c.API.Listen, "0.0.0.0:8086")
+	setDefaultIfZero(&c.API.TokenFile, "/opt/etc/keenproxy/token")
+	setDefaultIfZero(&c.LAN.Interface, "br0")
+	setDefaultIfZero(&c.DNS.Listen, "0.0.0.0:5354")
+	setDefaultIfZero(&c.DNS.Fallback, "127.0.0.1:53")
+	// Plain HTTP avoids requiring root certificates that may be absent
+	// on the router.
+	setDefaultIfZero(&c.Failover.URL, "http://cp.cloudflare.com/generate_204")
+	setDefaultIfZero(&c.Failover.Interval, 15)
+	setDefaultIfZero(&c.Failover.DownAfter, 60)
+	setDefaultIfZero(&c.Failover.UpAfter, 120)
+	setDefaultIfZero(&c.Intercept.Mode, InterceptRedirect)
+	setDefaultIfZero(&c.Intercept.TCPPort, 7901)
+	setDefaultIfZero(&c.Intercept.UDPPort, 7902)
+	setDefaultIfZero(&c.Intercept.FWMark, 0x2000)
+	setDefaultIfZero(&c.Intercept.RouteTable, 120)
 	c.defaultsSubscriptions()
 	c.normalizeConnections()
+}
+
+// setDefaultIfZero fills an omitted scalar without changing explicit values.
+func setDefaultIfZero[T comparable](field *T, fallback T) {
+	var zero T
+	if *field == zero {
+		*field = fallback
+	}
 }
 
 // normalizeConnections rewrites legacy TrustTunnel connections to canonical
@@ -693,40 +671,55 @@ func (c *Config) normalizeConnections() []string {
 	return errs
 }
 
+// normalizeConnection migrates legacy TrustTunnel payloads without discarding conflicting data.
 func normalizeConnection(cn *Connection) error {
-	where := fmt.Sprintf("connection %q", cn.ID)
-	legacy := cn.TrustTunnel
 	if cn.Type == ConnTrustTunnel {
-		if cn.WireGuard != nil || cn.AmneziaWG != "" || cn.Outbound != nil || cn.Endpoint != nil {
-			return fmt.Errorf("%s: legacy trusttunnel connection also has another protocol section; refusing to drop it", where)
-		}
-		if legacy == nil || strings.TrimSpace(legacy.Link) == "" {
-			return fmt.Errorf("%s: legacy trusttunnel connection requires trusttunnel.link", where)
-		}
-		link := strings.TrimSpace(legacy.Link)
-		if cn.Link != "" && strings.TrimSpace(cn.Link) != link {
-			return fmt.Errorf("%s: link conflicts with trusttunnel.link; refusing to drop either", where)
-		}
-		cn.Type = ConnLink
-		cn.Link = link
-		cn.TrustTunnel = nil
+		return migrateLegacyTrustTunnel(cn)
+	}
+	if cn.TrustTunnel == nil {
 		return nil
 	}
-	if legacy == nil {
-		return nil
+	return reconcileLegacyTrustTunnel(cn)
+}
+
+// migrateLegacyTrustTunnel changes the declared type only after checking all legacy conflicts.
+func migrateLegacyTrustTunnel(cn *Connection) error {
+	where := fmt.Sprintf("connection %q", cn.ID)
+	if cn.WireGuard != nil || cn.AmneziaWG != "" || cn.Outbound != nil || cn.Endpoint != nil {
+		return fmt.Errorf("%s: legacy trusttunnel connection also has another protocol section; refusing to drop it", where)
 	}
-	link := strings.TrimSpace(legacy.Link)
+	var link string
+	if cn.TrustTunnel != nil {
+		link = strings.TrimSpace(cn.TrustTunnel.Link)
+	}
+	if link == "" {
+		return fmt.Errorf("%s: legacy trusttunnel connection requires trusttunnel.link", where)
+	}
+	if cn.Link != "" && strings.TrimSpace(cn.Link) != link {
+		return fmt.Errorf("%s: link conflicts with trusttunnel.link; refusing to drop either", where)
+	}
+	cn.Type = ConnLink
+	cn.Link = link
+	cn.TrustTunnel = nil
+	return nil
+}
+
+// reconcileLegacyTrustTunnel drops a redundant legacy section without rewriting the current link.
+func reconcileLegacyTrustTunnel(cn *Connection) error {
+	where := fmt.Sprintf("connection %q", cn.ID)
+	link := strings.TrimSpace(cn.TrustTunnel.Link)
 	current := strings.TrimSpace(cn.Link)
 	switch {
 	case link != "" && current != "" && current != link:
 		return fmt.Errorf("%s: trusttunnel.link conflicts with link; refusing to drop either", where)
-	case link != "" && cn.Type != ConnLink:
-		return fmt.Errorf("%s: trusttunnel.link conflicts with type %q; refusing to drop it", where, cn.Type)
-	case link != "" && cn.Type == ConnLink && current == "":
-		return fmt.Errorf("%s: type link is missing link and also has trusttunnel.link; refusing to choose one", where)
-	case cn.Type == ConnLink && (link == "" || link == current):
+	case cn.Type == ConnLink:
+		if link != "" && current == "" {
+			return fmt.Errorf("%s: type link is missing link and also has trusttunnel.link; refusing to choose one", where)
+		}
 		cn.TrustTunnel = nil
 		return nil
+	case link != "":
+		return fmt.Errorf("%s: trusttunnel.link conflicts with type %q; refusing to drop it", where, cn.Type)
 	default:
 		return fmt.Errorf("%s: trusttunnel section conflicts with type %q; refusing to drop it", where, cn.Type)
 	}
@@ -1150,8 +1143,8 @@ func validateConnection(cn *Connection, detourTarget, routerCarrier bool, allowR
 	if set > 1 {
 		add("%s: multiple connection definitions; expected one", where)
 	}
-	var outbound map[string]any
-	var awgEndpoint map[string]any
+
+	var outbound, awgEndpoint map[string]any
 	switch cn.Type {
 	case ConnWireGuard:
 		if cn.WireGuard == nil {
@@ -1160,29 +1153,9 @@ func validateConnection(cn *Connection, detourTarget, routerCarrier bool, allowR
 		}
 		validateWireGuard(cn.ID, cn.WireGuard, add)
 	case ConnAmneziaWG:
-		if cn.AmneziaWG == "" {
-			add("%s: missing amneziawg profile", where)
-		} else if endpoint, err := awg.Parse(cn.AmneziaWG); err != nil {
-			add("%s: amneziawg: %v", where, err)
-		} else {
-			awgEndpoint = endpoint
-		}
+		awgEndpoint = validateConnectionAWG(where, cn.AmneziaWG, add)
 	case ConnLink:
-		if cn.Link == "" {
-			add("%s: missing link", where)
-		} else if parsed, err := links.Parse(cn.Link); err != nil {
-			malformedQuery := errors.Is(err, links.ErrMalformedQuery)
-			if (malformedQuery || errors.Is(err, links.ErrLegacyTLSDisabled)) && allowRejectedLink != nil && allowRejectedLink(cn) {
-				break // A saved link can still be corrected; compilation will not use it.
-			}
-			if malformedQuery {
-				add("%s: %s", where, MalformedLinkQueryReason)
-			} else {
-				add("%s: link: %v", where, err)
-			}
-		} else {
-			outbound = parsed
-		}
+		outbound = validateConnectionLink(where, cn, allowRejectedLink, add)
 	case ConnSingBox:
 		outbound = cn.Outbound
 		obj := outbound
@@ -1193,12 +1166,7 @@ func validateConnection(cn *Connection, detourTarget, routerCarrier bool, allowR
 			add("%s: outbound or endpoint is required", where)
 			return
 		}
-		if t, _ := obj["type"].(string); t == "" {
-			add("%s: sing-box object is missing type", where)
-		}
-		if _, ok := obj["tag"]; ok {
-			add("%s: tag must not be set; it is derived from id", where)
-		}
+		validateRawSingBoxObject(where, obj, add)
 	case ConnTrustTunnel:
 		// normalizeConnections already reported why this legacy type was not rewritten.
 	default:
@@ -1208,6 +1176,52 @@ func validateConnection(cn *Connection, detourTarget, routerCarrier bool, allowR
 		validateDetourSource(cn, outbound, awgEndpoint, routerCarrier, add)
 	} else if detourTarget {
 		validateDetourCarrier(cn, awgEndpoint, add)
+	}
+}
+
+// validateConnectionAWG returns a parsed endpoint only when the profile is usable for detour checks.
+func validateConnectionAWG(where, profile string, add func(string, ...any)) map[string]any {
+	if profile == "" {
+		add("%s: missing amneziawg profile", where)
+		return nil
+	}
+	endpoint, err := awg.Parse(profile)
+	if err != nil {
+		add("%s: amneziawg: %v", where, err)
+		return nil
+	}
+	return endpoint
+}
+
+// validateConnectionLink leaves saved, unparseable legacy links inactive and redacts malformed queries.
+func validateConnectionLink(where string, cn *Connection, allowRejectedLink func(*Connection) bool, add func(string, ...any)) map[string]any {
+	if cn.Link == "" {
+		add("%s: missing link", where)
+		return nil
+	}
+	outbound, err := links.Parse(cn.Link)
+	if err == nil {
+		return outbound
+	}
+	malformedQuery := errors.Is(err, links.ErrMalformedQuery)
+	if (malformedQuery || errors.Is(err, links.ErrLegacyTLSDisabled)) && allowRejectedLink != nil && allowRejectedLink(cn) {
+		return nil
+	}
+	if malformedQuery {
+		add("%s: %s", where, MalformedLinkQueryReason)
+	} else {
+		add("%s: link: %v", where, err)
+	}
+	return nil
+}
+
+// validateRawSingBoxObject checks the type and reserves the derived tag for compilation.
+func validateRawSingBoxObject(where string, obj map[string]any, add func(string, ...any)) {
+	if t, _ := obj["type"].(string); t == "" {
+		add("%s: sing-box object is missing type", where)
+	}
+	if _, ok := obj["tag"]; ok {
+		add("%s: tag must not be set; it is derived from id", where)
 	}
 }
 
@@ -1221,56 +1235,74 @@ const detourSourceKinds = "only standalone WireGuard, AmneziaWG, VLESS links or 
 // rejects it when a native carrier owns the dial.
 func validateDetourSource(cn *Connection, outbound map[string]any, awgEndpoint map[string]any, routerCarrier bool, add func(string, ...any)) {
 	where := fmt.Sprintf("connection %q", cn.ID)
-	sourceKinds, literal := detourSourceKinds, "an IP literal"
-	if routerCarrier {
-		sourceKinds = "use a standalone WireGuard or AmneziaWG connection, or a supported client link or outbound"
-		literal = "a non-virtual IP literal"
-	}
 	if cn.Subscription != "" {
-		add("%s: detour: %s", where, sourceKinds)
+		add("%s: detour: %s", where, detourSourceKindMessage(routerCarrier))
 		return
 	}
 	switch cn.Type {
 	case ConnWireGuard:
-		if cn.WireGuard != nil && !validDetourWGEndpoint(cn.WireGuard.Peer.Endpoint, routerCarrier) {
-			add("%s: detour: WireGuard peer Endpoint must be %s with a port from 1 to 65535", where, literal)
+		if wg := cn.WireGuard; wg != nil && !validDetourWGEndpoint(wg.Peer.Endpoint, routerCarrier) {
+			add("%s: detour: WireGuard peer Endpoint must be %s with a port from 1 to 65535", where, detourPeerLiteral(routerCarrier))
 		}
 	case ConnAmneziaWG:
-		peer := awgPeer(awgEndpoint)
-		if peer == nil {
-			return // the profile parser already reported the failure
-		}
-		if !detourIP(peer["address"], routerCarrier) {
-			add("%s: detour: AmneziaWG peer Endpoint must be %s", where, literal)
-		}
-		if port, _ := awgEndpoint["listen_port"].(uint64); !routerCarrier && port != 0 {
-			add("%s: detour: AmneziaWG ListenPort must be zero for a detoured tunnel", where)
-		}
-	case ConnLink, ConnSingBox:
-		if cn.Type == ConnLink && outbound == nil {
+		validateDetourSourceAWG(where, awgEndpoint, routerCarrier, add)
+	case ConnLink:
+		if outbound == nil {
 			// The parser rejected the link. Detour fields are checked again
 			// once it is corrected; compilation cannot activate it before then.
 			return
 		}
-		if routerCarrier {
-			switch outbound["type"] {
-			case "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks", "trusttunnel":
-				validateRouterCarrierOutbound(where, outbound, add)
-			default:
-				add("%s: detour: %s", where, sourceKinds)
-				return
-			}
-		} else {
-			if outbound["type"] != "vless" {
-				add("%s: detour: %s", where, sourceKinds)
-				return
-			}
-			validateDetourOutbound(where, outbound, add)
-		}
-		validateDetourTLS(where, outbound["tls"], add)
+		fallthrough
+	case ConnSingBox:
+		validateDetourSourceOutbound(where, outbound, routerCarrier, add)
 	default:
-		add("%s: detour: %s", where, sourceKinds)
+		add("%s: detour: %s", where, detourSourceKindMessage(routerCarrier))
 	}
+}
+
+func detourSourceKindMessage(routerCarrier bool) string {
+	if routerCarrier {
+		return "use a standalone WireGuard or AmneziaWG connection, or a supported client link or outbound"
+	}
+	return detourSourceKinds
+}
+
+func detourPeerLiteral(routerCarrier bool) string {
+	if routerCarrier {
+		return "a non-virtual IP literal"
+	}
+	return "an IP literal"
+}
+
+// validateDetourSourceAWG checks the dial address and ownership of the listen socket.
+func validateDetourSourceAWG(where string, endpoint map[string]any, routerCarrier bool, add func(string, ...any)) {
+	peer := awgPeer(endpoint)
+	if peer == nil {
+		return // the profile parser already reported the failure
+	}
+	if !detourIP(peer["address"], routerCarrier) {
+		add("%s: detour: AmneziaWG peer Endpoint must be %s", where, detourPeerLiteral(routerCarrier))
+	}
+	if port, _ := endpoint["listen_port"].(uint64); !routerCarrier && port != 0 {
+		add("%s: detour: AmneziaWG ListenPort must be zero for a detoured tunnel", where)
+	}
+}
+
+// validateDetourSourceOutbound applies the carrier's protocol and dial rules before shared TLS checks.
+func validateDetourSourceOutbound(where string, outbound map[string]any, routerCarrier bool, add func(string, ...any)) {
+	allowed := []string{"vless"}
+	validateDial := validateDetourOutbound
+	if routerCarrier {
+		allowed = []string{"vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks", "trusttunnel"}
+		validateDial = validateRouterCarrierOutbound
+	}
+	kind, _ := outbound["type"].(string)
+	if !slices.Contains(allowed, kind) {
+		add("%s: detour: %s", where, detourSourceKindMessage(routerCarrier))
+		return
+	}
+	validateDial(where, outbound, add)
+	validateDetourTLS(where, outbound["tls"], add)
 }
 
 // validateDetourCarrier requires literal peers on native carriers; a router
@@ -1506,9 +1538,28 @@ func (c *Config) ValidateDraft() error {
 // link and identity are unchanged and the draft keeps it inactive. The
 // current snapshot is read lazily because ordinary drafts do not need it.
 func (c *Config) ValidateDraftAgainst(current func() *Config) error {
+	if err := c.validate(c.draftRejectedLinkPolicy(current)); err != nil {
+		return err
+	}
+	var errs []string
+	add := func(format string, args ...any) { errs = append(errs, fmt.Sprintf(format, args...)) }
+	for i, raw := range c.DNS.Upstreams {
+		if u, err := ParseUpstream(raw); err == nil && u.Port == 0 {
+			add("dns.upstreams[%d]: port must be a number from 1 to 65535", i)
+		}
+	}
+	c.validateDraftWireGuard(add)
+	if len(errs) > 0 {
+		return fmt.Errorf("invalid configuration:\n  %s", strings.Join(errs, "\n  "))
+	}
+	return nil
+}
+
+// draftRejectedLinkPolicy reads at most one saved snapshot for this validation.
+func (c *Config) draftRejectedLinkPolicy(current func() *Config) func(*Connection) bool {
 	var saved *Config
-	allowRejectedLink := func(cn *Connection) bool {
-		if !cn.Disabled && !c.FeedDisabled(cn.Subscription) {
+	return func(cn *Connection) bool {
+		if !c.draftConnectionInactive(cn) {
 			return false
 		}
 		if current != nil {
@@ -1518,28 +1569,24 @@ func (c *Config) ValidateDraftAgainst(current func() *Config) error {
 			return prior.ID == cn.ID && prior.Type == cn.Type && prior.Subscription == cn.Subscription && prior.Link == cn.Link
 		})
 	}
-	if err := c.validate(allowRejectedLink); err != nil {
-		return err
-	}
-	var errs []string
-	for i, raw := range c.DNS.Upstreams {
-		if u, err := ParseUpstream(raw); err == nil && u.Port == 0 {
-			errs = append(errs, fmt.Sprintf("dns.upstreams[%d]: port must be a number from 1 to 65535", i))
-		}
-	}
+}
+
+// draftConnectionInactive gates draft-only rules on both connection and feed state.
+func (c *Config) draftConnectionInactive(cn *Connection) bool {
+	return cn.Disabled || c.FeedDisabled(cn.Subscription)
+}
+
+// validateDraftWireGuard checks engine usability only for active peers.
+func (c *Config) validateDraftWireGuard(add func(string, ...any)) {
 	for i := range c.Connections {
 		cn := &c.Connections[i]
-		if cn.Type != ConnWireGuard || cn.WireGuard == nil || cn.Disabled || c.FeedDisabled(cn.Subscription) {
+		if cn.Type != ConnWireGuard || cn.WireGuard == nil || c.draftConnectionInactive(cn) {
 			continue
 		}
 		for _, problem := range WireGuardProblems(cn.WireGuard) {
-			errs = append(errs, fmt.Sprintf("connection %q: %s", cn.ID, problem))
+			add("connection %q: %s", cn.ID, problem)
 		}
 	}
-	if len(errs) > 0 {
-		return fmt.Errorf("invalid configuration:\n  %s", strings.Join(errs, "\n  "))
-	}
-	return nil
 }
 
 // Load reads, defaults, and validates a YAML configuration file.

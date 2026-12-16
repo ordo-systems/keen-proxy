@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -411,8 +412,14 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			}
 			next := d.Config()
 			next.Firewall.Backend = model.FirewallBackendNFTables
-			runner.dnsPort = freeTCPPort(t)
+			// Reserve both transports on loopback. Apply still binds the
+			// wildcard, so non-loopback binds and the handoff can still collide.
+			udp, tcp := listenDNSPair(t)
+			runner.dnsPort = netip.MustParseAddrPort(tcp.Addr().String()).Port()
 			next.DNS.Listen = "0.0.0.0:" + strconv.Itoa(int(runner.dnsPort))
+			if err := errors.Join(udp.Close(), tcp.Close()); err != nil {
+				t.Fatalf("release DNS port reservation: %v", err)
+			}
 			err = d.Apply(ctx, next)
 			if stage == "foreign_scope" {
 				if err == nil || !strings.Contains(err.Error(), "keenproxy_scope") ||

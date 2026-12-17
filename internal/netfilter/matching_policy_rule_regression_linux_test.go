@@ -106,6 +106,7 @@ func TestMatchingPolicyRuleRegressionDumpOrder(t *testing.T) {
 		{name: "retirement leaves one compatible duplicate", rules: [][]byte{exact, exact}, retired: true, matches: true},
 		{name: "compatible rule does not hide a later entry at the same priority", rules: [][]byte{exact, terminal}, err: "conflicting policy rule"},
 		{name: "first shadow wins in dump order", rules: [][]byte{next, earlier, exact}, err: "terminal policy rule at priority 10099"},
+		{name: "first shadow wins in reversed dump order", rules: [][]byte{earlier, next, exact}, err: "terminal policy rule at priority 10098"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			view := routeInspection{ops: &routingFixture{rules: tc.rules}}

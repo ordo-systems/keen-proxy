@@ -86,10 +86,15 @@ func (d *Daemon) Apply(ctx context.Context, cfg *model.Config) error {
 		candidate.OpenWrtScope = &scope
 	}
 	err := d.applyConfigLocked(ctx, &candidate, true)
-	if err == nil || errors.Is(err, ErrConfigNotSaved) {
+	if configApplied(err) {
 		cfg.LAN.StrictIngress, cfg.Revision = candidate.LAN.StrictIngress, candidate.Revision
 	}
 	return err
+}
+
+// configApplied reports whether Apply committed the configuration, even if saving failed.
+func configApplied(err error) bool {
+	return err == nil || errors.Is(err, ErrConfigNotSaved)
 }
 
 // preflightApplyDraftLocked authorizes the edit before normalizing subscriptions

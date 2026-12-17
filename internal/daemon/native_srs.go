@@ -244,7 +244,7 @@ func (d *Daemon) activateNativeSRSLocked(ctx context.Context, state *NativeSRSSt
 		return nil
 	}
 	state.PendingDigest, state.pendingGeoSiteVersion = "", 0
-	if err != nil && !errors.Is(err, ErrConfigNotSaved) {
+	if !configApplied(err) {
 		state.Error = "native SRS activation failed; previous version retained"
 		state.failures++
 		return NativeSRSDiagnostic(state.Error)

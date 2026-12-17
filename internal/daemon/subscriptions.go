@@ -326,33 +326,33 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) 
 		return nil
 	}
 	err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, force)
-	if err != nil && !errors.Is(err, ErrConfigNotSaved) {
-		if errors.Is(err, engine.ErrRestartDeferred) {
-			// The old core kept running; retry the same revision next tick.
-			st.pending = p
-			return nil
-		}
-		st.err = err.Error()
-		if errors.Is(err, errInvalidRevision) {
-			// Keep the last good config and leave the next fetch eligible;
-			// retrying a deterministically invalid revision would jam the
-			// scheduler even after the provider publishes a valid list.
-			st.failures++
-			st.nextRetry = time.Now().Add(fetchBackoff(st.failures))
-			d.audit("subscription", "Subscription update rejected", id, "error", err.Error())
-			return err
-		}
-		// A transient environment failure backs off activation but keeps
-		// downloads eligible, and never carries permission to interrupt live
-		// traffic into later automatic retries.
-		st.applyFailures++
-		st.nextApplyRetry = time.Now().Add(applyBackoff(st.applyFailures))
-		st.pending = p
+	if configApplied(err) {
+		// Once the list is live, even if unsaved, only the YAML write can retry.
+		st.applyFailures = 0
+		st.nextApplyRetry = time.Time{}
 		return err
 	}
-	// Once the list is live, even if unsaved, only the YAML write can retry.
-	st.applyFailures = 0
-	st.nextApplyRetry = time.Time{}
+	if errors.Is(err, engine.ErrRestartDeferred) {
+		// The old core kept running; retry the same revision next tick.
+		st.pending = p
+		return nil
+	}
+	st.err = err.Error()
+	if errors.Is(err, errInvalidRevision) {
+		// Keep the last good config and leave the next fetch eligible;
+		// retrying a deterministically invalid revision would jam the
+		// scheduler even after the provider publishes a valid list.
+		st.failures++
+		st.nextRetry = time.Now().Add(fetchBackoff(st.failures))
+		d.audit("subscription", "Subscription update rejected", id, "error", err.Error())
+		return err
+	}
+	// A transient environment failure backs off activation but keeps
+	// downloads eligible, and never carries permission to interrupt live
+	// traffic into later automatic retries.
+	st.applyFailures++
+	st.nextApplyRetry = time.Now().Add(applyBackoff(st.applyFailures))
+	st.pending = p
 	return err
 }
 
@@ -421,7 +421,7 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 	}
 	actx = WithActor(actx, Actor{Who: "subscription", From: id})
 	err = d.applyConfigLocked(actx, cfg, true)
-	if err != nil && !errors.Is(err, ErrConfigNotSaved) {
+	if !configApplied(err) {
 		return err
 	}
 	st := d.subStateLocked(id)

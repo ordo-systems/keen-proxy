@@ -435,9 +435,10 @@ func applySubscriptionOutbounds(t *testing.T, d *Daemon) bool {
 }
 
 func TestManualBackupApply(t *testing.T) {
-	for _, scenario := range []string{"new probe target", "rollback"} {
+	for _, scenario := range []string{"new probe target", "rollback", "rollback with disabled primary"} {
 		t.Run(scenario, func(t *testing.T) {
-			rollback := scenario == "rollback"
+			disablePrimary := scenario == "rollback with disabled primary"
+			rollback := scenario == "rollback" || disablePrimary
 			runner := &failedRestoreSequence{}
 			d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), runner)
 			t.Cleanup(d.shutdown)
@@ -471,16 +472,39 @@ func TestManualBackupApply(t *testing.T) {
 				check(m[1])
 				d.health[m[0]].record(true, time.Millisecond, "", now)
 				draft.Subscriptions[0].Selected = m[2]
+				if disablePrimary {
+					for i := range draft.Connections {
+						if draft.Connections[i].ID == m[0] {
+							draft.Connections[i].Disabled = true
+						}
+					}
+				}
 				fail := errors.New("fixture restore failure")
 				runner.errs = []error{fail}
+				core := d.eng.Generation()
 				if err := d.Apply(t.Context(), draft); !errors.Is(err, fail) {
 					t.Fatalf("want firewall failure, got %v", err)
 				}
+				restoredCore := d.eng.Generation()
+				if changed := restoredCore != core; changed != disablePrimary {
+					t.Fatalf("core generation changed across rollback: %t, want %t", changed, disablePrimary)
+				}
 				check(m[1])
+				if got := d.Status(t.Context()).Health[m[0]]; !got.OK || got.Unknown || !got.Checked.Equal(now) {
+					t.Fatalf("rollback did not restore the former primary's successful probe at %v: %+v", now, got)
+				}
 				if err := d.Apply(t.Context(), draft); err != nil {
 					t.Fatal(err)
 				}
+				if changed := d.eng.Generation() != restoredCore; changed != disablePrimary {
+					t.Fatalf("core generation changed on retry: %t, want %t", changed, disablePrimary)
+				}
 				check(m[2])
+				if disablePrimary {
+					if _, ok := d.health[m[0]]; ok {
+						t.Fatal("successful retry retained cached health for the disabled former primary")
+					}
+				}
 				return
 			}
 			check(m[0])

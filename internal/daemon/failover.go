@@ -74,25 +74,35 @@ func pick(chain []string, cur string, hs map[string]*health, now time.Time, down
 	if len(chain) == 0 {
 		return model.TargetBlock
 	}
-	ci := -1
-	for i, m := range chain {
+	ci := 0
+	for i, m := range slices.Backward(chain) {
 		if m == cur {
 			ci = i
+			break
 		}
 	}
-	if ci < 0 {
-		ci, cur = 0, chain[0]
+	cur = chain[ci]
+	if cur != model.TargetDirect && hs[cur].down(now, downAfter) {
+		return pickResponsiveFallback(chain, cur, hs)
 	}
-	if cur == model.TargetDirect || !hs[cur].down(now, downAfter) {
-		for _, m := range chain[:ci] {
-			if h := hs[m]; m == model.TargetDirect || (h.healthy() && now.Sub(h.since) >= upAfter) {
-				return m
-			}
+	return pickRecoveredFallback(chain[:ci], cur, hs, now, upAfter)
+}
+
+// pickRecoveredFallback considers only members above the usable active member.
+func pickRecoveredFallback(higher []string, cur string, hs map[string]*health, now time.Time, upAfter time.Duration) string {
+	for _, m := range higher {
+		if h := hs[m]; m == model.TargetDirect || (h.healthy() && now.Sub(h.since) >= upAfter) {
+			return m
 		}
-		return cur
 	}
+	return cur
+}
+
+// pickResponsiveFallback searches the whole chain once active is confirmed
+// down. The failed active member cannot qualify as responsive.
+func pickResponsiveFallback(chain []string, cur string, hs map[string]*health) string {
 	for _, m := range chain {
-		if h := hs[m]; m != cur && (m == model.TargetDirect || h.healthy()) {
+		if m == model.TargetDirect || hs[m].healthy() {
 			return m
 		}
 	}
@@ -152,6 +162,12 @@ func (d *Daemon) commitProbeResultsLocked(results map[string]probeResult, now ti
 		return
 	}
 	d.switchLocked(now)
+	d.observeCommittedProbeFailureLocked(results, now)
+}
+
+// observeCommittedProbeFailureLocked seeds recovery for the DNS exit selected
+// by this cycle, not the exit that was active when the probes began.
+func (d *Daemon) observeCommittedProbeFailureLocked(results map[string]probeResult, now time.Time) {
 	_, chain := d.dnsRecoveryChainLocked()
 	if len(chain) >= 2 {
 		if r, ok := results[chain[0]]; ok && !r.unknown && r.err != nil {
@@ -182,37 +198,49 @@ func dnsRecoveryVPN(cfg *model.Config, id string) bool {
 // dnsRecoveryChainLocked puts the active DNS exit first, followed by eligible
 // recovery targets. Never expand a manual order to the whole provider feed.
 func (d *Daemon) dnsRecoveryChainLocked() (compile.FailoverChain, []string) {
-	if d.cfg != nil && d.cfg.DNS.Route == "connection" && d.rollbackPending == nil && !d.dependenciesPending {
-		for _, fc := range d.chains {
-			if fc.ID != d.cfg.DNS.Connection || len(fc.Chain) < 2 {
-				continue
-			}
-			active := d.active[fc.ID]
-			if active == "" {
-				active = fc.Chain[0]
-			}
-			if i := index(fc.Chain, active); i >= 0 && dnsRecoveryVPN(d.cfg, active) {
-				return fc, fc.Chain[i:]
-			}
+	if d.cfg == nil || d.cfg.DNS.Route != "connection" || d.rollbackPending != nil || d.dependenciesPending {
+		return compile.FailoverChain{}, nil
+	}
+	return d.dnsRecoveryForConnectionLocked(d.cfg.DNS.Connection)
+}
+
+// dnsRecoveryForConnectionLocked tries the regular chain first. A regular
+// backup can recover only via members below it in the configured order.
+func (d *Daemon) dnsRecoveryForConnectionLocked(target string) (compile.FailoverChain, []string) {
+	for _, fc := range d.chains {
+		if fc.ID != target || len(fc.Chain) < 2 {
+			continue
 		}
-		for _, sc := range d.subChains {
-			if sc.ID != d.cfg.DNS.Connection || len(sc.ManualOrder) < 2 {
-				continue
-			}
-			active := d.active[sc.ID]
-			i := index(sc.ManualOrder, active)
-			if i < 0 || !dnsRecoveryVPN(d.cfg, active) {
-				break
-			}
-			order := sc.ManualOrder
-			if i > 0 {
-				// A failed backup may recover via a higher priority member.
-				order = slices.Clone(order)
-				copy(order[1:i+1], order[:i])
-				order[0] = active
-			}
-			return compile.FailoverChain{ID: sc.ID, Tag: sc.Tag, Chain: order}, order
+		active := d.active[fc.ID]
+		if active == "" {
+			active = fc.Chain[0]
 		}
+		if i := index(fc.Chain, active); i >= 0 && dnsRecoveryVPN(d.cfg, active) {
+			return fc, fc.Chain[i:]
+		}
+	}
+	return d.manualDNSRecoveryChainLocked(target)
+}
+
+// manualDNSRecoveryChainLocked allows a failed backup to recover via a higher
+// priority member without changing the configured manual order.
+func (d *Daemon) manualDNSRecoveryChainLocked(target string) (compile.FailoverChain, []string) {
+	for _, sc := range d.subChains {
+		if sc.ID != target || len(sc.ManualOrder) < 2 {
+			continue
+		}
+		active := d.active[sc.ID]
+		i := index(sc.ManualOrder, active)
+		if i < 0 || !dnsRecoveryVPN(d.cfg, active) {
+			break
+		}
+		order := sc.ManualOrder
+		if i > 0 {
+			order = slices.Clone(order)
+			copy(order[1:i+1], order[:i])
+			order[0] = active
+		}
+		return compile.FailoverChain{ID: sc.ID, Tag: sc.Tag, Chain: order}, order
 	}
 	return compile.FailoverChain{}, nil
 }
@@ -386,16 +414,7 @@ func (d *Daemon) recoveryProbeTarget(target probeTarget, ids []string) (probeTar
 		d.probeAddr.name != dns.CanonicalName(target.host) || !d.probeAddr.ip.IsValid() {
 		return target, nil
 	}
-	_, chain := d.dnsRecoveryChainLocked()
-	if len(chain) < 2 || !slices.Contains(ids, chain[0]) {
-		return target, nil
-	}
-	members := []string{chain[0]}
-	for _, id := range chain[1:] {
-		if dnsRecoveryVPN(d.cfg, id) && slices.Contains(ids, id) {
-			members = append(members, id)
-		}
-	}
+	members := d.recoveryProbeMembersLocked(ids)
 	if len(members) < 2 {
 		return target, nil
 	}
@@ -404,6 +423,21 @@ func (d *Daemon) recoveryProbeTarget(target probeTarget, ids []string) (probeTar
 	target.addr.ip = d.probeAddr.ip
 	target.recovery = true
 	return target, members
+}
+
+// recoveryProbeMembersLocked filters the configured order to VPNs probed this cycle.
+func (d *Daemon) recoveryProbeMembersLocked(ids []string) []string {
+	_, chain := d.dnsRecoveryChainLocked()
+	if len(chain) < 2 || !slices.Contains(ids, chain[0]) {
+		return nil
+	}
+	members := []string{chain[0]}
+	for _, id := range chain[1:] {
+		if dnsRecoveryVPN(d.cfg, id) && slices.Contains(ids, id) {
+			members = append(members, id)
+		}
+	}
+	return members
 }
 
 func sameDNSQuestion(a, b dns.Question) bool {
@@ -430,29 +464,35 @@ func (d *Daemon) resolveProbeHost(ctx context.Context, host string, targetGenera
 	}
 
 	ip, expires, err := protectedProbeAnswer(ctx, resolver, name)
+	addr := probeAddress{name: name, ip: ip, resolver: resolver, expires: expires}
+	return d.finishProbeHostLookup(host, targetGeneration, addr, err)
+}
+
+// finishProbeHostLookup checks that the lookup still owns the current DNS slot
+// before changing or reusing its retained answer.
+func (d *Daemon) finishProbeHostLookup(host string, targetGeneration uint64, addr probeAddress, err error) (probeAddress, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := time.Now()
 	if d.probeTargetGeneration != targetGeneration {
 		return probeAddress{}, &probeDNSError{host: host, cause: errors.New("probe target changed")}
 	}
-	if d.dns != resolver {
+	if d.dns != addr.resolver {
 		return probeAddress{}, &probeDNSError{host: host, cause: errors.New("protected DNS resolver changed during lookup")}
 	}
 	if err != nil {
-		if cached := d.probeAddr; cached.name == name && cached.resolver == resolver {
+		if cached := d.probeAddr; cached.name == addr.name && cached.resolver == addr.resolver {
 			if now.Before(cached.expires) {
 				return cached, nil
 			}
 		}
-		return probeAddress{resolver: resolver}, &probeDNSError{host: host, cause: err}
+		return probeAddress{resolver: addr.resolver}, &probeDNSError{host: host, cause: err}
 	}
 
 	// A new reply supersedes the last address even if only recovery can use it.
-	addr := probeAddress{name: name, ip: ip, resolver: resolver, expires: expires}
 	d.probeAddr = addr
-	if !expires.IsZero() && !now.Before(expires) {
-		return probeAddress{resolver: resolver}, &probeDNSError{host: host, cause: errors.New("protected DNS answer expired")}
+	if !addr.expires.IsZero() && !now.Before(addr.expires) {
+		return probeAddress{resolver: addr.resolver}, &probeDNSError{host: host, cause: errors.New("protected DNS answer expired")}
 	}
 	return addr, nil
 }
@@ -466,7 +506,7 @@ func protectedProbeAnswer(ctx context.Context, resolver *dnsfront.Server, name s
 	if err := context.Cause(ctx); err != nil {
 		return netip.Addr{}, time.Time{}, err
 	}
-	if r == nil || receivedAt.IsZero() || r.Rcode != dns.RcodeSuccess || r.Truncated || len(r.Question) != 1 || !sameDNSQuestion(r.Question[0], q.Question[0]) {
+	if !usableProtectedProbeReply(q, r, receivedAt) {
 		rcode := "no reply"
 		if r != nil {
 			rcode = dns.RcodeToString[r.Rcode]
@@ -482,6 +522,17 @@ func protectedProbeAnswer(ctx context.Context, resolver *dnsfront.Server, name s
 		expires = receivedAt.Add(time.Duration(ttl) * time.Second)
 	}
 	return ip, expires, nil
+}
+
+// usableProtectedProbeReply admits only a matching, complete upstream reply
+// with a receipt time that can anchor its lifetime.
+func usableProtectedProbeReply(q, r *dns.Msg, receivedAt time.Time) bool {
+	return r != nil &&
+		!receivedAt.IsZero() &&
+		r.Rcode == dns.RcodeSuccess &&
+		!r.Truncated &&
+		len(r.Question) == 1 &&
+		sameDNSQuestion(r.Question[0], q.Question[0])
 }
 
 // probeAnswerIP follows only the question's CNAME chain, taking the shortest
@@ -665,22 +716,28 @@ func (d *Daemon) switchLocked(now time.Time) {
 		}
 		d.active[fc.ID] = next
 		d.allDown[fc.ID] = false
-		if index(fc.Chain, next) > index(fc.Chain, cur) {
-			h := d.health[cur]
-			d.log.Warn("connection is unavailable, switching to fallback", "connection", fc.ID, "from", cur, "to", next, "err", h.err)
-			d.audit("watchdog", "Switch to fallback", fc.ID, "warn",
-				fmt.Sprintf("«%s» unavailable for %s (%s) — traffic via «%s»", d.connName(cur), roundDur(now.Sub(h.since)), h.err, d.connName(next)))
-		} else {
-			d.log.Info("connection is available again, switching back", "connection", fc.ID, "from", cur, "to", next)
-			action := "Return to primary"
-			if next != fc.ID {
-				action = "Return to higher priority"
-			}
-			d.audit("watchdog", action, fc.ID, "ok",
-				fmt.Sprintf("«%s» available again for %s — traffic via it instead of «%s»", d.connName(next), roundDur(now.Sub(d.health[next].since)), d.connName(cur)))
-		}
+		d.reportFailoverSwitchLocked(fc, cur, next, now)
 	}
 	d.switchSubscriptionsLocked(now)
+}
+
+// reportFailoverSwitchLocked reports a committed transition using the original
+// chain priority and the corresponding confirmed health duration.
+func (d *Daemon) reportFailoverSwitchLocked(fc compile.FailoverChain, cur, next string, now time.Time) {
+	if index(fc.Chain, next) > index(fc.Chain, cur) {
+		h := d.health[cur]
+		d.log.Warn("connection is unavailable, switching to fallback", "connection", fc.ID, "from", cur, "to", next, "err", h.err)
+		d.audit("watchdog", "Switch to fallback", fc.ID, "warn",
+			fmt.Sprintf("«%s» unavailable for %s (%s) — traffic via «%s»", d.connName(cur), roundDur(now.Sub(h.since)), h.err, d.connName(next)))
+		return
+	}
+	d.log.Info("connection is available again, switching back", "connection", fc.ID, "from", cur, "to", next)
+	action := "Return to primary"
+	if next != fc.ID {
+		action = "Return to higher priority"
+	}
+	d.audit("watchdog", action, fc.ID, "ok",
+		fmt.Sprintf("«%s» available again for %s — traffic via it instead of «%s»", d.connName(next), roundDur(now.Sub(d.health[next].since)), d.connName(cur)))
 }
 
 var errFailoverRollback = errors.New("cannot restore selector")
@@ -713,23 +770,26 @@ func (d *Daemon) reconcileFailoverLocked() {
 		return
 	}
 	for _, fc := range d.chains {
-		if d.failoverErrors[fc.ID] == nil {
-			continue
-		}
-		cur := d.active[fc.ID]
-		if cur == "" {
-			cur = fc.Chain[0]
-		}
-		restored := true
-		for _, variant := range fc.BoundDirect {
-			if !d.eng.Select(variant.Tag, failoverMember(variant, cur)) {
-				restored = false
-			}
-		}
-		if d.eng.Select(fc.Tag, cur) && restored {
+		if d.failoverErrors[fc.ID] != nil && d.restoreDegradedFailoverLocked(fc) {
 			delete(d.failoverErrors, fc.ID)
 		}
 	}
+}
+
+// restoreDegradedFailoverLocked retries all bound selectors followed by the
+// shared selector, without abandoning the remaining repairs on rejection.
+func (d *Daemon) restoreDegradedFailoverLocked(fc compile.FailoverChain) bool {
+	cur := d.active[fc.ID]
+	if cur == "" {
+		cur = fc.Chain[0]
+	}
+	restored := true
+	for _, variant := range fc.BoundDirect {
+		if !d.eng.Select(variant.Tag, failoverMember(variant, cur)) {
+			restored = false
+		}
+	}
+	return d.eng.Select(fc.Tag, cur) && restored
 }
 
 func failoverMember(variant compile.BoundDirectSelector, id string) string {
@@ -795,33 +855,16 @@ func (d *Daemon) reselectBeforeAdmission(sel func(group, tag string) bool) error
 
 // reselectWith reconciles unbound failover and subscriptions, then drops
 // obsolete state. Bound chains have either been seeded before admission or
-// still run in the unchanged core, so they need no new switch here.
+// still run in the unchanged core, so they need no new switch here. Requires d.mu.
 func (d *Daemon) reselectWith(sel func(group, tag string) bool) error {
 	keep := map[string]bool{}
 	for _, fc := range d.chains {
 		keep[fc.ID] = true
-		cur := d.active[fc.ID]
-		if index(fc.Chain, cur) < 0 {
-			cur = fc.Chain[0]
-			delete(d.allDown, fc.ID)
-		}
-		if len(fc.BoundDirect) == 0 && cur != fc.Chain[0] && !sel(fc.Tag, cur) {
-			cur = fc.Chain[0]
-		}
-		d.active[fc.ID] = cur
+		d.restoreFailoverSelectionLocked(sel, fc)
 	}
 	for _, sc := range d.subChains {
 		keep[sc.ID] = true
-		cur := d.active[sc.ID]
-		if sc.Mode == model.SubscriptionManual {
-			// Restore an allowed backup without evaluating probes from a
-			// potentially different target. The next probe cycle owns switching.
-			if index(sc.ManualOrder, cur) < 0 {
-				cur = sc.DefaultMember()
-			}
-		} else if index(sc.Members, cur) < 0 {
-			cur = sc.Members[0]
-		}
+		cur := subscriptionRestoreMember(sc, d.active[sc.ID])
 		// Select even when cur is the compiled default: after a runtime switch
 		// to another member the engine keeps that selection across an Apply
 		// with identical bytes, so skipping Select here would leave the live
@@ -837,6 +880,39 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) error {
 			delete(d.allDown, id)
 		}
 	}
+	d.pruneProbeHealthLocked()
+	return nil
+}
+
+// restoreFailoverSelectionLocked retains a valid logical member when possible
+// and falls back to the compiled default if the unbound selector rejects it.
+func (d *Daemon) restoreFailoverSelectionLocked(sel func(group, tag string) bool, fc compile.FailoverChain) {
+	cur := d.active[fc.ID]
+	if !slices.Contains(fc.Chain, cur) {
+		cur = fc.Chain[0]
+		delete(d.allDown, fc.ID)
+	}
+	if len(fc.BoundDirect) == 0 && cur != fc.Chain[0] && !sel(fc.Tag, cur) {
+		cur = fc.Chain[0]
+	}
+	d.active[fc.ID] = cur
+}
+
+// subscriptionRestoreMember keeps an allowed backup without evaluating probes
+// from a potentially different target. The next probe cycle owns switching.
+func subscriptionRestoreMember(sc compile.SubscriptionChain, cur string) string {
+	if sc.Mode == model.SubscriptionManual {
+		if !slices.Contains(sc.ManualOrder, cur) {
+			return sc.DefaultMember()
+		}
+	} else if !slices.Contains(sc.Members, cur) {
+		return sc.Members[0]
+	}
+	return cur
+}
+
+// pruneProbeHealthLocked discards history for removed and disabled exits.
+func (d *Daemon) pruneProbeHealthLocked() {
 	members := map[string]bool{}
 	for _, cn := range d.cfg.Connections {
 		if !cn.Disabled && !d.cfg.FeedDisabled(cn.Subscription) {
@@ -848,7 +924,6 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) error {
 			delete(d.health, id)
 		}
 	}
-	return nil
 }
 
 func index(chain []string, id string) int {

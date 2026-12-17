@@ -68,6 +68,30 @@ func TestYAMLPreviewAndExport(t *testing.T) {
 	}
 }
 
+func TestPortableYAMLPreviewWithVersionLast(t *testing.T) {
+	const backup = `
+groups:
+  - {name: Office, target: direct, entries: [office.test]}
+  - {name: Lab, target: direct, entries: [lab.test]}
+schema_version: 2
+`
+	s, d := newServer()
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, yamlImportRequest(strings.NewReader(backup), s.Token))
+	var draft model.Config
+	if err := json.Unmarshal(w.Body.Bytes(), &draft); w.Code != http.StatusOK || err != nil {
+		t.Fatalf("portable preview = %d %s (%v)", w.Code, w.Body, err)
+	}
+	want := []model.Group{
+		{Name: "Office", Target: "direct", Entries: []string{"office.test"}},
+		{Name: "Lab", Target: "direct", Entries: []string{"lab.test"}},
+	}
+	if draft.SchemaVersion != 1 || !reflect.DeepEqual(draft.Groups, want) || d.applyCalls != 0 {
+		t.Errorf("portable preview = version %d, groups %+v, Apply calls %d; want version 1, groups %+v, no Apply",
+			draft.SchemaVersion, draft.Groups, d.applyCalls, want)
+	}
+}
+
 func TestPortableYAMLRoundTrip(t *testing.T) {
 	const legacy = `schema_version: 1
 api: {tls_cert_file: /etc/panel/cert.pem, tls_key_file: /etc/panel/key.pem}

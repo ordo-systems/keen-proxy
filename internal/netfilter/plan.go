@@ -80,10 +80,11 @@ func (p Plan) SourceCount() int { return len(p.Sources) + len(p.SourcesIngress) 
 // enforce the multi-interface firewall rule budget after address resolution.
 func (p Plan) InterfaceRuleCount() int {
 	interfaces := len(p.Interfaces)
-	n := interfaces * (2 + 2*len(p.DNSBypassSources)) // two DNS redirects and two returns per bypass address and interface
+	ordinary := interfaces
+	var n int
 	if scope := p.OpenWrtScope; scope != nil {
 		if slices.Contains(p.Interfaces, scope.Ingress) {
-			n -= 2 + 2*len(p.DNSBypassSources) // no ordinary DNS redirect on this ingress
+			ordinary--
 		}
 		n += 6 + 4*len(p.DNSBypassSources) // two listener rejects and four original/current DNS guards
 		if !p.ScopeGuardOnly {
@@ -91,13 +92,10 @@ func (p Plan) InterfaceRuleCount() int {
 		}
 		n += 2*len(scope.Destinations) + len(scope.ExcludedSources)
 	}
+	n += ordinary * (2 + 2*len(p.DNSBypassSources)) // two DNS redirects and two returns per bypass address and ordinary ingress
 	if p.BlockEncryptedDNS {
 		n += 4 * interfaces // port 853 rejections before and after conntrack
 		if p.DNSPort == 853 {
-			ordinary := interfaces
-			if p.OpenWrtScope != nil && slices.Contains(p.Interfaces, p.OpenWrtScope.Ingress) {
-				ordinary--
-			}
 			n += 4 * ordinary // DNS guard exceptions and corresponding FORWARD rejects
 		}
 	}

@@ -35,7 +35,15 @@ type FilterSource struct {
 func (d DNS) validClientIPUpstream() bool {
 	raw := d.ClientIPUpstream
 	u, err := ParseUpstream(raw)
-	if err != nil || u.Kind != UpstreamHTTPS || u.Port == 0 || strings.ContainsAny(raw, "?#") {
+	if err != nil || u.Kind != UpstreamHTTPS || u.Port == 0 {
+		return false
+	}
+	return validClientIPDoHURL(raw, u.Host) && d.validClientIPDialHost(u.Host)
+}
+
+// validClientIPDoHURL restricts the URL to a plain path without credentials.
+func validClientIPDoHURL(raw, host string) bool {
+	if strings.ContainsAny(raw, "?#") {
 		return false
 	}
 	endpoint, err := url.Parse(raw)
@@ -43,10 +51,12 @@ func (d DNS) validClientIPUpstream() bool {
 		return false
 	}
 	// The DoH transport uses Path; an encoded path must not select a different handler.
-	if endpoint.EscapedPath() != endpoint.Path || strings.HasPrefix(endpoint.Host, "[") && !strings.Contains(u.Host, ":") {
-		return false
-	}
-	host := u.Host
+	return endpoint.EscapedPath() == endpoint.Path &&
+		(!strings.HasPrefix(endpoint.Host, "[") || strings.Contains(host, ":"))
+}
+
+// validClientIPDialHost checks the address after applying any host-specific pin.
+func (d DNS) validClientIPDialHost(host string) bool {
 	// A bootstrap pin changes the socket address, not the host in the HTTPS URL.
 	if strings.Contains(host, "%") {
 		return false
@@ -70,19 +80,28 @@ func (c *Config) validateDNSUDPFallback(add func(string, ...any)) {
 		add("dns.udp_fallback: requires route=connection and failure=direct")
 		return
 	}
-	endpoint, err := netip.ParseAddrPort(d.UDPFallback)
-	ip := endpoint.Addr()
-	if err != nil || endpoint.Port() == 0 || !ip.IsGlobalUnicast() || ip.Zone() != "" || ip.Is4In6() {
+	endpoint, ok := parseDNSUDPFallbackEndpoint(d.UDPFallback)
+	if !ok {
 		add("dns.udp_fallback: expected a literal unicast IP and port 1–65535 (bracket IPv6)")
 		return
 	}
-	targetsListener := func(raw string) bool {
-		listen, _ := netip.ParseAddrPort(raw)
-		return listen.Port() == endpoint.Port() && listen.Addr().Unmap().WithZone("") == ip
-	}
-	if targetsListener(d.Listen) || c.OpenWrtScope != nil && targetsListener(c.OpenWrtScope.DNSListen) {
+	if dnsUDPFallbackTargetsListener(d.Listen, endpoint) ||
+		c.OpenWrtScope != nil && dnsUDPFallbackTargetsListener(c.OpenWrtScope.DNSListen, endpoint) {
 		add("dns.udp_fallback: must not target a configured DNS listener")
 	}
+}
+
+// parseDNSUDPFallbackEndpoint requires a literal unicast destination without a zone or IPv4 mapping.
+func parseDNSUDPFallbackEndpoint(raw string) (netip.AddrPort, bool) {
+	endpoint, err := netip.ParseAddrPort(raw)
+	ip := endpoint.Addr()
+	return endpoint, err == nil && endpoint.Port() != 0 && ip.IsGlobalUnicast() && ip.Zone() == "" && !ip.Is4In6()
+}
+
+// dnsUDPFallbackTargetsListener compares literal socket addresses after normalizing the listener.
+func dnsUDPFallbackTargetsListener(raw string, endpoint netip.AddrPort) bool {
+	listen, _ := netip.ParseAddrPort(raw)
+	return listen.Port() == endpoint.Port() && listen.Addr().Unmap().WithZone("") == endpoint.Addr()
 }
 
 // validateFeatures checks schema, DNS route safety, filter sources, and preset metadata.

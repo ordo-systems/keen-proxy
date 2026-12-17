@@ -241,22 +241,7 @@ func New(opt Options) *Daemon {
 	if baseline == math.MaxInt64 && os.Getenv("GOMEMLIMIT") == "" {
 		memoryDefault = 768 * 1024 * 1024
 	}
-	if opt.DeviceNames == nil {
-		native := opt.NativeOpenWrt
-		opt.DeviceNames = devices.NewNameLookup(func() bool { return !native && ndmsPlatformReady() })
-	}
-	if opt.WatchInterval == 0 {
-		opt.WatchInterval = 30 * time.Second
-	}
-	if opt.Log == nil {
-		opt.Log = slog.Default()
-	}
-	if opt.RuleSetDir == "" {
-		opt.RuleSetDir = "/opt/var/lib/keenproxy/rule-sets"
-	}
-	if opt.Journals == nil {
-		opt.Journals = journal.NewSet("")
-	}
+	opt = defaultDaemonOptions(opt)
 	nativeSRSDir := model.NativeRuleSetDir(opt.ConfigPath)
 	if opt.ConfigPath == "" {
 		nativeSRSDir = filepath.Join(opt.RuleSetDir, "native")
@@ -302,6 +287,27 @@ func New(opt Options) *Daemon {
 	}
 	d.eng.FakeIPRuntime = engine.FakeIPRuntime{Path: fakeIPDatabasePath(opt), Resolve: d.resolveFakeIP}
 	return d
+}
+
+// defaultDaemonOptions fills only values the caller omitted.
+func defaultDaemonOptions(opt Options) Options {
+	if opt.DeviceNames == nil {
+		native := opt.NativeOpenWrt
+		opt.DeviceNames = devices.NewNameLookup(func() bool { return !native && ndmsPlatformReady() })
+	}
+	if opt.WatchInterval == 0 {
+		opt.WatchInterval = 30 * time.Second
+	}
+	if opt.Log == nil {
+		opt.Log = slog.Default()
+	}
+	if opt.RuleSetDir == "" {
+		opt.RuleSetDir = "/opt/var/lib/keenproxy/rule-sets"
+	}
+	if opt.Journals == nil {
+		opt.Journals = journal.NewSet("")
+	}
+	return opt
 }
 
 // Run serves until ctx is canceled and reports startup or interception cleanup

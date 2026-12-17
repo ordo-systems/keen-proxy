@@ -47,6 +47,12 @@ func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config, c
 		}
 		d.logIngress(topology.Ingress)
 	}
+	return validateApplyTopology(cfg, topology)
+}
+
+// validateApplyTopology checks the selected snapshot, including confirmed and
+// startup snapshots. Scope unavailability takes precedence over FakeIP binding.
+func validateApplyTopology(cfg *model.Config, topology netfilter.Topology) (netfilter.Topology, error) {
 	if topology.ScopeUnavailable != "" {
 		return netfilter.Topology{}, fmt.Errorf("%w: %s", compile.ErrOpenWrtScopeTopology, topology.ScopeUnavailable)
 	}
@@ -58,15 +64,22 @@ func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config, c
 
 // readApplyTopology gathers eligibility without changing the installed plan.
 func (d *Daemon) readApplyTopology(ctx context.Context, cfg *model.Config) (netfilter.Topology, error) {
-	topology, err := d.readTopology(cfg)
-	if err == nil {
-		err = ctx.Err()
-	}
+	topology, err := d.readTopologySnapshot(ctx, cfg)
 	if err != nil {
 		return netfilter.Topology{}, fmt.Errorf("%w: %w", errProtectionPreflight, err)
 	}
 	d.normalizeTopology(&topology, cfg.LAN)
 	return topology, nil
+}
+
+// readTopologySnapshot prefers discovery errors over cancellation during a
+// read. Otherwise a canceled caller must not accept even a successful read.
+func (d *Daemon) readTopologySnapshot(ctx context.Context, cfg *model.Config) (netfilter.Topology, error) {
+	topology, err := d.readTopology(cfg)
+	if err == nil {
+		err = ctx.Err()
+	}
+	return topology, err
 }
 
 // normalizeTopology keeps compile-only stubs on the configured interface list
@@ -106,25 +119,13 @@ func (d *Daemon) scopeDeviceChanged(topology netfilter.Topology) bool {
 // change recompiles rules even when no source policy or protected prefix moved,
 // because DNS interception is enabled independently of source count.
 func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology, bool) {
-	if ctx.Err() != nil {
-		return netfilter.Topology{}, false
-	}
-	if d.planDetachPending {
-		if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
-			d.log.Warn("retry stale interception detach", "err", err)
-			return netfilter.Topology{}, false
-		}
-	}
-	if !d.ensureDetachedScopeGuard(ctx) {
+	if ctx.Err() != nil || !d.prepareTopologyRefreshLocked(ctx) {
 		return netfilter.Topology{}, false
 	}
 	if d.rollbackPending != nil || d.cfg == nil || (!d.planOn && !d.planPending && !d.dependenciesPending) {
 		return netfilter.Topology{}, false
 	}
-	topology, err := d.readTopology(d.cfg)
-	if err == nil {
-		err = ctx.Err()
-	}
+	topology, err := d.readTopologySnapshot(ctx, d.cfg)
 	if err != nil {
 		d.log.Warn("refresh LAN topology", "err", err)
 		d.discardUnsafePlanLocked(ctx)
@@ -133,6 +134,18 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (netfilter.Topology,
 	return d.reconcileTopologyLocked(ctx, topology, probeScopedTCP, func() error {
 		return d.startScopedDNS(d.dnsListenerConfig())
 	})
+}
+
+// prepareTopologyRefreshLocked repairs stale detaches and their scope guard
+// even when rollback or an inactive plan prevents a fresh topology read.
+func (d *Daemon) prepareTopologyRefreshLocked(ctx context.Context) bool {
+	if d.planDetachPending {
+		if err := d.detachFirewallLocked(ctx, firewallDetachTimeout); err != nil {
+			d.log.Warn("retry stale interception detach", "err", err)
+			return false
+		}
+	}
+	return d.ensureDetachedScopeGuard(ctx)
 }
 
 // reconcileTopologyLocked prepares listeners and installs dependencies using
@@ -170,16 +183,7 @@ func (d *Daemon) prepareTopologyFakeIPLocked(ctx context.Context, topology netfi
 	}
 	inactive := len(topology.Ingress.Interfaces) == 0
 	ifIndex := topology.PrimaryIfIndex
-	rebind := !inactive && (d.dns == nil || d.dnsBoundIfIndex != ifIndex)
-	if rebind || (inactive && d.dns != nil) {
-		if rebind && ifIndex == 0 && !d.recoveringFakeIPDNS() {
-			d.log.Warn("primary LAN interface missing; FakeIP DNS fenced", "interface", d.cfg.LAN.Interface)
-		}
-		d.fenceFakeIPRecoveryLocked()
-		d.closeDNSLocked()
-		d.dependenciesPending = true
-		d.planPending = true
-	}
+	rebind := d.fenceStaleFakeIPDNSLocked(inactive, ifIndex)
 	// Firmware can remove the fence again, including after both sockets are
 	// rebound but before the full interception plan passes verification.
 	if d.recoveringFakeIPDNS() && !d.keepFakeIPPoolGuard(ctx) {
@@ -199,6 +203,25 @@ func (d *Daemon) prepareTopologyFakeIPLocked(ctx context.Context, topology netfi
 		return false, false
 	}
 	return true, true
+}
+
+// fenceStaleFakeIPDNSLocked retires obsolete listeners and reports whether
+// eligible ingress needs a replacement before the plan can be rebuilt.
+func (d *Daemon) fenceStaleFakeIPDNSLocked(inactive bool, ifIndex int) bool {
+	if inactive {
+		if d.dns == nil {
+			return false
+		}
+	} else if d.dns != nil && d.dnsBoundIfIndex == ifIndex {
+		return false
+	} else if ifIndex == 0 && !d.recoveringFakeIPDNS() {
+		d.log.Warn("primary LAN interface missing; FakeIP DNS fenced", "interface", d.cfg.LAN.Interface)
+	}
+	d.fenceFakeIPRecoveryLocked()
+	d.closeDNSLocked()
+	d.dependenciesPending = true
+	d.planPending = true
+	return !inactive
 }
 
 // topologyPlanChanged includes scoped DNS reopening: listeners can change
@@ -468,25 +491,13 @@ func probeScopedTCP(ctx context.Context, scope *netfilter.OpenWrtScopePlan, ifIn
 }
 
 func (d *Daemon) applyTopologyCoreLocked(ctx context.Context, topology netfilter.Topology, routing ndmsRouting, scope scopeRefresh, out compile.Output) (compile.Output, error) {
-	coreCtx := ctx
-	if scope.tcpRebind {
-		// Keep ordinary entry jumps installed across the brief shared-core
-		// restart rather than allowing a direct path.
-		d.dnsAdmission.Suspend()
-		d.dnsResumeAfterFirewall = true
-		if d.scopeBoundIfIndex != 0 {
-			coreCtx = engine.WithForcedRestart(ctx)
-		}
-	}
+	coreCtx := d.prepareTopologyCoreRestartLocked(ctx, scope.tcpRebind)
 	restarted, err := d.applyCoreLocked(coreCtx, out.SingBox)
 	if err != nil && out.Plan.OpenWrtScope != nil && scope.guard != compile.ScopeGuardDropTCP && ctx.Err() == nil {
 		d.log.Warn("scoped core unavailable, restoring ordinary interception", "err", err)
-		if !d.plan.ScopeGuardOnly && !scope.dnsReopened && scope.guard == compile.ScopeGuardNone {
-			if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.installedScope); err != nil {
-				return out, err
-			}
+		if err := d.fenceTopologyCoreFallbackLocked(ctx, scope); err != nil {
+			return out, err
 		}
-		d.closeScopedDNSLocked()
 		out, err = d.compileRuntimeConfigLocked(d.cfg, topology, routing, compile.ScopeGuardDropTCP)
 		if err == nil {
 			// The guarded variant changes no ordinary rule-set files.
@@ -501,6 +512,30 @@ func (d *Daemon) applyTopologyCoreLocked(ctx context.Context, topology netfilter
 		d.log.Warn("sing-box configuration changed after topology update, core restarted")
 	}
 	return out, err
+}
+
+// prepareTopologyCoreRestartLocked leaves ordinary entry jumps installed and
+// suspends DNS until the firewall confirms the replacement.
+func (d *Daemon) prepareTopologyCoreRestartLocked(ctx context.Context, tcpRebind bool) context.Context {
+	if !tcpRebind {
+		return ctx
+	}
+	d.dnsAdmission.Suspend()
+	d.dnsResumeAfterFirewall = true
+	if d.scopeBoundIfIndex != 0 {
+		return engine.WithForcedRestart(ctx)
+	}
+	return ctx
+}
+
+// fenceTopologyCoreFallbackLocked retires scoped DNS only after the accepted
+// scope has been fenced. An existing guard needs no second transaction.
+func (d *Daemon) fenceTopologyCoreFallbackLocked(ctx context.Context, scope scopeRefresh) error {
+	if !d.plan.ScopeGuardOnly && !scope.dnsReopened && scope.guard == compile.ScopeGuardNone {
+		return d.fenceScopedDNSLocked(ctx)
+	}
+	d.closeScopedDNSLocked()
+	return nil
 }
 
 func lanIngressChanged(prev, next model.LAN) bool {

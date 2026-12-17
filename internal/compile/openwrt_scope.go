@@ -55,36 +55,14 @@ func compileOpenWrtScope(in Input) (*compiledOpenWrtScope, error) {
 	if g == nil {
 		return nil, errors.New("openwrt_scope: missing scoped group")
 	}
-	unavailable := in.IngressInterfaces != nil && !slices.Contains(in.IngressInterfaces, s.Ingress)
-	if unavailable && in.AcceptedScope == nil {
-		return nil, fmt.Errorf("%w: ingress %q is not an eligible IPv4 client interface", ErrOpenWrtScopeTopology, s.Ingress)
+	guard, err := initialOpenWrtScopeGuard(in, s.Ingress)
+	if err != nil {
+		return nil, err
 	}
-	guard := in.ScopeGuard
-	if unavailable && guard == ScopeGuardNone {
-		guard = ScopeGuardKeepTCP
-	}
-	if guard != ScopeGuardNone && in.AcceptedScope == nil {
-		return nil, fmt.Errorf("%w: cannot guard an unaccepted scope", ErrOpenWrtScopeTopology)
-	}
-
-	var domains []string
-	var destinations netipx.IPSetBuilder
-	for raw := range g.ActiveEntries() {
-		e, err := model.ParseEntry(raw)
-		if err != nil {
-			return nil, fmt.Errorf("openwrt_scope.group: %w", err)
-		}
-		if e.Kind == model.EntryDomain {
-			domains = append(domains, e.Domain)
-			continue
-		}
-		destinations.AddPrefix(e.Prefix)
-	}
-	set, err := destinations.IPSet()
+	domains, prefixes, err := openWrtScopeSelectors(g)
 	if err != nil {
 		return nil, fmt.Errorf("openwrt_scope.group: %w", err)
 	}
-	prefixes := set.Prefixes()
 	if dst, local := OpenWrtScopeOverlap(prefixes, in.ProtectedPrefixes); local.IsValid() {
 		if in.AcceptedScope == nil {
 			return nil, fmt.Errorf("%w: destination %s overlaps protected prefix %s", ErrOpenWrtScopeTopology, dst, local)
@@ -100,6 +78,45 @@ func compileOpenWrtScope(in Input) (*compiledOpenWrtScope, error) {
 		domains: domains, target: g.Target,
 		guard: guard,
 	}, nil
+}
+
+// initialOpenWrtScopeGuard checks ingress eligibility before group compilation
+// and defaults an accepted scope with an unavailable ingress to a TCP fence.
+func initialOpenWrtScopeGuard(in Input, ingress string) (ScopeGuard, error) {
+	unavailable := in.IngressInterfaces != nil && !slices.Contains(in.IngressInterfaces, ingress)
+	if in.AcceptedScope == nil {
+		if unavailable {
+			return ScopeGuardNone, fmt.Errorf("%w: ingress %q is not an eligible IPv4 client interface", ErrOpenWrtScopeTopology, ingress)
+		}
+		if in.ScopeGuard != ScopeGuardNone {
+			return ScopeGuardNone, fmt.Errorf("%w: cannot guard an unaccepted scope", ErrOpenWrtScopeTopology)
+		}
+	} else if unavailable && in.ScopeGuard == ScopeGuardNone {
+		return ScopeGuardKeepTCP, nil
+	}
+	return in.ScopeGuard, nil
+}
+
+// openWrtScopeSelectors preserves active domain order and unions destination prefixes.
+func openWrtScopeSelectors(g *model.Group) ([]string, []netip.Prefix, error) {
+	var domains []string
+	var destinations netipx.IPSetBuilder
+	for raw := range g.ActiveEntries() {
+		e, err := model.ParseEntry(raw)
+		if err != nil {
+			return nil, nil, err
+		}
+		if e.Kind == model.EntryDomain {
+			domains = append(domains, e.Domain)
+			continue
+		}
+		destinations.AddPrefix(e.Prefix)
+	}
+	set, err := destinations.IPSet()
+	if err != nil {
+		return nil, nil, err
+	}
+	return domains, set.Prefixes(), nil
 }
 
 type scopeClientSources struct {

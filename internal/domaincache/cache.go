@@ -339,8 +339,7 @@ func (c *Cache) pickVictimLocked(now time.Time, allowID uint64) string {
 }
 
 // admitPriorityLocked makes room for a live observation or explicit refresh.
-// The insert must succeed, so it prefers an unpromised, unprotected victim,
-// then any unpromised record, then revokes a promise and takes that victim.
+// At the record limit, pickForcedVictimLocked chooses which record to displace.
 func (c *Cache) admitPriorityLocked(name string, now time.Time) {
 	if p, ok := c.reservations[name]; ok {
 		c.dropReservationLocked(p)
@@ -366,41 +365,31 @@ func (c *Cache) admitPriorityLocked(name string, now time.Time) {
 // (revoking the background promise), unpromised protected, then any. A live
 // client route is displaced only when no non-protected record exists.
 func (c *Cache) pickForcedVictimLocked(now time.Time) string {
-	type candidate struct {
-		name string
-		at   time.Time
-	}
-	pick := func(best *candidate, name string, at time.Time) {
-		if best.name == "" || at.Before(best.at) || (at.Equal(best.at) && name < best.name) {
-			*best = candidate{name, at}
-		}
-	}
-	var (
-		free, promisedFree, unpromised, fallback candidate
-	)
+	best := ""
+	var bestAt time.Time
+	var bestRank int
 	for name, r := range c.records {
-		pick(&fallback, name, r.AttemptedAt)
-		promised := c.victims[name] != 0
 		protected := liveClientAddress(r.Addresses, now) || liveClientAddress(r.overflow, now)
-		if !promised {
-			pick(&unpromised, name, r.AttemptedAt)
-			if !protected {
-				pick(&free, name, r.AttemptedAt)
-			}
-		} else if !protected {
-			pick(&promisedFree, name, r.AttemptedAt)
+		rank := forcedVictimRank(protected, c.victims[name] != 0)
+		at := r.AttemptedAt
+		if best == "" || rank < bestRank ||
+			(rank == bestRank && (at.Before(bestAt) || (at.Equal(bestAt) && name < best))) {
+			best, bestAt, bestRank = name, at, rank
 		}
 	}
-	if free.name != "" {
-		return free.name
+	return best
+}
+
+// forcedVictimRank orders live client protection ahead of a background promise.
+func forcedVictimRank(protected, promised bool) int {
+	rank := 0
+	if protected {
+		rank = 2
 	}
-	if promisedFree.name != "" {
-		return promisedFree.name
+	if promised {
+		rank++
 	}
-	if unpromised.name != "" {
-		return unpromised.name
-	}
-	return fallback.name
+	return rank
 }
 
 func (c *Cache) oldestAttemptLocked() string {
@@ -506,24 +495,19 @@ func answerTerminal(name string, m *dns.Msg) (string, uint32, bool) {
 			cnames[owner] = cn
 		}
 	}
-	terminal := cnames == nil
-	if cnames != nil {
-		for range len(cnames) + 1 { // one visit per owner, plus the terminal lookup
-			cn := cnames[current]
-			if cn == nil {
-				terminal = true
-				break
-			}
-			next := Normalize(cn.Target)
-			chain = min(chain, cn.Hdr.Ttl)
-			if next == "" {
-				terminal = true
-				break
-			}
-			current = next
+	for range len(cnames) + 1 { // one visit per owner, plus the terminal lookup
+		cn := cnames[current]
+		if cn == nil {
+			return current, chain, true
 		}
+		next := Normalize(cn.Target)
+		chain = min(chain, cn.Hdr.Ttl)
+		if next == "" {
+			return current, chain, true
+		}
+		current = next
 	}
-	return current, chain, terminal
+	return current, chain, false
 }
 
 // RouteAddresses returns all distinct terminal IPv4s, including transaction-only
@@ -565,61 +549,70 @@ func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.T
 		r.Error = "CNAME chain is cyclic"
 		return r
 	}
-	unique := map[string]bool{}
+	seen := map[string]bool{}
 	fresh := make([]Address, 0, maxAddresses)
-	hadAnswer := false
 	for _, rr := range m.Answer {
-		a, ok := rr.(*dns.A)
-		if !ok || a.Hdr.Class != dns.ClassINET || Normalize(a.Hdr.Name) != current {
+		ip, life := answerIPv4(rr, current, chain)
+		if ip == "" || seen[ip] {
 			continue
 		}
-		life := min(a.Hdr.Ttl, chain)
-		if life == 0 {
-			continue
-		}
-		ip := a.A.To4()
-		if ip == nil {
-			continue
-		}
-		text := ip.String()
-		if unique[text] {
-			continue
-		}
-		unique[text] = true
-		hadAnswer = true
-		expires := receivedAt.Add(time.Duration(life) * time.Second)
+		seen[ip] = true
+		expires := receivedAt.Add(life)
 		if len(fresh) >= maxAddresses {
 			r.Limited = r.Limited || expires.After(now)
 			continue
 		}
-		if r.AnswerExpiresAt.IsZero() || expires.Before(r.AnswerExpiresAt) {
-			r.AnswerExpiresAt = expires
-		}
-		renew := expires.Add(-min(5*time.Second, time.Duration(life)*time.Second/2))
-		if r.RenewAt.IsZero() || renew.Before(r.RenewAt) {
-			r.RenewAt = renew
-		}
+		recordAnswerTiming(&r, expires, life)
 		if !expires.After(now) {
 			continue
 		}
-		address := Address{IP: text, ExpiresAt: expires}
+		address := Address{IP: ip, ExpiresAt: expires}
 		if source == "observed" {
 			address.observedUntil = expires
 		}
 		fresh = append(fresh, address)
 	}
 	r.Addresses = fresh
-	r.HadAddresses = hadAnswer
+	r.HadAddresses = len(seen) != 0
 	return r
+}
+
+// answerIPv4 accepts only positive-TTL IPv4 records at the terminal owner.
+func answerIPv4(rr dns.RR, owner string, chain uint32) (string, time.Duration) {
+	a, ok := rr.(*dns.A)
+	if !ok || a.Hdr.Class != dns.ClassINET || Normalize(a.Hdr.Name) != owner {
+		return "", 0
+	}
+	ttl := min(a.Hdr.Ttl, chain)
+	if ttl == 0 {
+		return "", 0
+	}
+	ip := a.A.To4()
+	if ip == nil {
+		return "", 0
+	}
+	return ip.String(), time.Duration(ttl) * time.Second
+}
+
+// recordAnswerTiming keeps the earliest expiry and renewal from eligible
+// records below the cap, even when an address has already expired at commit.
+func recordAnswerTiming(r *Record, expires time.Time, life time.Duration) {
+	if r.AnswerExpiresAt.IsZero() || expires.Before(r.AnswerExpiresAt) {
+		r.AnswerExpiresAt = expires
+	}
+	renew := expires.Add(-min(5*time.Second, life/2))
+	if r.RenewAt.IsZero() || renew.Before(r.RenewAt) {
+		r.RenewAt = renew
+	}
 }
 
 // observeLocked merges a parsed answer into the current record; the caller
 // holds mu and has already admitted a new name.
 func (c *Cache) observeLocked(r Record) Publication {
-	name := r.Name
-	existing := c.records[name]
+	existing := c.records[r.Name]
 	late := r.CheckedAt.Before(existing.CheckedAt)
-	if late && r.Source != "observed" {
+	observed := r.Source == "observed"
+	if late && !observed {
 		return Publication{Revision: c.revision}
 	}
 	now := c.now()
@@ -628,39 +621,13 @@ func (c *Cache) observeLocked(r Record) Publication {
 		c.revision++
 	}
 	c.recordPromotionsLocked(promotedAt)
-	preserved := []Address{}
-	for _, a := range existing.Addresses {
-		if a.observedUntil.After(now) {
-			preserved = append(preserved, Address{IP: a.IP, ExpiresAt: a.observedUntil, observedUntil: a.observedUntil})
-		}
-	}
+	preserved := appendLiveObservations(nil, existing.Addresses, now)
 	// Client addresses stranded in the reserve keep their original horizon so
 	// successive fresh answers cannot crowd them out before a slot opens.
-	for _, a := range existing.overflow {
-		if a.observedUntil.After(now) {
-			preserved = append(preserved, Address{IP: a.IP, ExpiresAt: a.observedUntil, observedUntil: a.observedUntil})
-		}
-	}
+	preserved = appendLiveObservations(preserved, existing.overflow, now)
 	before := existing.Addresses
 	if late {
-		// The client received these addresses even though another lookup
-		// committed a newer answer first. Keep that answer's metadata.
-		for _, a := range r.Addresses {
-			if a.ExpiresAt.After(now) {
-				preserved = append(preserved, a)
-			}
-		}
-		latest := existing.Addresses
-		if len(existing.overflow) != 0 {
-			latest = slices.Concat(latest, existing.overflow)
-		}
-		var limited bool
-		existing.Addresses, existing.overflow, limited = mergeAnswers(preserved, latest)
-		existing.Limited = existing.Limited || r.Limited || limited
-		if r.CheckedAt.After(existing.ObservedAt) {
-			existing.ObservedAt = r.CheckedAt
-		}
-		return c.putAnswer(existing, before)
+		return c.putAnswer(mergeLateObservation(existing, r, preserved, now), before)
 	}
 	// A later failure wins attempt status, but does not invalidate a
 	// successful answer that arrived before it.
@@ -671,7 +638,7 @@ func (c *Cache) observeLocked(r Record) Publication {
 	var limited bool
 	r.Addresses, r.overflow, limited = mergeAnswers(preserved, r.Addresses)
 	r.Limited = r.Limited || limited
-	if r.Source == "observed" {
+	if observed {
 		r.ObservedAt = r.CheckedAt
 	} else {
 		r.ObservedAt = existing.ObservedAt
@@ -679,6 +646,38 @@ func (c *Cache) observeLocked(r Record) Publication {
 	_, promotedAt = pruneRecord(&r, now)
 	c.recordPromotionsLocked(promotedAt)
 	return c.putAnswer(r, before)
+}
+
+// appendLiveObservations retains an address only for its client-observed
+// horizon, which a later service refresh may not extend.
+func appendLiveObservations(dst, addresses []Address, now time.Time) []Address {
+	for _, a := range addresses {
+		if a.observedUntil.After(now) {
+			dst = append(dst, Address{IP: a.IP, ExpiresAt: a.observedUntil, observedUntil: a.observedUntil})
+		}
+	}
+	return dst
+}
+
+// mergeLateObservation keeps the latest answer's metadata while admitting
+// addresses the client received before that answer was committed.
+func mergeLateObservation(existing, incoming Record, preserved []Address, now time.Time) Record {
+	for _, a := range incoming.Addresses {
+		if a.ExpiresAt.After(now) {
+			preserved = append(preserved, a)
+		}
+	}
+	latest := existing.Addresses
+	if len(existing.overflow) != 0 {
+		latest = slices.Concat(latest, existing.overflow)
+	}
+	var limited bool
+	existing.Addresses, existing.overflow, limited = mergeAnswers(preserved, latest)
+	existing.Limited = existing.Limited || incoming.Limited || limited
+	if incoming.CheckedAt.After(existing.ObservedAt) {
+		existing.ObservedAt = incoming.CheckedAt
+	}
+	return existing
 }
 
 // CommitAttempt stores the outcome of one background lookup admitted by res.
@@ -692,15 +691,7 @@ func (c *Cache) CommitAttempt(res Reservation, m *dns.Msg, errText string, recei
 	if name == "" {
 		return Publication{}, false
 	}
-	var r Record
-	if m != nil && m.Rcode == dns.RcodeSuccess {
-		r = answerRecord(name, m, "resolved", receivedAt, c.now())
-	} else {
-		if errText == "" && m != nil {
-			errText = dns.RcodeToString[m.Rcode]
-		}
-		r = Record{Name: name, Source: "resolved", AttemptedAt: receivedAt, Error: errText, Addresses: []Address{}}
-	}
+	r := c.resolvedAttemptRecord(name, m, errText, receivedAt)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if _, ok := c.records[name]; ok {
@@ -714,6 +705,20 @@ func (c *Cache) CommitAttempt(res Reservation, m *dns.Msg, errText string, recei
 		return Publication{Revision: c.setErrorLocked(r)}, true
 	}
 	return c.observeLocked(r), true
+}
+
+// resolvedAttemptRecord prepares a background result before taking the cache
+// lock. An explicit diagnostic overrides the Rcode of a non-success reply.
+func (c *Cache) resolvedAttemptRecord(name string, m *dns.Msg, errText string, receivedAt time.Time) Record {
+	if m != nil {
+		if m.Rcode == dns.RcodeSuccess {
+			return answerRecord(name, m, "resolved", receivedAt, c.now())
+		}
+		if errText == "" {
+			errText = dns.RcodeToString[m.Rcode]
+		}
+	}
+	return Record{Name: name, Source: "resolved", AttemptedAt: receivedAt, Error: errText, Addresses: []Address{}}
 }
 
 // putAnswer records the address change before releasing the cache lock and
@@ -860,9 +865,7 @@ func pruneRecord(r *Record, now time.Time) (changed bool, promoted time.Time) {
 		}
 		if len(live) < maxAddresses {
 			live = append(live, a)
-			if promoted.IsZero() || a.ExpiresAt.Before(promoted) {
-				promoted = a.ExpiresAt
-			}
+			promoted = earlierDeadline(promoted, a.ExpiresAt)
 		} else {
 			kept = append(kept, a)
 		}
@@ -870,10 +873,11 @@ func pruneRecord(r *Record, now time.Time) (changed bool, promoted time.Time) {
 	if len(kept) == 0 {
 		kept = nil
 	}
-	if len(live) != pruned {
+	added := len(live) != pruned
+	if added {
 		slices.SortFunc(live, compareAddressIP)
 	}
-	changed = pruned != len(r.Addresses) || len(live) != pruned
+	changed = pruned != len(r.Addresses) || added
 	r.Addresses = live
 	r.overflow = kept
 	return changed, promoted
@@ -1049,9 +1053,7 @@ func (c *Cache) DeadlineMetadata(match func(name string) bool) Deadlines {
 	c.pruneLocked(now)
 	var out Deadlines
 	for _, p := range c.promotionLog {
-		if out.PromotionDeadline.IsZero() || p.at.Before(out.PromotionDeadline) {
-			out.PromotionDeadline = p.at
-		}
+		out.PromotionDeadline = earlierDeadline(out.PromotionDeadline, p.at)
 	}
 	for name, r := range c.records {
 		if match != nil && !match(name) {
@@ -1061,14 +1063,19 @@ func (c *Cache) DeadlineMetadata(match func(name string) bool) Deadlines {
 		if at.IsZero() {
 			continue
 		}
-		if out.OpeningAt.IsZero() || at.Before(out.OpeningAt) {
-			out.OpeningAt = at
-		}
-		if out.OpeningUntil.IsZero() || until.Before(out.OpeningUntil) {
-			out.OpeningUntil = until
-		}
+		out.OpeningAt = earlierDeadline(out.OpeningAt, at)
+		out.OpeningUntil = earlierDeadline(out.OpeningUntil, until)
 	}
 	return out
+}
+
+// earlierDeadline keeps the earliest deadline, treating zero current as unset.
+// The candidate is a known deadline.
+func earlierDeadline(current, candidate time.Time) time.Time {
+	if current.IsZero() || candidate.Before(current) {
+		return candidate
+	}
+	return current
 }
 
 // recordOpening reports the earliest expiry of a published address that frees
@@ -1079,20 +1086,7 @@ func (c *Cache) DeadlineMetadata(match func(name string) bool) Deadlines {
 // checking. The second value bounds how long the write may be coalesced: every
 // reserve that can be promoted at the opening lives at least until it.
 func recordOpening(r Record, now time.Time) (at, until time.Time) {
-	var last time.Time
-	for _, a := range r.overflow {
-		if a.ExpiresAt.After(now) && a.ExpiresAt.After(last) {
-			last = a.ExpiresAt
-		}
-	}
-	if last.IsZero() {
-		return time.Time{}, time.Time{}
-	}
-	for _, a := range r.Addresses {
-		if a.ExpiresAt.After(now) && a.ExpiresAt.Before(last) && (at.IsZero() || a.ExpiresAt.Before(at)) {
-			at = a.ExpiresAt
-		}
-	}
+	at = firstReserveOpening(r.Addresses, r.overflow, now)
 	if at.IsZero() {
 		return time.Time{}, time.Time{}
 	}
@@ -1105,4 +1099,25 @@ func recordOpening(r Record, now time.Time) (at, until time.Time) {
 		return time.Time{}, time.Time{}
 	}
 	return at, until
+}
+
+// firstReserveOpening finds the earliest visible expiry strictly before at
+// least one live reserve expiry.
+func firstReserveOpening(visible, reserve []Address, now time.Time) time.Time {
+	var last time.Time
+	for _, a := range reserve {
+		if a.ExpiresAt.After(now) && a.ExpiresAt.After(last) {
+			last = a.ExpiresAt
+		}
+	}
+	if last.IsZero() {
+		return time.Time{}
+	}
+	var at time.Time
+	for _, a := range visible {
+		if a.ExpiresAt.After(now) && a.ExpiresAt.Before(last) && (at.IsZero() || a.ExpiresAt.Before(at)) {
+			at = a.ExpiresAt
+		}
+	}
+	return at
 }

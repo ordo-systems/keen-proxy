@@ -1,6 +1,7 @@
 package netfilter
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -170,13 +171,20 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 			}
 		}
 	}
+	setScopedTopology(&topology, links, addrs, scope, carrierReason)
+	return topology, nil
+}
+
+// Scope availability is separate from ordinary ingress and reports a carrier
+// conflict before checking the scope's own interface and address.
+func setScopedTopology(topology *Topology, links []netlink.Link, addrs map[int][]netlink.Addr, scope *model.OpenWrtScope, carrierReason string) {
 	if carrierReason != "" {
 		topology.ScopeCarrierConflict = true
 		topology.ScopeUnavailable = carrierReason
-		return topology, nil
+		return
 	}
 	if scope == nil || !slices.Contains(topology.Ingress.Interfaces, scope.Ingress) {
-		return topology, nil
+		return
 	}
 	listen, _ := netip.ParseAddrPort(scope.DNSListen)
 	for _, link := range links {
@@ -187,13 +195,12 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 		for _, addr := range addrs[attr.Index] {
 			if ip, ok := netip.AddrFromSlice(addr.IP); ok && ip.Unmap() == listen.Addr() {
 				topology.ScopeIfIndex = attr.Index
-				return topology, nil
+				return
 			}
 		}
 		break
 	}
 	topology.ScopeUnavailable = fmt.Sprintf("scoped DNS listen address %s is not assigned to ingress %q", listen.Addr(), scope.Ingress)
-	return topology, nil
 }
 
 func localHostPrefixes(routes []netlink.Route) ([]netip.Prefix, error) {
@@ -246,10 +253,11 @@ func defaultEgress(routes []netlink.Route, forIngress bool) (map[int]int, error)
 				egress[index] = route.Table
 			}
 		}
+		identified := len(route.MultiPath) > 0
 		if route.LinkIndex > 0 {
 			add(route.LinkIndex)
+			identified = true
 		}
-		identified := route.LinkIndex > 0 || len(route.MultiPath) > 0
 		for _, hop := range route.MultiPath {
 			if hop == nil || hop.LinkIndex <= 0 {
 				identified = false
@@ -388,17 +396,16 @@ func ingressProtection(links []netlink.Link, routes []netlink.Route, manual map[
 	protected := make(map[string]string, len(manual)+len(byRoute)+len(byFirmware))
 	for _, link := range links {
 		a := link.Attrs()
-		if reason := manual[a.Index]; reason != "" {
-			protected[a.Name] = reason
-		} else if reason := byFirmware[a.Index]; reason != "" {
-			protected[a.Name] = reason
-		} else if reason := byRoute[a.Index]; reason != "" {
-			protected[a.Name] = reason
-		} else if incomplete != nil {
+		reason := cmp.Or(manual[a.Index], byFirmware[a.Index], byRoute[a.Index])
+		if reason == "" {
+			if incomplete == nil {
+				continue
+			}
 			// The unseen nexthop could be this link; fail closed for both
 			// interception and scoped/FakeIP socket authorization.
-			protected[a.Name] = incomplete.Error()
+			reason = incomplete.Error()
 		}
+		protected[a.Name] = reason
 	}
 	return protected, confirmable, legacyOnLink
 }
@@ -523,12 +530,15 @@ func protectionVerdict(route netlink.Route, p netip.Prefix, links map[int]bool) 
 		if p.Bits() == 0 {
 			return false, nil
 		}
+		connectedLAN := func(protected bool, gw net.IP, via netlink.Destination, encap netlink.Encap) bool {
+			return protected && len(gw) == 0 && via == nil && encap == nil
+		}
 		if len(route.MultiPath) == 0 {
-			return links[route.LinkIndex] && len(route.Gw) == 0 && route.Via == nil && route.Encap == nil, nil
+			return connectedLAN(links[route.LinkIndex], route.Gw, route.Via, route.Encap), nil
 		}
 		var lan, provider bool
 		for _, hop := range route.MultiPath {
-			if links[hop.LinkIndex] && len(hop.Gw) == 0 && hop.Via == nil && hop.Encap == nil {
+			if connectedLAN(links[hop.LinkIndex], hop.Gw, hop.Via, hop.Encap) {
 				lan = true
 			} else {
 				provider = true
@@ -542,6 +552,31 @@ func protectionVerdict(route netlink.Route, p netip.Prefix, links map[int]bool) 
 		// A native routing failure does not identify an attached LAN.
 		return false, nil
 	}
+}
+
+// Only the best metric participates in the FIB decision. Equal best routes
+// must agree on protection or the snapshot is ambiguous.
+func bestMetricProtection(prefix netip.Prefix, candidates []netlink.Route, links map[int]bool) (bool, error) {
+	metric := candidates[0].Priority
+	for _, route := range candidates[1:] {
+		metric = min(metric, route.Priority)
+	}
+	var protect bool
+	decided := false
+	for _, route := range candidates {
+		if route.Priority != metric {
+			continue
+		}
+		verdict, err := protectionVerdict(route, prefix, links)
+		if err != nil {
+			return false, fmt.Errorf("route %s at metric %d: %w", prefix, metric, err)
+		}
+		if decided && verdict != protect {
+			return false, fmt.Errorf("route %s has equal-metric best routes that disagree on LAN protection", prefix)
+		}
+		protect, decided = verdict, true
+	}
+	return protect, nil
 }
 
 func protectedPrefixes(links []netlink.Link, routes []netlink.Route, lan model.LAN, known map[int]string) ([]netip.Prefix, error) {
@@ -577,36 +612,14 @@ func protectedPrefixes(links []netlink.Link, routes []netlink.Route, lan model.L
 		}
 	}
 
-	chosen := make(map[netip.Prefix]bool, len(main))
-	for prefix, candidates := range main {
-		metric := candidates[0].Priority
-		for _, route := range candidates[1:] {
-			metric = min(metric, route.Priority)
-		}
-		// Only the best metric participates in the FIB decision. Equal best
-		// routes must agree on protection or the snapshot is ambiguous.
-		var protect bool
-		decided := false
-		for _, route := range candidates {
-			if route.Priority != metric {
-				continue
-			}
-			verdict, err := protectionVerdict(route, prefix, protected)
-			if err != nil {
-				return nil, fmt.Errorf("route %s at metric %d: %w", prefix, metric, err)
-			}
-			if decided && verdict != protect {
-				return nil, fmt.Errorf("route %s has equal-metric best routes that disagree on LAN protection", prefix)
-			}
-			protect, decided = verdict, true
-		}
-		chosen[prefix] = protect
-	}
-
 	// Layer from least to most specific. An overlapping unprotected route
 	// carves a hole in the bypass, so a more-specific WAN route still proxies.
 	var layers [33]struct{ add, remove []netip.Prefix }
-	for prefix, protect := range chosen {
+	for prefix, candidates := range main {
+		protect, err := bestMetricProtection(prefix, candidates, protected)
+		if err != nil {
+			return nil, err
+		}
 		layer := &layers[prefix.Bits()]
 		if protect {
 			layer.add = append(layer.add, prefix)

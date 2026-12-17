@@ -517,8 +517,9 @@ try:
 except (AttributeError, ValueError):
     error = ""
 detail = error.casefold() if isinstance(error, str) else ""
+restart_deferred = "engine restart deferred: live traffic appeared"
 hints = (
-    "engine restart deferred: live traffic appeared",
+    restart_deferred,
     "native SRS file is missing or damaged",
     "native SRS activation requires completed startup recovery",
     "configuration could not be applied; rollback failed",
@@ -537,7 +538,58 @@ hints = (
 reason = next((hint for hint in hints if hint.casefold() in detail),
               "unrecognized API reason (response omitted)")
 print(f"Apply failed (HTTP {status}): {reason}")
-' >&2 || :
+
+if sys.argv[1] == "geo-off":
+    # Audit has no request correlation, so this is historical only. An API
+    # decode rejection or an engine restart deferral has no new Apply event.
+    last_stage = "unknown"
+    latest = {}
+    if status != "400" and reason != restart_deferred:
+        try:
+            with open("/tmp/journal/audit.jsonl", encoding="utf-8") as audit:
+                for line in audit:
+                    event = json.loads(line)
+                    if isinstance(event, dict) and event.get("actor") == "user" and event.get("target") == "config":
+                        latest = event
+        except (OSError, ValueError, RecursionError):
+            latest = {}
+    if latest.get("result") == "error" and latest.get("action") in ("Configuration apply failed", "Configuration rejected"):
+        details = latest.get("details")
+        if isinstance(details, str):
+            for label in (
+                "sing-box apply", "DNS listener", "compile configuration",
+                "publish rule sets", "prepare runtime topology snapshot",
+                "interception rules", "apply interception configuration",
+                "iptables migration preflight",
+            ):
+                if details == label or details.startswith((label + ": ", label + "; ", label + " (from ")):
+                    last_stage = label
+                    break
+
+    # Match the socket error, but report only fixture addresses and ports.
+    transport = endpoint = "unknown"
+    bind = re.search(
+        r"(?:^|: )listen (tcp[46]?|udp[46]?) (0\.0\.0\.0|127\.0\.0\.1|192\.168\.77\.1|198\.51\.100\.1|\[::1?\])?:"
+        r"([0-9]{1,5}): bind: address already in use(?:\n|$)", detail,
+    )
+    if bind:
+        port = int(bind[3])
+        if port in (5354, 853) or (bind[1].startswith("tcp") and 7901 <= port <= 7932):
+            transport = bind[1]
+            address = bind[2] or "unknown"
+            endpoint = f"{address}:{port}"
+    else:
+        bind = re.search(
+            r"(?:^|: )listen for tcp interception on port ([0-9]{1,5}): address already in use(?:\n|$)", detail,
+        )
+        if bind and 7901 <= int(bind[1]) <= 7932:
+            transport, endpoint = "tcp", f"unknown:{int(bind[1])}"
+    print(f"Geo-off Apply diagnostic: stage=unknown; last_config_audit_stage={last_stage}"
+          f" (historical/unverified); transport={transport}; endpoint={endpoint}")
+' "${1:-}" >&2 2>/dev/null && return "$rc"
+	fi
+	if [ "${1:-}" = geo-off ]; then
+		echo "Geo-off Apply diagnostic: stage=unknown; last_config_audit_stage=unknown (historical/unverified); transport=unknown; endpoint=unknown" >&2 || :
 	fi
 	return "$rc"
 )
@@ -610,7 +662,7 @@ c["networks"][0]["mode"]="split"
 c["networks"][0].pop("target",None)
 print(json.dumps(c))
 PY
-	apply_snapshot <"$ACTIVATION_TMP/draft.json" || fail "rule activation $1 apply"
+	apply_snapshot "$1" <"$ACTIVATION_TMP/draft.json" || fail "rule activation $1 apply"
 }
 activation_ads_allowed() {
 	answer=$(ip netns exec client dig +short +time=2 +tries=1 @8.8.8.8 x.ads.test A)

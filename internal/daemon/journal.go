@@ -77,18 +77,7 @@ func (d *Daemon) onRoute(m adapter.InboundContext, rule adapter.Rule, selection 
 			cfg = meta.cfg
 		}
 		classBases = meta.classBases
-		if meta.directLeaves[selection.Leaf] {
-			e.Outbound = model.TargetDirect
-		}
-		if head, known := meta.heads[selection.Routed]; known {
-			switch {
-			case selection.Routed == selection.Member:
-				// No leaf was available from the selector.
-				e.Outbound = head
-			case head != selection.Member:
-				note = " · fallback: «" + connLabel(cfg, head) + "» is unavailable"
-			}
-		}
+		e.Outbound, note = meta.describeExit(cfg, selection)
 	}
 	if rule != nil {
 		e.RuleRaw = rule.String()
@@ -99,6 +88,25 @@ func (d *Daemon) onRoute(m adapter.InboundContext, rule adapter.Rule, selection 
 	}
 	d.journals[journal.Routes].Add(e)
 	return e.Outbound
+}
+
+// describeExit resolves the logical accounting exit and any selector fallback
+// explanation using the metadata from the admitted routing generation.
+func (meta *routeMetadata) describeExit(cfg *model.Config, selection stats.RouteSelection) (string, string) {
+	outbound := selection.Leaf
+	if meta.directLeaves[selection.Leaf] {
+		outbound = model.TargetDirect
+	}
+	if head, known := meta.heads[selection.Routed]; known {
+		switch {
+		case selection.Routed == selection.Member:
+			// No leaf was available from the selector.
+			return head, ""
+		case head != selection.Member:
+			return outbound, " · fallback: «" + connLabel(cfg, head) + "» is unavailable"
+		}
+	}
+	return outbound, ""
 }
 
 func connLabel(cfg *model.Config, id string) string {
@@ -232,17 +240,17 @@ func neighborsChange(old, cur map[string]devices.ARPBinding) string {
 			gone = append(gone, b.IP.String()+" ("+mac+")")
 		}
 	}
-	if len(added) == 0 && len(gone) == 0 {
-		return ""
-	}
-	sort.Strings(added)
-	sort.Strings(gone)
 	var parts []string
 	if len(added) > 0 {
+		sort.Strings(added)
 		parts = append(parts, "added: "+strings.Join(added, ", "))
 	}
 	if len(gone) > 0 {
+		sort.Strings(gone)
 		parts = append(parts, "removed: "+strings.Join(gone, ", "))
+	}
+	if len(parts) == 0 {
+		return ""
 	}
 	parts = append(parts, fmt.Sprintf("online: %d", len(cur)))
 	return strings.Join(parts, "; ")

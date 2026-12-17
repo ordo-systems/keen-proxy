@@ -142,17 +142,11 @@ func nftQualifiedPredicateJSON(words []string) (nftExpr, int, error) {
 func nftActionJSON(out []nftExpr, words []string) ([]nftExpr, error) {
 	switch words[0] {
 	case "redirect":
-		if len(words) == 3 && words[1] == "to" && strings.HasPrefix(words[2], ":") {
-			first, last, ranged := strings.Cut(words[2][1:], "-")
-			var target any = nftPort(first)
-			if ranged {
-				target = nftExpr{"range": []any{target, nftPort(last)}}
-			}
-			return append(out, nftExpr{"redirect": nftExpr{"port": target}}), nil
+		if action := nftRedirectActionJSON(words); action != nil {
+			return append(out, action), nil
 		}
 	case "tproxy":
-		if len(words) == 11 && words[1] == "to" &&
-			strings.Join(words[3:9], " ") == "meta mark set meta mark |" && words[10] == "accept" {
+		if nftMarkedTProxyAction(words) {
 			return nftTProxyJSON(out, words[2], words[9])
 		}
 	case "return":
@@ -165,6 +159,29 @@ func nftActionJSON(out []nftExpr, words []string) ([]nftExpr, error) {
 		}
 	}
 	return nil, fmt.Errorf("%w: unsupported rendered rule clause %q", errNFTUnsupportedOutput, words[0])
+}
+
+// A matched redirect keeps the written port order and nftPort's numeric fallback.
+func nftRedirectActionJSON(words []string) nftExpr {
+	if len(words) != 3 || words[1] != "to" {
+		return nil
+	}
+	port, ok := strings.CutPrefix(words[2], ":")
+	if !ok {
+		return nil
+	}
+	first, last, ranged := strings.Cut(port, "-")
+	var target any = nftPort(first)
+	if ranged {
+		target = nftExpr{"range": []any{target, nftPort(last)}}
+	}
+	return nftExpr{"redirect": nftExpr{"port": target}}
+}
+
+// Check the fixed TPROXY grammar before parsing the variable endpoint and mark.
+func nftMarkedTProxyAction(words []string) bool {
+	return len(words) == 11 && words[1] == "to" &&
+		strings.Join(words[3:9], " ") == "meta mark set meta mark |" && words[10] == "accept"
 }
 
 // TPROXY is always followed by the mark update and accept in the same rule.

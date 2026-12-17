@@ -25,12 +25,12 @@ func confirmableDefaultRoutes(links []netlink.Link, routes []netlink.Route, dire
 		if !isDefaultRoute(route) || terminalDefault(route) {
 			continue
 		}
-		if isIPv4Default(route) {
-			tables[route.Table]++
-		}
 		if route.LinkIndex > 0 {
 			count[route.LinkIndex]++
-			if confirmableDefault(route) {
+		}
+		if isIPv4Default(route) {
+			tables[route.Table]++
+			if route.Scope == netlink.SCOPE_LINK && directCustomDefault(route) {
 				candidates[route.LinkIndex] = route
 			}
 		}
@@ -53,10 +53,6 @@ func confirmableDefaultRoutes(links []netlink.Link, routes []netlink.Route, dire
 		}
 	}
 	return candidates
-}
-
-func confirmableDefault(route netlink.Route) bool {
-	return isIPv4Default(route) && route.Scope == netlink.SCOPE_LINK && directCustomDefault(route)
 }
 
 func directCustomDefault(route netlink.Route) bool {
@@ -106,13 +102,15 @@ func legacyOnLinkDefaults(links []netlink.Link, routes []netlink.Route, bridge i
 		}
 		key := table{route.Table, isIPv4Default(route)}
 		count[key]++
-		if route.LinkIndex != bridge && route.ILinkIndex != bridge &&
-			!slices.ContainsFunc(route.MultiPath, func(hop *netlink.NexthopInfo) bool {
+		if route.LinkIndex != bridge {
+			if route.ILinkIndex == bridge || slices.ContainsFunc(route.MultiPath, func(hop *netlink.NexthopInfo) bool {
 				return hop != nil && hop.LinkIndex == bridge
 			}) {
+				return false
+			}
 			continue
 		}
-		if route.LinkIndex != bridge || !directCustomDefault(route) ||
+		if !directCustomDefault(route) ||
 			(route.Scope != netlink.SCOPE_LINK && (key.ipv4 || route.Scope != netlink.SCOPE_UNIVERSE)) {
 			return false
 		}

@@ -257,6 +257,61 @@ func (v *routeInspection) existingPolicyRule(want *netlink.Rule) (bool, error) {
 
 var errInvalidPolicyRule = errors.New("invalid policy rule in netlink dump")
 
+const disabledPolicyRuleSuppressor = ^uint32(0)
+
+type policyRuleAttrs struct {
+	table, priority, mark, mask        uint32
+	suppressPrefixlen, suppressIfgroup uint32
+	maskSet, extra                     bool
+}
+
+// decodePolicyRuleAttrs applies the header table fallback and distinguishes
+// lookup selectors from attributes that only describe provenance or padding.
+func decodePolicyRuleAttrs(attrs []byte, headerTable uint8) (policyRuleAttrs, error) {
+	rule := policyRuleAttrs{
+		table:             uint32(headerTable),
+		suppressPrefixlen: disabledPolicyRuleSuppressor,
+		suppressIfgroup:   disabledPolicyRuleSuppressor,
+	}
+	for len(attrs) > 0 {
+		if len(attrs) < unix.SizeofRtAttr {
+			return policyRuleAttrs{}, errInvalidPolicyRule
+		}
+		length := int(binary.NativeEndian.Uint16(attrs[:2]))
+		aligned := (length + unix.NLA_ALIGNTO - 1) &^ (unix.NLA_ALIGNTO - 1)
+		if length < unix.SizeofRtAttr || aligned > len(attrs) {
+			return policyRuleAttrs{}, errInvalidPolicyRule
+		}
+		kind, value := binary.NativeEndian.Uint16(attrs[2:4]), attrs[unix.SizeofRtAttr:length]
+		attrs = attrs[aligned:]
+		var field *uint32
+		switch kind {
+		case unix.FRA_PRIORITY:
+			field = &rule.priority
+		case unix.FRA_TABLE:
+			field = &rule.table
+		case unix.FRA_FWMARK:
+			field = &rule.mark
+		case unix.FRA_FWMASK:
+			field, rule.maskSet = &rule.mask, true
+		case unix.FRA_SUPPRESS_PREFIXLEN:
+			field = &rule.suppressPrefixlen
+		case unix.FRA_SUPPRESS_IFGROUP:
+			field = &rule.suppressIfgroup
+		case unix.FRA_PROTOCOL, unix.FRA_PAD:
+			continue // Provenance and padding do not affect the lookup.
+		default:
+			rule.extra = true // Do not borrow rules with extra or unknown selectors.
+			continue
+		}
+		if len(value) != 4 {
+			return policyRuleAttrs{}, errInvalidPolicyRule
+		}
+		*field = binary.NativeEndian.Uint32(value)
+	}
+	return rule, nil
+}
+
 func (v *routeInspection) matchingPolicyRule(data []byte, want *netlink.Rule) (bool, error) {
 	if len(data) < unix.SizeofRtMsg {
 		return false, errInvalidPolicyRule
@@ -266,82 +321,45 @@ func (v *routeInspection) matchingPolicyRule(data []byte, want *netlink.Rule) (b
 	if int(hdr.Family) != want.Family {
 		return false, nil
 	}
-	const disabled = ^uint32(0)
-	table := uint32(hdr.Table)
-	suppressPrefixlen, suppressIfgroup := disabled, disabled
-	var priority, mark, mask uint32
-	var maskSet, extra bool
-	for attrs := data[unix.SizeofRtMsg:]; len(attrs) > 0; {
-		if len(attrs) < unix.SizeofRtAttr {
-			return false, errInvalidPolicyRule
-		}
-		length := int(binary.NativeEndian.Uint16(attrs[:2]))
-		aligned := (length + unix.NLA_ALIGNTO - 1) &^ (unix.NLA_ALIGNTO - 1)
-		if length < unix.SizeofRtAttr || aligned > len(attrs) {
-			return false, errInvalidPolicyRule
-		}
-		kind, value := binary.NativeEndian.Uint16(attrs[2:4]), attrs[unix.SizeofRtAttr:length]
-		attrs = attrs[aligned:]
-		var field *uint32
-		switch kind {
-		case unix.FRA_PRIORITY:
-			field = &priority
-		case unix.FRA_TABLE:
-			field = &table
-		case unix.FRA_FWMARK:
-			field = &mark
-		case unix.FRA_FWMASK:
-			field, maskSet = &mask, true
-		case unix.FRA_SUPPRESS_PREFIXLEN:
-			field = &suppressPrefixlen
-		case unix.FRA_SUPPRESS_IFGROUP:
-			field = &suppressIfgroup
-		case unix.FRA_PROTOCOL, unix.FRA_PAD:
-			continue // Provenance and padding do not affect the lookup.
-		default:
-			extra = true // Do not borrow rules with extra or unknown selectors.
-			continue
-		}
-		if len(value) != 4 {
-			return false, errInvalidPolicyRule
-		}
-		*field = binary.NativeEndian.Uint32(value)
+	attrs, err := decodePolicyRuleAttrs(data[unix.SizeofRtMsg:], hdr.Table)
+	if err != nil {
+		return false, err
 	}
-	if priority > uint32(want.Priority) {
+	if attrs.priority > uint32(want.Priority) {
 		return false, nil
 	}
-	if !maskSet && mark != 0 {
-		mask = ^uint32(0) // A legacy fwmark without a mask compares all bits.
+	if !attrs.maskSet && attrs.mark != 0 {
+		attrs.mask = ^uint32(0) // A legacy fwmark without a mask compares all bits.
 	}
-	if priority < uint32(want.Priority) {
+	plainSelectors := !attrs.extra && hdr.Src_len == 0 && hdr.Dst_len == 0 && hdr.Tos == 0
+	if attrs.priority < uint32(want.Priority) {
 		// Check earlier rules that match the mark without any other selectors.
 		inverted := hdr.Flags&unix.FIB_RULE_INVERT != 0
-		markMatches := (mark^want.Mark)&mask == 0
-		if extra || hdr.Src_len != 0 || hdr.Dst_len != 0 || hdr.Tos != 0 ||
-			hdr.Flags&^(unix.FIB_RULE_PERMANENT|unix.FIB_RULE_INVERT) != 0 || markMatches == inverted {
+		markMatches := (attrs.mark^want.Mark)&attrs.mask == 0
+		if !plainSelectors || hdr.Flags&^(unix.FIB_RULE_PERMANENT|unix.FIB_RULE_INVERT) != 0 || markMatches == inverted {
 			return false, nil
 		}
 		switch hdr.Type {
 		case unix.FR_ACT_BLACKHOLE, unix.FR_ACT_UNREACHABLE, unix.FR_ACT_PROHIBIT:
-			return false, fmt.Errorf("terminal policy rule at priority %d shadows TPROXY mark %#x", priority, want.Mark)
+			return false, fmt.Errorf("terminal policy rule at priority %d shadows TPROXY mark %#x", attrs.priority, want.Mark)
 		case unix.FR_ACT_TO_TBL:
-			if table == unix.RT_TABLE_UNSPEC {
+			if attrs.table == unix.RT_TABLE_UNSPEC {
 				break
 			}
-			shadows, err := v.defaultShadowsTProxy(int(table), suppressPrefixlen != disabled, int32(suppressIfgroup))
+			shadows, err := v.defaultShadowsTProxy(int(attrs.table), attrs.suppressPrefixlen != disabledPolicyRuleSuppressor, int32(attrs.suppressIfgroup))
 			if err != nil {
-				return false, fmt.Errorf("inspect table %d for policy rule at priority %d: %w", table, priority, err)
+				return false, fmt.Errorf("inspect table %d for policy rule at priority %d: %w", attrs.table, attrs.priority, err)
 			}
 			if shadows {
-				return false, fmt.Errorf("policy rule at priority %d shadows TPROXY mark %#x via default route in table %d", priority, want.Mark, table)
+				return false, fmt.Errorf("policy rule at priority %d shadows TPROXY mark %#x via default route in table %d", attrs.priority, want.Mark, attrs.table)
 			}
 		}
 		return false, nil
 	}
 	exact := func(rule *netlink.Rule) bool {
-		return hdr.Type == rule.Type && table == uint32(rule.Table) && mark == rule.Mark && mask == *rule.Mask &&
-			hdr.Src_len == 0 && hdr.Dst_len == 0 && hdr.Tos == 0 && hdr.Flags&^unix.FIB_RULE_PERMANENT == 0 &&
-			!extra && suppressPrefixlen == disabled && suppressIfgroup == disabled
+		return hdr.Type == rule.Type && attrs.table == uint32(rule.Table) && attrs.mark == rule.Mark && attrs.mask == *rule.Mask &&
+			plainSelectors && hdr.Flags&^unix.FIB_RULE_PERMANENT == 0 &&
+			attrs.suppressPrefixlen == disabledPolicyRuleSuppressor && attrs.suppressIfgroup == disabledPolicyRuleSuppressor
 	}
 	if v.retireRule != nil && exact(v.retireRule) {
 		v.retireRule = nil // Release deletes only one rule, not duplicates.
@@ -349,7 +367,7 @@ func (v *routeInspection) matchingPolicyRule(data []byte, want *netlink.Rule) (b
 	}
 	// A different mask can still match a socket mark we produce. Inverted
 	// selectors are conservatively treated as overlapping.
-	if hdr.Flags&unix.FIB_RULE_INVERT == 0 && (mark^want.Mark)&(mask&*want.Mask) != 0 {
+	if hdr.Flags&unix.FIB_RULE_INVERT == 0 && (attrs.mark^want.Mark)&(attrs.mask&*want.Mask) != 0 {
 		return false, nil
 	}
 	if !exact(want) {
@@ -394,20 +412,21 @@ func (v *routeInspection) defaultShadowsTProxy(table int, suppressDefault bool, 
 	default:
 		return false, nil
 	}
-	if suppressIfgroup != -1 {
-		index := best.LinkIndex
-		if len(best.MultiPath) != 0 {
-			index = best.MultiPath[0].LinkIndex // fib4_rule_suppress uses the first nexthop.
-		}
-		if index != 0 {
-			link, err := v.ops.LinkByIndex(index)
-			if err != nil {
-				return false, err
-			}
-			return link.Attrs().Group != uint32(suppressIfgroup), nil
-		}
+	if suppressIfgroup == -1 {
+		return true, nil
 	}
-	return true, nil
+	index := best.LinkIndex
+	if len(best.MultiPath) != 0 {
+		index = best.MultiPath[0].LinkIndex // fib4_rule_suppress uses the first nexthop.
+	}
+	if index == 0 {
+		return true, nil
+	}
+	link, err := v.ops.LinkByIndex(index)
+	if err != nil {
+		return false, err
+	}
+	return link.Attrs().Group != uint32(suppressIfgroup), nil
 }
 
 // localDefault distinguishes an absent kernel slot from one occupied by an

@@ -207,29 +207,30 @@ func (d *Demo) Devices() []daemon.Device {
 		out[1].Mode, out[1].RoutingSource = demoNDMSMode(d.cfg, nas), "ndms"
 	}
 	for i, c := range d.cfg.Clients {
-		mac := c.MAC
-		if parsed, err := net.ParseMAC(mac); err == nil {
-			mac = parsed.String()
-		}
-		// Only an explicit mode or target overrides NDMS. An identity-only row
-		// keeps its name and the discovered or NDMS routing.
-		explicit := c.Mode != model.ModeInherit || c.Target != ""
-		if j := slices.IndexFunc(out, func(dev daemon.Device) bool { return dev.MAC == mac }); j >= 0 {
-			out[j].Client = c.Name
-			if explicit {
-				out[j].Mode, out[j].RoutingSource = c.Mode, "manual"
-			}
-			continue
-		}
+		out = demoApplyDeviceClient(out, i, c)
+	}
+	return out
+}
+
+// demoApplyDeviceClient keeps the first row's address and overrides its routing
+// only for a client with an explicit mode or target.
+func demoApplyDeviceClient(out []daemon.Device, index int, c model.Client) []daemon.Device {
+	mac := c.MAC
+	if parsed, err := net.ParseMAC(mac); err == nil {
+		mac = parsed.String()
+	}
+	j := slices.IndexFunc(out, func(dev daemon.Device) bool { return dev.MAC == mac })
+	if j < 0 {
 		ip := c.IP
 		if ip == "" {
-			ip = "192.168.7." + string(rune('1'+i%9)) + "0"
+			ip = "192.168.7." + string(rune('1'+index%9)) + "0"
 		}
-		dev := daemon.Device{MAC: mac, IP: ip, Client: c.Name, Mode: c.Mode, RoutingSource: "network"}
-		if explicit {
-			dev.RoutingSource = "manual"
-		}
-		out = append(out, dev)
+		j = len(out)
+		out = append(out, daemon.Device{MAC: mac, IP: ip, Mode: model.ModeInherit, RoutingSource: "network"})
+	}
+	out[j].Client = c.Name
+	if c.Mode != model.ModeInherit || c.Target != "" {
+		out[j].Mode, out[j].RoutingSource = c.Mode, "manual"
 	}
 	return out
 }
@@ -293,7 +294,8 @@ func (d *Demo) demoHosts(tag string) []string {
 	for _, g := range d.cfg.Groups {
 		if !g.Disabled && demoActive(d.cfg, d.cfg.GroupTarget(&g)) == tag {
 			for e := range g.ActiveEntries() {
-				out = append(out, strings.TrimPrefix(e, "*."), "www."+strings.TrimPrefix(e, "*."))
+				host := strings.TrimPrefix(e, "*.")
+				out = append(out, host, "www."+host)
 			}
 		}
 	}
@@ -515,30 +517,35 @@ func (d *Demo) UpdateGeo(_ context.Context, id string) error {
 
 // syncGeoLocked makes only reachable remote databases available; local fixtures need no exit.
 func (d *Demo) syncGeoLocked(id string) error {
+	databases := d.cfg.GeoIP.Databases
+	if id != "" {
+		i := slices.IndexFunc(databases, func(db model.GeoIPDatabase) bool { return db.ID == id })
+		if i < 0 {
+			return fmt.Errorf("unknown database %q", id)
+		}
+		databases = databases[i : i+1]
+	}
+	return d.syncGeoRemotesLocked(databases, id != "")
+}
+
+// syncGeoRemotesLocked checks the exit once, before marking the first eligible remote available.
+func (d *Demo) syncGeoRemotesLocked(databases []model.GeoIPDatabase, includeDisabled bool) error {
 	via := d.cfg.GeoIP.DownloadVia
 	checkRoute := via != "" && via != model.TargetDirect
-	for _, db := range d.cfg.GeoIP.Databases {
-		if id == "" && !db.Enabled || id != "" && db.ID != id {
+	for _, db := range databases {
+		if db.File != "" || !includeDisabled && !db.Enabled {
 			continue
 		}
-		if db.File == "" {
-			if checkRoute {
-				if issue := demoConnectionIssue(d.cfg, via); issue != "" {
-					return fmt.Errorf("GeoIP download via %q: %s", via, issue)
-				}
-				checkRoute = false
+		if checkRoute {
+			if issue := demoConnectionIssue(d.cfg, via); issue != "" {
+				return fmt.Errorf("GeoIP download via %q: %s", via, issue)
 			}
-			if d.geoFetched == nil {
-				d.geoFetched = map[string]bool{}
-			}
-			d.geoFetched[db.ID] = true
+			checkRoute = false
 		}
-		if id != "" {
-			return nil
+		if d.geoFetched == nil {
+			d.geoFetched = map[string]bool{}
 		}
-	}
-	if id != "" {
-		return fmt.Errorf("unknown database %q", id)
+		d.geoFetched[db.ID] = true
 	}
 	return nil
 }
@@ -552,26 +559,30 @@ func (d *Demo) LookupGeo(ip netip.Addr, id string) (daemon.GeoLookup, error) {
 		if id == "" && !db.Enabled || id != "" && db.ID != id {
 			continue
 		}
-		r := daemon.GeoLookupResult{ID: db.ID, Name: db.DisplayName(), Enabled: db.Enabled, Kind: demoKind(db), Country: demoLabel(demoGeo, ip)}
-		if db.IsCategory() {
-			r.Country = demoLabel(demoCategories, ip)
-		}
-		if !d.geoPresent(db) {
-			r.Country, r.Error = "", "database not downloaded yet"
-		}
-		switch {
-		case r.Country == "":
-		case db.IsCategory():
-			if !slices.Contains(out.Categories, r.Country) {
-				out.Categories = append(out.Categories, r.Country)
-			}
-		case out.Country == "":
-			out.Country, out.Database = r.Country, db.ID
-		}
-		out.Results = append(out.Results, r)
+		d.appendGeoLookup(&out, ip, db)
 	}
 	if id != "" && len(out.Results) == 0 {
 		return out, fmt.Errorf("unknown database %q", id)
 	}
 	return out, nil
+}
+
+// appendGeoLookup adds the database's row and updates the summary. The caller holds d.mu.
+func (d *Demo) appendGeoLookup(out *daemon.GeoLookup, ip netip.Addr, db model.GeoIPDatabase) {
+	r := daemon.GeoLookupResult{ID: db.ID, Name: db.DisplayName(), Enabled: db.Enabled, Kind: demoKind(db)}
+	switch {
+	case !d.geoPresent(db):
+		r.Error = "database not downloaded yet"
+	case r.Kind == geoip.KindCategory:
+		r.Country = demoLabel(demoCategories, ip)
+		if r.Country != "" && !slices.Contains(out.Categories, r.Country) {
+			out.Categories = append(out.Categories, r.Country)
+		}
+	default:
+		r.Country = demoLabel(demoGeo, ip)
+		if r.Country != "" && out.Country == "" {
+			out.Country, out.Database = r.Country, db.ID
+		}
+	}
+	out.Results = append(out.Results, r)
 }

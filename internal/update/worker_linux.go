@@ -133,26 +133,36 @@ func (m *Manager) packageSigningAsset() string {
 	}
 	switch m.platform {
 	case "entware":
-		service := filepath.Join(m.prefix, "etc/init.d/S99keenproxy")
-		if m.arch != "386" && regularFile(filepath.Join(m.prefix, "bin/keenproxy"), true) &&
-			migrationController(service, "# KeenProxy Entware service") &&
-			executableFile(filepath.Join(m.prefix, "etc/init.d/rc.unslung")) &&
-			regularFile(filepath.Join(m.prefix, "bin/opkg"), true) {
-			return "keenproxy.pem"
-		}
+		return m.entwarePackageSigningAsset()
 	case "openwrt":
-		service := filepath.Join(m.prefix, "etc/init.d/keenproxy")
-		if !regularFile(filepath.Join(m.prefix, "usr/bin/keenproxy"), true) ||
-			!migrationController(service, "# KeenProxy OpenWrt service") {
-			return ""
-		}
-		release := filepath.Join(m.prefix, "etc/openwrt_release")
-		if hasOpenWrtAPK(m.prefix) && openWrtFirmware(release, "25.12") {
-			return "keenproxy.pem"
-		}
-		if regularFile(filepath.Join(m.prefix, "bin/opkg"), true) && openWrtFirmware(release, "24.10") {
-			return "keenproxy.pub"
-		}
+		return m.openWrtPackageSigningAsset()
+	}
+	return ""
+}
+
+func (m *Manager) entwarePackageSigningAsset() string {
+	service := filepath.Join(m.prefix, "etc/init.d/S99keenproxy")
+	if m.arch != "386" && regularFile(filepath.Join(m.prefix, "bin/keenproxy"), true) &&
+		migrationController(service, "# KeenProxy Entware service") &&
+		executableFile(filepath.Join(m.prefix, "etc/init.d/rc.unslung")) &&
+		regularFile(filepath.Join(m.prefix, "bin/opkg"), true) {
+		return "keenproxy.pem"
+	}
+	return ""
+}
+
+func (m *Manager) openWrtPackageSigningAsset() string {
+	service := filepath.Join(m.prefix, "etc/init.d/keenproxy")
+	if !regularFile(filepath.Join(m.prefix, "usr/bin/keenproxy"), true) ||
+		!migrationController(service, "# KeenProxy OpenWrt service") {
+		return ""
+	}
+	release := filepath.Join(m.prefix, "etc/openwrt_release")
+	if hasOpenWrtAPK(m.prefix) && openWrtFirmware(release, "25.12") {
+		return "keenproxy.pem"
+	}
+	if regularFile(filepath.Join(m.prefix, "bin/opkg"), true) && openWrtFirmware(release, "24.10") {
+		return "keenproxy.pub"
 	}
 	return ""
 }

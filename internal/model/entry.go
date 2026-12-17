@@ -57,18 +57,32 @@ func ParseEntry(s string) (Entry, error) {
 		return Entry{Kind: EntryPrefix, Prefix: netip.PrefixFrom(a, a.BitLen())}, nil
 	}
 
-	d := strings.TrimPrefix(strings.TrimPrefix(s, "*"), ".")
-	d = strings.TrimSuffix(d, ".")
-	ascii, err := idna.Lookup.ToASCII(d)
+	domain, ok := normalizeEntryDomain(s)
+	if !ok {
+		return Entry{}, fmt.Errorf("not a domain, IP, or subnet: %q", s)
+	}
+	return Entry{Kind: EntryDomain, Domain: domain}, nil
+}
+
+// normalizeEntryDomain validates the suffix after address parsing has failed.
+func normalizeEntryDomain(s string) (string, bool) {
+	d, star := strings.CutPrefix(s, "*")
+	d, leadingDot := strings.CutPrefix(d, ".")
+	ascii, err := idna.Lookup.ToASCII(strings.TrimSuffix(d, "."))
+	if err != nil {
+		return "", false
+	}
 	ascii = strings.ToLower(ascii)
 	// IDNA can introduce ASCII dots at the edges of a single numeric label.
 	label := strings.Trim(ascii, ".")
-	if err != nil || (label != "" && strings.Trim(label, "0123456789") == "") ||
-		(!strings.Contains(ascii, ".") &&
-			(!singleDomainLabel.MatchString(ascii) || strings.HasPrefix(s, "*") && !strings.HasPrefix(s, "*."))) {
-		return Entry{}, fmt.Errorf("not a domain, IP, or subnet: %q", s)
+	if label != "" && strings.Trim(label, "0123456789") == "" {
+		return "", false
 	}
-	return Entry{Kind: EntryDomain, Domain: ascii}, nil
+	if strings.Contains(ascii, ".") {
+		return ascii, true
+	}
+	// A wildcard on a single label requires the explicit "*." prefix.
+	return ascii, singleDomainLabel.MatchString(ascii) && (!star || leadingDot)
 }
 
 func entryValue(s string) string {
@@ -103,6 +117,11 @@ func ParseUpstream(s string) (Upstream, error) {
 	if err != nil {
 		return Upstream{}, err
 	}
+	return upstreamFromURL(u, s)
+}
+
+// upstreamFromURL applies transport defaults and keeps the raw input for diagnostics.
+func upstreamFromURL(u *url.URL, raw string) (Upstream, error) {
 	up := Upstream{Kind: UpstreamKind(u.Scheme), Host: u.Hostname()}
 	switch up.Kind {
 	case UpstreamUDP:
@@ -119,7 +138,7 @@ func ParseUpstream(s string) (Upstream, error) {
 		return Upstream{}, fmt.Errorf("unknown scheme %q (expected https, tls, or udp)", u.Scheme)
 	}
 	if up.Host == "" {
-		return Upstream{}, fmt.Errorf("missing server address in %q", s)
+		return Upstream{}, fmt.Errorf("missing server address in %q", raw)
 	}
 	if p := u.Port(); p != "" {
 		n, err := strconv.ParseUint(p, 10, 16)

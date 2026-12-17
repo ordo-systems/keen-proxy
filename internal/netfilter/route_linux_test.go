@@ -17,9 +17,10 @@ type routingFixture struct {
 	rules                   [][]byte
 	ruleDumpErr             error
 	routes                  []netlink.Route
+	routeListErr            error
 	links                   map[int]netlink.Link
 	addRouteErr, addRuleErr error
-	delRouteErr             error
+	delRouteErr, delRuleErr error
 	calls                   []string
 }
 
@@ -33,6 +34,9 @@ func (f *routingFixture) dumpIPv4Rules(visit func([]byte) bool) error {
 }
 
 func (f *routingFixture) RouteListFiltered(_ int, filter *netlink.Route, _ uint64) ([]netlink.Route, error) {
+	if f.routeListErr != nil {
+		return nil, f.routeListErr
+	}
 	var routes []netlink.Route
 	for _, route := range f.routes {
 		if route.Table == filter.Table {
@@ -61,7 +65,7 @@ func (f *routingFixture) RouteAdd(*netlink.Route) error {
 
 func (f *routingFixture) RuleDel(*netlink.Rule) error {
 	f.calls = append(f.calls, "delete rule")
-	return nil
+	return f.delRuleErr
 }
 
 func (f *routingFixture) RouteDel(*netlink.Route) error {
@@ -160,6 +164,88 @@ func TestTProxyRouteAcquisitionOnlyReleasesOwnedObjects(t *testing.T) {
 			}
 			if calls := tc.fixture.calls; !slices.Equal(calls, tc.want) {
 				t.Fatalf("routing changes = %v, want %v", calls, tc.want)
+			}
+		})
+	}
+}
+
+func TestTProxyRouteLeaseReleaseRetainsFailedObjects(t *testing.T) {
+	ruleErr := errors.New("synthetic rule release failure")
+	routeErr := errors.New("synthetic route release failure")
+	f := &routingFixture{delRuleErr: ruleErr, delRouteErr: routeErr}
+	lease := &TProxyRouteLease{ops: f, rule: &netlink.Rule{Mark: 0x400}, route: &netlink.Route{Table: 101}}
+	const ruleMessage = "remove ip rule fwmark 0x400: synthetic rule release failure"
+	check := func(step, wantDiagnostic string, wantCalls []string, causes ...error) {
+		t.Helper()
+		f.calls = nil
+		err := lease.Release()
+		if (err == nil) != (wantDiagnostic == "") || (err != nil && err.Error() != wantDiagnostic) {
+			t.Fatalf("%s: release error = %v, want %q", step, err, wantDiagnostic)
+		}
+		for _, cause := range causes {
+			if !errors.Is(err, cause) {
+				t.Errorf("%s: release error %v does not wrap %v", step, err, cause)
+			}
+		}
+		if !slices.Equal(f.calls, wantCalls) {
+			t.Errorf("%s: release operations = %v, want %v", step, f.calls, wantCalls)
+		}
+	}
+
+	both := []string{"delete rule", "delete route"}
+	check("both failures", ruleMessage+"\nremove local default route in table 101: synthetic route release failure",
+		both, ruleErr, routeErr)
+	f.delRouteErr = unix.ESRCH
+	check("route already absent", ruleMessage, both, ruleErr)
+	f.delRuleErr = unix.ESRCH
+	check("rule already absent", "", []string{"delete rule"})
+	check("ownership cleared", "", nil)
+}
+
+func TestTProxyRouteAcquireFailureResults(t *testing.T) {
+	p := TProxyRoute{Mark: 0x400, Table: 101}
+	_, def, _ := net.ParseCIDR("0.0.0.0/0")
+	route := netlink.Route{Dst: def, Table: p.Table, LinkIndex: 1, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST}
+	addErr := errors.New("synthetic route add failure")
+	listErr := errors.New("synthetic route inspection failure")
+	ruleErr := errors.New("synthetic rule add failure")
+	cleanupErr := errors.New("synthetic route cleanup failure")
+	for _, tt := range []struct {
+		name, diagnostic string
+		fixture          routingFixture
+		causes           []error
+		calls            []string
+	}{
+		{
+			name: "route_add_failed", diagnostic: "local default route in table 101: synthetic route add failure",
+			fixture: routingFixture{addRouteErr: addErr},
+			causes:  []error{addErr}, calls: []string{"add route"},
+		},
+		{
+			name: "existing_route_inspection_failed", diagnostic: "inspect local default route in table 101: synthetic route inspection failure",
+			fixture: routingFixture{addRouteErr: unix.EEXIST, routeListErr: listErr},
+			causes:  []error{listErr}, calls: []string{"add route"},
+		},
+		{
+			name: "rule_add_and_cleanup_failed",
+			diagnostic: "ip rule fwmark 0x400: synthetic rule add failure\n" +
+				"remove local default route in table 101: synthetic route cleanup failure",
+			fixture: routingFixture{addRuleErr: ruleErr, delRouteErr: cleanupErr},
+			causes:  []error{ruleErr, cleanupErr}, calls: []string{"add route", "add rule", "delete route"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			lease, err := p.acquire(&tt.fixture, &route)
+			if lease != nil || err == nil || err.Error() != tt.diagnostic {
+				t.Fatalf("acquire = lease %v, error %v; want nil lease and %q", lease, err, tt.diagnostic)
+			}
+			for _, cause := range tt.causes {
+				if !errors.Is(err, cause) {
+					t.Errorf("error %v does not wrap %v", err, cause)
+				}
+			}
+			if !slices.Equal(tt.fixture.calls, tt.calls) {
+				t.Errorf("route and rule operations = %v, want %v", tt.fixture.calls, tt.calls)
 			}
 		})
 	}

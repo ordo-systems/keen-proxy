@@ -219,23 +219,10 @@ func (d *Daemon) RefreshSubscription(ctx context.Context, id string) error {
 // same source and enabled state.
 func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) error {
 	d.mu.Lock()
-	if d.cfg == nil || d.closed {
+	sub, st, err := d.admitSubscriptionRefreshLocked(id)
+	if err != nil {
 		d.mu.Unlock()
-		return fmt.Errorf("daemon is not running")
-	}
-	sub := d.cfg.SubscriptionByID(id)
-	if sub == nil {
-		d.mu.Unlock()
-		return fmt.Errorf("unknown subscription %q", id)
-	}
-	if sub.Disabled {
-		d.mu.Unlock()
-		return fmt.Errorf("subscription %q is disabled", id)
-	}
-	st := d.subStateLocked(id)
-	if st.cancelFetch != nil {
-		d.mu.Unlock()
-		return fmt.Errorf("subscription %q is already refreshing", id)
+		return err
 	}
 	fetchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -287,6 +274,26 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	return d.applyPendingLocked(ctx, id, false)
 }
 
+// admitSubscriptionRefreshLocked checks whether the caller can reserve a
+// fetch slot. The caller must take ownership before releasing the daemon lock.
+func (d *Daemon) admitSubscriptionRefreshLocked(id string) (*model.Subscription, *subState, error) {
+	if d.cfg == nil || d.closed {
+		return nil, nil, fmt.Errorf("daemon is not running")
+	}
+	sub := d.cfg.SubscriptionByID(id)
+	if sub == nil {
+		return nil, nil, fmt.Errorf("unknown subscription %q", id)
+	}
+	if sub.Disabled {
+		return nil, nil, fmt.Errorf("subscription %q is disabled", id)
+	}
+	st := d.subStateLocked(id)
+	if st.cancelFetch != nil {
+		return nil, nil, fmt.Errorf("subscription %q is already refreshing", id)
+	}
+	return sub, st, nil
+}
+
 // fetchBackoff spaces repeated download failures from 30 s up to 10 min.
 func fetchBackoff(failures int) time.Duration {
 	d := 30 * time.Second
@@ -318,11 +325,10 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) 
 	p := st.pending
 	// Rebase onto the current config so concurrent user edits survive.
 	next, changed := stageRefreshedConfig(d.cfg, id, p.servers)
+	st.pending = nil
 	if !changed {
-		st.pending = nil
 		return nil
 	}
-	st.pending = nil
 	err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, force)
 	if err != nil && !errors.Is(err, ErrConfigNotSaved) {
 		if errors.Is(err, engine.ErrRestartDeferred) {
@@ -919,22 +925,33 @@ func prepareSubscriptionChanges(prev, next *model.Config) {
 		if old == nil {
 			continue
 		}
-		if s.Mode == model.SubscriptionManual && s.Selected == "" && old.SelectionRequired {
-			s.SelectionRequired = true
-		}
-		if old.URL != s.URL {
+		sourceChanged := old.URL != s.URL
+		prepareManualSubscriptionSelection(old, s, sourceChanged)
+		if sourceChanged {
 			s.ManualBackups = nil
 			if changed == nil {
 				changed = make(map[string]bool)
 			}
 			changed[s.ID] = true
-			if s.Mode == model.SubscriptionManual && (s.Selected != "" || old.Selected != "" || old.SelectionRequired) {
-				s.Selected, s.SelectionRequired = "", true
-			}
 		}
 	}
 	if len(changed) > 0 {
 		next.Connections = slices.DeleteFunc(next.Connections, func(cn model.Connection) bool { return changed[cn.Subscription] })
+	}
+}
+
+// prepareManualSubscriptionSelection keeps a lost manual choice blocked and
+// invalidates pins when the feed's source changes.
+func prepareManualSubscriptionSelection(old, s *model.Subscription, sourceChanged bool) {
+	if s.Mode != model.SubscriptionManual {
+		return
+	}
+	if sourceChanged && (s.Selected != "" || old.Selected != "") {
+		s.Selected, s.SelectionRequired = "", true
+		return
+	}
+	if s.Selected == "" && old.SelectionRequired {
+		s.SelectionRequired = true
 	}
 }
 

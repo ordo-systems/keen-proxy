@@ -440,6 +440,12 @@ func TestConfigRequestJSON(t *testing.T) {
 					if w.Code != wantCode {
 						t.Errorf("status = %d, want %d: %s", w.Code, wantCode, w.Body)
 					}
+					if route.method == http.MethodPost && tt.valid {
+						var got map[string]any
+						if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got) != 1 || got["ok"] != true {
+							t.Errorf("validation acknowledgment = %s (%v), want {\"ok\":true}", w.Body, err)
+						}
+					}
 					if d.applyCalls != wantCalls {
 						t.Errorf("Apply calls = %d, want %d", d.applyCalls, wantCalls)
 					}

@@ -799,6 +799,8 @@ func TestTopologyIPv6DefaultsProtectIngressOnly(t *testing.T) {
 	}{
 		{"dual stack", nil, []string{"br-home"}},
 		{"IPv4-only kernel", unix.EAFNOSUPPORT, []string{"br-home", "out-port"}},
+		{"IPv6 protocol unsupported", unix.EPROTONOSUPPORT, []string{"br-home", "out-port"}},
+		{"IPv6 operation unsupported", unix.EOPNOTSUPP, []string{"br-home", "out-port"}},
 		{"failed IPv6 dump", unix.EIO, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -899,12 +901,14 @@ func TestProtectedPrefixesRejectsMixedMultipathNexthops(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "multipath") {
 		t.Fatalf("mixed multipath nexthops must be rejected, got %v", err)
 	}
-	// A better single route makes a worse mixed multipath irrelevant.
+	// A better single route makes a worse mixed multipath irrelevant in either dump order.
 	better := netlink.Route{Dst: dst, Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, Priority: 5, LinkIndex: 2}
 	mixed.Priority = 20
-	got, err := snapshotProtectedPrefixes(links, []netlink.Route{better, mixed}, lan)
-	if err != nil || !slices.Contains(got, netip.MustParsePrefix("203.0.113.0/24")) {
-		t.Fatalf("worse mixed route must not poison a better single route: %v, %v", got, err)
+	for i, routes := range [][]netlink.Route{{better, mixed}, {mixed, better}} {
+		got, err := snapshotProtectedPrefixes(links, routes, lan)
+		if err != nil || !slices.Contains(got, netip.MustParsePrefix("203.0.113.0/24")) {
+			t.Fatalf("dump order %d: worse mixed route must not poison a better single route: %v, %v", i, got, err)
+		}
 	}
 }
 

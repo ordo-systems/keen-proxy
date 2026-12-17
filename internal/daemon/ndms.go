@@ -89,15 +89,7 @@ func (s *ndmsState) candidate(cfg *model.Config) (ndmsRouting, bool) {
 		return ndmsRouting{}, false
 	}
 	accepted := s.acceptedFor(cfg)
-	projectionChanged := accepted.profiles == nil || accepted.inheritUnassigned != cfg.NDMSInheritUnassigned
-	if !projectionChanged {
-		for p := range cfg.NDMSRoutingProfiles() {
-			if accepted.profiles[p.ID] != cfg.NDMSProfileParticipates(p) {
-				projectionChanged = true
-				break
-			}
-		}
-	}
+	projectionChanged := !accepted.matchesProfileProjection(cfg)
 	hosts := s.latest.hosts
 	if s.readReason(cfg) != "" {
 		if accepted.profiles == nil || !projectionChanged {
@@ -110,6 +102,26 @@ func (s *ndmsState) candidate(cfg *model.Config) (ndmsRouting, bool) {
 		accepted.hosts = hosts
 		return accepted, false
 	}
+	return accepted.reproject(cfg, hosts, projectionChanged), true
+}
+
+// matchesProfileProjection compares participation and inheritance on the
+// overlay selected by acceptedFor, which rejects different mapped IDs.
+func (r ndmsRouting) matchesProfileProjection(cfg *model.Config) bool {
+	if r.profiles == nil || r.inheritUnassigned != cfg.NDMSInheritUnassigned {
+		return false
+	}
+	for p := range cfg.NDMSRoutingProfiles() {
+		if r.profiles[p.ID] != cfg.NDMSProfileParticipates(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// reproject builds fresh member assignments and shares the selected raw host
+// table. It retains the accepted profile map only when the projection is unchanged.
+func (accepted ndmsRouting) reproject(cfg *model.Config, hosts map[string]string, projectionChanged bool) ndmsRouting {
 	routing := ndmsRouting{
 		profiles: accepted.profiles, hosts: hosts, members: make(map[string]string, len(hosts)),
 		inheritUnassigned: cfg.NDMSInheritUnassigned,
@@ -126,7 +138,7 @@ func (s *ndmsState) candidate(cfg *model.Config) (ndmsRouting, bool) {
 		}
 		routing.members[mac] = routing.participatingID(id)
 	}
-	return routing, true
+	return routing
 }
 
 // controls distinguishes a missing explicit router policy from an unmapped one.
@@ -169,26 +181,31 @@ func (d *Daemon) pollNDMS(ctx context.Context) (ndmsSnapshot, string) {
 func (d *Daemon) NDMSPolicy() NDMSPolicyStatus {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	status := NDMSPolicyStatus{State: "ready", Policies: slices.Clone(d.ndms.latest.policies), Reason: d.ndms.readReason(d.cfg)}
-	if status.Policies == nil {
-		status.Policies = []NDMSPolicy{}
-	}
+	catalog := d.ndms.latest.policies
+	policies := append([]NDMSPolicy{}, catalog...) // an owned list, including when empty
+	reason := d.ndms.readReason(d.cfg)
 	accepted := d.ndms.acceptedFor(d.cfg)
-	if status.Reason == "" && ndmsConfigured(d.cfg) && d.startupBlocked == nil && !d.ndms.matches(accepted) {
-		status.Reason = ndmsRead // the latest router state is not in the accepted plan yet
+	if reason == "" && ndmsConfigured(d.cfg) && d.startupBlocked == nil && !d.ndms.matches(accepted) {
+		reason = ndmsRead // the latest router state is not in the accepted plan yet
 	}
+	return NDMSPolicyStatus{
+		State:    ndmsPolicyState(reason, catalog != nil, len(accepted.profiles) != 0),
+		Policies: policies,
+		Reason:   reason,
+	}
+}
+
+// ndmsPolicyState treats a discovered catalog (even if empty) or a matching
+// retained overlay as selectable unless the platform is unsupported.
+func ndmsPolicyState(reason string, hasCatalog, hasAccepted bool) string {
 	switch {
-	case status.Reason == "":
-	case status.Reason == ndmsPlatform && len(accepted.profiles) == 0:
-		// Only a real platform without an accepted overlay is unsupported. A
-		// retained overlay keeps its catalog selectable while it still applies.
-		status.State = "unsupported"
-	case d.ndms.latest.policies != nil || len(accepted.profiles) != 0:
-		// A catalog read at least once (even an empty one) or a retained
-		// overlay keeps the selection usable while the reason is reported.
-		status.State = "stale"
+	case reason == "":
+		return "ready"
+	case reason == ndmsPlatform && !hasAccepted:
+		return "unsupported"
+	case hasCatalog || hasAccepted:
+		return "stale"
 	default:
-		status.State = "unavailable"
+		return "unavailable"
 	}
-	return status
 }

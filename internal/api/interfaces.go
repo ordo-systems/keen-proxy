@@ -757,25 +757,7 @@ func isVPNTunnelKind(kind string) bool {
 // interfaceUplinkWarnings projects WAN, firmware and default-route hints onto
 // connected master/port families. It does not establish who uses the routes.
 func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, lan model.LAN, detected map[string]string) (warnings, manualWAN map[string]string, aliases map[string]bool) {
-	names := make(map[int]string, len(links))
-	manualWAN = make(map[string]string)
-	aliases = make(map[string]bool)
-	for _, link := range links {
-		info := topology.links[link.Index]
-		if info.name != link.Name {
-			continue // Do not attribute an old kernel index to a replacement device.
-		}
-		names[link.Index] = link.Name
-		for _, alias := range info.aliases {
-			if lan.IsWAN(alias) {
-				manualWAN[link.Name] = fmt.Sprintf("matches configured WAN alternative name %q", alias)
-				aliases[alias] = true
-			}
-		}
-		if lan.IsWAN(link.Name) {
-			manualWAN[link.Name] = "configured WAN interface"
-		}
-	}
+	names, manualWAN, aliases := configuredInterfaceUplinks(links, topology.links, lan)
 	neighbors := make(map[string][]string)
 	for _, link := range links {
 		name, master := names[link.Index], names[topology.links[link.Index].master]
@@ -800,6 +782,31 @@ func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, 
 	}
 	extendUplinkWarnings(warnings, neighbors)
 	return warnings, manualWAN, aliases
+}
+
+// configuredInterfaceUplinks returns links confirmed by the topology snapshot
+// and their direct configured WAN evidence, including alternative names.
+func configuredInterfaceUplinks(links []net.Interface, topology map[int]kernelInterface, lan model.LAN) (names map[int]string, manualWAN map[string]string, aliases map[string]bool) {
+	names = make(map[int]string, len(links))
+	manualWAN = make(map[string]string)
+	aliases = make(map[string]bool)
+	for _, link := range links {
+		info := topology[link.Index]
+		if info.name != link.Name {
+			continue // Do not attribute an old kernel index to a replacement device.
+		}
+		names[link.Index] = link.Name
+		for _, alias := range info.aliases {
+			if lan.IsWAN(alias) {
+				manualWAN[link.Name] = fmt.Sprintf("matches configured WAN alternative name %q", alias)
+				aliases[alias] = true
+			}
+		}
+		if lan.IsWAN(link.Name) {
+			manualWAN[link.Name] = "configured WAN interface"
+		}
+	}
+	return names, manualWAN, aliases
 }
 
 func extendUplinkWarnings(warnings map[string]string, neighbors map[string][]string) {

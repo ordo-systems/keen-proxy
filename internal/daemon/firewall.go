@@ -380,16 +380,20 @@ func (d *Daemon) applyAndVerifyFirewall(ctx context.Context, event *journal.Fire
 		}
 		return
 	}
+	d.verifyFirewallRecovery(ctx, event)
+}
+
+// verifyFirewallRecovery checks the installed plan before activating FakeIP.
+func (d *Daemon) verifyFirewallRecovery(ctx context.Context, event *journal.FirewallEvent) {
 	event.After = journalFirewallCheck(d.opt.Firewall.Check(ctx, d.plan))
 	if event.After != nil {
-		if isNativeNFT(d.plan) && event.After.Reason == "nft_output_unsupported" {
-			d.planPending = true
-			event.Outcome = "inspect_unsupported"
-			return // Retry only once we can observe the ruleset again.
-		}
+		native := isNativeNFT(d.plan)
 		// Retry even if the jumps reappear before the next check.
-		d.planPending = d.plan.FakeIP || isNativeNFT(d.plan)
+		d.planPending = d.plan.FakeIP || native
 		event.Outcome = "verify_failed"
+		if native && event.After.Reason == "nft_output_unsupported" {
+			event.Outcome = "inspect_unsupported" // Wait until the ruleset is observable again.
+		}
 		return
 	}
 	if err := d.activateFakeIP(); err != nil {

@@ -140,7 +140,8 @@ func (d *directRouting) populateClientClasses(base []clientSourceClass, clients 
 	var variants map[string][]clientSourceClass
 	var classBases map[string]string
 	for _, p := range clients {
-		baseTag, tag := clientClass(p), ""
+		baseTag := clientClass(p)
+		tag := baseTag
 		if d.applies(p) {
 			sum := sha256.Sum256([]byte(baseTag + "\x00" + p.directSource.IPv4 + "\x00" + p.directSource.IPv6))
 			tag = boundClientClassPrefix + hex.EncodeToString(sum[:])
@@ -152,11 +153,19 @@ func (d *directRouting) populateClientClasses(base []clientSourceClass, clients 
 				variants[baseTag] = append(variants[baseTag], clientSourceClass{tag: tag, base: baseTag, directSource: p.directSource})
 				classBases[tag] = baseTag
 			}
-		} else {
-			tag = baseTag
 		}
 		byClass[tag] = append(byClass[tag], p.source.String())
 	}
+	classes := orderedClientClasses(base, byClass, variants, inline)
+	if len(byClass) != 0 {
+		return nil, nil, errors.New("missing compiled client routing class")
+	}
+	return classes, classBases, nil
+}
+
+// orderedClientClasses emits each base followed by its variants and removes
+// their membership entries, leaving any unmatched tags for the caller.
+func orderedClientClasses(base []clientSourceClass, byClass map[string][]string, variants map[string][]clientSourceClass, inline bool) []clientSourceClass {
 	// Inline routing emits only occupied classes, including bound variants.
 	capacity := len(base)
 	if inline {
@@ -180,10 +189,7 @@ func (d *directRouting) populateClientClasses(base []clientSourceClass, clients 
 			add(variant)
 		}
 	}
-	if len(byClass) != 0 {
-		return nil, nil, errors.New("missing compiled client routing class")
-	}
-	return classes, classBases, nil
+	return classes
 }
 
 func (d *directRouting) metadata() (map[string]model.DirectSource, map[string]string) {

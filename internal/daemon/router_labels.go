@@ -26,21 +26,26 @@ func readRouterLabels(ctx context.Context, client *http.Client, base string) map
 	}
 	labels := make(map[string]string)
 	for _, raw := range rows {
-		row, ok := ndmsObject(raw)
-		if !ok {
-			continue
-		}
-		value, _ := ndmsString(row["mac"])
-		mac, err := net.ParseMAC(value)
-		name, _ := ndmsString(row["name"])
-		if err != nil || len(mac) != 6 || len(name) > 253 || strings.IndexFunc(name, unsafeLabelRune) >= 0 {
-			continue
-		}
-		if name = strings.TrimSpace(name); name != "" {
+		if mac, name := parseRouterLabel(raw); name != "" {
 			labels[mac.String()] = name
 		}
 	}
 	return labels
+}
+
+// parseRouterLabel validates the wire name before trimming display whitespace.
+func parseRouterLabel(raw json.RawMessage) (net.HardwareAddr, string) {
+	row, ok := ndmsObject(raw)
+	if !ok {
+		return nil, ""
+	}
+	value, _ := ndmsString(row["mac"])
+	mac, err := net.ParseMAC(value)
+	name, _ := ndmsString(row["name"])
+	if err != nil || len(mac) != 6 || len(name) > 253 || strings.IndexFunc(name, unsafeLabelRune) >= 0 {
+		return nil, ""
+	}
+	return mac, strings.TrimSpace(name)
 }
 
 func unsafeLabelRune(r rune) bool {
@@ -61,15 +66,7 @@ type clientIdentity struct {
 // Publish only unambiguous observed owners. Never resolve a historical address
 // against today's devices, or take the daemon lock from a traffic callback.
 func (d *Daemon) publishClientsLocked(now time.Time) {
-	manual := map[string]string{}
-	if cfg := d.live.Load(); cfg != nil {
-		for _, c := range cfg.Clients {
-			// A large imported name must not evict the event from the journal.
-			if mac, err := net.ParseMAC(c.MAC); err == nil && len(c.Name) <= 253 && strings.IndexFunc(c.Name, unsafeLabelRune) < 0 {
-				manual[mac.String()] = c.Name
-			}
-		}
-	}
+	manual := d.journalManualClientNames()
 	snapshot := clientSnapshot{observedUntil: d.observedUntil, labelsUntil: d.labelsUntil, owners: make(map[netip.Addr]clientIdentity)}
 	for ip, mac := range devices.IPv4Owners(d.neighbors) {
 		if mac == "" || d.observedOwners[ip] != mac {
@@ -82,6 +79,20 @@ func (d *Daemon) publishClientsLocked(now time.Time) {
 		snapshot.owners[ip] = item
 	}
 	d.journalClients.Store(&snapshot)
+}
+
+// journalManualClientNames indexes configured names that can safely enter an event.
+func (d *Daemon) journalManualClientNames() map[string]string {
+	manual := map[string]string{}
+	if cfg := d.live.Load(); cfg != nil {
+		for _, c := range cfg.Clients {
+			// A large imported name must not evict the event from the journal.
+			if mac, err := net.ParseMAC(c.MAC); err == nil && len(c.Name) <= 253 && strings.IndexFunc(c.Name, unsafeLabelRune) < 0 {
+				manual[mac.String()] = c.Name
+			}
+		}
+	}
+	return manual
 }
 
 func (d *Daemon) clientName(ip netip.Addr) string {

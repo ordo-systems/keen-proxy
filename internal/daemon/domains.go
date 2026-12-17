@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"slices"
 	"sort"
 	"strings"
@@ -71,26 +72,9 @@ func (d *Daemon) observeDomainReply(name string, m *dns.Msg, receivedAt time.Tim
 	if len(addresses) == 0 {
 		return dnsfront.AnswerRoute{}
 	}
-	check := func() bool {
-		for _, tag := range tags {
-			set := d.eng.RuleSetAt(generation, tag)
-			if set == nil {
-				return false
-			}
-			// A generated fallback set is exactly one ip_cidr rule.
-			ipSets := set.ExtractIPSet()
-			if len(ipSets) != 1 {
-				return false
-			}
-			for _, ip := range addresses {
-				if !ipSets[0].Contains(ip) {
-					return false
-				}
-			}
-		}
-		return d.eng.Generation() == generation
-	}
-	route := dnsfront.AnswerRoute{Check: check}
+	route := dnsfront.AnswerRoute{Check: func() bool {
+		return d.domainReplyRoutesReady(generation, tags, addresses)
+	}}
 	if cacheable {
 		route.Publish = func() {
 			if pub.Revision > d.domainPublished.Load() && d.domainFirstQueued.CompareAndSwap(false, true) {
@@ -99,6 +83,28 @@ func (d *Daemon) observeDomainReply(name string, m *dns.Msg, receivedAt time.Tim
 		}
 	}
 	return route
+}
+
+// domainReplyRoutesReady requires every terminal address in every matched set
+// without switching away from the core captured at observation.
+func (d *Daemon) domainReplyRoutesReady(generation engine.Generation, tags []string, addresses []netip.Addr) bool {
+	for _, tag := range tags {
+		set := d.eng.RuleSetAt(generation, tag)
+		if set == nil {
+			return false
+		}
+		// A generated fallback set is exactly one ip_cidr rule.
+		ipSets := set.ExtractIPSet()
+		if len(ipSets) != 1 {
+			return false
+		}
+		for _, ip := range addresses {
+			if !ipSets[0].Contains(ip) {
+				return false
+			}
+		}
+	}
+	return d.eng.Generation() == generation
 }
 
 // publicationUrgent reports whether a visible change needs a write before the
@@ -459,21 +465,9 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 	}
 	ctx, cancel := domainQueryContext(ctx, g, core)
 	defer cancel()
-	matcher := compile.NewDomainMatcher(cfg)
-	clean := make([]string, 0, len(names))
-	seen := map[string]bool{}
-	for _, name := range names {
-		e, err := model.ParseEntry(name)
-		if err != nil || e.Kind != model.EntryDomain {
-			return DomainStatus{}, fmt.Errorf("invalid domain: %s", name)
-		}
-		if !preview && !matcher.Match(e.Domain) {
-			return DomainStatus{}, fmt.Errorf("domain is not in the applied list: %s", e.Domain)
-		}
-		if !seen[e.Domain] {
-			clean = append(clean, e.Domain)
-			seen[e.Domain] = true
-		}
+	clean, err := prepareDomainRefreshNames(cfg, names, preview)
+	if err != nil {
+		return DomainStatus{}, err
 	}
 	cache := d.domains
 	commitGen := g
@@ -518,6 +512,28 @@ func (d *Daemon) RefreshDomains(ctx context.Context, names []string, preview boo
 	d.flushDomains()
 	d.wakeDomains()
 	return d.Domains(), nil
+}
+
+// prepareDomainRefreshNames rejects a whole batch before it can admit any work
+// and keeps the first occurrence of each canonical name.
+func prepareDomainRefreshNames(cfg *model.Config, names []string, preview bool) ([]string, error) {
+	matcher := compile.NewDomainMatcher(cfg)
+	clean := make([]string, 0, len(names))
+	seen := map[string]bool{}
+	for _, name := range names {
+		e, err := model.ParseEntry(name)
+		if err != nil || e.Kind != model.EntryDomain {
+			return nil, fmt.Errorf("invalid domain: %s", name)
+		}
+		if !preview && !matcher.Match(e.Domain) {
+			return nil, fmt.Errorf("domain is not in the applied list: %s", e.Domain)
+		}
+		if !seen[e.Domain] {
+			clean = append(clean, e.Domain)
+			seen[e.Domain] = true
+		}
+	}
+	return clean, nil
 }
 
 // runDomains renews due names in free resolver slots and rebuilds the DNS rule
@@ -1101,25 +1117,10 @@ func domainConflicts(cfg *model.Config, records []domaincache.Record) map[string
 	groups := map[string]map[string]bool{}
 	scoped := cfg.OpenWrtGroup()
 	for i, g := range cfg.Groups {
-		if g.Disabled || &cfg.Groups[i] == scoped {
+		if g.Disabled || &cfg.Groups[i] == scoped || g.IsGeo() || len(g.UDPPorts) != 0 || g.Target == model.TargetBlock {
 			continue
 		}
-		if g.IsGeo() || len(g.UDPPorts) != 0 || g.Target == model.TargetBlock {
-			continue
-		}
-		m := compile.NewDomainMatcher(&model.Config{Groups: []model.Group{g}})
-		for _, r := range records {
-			if !m.Match(r.Name) {
-				continue
-			}
-			for _, a := range r.Addresses {
-				if groups[a.IP] == nil {
-					groups[a.IP] = map[string]bool{}
-				}
-				groups[a.IP][compile.DomainTag(g)] = true
-				out[a.IP] = appendUnique(out[a.IP], g.Name+" · "+r.Name)
-			}
-		}
+		addDomainConflictClaims(g, records, groups, out)
 	}
 	for ip := range out {
 		if len(groups[ip]) < 2 {
@@ -1128,6 +1129,24 @@ func domainConflicts(cfg *model.Config, records []domaincache.Record) map[string
 	}
 	return out
 }
+
+// addDomainConflictClaims keeps tag identity separate from ordered display labels.
+func addDomainConflictClaims(g model.Group, records []domaincache.Record, groups map[string]map[string]bool, labels map[string][]string) {
+	m := compile.NewDomainMatcher(&model.Config{Groups: []model.Group{g}})
+	for _, r := range records {
+		if !m.Match(r.Name) {
+			continue
+		}
+		for _, a := range r.Addresses {
+			if groups[a.IP] == nil {
+				groups[a.IP] = map[string]bool{}
+			}
+			groups[a.IP][compile.DomainTag(g)] = true
+			labels[a.IP] = appendUnique(labels[a.IP], g.Name+" · "+r.Name)
+		}
+	}
+}
+
 func appendUnique(ss []string, s string) []string {
 	for _, x := range ss {
 		if x == s {
@@ -1151,17 +1170,7 @@ func dnsRouteNote(cfg *model.Config, records []domaincache.Record, raw, ip strin
 		if !strings.Contains(raw, compile.DomainTag(g)) {
 			continue
 		}
-		m := compile.NewDomainMatcher(&model.Config{Groups: []model.Group{g}})
-		for _, r := range records {
-			if !m.Match(r.Name) {
-				continue
-			}
-			for _, a := range r.Addresses {
-				if a.IP == ip {
-					names = appendUnique(names, r.Name)
-				}
-			}
-		}
+		names = dnsRouteGroupNames(names, g, records, ip)
 	}
 	sort.Strings(names)
 	if len(names) > 4 {
@@ -1172,6 +1181,20 @@ func dnsRouteNote(cfg *model.Config, records []domaincache.Record, raw, ip strin
 		note += " · ambiguous IP, using group order"
 	}
 	return note
+}
+
+// dnsRouteGroupNames adds each name once, even when several answers match the IP.
+func dnsRouteGroupNames(names []string, g model.Group, records []domaincache.Record, ip string) []string {
+	m := compile.NewDomainMatcher(&model.Config{Groups: []model.Group{g}})
+	for _, r := range records {
+		if !m.Match(r.Name) {
+			continue
+		}
+		if slices.ContainsFunc(r.Addresses, func(a domaincache.Address) bool { return a.IP == ip }) {
+			names = appendUnique(names, r.Name)
+		}
+	}
+	return names
 }
 
 // Called after Apply/rollback is finished, never while the old engine still uses its files.

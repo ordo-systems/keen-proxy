@@ -54,10 +54,8 @@ func validateOutboundFields(out map[string]any, feedMember bool) error {
 		if profileString(out, "server") == "" {
 			return invalidProfileField("server")
 		}
-		if port, present := out["server_port"]; port == nil {
-			if present || !feedMember || typ != "hysteria2" || !subscription.ValidHysteriaServerPorts(out["server_ports"]) {
-				return invalidProfileField("server_port")
-			}
+		if !hasProfileServerPort(out, typ, feedMember) {
+			return invalidProfileField("server_port")
 		}
 	}
 	if typ == "vless" && !profileUUID.MatchString(profileString(out, "uuid")) {
@@ -68,6 +66,16 @@ func validateOutboundFields(out map[string]any, feedMember bool) error {
 	}
 	return nil
 }
+
+// hasProfileServerPort allows hopping ranges only when a Hysteria2 feed
+// member omits server_port. The engine validates a non-null primary port.
+func hasProfileServerPort(out map[string]any, typ string, feedMember bool) bool {
+	if port, present := out["server_port"]; present {
+		return port != nil
+	}
+	return feedMember && typ == "hysteria2" && subscription.ValidHysteriaServerPorts(out["server_ports"])
+}
+
 func validateProfileFields(cfg *model.Config) error {
 	for _, connection := range cfg.Connections {
 		if err := validateOutboundFields(connection.Outbound, connection.Subscription != ""); err != nil {

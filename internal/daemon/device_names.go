@@ -31,16 +31,7 @@ func (d *Daemon) runDeviceNames(ctx context.Context) {
 
 // Snapshot and publish under the lock; CLI/DNS work always runs outside it.
 func (d *Daemon) refreshDeviceNames(ctx context.Context, now time.Time) {
-	d.mu.Lock()
-	unique := d.neighbors.Unique
-	d.mu.Unlock()
-	var neighbors map[string]netip.Addr
-	if unique != nil {
-		neighbors = make(map[string]netip.Addr, len(unique))
-		for mac, b := range unique {
-			neighbors[mac] = b.IP
-		}
-	}
+	neighbors := d.snapshotDeviceNameIPs()
 	var labels map[string]string
 	if !d.opt.NativeOpenWrt && d.readLabels != nil {
 		labels = d.readLabels(ctx)
@@ -59,6 +50,27 @@ func (d *Daemon) refreshDeviceNames(ctx context.Context, now time.Time) {
 		d.routerLabels = labels
 		d.labelsUntil = now.Add(5 * time.Minute)
 	}
+	d.updateDeviceNameCacheLocked(now, neighbors, names)
+}
+
+// The daemon replaces the neighbor table as a unit, so project just the unique
+// bindings from the captured table after releasing the lock.
+func (d *Daemon) snapshotDeviceNameIPs() map[string]netip.Addr {
+	d.mu.Lock()
+	unique := d.neighbors.Unique
+	d.mu.Unlock()
+	var neighbors map[string]netip.Addr
+	if unique != nil {
+		neighbors = make(map[string]netip.Addr, len(unique))
+		for mac, b := range unique {
+			neighbors[mac] = b.IP
+		}
+	}
+	return neighbors
+}
+
+// Drop stale cache entries and accept only names still bound to their queried IPs.
+func (d *Daemon) updateDeviceNameCacheLocked(now time.Time, neighbors map[string]netip.Addr, names map[string]devices.Name) {
 	if d.deviceNames == nil {
 		d.deviceNames = map[string]cachedDeviceName{}
 	}

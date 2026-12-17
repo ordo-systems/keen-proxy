@@ -356,11 +356,16 @@ func (d *Daemon) refreshApplyNeighborsLocked(cfg *model.Config, ingress []string
 		d.neighbors = observed
 		return nil
 	}
-	if d.startupBlocked != nil || prev == nil || lanIngressChanged(prev.LAN, cfg.LAN) ||
-		!slices.Equal(ingress, d.plan.Interfaces) || d.neighborUpdatePending || d.boundClientFencePending {
+	if d.needsApplyNeighborRefreshLocked(prev, cfg, ingress) {
 		d.neighbors = d.readNeighbors(ingress, multiLAN)
 	}
 	return nil
+}
+
+func (d *Daemon) needsApplyNeighborRefreshLocked(prev, cfg *model.Config, ingress []string) bool {
+	// Reobserve when the accepted bindings may no longer cover the candidate.
+	return d.startupBlocked != nil || prev == nil || lanIngressChanged(prev.LAN, cfg.LAN) ||
+		!slices.Equal(ingress, d.plan.Interfaces) || d.neighborUpdatePending || d.boundClientFencePending
 }
 
 // stageApplySubscriptionSelectionsLocked isolates the selection and health maps
@@ -486,19 +491,7 @@ func (d *Daemon) publishAppliedConfigLocked(prev, cfg *model.Config, activation 
 	if saveErr != nil {
 		d.unsaved = cfg
 	}
-	// Evidence belongs to the committed policy, not a draft that may roll back.
-	if prev != nil {
-		targetChanged := prev.Failover.URL != cfg.Failover.URL
-		if targetChanged || probeDNSPolicyChanged(prev, cfg) {
-			d.probeTargetGeneration++
-			d.probeAddr = probeAddress{}
-			d.dnsRecovery = dnsRecovery{}
-		}
-		if targetChanged {
-			clear(d.health)
-			clear(d.allDown)
-		}
-	}
+	d.invalidateAppliedProbeEvidenceLocked(prev, cfg)
 	cfg.Revision = d.nextRevisionLocked()
 	d.syncSubscriptionSourcesLocked(prev, cfg)
 	d.syncNativeSRSLocked(cfg)
@@ -527,6 +520,23 @@ func (d *Daemon) publishAppliedConfigLocked(prev, cfg *model.Config, activation 
 	}
 	d.wakeSubs()
 	go d.refreshConnCountries(context.Background())
+}
+
+func (d *Daemon) invalidateAppliedProbeEvidenceLocked(prev, cfg *model.Config) {
+	// Evidence belongs to the committed policy, not a draft that may roll back.
+	if prev == nil {
+		return
+	}
+	targetChanged := prev.Failover.URL != cfg.Failover.URL
+	if targetChanged || probeDNSPolicyChanged(prev, cfg) {
+		d.probeTargetGeneration++
+		d.probeAddr = probeAddress{}
+		d.dnsRecovery = dnsRecovery{}
+	}
+	if targetChanged {
+		clear(d.health)
+		clear(d.allDown)
+	}
 }
 
 // probeDNSPolicyChanged tests resolver and route authority, not listener-only
@@ -612,20 +622,28 @@ func addsMACOnlyOff(prev *model.Config, after []model.Client) bool {
 	}
 	old := make(map[string]bool)
 	for _, cl := range before {
-		if cl.Mode == model.ModeOff && cl.IP == "" {
-			if mac, err := net.ParseMAC(cl.MAC); err == nil {
-				old[mac.String()] = true
-			}
+		if key := macOnlyOffKey(cl); key != "" {
+			old[key] = true
 		}
 	}
 	for _, cl := range after {
-		if cl.Mode == model.ModeOff && cl.IP == "" {
-			if mac, err := net.ParseMAC(cl.MAC); err == nil && !old[mac.String()] {
-				return true
-			}
+		if key := macOnlyOffKey(cl); key != "" && !old[key] {
+			return true
 		}
 	}
 	return false
+}
+
+// macOnlyOffKey identifies a valid Off client whose exclusion needs ARP.
+func macOnlyOffKey(cl model.Client) string {
+	if cl.Mode != model.ModeOff || cl.IP != "" {
+		return ""
+	}
+	mac, err := net.ParseMAC(cl.MAC)
+	if err != nil {
+		return ""
+	}
+	return mac.String()
 }
 
 // applyLocked reconciles runtime state with cfg while d.mu is held.
@@ -699,6 +717,10 @@ func (d *Daemon) prepareProtectedFirewallLocked(ctx context.Context, cfg *model.
 	if !d.switchingToIPTablesLocked(cfg) {
 		return nil
 	}
+	return d.prepareProtectedIPTablesMigrationLocked(ctx, plan, preflight)
+}
+
+func (d *Daemon) prepareProtectedIPTablesMigrationLocked(ctx context.Context, plan netfilter.Plan, preflight bool) error {
 	if preflight {
 		// Validate the full candidate while native rules, listeners and
 		// policy routing are still in place.
@@ -749,6 +771,12 @@ func (d *Daemon) applyProtectedCoreLocked(ctx context.Context, prev, cfg *model.
 		}
 		return false, atConfigStage(err, engineApplyStage)
 	}
+	return d.publishProtectedCorePolicyLocked(prev, cfg, restarted)
+}
+
+// publishProtectedCorePolicyLocked accepts prepared policy only after the
+// engine call has released its lock and any unchanged-core reselection succeeds.
+func (d *Daemon) publishProtectedCorePolicyLocked(prev, cfg *model.Config, restarted bool) (bool, error) {
 	if restarted && prev != nil && d.startupBlocked == nil {
 		d.coreRestarted = true
 		d.log.Info("sing-box core restarted with new configuration")

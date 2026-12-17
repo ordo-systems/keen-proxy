@@ -462,24 +462,32 @@ func (s *policySources) resolveAddress(cl model.Client) (clientPolicySource, boo
 		return clientPolicySource{}, false
 	}
 	key := mac.String()
+	if s.multiLAN {
+		return s.resolveMultiLANAddress(key, cl.Mode)
+	}
+
+	// In single LAN the last row keeps its legacy address-wide policy.
+	// Additional addresses are bypass candidates only for explicit Off.
 	binding, ok := s.neighbors.Unique[key]
-	if !s.multiLAN {
-		// In single LAN the last row keeps its legacy address-wide policy.
-		// Additional addresses are bypass candidates only for explicit Off.
-		if cl.Mode == model.ModeOff {
-			for _, b := range s.neighbors.Aliases[key] {
-				if s.allowedIngress[b.Interface] && s.owners[b.IP] == key {
-					s.aliasExclusions = append(s.aliasExclusions, b)
-				}
+	if cl.Mode == model.ModeOff {
+		for _, b := range s.neighbors.Aliases[key] {
+			if s.allowedIngress[b.Interface] && s.owners[b.IP] == key {
+				s.aliasExclusions = append(s.aliasExclusions, b)
 			}
 		}
-		return clientPolicySource{ip: binding.IP}, ok
 	}
+	return clientPolicySource{ip: binding.IP}, ok
+}
+
+// resolveMultiLANAddress lets learned Off exempt observed ingress pairs even
+// when there is no unique address for address-wide client policy.
+func (s *policySources) resolveMultiLANAddress(key string, mode model.Mode) (clientPolicySource, bool) {
+	binding, ok := s.neighbors.Unique[key]
 	bindings := s.neighbors.Multiple[key]
 	if len(bindings) == 0 && ok {
 		bindings = []devices.ARPBinding{binding}
 	}
-	if cl.Mode == model.ModeOff {
+	if mode == model.ModeOff {
 		for _, b := range bindings {
 			s.excludeIngress(b)
 		}
@@ -509,9 +517,14 @@ func (s *policySources) addClient(p policy, source clientPolicySource) {
 		return
 	}
 	s.clients = append(s.clients, p)
-	if !interceptsSource(p.mode) {
-		return
+	if interceptsSource(p.mode) {
+		s.addInterceptSource(p.source, source)
 	}
+}
+
+// addInterceptSource projects positive clients into ordinary firewall sources.
+// In single LAN an active pin also takes priority over a learned Off alias.
+func (s *policySources) addInterceptSource(prefix netip.Prefix, source clientPolicySource) {
 	if source.pinned && !s.multiLAN && len(s.neighbors.Aliases) != 0 {
 		if s.activePinned == nil {
 			s.activePinned = make(map[netip.Addr]bool)
@@ -519,7 +532,7 @@ func (s *policySources) addClient(p policy, source clientPolicySource) {
 		s.activePinned[source.ip] = true
 	}
 	if len(source.bindings) == 0 {
-		s.plan.Sources = append(s.plan.Sources, p.source)
+		s.plan.Sources = append(s.plan.Sources, prefix)
 		return
 	}
 	// Multi-LAN learned positives intercept only on their observed ingress.
@@ -738,16 +751,7 @@ func subscriptions(c *model.Config, tags map[string]string) []SubscriptionChain 
 				// A missing or disabled manual selection must never use another exit.
 				sc.Members = nil
 			} else if len(s.ManualBackups) > 0 {
-				enabled := make(map[string]bool, len(sc.Members))
-				for _, id := range sc.Members {
-					enabled[id] = true
-				}
-				sc.ManualOrder = []string{s.Selected}
-				for _, id := range s.ManualBackups {
-					if enabled[id] {
-						sc.ManualOrder = append(sc.ManualOrder, id)
-					}
-				}
+				sc.ManualOrder = manualSubscriptionOrder(s.Selected, s.ManualBackups, sc.Members)
 			}
 		}
 		if len(sc.Members) == 0 {
@@ -757,6 +761,22 @@ func subscriptions(c *model.Config, tags map[string]string) []SubscriptionChain 
 		tags[s.ID] = sc.Tag
 	}
 	return chains
+}
+
+// manualSubscriptionOrder preserves backup priority without changing engine
+// order. If all configured backups are disabled, the primary remains alone.
+func manualSubscriptionOrder(selected string, backups, members []string) []string {
+	enabled := make(map[string]bool, len(members))
+	for _, id := range members {
+		enabled[id] = true
+	}
+	order := []string{selected}
+	for _, id := range backups {
+		if enabled[id] {
+			order = append(order, id)
+		}
+	}
+	return order
 }
 
 // singBox orders global blocks, client policies, and network policies after sniffing.
@@ -775,27 +795,8 @@ func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []po
 		sniffIn = append(sniffIn, tagScopedTCPIn)
 	}
 	ruleSets, blockSets, groupSets, geo := groupRuleSets(c, ruleSetDir, nativeRuleSetDir)
-	rules := []obj{{"inbound": sniffIn, "action": "sniff"}}
-	if len(fakeIPNames) != 0 {
-		// Before sniffing, only an already recovered FakeIP destination has a
-		// domain on these IP-only inbounds. Keep it authoritative over outer SNI.
-		rules = []obj{
-			{"inbound": sniffIn, "domain_regex": ".+", "action": "resolve", "server": "keenproxy-real", "strategy": "ipv4_only", "disable_cache": true},
-			{"type": "logical", "mode": "and", "rules": []obj{{"inbound": sniffIn}, {"domain_regex": ".+", "invert": true}}, "action": "sniff"},
-		}
-	}
-	if scope != nil {
-		rules = appendScopedTCPRules(rules, scope, blockSets, outboundTag(scope.target, direct.tags))
-	}
-	rules = append(rules, obj{"ip_is_private": true, "outbound": tagDirect})
-	for _, b := range blockSets {
-		r := b.match()
-		r["action"] = "reject"
-		rules = append(rules, r)
-	}
-	if len(conflictingClients) != 0 {
-		rules = append(rules, obj{"source_ip_cidr": conflictingClients, "action": "reject"})
-	}
+	fakeIPActive := len(fakeIPNames) != 0
+	rules := singBoxRoutePrelude(sniffIn, fakeIPActive, scope, blockSets, direct.tags, conflictingClients)
 	clientSets, clientRules := direct.clientRouting(c.Groups, classes, ruleSetDir, groupSets, inlineClients)
 	ruleSets = append(clientSets, ruleSets...)
 	rules = append(rules, clientRules...)
@@ -816,7 +817,7 @@ func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []po
 		"outbounds": append(connectionOutbounds(c, conns, chains, subChains, direct.tags), direct.outbounds...),
 		"route":     route,
 	}
-	if len(fakeIPNames) != 0 {
+	if fakeIPActive {
 		cfg["dns"] = obj{"final": "keenproxy-local", "servers": []obj{
 			{"type": "local", "tag": "keenproxy-local"},
 			{"type": fakeip.ResolveTransport, "tag": "keenproxy-real"},
@@ -826,27 +827,44 @@ func singBox(c *model.Config, ruleSetDir, nativeRuleSetDir string, networks []po
 	if len(conns.endpoints) > 0 {
 		cfg["endpoints"] = conns.endpoints
 	}
-	for _, endpoint := range conns.endpoints {
-		if endpoint["type"] == "wireguard" {
-			// A Linux receive loop reserves one 64 KiB slot per datagram.
-			// Keep router memory bounded across rebuilds while retaining batched reads.
-			cfg["lx"] = obj{"wg": obj{"buffers": obj{"read_datagram_count": 32}}}
-			break
-		}
+	if slices.ContainsFunc(conns.endpoints, func(endpoint obj) bool { return endpoint["type"] == "wireguard" }) {
+		// A Linux receive loop reserves one 64 KiB slot per datagram.
+		// Keep router memory bounded across rebuilds while retaining batched reads.
+		cfg["lx"] = obj{"wg": obj{"buffers": obj{"read_datagram_count": 32}}}
 	}
 	return cfg, geo
+}
+
+// singBoxRoutePrelude places destination recovery and shared guards before source policies.
+func singBoxRoutePrelude(sniffIn []string, fakeIPActive bool, scope *compiledOpenWrtScope, blockSets []groupSet, tags map[string]string, conflictingClients []string) []obj {
+	rules := []obj{{"inbound": sniffIn, "action": "sniff"}}
+	if fakeIPActive {
+		// Before sniffing, only an already recovered FakeIP destination has a
+		// domain on these IP-only inbounds. Keep it authoritative over outer SNI.
+		rules = []obj{
+			{"inbound": sniffIn, "domain_regex": ".+", "action": "resolve", "server": "keenproxy-real", "strategy": "ipv4_only", "disable_cache": true},
+			{"type": "logical", "mode": "and", "rules": []obj{{"inbound": sniffIn}, {"domain_regex": ".+", "invert": true}}, "action": "sniff"},
+		}
+	}
+	if scope != nil {
+		rules = appendScopedTCPRules(rules, scope, blockSets, outboundTag(scope.target, tags))
+	}
+	rules = append(rules, obj{"ip_is_private": true, "outbound": tagDirect})
+	for _, b := range blockSets {
+		r := b.match()
+		r["action"] = "reject"
+		rules = append(rules, r)
+	}
+	if len(conflictingClients) != 0 {
+		rules = append(rules, obj{"source_ip_cidr": conflictingClients, "action": "reject"})
+	}
+	return rules
 }
 
 // connectionOutbounds supplies the same dependency graph to runtime and validation.
 func connectionOutbounds(c *model.Config, conns connOut, chains []FailoverChain, subChains []SubscriptionChain, tags map[string]string) []obj {
 	out := slices.Concat([]obj{{"type": "direct", "tag": tagDirect}}, conns.outbounds)
-	// Raw dependencies keep their configured tag without starting its disabled transport.
-	for i := range c.Connections {
-		cn := &c.Connections[i]
-		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
-			out = append(out, obj{"type": "selector", "tag": cn.ID, "outbounds": []string{tags[cn.ID]}})
-		}
-	}
+	out = appendDisabledConnectionAliases(out, c, tags)
 	// Fallback switching closes existing connections; subscription switching keeps them.
 	blockAdded := conns.blockedDetour
 	addBlock := func() {
@@ -875,6 +893,17 @@ func connectionOutbounds(c *model.Config, conns connOut, chains []FailoverChain,
 			"type": "selector", "tag": sc.Tag, "outbounds": sc.Members, "default": sc.Members[0],
 			"interrupt_exist_connections": false,
 		})
+	}
+	return out
+}
+
+// appendDisabledConnectionAliases keeps raw dependency tags without starting their disabled transports.
+func appendDisabledConnectionAliases(out []obj, c *model.Config, tags map[string]string) []obj {
+	for i := range c.Connections {
+		cn := &c.Connections[i]
+		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
+			out = append(out, obj{"type": "selector", "tag": cn.ID, "outbounds": []string{tags[cn.ID]}})
+		}
 	}
 	return out
 }
@@ -1096,7 +1125,6 @@ func (d *directRouting) sourceRules(pols []policy, groups []groupSet) []obj {
 	var rules []obj
 	for i := 0; i < len(pols); {
 		p := pols[i]
-		outbound := func(target string) string { return d.outbound(target, p.directSource) }
 		j := i + 1
 		for j < len(pols) && sameSourceRoute(p, pols[j], d) {
 			j++
@@ -1110,25 +1138,30 @@ func (d *directRouting) sourceRules(pols []policy, groups []groupSet) []obj {
 		case model.ModeOff:
 			rules = append(rules, obj{"source_ip_cidr": src, "outbound": tagDirect})
 		case model.ModeFull:
-			rules = append(rules, obj{"source_ip_cidr": src, "outbound": outbound(p.target)})
+			rules = append(rules, obj{"source_ip_cidr": src, "outbound": d.outbound(p.target, p.directSource)})
 		case model.ModeSplit:
-			for _, g := range groups {
-				if g.invert || g.dns || g.native {
-					// Keep destination matching and inversion separate from the source.
-					rules = append(rules, obj{
-						"type": "logical", "mode": "and",
-						"rules":    []obj{{"source_ip_cidr": src}, g.match()},
-						"outbound": outbound(g.target),
-					})
-					continue
-				}
-				rules = append(rules, obj{"source_ip_cidr": src, "rule_set": g.tags, "outbound": outbound(g.target)})
-			}
-			rules = append(rules, obj{"source_ip_cidr": src, "outbound": outbound(model.TargetDirect)})
+			rules = d.appendSplitSourceRules(rules, groups, src, p.directSource)
 		}
 		i = j
 	}
 	return rules
+}
+
+// appendSplitSourceRules keeps destination matching and inversion separate from
+// the source for complex matches, then emits the Direct fallback.
+func (d *directRouting) appendSplitSourceRules(rules []obj, groups []groupSet, src []string, source model.DirectSource) []obj {
+	for _, g := range groups {
+		if g.invert || g.dns || g.native {
+			rules = append(rules, obj{
+				"type": "logical", "mode": "and",
+				"rules":    []obj{{"source_ip_cidr": src}, g.match()},
+				"outbound": d.outbound(g.target, source),
+			})
+			continue
+		}
+		rules = append(rules, obj{"source_ip_cidr": src, "rule_set": g.tags, "outbound": d.outbound(g.target, source)})
+	}
+	return append(rules, obj{"source_ip_cidr": src, "outbound": d.outbound(model.TargetDirect, source)})
 }
 
 func sameSourceRoute(a, b policy, d *directRouting) bool {
@@ -1163,27 +1196,11 @@ type clientSourceClass struct {
 // boundClientMembers projects bound classes and just the ordinary class members
 // whose system override suppresses a binding in their first matching network.
 func (d *directRouting) boundClientMembers(classes []clientSourceClass, clients, networks []policy, conflicts []string) map[string][]string {
-	var members map[string][]string
 	rejected := func(source string) bool {
 		_, found := slices.BinarySearch(conflicts, source)
 		return found
 	}
-	for _, client := range clients {
-		if i := client.systemOverrideNetwork; i == 0 || !d.applies(networks[i-1]) {
-			continue
-		}
-		source := client.source.String()
-		if !rejected(source) {
-			if members == nil {
-				members = make(map[string][]string)
-			}
-			tag := clientClass(client)
-			members[tag] = append(members[tag], source)
-		}
-	}
-	for _, sources := range members {
-		slices.Sort(sources)
-	}
+	members := d.systemOverrideMembers(clients, networks, rejected)
 	for _, class := range classes {
 		if class.base == "" {
 			continue
@@ -1198,6 +1215,29 @@ func (d *directRouting) boundClientMembers(classes []clientSourceClass, clients,
 			}
 			members[class.tag] = sources
 		}
+	}
+	return members
+}
+
+// systemOverrideMembers collects ordinary class members that suppress a network binding.
+func (d *directRouting) systemOverrideMembers(clients, networks []policy, rejected func(string) bool) map[string][]string {
+	var members map[string][]string
+	for _, client := range clients {
+		if i := client.systemOverrideNetwork; i == 0 || !d.applies(networks[i-1]) {
+			continue
+		}
+		source := client.source.String()
+		if rejected(source) {
+			continue
+		}
+		if members == nil {
+			members = make(map[string][]string)
+		}
+		tag := clientClass(client)
+		members[tag] = append(members[tag], source)
+	}
+	for _, sources := range members {
+		slices.Sort(sources)
 	}
 	return members
 }

@@ -446,22 +446,28 @@ func (d *Daemon) recordDNSRoute(epoch uint64, route string) {
 	prev := d.dnsInfo.Route
 	d.dnsInfo.Route = route
 	d.dnsInfo.Checked = time.Now()
-	if route == "direct-fallback" || route == "udp-fallback" {
+	directFallback := route == "direct-fallback"
+	if directFallback || route == "udp-fallback" {
 		d.dnsInfo.Fallbacks++
 	}
-	encryptedRecovered := d.dnsUDPAttempted && (route == "direct-fallback" || strings.HasPrefix(route, "connection:"))
+	encryptedRecovered := d.dnsUDPAttempted && (directFallback || strings.HasPrefix(route, "connection:"))
 	if encryptedRecovered {
 		d.dnsUDPAttempted = false
 	}
 	d.featureMu.Unlock()
-	if encryptedRecovered {
+	d.auditDNSRouteTransition(prev, route, encryptedRecovered)
+}
+
+// auditDNSRouteTransition gives encrypted recovery priority over route-change diagnostics.
+func (d *Daemon) auditDNSRouteTransition(prev, route string, encryptedRecovered bool) {
+	switch {
+	case encryptedRecovered:
 		d.audit("dns", "Encrypted DNS restored", "dns", "ok", "An encrypted DNS route responded")
+	case prev == route:
 		return
-	}
-	if prev != route && route == "direct-fallback" {
+	case route == "direct-fallback":
 		d.audit("dns", "Direct DNS fallback", "dns", "warn", "DNS tunnel did not respond: requests went directly to the encrypted resolver")
-	}
-	if prev == "direct-fallback" && route != prev && route != "udp-fallback" {
+	case prev == "direct-fallback" && route != "udp-fallback":
 		d.audit("dns", "Restore selected DNS route", "dns", "ok", route)
 	}
 }

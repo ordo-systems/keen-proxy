@@ -151,9 +151,21 @@ clients:
 	if want := ([]BoundDirectSelector{{Tag: wantSelectorTag, Direct: wantBindingTag}}); len(inline.Failover) != 1 || !reflect.DeepEqual(inline.Failover[0].BoundDirect, want) {
 		t.Errorf("bound selector must participate in failover: %+v", inline.Failover)
 	}
+	var engine struct {
+		Route struct {
+			Rules []map[string]any
+		}
+	}
+	if err := json.Unmarshal(inline.SingBox, &engine); err != nil {
+		t.Fatal(err)
+	}
 	for tag, base := range inline.DirectClassBases {
 		if base != "clients-full-relay" || !reflect.DeepEqual(inline.BoundClientMembers[tag], []string{"192.0.2.12/32"}) {
 			t.Errorf("bound class %q base=%q, members=%v", tag, base, inline.BoundClientMembers[tag])
+		}
+		want := map[string]any{"rule_set": []any{tag}, "outbound": wantSelectorTag}
+		if !slices.ContainsFunc(engine.Route.Rules, func(rule map[string]any) bool { return reflect.DeepEqual(rule, want) }) {
+			t.Errorf("bound Full class %q has no class-only route to %q", tag, wantSelectorTag)
 		}
 	}
 	if len(inline.DirectClassBases) != 1 || len(inline.BoundClientMembers) != 1 {

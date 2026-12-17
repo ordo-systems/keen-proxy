@@ -39,32 +39,35 @@ func (s *Server) presetPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c := req.Config
-	g := model.Group{Name: p.Name, Target: req.Target}
 	index := len(c.Groups)
-	if req.Index != nil {
-		index = *req.Index
-		if index < 0 || index >= len(c.Groups) {
-			writeError(w, 400, "group index out of range")
-			return
-		}
-		g = c.Groups[index]
-		if g.Preset == nil || g.Preset.ID != req.ID {
-			writeError(w, 400, "different group preset")
-			return
-		}
-	}
-	g, diff := catalog.Update(g, p)
 	if req.Index == nil {
-		c.Groups = append(c.Groups, g)
+		c.Groups = append(c.Groups, model.Group{Name: p.Name, Target: req.Target})
 	} else {
-		c.Groups[index] = g
+		index = *req.Index
+		if err := validatePresetPreviewGroup(c.Groups, index, req.ID); err != nil {
+			writeError(w, 400, err.Error())
+			return
+		}
 	}
+	g, diff := catalog.Update(c.Groups[index], p)
+	c.Groups[index] = g
 	c.Defaults()
 	if err := c.Validate(); err != nil {
 		writeError(w, 400, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"config": c, "diff": diff})
+}
+
+// validatePresetPreviewGroup allows indexed previews only for the owning preset.
+func validatePresetPreviewGroup(groups []model.Group, index int, id string) error {
+	if index < 0 || index >= len(groups) {
+		return errors.New("group index out of range")
+	}
+	if p := groups[index].Preset; p == nil || p.ID != id {
+		return errors.New("different group preset")
+	}
+	return nil
 }
 
 // featureDaemon exposes optional DNS probes and runtime blocklist management.

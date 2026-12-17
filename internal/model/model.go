@@ -224,6 +224,23 @@ func (l LAN) IsWAN(name string) bool {
 }
 
 func (l LAN) validate(add func(string, ...any)) {
+	wans := l.validateWANExclusions(add)
+	validateLANIngressName("lan.interface", l.Interface, add)
+	// Keep historical single-ingress loopback setups loadable unless excluded
+	// as WAN; multi-LAN interception requires real client-facing links.
+	if wans[l.Interface] || (l.Interface == "lo" && len(l.AdditionalInterfaces) != 0) {
+		add("lan.interface: cannot use loopback or the configured WAN interface")
+	}
+	if len(l.AdditionalInterfaces) == 0 && len(l.ConfirmedLANs) == 0 {
+		return
+	}
+	ingress := l.validateAdditionalIngress(wans, add)
+	l.validateConfirmedLANs(ingress, wans, add)
+}
+
+// validateWANExclusions reports invalid or repeated list members but still
+// collects them as exact exclusions for later checks.
+func (l LAN) validateWANExclusions(add func(string, ...any)) map[string]bool {
 	wans := make(map[string]bool)
 	if l.WAN != "" {
 		// The legacy scalar is an opaque exact-match exclusion, not a rule operand.
@@ -240,31 +257,17 @@ func (l LAN) validate(add func(string, ...any)) {
 		}
 		wans[name] = true
 	}
+	return wans
+}
 
-	// Literal names are validated before runtime topology: a missing link is
-	// allowed but never receives interception rules.
-	checkName := func(field, name string) {
-		if !validIngressName(name) {
-			add("%s: expected one interface name (use lan.additional_interfaces for more)", field)
-		}
-	}
-	checkName("lan.interface", l.Interface)
-	switch {
-	case wans[l.Interface]:
-		add("lan.interface: cannot use loopback or the configured WAN interface")
-	case l.Interface == "lo" && len(l.AdditionalInterfaces) != 0:
-		// Keep the historical single-ingress loopback setup loadable, but
-		// multi-LAN interception requires real client-facing links.
-		add("lan.interface: cannot use loopback or the configured WAN interface")
-	}
-	if len(l.AdditionalInterfaces) == 0 && len(l.ConfirmedLANs) == 0 {
-		return
-	}
+// validateAdditionalIngress checks list members and collects all selected
+// names, including the primary, for confirmation validation.
+func (l LAN) validateAdditionalIngress(wans map[string]bool, add func(string, ...any)) map[string]bool {
 	seen := make(map[string]bool, len(l.AdditionalInterfaces))
 	seen[l.Interface] = true
 	for i, name := range l.AdditionalInterfaces {
 		field := fmt.Sprintf("lan.additional_interfaces[%d]", i)
-		checkName(field, name)
+		validateLANIngressName(field, name, add)
 		if name == "lo" || wans[name] {
 			add("%s: cannot use loopback or the configured WAN interface", field)
 		}
@@ -273,7 +276,14 @@ func (l LAN) validate(add func(string, ...any)) {
 		}
 		seen[name] = true
 	}
-	l.validateConfirmedLANs(seen, wans, add)
+	return seen
+}
+
+// validateLANIngressName checks literal syntax, not the presence of a link.
+func validateLANIngressName(field, name string, add func(string, ...any)) {
+	if !validIngressName(name) {
+		add("%s: expected one interface name (use lan.additional_interfaces for more)", field)
+	}
 }
 
 func (l LAN) validateConfirmedLANs(ingress, wans map[string]bool, add func(string, ...any)) {
@@ -808,6 +818,21 @@ func (s System) validate(add func(string, ...any)) {
 
 // validateInterception checks the firewall plan and the DNS inlet it redirects to.
 func (c *Config) validateInterception(add func(string, ...any)) {
+	c.validateInterceptSettings(add)
+	fakeIP := len(c.fakeIPNames(add)) != 0
+	matches, err := c.BypassMatches(fakeIP)
+	if err != nil {
+		add("interception_bypass: %v", err)
+	}
+	c.boundMultiLANRules(matches, add)
+	if fakeIP {
+		c.validateFakeIPInterception(add)
+	}
+	c.validateDNSListener(fakeIP, add)
+}
+
+// validateInterceptSettings reports basic policy errors before inspecting the firewall plan.
+func (c *Config) validateInterceptSettings(add func(string, ...any)) {
 	switch c.Intercept.Mode {
 	case InterceptRedirect, InterceptTProxy:
 	default:
@@ -820,19 +845,16 @@ func (c *Config) validateInterception(add func(string, ...any)) {
 		// Keenetic BusyBox ip accepts table IDs up to 255; 253–255 are reserved.
 		add("intercept.route_table: %d outside range 1–252", c.Intercept.RouteTable)
 	}
-	fakeIP := len(c.fakeIPNames(add)) != 0
-	matches, err := c.BypassMatches(fakeIP)
-	if err != nil {
-		add("interception_bypass: %v", err)
-	}
-	c.boundMultiLANRules(matches, add)
-	if fakeIP && c.Firewall.Backend == FirewallBackendNFTables {
+}
+
+// validateFakeIPInterception checks the backend and ingress when FakeIP is active.
+func (c *Config) validateFakeIPInterception(add func(string, ...any)) {
+	if c.Firewall.Backend == FirewallBackendNFTables {
 		add("fake_ip: cannot be combined with firewall.backend nftables")
 	}
-	if fakeIP && (c.Intercept.Mode != InterceptTProxy || len(c.LAN.AdditionalInterfaces) != 0 || c.OpenWrtScope != nil) {
+	if c.Intercept.Mode != InterceptTProxy || len(c.LAN.AdditionalInterfaces) != 0 || c.OpenWrtScope != nil {
 		add("fake_ip: requires TPROXY and a single ordinary LAN ingress")
 	}
-	c.validateDNSListener(fakeIP, add)
 }
 
 // validateDNSListener reports the first applicable listener error.
@@ -876,6 +898,28 @@ func (d DNS) validateUpstreams(add func(string, ...any)) {
 // validateConnections checks IDs before subscription and per-connection checks.
 // The returned index keeps the last connection with each ID.
 func (c *Config) validateConnections(allowRejectedLink func(*Connection) bool, add func(string, ...any)) map[string]*Connection {
+	conns, detourTargets := c.indexConnections(add)
+	c.validateSubscriptions(add, conns)
+	for i := range c.Connections {
+		cn := &c.Connections[i]
+		carrier := conns[cn.Detour]
+		routerCarrier := cn.Detour != "" && carrier.RouterCarrierInterface() != ""
+		validateConnection(cn, detourTargets[cn.ID], routerCarrier, allowRejectedLink, add)
+		where := fmt.Sprintf("connections[%d] %q", i, cn.ID)
+		if cn.Fallback != "" || cn.Disabled || c.FeedDisabled(cn.Subscription) {
+			if tag := "failover-" + cn.ID; conns[tag] != nil {
+				add("%s: failover selector tag %q collides with a connection id", where, tag)
+			}
+		}
+		validateDetourReference(where, cn, carrier, routerCarrier, add)
+		c.validateFallbackReference(where, cn, conns, add)
+	}
+	return conns
+}
+
+// indexConnections records every definition and the requested detour targets,
+// even when a definition has an invalid or duplicate ID.
+func (c *Config) indexConnections(add func(string, ...any)) (map[string]*Connection, map[string]bool) {
 	conns := make(map[string]*Connection, len(c.Connections))
 	var detourTargets map[string]bool
 	for i := range c.Connections {
@@ -896,22 +940,7 @@ func (c *Config) validateConnections(allowRejectedLink func(*Connection) bool, a
 			detourTargets[cn.Detour] = true
 		}
 	}
-	c.validateSubscriptions(add, conns)
-	for i := range c.Connections {
-		cn := &c.Connections[i]
-		carrier := conns[cn.Detour]
-		routerCarrier := cn.Detour != "" && carrier.RouterCarrierInterface() != ""
-		validateConnection(cn, detourTargets[cn.ID], routerCarrier, allowRejectedLink, add)
-		where := fmt.Sprintf("connections[%d] %q", i, cn.ID)
-		if cn.Fallback != "" || cn.Disabled || c.FeedDisabled(cn.Subscription) {
-			if tag := "failover-" + cn.ID; conns[tag] != nil {
-				add("%s: failover selector tag %q collides with a connection id", where, tag)
-			}
-		}
-		validateDetourReference(where, cn, carrier, routerCarrier, add)
-		c.validateFallbackReference(where, cn, conns, add)
-	}
-	return conns
+	return conns, detourTargets
 }
 
 // validateDetourReference reports the first violation of the typed carrier contract.
@@ -1044,6 +1073,22 @@ func (g Group) validateEntries(where string, geoIP GeoIP, add func(string, ...an
 	} else if g.Except {
 		add("%s: except requires at least one country or category", where)
 	}
+	g.validateCategorySelectors(where, geoIP, add)
+	for j, cc := range g.Countries {
+		if !validCountrySelector(cc) {
+			add("%s countries[%d]: %q requires an uppercase two-letter ISO code, such as RU", where, j, cc)
+		}
+	}
+	for j, e := range g.Entries {
+		if _, err := ParseEntry(e); err != nil {
+			add("%s entries[%d]: %v", where, j, err)
+		}
+	}
+}
+
+// validateCategorySelectors checks syntax for every label, but requires a
+// category database only when at least one selector is active.
+func (g Group) validateCategorySelectors(where string, geoIP GeoIP, add func(string, ...any)) {
 	for j, cat := range g.Categories {
 		if !geoCategory.MatchString(cat) {
 			add("%s categories[%d]: %q requires a label of Latin letters, digits and hyphens, such as RU-BLOCKED", where, j, cat)
@@ -1055,16 +1100,14 @@ func (g Group) validateEntries(where string, geoIP GeoIP, add func(string, ...an
 		}
 		break
 	}
-	for j, cc := range g.Countries {
-		if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' {
-			add("%s countries[%d]: %q requires an uppercase two-letter ISO code, such as RU", where, j, cc)
-		}
+}
+
+// validCountrySelector checks the ASCII code shape, not database membership.
+func validCountrySelector(code string) bool {
+	if len(code) != 2 {
+		return false
 	}
-	for j, e := range g.Entries {
-		if _, err := ParseEntry(e); err != nil {
-			add("%s entries[%d]: %v", where, j, err)
-		}
-	}
+	return code[0] >= 'A' && code[0] <= 'Z' && code[1] >= 'A' && code[1] <= 'Z'
 }
 
 // validateNetworks checks network match criteria and permissible routing modes.
@@ -1098,20 +1141,30 @@ func (c *Config) validateClients(conns map[string]*Connection, add func(string, 
 		} else {
 			macs[mac.String()] = true
 		}
-		if cl.IP != "" {
-			if ip, err := netip.ParseAddr(cl.IP); err != nil || !ip.Is4() {
-				add("clients[%d].ip: expected an IPv4 address", i)
-			} else if first, ok := pinnedIPs[ip]; !ok {
-				pinnedIPs[ip] = i
-			} else if c.pinnedDirectSourcesConflict(ip, c.Clients[first], cl) {
-				add("clients[%d].ip: shares a pinned IPv4 with clients[%d] but has a different effective Direct source", i, first)
-			}
-		}
+		c.validateClientPin(i, cl, pinnedIPs, add)
 		validateMode(where, cl.Mode, true, add)
 		c.validateTarget(conns, where, cl.Target, true, add)
 		if cl.Target == TargetBlock {
 			add("%s: target block is not supported for devices", where)
 		}
+	}
+}
+
+// validateClientPin keeps the first client on each valid IPv4 as the source
+// comparison point for every later client pinned to the same address.
+func (c *Config) validateClientPin(i int, cl Client, pinnedIPs map[netip.Addr]int, add func(string, ...any)) {
+	if cl.IP == "" {
+		return
+	}
+	ip, err := netip.ParseAddr(cl.IP)
+	if err != nil || !ip.Is4() {
+		add("clients[%d].ip: expected an IPv4 address", i)
+		return
+	}
+	if first, ok := pinnedIPs[ip]; !ok {
+		pinnedIPs[ip] = i
+	} else if c.pinnedDirectSourcesConflict(ip, c.Clients[first], cl) {
+		add("clients[%d].ip: shares a pinned IPv4 with clients[%d] but has a different effective Direct source", i, first)
 	}
 }
 
@@ -1384,9 +1437,7 @@ func validateRouterCarrierOutbound(where string, outbound map[string]any, add fu
 	for field := range outbound {
 		// The core folds JSON field names. Disallow aliases that could change
 		// the validated server or sneak in a conflicting dialer option.
-		if strings.IndexFunc(field, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_')
-		}) >= 0 {
+		if strings.Trim(field, "abcdefghijklmnopqrstuvwxyz0123456789_") != "" {
 			add("%s: detour: outbound field %q must use its canonical name", where, field)
 			continue
 		}
@@ -1440,7 +1491,7 @@ func validateDetourTLS(where string, value any, add func(string, ...any)) {
 		case strings.EqualFold(field, "spoof"), strings.EqualFold(field, "spoof_method"),
 			strings.EqualFold(field, "kernel_tx"), strings.EqualFold(field, "kernel_rx"):
 			add("%s: detour: outbound.tls.%s is not supported", where, field)
-		case strings.EqualFold(field, "engine") && value != nil && value != "" && value != "go":
+		case strings.EqualFold(field, "engine") && !slices.Contains([]any{nil, "", "go"}, value):
 			add("%s: detour: outbound.tls.engine must use Go TLS", where)
 		}
 	}

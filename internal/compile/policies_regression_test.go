@@ -16,10 +16,12 @@ func TestPolicyCompilationUsesFirstNetworkForSystemOverride(t *testing.T) {
 networks:
   - {cidr: 192.0.2.39/25, mode: split}
   - {cidr: 192.0.2.0/24, mode: split, direct_source_ipv6: "2001:db8::90"}
+  - {cidr: 203.0.113.0/24, mode: split, direct_source_ipv4: 198.51.100.90}
 clients:
   - {mac: "02:00:00:00:00:01", ip: 192.0.2.12, direct_source_ipv6: system}
   - {mac: "02:00:00:00:00:02", ip: 192.0.2.200, direct_source_ipv6: system}
   - {mac: "02:00:00:00:00:03", ip: 198.51.100.10}
+  - {mac: "02:00:00:00:00:04", ip: 203.0.113.20, direct_source_ipv4: system}
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -28,13 +30,13 @@ clients:
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantMembers := map[string][]string{"clients-split": {"192.0.2.200/32"}}
+	wantMembers := map[string][]string{"clients-split": {"192.0.2.200/32", "203.0.113.20/32"}}
 	if !reflect.DeepEqual(out.BoundClientMembers, wantMembers) {
 		t.Errorf("bound client members = %v, want %v", out.BoundClientMembers, wantMembers)
 	}
 	wantSources := []netip.Prefix{
-		netip.MustParsePrefix("192.0.2.12/32"), netip.MustParsePrefix("192.0.2.200/32"),
-		netip.MustParsePrefix("192.0.2.0/25"), netip.MustParsePrefix("192.0.2.0/24"),
+		netip.MustParsePrefix("192.0.2.12/32"), netip.MustParsePrefix("192.0.2.200/32"), netip.MustParsePrefix("203.0.113.20/32"),
+		netip.MustParsePrefix("192.0.2.0/25"), netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
 	}
 	if !reflect.DeepEqual(out.Plan.Sources, wantSources) {
 		t.Errorf("ordinary sources = %v, want %v", out.Plan.Sources, wantSources)

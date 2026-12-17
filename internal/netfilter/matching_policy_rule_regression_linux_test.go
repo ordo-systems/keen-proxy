@@ -30,6 +30,10 @@ func TestMatchingPolicyRuleRegressionClassification(t *testing.T) {
 	nl.DeserializeRtMsg(ipv6).Family = unix.AF_INET6
 	withTOS := lookup()
 	nl.DeserializeRtMsg(withTOS).Tos = 0x10
+	invertedLookup := lookup()
+	nl.DeserializeRtMsg(invertedLookup).Flags = unix.FIB_RULE_INVERT
+	unknownFlag := lookup()
+	nl.DeserializeRtMsg(unknownFlag).Flags = 1 << 31
 	inverted := func(at uint32) []byte {
 		data := policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, at)
 		nl.DeserializeRtMsg(data).Flags = unix.FIB_RULE_INVERT
@@ -49,9 +53,12 @@ func TestMatchingPolicyRuleRegressionClassification(t *testing.T) {
 		{name: "different address family", data: ipv6},
 		{name: "later terminal rule is ignored", data: policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, priority+1)},
 		{name: "earlier matching terminal rule shadows", data: policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, priority-1), err: "terminal policy rule at priority 10099"},
+		{name: "earlier lookup with unspecified table does not shadow", data: policyRuleMessage(unix.FR_ACT_TO_TBL, unix.RT_TABLE_UNSPEC, mark, mark, priority-1)},
 		{name: "earlier inverted matching mark does not shadow", data: inverted(priority - 1)},
 		{name: "earlier terminal with interface selector is ignored", data: policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, priority-1, iif)},
 		{name: "equal priority inverted rule still conflicts", data: inverted(priority), err: conflict},
+		{name: "otherwise identical inverted lookup conflicts", data: invertedLookup, err: conflict},
+		{name: "otherwise identical lookup with unknown flag conflicts", data: unknownFlag, err: conflict},
 		{name: "equal priority disjoint mark does not conflict", data: policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, 0, mark, priority)},
 		{name: "equal priority different marks overlap under shared mask bits", data: policyRuleMessage(unix.FR_ACT_TO_TBL, table, 0x600, 0x600, priority), err: conflict},
 		{name: "equal priority TOS selector conflicts", data: withTOS, err: conflict},

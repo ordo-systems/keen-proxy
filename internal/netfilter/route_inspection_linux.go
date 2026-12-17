@@ -27,10 +27,8 @@ func (v *routeInspection) routes(table int) ([]netlink.Route, error) {
 		return nil, err
 	}
 	if v.retireRoute != nil && v.retireRoute.Table == table {
-		for i, route := range routes {
-			if localDefaultMatches(route, v.retireRoute) {
-				return slices.Delete(routes, i, i+1), nil
-			}
+		if i, _ := findLocalDefault(routes, v.retireRoute); i >= 0 {
+			return slices.Delete(routes, i, i+1), nil
 		}
 	}
 	return routes, nil
@@ -130,34 +128,21 @@ func (v *routeInspection) matchingPolicyRule(data []byte, want *netlink.Rule) (b
 	if !attrs.maskSet && attrs.mark != 0 {
 		attrs.mask = ^uint32(0) // A legacy fwmark without a mask compares all bits.
 	}
-	plainSelectors := !attrs.extra && hdr.Src_len == 0 && hdr.Dst_len == 0 && hdr.Tos == 0
+	inverted := hdr.Flags&unix.FIB_RULE_INVERT != 0
+	plainSelectors := !attrs.extra && hdr.Src_len == 0 && hdr.Dst_len == 0 && hdr.Tos == 0 &&
+		hdr.Flags&^(unix.FIB_RULE_PERMANENT|unix.FIB_RULE_INVERT) == 0
+	markDiff := (attrs.mark ^ want.Mark) & attrs.mask
 	if attrs.priority < uint32(want.Priority) {
 		// Check earlier rules that match the mark without any other selectors.
-		inverted := hdr.Flags&unix.FIB_RULE_INVERT != 0
-		markMatches := (attrs.mark^want.Mark)&attrs.mask == 0
-		if !plainSelectors || hdr.Flags&^(unix.FIB_RULE_PERMANENT|unix.FIB_RULE_INVERT) != 0 || markMatches == inverted {
+		markMatches := markDiff == 0
+		if !plainSelectors || markMatches == inverted {
 			return false, nil
 		}
-		switch hdr.Type {
-		case unix.FR_ACT_BLACKHOLE, unix.FR_ACT_UNREACHABLE, unix.FR_ACT_PROHIBIT:
-			return false, fmt.Errorf("terminal policy rule at priority %d shadows TPROXY mark %#x", attrs.priority, want.Mark)
-		case unix.FR_ACT_TO_TBL:
-			if attrs.table == unix.RT_TABLE_UNSPEC {
-				break
-			}
-			shadows, err := v.defaultShadowsTProxy(int(attrs.table), attrs.suppressPrefixlen != disabledPolicyRuleSuppressor, int32(attrs.suppressIfgroup))
-			if err != nil {
-				return false, fmt.Errorf("inspect table %d for policy rule at priority %d: %w", attrs.table, attrs.priority, err)
-			}
-			if shadows {
-				return false, fmt.Errorf("policy rule at priority %d shadows TPROXY mark %#x via default route in table %d", attrs.priority, want.Mark, attrs.table)
-			}
-		}
-		return false, nil
+		return false, v.checkEarlierRuleShadow(hdr.Type, attrs, want.Mark)
 	}
 	exact := func(rule *netlink.Rule) bool {
 		return hdr.Type == rule.Type && attrs.table == uint32(rule.Table) && attrs.mark == rule.Mark && attrs.mask == *rule.Mask &&
-			plainSelectors && hdr.Flags&^unix.FIB_RULE_PERMANENT == 0 &&
+			plainSelectors && !inverted &&
 			attrs.suppressPrefixlen == disabledPolicyRuleSuppressor && attrs.suppressIfgroup == disabledPolicyRuleSuppressor
 	}
 	if v.retireRule != nil && exact(v.retireRule) {
@@ -166,7 +151,7 @@ func (v *routeInspection) matchingPolicyRule(data []byte, want *netlink.Rule) (b
 	}
 	// A different mask can still match a socket mark we produce. Inverted
 	// selectors are conservatively treated as overlapping.
-	if hdr.Flags&unix.FIB_RULE_INVERT == 0 && (attrs.mark^want.Mark)&(attrs.mask&*want.Mask) != 0 {
+	if !inverted && markDiff&*want.Mask != 0 {
 		return false, nil
 	}
 	if !exact(want) {
@@ -174,6 +159,26 @@ func (v *routeInspection) matchingPolicyRule(data []byte, want *netlink.Rule) (b
 		return false, errors.New("conflicting policy rule already exists")
 	}
 	return true, nil
+}
+
+// checkEarlierRuleShadow reports whether an earlier rule that matches the mark blocks TPROXY.
+func (v *routeInspection) checkEarlierRuleShadow(action uint8, attrs policyRuleAttrs, mark uint32) error {
+	switch action {
+	case unix.FR_ACT_BLACKHOLE, unix.FR_ACT_UNREACHABLE, unix.FR_ACT_PROHIBIT:
+		return fmt.Errorf("terminal policy rule at priority %d shadows TPROXY mark %#x", attrs.priority, mark)
+	case unix.FR_ACT_TO_TBL:
+		if attrs.table == unix.RT_TABLE_UNSPEC {
+			break
+		}
+		shadows, err := v.defaultShadowsTProxy(int(attrs.table), attrs.suppressPrefixlen != disabledPolicyRuleSuppressor, int32(attrs.suppressIfgroup))
+		if err != nil {
+			return fmt.Errorf("inspect table %d for policy rule at priority %d: %w", attrs.table, attrs.priority, err)
+		}
+		if shadows {
+			return fmt.Errorf("policy rule at priority %d shadows TPROXY mark %#x via default route in table %d", attrs.priority, mark, attrs.table)
+		}
+	}
+	return nil
 }
 
 // defaultShadowsTProxy checks the generic IPv4 default selected by the table,
@@ -235,19 +240,21 @@ func (v *routeInspection) localDefault(want *netlink.Route) (found, occupied boo
 	if err != nil {
 		return false, false, err
 	}
-	for _, rt := range routes {
-		if isIPv4Default(rt) && rt.Priority == want.Priority && rt.Tos == want.Tos {
-			occupied = true
-			if localDefaultMatches(rt, want) {
-				return true, true, nil
-			}
-		}
-	}
-	return false, occupied, nil
+	index, occupied := findLocalDefault(routes, want)
+	return index >= 0, occupied, nil
 }
 
-func localDefaultMatches(rt netlink.Route, want *netlink.Route) bool {
-	return isIPv4Default(rt) && rt.Priority == want.Priority && rt.Tos == want.Tos &&
-		rt.Type == want.Type && rt.Scope == want.Scope && rt.LinkIndex == want.LinkIndex &&
-		len(rt.Gw) == 0 && len(rt.MultiPath) == 0
+// findLocalDefault returns the first compatible default and whether its slot is occupied.
+func findLocalDefault(routes []netlink.Route, want *netlink.Route) (index int, occupied bool) {
+	for i, rt := range routes {
+		if !isIPv4Default(rt) || rt.Priority != want.Priority || rt.Tos != want.Tos {
+			continue
+		}
+		occupied = true
+		if rt.Type == want.Type && rt.Scope == want.Scope && rt.LinkIndex == want.LinkIndex &&
+			len(rt.Gw) == 0 && len(rt.MultiPath) == 0 {
+			return i, true
+		}
+	}
+	return -1, occupied
 }

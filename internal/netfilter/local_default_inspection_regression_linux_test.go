@@ -27,6 +27,7 @@ func TestLocalDefaultReportsSlotState(t *testing.T) {
 	}{
 		{"other_slots_only", routingFixture{routes: []netlink.Route{specific, otherMetric, otherTOS}}, false, false, nil},
 		{"compatible_after_incompatible", routingFixture{routes: []netlink.Route{incompatible, want}}, true, true, nil},
+		{"incompatible_then_other_metric", routingFixture{routes: []netlink.Route{incompatible, otherMetric}}, false, true, nil},
 		{"list_failed", routingFixture{routeListErr: listErr}, false, false, listErr},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

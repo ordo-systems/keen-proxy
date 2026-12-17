@@ -51,6 +51,7 @@ func TestMatchingPolicyRuleRegressionClassification(t *testing.T) {
 		{name: "extended table comes from the attribute", data: lookup(), matches: true},
 		{name: "permanent rule with disabled suppressors and padding", data: permanent, matches: true},
 		{name: "different address family", data: ipv6},
+		{name: "different family ignores malformed attributes", data: slices.Concat(ipv6, []byte{0})},
 		{name: "later terminal rule is ignored", data: policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, priority+1)},
 		{name: "earlier matching terminal rule shadows", data: policyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mark, priority-1), err: "terminal policy rule at priority 10099"},
 		{name: "earlier lookup with unspecified table does not shadow", data: policyRuleMessage(unix.FR_ACT_TO_TBL, unix.RT_TABLE_UNSPEC, mark, mark, priority-1)},
@@ -131,6 +132,7 @@ func TestMatchingPolicyRuleRegressionIncompleteDump(t *testing.T) {
 	want := (TProxyRoute{Mark: mark, Table: table}).rule()
 	want.Type = unix.FR_ACT_TO_TBL
 	exact := policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority)
+	later := policyRuleMessage(unix.FR_ACT_TO_TBL, table, mark, mark, priority+1)
 	attr := nl.NewRtAttr(unix.FRA_PRIORITY, nl.Uint32Attr(priority)).Serialize()
 
 	for _, tc := range []struct {
@@ -139,6 +141,7 @@ func TestMatchingPolicyRuleRegressionIncompleteDump(t *testing.T) {
 	}{
 		{"short rule header", exact[:unix.SizeofRtMsg-1]},
 		{"short attribute header", slices.Concat(exact, attr[:unix.SizeofRtAttr-1])},
+		{"later rule with short attribute header", slices.Concat(later, attr[:unix.SizeofRtAttr-1])},
 		{"short attribute value", slices.Concat(exact, attr[:len(attr)-1])},
 		{"missing numeric value", slices.Concat(exact, nl.NewRtAttr(unix.FRA_FWMASK, nil).Serialize())},
 	} {

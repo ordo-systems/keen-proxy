@@ -21,7 +21,7 @@
     "@types/node": "^22.19.0",
     "@vitejs/plugin-vue": "^6.0.10",
     "typescript": "~5.9.3",
-    "vite": "^8.3.6",
+    "vite": "^8.4.4",
     "vue-tsc": "^3.3.14"
   },
   "license": "GPL-3.0-only"

@@ -14,9 +14,10 @@ import (
 // privileges on the next automatic refresh.
 
 // proxyFields lists the accepted top-level fields per proxy outbound type.
-// server, server_port, tls, transport and multiplex are shared and added by
-// sanitizeOutbound. Anything outside these lists is dropped, so a feed cannot
-// smuggle engine options through a supported protocol.
+// Endpoint keys (type, server, server_port), shared dial options, and nested
+// options (tls, transport, multiplex) are handled separately by SanitizeOutbound.
+// Anything outside these lists is dropped, so a feed cannot smuggle engine
+// options through a supported protocol.
 var proxyFields = map[string][]string{
 	"shadowsocks": {"method", "password", "udp_over_tcp", "udp_over_tcp_version", "network"},
 	"vmess":       {"uuid", "security", "alter_id", "global_padding", "authenticated_length", "packet_encoding", "network"},
@@ -42,10 +43,12 @@ var proxyFields = map[string][]string{
 	"trusttunnel": {"username", "password", "network", "quic", "quic_congestion_control", "health_check"},
 }
 
-// sharedProxyFields are dial options every accepted proxy profile may carry.
+// sharedProxyFields are plain dial options every accepted proxy profile may
+// carry. Endpoint keys (type, server, server_port) and nested options (tls,
+// transport, multiplex) are handled separately by SanitizeOutbound.
 var sharedProxyFields = []string{
-	"server", "server_port", "connect_timeout", "tcp_fast_open", "tcp_multi_path",
-	"udp_fragment", "domain_strategy", "tls", "transport", "multiplex",
+	"connect_timeout", "tcp_fast_open", "tcp_multi_path",
+	"udp_fragment", "domain_strategy",
 }
 
 var tlsFields = []string{
@@ -92,28 +95,96 @@ var xmuxFields = []string{
 // transport options. Panel access also uses it to decide which standalone
 // outbounds a token-exempt editor may add; it does not rewrite those outbounds.
 func SanitizeOutbound(o map[string]any) (map[string]any, bool) {
+	out, fields, ok := sanitizeOutboundEndpoint(o)
+	if !ok {
+		return nil, false
+	}
+	copyAllowedFields(out, o, fields)
+	copyAllowedFields(out, o, sharedProxyFields)
+	if val, ok := out["network"]; ok && !validProfileNetwork(val) {
+		delete(out, "network")
+	}
+	if val, ok := out["hop_interval_max"]; ok {
+		maximum, ok := val.(string)
+		maxDelay, err := time.ParseDuration(maximum)
+		minimum, _ := o["hop_interval"].(string)
+		minDelay, minErr := time.ParseDuration(minimum)
+		if !ok || err != nil || minErr != nil || minDelay < 5*time.Second || maxDelay < minDelay {
+			delete(out, "hop_interval_max")
+		}
+	}
+	if val, ok := out["bbr_profile"]; ok {
+		switch val {
+		case "standard", "conservative", "aggressive":
+		default:
+			delete(out, "bbr_profile")
+		}
+	}
+	t, ok := sanitizeNested(o["tls"], tlsFields)
+	if !ok {
+		return nil, false
+	}
+	if t != nil {
+		for _, nested := range [...]struct {
+			name   string
+			fields []string
+		}{{"utls", utlsFields}, {"reality", realityFields}, {"ech", echFields}} {
+			value, ok := sanitizeNested(t[nested.name], nested.fields)
+			if !ok {
+				return nil, false
+			}
+			if value == nil {
+				delete(t, nested.name)
+			} else {
+				t[nested.name] = value
+			}
+		}
+		out["tls"] = t
+	}
+	tr, ok := sanitizeTransport(o["transport"])
+	if !ok {
+		return nil, false
+	}
+	if tr != nil {
+		out["transport"] = tr
+	}
+	m, ok := sanitizeNested(o["multiplex"], multiplexFields)
+	if !ok {
+		return nil, false
+	}
+	if m != nil {
+		out["multiplex"] = m
+	}
+	return out, true
+}
+
+// sanitizeOutboundEndpoint validates the outbound type, endpoint host/ports,
+// and unsafe Shadowsocks plugin fields, returning a fresh map seeded with the
+// normalized type, server, and optional server_port alongside the type's
+// allowlisted top-level fields.
+func sanitizeOutboundEndpoint(o map[string]any) (map[string]any, []string, bool) {
 	typ, _ := o["type"].(string)
 	fields, ok := proxyFields[typ]
 	if !ok {
-		return nil, false
+		return nil, nil, false
 	}
 	// SIP003 options can name local files. Dropping only the fields would
 	// silently change the requested transport, so reject the entry instead.
 	if typ == "shadowsocks" {
 		for _, field := range []string{"plugin", "plugin_opts"} {
 			if value := o[field]; value != nil && value != "" {
-				return nil, false
+				return nil, nil, false
 			}
 		}
 	}
 	host, _ := o["server"].(string)
 	if host == "" {
-		return nil, false
+		return nil, nil, false
 	}
 	basePort, hasBasePort := o["server_port"]
 	port, validPort := portNumber(basePort)
 	if hasBasePort && !validPort {
-		return nil, false
+		return nil, nil, false
 	}
 	ports, hasPorts := o["server_ports"]
 	if typ == "hysteria" || typ == "hysteria2" {
@@ -126,87 +197,26 @@ func SanitizeOutbound(o map[string]any) (map[string]any, bool) {
 			hasPorts = len(p) != 0
 		}
 		if hasPorts && !ValidHysteriaServerPorts(ports) || !hasPorts && !validPort {
-			return nil, false
+			return nil, nil, false
 		}
 	} else if !validPort {
-		return nil, false
+		return nil, nil, false
 	}
 	out := map[string]any{"type": typ, "server": host}
 	if validPort {
 		out["server_port"] = port
 	}
-	allowed := make(map[string]bool, len(fields)+len(sharedProxyFields))
-	for _, f := range fields {
-		allowed[f] = true
-	}
-	for _, f := range sharedProxyFields {
-		allowed[f] = true
-	}
-	for name, val := range o {
-		if !allowed[name] || name == "type" || name == "server" || name == "server_port" {
-			continue
-		}
-		switch name {
-		case "network":
-			if validProfileNetwork(val) {
-				out[name] = val
-			}
-		case "hop_interval_max":
-			maximum, ok := val.(string)
-			maxDelay, err := time.ParseDuration(maximum)
-			minimum, _ := o["hop_interval"].(string)
-			minDelay, minErr := time.ParseDuration(minimum)
-			if ok && err == nil && minErr == nil && minDelay >= 5*time.Second && maxDelay >= minDelay {
-				out[name] = maximum
-			}
-		case "bbr_profile":
-			switch val {
-			case "standard", "conservative", "aggressive":
-				out[name] = val
-			}
-		case "tls":
-			t, ok := sanitizeNested(val, tlsFields)
-			if !ok {
-				return nil, false
-			}
-			if t != nil {
-				for _, nested := range [...]struct {
-					name   string
-					fields []string
-				}{{"utls", utlsFields}, {"reality", realityFields}, {"ech", echFields}} {
-					value, ok := sanitizeNested(t[nested.name], nested.fields)
-					if !ok {
-						return nil, false
-					}
-					if value == nil {
-						delete(t, nested.name)
-					} else {
-						t[nested.name] = value
-					}
-				}
-				out["tls"] = t
-			}
-		case "transport":
-			tr, ok := sanitizeTransport(val)
-			if !ok {
-				return nil, false
-			}
-			if tr != nil {
-				out["transport"] = tr
-			}
-		case "multiplex":
-			m, ok := sanitizeNested(val, multiplexFields)
-			if !ok {
-				return nil, false
-			}
-			if m != nil {
-				out["multiplex"] = m
-			}
-		default:
-			out[name] = val
+	return out, fields, true
+}
+
+// copyAllowedFields projects only statically allowlisted keys from src into
+// dst, preserving explicit nil values for present keys while omitting absent keys.
+func copyAllowedFields(dst, src map[string]any, fields []string) {
+	for _, name := range fields {
+		if val, ok := src[name]; ok {
+			dst[name] = val
 		}
 	}
-	return out, true
 }
 
 // Keep valid sing-box NetworkList options in either JSON representation.
@@ -237,16 +247,8 @@ func sanitizeNested(val any, fields []string) (map[string]any, bool) {
 	if !ok {
 		return nil, false
 	}
-	allowed := make(map[string]bool, len(fields))
-	for _, f := range fields {
-		allowed[f] = true
-	}
-	out := map[string]any{}
-	for name, v := range m {
-		if allowed[name] {
-			out[name] = v
-		}
-	}
+	out := make(map[string]any, min(len(m), len(fields)))
+	copyAllowedFields(out, m, fields)
 	return out, true
 }
 
@@ -263,10 +265,8 @@ func sanitizeTransport(val any) (map[string]any, bool) {
 	if !ok || !validSubscriptionXHTTP(m) {
 		return nil, false
 	}
-	out, ok := sanitizeNested(m, fields)
-	if !ok {
-		return nil, false
-	}
+	out := make(map[string]any, min(len(m), len(fields)))
+	copyAllowedFields(out, m, fields)
 	if x, ok := sanitizeNested(out["xmux"], xmuxFields); ok && x != nil {
 		out["xmux"] = x
 	} else {

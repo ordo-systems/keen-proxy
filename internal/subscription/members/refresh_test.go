@@ -1,13 +1,22 @@
-package daemon
+package members
 
 import (
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
+
+const bLink = "trojan://pw@b.example:443#B"
+
+func hasOpaqueMemberID(id string) bool {
+	suffix, ok := strings.CutPrefix(id, "feed-m-")
+	return ok && suffix != ""
+}
 
 func TestStageRefreshedConfigRegressionOrderAndOwnership(t *testing.T) {
 	const primary = "feed-m-primary"
@@ -44,7 +53,7 @@ func TestStageRefreshedConfigRegressionOrderAndOwnership(t *testing.T) {
 	}
 	cfg := makeConfig()
 	provided := raw()
-	next, changed := stageRefreshedConfig(cfg, "feed", []subscription.Server{
+	next, changed := Refresh(cfg, "feed", []subscription.Server{
 		{Link: backupLink}, {Link: primaryLink, Name: "Explicit"}, {Outbound: provided},
 	})
 	if !changed {
@@ -102,7 +111,7 @@ func TestStageRefreshedConfigRegressionNameAndNoOp(t *testing.T) {
 				Subscriptions: []model.Subscription{{ID: "feed", ManualBackups: []string{}}},
 				Connections:   []model.Connection{{ID: id, Name: tt.wantName, Subscription: "feed", Type: model.ConnLink, Link: tt.oldLink}},
 			}
-			next, changed := stageRefreshedConfig(cfg, "feed", []subscription.Server{{Link: tt.currentLink}})
+			next, changed := Refresh(cfg, "feed", []subscription.Server{{Link: tt.currentLink}})
 			if changed || next == cfg {
 				t.Fatalf("valid no-op result must be a distinct snapshot: changed=%v", changed)
 			}
@@ -117,12 +126,14 @@ func TestStageRefreshedConfigRegressionNameAndNoOp(t *testing.T) {
 	}
 	t.Run("no server uses ID", func(t *testing.T) {
 		cfg := &model.Config{Subscriptions: []model.Subscription{{ID: "feed", Mode: model.SubscriptionAuto}}}
-		next, changed := stageRefreshedConfig(cfg, "feed", []subscription.Server{{Outbound: map[string]any{"type": "direct"}}})
+		next, changed := Refresh(cfg, "feed", []subscription.Server{{Outbound: map[string]any{"type": "direct"}}})
 		if !changed || len(next.Connections) != 1 {
 			t.Fatalf("outbound without server was not staged: changed=%v connections=%+v", changed, next.Connections)
 		}
 		got := next.Connections[0]
-		requireOpaqueFeedMemberID(t, got.ID, "")
+		if !hasOpaqueMemberID(got.ID) {
+			t.Fatalf("member ID %q has no opaque suffix", got.ID)
+		}
 		want := model.Connection{ID: got.ID, Name: got.ID, Type: model.ConnSingBox, Subscription: "feed", Outbound: map[string]any{"type": "direct"}}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("member without server = %+v, want %+v", got, want)
@@ -137,15 +148,15 @@ func TestStageRefreshedConfigRegressionEmptyAndInvalidInputs(t *testing.T) {
 	for _, servers := range [][]subscription.Server{nil, {}} {
 		t.Run(fmt.Sprintf("nil-feed=%v", servers == nil), func(t *testing.T) {
 			empty := &model.Config{Subscriptions: []model.Subscription{{ID: "feed", Mode: model.SubscriptionManual}}}
-			next, changed := stageRefreshedConfig(empty, "feed", servers)
+			next, changed := Refresh(empty, "feed", servers)
 			if changed || next.Connections == nil || len(next.Connections) != 0 || !reflect.DeepEqual(next.Subscriptions, empty.Subscriptions) {
 				t.Fatalf("empty stage: changed=%v connections=%#v subscriptions=%+v", changed, next.Connections, next.Subscriptions)
 			}
 
-			empty.Connections = []model.Connection{{ID: "feed-m-current", Subscription: "feed", Type: model.ConnLink, Link: linkB}}
+			empty.Connections = []model.Connection{{ID: "feed-m-current", Subscription: "feed", Type: model.ConnLink, Link: bLink}}
 			empty.Subscriptions[0].Selected = "feed-m-current"
 			empty.Subscriptions[0].ManualBackups = []string{"feed-m-gone"}
-			next, changed = stageRefreshedConfig(empty, "feed", servers)
+			next, changed = Refresh(empty, "feed", servers)
 			want := model.Subscription{ID: "feed", Mode: model.SubscriptionManual, SelectionRequired: true}
 			if !changed || next.Connections == nil || len(next.Connections) != 0 || !reflect.DeepEqual(next.Subscriptions[0], want) {
 				t.Fatalf("withdrawn feed: changed=%v connections=%#v subscription=%+v, want %+v", changed, next.Connections, next.Subscriptions[0], want)
@@ -162,7 +173,7 @@ func TestStageRefreshedConfigRegressionEmptyAndInvalidInputs(t *testing.T) {
 					t.Fatal("invalid staging context did not panic")
 				}
 			}()
-			stageRefreshedConfig(tt.cfg, "feed", nil)
+			Refresh(tt.cfg, "feed", nil)
 		})
 	}
 }
@@ -173,17 +184,16 @@ func TestStageRefreshedConfigRegressionAmbiguousExactProfile(t *testing.T) {
 	cfg := &model.Config{
 		Subscriptions: []model.Subscription{{ID: "feed", Mode: model.SubscriptionManual, Selected: first, ManualBackups: []string{second}}},
 		Connections: []model.Connection{
-			{ID: first, Subscription: "feed", Type: model.ConnLink, Link: linkB, Disabled: true},
-			{ID: second, Subscription: "feed", Type: model.ConnLink, Link: linkB, Disabled: true},
+			{ID: first, Subscription: "feed", Type: model.ConnLink, Link: bLink, Disabled: true},
+			{ID: second, Subscription: "feed", Type: model.ConnLink, Link: bLink, Disabled: true},
 		},
 	}
-	next, changed := stageRefreshedConfig(cfg, "feed", []subscription.Server{{Link: linkB}})
+	next, changed := Refresh(cfg, "feed", []subscription.Server{{Link: bLink}})
 	if !changed || len(next.Connections) != 1 {
 		t.Fatalf("duplicated persisted members not replaced: changed=%v connections=%+v", changed, next.Connections)
 	}
 	cn := next.Connections[0]
-	requireOpaqueFeedMemberID(t, cn.ID, first)
-	if cn.ID == second || cn.Disabled || cn.Link != linkB || cn.Name != "b.example" {
+	if !hasOpaqueMemberID(cn.ID) || cn.ID == first || cn.ID == second || cn.Disabled || cn.Link != bLink || cn.Name != "b.example" {
 		t.Fatalf("materialized member inherited ambiguous intent or the wrong profile: %+v", cn)
 	}
 	if got := next.Subscriptions[0]; got.Selected != "" || !got.SelectionRequired || got.ManualBackups != nil {
@@ -232,12 +242,14 @@ func TestStageRefreshedConfigRegressionRawRotationBoundary(t *testing.T) {
 				Subscriptions: []model.Subscription{{ID: "feed", Mode: model.SubscriptionManual, Selected: oldID}},
 				Connections:   []model.Connection{{ID: oldID, Subscription: "feed", Type: model.ConnSingBox, Outbound: old, Disabled: true}},
 			}
-			next, changed := stageRefreshedConfig(cfg, "feed", []subscription.Server{{Outbound: provided}})
+			next, changed := Refresh(cfg, "feed", []subscription.Server{{Outbound: provided}})
 			if !changed || len(next.Connections) != 1 {
 				t.Fatalf("changed raw profile not staged: changed=%v connections=%+v", changed, next.Connections)
 			}
 			cn := next.Connections[0]
-			requireOpaqueFeedMemberID(t, cn.ID, oldID)
+			if !hasOpaqueMemberID(cn.ID) || cn.ID == oldID {
+				t.Fatalf("member ID %q did not replace %q with a new opaque ID", cn.ID, oldID)
+			}
 			name := tt.display
 			if name == "" {
 				name = cn.ID
@@ -256,6 +268,61 @@ func TestStageRefreshedConfigRegressionRawRotationBoundary(t *testing.T) {
 			}
 			if got := next.Subscriptions[0]; got.Selected != selected || got.SelectionRequired == tt.carry {
 				t.Fatalf("staged pin = %+v, want selected %q and selection required %v", got, selected, !tt.carry)
+			}
+		})
+	}
+}
+
+func TestConnectionRotationKeyKeepsPortRangeIdentity(t *testing.T) {
+	raw := func(label, ports string) model.Connection {
+		return model.Connection{Type: model.ConnSingBox, Outbound: map[string]any{
+			"type": "hysteria2", "server": "edge.invalid", "server_ports": []string{ports}, "tag": label,
+		}}
+	}
+	old := connectionRotationKey(raw("old label", "443:445"))
+	if old == "" {
+		t.Fatal("configured port range has no rotation identity")
+	}
+	t.Run("label_only", func(t *testing.T) {
+		if got := connectionRotationKey(raw("new label", "443:445")); got != old {
+			t.Fatal("changing the display tag changed the rotation identity")
+		}
+	})
+	t.Run("changed_port_range", func(t *testing.T) {
+		if got := connectionRotationKey(raw("old label", "443:446")); got == "" || got == old {
+			t.Fatal("changing the port range did not produce a distinct rotation identity")
+		}
+	})
+}
+
+func TestCarryRotationIntentSkipsUniqueExactRemap(t *testing.T) {
+	const oldID = "feed-m-existing"
+	const newID = "feed-m-replacement"
+	member := func(id, sample string, disabled bool) model.Connection {
+		return model.Connection{ID: id, Type: model.ConnSingBox, Subscription: "feed", Disabled: disabled,
+			Outbound: map[string]any{"type": "socks", "server": "fixture.invalid", "server_port": 1080, "password": sample}}
+	}
+	old := map[string]model.Connection{oldID: member(oldID, "fixture-old", true)}
+	for _, tt := range []struct {
+		name       string
+		fresh      model.Connection
+		exact      bool
+		wantRemaps [][2]string
+	}{
+		{name: "unique_exact", fresh: member(oldID, "fixture-old", true), exact: true},
+		{name: "unique_rotation", fresh: member(newID, "fixture-new", false), wantRemaps: [][2]string{{oldID, newID}}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fresh := []model.Connection{tt.fresh}
+			var remaps [][2]string
+			carryRotationIntent(old, fresh, []bool{tt.exact}, nil, func(from, to string) {
+				remaps = append(remaps, [2]string{from, to})
+			})
+			if !slices.Equal(remaps, tt.wantRemaps) {
+				t.Fatalf("rotation remaps = %q, want %q", remaps, tt.wantRemaps)
+			}
+			if fresh[0].ID != tt.fresh.ID || !fresh[0].Disabled {
+				t.Error("rotation changed the member ID or lost its disabled flag")
 			}
 		})
 	}

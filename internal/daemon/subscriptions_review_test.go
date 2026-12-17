@@ -17,6 +17,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/subscription/members"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -78,7 +79,7 @@ func TestUnchangedFetchClearsSupersededPending(t *testing.T) {
 	d := New(Options{RuleSetDir: t.TempDir()})
 	cfg := stageConfig()
 	cfg.Subscriptions[0].URL = feed.URL
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	d.cfg = cfg
 	st := d.subStateLocked("feed")
 	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), since: time.Now(), reason: "periodic", revision: "withdrawn"}
@@ -138,7 +139,7 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkB))
 	cfg.Revision = d.nextRevisionLocked()
 	d.cfg = cfg
 	oldMember := cfg.SubscriptionMembers("feed")[0]
@@ -197,7 +198,7 @@ func TestRetireRemovedConnections(t *testing.T) {
 	dir := t.TempDir()
 	d := New(Options{RuleSetDir: dir})
 	cfg := stageConfig()
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	d.cfg = cfg
 	memberID := cfg.SubscriptionMembers("feed")[0]
 	classFile := filepath.Join(dir, compile.FullClientRuleSetFilename(memberID))
@@ -307,7 +308,7 @@ func TestStartupIssuesDistinctRevisions(t *testing.T) {
 // intent must follow a unique endpoint match instead of re-enabling the server.
 func TestRotationCarriesDisabledIntent(t *testing.T) {
 	cfg := stageConfig()
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	var disabledID string
 	for i := range cfg.Connections {
 		if cfg.Connections[i].Subscription == "feed" && cfg.Connections[i].Link == linkA {
@@ -318,7 +319,7 @@ func TestRotationCarriesDisabledIntent(t *testing.T) {
 	}
 	// Rotate credentials on the same endpoint: the ID changes, disabled stays.
 	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
-	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, rotated, linkB))
+	next, changed := members.Refresh(cfg, "feed", parseServers(t, rotated, linkB))
 	if !changed {
 		t.Fatal("rotation must change the config")
 	}
@@ -343,7 +344,7 @@ func TestRotationCarriesDisabledIntent(t *testing.T) {
 // replacement keeps the route blocked rather than silently flowing.
 func TestManualRemapUniqueKeepsBlocked(t *testing.T) {
 	cfg := stageConfig()
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	cfg.Subscriptions[0].Mode = model.SubscriptionManual
 	var selected string
 	for _, cn := range cfg.Connections {
@@ -358,7 +359,7 @@ func TestManualRemapUniqueKeepsBlocked(t *testing.T) {
 		}
 	}
 	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
-	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, rotated, linkB))
+	next, _ := members.Refresh(cfg, "feed", parseServers(t, rotated, linkB))
 	s := next.Subscriptions[0]
 	if s.Mode != model.SubscriptionManual || s.Selected == "" || s.Selected == selected {
 		t.Fatalf("manual selection not remapped uniquely: %+v", s)
@@ -389,7 +390,7 @@ func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: old.URL, Mode: model.SubscriptionAuto}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkB))
 	if err := d.Apply(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -458,7 +459,7 @@ func TestForceConfirmationRejectsUnrelatedConfigChange(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkB))
 	if err := d.Apply(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -500,7 +501,7 @@ func TestURLChangeFetchesAfterRestartWithoutAutoUpdate(t *testing.T) {
 	t.Cleanup(feed.Close)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: "https://old.example/sub", Mode: model.SubscriptionManual}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA))
 	path := writeSavedConfig(t, cfg)
 	d := startSubscriptionTestDaemon(t, path)
 	next := d.Config()
@@ -541,7 +542,7 @@ func TestManualRotationRequiresUnambiguousUnchangedProfile(t *testing.T) {
 		{"different TLS identity", []string{linkA}, []string{otherTLS}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg, _ := stageRefreshedConfig(stageConfig(), "feed", parseServers(t, tt.old...))
+			cfg, _ := members.Refresh(stageConfig(), "feed", parseServers(t, tt.old...))
 			sub := cfg.SubscriptionByID("feed")
 			sub.Mode = model.SubscriptionManual
 			for i := range cfg.Connections {
@@ -551,7 +552,7 @@ func TestManualRotationRequiresUnambiguousUnchangedProfile(t *testing.T) {
 					break
 				}
 			}
-			next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, tt.next...))
+			next, changed := members.Refresh(cfg, "feed", parseServers(t, tt.next...))
 			if s := next.SubscriptionByID("feed"); !changed || s.Mode != model.SubscriptionManual || !s.SelectionRequired || s.Selected != "" {
 				t.Fatalf("non-unique or changed profile must not get the old pin: %+v", s)
 			}

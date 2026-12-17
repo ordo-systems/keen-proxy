@@ -13,6 +13,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
+	"github.com/ordo-systems/keen-proxy/internal/subscription/members"
 )
 
 func TestSubscriptionRefreshAdmission(t *testing.T) {
@@ -205,7 +206,7 @@ func TestSubscriptionRefreshFeedBoundaries(t *testing.T) {
 	if err != nil || len(servers) != 1 || servers[0].Name != "A" || servers[0].Link != linkA {
 		t.Fatalf("mixed feed did not retain only the supported profile: %+v, %v", servers, err)
 	}
-	next, changed := stageRefreshedConfig(d.cfg, "feed", servers)
+	next, changed := members.Refresh(d.cfg, "feed", servers)
 	if got := next.SubscriptionMembers("feed"); !changed || !slices.Equal(got, []string{"feed-m-a"}) {
 		t.Fatalf("partial feed should stage the removal of its unreadable member: changed=%v members=%v", changed, got)
 	}

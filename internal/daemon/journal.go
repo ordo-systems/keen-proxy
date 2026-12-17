@@ -129,7 +129,7 @@ func configChanges(prev, cfg *model.Config) string {
 	}
 	var parts configChangeSummary
 	parts.addCollection("connections", len(prev.Connections), len(cfg.Connections), reflect.DeepEqual(prev.Connections, cfg.Connections))
-	parts.addCollection("subscriptions", len(prev.Subscriptions), len(cfg.Subscriptions), slices.EqualFunc(prev.Subscriptions, cfg.Subscriptions, sameSubscription))
+	parts.addCollection("subscriptions", len(prev.Subscriptions), len(cfg.Subscriptions), slices.EqualFunc(prev.Subscriptions, cfg.Subscriptions, model.SameSubscription))
 	parts.addCollection("groups", len(prev.Groups), len(cfg.Groups), reflect.DeepEqual(prev.Groups, cfg.Groups))
 	parts.addCollection("networks", len(prev.Networks), len(cfg.Networks), reflect.DeepEqual(prev.Networks, cfg.Networks))
 	parts.addCollection("devices", len(prev.Clients), len(cfg.Clients), reflect.DeepEqual(prev.Clients, cfg.Clients))

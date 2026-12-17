@@ -17,6 +17,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
+	"github.com/ordo-systems/keen-proxy/internal/subscription/members"
 	"golang.org/x/sys/unix"
 )
 
@@ -251,7 +252,7 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	st.failures = 0
 	st.nextRetry = time.Time{}
 	st.userinfo = userinfo
-	if _, changed := stageRefreshedConfig(d.cfg, id, servers); !changed {
+	if _, changed := members.Refresh(d.cfg, id, servers); !changed {
 		// The feed confirms the live list: a superseded staged revision was
 		// withdrawn by the provider and must not apply on a later idle tick.
 		st.pending = nil
@@ -320,7 +321,7 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) 
 	}
 	p := st.pending
 	// Rebase onto the current config so concurrent user edits survive.
-	next, changed := stageRefreshedConfig(d.cfg, id, p.servers)
+	next, changed := members.Refresh(d.cfg, id, p.servers)
 	st.pending = nil
 	if !changed {
 		return nil

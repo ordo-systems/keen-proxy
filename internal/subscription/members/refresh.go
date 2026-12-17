@@ -1,10 +1,11 @@
-package daemon
+// Package members materializes parsed subscription servers as configured
+// member connections while preserving unambiguous user intent.
+package members
 
 import (
 	"crypto/rand"
 	"encoding/json"
 	"maps"
-	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -13,11 +14,14 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
 
-// stageRefreshedConfig materializes parsed servers as member connections.
+// Refresh materializes parsed servers as member connections on a cloned config
+// and reports whether the refresh changed membership or settings.
+// The config must contain the subscription identified by subID.
+// The returned connections share raw outbound maps with the supplied servers.
 // Full profiles and unambiguous 1.0 JSON projections retain user intent.
 // A credential rotation can carry intent only when unambiguous. Engine restarts
 // are decided later from the compiled input and the live-flow checks.
-func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscription.Server) (*model.Config, bool) {
+func Refresh(cfg *model.Config, subID string, servers []subscription.Server) (*model.Config, bool) {
 	next := cfg.Clone()
 	sub := next.SubscriptionByID(subID)
 	backupIndex := make(map[string]int, len(sub.ManualBackups))
@@ -49,7 +53,7 @@ func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscriptio
 	sort.Slice(fresh, func(i, j int) bool { return fresh[i].ID < fresh[j].ID })
 	// slices.Insert sizes the result with an overflow check of its own.
 	next.Connections = slices.Insert(kept, insert, fresh...)
-	return next, !sameSubscription(*sub, *cfg.SubscriptionByID(subID)) || !sameRefreshedConnections(cfg.Connections, next.Connections)
+	return next, !model.SameSubscription(*sub, *cfg.SubscriptionByID(subID)) || !sameRefreshedConnections(cfg.Connections, next.Connections)
 }
 
 // refreshMemberIndex tracks profile matches and reserves every existing ID,
@@ -186,15 +190,6 @@ func sameRefreshedConnections(a, b []model.Connection) bool {
 	return slices.EqualFunc(a, b, func(a, b model.Connection) bool {
 		return a.ID == b.ID && a.Name == b.Name && a.Disabled == b.Disabled && a.Subscription == b.Subscription
 	})
-}
-
-// An omitted backup list and an empty array both mean a pinned primary.
-func sameSubscription(a, b model.Subscription) bool {
-	if !slices.Equal(a.ManualBackups, b.ManualBackups) {
-		return false
-	}
-	a.ManualBackups, b.ManualBackups = nil, nil
-	return reflect.DeepEqual(a, b)
 }
 
 func subscriptionServerName(s subscription.Server, fallback string) string {

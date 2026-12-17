@@ -3,6 +3,7 @@ package model
 import (
 	"fmt"
 	"net/url"
+	"reflect"
 	"slices"
 )
 
@@ -40,6 +41,16 @@ type Subscription struct {
 	AutoUpdate bool `yaml:"auto_update" json:"auto_update"`
 	// RefreshInterval is the periodic cadence in seconds; zero uses the default.
 	RefreshInterval int `yaml:"refresh_interval,omitempty" json:"refresh_interval,omitempty"`
+}
+
+// SameSubscription compares settings, including the order of manual backups.
+// An omitted backup list and an empty array both mean a pinned primary.
+func SameSubscription(a, b Subscription) bool {
+	if !slices.Equal(a.ManualBackups, b.ManualBackups) {
+		return false
+	}
+	a.ManualBackups, b.ManualBackups = nil, nil
+	return reflect.DeepEqual(a, b)
 }
 
 // SubscriptionByID returns the subscription with the given ID, or nil.

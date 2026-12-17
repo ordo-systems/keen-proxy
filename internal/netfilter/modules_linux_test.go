@@ -73,3 +73,54 @@ func TestFirmwareModuleOpensOnlyTrustedRegularFiles(t *testing.T) {
 		t.Fatalf("expected rejection of symlinked module, got %v", err)
 	}
 }
+
+func TestFirmwareFileRejections(t *testing.T) {
+	t.Run("invalid descriptor", func(t *testing.T) {
+		if err := checkFirmwareOwner(-1, unix.S_IFDIR); !errors.Is(err, unix.EBADF) {
+			t.Fatalf("checkFirmwareOwner(-1) = %v, want EBADF", err)
+		}
+	})
+
+	base, err := unix.Open(t.TempDir(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(base)
+
+	t.Run("missing release directory", func(t *testing.T) {
+		const release, name = "4.9-ndm-5", "xt_comment"
+		file, err := openModuleAt(base, release, name)
+		if file != nil {
+			file.Close()
+		}
+		if file != nil || !errors.Is(err, unix.ENOENT) {
+			t.Fatalf("openModuleAt = (%v, %v), want (nil, ENOENT)", file, err)
+		}
+	})
+
+	t.Run("untrusted directory owner", func(t *testing.T) {
+		uid := os.Geteuid()
+		if uid == 0 {
+			t.Skip("fixture must be owned by a non-root user")
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(base, &st); err != nil {
+			t.Fatal(err)
+		}
+		mode := uint32(st.Mode)
+		if st.Uid != uint32(uid) || mode&unix.S_IFMT != unix.S_IFDIR || mode&0o500 != 0o500 || mode&0o022 != 0 {
+			t.Fatalf("fixture has uid %d and mode %#o, want uid %d and an owner-readable/searchable directory without group/world write", st.Uid, mode, uid)
+		}
+
+		if err := checkFirmwareOwner(base, unix.S_IFDIR); err == nil {
+			t.Error("checkFirmwareOwner accepted a directory owned by a non-root user")
+		}
+		fd, err := openFirmwareDir(base, ".")
+		if fd >= 0 {
+			unix.Close(fd)
+		}
+		if fd != -1 || err == nil {
+			t.Fatalf("openFirmwareDir = (%d, %v), want (-1, error)", fd, err)
+		}
+	})
+}

@@ -122,24 +122,31 @@ func (v *routeInspection) matchingPolicyRule(data []byte, want *netlink.Rule) (b
 	if err != nil {
 		return false, err
 	}
-	if attrs.priority > uint32(want.Priority) {
+	priority := uint32(want.Priority)
+	if attrs.priority > priority {
 		return false, nil
 	}
 	if !attrs.maskSet && attrs.mark != 0 {
 		attrs.mask = ^uint32(0) // A legacy fwmark without a mask compares all bits.
 	}
-	inverted := hdr.Flags&unix.FIB_RULE_INVERT != 0
-	plainSelectors := !attrs.extra && hdr.Src_len == 0 && hdr.Dst_len == 0 && hdr.Tos == 0 &&
-		hdr.Flags&^(unix.FIB_RULE_PERMANENT|unix.FIB_RULE_INVERT) == 0
-	markDiff := (attrs.mark ^ want.Mark) & attrs.mask
-	if attrs.priority < uint32(want.Priority) {
-		// Check earlier rules that match the mark without any other selectors.
-		markMatches := markDiff == 0
-		if !plainSelectors || markMatches == inverted {
-			return false, nil
-		}
-		return false, v.checkEarlierRuleShadow(hdr.Type, attrs, want.Mark)
+	if attrs.priority < priority {
+		return false, v.checkEarlierRuleShadow(hdr, &attrs, want.Mark)
 	}
+	return v.matchEqualPriorityPolicyRule(hdr, &attrs, want)
+}
+
+// markSelectors derives the inputs shared by earlier and equal-priority checks.
+func (attrs *policyRuleAttrs) markSelectors(hdr *nl.RtMsg, mark uint32) (inverted, plainSelectors bool, markDiff uint32) {
+	inverted = hdr.Flags&unix.FIB_RULE_INVERT != 0
+	plainSelectors = !attrs.extra && hdr.Src_len == 0 && hdr.Dst_len == 0 && hdr.Tos == 0 &&
+		hdr.Flags&^(unix.FIB_RULE_PERMANENT|unix.FIB_RULE_INVERT) == 0
+	markDiff = (attrs.mark ^ mark) & attrs.mask
+	return inverted, plainSelectors, markDiff
+}
+
+// matchEqualPriorityPolicyRule projects retirement before checking compatibility.
+func (v *routeInspection) matchEqualPriorityPolicyRule(hdr *nl.RtMsg, attrs *policyRuleAttrs, want *netlink.Rule) (bool, error) {
+	inverted, plainSelectors, markDiff := attrs.markSelectors(hdr, want.Mark)
 	exact := func(rule *netlink.Rule) bool {
 		return hdr.Type == rule.Type && attrs.table == uint32(rule.Table) && attrs.mark == rule.Mark && attrs.mask == *rule.Mask &&
 			plainSelectors && !inverted &&
@@ -161,9 +168,15 @@ func (v *routeInspection) matchingPolicyRule(data []byte, want *netlink.Rule) (b
 	return true, nil
 }
 
-// checkEarlierRuleShadow reports whether an earlier rule that matches the mark blocks TPROXY.
-func (v *routeInspection) checkEarlierRuleShadow(action uint8, attrs policyRuleAttrs, mark uint32) error {
-	switch action {
+// checkEarlierRuleShadow reports whether an earlier rule matches the mark without
+// other selectors and blocks TPROXY.
+func (v *routeInspection) checkEarlierRuleShadow(hdr *nl.RtMsg, attrs *policyRuleAttrs, mark uint32) error {
+	inverted, plainSelectors, markDiff := attrs.markSelectors(hdr, mark)
+	markMatches := markDiff == 0
+	if !plainSelectors || markMatches == inverted {
+		return nil
+	}
+	switch hdr.Type {
 	case unix.FR_ACT_BLACKHOLE, unix.FR_ACT_UNREACHABLE, unix.FR_ACT_PROHIBIT:
 		return fmt.Errorf("terminal policy rule at priority %d shadows TPROXY mark %#x", attrs.priority, mark)
 	case unix.FR_ACT_TO_TBL:

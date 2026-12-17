@@ -38,6 +38,24 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 			{Interface: "br-read", Reason: "IPv4 address unavailable: synthetic address read failure"},
 			{Interface: "missing", Reason: "interface is missing"},
 		})
+		got.Interfaces[1] = "changed"
+		if !slices.Equal(lan.AdditionalInterfaces, []string{"provider", "br-read", "missing", "br-work"}) {
+			t.Fatalf("selection aliases LAN configuration: %v", lan.AdditionalInterfaces)
+		}
+	})
+
+	t.Run("first rejection wins even with legacy loopback enabled", func(t *testing.T) {
+		loop := testLink("device", 7, "loop-other", 0)
+		loop.Attrs().Flags = net.FlagLoopback
+		links := []netlink.Link{loop, testLink("bridge", 8, "read-failed", 0)}
+		lan := model.LAN{Interface: "missing-protected", AdditionalInterfaces: []string{"read-failed", "loop-other"}}
+		addrs := map[int][]netlink.Addr{7: {testIPv4("127.0.0.1/8")}}
+		protected := map[string]string{"missing-protected": "provider veto"}
+		check(t, ingressSelection(links, addrs, map[int]error{8: addrUnavailable}, lan, protected, true), nil, []IngressSkip{
+			{Interface: "missing-protected", Reason: "provider veto"},
+			{Interface: "read-failed", Reason: "IPv4 address unavailable: synthetic address read failure"},
+			{Interface: "loop-other", Reason: "loopback interface"},
+		})
 	})
 
 	t.Run("legacy loopback and address read order", func(t *testing.T) {
@@ -58,6 +76,7 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 		links := []netlink.Link{testLink("bridge", 2, "br-home", 0), testLink("bridge", 3, "br-work", 0)}
 		lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-work"}}
 		unusable := []netlink.Addr{
+			{}, {IPNet: &net.IPNet{IP: net.IP{1, 2, 3}}},
 			testIPv4("2001:db8::1/64"), testIPv4("0.0.0.0/32"), testIPv4("224.0.0.1/32"),
 		}
 		addrs := map[int][]netlink.Addr{

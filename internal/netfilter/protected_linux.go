@@ -365,55 +365,51 @@ func ingressSelection(links []netlink.Link, addrs map[int][]netlink.Addr, addrEr
 	names := lan.IngressInterfaces()
 	// Keep the eligible names in the same buffer, in configured order.
 	out := IngressSelection{Interfaces: names[:0]}
-	skip := func(name, reason string) {
-		out.Skipped = append(out.Skipped, IngressSkip{Interface: name, Reason: reason})
-	}
 	byName := make(map[string]netlink.Link, len(links))
 	for _, link := range links {
 		byName[link.Attrs().Name] = link
 	}
 	for _, name := range names {
-		if reason := protected[name]; reason != "" {
-			skip(name, reason)
-			continue
-		}
-		link, ok := byName[name]
-		if !ok {
-			skip(name, "interface is missing")
-			continue
-		}
-		a := link.Attrs()
-		// Historically a single legacy ingress can explicitly be "lo".
-		if a.Flags&net.FlagLoopback != 0 && !(allowLoopback && name == "lo") {
-			skip(name, "loopback interface")
-			continue
-		}
-		if err := addrErr[a.Index]; err != nil {
-			skip(name, "IPv4 address unavailable: "+err.Error())
-			continue
-		}
-		numbered := false
-		for _, addr := range addrs[a.Index] {
-			if addr.IPNet == nil {
-				continue
-			}
-			ip, ok := netip.AddrFromSlice(addr.IP)
-			if !ok {
-				continue
-			}
-			ip = ip.Unmap()
-			if ip.Is4() && !ip.IsUnspecified() && !ip.IsMulticast() {
-				numbered = true
-				break
-			}
-		}
-		if !numbered {
-			skip(name, "no IPv4 address")
+		if reason := ingressRejection(name, protected, byName, addrs, addrErr, allowLoopback); reason != "" {
+			out.Skipped = append(out.Skipped, IngressSkip{Interface: name, Reason: reason})
 			continue
 		}
 		out.Interfaces = append(out.Interfaces, name)
 	}
 	return out
+}
+
+// ingressRejection returns the first applicable skip reason, or empty for an eligible name.
+func ingressRejection(name string, protected map[string]string, byName map[string]netlink.Link, addrs map[int][]netlink.Addr, addrErr map[int]error, allowLoopback bool) string {
+	if reason := protected[name]; reason != "" {
+		return reason
+	}
+	link, ok := byName[name]
+	if !ok {
+		return "interface is missing"
+	}
+	a := link.Attrs()
+	// Historically a single legacy ingress can explicitly be "lo".
+	if a.Flags&net.FlagLoopback != 0 && !(allowLoopback && name == "lo") {
+		return "loopback interface"
+	}
+	if err := addrErr[a.Index]; err != nil {
+		return "IPv4 address unavailable: " + err.Error()
+	}
+	for _, addr := range addrs[a.Index] {
+		if addr.IPNet == nil {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(addr.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.Is4() && !ip.IsUnspecified() && !ip.IsMulticast() {
+			return ""
+		}
+	}
+	return "no IPv4 address"
 }
 
 func ipv4RoutePrefix(route netlink.Route) netip.Prefix {

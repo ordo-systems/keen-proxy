@@ -304,6 +304,52 @@ func TestMemoryLimitStartupApplyAndClear(t *testing.T) {
 	requireLimit(t, baseline)
 }
 
+func TestProtectedApplyRestoresStagedMemoryLimitOnGuardFailure(t *testing.T) {
+	holdMemoryLimit(t)
+	const prior, candidateMiB = 300 * memoryMiB, 400
+	debug.SetMemoryLimit(prior)
+
+	guardFailure := errors.New("synthetic scope guard failure")
+	var observed int64
+	runner := scopeRefreshRunnerFunc(func(_ context.Context, input, name string, _ ...string) error {
+		if name != "nft" || !strings.Contains(input, "th dport 53 drop") {
+			t.Errorf("unexpected command at scope guard: %s", name)
+		}
+		observed = debug.SetMemoryLimit(-1)
+		return guardFailure
+	})
+	d := newMemoryDaemon(t, "", runner)
+	t.Cleanup(d.shutdown)
+	d.cfg = scopeRecoveryConfig(t, 10594)
+	topology := netfilter.Topology{
+		Ingress: netfilter.IngressSelection{Interfaces: d.cfg.LAN.IngressInterfaces()}, ScopeIfIndex: 2,
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	accepted, err := d.compileConfigLocked(d.cfg, topology, ndmsRouting{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.installedScope, d.scopeBoundIfIndex = accepted.Plan, topology.ScopeIfIndex
+	topology.ScopeIfIndex++
+	candidate := *d.cfg
+	candidate.System.MemoryLimitMiB = new(model.MemoryLimitMiB(candidateMiB))
+
+	// Call the protected boundary directly, before rollback or cleanup can restore the limit.
+	err = d.applyProtectedLocked(t.Context(), &candidate, topology, ndmsRouting{}, false)
+	if !errors.Is(err, guardFailure) {
+		t.Fatalf("protected Apply did not reach scope guard: %v", err)
+	}
+	if want := int64(candidateMiB * memoryMiB); observed != want {
+		t.Errorf("memory limit at scope guard = %d bytes, want %d", observed, want)
+	}
+	requireLimit(t, prior)
+	if d.memoryActive != prior {
+		t.Errorf("accepted memory limit = %d bytes, want %d", d.memoryActive, prior)
+	}
+}
+
 // A failed start must not leave the saved recommendation installed in the process.
 func TestMemoryLimitStartFailureRestoresBaseline(t *testing.T) {
 	holdMemoryLimit(t)

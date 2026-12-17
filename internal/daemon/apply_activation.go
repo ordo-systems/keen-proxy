@@ -34,13 +34,13 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	}
 
 	rebindScope := d.scopeDeviceChanged(topology)
-	memoryStaged, applied := false, false
+	var restoreMemory bool
 	defer func() {
-		if memoryStaged && !applied {
+		if restoreMemory {
 			debug.SetMemoryLimit(d.memoryActive)
 		}
 	}()
-	restarted, err := d.applyProtectedCoreLocked(ctx, prev, cfg, out, rebindScope, timing, &memoryStaged)
+	restarted, err := d.applyProtectedCoreLocked(ctx, prev, cfg, out, rebindScope, timing, &restoreMemory)
 	if err != nil {
 		return err
 	}
@@ -54,7 +54,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		d.commitMemoryLimit(cfg)
 	}
 	d.ndms.accepted = routing
-	applied = true
+	restoreMemory = false
 	return nil
 }
 
@@ -94,14 +94,14 @@ func (d *Daemon) prepareProtectedIPTablesMigrationLocked(ctx context.Context, pl
 }
 
 // applyProtectedCoreLocked publishes dependencies only after the restart gate.
-// memoryStaged lets the caller restore the process limit if any later phase fails.
-func (d *Daemon) applyProtectedCoreLocked(ctx context.Context, prev, cfg *model.Config, out compile.Output, rebindScope bool, timing startupTiming, memoryStaged *bool) (bool, error) {
+// restoreMemory is armed after staging so the caller can restore the process limit on failure.
+func (d *Daemon) applyProtectedCoreLocked(ctx context.Context, prev, cfg *model.Config, out compile.Output, rebindScope bool, timing startupTiming, restoreMemory *bool) (bool, error) {
 	var coreStarted time.Time
 	prepare := func() error {
 		if err := d.stageMemoryLimit(cfg); err != nil {
 			return err
 		}
-		*memoryStaged = true
+		*restoreMemory = true
 		err := d.publishProtectedDependenciesLocked(ctx, prev, cfg, out, rebindScope, timing)
 		if err == nil {
 			// The engine reads the freshly published rule sets after prepare returns.
@@ -118,7 +118,7 @@ func (d *Daemon) applyProtectedCoreLocked(ctx context.Context, prev, cfg *model.
 		timing.end(engineApplyStage, coreStarted, err == nil)
 	}
 	if err != nil {
-		if *memoryStaged {
+		if *restoreMemory {
 			d.dependenciesPending = true
 		}
 		var staged *configStageError

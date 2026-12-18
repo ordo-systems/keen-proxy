@@ -62,3 +62,24 @@ func TestCosmeticRuleDoesNotBlockWholeSite(t *testing.T) {
 		t.Fatal(p)
 	}
 }
+
+// TestParseFieldBoundariesAndReuse pins the 8-field scratch limit, 9-field
+// fallback, mixed whitespace, malformed-prefix skip, and next-line reuse.
+func TestParseFieldBoundariesAndReuse(t *testing.T) {
+	input := "0.0.0.0\td1.test\u00a0d2.test\u2003d3.test d4.test d5.test d6.test d7.test\n" +
+		"127.0.0.1 e1.test e2.test e3.test e4.test e5.test e6.test e7.test e8.test\n" +
+		"bad-prefix skip.test\n" +
+		"tail.test\n"
+	p, err := Parse(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "d1.test d2.test d3.test d4.test d5.test d6.test d7.test " +
+		"e1.test e2.test e3.test e4.test e5.test e6.test e7.test e8.test tail.test"
+	if got := strings.Join(p.Domains, " "); got != want {
+		t.Fatalf("domains = %q, want %q", got, want)
+	}
+	if len(p.Allow) != 0 || p.Skipped != 1 {
+		t.Fatalf("allow = %v, skipped = %d, want [] and 1", p.Allow, p.Skipped)
+	}
+}

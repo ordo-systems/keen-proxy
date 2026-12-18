@@ -274,11 +274,16 @@ func (f Filters) validateSources(add func(string, ...any)) {
 			add("filters: empty or duplicate id %q", s.ID)
 		}
 		seen[s.ID] = true
-		u, err := url.Parse(s.URL)
-		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+		if !validHTTPSDownloadURL(s.URL) {
 			add("filters[%s]: HTTPS URL without a password is required", s.ID)
 		}
 	}
+}
+
+// validHTTPSDownloadURL checks URL form without resolving or contacting the host.
+func validHTTPSDownloadURL(raw string) bool {
+	u, err := url.Parse(raw)
+	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
 }
 
 // validateExceptions restricts the exception list to dotted domain suffixes.

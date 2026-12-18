@@ -2,7 +2,6 @@ package model
 
 import (
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -202,16 +201,10 @@ func (d GeoIPDatabase) validateSource(where string, add func(string, ...any)) {
 	case (d.URL == "") == (d.File == ""):
 		add("%s: set either url or file", where)
 	case d.URL != "":
-		if !validGeoIPDatabaseURL(d.URL) {
+		if !validHTTPSDownloadURL(d.URL) {
 			add("%s: requires an HTTPS URL without user name or password", where)
 		}
 	case !filepath.IsAbs(d.File):
 		add("%s: file must be an absolute path", where)
 	}
-}
-
-// validGeoIPDatabaseURL checks URL form without resolving or contacting the host.
-func validGeoIPDatabaseURL(raw string) bool {
-	u, err := url.Parse(raw)
-	return err == nil && u.Scheme == "https" && u.Hostname() != "" && u.User == nil
 }

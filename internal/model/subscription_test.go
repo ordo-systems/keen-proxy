@@ -265,3 +265,22 @@ func TestFeedDisabled(t *testing.T) {
 		t.Errorf("member of a disabled feed must block: %v", got)
 	}
 }
+
+func TestSameSubscription(t *testing.T) {
+	if !SameSubscription(Subscription{}, Subscription{ManualBackups: []string{}}) {
+		t.Error("omitted and empty manual backups must compare equal")
+	}
+	a := Subscription{ManualBackups: []string{"a", "b"}}
+	b := Subscription{ManualBackups: []string{"a", "b"}}
+	if !SameSubscription(a, b) {
+		t.Error("equal ordered manual backups must compare equal")
+	}
+	b.SelectionRequired = true
+	if SameSubscription(a, b) {
+		t.Error("different selection_required must compare unequal")
+	}
+	reordered := Subscription{ManualBackups: []string{"b", "a"}}
+	if SameSubscription(a, reordered) {
+		t.Error("reordered manual backups must compare unequal")
+	}
+}

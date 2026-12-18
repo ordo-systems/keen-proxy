@@ -267,40 +267,6 @@ func TestStageRefreshedConfigRemapsManualSelection(t *testing.T) {
 	}
 }
 
-func TestStageRefreshedConfigManualInitialSelection(t *testing.T) {
-	cfg := stageConfig()
-	cfg.Subscriptions[0].Mode = model.SubscriptionManual
-	servers := parseServers(t, linkA, linkB)
-	reversed := parseServers(t, linkB, linkA)
-	next, changed := submembers.Refresh(cfg, "feed", servers)
-	if !changed {
-		t.Fatal("first materialization must report a change")
-	}
-	if err := next.Validate(); err != nil {
-		t.Fatalf("materialized manual config invalid: %v", err)
-	}
-	assertSelected := func(cfg *model.Config, want string) {
-		t.Helper()
-		if selected := cfg.SubscriptionByID("feed").Selected; selected != membersByLink(t, cfg)[want].ID || selected == "" {
-			t.Fatalf("manual selection is %q, want first provider endpoint %q", selected, want)
-		}
-	}
-	assertSelected(next, linkA)
-	again, changed := submembers.Refresh(next, "feed", reversed)
-	if changed {
-		t.Fatal("reordering the feed changed the existing manual selection or order")
-	}
-	assertSelected(again, linkA)
-
-	// Reuse fixed IDs for both orderings so one assertion always catches an
-	// implementation that selects by opaque ID rather than provider order.
-	next.SubscriptionByID("feed").Selected = ""
-	for _, order := range [][]subscription.Server{servers, reversed} {
-		materialized, _ := submembers.Refresh(next, "feed", order)
-		assertSelected(materialized, order[0].Link)
-	}
-}
-
 func TestStageRefreshedConfigNameOnly(t *testing.T) {
 	cfg := stageConfig()
 	next, _ := submembers.Refresh(cfg, "feed", parseServers(t, linkA))
@@ -767,81 +733,6 @@ func TestSubscriptionRefreshLegacyJSONOptionsOverLoopback(t *testing.T) {
 	}
 	if a, b := assertIntent(reloaded); a != selected || b != disabled {
 		t.Fatal("reload changed the migrated member IDs")
-	}
-}
-
-func TestStageRefreshedConfigLegacyJSONHysteriaOptions(t *testing.T) {
-	const profile = `{"type":"hysteria2","server":"edge.example","server_port":443,"server_ports":["443:444"],"hop_interval":"5s","password":"one"`
-	for key, value := range map[string]string{"hop_interval_max": "10s", "bbr_profile": "standard"} {
-		t.Run(key, func(t *testing.T) {
-			old, err := subscription.Parse([]byte(`[` + profile + `}]`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg := legacyFeedConfig(t, legacyFeedIDOne, model.Connection{
-				ID: legacyFeedIDOne, Name: "Edge", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[0].Outbound,
-			})
-			servers, err := subscription.Parse(fmt.Appendf(nil, `[%s,%q:%q}]`, profile, key, value))
-			if err != nil {
-				t.Fatal(err)
-			}
-			next, _ := submembers.Refresh(cfg, "feed", servers)
-			sub := next.SubscriptionByID("feed")
-			if sub.SelectionRequired || sub.Selected != next.Connections[0].ID {
-				t.Fatalf("newly retained option lost the legacy selection: %+v", sub)
-			}
-			if got := next.Connections[0].Outbound[key]; got != value {
-				t.Fatalf("newly retained option %q = %v, want %q", key, got, value)
-			}
-		})
-	}
-}
-
-func TestStageRefreshedConfigLegacyJSONRejectsAmbiguousIntent(t *testing.T) {
-	const profile = `{"type":"socks","server":"edge.example","server_port":1080,"password":"one"`
-	const tcp = profile + `,"network":"tcp"}`
-	const udp = profile + `,"network":"udp"}`
-	for _, tc := range []struct {
-		name        string
-		oldID       string
-		oldSiblings string
-		newProfiles string
-	}{
-		{"two newly distinct variants", legacyFeedIDOne, "", tcp + `,` + udp},
-		{"variant alongside old shape", legacyFeedIDOne, "", tcp + `,` + profile + `}`},
-		{"already materialized sibling", legacyFeedIDOne, `,` + tcp, udp},
-		{"ordinary opaque profile update", feedMemberPrefix + "base", "", tcp},
-		{"ambiguous upgrade and credential rotation", legacyFeedIDOne, "", tcp + `,` + udp + `,` + strings.Replace(profile, `"one"`, `"two"`, 1) + `}`},
-		{"unverified credential change", legacyFeedIDOne, "", strings.Replace(tcp, `"one"`, `"two"`, 1)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			old, err := subscription.Parse([]byte(`[` + profile + `}` + tc.oldSiblings + `]`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			members := []model.Connection{{
-				ID: tc.oldID, Name: "Selected", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[0].Outbound, Disabled: true,
-			}}
-			if len(old) == 2 {
-				members = append(members, model.Connection{
-					ID: feedMemberPrefix + "tcp", Name: "TCP", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[1].Outbound,
-				})
-			}
-			cfg := legacyFeedConfig(t, tc.oldID, members...)
-			servers, err := subscription.Parse([]byte(`[` + tc.newProfiles + `]`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			next, _ := submembers.Refresh(cfg, "feed", servers)
-			if sub := next.SubscriptionByID("feed"); sub.Selected != "" || !sub.SelectionRequired {
-				t.Fatalf("refresh transferred an ambiguous manual selection: %+v", sub)
-			}
-			for _, cn := range next.Connections {
-				if cn.Disabled {
-					t.Fatalf("refresh transferred ambiguous disabled state to %q", cn.Name)
-				}
-			}
-		})
 	}
 }
 

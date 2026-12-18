@@ -85,6 +85,41 @@ func TestStartupStateRequiresAnActiveDaemonOrAPIBindWhenParked(t *testing.T) {
 	}
 }
 
+func TestPublishStartupStateParkedCancelledBeforeAPIListening(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "startup-state")
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The unbuffered handoff proves the parked result was received before
+	// cancellation; a nil listening channel expresses that the API never
+	// reports a bound listener.
+	state := make(chan string)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		publishStartupState(ctx, state, nil, path, log)
+	}()
+
+	watchdog := time.NewTimer(5 * time.Second)
+	defer watchdog.Stop()
+	select {
+	case state <- "management-only":
+	case <-watchdog.C:
+		t.Fatal("publishStartupState did not receive the parked handoff")
+	}
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-watchdog.C:
+		t.Fatal("publishStartupState did not return after cancellation")
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("startup marker Lstat = %v, want os.ErrNotExist", err)
+	}
+}
+
 func TestNewAPITokenIsNotLogged(t *testing.T) {
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

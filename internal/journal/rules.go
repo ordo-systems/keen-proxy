@@ -140,6 +140,7 @@ func eligibleGroups(cfg *model.Config, profile *model.NDMSProfile) iter.Seq[*mod
 // Native assets are shared by content, so consider the complete tag list and
 // the same profile that was eligible to choose the route.
 func nativeSRSGroup(cfg *model.Config, profile *model.NDMSProfile, tags []string) string {
+group:
 	for g := range eligibleGroups(cfg, profile) {
 		if g.IsGeo() || g.Target == model.TargetBlock {
 			continue
@@ -155,13 +156,9 @@ func nativeSRSGroup(cfg *model.Config, profile *model.NDMSProfile, tags []string
 					break
 				}
 				if n == len(tags) || tags[n] != tag {
-					n = -1
-				} else {
-					n++
+					continue group
 				}
-				break
-			}
-			if n < 0 {
+				n++
 				break
 			}
 		}

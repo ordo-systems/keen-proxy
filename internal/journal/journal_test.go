@@ -701,18 +701,41 @@ func TestDescribeNDMSProfileRule(t *testing.T) {
 }
 
 func TestDescribeNativeSRSRule(t *testing.T) {
-	digest := strings.Repeat("a", 64)
+	first := strings.Repeat("a", 64)
+	second := strings.Repeat("b", 64)
+	third := strings.Repeat("c", 64)
+	firstTag := compile.NativeRuleSetTagPrefix + first
+	secondTag := compile.NativeRuleSetTagPrefix + second
 	cfg := &model.Config{
-		NDMSProfiles:   []model.NDMSProfile{{ID: "region"}},
-		NativeRuleSets: []model.NativeRuleSet{{ID: "feed", Digest: digest}},
+		NDMSProfiles: []model.NDMSProfile{{ID: "region"}},
+		NativeRuleSets: []model.NativeRuleSet{
+			{ID: "feed", Digest: first},
+			{ID: "alias", Digest: first},
+			{ID: "other", Digest: second},
+			{ID: "third", Digest: third},
+		},
 		Groups: []model.Group{
+			{Name: "Reversed", NativeRuleSets: []string{"other", "feed"}},
+			{Name: "Partial", NativeRuleSets: []string{"feed", "third"}},
+			{Name: "Duplicate", NativeRuleSets: []string{"feed", "alias"}},
+			{Name: "Alias", NativeRuleSets: []string{"alias", "other"}},
 			{Name: "Unassigned", NativeRuleSets: []string{"feed"}},
 			{Name: "Assigned", NativeRuleSets: []string{"feed"}, NDMSProfiles: []string{"region"}},
 		},
 	}
-	rule := "rule_set=clients-profile-0 && rule_set=" + compile.NativeRuleSetTagPrefix + digest
-	if got, want := DescribeRule(cfg, rule), "device: native SRS: group «Assigned»"; got != want {
-		t.Fatalf("route description = %q, want %q", got, want)
+	for _, tc := range []struct {
+		name, rule, want string
+	}{
+		{"profile eligible", "rule_set=clients-profile-0 && rule_set=" + firstTag, "device: native SRS: group «Assigned»"},
+		{"shared digest alias and first eligible", "rule_set=" + firstTag, "native SRS: group «Duplicate»"},
+		{"reversed order", "rule_set=[" + secondTag + " " + firstTag + "]", "native SRS: group «Reversed»"},
+		{"partial progress then later match", "rule_set=[" + firstTag + " " + secondTag + "]", "native SRS: group «Alias»"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DescribeRule(cfg, tc.rule); got != tc.want {
+				t.Fatalf("DescribeRule(%q) = %q, want %q", tc.rule, got, tc.want)
+			}
+		})
 	}
 }
 

@@ -64,7 +64,12 @@ func TestParseClashOther(t *testing.T) {
 		{
 			name: "tuic native relay by default", kind: "tuic",
 			yaml: `port: 443, uuid: "00000000-0000-0000-0000-000000000001", password: fixture`,
-			want: map[string]any{"udp_relay_mode": nil, "udp_over_stream": nil},
+			want: map[string]any{"udp_relay_mode": nil, "udp_over_stream": nil, "congestion_control": nil},
+		},
+		{
+			name: "tuic standard BBR profile is not emitted", kind: "tuic",
+			yaml: `port: 443, uuid: "00000000-0000-0000-0000-000000000001", password: fixture, bbr-profile: standard`,
+			want: map[string]any{"bbr_profile": nil},
 		},
 		{
 			name: "tuic UDP over stream version two", kind: "tuic",
@@ -165,6 +170,12 @@ func TestParseClashOther(t *testing.T) {
 			}
 			out := servers[0].Outbound
 			for key, want := range tc.want {
+				if want == nil {
+					if _, present := out[key]; present {
+						t.Errorf("%s is present, want omitted", key)
+					}
+					continue
+				}
 				if got := out[key]; !reflect.DeepEqual(got, want) {
 					t.Errorf("%s = %#v, want %#v", key, got, want)
 				}
@@ -197,12 +208,15 @@ func TestRejectNonportableClashOther(t *testing.T) {
 		"Hysteria2 malformed hopping ranges":     hy2 + `ports: "12000-65536"`,
 		"Hysteria2 rate cannot fit integer Mbps": hy2 + `up: "200 Kbps"`,
 		"Hysteria2 Realm mode":                   hy2 + `realm-opts: {enable: true}`,
+		"Hysteria2 unsupported BBR profile":      hy2 + "bbr-profile: unsupported",
 		"unknown Hysteria2 obfs":                 hy2 + `obfs: unsupported, obfs-password: fixture`,
 		"missing Hysteria2 obfs password":        hy2 + `obfs: salamander`,
 		"invalid Gecko packet sizes":             hy2 + `obfs: gecko, obfs-password: fixture, obfs-min-packet-size: 1000, obfs-max-packet-size: 700`,
 		"TUIC v4 token":                          `type: tuic, port: 443, token: fixture`,
 		"invalid TUIC UUID":                      `type: tuic, port: 443, uuid: invalid, password: fixture`,
 		"TUIC nonportable heartbeat":             tuic + "heartbeat-interval: 5000",
+		"TUIC unsupported congestion controller": tuic + "congestion-controller: unsupported",
+		"TUIC aggressive BBR profile":            tuic + "bbr-profile: aggressive",
 		"TUIC legacy UDP over stream":            tuic + "udp-over-stream: true",
 		"TUIC invalid relay":                     tuic + "udp-relay-mode: unknown",
 		"TUIC non-address IP override":           tuic + "ip: override.example",

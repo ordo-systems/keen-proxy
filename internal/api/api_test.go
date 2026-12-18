@@ -606,6 +606,25 @@ func TestJournalEndpoints(t *testing.T) {
 	}
 }
 
+// Export redacts a short panel token and a configured secret from the same
+// message while preserving surrounding text.
+func TestJournalExportRedactsShortPanelTokenAndConfiguredSecret(t *testing.T) {
+	const (
+		token      = "q7z4"
+		configured = "synthetic-configured-secret-value-2026"
+	)
+	s, d := newServer()
+	s.Token = token
+	d.cfg.Connections = []model.Connection{{Outbound: map[string]any{"password": configured}}}
+	d.journals[journal.System].Add(journal.Entry{Level: "WARN", Source: "keenproxy", Message: "prefix " + token + " middle " + configured + " suffix"})
+	w := do(t, s.Handler(), "GET", "/api/journal/system/export?since=1h", "", token, lan)
+	got := w.Body.String()
+	if w.Code != http.StatusOK || strings.Contains(got, token) || strings.Contains(got, configured) ||
+		!strings.Contains(got, "prefix ••• middle ••• suffix") {
+		t.Fatalf("journal export status = %d, redaction or surrounding text mismatch", w.Code)
+	}
+}
+
 func TestJournalGenerationMatchesStream(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()

@@ -53,6 +53,8 @@ export interface Subscription {
   id: string
   name: string
   url: string
+  // Optional override of KeenProxy's User-Agent when downloading this feed.
+  user_agent?: string
   send_hwid?: boolean
   disabled?: boolean
   mode: SubscriptionMode

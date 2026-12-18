@@ -11,6 +11,7 @@ import { inNet, isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
 import { validInterfaceName, validWANName } from '../interfaceRoles.ts'
 import { directSourceIP, directSourceKeys } from '../directSources.ts'
 import { validGeoSiteCatalogURL } from '../nativeRuleSets.ts'
+import { normalizeSubscriptionUserAgent } from '../subscriptionUserAgent.ts'
 import { logLevels, maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DirectSourceAddress, type DirectSourceSettings, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
 export const demoDirectSources: readonly DirectSourceAddress[] = [
@@ -281,6 +282,11 @@ function validate(config: Config) {
   }
   const subIds = (config.subscriptions ?? []).map(s => s.id)
   if (new Set(subIds).size !== subIds.length || subIds.some(id => !id || ids.includes(id))) throw new Error('Subscription IDs must be unique and distinct from connections')
+  for (const [index, sub] of config.subscriptions?.entries() ?? []) {
+    if (normalizeSubscriptionUserAgent(sub.user_agent ?? '') === null) {
+      throw new Error(`subscriptions[${index}].user_agent: User-Agent cannot contain control characters`)
+    }
+  }
   const targets = new Set([...ids, ...subIds, 'direct', 'block'])
   const via = config.geoip?.download_via
   if (via != null && via !== '' && via !== 'direct' && !connections.some(c => c.id === via && isGeoDownloadConnection(c))) {
@@ -415,6 +421,11 @@ export function createDemo(now: () => number = () => Date.now()) {
     telemetry.sync(saved)
     previous = copy(saved)
     saved = copy(config)
+    for (const sub of saved.subscriptions ?? []) {
+      const userAgent = normalizeSubscriptionUserAgent(sub.user_agent ?? '')
+      if (userAgent) sub.user_agent = userAgent
+      else delete sub.user_agent
+    }
     for (const list of [saved.networks, saved.clients]) {
       for (const entry of list ?? []) {
         for (const key of directSourceKeys) {

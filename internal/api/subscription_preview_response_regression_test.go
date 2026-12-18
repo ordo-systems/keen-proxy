@@ -20,7 +20,7 @@ type previewResponseDaemon struct {
 	err      error
 }
 
-func (d previewResponseDaemon) FetchSubscription(_ context.Context, url string, _ bool, _ subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error) {
+func (d previewResponseDaemon) FetchSubscription(_ context.Context, url string, _ bool, _ string, _ subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error) {
 	if url != "https://feed.invalid/list" {
 		return nil, nil, errors.New("unknown fixture URL")
 	}

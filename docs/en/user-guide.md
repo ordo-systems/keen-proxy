@@ -188,6 +188,10 @@ When certificate verification is enabled, `custom_sni` must match the exported `
 
 Open **Connections → Subscriptions → Add subscription** to add a provider feed. Paste its HTTP(S) URL and optionally choose **Preview** to fetch and validate it without changing the configuration. Choose **Save**, then **Apply**. The first server list appears after the router downloads and activates it. The browser demo shows a preloaded example and cannot fetch or preview real feeds.
 
+If your provider specifies a User-Agent, enter it in the optional **User-Agent** field before choosing **Preview**. After **Save** and **Apply**, KeenProxy uses it for this feed's first download and for manual and scheduled refreshes. To restore the default `KeenProxy` value, clear the field, then choose **Save** and **Apply**. Do not enter tokens or passwords here: the value is sent as an HTTP header.
+
+In JSON or YAML configuration, use the optional `user_agent` string. Leading and trailing ASCII spaces are trimmed. ASCII control characters, including tabs and line breaks, are rejected.
+
 Supported feeds include plain or base64-encoded link lists, sing-box JSON outbounds, and plain or base64-encoded Clash/Mihomo YAML. YAML imports supported standalone servers from the root `proxies:` list only, not rules, groups or proxy providers. Profiles that require another proxy, local settings or unsupported options are skipped. A Clash/Mihomo YAML document may be up to 1 MiB after decoding; very dense documents can hit the complexity limit earlier. Profiles cannot use YAML aliases or merge keys.
 
 The full build can use VLESS, VMess, Trojan, Shadowsocks, Hysteria, Hysteria2, TUIC v5, AnyTLS, SOCKS5, HTTP and TrustTunnel profiles. For lite, use a feed with only VLESS, Trojan, Shadowsocks, SOCKS5 or TrustTunnel over HTTP/2: an unsupported engine protocol can prevent the entire update from activating. Clash-specific extensions are not guaranteed to have a sing-box equivalent; examples of unsupported options include Shadowsocks plugins, TLS-wrapped SOCKS5, and custom VLESS encryption padding.

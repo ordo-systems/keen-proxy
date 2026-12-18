@@ -76,14 +76,14 @@ func (f *fakeDaemon) FirewallStatus(context.Context) daemon.FirewallStatus {
 func (f *fakeDaemon) DirectSources() ([]daemon.DirectSourceAddress, error) {
 	return f.directSources, f.directSourcesErr
 }
-func (f *fakeDaemon) FetchSubscription(ctx context.Context, url string, sendHWID bool, policy subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error) {
+func (f *fakeDaemon) FetchSubscription(ctx context.Context, url string, sendHWID bool, userAgent string, policy subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error) {
 	if f.feedDaemon == nil {
 		if sendHWID {
 			return nil, nil, errors.New("test requires a subscription identity store")
 		}
-		return subscription.Fetch(ctx, url, "", policy)
+		return subscription.FetchWithUserAgent(ctx, url, "", userAgent, policy)
 	}
-	return f.feedDaemon.FetchSubscription(ctx, url, sendHWID, policy)
+	return f.feedDaemon.FetchSubscription(ctx, url, sendHWID, userAgent, policy)
 }
 func (f *fakeDaemon) RefreshSubscription(_ context.Context, id string) error {
 	if f.cfg.SubscriptionByID(id) == nil {

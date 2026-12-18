@@ -136,7 +136,8 @@ export const api = {
   ndmsPolicy: () => request<NdmsPolicyStatus>('GET', '/api/ndms-policy'),
   interfaces: () => request<RouterInterface[]>('GET', '/api/interfaces'),
   parseLink: (link: string) => request<LinkPreview>('POST', '/api/links/parse', { link }),
-  subscriptionPreview: (url: string, send_hwid: boolean) => request<SubscriptionPreview>('POST', '/api/subscriptions/preview', { url, send_hwid }),
+  subscriptionPreview: (url: string, send_hwid: boolean, user_agent?: string) =>
+    request<SubscriptionPreview>('POST', '/api/subscriptions/preview', { url, send_hwid, user_agent: user_agent || undefined }),
   subscriptionRefresh: (id: string) => request<{ ok: boolean }>('POST', '/api/subscriptions/refresh', { id }),
   subscriptionApply: (id: string, config_revision: string, pending_revision: string) =>
     request<{ ok: boolean }>('POST', '/api/subscriptions/apply', { id, config_revision, pending_revision }),

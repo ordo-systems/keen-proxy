@@ -1,10 +1,12 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"reflect"
 	"slices"
+	"strings"
 )
 
 // Subscription selection modes.
@@ -28,6 +30,8 @@ type Subscription struct {
 	Disabled bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 	// SendHWID opts this feed into the installation ID header.
 	SendHWID bool `yaml:"send_hwid,omitempty" json:"send_hwid,omitempty"`
+	// UserAgent overrides the default KeenProxy User-Agent for this feed.
+	UserAgent string `yaml:"user_agent,omitempty" json:"user_agent,omitempty"`
 	// Mode is auto (best latency) or manual (Selected member).
 	Mode string `yaml:"mode" json:"mode"`
 	// Selected names a member connection for manual mode.
@@ -98,6 +102,19 @@ func (c *Config) ActiveSubscriptionMembers(id string) []string {
 	return out
 }
 
+// NormalizeSubscriptionUserAgent validates a configured HTTP User-Agent value
+// and trims surrounding ASCII spaces. Empty means the client default. ASCII
+// controls, including tabs and DEL, are rejected before trimming so header
+// injection or line breaks cannot hide at the ends of the value.
+func NormalizeSubscriptionUserAgent(raw string) (string, error) {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", errors.New("user_agent cannot contain ASCII control characters")
+		}
+	}
+	return strings.Trim(raw, " "), nil
+}
+
 func (c *Config) defaultsSubscriptions() {
 	for i := range c.Subscriptions {
 		s := &c.Subscriptions[i]
@@ -106,6 +123,9 @@ func (c *Config) defaultsSubscriptions() {
 		}
 		if s.AutoUpdate && s.RefreshInterval == 0 {
 			s.RefreshInterval = DefaultSubscriptionInterval
+		}
+		if ua, err := NormalizeSubscriptionUserAgent(s.UserAgent); err == nil {
+			s.UserAgent = ua
 		}
 	}
 }
@@ -146,6 +166,9 @@ func validSubscriptionURL(raw string) bool {
 func (c *Config) validateSubscriptionSettings(s Subscription, where string, add func(string, ...any), conns map[string]*Connection) {
 	if !validSubscriptionURL(s.URL) {
 		add("%s: url must be http:// or https://", where)
+	}
+	if _, err := NormalizeSubscriptionUserAgent(s.UserAgent); err != nil {
+		add("%s: %v", where, err)
 	}
 	switch s.Mode {
 	case SubscriptionAuto:

@@ -103,6 +103,8 @@ func redactedYAMLConfig(backup *model.Config) *model.Config {
 	}
 	for i := range cp.Subscriptions {
 		cp.Subscriptions[i].URL = "REDACTED"
+		// A custom User-Agent can embed account or client identifiers.
+		cp.Subscriptions[i].UserAgent = ""
 	}
 	// Clear entire profiles, including AmneziaWG text, rather than guessing secret fields.
 	for i := range cp.Connections {

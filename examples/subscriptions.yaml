@@ -9,6 +9,8 @@ subscriptions:
   - id: provider
     name: My VPN provider
     url: "https://provider.example/sub/REPLACE_WITH_TOKEN"
+    # Optional: omit or clear this field to send KeenProxy. Never put secrets here.
+    # user_agent: "ExampleClient/1.0"
     # Enable only if the provider requires the installation ID header.
     send_hwid: false
     # auto: the daemon selects a healthy member using probe results.

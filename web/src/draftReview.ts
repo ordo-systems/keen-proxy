@@ -158,6 +158,17 @@ export function draftReview(saved: Config | null, draft: Config | null, renamedF
         const to = b && Reflect.get(b, field)
         if (JSON.stringify(from) === JSON.stringify(to)) continue
         if (field === key || (field === 'name' && change !== 'changed')) continue
+        if (section === 'subscriptions' && field === 'user_agent') {
+          // Identify the change without echoing arbitrary provider-facing text.
+          const wasCustom = !!from
+          const isCustom = !!to
+          if (wasCustom || isCustom) {
+            const text = wasCustom === isCustom ? t('review.userAgentChanged')
+              : `${t(wasCustom ? 'review.userAgentCustom' : 'review.userAgentDefault')} → ${t(isCustom ? 'review.userAgentCustom' : 'review.userAgentDefault')}`
+            details.push(`User-Agent: ${text}`)
+          }
+          continue
+        }
         if (section === 'dns' && field === 'udp_fallback') {
           // Explain opting in without sending either private endpoint to the view.
           const wasEnabled = !!from

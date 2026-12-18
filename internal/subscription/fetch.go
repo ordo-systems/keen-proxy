@@ -23,11 +23,14 @@ import (
 
 	"golang.org/x/net/idna"
 
+	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/publicip"
 )
 
 // MaxBodyBytes bounds a subscription download.
 const MaxBodyBytes = 8 << 20
+
+const defaultFeedUserAgent = "KeenProxy"
 
 // DestinationPolicy determines whether a feed may use the exact local IP
 // literal and port written in its original URL.
@@ -265,22 +268,36 @@ func feedHWID(secret string, u *url.URL) string {
 // text can embed the feed URL or a provider-controlled Location header, and
 // these errors reach the status API and the audit journal.
 func Fetch(ctx context.Context, rawURL, installationSecret string, policy DestinationPolicy) ([]byte, *Userinfo, error) {
-	return FetchWithLAN(ctx, rawURL, installationSecret, policy, nil)
+	return FetchWithUserAgent(ctx, rawURL, installationSecret, "", policy)
 }
 
-// FetchWithLAN behaves like Fetch and also excludes the given LAN interfaces
-// from public egress route admission on Linux.
-func FetchWithLAN(ctx context.Context, rawURL, installationSecret string, policy DestinationPolicy, lan []string) ([]byte, *Userinfo, error) {
+// FetchWithUserAgent behaves like Fetch and sends userAgent instead of the
+// default KeenProxy header when non-empty. Surrounding ASCII spaces are trimmed
+// and control characters are rejected before the request is built.
+func FetchWithUserAgent(ctx context.Context, rawURL, installationSecret, userAgent string, policy DestinationPolicy) ([]byte, *Userinfo, error) {
+	return FetchWithLAN(ctx, rawURL, installationSecret, userAgent, policy, nil)
+}
+
+// FetchWithLAN behaves like FetchWithUserAgent and also excludes the given LAN
+// interfaces from public egress route admission on Linux.
+func FetchWithLAN(ctx context.Context, rawURL, installationSecret, userAgent string, policy DestinationPolicy, lan []string) ([]byte, *Userinfo, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, nil, fmt.Errorf("subscription URL must be http:// or https://")
 	}
 	client := newFeedClientWithLAN(u, policy, lan)
 	defer client.CloseIdleConnections()
-	return fetchWithClient(ctx, rawURL, u, installationSecret, client)
+	return fetchWithClient(ctx, rawURL, u, installationSecret, userAgent, client)
 }
 
-func fetchWithClient(ctx context.Context, rawURL string, u *url.URL, installationSecret string, client *http.Client) ([]byte, *Userinfo, error) {
+func fetchWithClient(ctx context.Context, rawURL string, u *url.URL, installationSecret, userAgent string, client *http.Client) ([]byte, *Userinfo, error) {
+	userAgent, err := model.NormalizeSubscriptionUserAgent(userAgent)
+	if err != nil {
+		return nil, nil, fmt.Errorf("subscription: %w", err)
+	}
+	if userAgent == "" {
+		userAgent = defaultFeedUserAgent
+	}
 	ctx, cancel := context.WithTimeout(ctx, feedTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
@@ -288,7 +305,7 @@ func fetchWithClient(ctx context.Context, rawURL string, u *url.URL, installatio
 		return nil, nil, fmt.Errorf("subscription URL is invalid")
 	}
 	// Some providers gate feeds on a client User-Agent.
-	req.Header.Set("User-Agent", "KeenProxy")
+	req.Header.Set("User-Agent", userAgent)
 	if installationSecret != "" {
 		req.Header.Set("X-Hwid", feedHWID(installationSecret, u))
 	}

@@ -61,9 +61,14 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	}
 	runner := &recoveryFirewall{jumps: make(map[[3]string]bool), chains: make(map[[2]string]bool)}
 	d := newMemoryDaemon(t, path, runner)
+	loads := 0
 	d.moduleAutoload = func(_ context.Context, feature string) (bool, error) {
-		t.Errorf("REDIRECT startup or live Apply tried to autoload %s", feature)
-		return false, nil
+		if feature != "tproxy" || loads != 0 {
+			t.Errorf("unexpected firmware module autoload %q after %d loads", feature, loads)
+			return false, nil
+		}
+		loads++
+		return true, nil
 	}
 	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
 		return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
@@ -76,6 +81,9 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 	defer stop()
 	if err != nil || blocked != nil {
 		t.Fatalf("REDIRECT startup: blocked=%t, err=%v", blocked != nil, err)
+	}
+	if loads != 1 {
+		t.Fatalf("REDIRECT startup autoload calls = %d, want 1", loads)
 	}
 	applyMode := func(mode model.InterceptMode) error {
 		cfg := d.Config()
@@ -139,5 +147,8 @@ func TestEnrolledTProxyRollbackPreservesExistingPolicyRoute(t *testing.T) {
 		t.Fatalf("switch back to TPROXY: %v", err)
 	}
 	stop()
+	if loads != 1 {
+		t.Fatalf("live Apply attempted firmware module autoload: %d calls", loads)
+	}
 	checkRouting("shutdown from TPROXY")
 }

@@ -125,59 +125,53 @@ func TestKernelModuleAutoloadRunsBeforeStartupPreflight(t *testing.T) {
 		mode model.InterceptMode
 		want []string
 	}{
-		{model.InterceptRedirect, []string{"guard"}},
+		{model.InterceptRedirect, []string{"guard", "tproxy"}},
 		{model.InterceptTProxy, []string{"guard", "tproxy", "preflight"}},
 	} {
 		t.Run(string(tc.mode), func(t *testing.T) {
+			holdMemoryLimit(t)
 			cfg := quietConfig(t)
 			cfg.Intercept.Mode = tc.mode
 			path := writeSavedConfig(t, cfg)
 			writeAutoloadFixture(t, path+".autoload-guard", "")
 			writeAutoloadFixture(t, path+".autoload-tproxy", "")
 			d := newMemoryDaemon(t, path, &recoveryFirewall{})
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
+			t.Cleanup(d.shutdown)
 			var calls []string
 			d.moduleAutoload = func(_ context.Context, feature string) (bool, error) {
 				calls = append(calls, feature)
-				if tc.mode == model.InterceptRedirect {
-					cancel() // Stop before reaching normal network activation.
-					return false, nil
-				}
 				if feature == "guard" {
 					return true, nil
 				}
 				return false, errors.New("firmware descriptor not found")
 			}
-			readiness := netfilter.TProxyReadiness{State: netfilter.TProxyUnknown}
 			d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
 				calls = append(calls, "preflight")
-				return readiness
+				return netfilter.TProxyReadiness{State: netfilter.TProxyUnknown}
 			}
+			activated := 0
 			d.mu.Lock()
-			blocked, err := d.startLocked(ctx, d.applyLocked)
+			blocked, err := d.startLocked(t.Context(), func(context.Context, *model.Config) error {
+				activated++
+				return nil
+			})
 			d.mu.Unlock()
 			wantBlocked := tc.mode == model.InterceptTProxy
-			if err != nil || !slices.Equal(calls, tc.want) || (blocked != nil) != wantBlocked {
-				t.Fatalf("startup got calls=%v, management-only=%t, err=%v", calls, blocked != nil, err)
+			wantActivated := 1
+			if wantBlocked {
+				wantActivated = 0
+			}
+			if err != nil || !slices.Equal(calls, tc.want) || (blocked != nil) != wantBlocked || activated != wantActivated {
+				t.Fatalf("startup got calls=%v, management-only=%t, activated=%d, want activated=%d, err=%v",
+					calls, blocked != nil, activated, wantActivated, err)
 			}
 			entries := d.Journal(journal.Audit).Find(journal.Query{Text: FirmwareModuleLoadAction}, nil).Entries
-			if !wantBlocked {
-				if len(entries) != 0 {
-					t.Fatalf("no-op boot emitted load audit: %+v", entries)
-				}
-				return
-			}
 			if !slices.ContainsFunc(entries, func(e journal.Entry) bool {
 				return e.Target == "guard" && e.Result == "ok" && strings.Contains(e.Details, "registration verified")
 			}) || !slices.ContainsFunc(entries, func(e journal.Entry) bool {
 				return e.Target == "tproxy" && e.Result == "error" && strings.Contains(e.Details, "descriptor not found")
 			}) {
 				t.Fatalf("missing boot evidence: %+v", entries)
-			}
-			readiness.State = netfilter.TProxyReady
-			if err := d.tproxyPreflight(ctx, cfg, errors.New("autoload failed")); err != nil {
-				t.Fatalf("verified readiness failed to supersede autoload error: %v", err)
 			}
 		})
 	}

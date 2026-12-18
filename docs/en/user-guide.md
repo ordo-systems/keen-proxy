@@ -139,7 +139,11 @@ Both builds support XHTTP and native TrustTunnel alongside existing VLESS, REALI
 
 In a single-line connection link, the display name after `#` may contain spaces and Unicode characters. Spaces in the URL before `#` must still be encoded.
 
-VLESS links retain their `encryption` setting instead of silently discarding it. REALITY's hybrid key exchange and VLESS encryption are different mechanisms; neither adds support for Xray's `pqv` signatures or `spiderX`. Use parameters matching the server rather than enabling encryption arbitrarily.
+VLESS links retain their `encryption` setting. REALITY's hybrid key exchange and VLESS encryption are separate mechanisms; use settings that match your server.
+
+KeenProxy ignores `spx` in VLESS and Trojan links that use REALITY, whether imported manually or through a subscription. This does not implement Xray's SpiderX behavior. Xray's `pqv` signatures remain unsupported.
+
+For other links that use the same TLS query validation, such as VLESS TLS and Trojan TLS, an empty `spx` or `/` (including `%2F`) is not by itself a reason to reject the link; any other value is rejected. Repeated `spx` parameters with different decoded values cause the link to be rejected even for VLESS or Trojan with REALITY. Link-list subscriptions skip rejected entries and keep other valid links. If no supported links remain, the subscription import fails.
 
 Supported link parameters include:
 
@@ -150,7 +154,7 @@ Supported link parameters include:
 | REALITY | `key_share=hybrid` or `classical` (alias `keyShare`), alongside `pbk`, `sid`, `sni` and `fp` |
 | TLS fragmentation | Explicit boolean `fragment`, `record_fragment` (alias `recordFragment`), and duration `fragment_fallback_delay` (alias `fragmentFallbackDelay`) |
 
-Malformed flags, unsupported XHTTP options, non-empty `pqv`/`fm` and custom `spx` values fail import. Raw sing-box JSON remains available for engine-supported options without a share-link mapping; Apply performs engine validation.
+Malformed flags, unsupported XHTTP options, and non-empty `pqv` or `fm` values fail import. Raw sing-box JSON remains available for engine-supported options without a share-link mapping; Apply performs engine validation.
 
 XHTTP (`type=xhttp` or `splithttp`) with `flow=xtls-rprx-vision` requires an enabled VLESS `encryption` layer. Links with this combination and missing or `none` encryption are rejected at import; TLS/REALITY alone does not make it compatible. Encrypted XHTTP/Vision profiles remain supported.
 

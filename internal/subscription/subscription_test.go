@@ -47,6 +47,40 @@ func TestParseSkipsTUICSecurityNone(t *testing.T) {
 	}
 }
 
+func TestParseLinksIgnoresSpiderX(t *testing.T) {
+	const vless = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&sid=ab&sni=v.example&fp=chrome&spx=%2F#VLESS"
+	const trojan = "trojan://pw@example.com:443?security=reality&pbk=PUBKEY&sid=cd&sni=t.example&fp=chrome&spx=%2Fcrawl%2Fpath#Trojan"
+	bad := strings.Join([]string{
+		"vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&fm=1-3&spx=%2Fcrawl#BadFm",
+		"trojan://pw@example.com:443?security=reality&pbk=PUBKEY&pqv=abc&spx=%2Fcrawl#BadPqv",
+		"trojan://pw@example.com:443?security=tls&spx=%2Fcrawl#BadTrojanTLS",
+	}, "\n")
+	servers, err := Parse([]byte(bad + "\n" + vless + "\n" + trojan))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 2 || servers[0].Link != vless || servers[1].Link != trojan {
+		t.Fatalf("Parse = %+v; want the VLESS and Trojan SpiderX links retained in order", servers)
+	}
+	for i, want := range []struct{ name, sni, sid string }{
+		{"VLESS", "v.example", "ab"},
+		{"Trojan", "t.example", "cd"},
+	} {
+		if servers[i].Name != want.name {
+			t.Errorf("server %d name = %q, want %q", i, servers[i].Name, want.name)
+		}
+		o, err := servers[i].ParseOutbound()
+		if err != nil {
+			t.Fatalf("%s: ParseOutbound: %v", want.name, err)
+		}
+		tls, _ := o["tls"].(map[string]any)
+		reality, _ := tls["reality"].(map[string]any)
+		if tls == nil || reality == nil || tls["server_name"] != want.sni || reality["public_key"] != "PUBKEY" || reality["short_id"] != want.sid {
+			t.Errorf("%s outbound changed other parameters: %#v", want.name, o)
+		}
+	}
+}
+
 func TestParseLinksRejectsUnsafeXHTTPAllocationRanges(t *testing.T) {
 	const prefix = "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=xhttp"
 	const safe = prefix + "&xPaddingBytes=0-4096&sessionTable=hex&sessionLength=16-256"

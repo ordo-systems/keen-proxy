@@ -252,7 +252,8 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	st.failures = 0
 	st.nextRetry = time.Time{}
 	st.userinfo = userinfo
-	if _, changed := members.Refresh(d.cfg, id, servers); !changed {
+	next, changed := members.Refresh(d.cfg, id, servers)
+	if !changed {
 		// The feed confirms the live list: a superseded staged revision was
 		// withdrawn by the provider and must not apply on a later idle tick.
 		st.pending = nil
@@ -268,7 +269,7 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	st.pending = &pendingSubscriptionUpdate{servers: servers, since: time.Now(), reason: reason, revision: d.nextRevisionLocked()}
 	st.applyFailures = 0
 	st.nextApplyRetry = time.Time{}
-	return d.applyPendingLocked(ctx, id, false)
+	return d.applyPreparedPendingLocked(ctx, st, id, next, false)
 }
 
 // admitSubscriptionRefreshLocked checks whether the caller can reserve a
@@ -322,10 +323,19 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) 
 	p := st.pending
 	// Rebase onto the current config so concurrent user edits survive.
 	next, changed := members.Refresh(d.cfg, id, p.servers)
-	st.pending = nil
 	if !changed {
+		st.pending = nil
 		return nil
 	}
+	return d.applyPreparedPendingLocked(ctx, st, id, next, force)
+}
+
+// applyPreparedPendingLocked activates a staged update whose member refresh
+// already ran against the current config. It clears the staged list before
+// activation and restores it only for retryable outcomes.
+func (d *Daemon) applyPreparedPendingLocked(ctx context.Context, st *subState, id string, next *model.Config, force bool) error {
+	p := st.pending
+	st.pending = nil
 	err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, force)
 	if configApplied(err) {
 		// Once the list is live, even if unsaved, only the YAML write can retry.

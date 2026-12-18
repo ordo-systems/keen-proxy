@@ -28,6 +28,7 @@ import { store } from '../store'
 import { api } from '../api'
 import { useStats } from '../useStats'
 import { ago, bits, bytes, duration, mbit } from '../format'
+import { routerTimestamp } from '../routerTimestamp'
 import { mask, protocolOf, serverOf } from '../conn'
 import { hasDetourDependents, removeConnection } from '../connectionDraft'
 import { boundRouterInterface } from '../routerInterface'
@@ -147,8 +148,8 @@ const healthText = computed(() => {
   if (h.unknown) {
     const last = hasProbeTime(h.checked)
       ? h.ok
-        ? t('conn.probeLastOk', { ms: h.latency_ms, time: new Date(h.checked).toLocaleTimeString(locale.value) })
-        : t('conn.probeLastDown', { time: new Date(h.checked).toLocaleTimeString(locale.value) })
+        ? t('conn.probeLastOk', { ms: h.latency_ms, time: routerTimestamp(h.checked, 'time', locale.value) })
+        : t('conn.probeLastDown', { time: routerTimestamp(h.checked, 'time', locale.value) })
       : ''
     return [t('conn.healthUnknown'), last, h.probe_error ?? ''].filter(Boolean).join(' · ')
   }
@@ -158,7 +159,7 @@ const healthText = computed(() => {
   if (state === 'up') return t('conn.healthOk', { ms: h.latency_ms })
   const since = hasProbeTime(h.since) ? h.since : h.checked
   return t('conn.healthDown', {
-    time: new Date(since).toLocaleTimeString(locale.value),
+    time: routerTimestamp(since, 'time', locale.value),
   })
 })
 

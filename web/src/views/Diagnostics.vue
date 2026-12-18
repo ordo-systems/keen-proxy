@@ -20,6 +20,7 @@ import { protocolOf } from '../conn'
 import { boundRouterInterface } from '../routerInterface'
 import { reportedFailoverExit } from '../activation'
 import { duration } from '../format'
+import { routerTimestamp } from '../routerTimestamp'
 import { formatBuild } from '../buildIdentity'
 import { saveDownload } from '../download'
 import { diagnosticErrorKey, sameAppliedConnection, safeDiagnosticsReport } from '../diagnostics'
@@ -303,7 +304,7 @@ async function downloadBundle() {
         >
         <p v-if="updated" class="muted">
           {{ t('ui.refreshed') }}:
-          {{ new Date(updated).toLocaleTimeString(locale) }}
+          {{ routerTimestamp(updated, 'time', locale) }}
         </p>
         <h2 class="connection-heading">{{ t('nav.connections') }}</h2>
         <button

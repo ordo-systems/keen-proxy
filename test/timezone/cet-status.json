@@ -1,0 +1,9 @@
+{
+  "router_utc_offset_minutes": 120,
+  "router_dst": {
+    "standard_minutes": 60,
+    "daylight_minutes": 120,
+    "start": { "kind": "M", "day": 0, "month": 3, "week": 5, "weekday": 0, "seconds": 7200 },
+    "end": { "kind": "M", "day": 0, "month": 10, "week": 5, "weekday": 0, "seconds": 10800 }
+  }
+}

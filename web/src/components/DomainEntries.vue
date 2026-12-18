@@ -5,6 +5,7 @@ import { NButton, NInput, NModal, NAlert, NSwitch, useDialog } from 'naive-ui'
 import { Plus, Pencil, Trash2, RefreshCw, ChevronRight, ChevronDown } from '@lucide/vue'
 import type { Config, Group, DomainStatus, DomainRecord } from '../types'
 import { store } from '../store'
+import { routerTimestamp } from '../routerTimestamp'
 import { domainName } from '../domain'
 import { useDomainRecordDetails } from '../domainAddresses'
 import { groupDNSMode } from '../groups'
@@ -107,7 +108,7 @@ const rows = computed(() => visibleRows.value.map((row, index) => ({
   details: recordDetails.details.value[index] ?? [],
   addresses: recordDetails.addresses.value[index] ?? [],
 })))
-function date(v: string) { return !v || v.startsWith('0001') ? '—' : new Date(v).toLocaleString(locale.value) }
+function date(v: string) { return !v || v.startsWith('0001') ? '—' : routerTimestamp(v, 'datetime', locale.value) }
 function toggle(s: string) { if (expanded.value.has(s)) expanded.value.delete(s); else expanded.value.add(s) }
 function open(index: number | null) {
   if (applying.value) return

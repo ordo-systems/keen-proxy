@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { LockKeyhole, ArrowLeftRight, Database } from '@lucide/vue'
 import ConnectionHealth from './ConnectionHealth.vue'
+import { routerTimestamp } from '../routerTimestamp'
 import type { DiagnosticReport } from '../types'
 const props = defineProps<{ id: string; report?: DiagnosticReport | null }>()
 const { t, locale } = useI18n()
@@ -27,7 +28,7 @@ const checks = computed(() =>
           check.result.ok ? t('conn.probeLatency', {ms:check.result.latency_ms}) : t('ui.error')
         }}</b
         ><small>{{
-          new Date(check.result.checked).toLocaleTimeString(locale)
+          routerTimestamp(check.result.checked, 'time', locale)
         }}</small
         ><small v-if="check.result.error">{{ check.result.error }}</small>
       </div>

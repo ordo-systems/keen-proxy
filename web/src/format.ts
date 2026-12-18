@@ -1,5 +1,6 @@
 // Localized display formatting for tables and charts.
 import { t } from './i18n'
+import { routerTimestamp } from './routerTimestamp'
 
 // Format a byte count using binary units from the active locale.
 export function bytes(n: number): string {
@@ -26,10 +27,9 @@ export function mbit(bps: number): string {
   return v >= 10 ? v.toFixed(0) : v.toFixed(1)
 }
 
-// Format an epoch-millisecond timestamp in local time.
+// Preserve the chart's 24-hour HH:mm labels, including 00:00 at midnight.
 export function hhmm(ms: number): string {
-  const d = new Date(ms)
-  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+  return routerTimestamp(ms, 'time', 'en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 }
 
 // Describe elapsed time since an epoch-millisecond timestamp.

@@ -5,6 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { api } from '../api'
 import { ApiError } from '../apiError'
 import { saveDownload } from '../download'
+import { routerTimestamp } from '../routerTimestamp'
 import { groupKey } from '../groups'
 import {
   acceptsNativeRuleSets, addNativeRuleSet, GeoSiteRequestStale, geoSiteTagsKey, maxNativeRuleSets,
@@ -301,7 +302,7 @@ watch(() => store.state.saved, () => { void loadStatus() })
 onBeforeUnmount(() => { show.value = false; clearInterval(timer) })
 
 function localTime(seconds: number) {
-  return new Date(seconds * 1000).toLocaleString(locale.value)
+  return routerTimestamp(seconds * 1000, 'datetime', locale.value)
 }
 </script>
 

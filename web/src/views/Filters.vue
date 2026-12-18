@@ -4,6 +4,7 @@ import {useI18n} from 'vue-i18n'
 import {NAlert,NButton,NCard,NCheckbox,NDynamicInput,NInput,useMessage} from 'naive-ui'
 import {api} from '../api'
 import {store} from '../store'
+import {routerTimestamp} from '../routerTimestamp'
 import type {FilterCatalog,FeatureStatus} from '../types'
 const {t}=useI18n(),message=useMessage();const catalog=ref<FilterCatalog[]>([]),status=ref<FeatureStatus>(),error=ref(''),busy=ref(false),name=ref(''),url=ref('')
 const filters=computed(()=>store.state.config!.filters!)
@@ -24,7 +25,7 @@ onMounted(async()=>{try{catalog.value=(await api.catalog()).filters;status.value
  <NCard size="small" :title="t('features.installed')" style="margin-top:12px">
  <div v-for="(s,i) in filters.sources" :key="s.id" class="source">
   <b>{{s.name}}</b><div class="muted url">{{s.url}}</div><div class="actions"><NCheckbox v-model:checked="s.enabled">{{t('features.enabled')}}</NCheckbox><NCheckbox v-model:checked="s.auto_update">{{t('features.daily')}}</NCheckbox><NButton size="small" @click="filters.sources.splice(i,1)">{{t('common.delete')}}</NButton></div>
-  <p v-if="info(s.id)">{{info(s.id)!.rules}} {{t('features.rules')}} · {{(info(s.id)!.bytes/1048576).toFixed(1)}} MiB {{t('features.estimated')}} · {{info(s.id)!.skipped}} {{t('features.skipped')}}</p><p>{{info(s.id)?.updated && !info(s.id)!.updated.startsWith('0001') ? new Date(info(s.id)!.updated).toLocaleString():t('features.notDownloaded')}}</p><NAlert v-if="info(s.id)?.error" type="error">{{info(s.id)!.error}}</NAlert>
+  <p v-if="info(s.id)">{{info(s.id)!.rules}} {{t('features.rules')}} · {{(info(s.id)!.bytes/1048576).toFixed(1)}} MiB {{t('features.estimated')}} · {{info(s.id)!.skipped}} {{t('features.skipped')}}</p><p>{{info(s.id)?.updated && !info(s.id)!.updated.startsWith('0001') ? routerTimestamp(info(s.id)!.updated,'datetime'):t('features.notDownloaded')}}</p><NAlert v-if="info(s.id)?.error" type="error">{{info(s.id)!.error}}</NAlert>
  </div><p v-if="!filters.sources.length" class="muted">{{t('features.emptyFilters')}}</p>
  </NCard>
  <NCard size="small" :title="t('features.custom')" style="margin-top:12px"><div class="custom"><NInput v-model:value="name" :placeholder="t('features.name')"/><NInput v-model:value="url" placeholder="https://…/domains.txt"/><NButton @click="addCustom">{{t('common.add')}}</NButton></div></NCard>

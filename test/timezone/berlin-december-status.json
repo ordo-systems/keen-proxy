@@ -1,0 +1,8 @@
+{
+  "router_utc_offset_minutes": 60,
+  "router_offset_intervals": [
+    { "from": 1743296400, "until": 1761440400, "minutes": 120 },
+    { "from": 1774746000, "until": 1792890000, "minutes": 120 },
+    { "from": 1806195600, "until": 1824944400, "minutes": 120 }
+  ]
+}

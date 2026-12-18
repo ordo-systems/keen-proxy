@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { store } from '../store'
+import { routerTimestamp } from '../routerTimestamp'
 import { hasProbeTime, useHealthState } from '../health'
 const props = defineProps<{ id: string; compact?: boolean }>()
 const { t, locale } = useI18n()
@@ -20,12 +21,12 @@ const checked = computed(() => {
   const h = health.value
   if (!h) return ''
   const raw = h.unknown ? h.probe_checked : h.checked
-  return hasProbeTime(raw) ? new Date(raw!).toLocaleTimeString(locale.value) : ''
+  return hasProbeTime(raw) ? routerTimestamp(raw!, 'time', locale.value) : ''
 })
 const lastConfirmed = computed(() => {
   const h = health.value
   if (!h?.unknown || !hasProbeTime(h.checked)) return ''
-  const time = new Date(h.checked).toLocaleTimeString(locale.value)
+  const time = routerTimestamp(h.checked, 'time', locale.value)
   return h.ok ? t('conn.probeLastOk', { ms: h.latency_ms, time }) : t('conn.probeLastDown', { time })
 })
 const diagnostic = computed(() => health.value?.unknown ? (health.value.probe_error ?? '') : (health.value?.error ?? ''))

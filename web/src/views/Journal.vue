@@ -34,6 +34,7 @@ import {
 import { api } from '../api'
 import { clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText, type RouteGroup } from '../journal'
 import { firewallJournalEntry } from '../firewallJournal'
+import { journalTime, routerTimestamp } from '../routerTimestamp'
 import { store, targetLabel } from '../store'
 import { useJournalHistory } from '../useJournalHistory'
 import { useJournalStream } from '../useJournalStream'
@@ -161,14 +162,10 @@ function outLabel(tag?: string) {
 }
 
 function time(iso: string) {
-  return new Date(iso).toLocaleTimeString(locale.value, {
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-  })
+  return journalTime(iso, locale.value)
 }
 function dateTime(iso: string) {
-  return new Date(iso).toLocaleString(locale.value)
+  return routerTimestamp(iso, 'datetime', locale.value)
 }
 
 const liveSearch = computed(() => lowerJournalText(search.value.trim()))

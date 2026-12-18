@@ -93,11 +93,20 @@ func TestParseLinkErrors(t *testing.T) {
 	noPass.field(0x05, []byte("u"))
 	var future encoder
 	future.field(0x00, []byte{9})
+	var sub encoder
+	sub.field(0x0E, []byte("https://sub.example/cfg"))
+	var noHost encoder
+	noHost.field(0x05, []byte("u"))
+	var noAddr encoder
+	noAddr.field(0x01, []byte("h"))
 	for link, want := range map[string]string{
 		"vless://x":   "tt://?",
 		"tt://?***":   "base64",
 		noPass.link(): "password",
 		future.link(): "newer",
+		sub.link():    "subscription",
+		noHost.link(): "hostname",
+		noAddr.link(): "addresses",
 		"tt://?AQ":    "truncated",
 	} {
 		if _, err := ParseLink(link); err == nil || !strings.Contains(err.Error(), want) {

@@ -68,6 +68,30 @@ func TestYAMLPreviewAndExport(t *testing.T) {
 	}
 }
 
+func TestPortableYAMLPreviewWithVersionLast(t *testing.T) {
+	const backup = `
+groups:
+  - {name: Office, target: direct, entries: [office.test]}
+  - {name: Lab, target: direct, entries: [lab.test]}
+schema_version: 2
+`
+	s, d := newServer()
+	w := httptest.NewRecorder()
+	s.Handler().ServeHTTP(w, yamlImportRequest(strings.NewReader(backup), s.Token))
+	var draft model.Config
+	if err := json.Unmarshal(w.Body.Bytes(), &draft); w.Code != http.StatusOK || err != nil {
+		t.Fatalf("portable preview = %d %s (%v)", w.Code, w.Body, err)
+	}
+	want := []model.Group{
+		{Name: "Office", Target: "direct", Entries: []string{"office.test"}},
+		{Name: "Lab", Target: "direct", Entries: []string{"lab.test"}},
+	}
+	if draft.SchemaVersion != 1 || !reflect.DeepEqual(draft.Groups, want) || d.applyCalls != 0 {
+		t.Errorf("portable preview = version %d, groups %+v, Apply calls %d; want version 1, groups %+v, no Apply",
+			draft.SchemaVersion, draft.Groups, d.applyCalls, want)
+	}
+}
+
 func TestPortableYAMLRoundTrip(t *testing.T) {
 	const legacy = `schema_version: 1
 api: {tls_cert_file: /etc/panel/cert.pem, tls_key_file: /etc/panel/key.pem}
@@ -690,22 +714,38 @@ func TestLargeLocalPresetConfigEndpoints(t *testing.T) {
 }
 
 func TestYAMLRawImportBodyLimit(t *testing.T) {
-	s, _ := newServer()
-	h := s.Handler()
-	r := yamlImportRequest(strings.NewReader(strings.Repeat(" ", (3<<20)+1)), s.Token)
-	r.ContentLength = -1 // enforce the reader limit even without a declared length
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("oversized raw YAML: %d %s", w.Code, w.Body)
-	}
-	unread := &resourceUnreadBody{}
-	r = yamlImportRequest(unread, s.Token)
-	r.ContentLength = (3 << 20) + 1
-	w = httptest.NewRecorder()
-	h.ServeHTTP(w, r)
-	if w.Code != http.StatusRequestEntityTooLarge || unread.read {
-		t.Fatalf("oversized declared YAML: %d read=%t", w.Code, unread.read)
+	const limit = 3 << 20 // Documented inclusive preview limit.
+	const prefix = "groups: []\n#"
+	for _, tc := range []struct {
+		name       string
+		size, want int
+	}{
+		{"below", limit - 1, http.StatusOK},
+		{"exact", limit, http.StatusOK},
+		{"above", limit + 1, http.StatusRequestEntityTooLarge},
+	} {
+		payload := prefix + strings.Repeat("x", tc.size-len(prefix)-1) + "\n"
+		for _, mode := range []string{"declared", "unknown"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				s, d := newServer()
+				body := &bodyReader{r: strings.NewReader(payload)}
+				r := yamlImportRequest(body, s.Token)
+				if mode == "declared" {
+					r.ContentLength = int64(tc.size)
+				}
+				w := httptest.NewRecorder()
+				s.Handler().ServeHTTP(w, r)
+				if w.Code != tc.want {
+					t.Errorf("import of %d bytes: status %d, want %d: %s", tc.size, w.Code, tc.want, w.Body)
+				}
+				if mode == "declared" && tc.want == http.StatusRequestEntityTooLarge && body.reads != 0 {
+					t.Error("oversized declared body was read")
+				}
+				if d.applyCalls != 0 {
+					t.Errorf("preview called Apply %d times", d.applyCalls)
+				}
+			})
+		}
 	}
 }
 

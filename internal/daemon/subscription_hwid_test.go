@@ -13,6 +13,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
+	"github.com/ordo-systems/keen-proxy/internal/subscription/members"
 )
 
 func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
@@ -53,7 +54,7 @@ func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
 	restarted := New(options)
 	cfg := stageConfig()
 	cfg.Subscriptions[0].URL, cfg.Subscriptions[0].SendHWID = feed.URL, true
-	restarted.cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA))
+	restarted.cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA))
 	if err := restarted.RefreshSubscription(t.Context(), "feed"); err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +96,7 @@ func TestSubscriptionHWIDRevocationCancelsRefresh(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: feed.URL, SendHWID: true}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA))
 	if err := d.Apply(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}

@@ -302,36 +302,27 @@ func guardAutoloadRegistration(root fs.FS) string {
 	return families.combined()
 }
 
+// loadKernelModule submits only an eligible firmware descriptor and reports whether
+// the submission was verified by a subsequent registration probe.
 func loadKernelModule(ctx context.Context, root fs.FS, release, name string, registration func(fs.FS) string, open func(string, string) (*os.File, error), canLoad func() bool, load func(*os.File) error, autoload bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	before := registration(root)
+	unknownAtBoot := autoload && before == ModuleUnknown
 	switch {
 	case before == moduleRegistered:
 		return false, nil
-	case before == moduleUnregistered, autoload && before == ModuleUnknown:
+	case before == moduleUnregistered, unknownAtBoot:
 	default:
-		return false, fmt.Errorf("%w: kernel state or firmware file could not be verified", ErrModuleNotLoadable)
+		return false, fmt.Errorf("%w: %s", ErrModuleNotLoadable, moduleStateUnverified)
 	}
 	status, file := inspectUnregisteredModule(root, release, name, open, canLoad)
 	if file != nil {
 		defer file.Close()
 	}
-	switch status.State {
-	case moduleLoadedUnregistered:
-		if autoload && before == ModuleUnknown {
-			return false, nil // The activation path can still verify the usable rules.
-		}
-		return false, fmt.Errorf("%w: already loaded but not registered", ErrModuleNotLoadable)
-	case moduleNotFound:
-		return false, fmt.Errorf("%w: file not found in running firmware", ErrModuleNotLoadable)
-	case moduleUnloaded:
-		if !status.CanLoad {
-			return false, fmt.Errorf("%w: kernel module loading is not permitted", ErrModuleNotLoadable)
-		}
-	default:
-		return false, fmt.Errorf("%w: kernel state or firmware file could not be verified", ErrModuleNotLoadable)
+	if eligible, err := moduleLoadEligibility(status, unknownAtBoot); !eligible {
+		return false, err
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -339,13 +330,36 @@ func loadKernelModule(ctx context.Context, root fs.FS, release, name string, reg
 	if err := load(file); err != nil {
 		return false, fmt.Errorf("load %s: %w", name, err)
 	}
-	switch registration(root) {
-	case moduleRegistered:
-		return true, nil
-	case ModuleUnknown:
-		if autoload {
-			return false, nil
+	return verifyModuleLoadRegistration(name, registration(root), autoload)
+}
+
+const moduleStateUnverified = "kernel state or firmware file could not be verified"
+
+// moduleLoadEligibility distinguishes a harmless boot-time skip from a refusal.
+func moduleLoadEligibility(status KernelModuleStatus, unknownAtBoot bool) (bool, error) {
+	reason := moduleStateUnverified
+	switch status.State {
+	case moduleLoadedUnregistered:
+		if unknownAtBoot {
+			return false, nil // The activation path can still verify the usable rules.
 		}
+		reason = "already loaded but not registered"
+	case moduleNotFound:
+		reason = "file not found in running firmware"
+	case moduleUnloaded:
+		if status.CanLoad {
+			return true, nil
+		}
+		reason = "kernel module loading is not permitted"
+	}
+	return false, fmt.Errorf("%w: %s", ErrModuleNotLoadable, reason)
+}
+
+// verifyModuleLoadRegistration allows inconclusive evidence only for autoload.
+func verifyModuleLoadRegistration(name, after string, autoload bool) (bool, error) {
+	registered := after == moduleRegistered
+	if registered || autoload && after == ModuleUnknown {
+		return registered, nil
 	}
 	return false, fmt.Errorf("%s loaded but the kernel did not report the required facility", name)
 }

@@ -38,6 +38,13 @@ import (
 var errPolicyRouteAcquisition = errors.New("acquire TPROXY policy route")
 var errProtectionPreflight = errors.New("prepare runtime topology snapshot")
 
+// logLineBreaks collapses line breaks so one log attribute cannot forge
+// another record. The replacer is also a recognized sanitizer for log injection.
+var logLineBreaks = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "\u2028", " ", "\u2029", " ")
+
+// logLine returns a diagnostic value that stays on one line when logged.
+func logLine(s string) string { return logLineBreaks.Replace(s) }
+
 // Options supplies local paths, runtime dependencies, and watchdog settings.
 type Options struct {
 	ConfigPath    string
@@ -241,22 +248,7 @@ func New(opt Options) *Daemon {
 	if baseline == math.MaxInt64 && os.Getenv("GOMEMLIMIT") == "" {
 		memoryDefault = 768 * 1024 * 1024
 	}
-	if opt.DeviceNames == nil {
-		native := opt.NativeOpenWrt
-		opt.DeviceNames = devices.NewNameLookup(func() bool { return !native && ndmsPlatformReady() })
-	}
-	if opt.WatchInterval == 0 {
-		opt.WatchInterval = 30 * time.Second
-	}
-	if opt.Log == nil {
-		opt.Log = slog.Default()
-	}
-	if opt.RuleSetDir == "" {
-		opt.RuleSetDir = "/opt/var/lib/keenproxy/rule-sets"
-	}
-	if opt.Journals == nil {
-		opt.Journals = journal.NewSet("")
-	}
+	opt = defaultDaemonOptions(opt)
 	nativeSRSDir := model.NativeRuleSetDir(opt.ConfigPath)
 	if opt.ConfigPath == "" {
 		nativeSRSDir = filepath.Join(opt.RuleSetDir, "native")
@@ -304,6 +296,27 @@ func New(opt Options) *Daemon {
 	return d
 }
 
+// defaultDaemonOptions fills only values the caller omitted.
+func defaultDaemonOptions(opt Options) Options {
+	if opt.DeviceNames == nil {
+		native := opt.NativeOpenWrt
+		opt.DeviceNames = devices.NewNameLookup(func() bool { return !native && ndmsPlatformReady() })
+	}
+	if opt.WatchInterval == 0 {
+		opt.WatchInterval = 30 * time.Second
+	}
+	if opt.Log == nil {
+		opt.Log = slog.Default()
+	}
+	if opt.RuleSetDir == "" {
+		opt.RuleSetDir = "/opt/var/lib/keenproxy/rule-sets"
+	}
+	if opt.Journals == nil {
+		opt.Journals = journal.NewSet("")
+	}
+	return opt
+}
+
 // Run serves until ctx is canceled and reports startup or interception cleanup
 // failures. Interception starts last and stops first to protect client DNS.
 func (d *Daemon) Run(ctx context.Context) (runErr error) {
@@ -337,7 +350,7 @@ func (d *Daemon) Run(ctx context.Context) (runErr error) {
 	}()
 	if err != nil {
 		reason := configFailureReason(err)
-		d.log.Error("keenProxy stopped with an error", "reason", reason)
+		d.log.Error("keenProxy stopped with an error", "reason", logLine(reason))
 		d.audit("system", "Start keenProxy", "core", "error", reason)
 		return err
 	}
@@ -396,57 +409,21 @@ func (s startupTiming) end(phase string, started time.Time, ok bool) {
 	}
 }
 
+// startLocked prepares the saved configuration, then either activates it or
+// leaves management available after cleaning up blocked interception.
 func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context, *model.Config) error) (<-chan struct{}, error) {
 	if ctx.Err() != nil {
 		return nil, nil
 	}
 	started := time.Now()
 	timing := startupTiming{log: d.log}
-	cfg := d.opt.InitialConfig
-	d.opt.InitialConfig = nil
-	var loadErr error
-	if cfg == nil {
-		cfg, loadErr = configstore.Load(d.opt.ConfigPath)
+	cfg, nativeNFT, err := d.loadStartupConfigLocked(timing, started)
+	if err != nil {
+		return nil, err
 	}
-	// Delay the first write until the file policy is known, but count load time.
-	if loadErr == nil {
-		d.journals.SetLogLevel(cfg.System.LogLevel)
-	}
-	timing.begin("configuration")
-	if loadErr != nil {
-		timing.end("configuration", started, false)
-		return nil, atConfigStage(loadErr, "load configuration: "+configstore.DiagnosticReason(loadErr))
-	}
-	d.confirmConfigStorageLocked()
-	catalog.AutoUpdate(cfg)
-	nativeNFT := cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables
-	if cfg.OpenWrtScope != nil || nativeNFT {
-		if err := cfg.Validate(); err != nil {
-			timing.end("configuration", started, false)
-			return nil, atConfigStage(err, "validate configuration")
-		}
-	}
-	cfg.Revision = d.nextRevisionLocked()
-	timing.end("configuration", started, true)
 	d.started = time.Now()
 	phase := timing.begin("interception preflight")
-	if !nativeNFT && d.opt.NativeOpenWrt {
-		// Keep legacy scoped cleanup independent of a one-off probe. The
-		// native interception backend never takes ownership of that table.
-		d.scopeMayExist = true
-	} else if !nativeNFT && cfg.OpenWrtScope != nil {
-		d.scopeMayExist = d.opt.Firewall.HasOpenWrtScope(ctx)
-	}
-	blocked := d.openWrtScopePreflight(ctx, cfg)
-	if blocked == nil {
-		blocked = atConfigStage(validateSavedDNSRouterVPN(cfg), "validate saved DNS interface")
-	}
-	tproxyEnrolled := false
-	if blocked == nil && !nativeNFT {
-		var autoloadErr error
-		tproxyEnrolled, autoloadErr = d.autoloadKernelModulesLocked(ctx, cfg.Intercept.Mode == model.InterceptTProxy)
-		blocked = d.tproxyPreflight(ctx, cfg, autoloadErr)
-	}
+	tproxyEnrolled, blocked := d.preflightStartupLocked(ctx, cfg, nativeNFT)
 	timing.end("interception preflight", phase, blocked == nil)
 	if ctx.Err() != nil {
 		return nil, nil
@@ -457,7 +434,73 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 			return nil, err
 		}
 	}
-	phase = timing.begin("geo databases")
+	blocked = d.prepareStartupAssetsLocked(cfg, timing, blocked)
+	blocked, err = d.tryStartupActivationLocked(ctx, cfg, nativeNFT, tproxyEnrolled, blocked, activate)
+	if err != nil {
+		return nil, err
+	}
+	if blocked != nil {
+		return d.startManagementOnlyLocked(ctx, cfg, nativeNFT, started, blocked)
+	}
+	d.publishActiveStartupLocked(ctx, cfg, started)
+	return nil, nil
+}
+
+// loadStartupConfigLocked consumes the optional handoff from the command and
+// checks configuration durability and sets journal policy before publication.
+func (d *Daemon) loadStartupConfigLocked(timing startupTiming, started time.Time) (cfg *model.Config, nativeNFT bool, err error) {
+	cfg = d.opt.InitialConfig
+	d.opt.InitialConfig = nil
+	if cfg == nil {
+		cfg, err = configstore.Load(d.opt.ConfigPath)
+	}
+	// Delay the first write until the file policy is known, but count load time.
+	if err == nil {
+		d.journals.SetLogLevel(cfg.System.LogLevel)
+	}
+	timing.begin("configuration")
+	defer func() { timing.end("configuration", started, err == nil) }()
+	if err != nil {
+		return nil, false, atConfigStage(err, "load configuration: "+configstore.DiagnosticReason(err))
+	}
+	d.confirmConfigStorageLocked()
+	catalog.AutoUpdate(cfg)
+	nativeNFT = cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables
+	if cfg.OpenWrtScope != nil || nativeNFT {
+		if err := cfg.Validate(); err != nil {
+			return nil, false, atConfigStage(err, "validate configuration")
+		}
+	}
+	cfg.Revision = d.nextRevisionLocked()
+	return cfg, nativeNFT, nil
+}
+
+// preflightStartupLocked checks platform requirements in diagnostic priority order.
+func (d *Daemon) preflightStartupLocked(ctx context.Context, cfg *model.Config, nativeNFT bool) (bool, error) {
+	if !nativeNFT {
+		switch {
+		case d.opt.NativeOpenWrt:
+			// Keep legacy scoped cleanup independent of a one-off probe. The
+			// native interception backend never takes ownership of that table.
+			d.scopeMayExist = true
+		case cfg.OpenWrtScope != nil:
+			d.scopeMayExist = d.opt.Firewall.HasOpenWrtScope(ctx)
+		}
+	}
+	if err := d.openWrtScopePreflight(ctx, cfg); err != nil {
+		return false, err
+	}
+	if err := atConfigStage(validateSavedDNSRouterVPN(cfg), "validate saved DNS interface"); err != nil || nativeNFT {
+		return false, err
+	}
+	tproxyEnrolled, autoloadErr := d.autoloadKernelModulesLocked(ctx, cfg.Intercept.Mode == model.InterceptTProxy)
+	return tproxyEnrolled, d.tproxyPreflight(ctx, cfg, autoloadErr)
+}
+
+// prepareStartupAssetsLocked records topology and recovery evidence even when
+// an earlier preflight already explains why interception is blocked.
+func (d *Daemon) prepareStartupAssetsLocked(cfg *model.Config, timing startupTiming, blocked error) error {
+	phase := timing.begin("geo databases")
 	d.adoptLegacyGeo(cfg)
 	d.reloadGeoLocked(cfg)
 	timing.end("geo databases", phase, len(d.geo.errs) == 0)
@@ -489,79 +532,114 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 			blocked = atConfigStage(err, "native SRS recovery")
 		}
 	}
+	return blocked
+}
+
+// tryStartupActivationLocked distinguishes a blocker that allows management
+// recovery from a fatal startup error that Run must report.
+func (d *Daemon) tryStartupActivationLocked(ctx context.Context, cfg *model.Config, nativeNFT, tproxyEnrolled bool, blocked error, activate func(context.Context, *model.Config) error) (blocker, fatal error) {
 	if d.opt.NativeOpenWrt && !nativeNFT {
 		if err := d.removeResidualNFTLocked(ctx); err != nil {
 			return nil, err
 		}
+		if blocked == nil && cfg.Intercept.Mode == model.InterceptRedirect {
+			// A previous scoped process used TPROXY. Remove stale entry jumps
+			// before publishing REDIRECT, which would not overwrite mangle.
+			blocked = atConfigStage(d.detachFirewallLocked(ctx, firewallStartupDetachTimeout), "detach residual interception rules")
+		}
 	}
-	if blocked == nil && d.opt.NativeOpenWrt && !nativeNFT && cfg.Intercept.Mode == model.InterceptRedirect {
-		// A previous scoped process used TPROXY. Remove stale entry jumps
-		// before publishing REDIRECT, which would not overwrite mangle.
-		blocked = atConfigStage(d.detachFirewallLocked(ctx, firewallStartupDetachTimeout), "detach residual interception rules")
+	if blocked != nil {
+		d.startupTopology = nil
+		return blocked, nil
 	}
-	if blocked == nil {
-		d.startingInterception = true
-		err := activate(ctx, cfg)
-		d.startingInterception = false
-		if err != nil {
-			// A rejected plan must not leave old jumps in place, but
-			// management remains available for recovery.
-			if !errors.Is(err, errProtectionPreflight) &&
-				!errors.Is(err, compile.ErrIngressRuleBudget) &&
-				!errors.Is(err, compile.ErrOpenWrtScopeTopology) &&
-				!errors.Is(err, compile.ErrSubscriptionProfile) &&
-				!errors.Is(err, compile.ErrFakeIPPoolConflict) && !errors.Is(err, engine.ErrFakeIPStore) &&
-				!errors.Is(err, geoip.ErrInvalidTree) &&
-				compile.RejectedSavedConnection(err) == nil &&
-				!isScopedBindConflict(err, cfg.OpenWrtScope) &&
-				!((cfg.OpenWrtScope != nil || nativeNFT) && errors.Is(err, errInstallInterception)) &&
-				!(nativeNFT && (errors.Is(err, errNFTPreflight) || errors.Is(err, errPolicyRouteAcquisition))) &&
-				(!tproxyEnrolled || (!d.planPending && !errors.Is(err, errPolicyRouteAcquisition))) {
-				d.startupTopology = nil
-				return nil, err
-			}
-			if errors.Is(err, geoip.ErrInvalidTree) {
-				d.startupGeoRecovery = true
-			}
-			blocked = err
+	d.startingInterception = true
+	err := activate(ctx, cfg)
+	d.startingInterception = false
+	if err != nil {
+		if !d.startupActivationCanRecover(cfg, nativeNFT, tproxyEnrolled, err) {
+			d.startupTopology = nil
+			return nil, err
+		}
+		if errors.Is(err, geoip.ErrInvalidTree) {
+			d.startupGeoRecovery = true
 		}
 	}
 	d.startupTopology = nil
-	if blocked != nil {
-		d.stopInterceptionLocked()
-		var detachErr error
-		if nativeNFT {
-			// Startup can follow an unclean stop of either backend. This is
-			// separate from rejecting a draft over a running configuration.
-			detachErr = errors.Join(d.removeResidualNFTLocked(context.Background()),
-				d.detachResidualLegacyLocked(context.Background()))
-			d.firewallRun.failed("startup_failed")
-		} else {
-			detachErr = d.detachFirewallLocked(context.Background(), firewallStartupDetachTimeout)
+	return err, nil
+}
+
+// A rejected saved plan stays editable after residual rules are removed.
+func startupSavedPlanRejected(err error) bool {
+	for _, cause := range [...]error{
+		errProtectionPreflight,
+		compile.ErrIngressRuleBudget,
+		compile.ErrOpenWrtScopeTopology,
+		compile.ErrSubscriptionProfile,
+		compile.ErrFakeIPPoolConflict,
+		engine.ErrFakeIPStore,
+		geoip.ErrInvalidTree,
+	} {
+		if errors.Is(err, cause) {
+			return true
 		}
-		if detachErr != nil {
-			return nil, atConfigStage(fmt.Errorf("detach residual interception rules: %w", detachErr), "detach residual interception rules")
-		}
-		d.planPending = false
-		if ctx.Err() != nil {
-			return nil, nil
-		}
-		d.startupBlocked = make(chan struct{})
-		d.cfg = cfg
-		d.live.Store(cfg)
-		reason := configFailureReason(blocked)
-		if d.scopeMayExist || d.routeReleasePending {
-			d.startupFirewallCleanupPending = true
-			d.log.Warn("management-only startup waiting for residual firewall cleanup", "reason", reason)
-			d.audit("system", "Start keenProxy with pending firewall cleanup", "core", "warn", reason)
-			// Retry promptly, then let periodic checks continue if nft is still unavailable.
-			d.notifyFirewallChange("startup_cleanup")
-		} else {
-			d.log.Warn("keenProxy started without interception", "startup_elapsed_ms", time.Since(started).Milliseconds(), "reason", reason)
-			d.reportManagementOnlyLocked(reason)
-		}
-		return d.startupBlocked, nil
 	}
+	return compile.RejectedSavedConnection(err) != nil
+}
+
+// Backend-specific failures permit recovery only where the saved plan or
+// an incomplete installation can be corrected without exiting the daemon.
+func (d *Daemon) startupActivationCanRecover(cfg *model.Config, nativeNFT, tproxyEnrolled bool, err error) bool {
+	if startupSavedPlanRejected(err) || isScopedBindConflict(err, cfg.OpenWrtScope) {
+		return true
+	}
+	if nativeNFT {
+		return errors.Is(err, errInstallInterception) || errors.Is(err, errNFTPreflight) || errors.Is(err, errPolicyRouteAcquisition)
+	}
+	return (cfg.OpenWrtScope != nil && errors.Is(err, errInstallInterception)) ||
+		(tproxyEnrolled && (d.planPending || errors.Is(err, errPolicyRouteAcquisition)))
+}
+
+// startManagementOnlyLocked cleans up even after cancellation, but never
+// publishes readiness when the daemon is already stopping.
+func (d *Daemon) startManagementOnlyLocked(ctx context.Context, cfg *model.Config, nativeNFT bool, started time.Time, blocked error) (<-chan struct{}, error) {
+	d.stopInterceptionLocked()
+	var detachErr error
+	if nativeNFT {
+		// Startup can follow an unclean stop of either backend. This is
+		// separate from rejecting a draft over a running configuration.
+		detachErr = errors.Join(d.removeResidualNFTLocked(context.Background()),
+			d.detachResidualLegacyLocked(context.Background()))
+		d.firewallRun.failed("startup_failed")
+	} else {
+		detachErr = d.detachFirewallLocked(context.Background(), firewallStartupDetachTimeout)
+	}
+	if detachErr != nil {
+		return nil, atConfigStage(fmt.Errorf("detach residual interception rules: %w", detachErr), "detach residual interception rules")
+	}
+	d.planPending = false
+	if ctx.Err() != nil {
+		return nil, nil
+	}
+	d.startupBlocked = make(chan struct{})
+	d.cfg = cfg
+	d.live.Store(cfg)
+	reason := configFailureReason(blocked)
+	if d.scopeMayExist || d.routeReleasePending {
+		d.startupFirewallCleanupPending = true
+		d.log.Warn("management-only startup waiting for residual firewall cleanup", "reason", reason)
+		d.audit("system", "Start keenProxy with pending firewall cleanup", "core", "warn", reason)
+		// Retry promptly, then let periodic checks continue if nft is still unavailable.
+		d.notifyFirewallChange("startup_cleanup")
+	} else {
+		d.log.Warn("keenProxy started without interception", "startup_elapsed_ms", time.Since(started).Milliseconds(), "reason", reason)
+		d.reportManagementOnlyLocked(reason)
+	}
+	return d.startupBlocked, nil
+}
+
+// publishActiveStartupLocked signals readiness only after runtime state and
+// DNS admission are visible.
+func (d *Daemon) publishActiveStartupLocked(ctx context.Context, cfg *model.Config, started time.Time) {
 	d.syncNativeSRSLocked(cfg)
 	d.live.Store(cfg)
 	d.publishClientsLocked(time.Now())
@@ -576,7 +654,6 @@ func (d *Daemon) startLocked(ctx context.Context, activate func(context.Context,
 	if ctx.Err() == nil && d.opt.OnStartupActive != nil {
 		d.opt.OnStartupActive()
 	}
-	return nil, nil
 }
 
 // startDNS installs runtime matchers and opens both DNS transports before interception.

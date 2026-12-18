@@ -15,6 +15,11 @@ type cachedDeviceName struct {
 	expires time.Time
 }
 
+// validFor reports whether the cached name still belongs to ip at now.
+func (c cachedDeviceName) validFor(ip netip.Addr, now time.Time) bool {
+	return c.ip == ip && now.Before(c.expires)
+}
+
 // runDeviceNames refreshes labels independently of API calls and routing work.
 func (d *Daemon) runDeviceNames(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
@@ -31,16 +36,7 @@ func (d *Daemon) runDeviceNames(ctx context.Context) {
 
 // Snapshot and publish under the lock; CLI/DNS work always runs outside it.
 func (d *Daemon) refreshDeviceNames(ctx context.Context, now time.Time) {
-	d.mu.Lock()
-	unique := d.neighbors.Unique
-	d.mu.Unlock()
-	var neighbors map[string]netip.Addr
-	if unique != nil {
-		neighbors = make(map[string]netip.Addr, len(unique))
-		for mac, b := range unique {
-			neighbors[mac] = b.IP
-		}
-	}
+	neighbors := d.snapshotDeviceNameIPs()
 	var labels map[string]string
 	if !d.opt.NativeOpenWrt && d.readLabels != nil {
 		labels = d.readLabels(ctx)
@@ -59,11 +55,32 @@ func (d *Daemon) refreshDeviceNames(ctx context.Context, now time.Time) {
 		d.routerLabels = labels
 		d.labelsUntil = now.Add(5 * time.Minute)
 	}
+	d.updateDeviceNameCacheLocked(now, neighbors, names)
+}
+
+// The daemon replaces the neighbor table as a unit, so project just the unique
+// bindings from the captured table after releasing the lock.
+func (d *Daemon) snapshotDeviceNameIPs() map[string]netip.Addr {
+	d.mu.Lock()
+	unique := d.neighbors.Unique
+	d.mu.Unlock()
+	var neighbors map[string]netip.Addr
+	if unique != nil {
+		neighbors = make(map[string]netip.Addr, len(unique))
+		for mac, b := range unique {
+			neighbors[mac] = b.IP
+		}
+	}
+	return neighbors
+}
+
+// Drop stale cache entries and accept only names still bound to their queried IPs.
+func (d *Daemon) updateDeviceNameCacheLocked(now time.Time, neighbors map[string]netip.Addr, names map[string]devices.Name) {
 	if d.deviceNames == nil {
 		d.deviceNames = map[string]cachedDeviceName{}
 	}
 	for mac, cached := range d.deviceNames {
-		if d.neighbors.Unique[mac].IP != cached.ip || !now.Before(cached.expires) {
+		if !cached.validFor(d.neighbors.Unique[mac].IP, now) {
 			delete(d.deviceNames, mac)
 		}
 	}

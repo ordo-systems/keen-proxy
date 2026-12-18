@@ -80,17 +80,27 @@ func (d *Daemon) setKernelModuleAutoloadLocked(ctx context.Context, feature stri
 	}
 	defer unix.Close(marker.dir)
 	if !enabled {
-		if err := unix.Unlinkat(marker.dir, marker.name, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("remove autoload marker: %w", err)
-		}
-		return nil
+		return marker.remove()
 	}
-	if err := marker.checkDirectory(); err != nil {
+	return marker.create()
+}
+
+// remove clears even an unsafe opt-in, without following a symlink.
+func (m autoloadMarker) remove() error {
+	if err := unix.Unlinkat(m.dir, m.name, 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove autoload marker: %w", err)
+	}
+	return nil
+}
+
+// create enrolls the feature without replacing an existing marker.
+func (m autoloadMarker) create() error {
+	if err := m.checkDirectory(); err != nil {
 		return err
 	}
-	fd, err := unix.Openat(marker.dir, marker.name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	fd, err := unix.Openat(m.dir, m.name, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if errors.Is(err, os.ErrExist) {
-		if present, inspectErr := marker.enabled(); inspectErr != nil || present {
+		if present, inspectErr := m.enabled(); inspectErr != nil || present {
 			return inspectErr
 		}
 	}

@@ -30,8 +30,8 @@ func parseInterfaces(raw []byte) []interfaceRecord {
 	var records []interfaceRecord
 	var current interfaceRecord
 	const noRecord = -2
-	column, bridgeColumn, memberColumn := noRecord, -1, -1
-	pendingMember := false
+	column, memberColumn := noRecord, -1
+	inBridge, pendingMember := false, false
 	scan := bufio.NewScanner(bytes.NewReader(raw))
 	for scan.Scan() {
 		line := scan.Text()
@@ -40,27 +40,25 @@ func parseInterfaces(raw []byte) []interfaceRecord {
 				records = append(records, current)
 			}
 			current = interfaceRecord{refs: appendReference(nil, strings.TrimSuffix(strings.TrimSpace(header), ":"))}
-			column, bridgeColumn, memberColumn = -1, -1, -1
-			pendingMember = false
+			column, memberColumn = -1, -1
+			inBridge, pendingMember = false, false
 			continue
 		}
 		key, value, i := cliField(line)
-		if column == -1 && i > 0 && key == "id" {
-			if validReference(value) {
+		if column < 0 {
+			if column == -1 && i > 0 && key == "id" && validReference(value) {
 				current.id = value
 				current.refs = append(current.refs, value)
 				column = i
 			}
 			continue
 		}
-		if column < 0 {
-			continue
-		}
-		if pendingMember && strings.HasPrefix(line, " ") && i < 0 && strings.TrimSpace(line) != "" {
-			current.members = appendReference(current.members, strings.TrimSpace(line))
-		}
+		pending := pendingMember
 		pendingMember = false
 		if i < 0 {
+			if pending && strings.HasPrefix(line, " ") {
+				current.members = appendReference(current.members, strings.TrimSpace(line))
+			}
 			continue
 		}
 		if memberColumn >= 0 && i > memberColumn && (key == "interface" || strings.HasPrefix(key, "interface, link = ")) {
@@ -71,13 +69,13 @@ func parseInterfaces(raw []byte) []interfaceRecord {
 		if i <= memberColumn {
 			memberColumn = -1
 		}
-		if i > column && bridgeColumn >= 0 && key == "members" && value == "" {
+		if i > column && inBridge && key == "members" && value == "" {
 			memberColumn = i
 		}
 		if i != column {
 			continue
 		}
-		bridgeColumn = -1
+		inBridge = key == "bridge" && value == ""
 		switch key {
 		case "id":
 			current.conflicting = current.conflicting || value != current.id
@@ -99,10 +97,6 @@ func parseInterfaces(raw []byte) []interfaceRecord {
 		case "global", "defaultgw", "backup":
 			if value == "yes" {
 				current.reason = "Keenetic WAN role"
-			}
-		case "bridge":
-			if value == "" {
-				bridgeColumn = i
 			}
 		case "members":
 			if value == "" {
@@ -129,7 +123,7 @@ func parsePolicyEgress(raw []byte) []string {
 	var destination, defaultRoute, viaGateway, inPolicy bool
 	routeColumn, fieldColumn := -1, -1
 	flush := func() {
-		if routeColumn >= 0 && destination && (defaultRoute || viaGateway) {
+		if destination && (defaultRoute || viaGateway) {
 			out = append(out, refs...)
 		}
 		refs = refs[:0]
@@ -151,11 +145,13 @@ func parsePolicyEgress(raw []byte) []string {
 		if i <= routeColumn {
 			flush()
 		}
-		if key == "route" && value == "" && routeColumn < 0 {
-			routeColumn = i
+		if routeColumn < 0 {
+			if key == "route" && value == "" {
+				routeColumn = i
+			}
 			continue
 		}
-		if routeColumn < 0 || fieldColumn >= 0 && i != fieldColumn {
+		if fieldColumn >= 0 && i != fieldColumn {
 			continue
 		}
 		fieldColumn = i

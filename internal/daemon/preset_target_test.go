@@ -5,10 +5,11 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/subscription/members"
 )
 
 func TestPresetPinAcrossRefresh(t *testing.T) {
-	cfg, _ := stageRefreshedConfig(stageConfig(), "feed", parseServers(t, linkA, linkB))
+	cfg, _ := members.Refresh(stageConfig(), "feed", parseServers(t, linkA, linkB))
 	var id string
 	for _, cn := range cfg.Connections {
 		if cn.Link == linkA {
@@ -20,7 +21,7 @@ func TestPresetPinAcrossRefresh(t *testing.T) {
 	}
 	cfg.Groups = []model.Group{{Target: "feed", SubscriptionMember: id, Preset: &model.Preset{ID: "youtube", Version: "v1"}}}
 	renamed := strings.Replace(linkA, "#A", "#NewName", 1)
-	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, linkB, renamed))
+	next, _ := members.Refresh(cfg, "feed", parseServers(t, linkB, renamed))
 	if next.GroupTarget(&next.Groups[0]) != id {
 		t.Fatal("rename or reorder lost the pin")
 	}
@@ -30,7 +31,7 @@ func TestPresetPinAcrossRefresh(t *testing.T) {
 		}
 	}
 	replacement := strings.Replace(renamed, "a.example", "other.example", 1)
-	next, _ = stageRefreshedConfig(next, "feed", parseServers(t, replacement, linkB))
+	next, _ = members.Refresh(next, "feed", parseServers(t, replacement, linkB))
 	if next.Groups[0].SubscriptionMember != id || next.GroupTarget(&next.Groups[0]) != model.TargetBlock {
 		t.Fatal("replacement with the same name must not inherit the pin")
 	}

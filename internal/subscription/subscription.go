@@ -52,11 +52,9 @@ func Parse(body []byte) ([]Server, error) {
 	if looksLikeClash(text) {
 		return parseClash(text)
 	}
-	if decoded, ok := decodeBase64(text); ok {
-		text = decoded
-		if looksLikeClash(text) {
-			return parseClash(text)
-		}
+	text, isClash := unwrapBase64(text)
+	if isClash {
+		return parseClash(text)
 	}
 	var out []Server
 	seen := map[[32]byte]bool{}
@@ -95,10 +93,10 @@ func Parse(body []byte) ([]Server, error) {
 	return out, nil
 }
 
-// decodeBase64 accepts standard and URL alphabets with or without padding,
-// ignoring the whitespace some providers insert. Only recognize decoded
-// content that looks like a link list or a Clash subscription.
-func decodeBase64(text string) (string, bool) {
+// unwrapBase64 returns decoded Clash or link-list text, or the original text
+// when unrecognized. The bool reports Clash even when the decoded payload also
+// contains URLs.
+func unwrapBase64(text string) (payload string, clash bool) {
 	stripped := strings.Map(func(r rune) rune {
 		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
 			return -1
@@ -111,11 +109,12 @@ func decodeBase64(text string) (string, bool) {
 			continue
 		}
 		decoded := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
-		if strings.Contains(decoded, "://") || looksLikeClash(decoded) {
-			return decoded, true
+		isClash := looksLikeClash(decoded)
+		if isClash || strings.Contains(decoded, "://") {
+			return decoded, isClash
 		}
 	}
-	return "", false
+	return text, false
 }
 
 // maxJSONEntries bounds how many entries one feed may make the parser scan,
@@ -139,19 +138,14 @@ func parseJSON(text string) ([]Server, error) {
 	if !ok {
 		return nil, fmt.Errorf("subscription JSON must be an outbound array or an object with outbounds")
 	}
+	var servers []Server
 	switch delim {
 	case '[':
-		servers, err := parseJSONEntries(dec)
+		servers, err = parseJSONEntries(dec)
 		if err != nil {
 			return nil, err
 		}
-		if err := requireJSONEOF(dec); err != nil {
-			return nil, err
-		}
-		return servers, nil
 	case '{':
-		var servers []Server
-		found := false
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -170,7 +164,6 @@ func parseJSON(text string) ([]Server, error) {
 				if err != nil {
 					return nil, err
 				}
-				found = true
 				continue
 			}
 			if err := skipJSONValue(dec); err != nil {
@@ -186,28 +179,29 @@ func parseJSON(text string) ([]Server, error) {
 		if d, ok := closer.(json.Delim); !ok || d != '}' {
 			return nil, fmt.Errorf("subscription JSON object is not closed")
 		}
-		if err := requireJSONEOF(dec); err != nil {
-			return nil, err
-		}
-		if !found {
-			return nil, fmt.Errorf("subscription JSON has no outbounds array")
-		}
-		return servers, nil
 	default:
 		return nil, fmt.Errorf("subscription JSON must be an outbound array or an object with outbounds")
 	}
+	if err := requireJSONEOF(dec); err != nil {
+		return nil, err
+	}
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("subscription JSON has no outbounds array")
+	}
+	return servers, nil
 }
 
 func parseJSONEntries(dec *json.Decoder) ([]Server, error) {
 	var out []Server
 	seen := map[[32]byte]bool{}
 	scanned := 0
-	capped := false
 	var item json.RawMessage
 	for dec.More() {
 		if scanned >= maxJSONEntries || len(out) >= MaxServers {
-			capped = true
-			break
+			if err := skipJSONValue(dec); err != nil {
+				return nil, fmt.Errorf("subscription JSON: %w", err)
+			}
+			continue
 		}
 		scanned++
 		if err := dec.Decode(&item); err != nil {
@@ -240,17 +234,9 @@ func parseJSONEntries(dec *json.Decoder) ([]Server, error) {
 		seen[key] = true
 		out = append(out, Server{Name: name, Outbound: clean})
 	}
-	// Consume any remaining entries past the cap, then require the closing
-	// delimiter. dec.More() reports false on EOF as well as on ']', so a
-	// response truncated after one complete outbound must fail here rather
-	// than replace the working list with a single server.
-	if capped {
-		for dec.More() {
-			if err := skipJSONValue(dec); err != nil {
-				return nil, fmt.Errorf("subscription JSON: %w", err)
-			}
-		}
-	}
+	// dec.More() reports false on EOF as well as on ']', so a response
+	// truncated after one complete outbound must fail at the closing delimiter
+	// rather than replace the working list with a single server.
 	closer, err := dec.Token()
 	if err != nil {
 		return nil, fmt.Errorf("subscription JSON is truncated: %w", err)

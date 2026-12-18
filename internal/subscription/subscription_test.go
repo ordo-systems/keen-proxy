@@ -97,6 +97,15 @@ func TestParseBase64(t *testing.T) {
 	}
 }
 
+// Unrecognized base64 text must keep the original oversized link-list error.
+func TestParseUnrecognizedBase64KeepsOriginalError(t *testing.T) {
+	body := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("x", 800_000)))
+	servers, err := Parse([]byte(body))
+	if len(servers) != 0 || err == nil || !strings.HasPrefix(err.Error(), "subscription link list could not be read:") {
+		t.Fatalf("Parse() = %d servers, err=%v", len(servers), err)
+	}
+}
+
 func TestParseDeduplicates(t *testing.T) {
 	renamed := strings.Replace(vlessLink, "#Server%20One", "#Renamed", 1)
 	otherPassword := strings.Replace(trojanLink, "trojan://password@", "trojan://different@", 1)

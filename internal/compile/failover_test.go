@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -93,4 +94,29 @@ clients:
 		t.Fatalf("sing-box rejected configuration: %v", err)
 	}
 	instance.Close()
+}
+
+func TestFailoverTagEligibility(t *testing.T) {
+	cfg := &model.Config{
+		Connections: []model.Connection{
+			{ID: "fallback", Type: model.ConnLink, Link: "socks5://203.0.113.1:1080", Fallback: model.TargetDirect},
+			{ID: "disabled", Type: model.ConnLink, Link: "socks5://203.0.113.2:1080", Disabled: true},
+			{ID: "feed-off", Type: model.ConnLink, Link: "socks5://203.0.113.3:1080", Subscription: "paused"},
+			{ID: "active", Type: model.ConnLink, Link: "socks5://203.0.113.4:1080"},
+		},
+		Subscriptions: []model.Subscription{{ID: "paused", URL: "https://feed.example/list", Disabled: true}},
+	}
+	cfg.Defaults()
+	out, err := Compile(Input{Config: cfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []FailoverChain{
+		{ID: "fallback", Tag: "failover-fallback", Chain: []string{"fallback", model.TargetDirect}},
+		{ID: "disabled", Tag: "failover-disabled", Chain: []string{model.TargetBlock}},
+		{ID: "feed-off", Tag: "failover-feed-off", Chain: []string{model.TargetBlock}},
+	}
+	if !reflect.DeepEqual(out.Failover, want) {
+		t.Fatalf("failover chains = %+v, want %+v", out.Failover, want)
+	}
 }

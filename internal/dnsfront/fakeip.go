@@ -17,11 +17,18 @@ type FakeIPPolicy struct {
 	Current   func() bool
 }
 
-func rewriteFakeIP(req, resp *dns.Msg, receivedAt time.Time, policy FakeIPPolicy) (*dns.Msg, bool) {
-	if policy.Address == nil || receivedAt.IsZero() || len(req.Question) != 1 || resp.Rcode != dns.RcodeSuccess || resp.Truncated || req.IsTsig() != nil || resp.IsTsig() != nil || (req.AuthenticatedData && resp.AuthenticatedData) {
-		return resp, false
+// dnssecPrecludesRewrite reports whether both messages have AD set or the
+// request carries an EDNS0 OPT record with DO set.
+func dnssecPrecludesRewrite(req, resp *dns.Msg) bool {
+	if req.AuthenticatedData && resp.AuthenticatedData {
+		return true
 	}
-	if opt := req.IsEdns0(); opt != nil && opt.Do() {
+	opt := req.IsEdns0()
+	return opt != nil && opt.Do()
+}
+
+func rewriteFakeIP(req, resp *dns.Msg, receivedAt time.Time, policy FakeIPPolicy) (*dns.Msg, bool) {
+	if policy.Address == nil || receivedAt.IsZero() || len(req.Question) != 1 || resp.Rcode != dns.RcodeSuccess || resp.Truncated || req.IsTsig() != nil || resp.IsTsig() != nil || dnssecPrecludesRewrite(req, resp) {
 		return resp, false
 	}
 	q := req.Question[0]

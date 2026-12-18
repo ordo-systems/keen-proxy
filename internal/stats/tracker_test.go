@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -120,6 +121,9 @@ func TestTrackerCountsAndSamples(t *testing.T) {
 	defer client.Close()
 	meta := adapter.InboundContext{Domain: "YouTube.com", Destination: M.SocksaddrFrom(netip.MustParseAddr("142.250.1.1"), 443)}
 	c := tr.RoutedConnection(context.Background(), inbound, meta, nil, fakeOut{tag: "fi"})
+	if tr.Idle() {
+		t.Fatal("restart gate idle while the routed connection is active")
+	}
 
 	// The device sends 100 bytes (upload) and receives 300 bytes (download).
 	go func() { client.Write(make([]byte, 100)); io.ReadFull(client, make([]byte, 300)) }()
@@ -147,6 +151,9 @@ func TestTrackerCountsAndSamples(t *testing.T) {
 	}
 
 	c.Close()
+	if !tr.Idle() {
+		t.Fatal("restart gate still active after the routed connection closed")
+	}
 	tr.sample(time.Now())
 	o = tr.Snapshot(false).Outbounds[0]
 	if o.Active != 0 || o.Unique != 0 || o.PeakUniq != 1 || o.Down != 0 {
@@ -159,6 +166,34 @@ func TestTrackerCountsAndSamples(t *testing.T) {
 	if h, _ := tr.Hosts("fi", "nomatch", 10); len(h) != 0 {
 		t.Errorf("filter: %+v", h)
 	}
+}
+
+func TestTrackerRunStopsOnCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := NewTracker()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tr.Run(ctx)
+		}()
+		synctest.Wait() // Park Run before cancelling; no fake time has elapsed.
+		select {
+		case <-done:
+			t.Fatal("Run returned before context cancellation")
+		default:
+		}
+		cancel()
+		synctest.Wait()
+		// A regression that ignores cancellation leaves Run parked on its
+		// ticker; fail immediately instead of blocking the test.
+		select {
+		case <-done:
+		default:
+			t.Fatal("Run did not return after context cancellation")
+		}
+	})
 }
 
 func TestEvictsOldHosts(t *testing.T) {
@@ -200,11 +235,22 @@ func TestRetireDropsIdleHistoryOnly(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()
 	c := tr.RoutedConnection(context.Background(), a, meta, nil, fakeOut{tag: "rotated"})
+	p := tr.RoutedPacketConnection(context.Background(), testPacketStream{}, meta, nil, fakeOut{tag: "rotated"})
 	tr.sample(time.Now())
 	if tr.Retire("rotated") {
 		t.Error("a tag with live flows must not retire")
 	}
 	c.Close()
+	if tr.Idle() {
+		t.Error("tracker idle while the packet flow is still active")
+	}
+	if tr.Retire("rotated") {
+		t.Error("a tag with a live packet flow must not retire")
+	}
+	p.Close()
+	if !tr.Idle() {
+		t.Error("tracker still active after the packet flow closed")
+	}
 	if !tr.Retire("rotated") {
 		t.Error("idle retired tag must be dropped")
 	}
@@ -248,6 +294,16 @@ func TestHostOfNormalizesAndBoundsObservedHosts(t *testing.T) {
 			want: "localhost",
 		},
 		{
+			name: "numeric leading domain",
+			meta: adapter.InboundContext{Domain: "123.Example.COM"},
+			want: "123.example.com",
+		},
+		{
+			name: "numeric leading single label host",
+			meta: adapter.InboundContext{Domain: "3Com"},
+			want: "3com",
+		},
+		{
 			name: "max 253 byte domain",
 			meta: adapter.InboundContext{Domain: maxValidName},
 			want: maxValidName,
@@ -283,9 +339,54 @@ func TestHostOfNormalizesAndBoundsObservedHosts(t *testing.T) {
 			want: "198.51.100.7",
 		},
 		{
+			name: "ipv6 starting with hex letter",
+			meta: adapter.InboundContext{Domain: "FE80::1"},
+			want: "fe80::1",
+		},
+		{
+			name: "ipv6 compressed prefix",
+			meta: adapter.InboundContext{Domain: "::1"},
+			want: "::1",
+		},
+		{
 			name: "bracketed ipv6 literal in domain",
 			meta: adapter.InboundContext{Domain: "[2001:DB8::1]"},
 			want: "2001:db8::1",
+		},
+		{
+			name: "bracketed ipv4 literal rejected",
+			meta: adapter.InboundContext{Domain: "[198.51.100.7]"},
+			want: InvalidHost,
+		},
+		{
+			name: "bracketed mapped ipv6 literal in domain",
+			meta: adapter.InboundContext{Domain: "[::ffff:198.51.100.7]"},
+			want: "198.51.100.7",
+		},
+		{
+			name: "bracketed ipv6 with zone rejected",
+			meta: adapter.InboundContext{Domain: "[fe80::1%eth0]"},
+			want: InvalidHost,
+		},
+		{
+			name: "bracketed domain rejected",
+			meta: adapter.InboundContext{Domain: "[example.com]"},
+			want: InvalidHost,
+		},
+		{
+			name: "unclosed bracketed ipv6 rejected",
+			meta: adapter.InboundContext{Domain: "[2001:db8::1"},
+			want: InvalidHost,
+		},
+		{
+			name: "unopened bracketed ipv6 rejected",
+			meta: adapter.InboundContext{Domain: "2001:db8::1]"},
+			want: InvalidHost,
+		},
+		{
+			name: "double bracketed ipv6 rejected",
+			meta: adapter.InboundContext{Domain: "[[2001:db8::1]]"},
+			want: InvalidHost,
 		},
 		{
 			name: "16 KiB single label host",
@@ -330,6 +431,16 @@ func TestHostOfNormalizesAndBoundsObservedHosts(t *testing.T) {
 		{
 			name: "all numeric non-ip",
 			meta: adapter.InboundContext{Domain: "999.999.999.999"},
+			want: InvalidHost,
+		},
+		{
+			name: "trailing dot numeric host rejected",
+			meta: adapter.InboundContext{Domain: "198.51.100.7."},
+			want: InvalidHost,
+		},
+		{
+			name: "trailing dot ipv6 host rejected",
+			meta: adapter.InboundContext{Domain: "2001:db8::1."},
 			want: InvalidHost,
 		},
 		{
@@ -392,5 +503,75 @@ func TestTrackerCollapsesOversizedAndInvalidHosts(t *testing.T) {
 	}
 	if hosts[0].Host != InvalidHost || hosts[0].Requests != int64(len(inputs)) {
 		t.Errorf("collapsed host = %+v, want Host=%q Requests=%d", hosts[0], InvalidHost, len(inputs))
+	}
+}
+
+func TestTopHostsRankingLimitsBoundariesAndEmpty(t *testing.T) {
+	tr := NewTracker()
+	fixtures := make([]Host, 13)
+	for i := range fixtures {
+		fixtures[i] = Host{
+			Host:     "host-" + strconv.Itoa(i) + ".example",
+			Requests: int64(i + 1),
+			Down:     int64(13 - i),
+			Up:       int64((i*5+3)%13 + 1),
+			LastSeen: int64(1_700_000_000_000) + int64((i*7+5)%13+1),
+		}
+		c := tr.open(adapter.InboundContext{Domain: fixtures[i].Host}, "direct")
+		c.host.requests.Store(fixtures[i].Requests)
+		c.host.down.Store(fixtures[i].Down)
+		c.host.up.Store(fixtures[i].Up)
+		c.host.lastSeen.Store(fixtures[i].LastSeen)
+		tr.close(c)
+	}
+	snap := tr.Snapshot(false)
+	wantTop := []Host{fixtures[12], fixtures[11], fixtures[10], fixtures[9], fixtures[8]}
+	if len(snap.Outbounds) != 1 || !slices.Equal(snap.Outbounds[0].Top, wantTop) {
+		t.Fatalf("Snapshot Top = %+v, want %+v", snap.Outbounds, wantTop)
+	}
+	for _, tc := range []struct{ limit, rows int }{{-1, 13}, {0, 13}, {1, 1}, {5, 5}, {10, 10}, {11, 11}, {20, 13}} {
+		got, total := tr.Hosts("direct", "", tc.limit)
+		if total != len(fixtures) || !slices.Equal(got, fixtures[:tc.rows]) {
+			t.Fatalf("Hosts(limit=%d) = %+v total %d, want %d rows total %d", tc.limit, got, total, tc.rows, len(fixtures))
+		}
+	}
+	empty := NewTracker()
+	empty.mu.Lock()
+	empty.outboundLocked("empty")
+	empty.mu.Unlock()
+	if top := empty.Snapshot(false).Outbounds[0].Top; top == nil || len(top) != 0 {
+		t.Fatalf("empty Snapshot Top = %#v, want non-nil empty", top)
+	}
+	for _, tc := range []struct {
+		tr    *Tracker
+		tag   string
+		query string
+	}{{empty, "empty", ""}, {empty, "empty", "x"}, {tr, "missing", ""}, {tr, "direct", "nomatch"}} {
+		if got, total := tc.tr.Hosts(tc.tag, tc.query, 5); got == nil || len(got) != 0 || total != 0 {
+			t.Fatalf("Hosts(%q, %q) = %#v total %d, want non-nil empty and total 0", tc.tag, tc.query, got, total)
+		}
+	}
+}
+
+func TestTopHostsTiesAtCutoff(t *testing.T) {
+	tr := NewTracker()
+	scores := []int64{90, 60, 60, 50}
+	for i, score := range scores {
+		c := tr.open(adapter.InboundContext{Domain: "tie-" + strconv.Itoa(i) + ".example"}, "direct")
+		c.host.down.Store(score)
+		tr.close(c)
+	}
+	got, total := tr.Hosts("direct", "", 2)
+	if total != 4 || len(got) != 2 {
+		t.Fatalf("Hosts = %+v total %d, want 2 rows total 4", got, total)
+	}
+	if got[0].Host != "tie-0.example" || got[0].Down != 90 {
+		t.Fatalf("leader = %+v, want tie-0.example with Down 90", got[0])
+	}
+	if got[1].Host != "tie-1.example" && got[1].Host != "tie-2.example" {
+		t.Fatalf("runner-up = %+v, want one of the tied Down 60 hosts", got[1])
+	}
+	if got[1].Down != 60 {
+		t.Fatalf("runner-up = %+v, want Down 60", got[1])
 	}
 }

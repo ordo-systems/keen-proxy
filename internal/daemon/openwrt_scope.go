@@ -68,11 +68,17 @@ func (d *Daemon) openWrtScopeStateLocked(cfg *model.Config, firewallReady bool) 
 	if d.plan.ScopeGuardOnly {
 		return openWrtScopeGuarded
 	}
-	if d.dns == nil || d.dnsScoped == nil || d.dnsScopeResolver == nil ||
-		d.dnsPolicy == nil || d.dnsPolicy.OpenWrtScope == nil || *d.dnsPolicy.OpenWrtScope != *cfg.OpenWrtScope {
+	if !d.openWrtScopeDNSReadyLocked(cfg.OpenWrtScope) {
 		return openWrtScopeUnavailable
 	}
 	return openWrtScopeActive
+}
+
+// openWrtScopeDNSReadyLocked checks the listeners and the policy they were bound with.
+// The caller holds d.mu and supplies a configured scope.
+func (d *Daemon) openWrtScopeDNSReadyLocked(scope *model.OpenWrtScope) bool {
+	return d.dns != nil && d.dnsScoped != nil && d.dnsScopeResolver != nil &&
+		d.dnsPolicy != nil && d.dnsPolicy.OpenWrtScope != nil && *d.dnsPolicy.OpenWrtScope == *scope
 }
 
 // openWrtScopePlanMatches checks the plan identity without comparing compiled

@@ -47,8 +47,11 @@ func TestCatalogAndManagedUpdates(t *testing.T) {
 }
 
 func TestUserAdditionSurvivesCatalogRoundTrip(t *testing.T) {
-	g := model.Group{Entries: []string{"a.test", "mine.test"}, Preset: &model.Preset{ID: "t", Version: "1", Base: []string{"a.test"}}}
-	g, _ = Update(g, Preset{ID: "t", Domains: []string{"a.test", "mine.test"}})
+	g := model.Group{Entries: []string{"a.test", "mine.test"}, Preset: &model.Preset{ID: "t", Version: "1", Base: []string{"a.test", "excluded.test"}}}
+	g, _ = Update(g, Preset{ID: "t", Domains: []string{"a.test", "mine.test", "excluded.test"}})
+	if want := []string{"a.test", "excluded.test"}; !slices.Equal(g.Preset.Base, want) {
+		t.Fatalf("base after overlap = %v, want %v", g.Preset.Base, want)
+	}
 	g, _ = Update(g, Preset{ID: "t", Domains: []string{"a.test"}})
 	if !slices.Contains(g.Entries, "mine.test") {
 		t.Fatal("manual addition lost")

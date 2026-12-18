@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -249,7 +250,80 @@ func TestGeoSitePendingRefreshAgeAndEvictedEvidence(t *testing.T) {
 	}
 }
 
-func installTestGeoSite(t *testing.T, d *Daemon, url string, tags map[string]string) {
+// A catalog read happens after the refresh snapshots its source and before
+// activation. Interleave a state change there without sleeps or network I/O.
+type geoSiteTestReader struct {
+	io.ReaderAt
+	onRead func()
+}
+
+func (r *geoSiteTestReader) ReadAt(p []byte, off int64) (int, error) {
+	if f := r.onRead; f != nil {
+		r.onRead = nil
+		f()
+	}
+	return r.ReaderAt.ReadAt(p, off)
+}
+
+func TestGeoSiteRefreshRechecksActivation(t *testing.T) {
+	const url = "https://127.0.0.1/geosite.dat"
+	ctx := t.Context()
+	cfg := quietConfig(t)
+	cfg.GeoSiteURL = url
+	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &gateRunner{})
+	t.Cleanup(d.shutdown)
+	t.Cleanup(d.closeGeoSite)
+	old, err := d.StageNativeSRS(ctx, nativeSRSFixture(t, "old.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.NativeRuleSets = []model.NativeRuleSet{{ID: "feed", Name: "Feed", URL: url, GeoSiteTags: "github", Digest: old}}
+	cfg.Groups = []model.Group{{Name: "Original", Target: model.TargetDirect, NativeRuleSets: []string{"feed"}}}
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	reader := installTestGeoSite(t, d, url, map[string]string{"github": "new.example"})
+	var committed string
+	reader.onRead = func() {
+		next := d.Config()
+		next.Groups[0].Name = "Edited"
+		if err := d.Apply(ctx, next); err != nil {
+			t.Fatal(err)
+		}
+		committed = next.Revision
+	}
+	if err := d.refreshNativeSRS(ctx, "feed", false); !errors.Is(err, ErrNativeSRSUnknown) {
+		t.Fatalf("refresh across Apply returned %v", err)
+	}
+	if got := d.Config(); got.Revision != committed || got.Groups[0].Name != "Edited" || got.NativeRuleSets[0].Digest != old {
+		t.Fatal("stale refresh displaced the user revision")
+	}
+
+	reader.onRead = func() {
+		d.mu.Lock()
+		d.rollbackPending = d.cfg
+		d.mu.Unlock()
+	}
+	err = d.refreshNativeSRS(ctx, "feed", false)
+	d.mu.Lock()
+	d.rollbackPending = nil
+	d.mu.Unlock()
+	if !errors.Is(err, ErrNativeSRSActivationBlocked) {
+		t.Fatalf("refresh during rollback returned %v", err)
+	}
+	pending := d.NativeSRSStatuses()[0]
+	if pending.ActiveDigest != old || pending.PendingDigest == "" || pending.PendingDigest == old {
+		t.Fatalf("candidate not deferred during rollback: %+v", pending)
+	}
+	if err := d.refreshNativeSRS(ctx, "feed", false); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.NativeSRSStatuses()[0]; got.ActiveDigest != pending.PendingDigest || got.PendingDigest != "" {
+		t.Fatalf("deferred candidate did not activate after recovery: %+v", got)
+	}
+}
+
+func installTestGeoSite(t *testing.T, d *Daemon, url string, tags map[string]string) *geoSiteTestReader {
 	t.Helper()
 	wireString := func(field protowire.Number, value string) []byte {
 		return protowire.AppendString(protowire.AppendTag(nil, field, protowire.BytesType), value)
@@ -270,11 +344,13 @@ func installTestGeoSite(t *testing.T, d *Daemon, url string, tags map[string]str
 	if _, err := file.Write(database); err != nil {
 		t.Fatal(err)
 	}
-	catalog, err := resourceexchange.ReadGeoSite(file, int64(len(database)))
+	reader := &geoSiteTestReader{ReaderAt: file}
+	catalog, err := resourceexchange.ReadGeoSite(reader, int64(len(database)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	d.nativeSRSWork.Lock()
 	defer d.nativeSRSWork.Unlock()
 	d.cacheGeoSite(geoSiteDownload{geoSiteSnapshot: geoSiteSnapshot{url: url}, file: file, catalog: catalog, expires: time.Now().Add(time.Minute)})
+	return reader
 }

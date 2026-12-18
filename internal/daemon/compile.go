@@ -94,8 +94,9 @@ func (d *Daemon) stageRouteMetadataLocked(out compile.Output) {
 			meta.directLeaves[tag] = true
 		}
 	}
-	if len(out.Failover)+len(out.DirectSelectorHeads) > 0 {
-		meta.heads = make(map[string]string, len(out.Failover)+len(out.DirectSelectorHeads))
+	if len(out.Failover) > 0 || len(out.DirectSelectorHeads) > 0 {
+		// Size the hint from one collection so a summed length cannot overflow.
+		meta.heads = make(map[string]string, len(out.DirectSelectorHeads))
 		maps.Copy(meta.heads, out.DirectSelectorHeads)
 		for _, chain := range out.Failover {
 			meta.heads[chain.Tag] = chain.ID

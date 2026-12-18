@@ -15,76 +15,53 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+// clashOtherOptions holds the shared TLS, transport, and rejection fields
+// decoded once before protocol-specific conversion in clashConvertOther.
+type clashOtherOptions struct {
+	clashTLSFields    `yaml:",inline"`
+	TLS               *bool
+	UDP               *bool
+	ClientFingerprint string               `yaml:"client-fingerprint"`
+	Reality           map[string]yaml.Node `yaml:"reality-opts"`
+	Smux              struct{ Enabled bool }
+}
+
 // clashConvertOther maps the non-stream Mihomo proxy schemas to the pinned
 // engine's standalone outbounds. ShadowTLS is a wrapper in Mihomo, not a
 // standalone proxy type, and Mihomo has no standalone Naive adapter.
 func clashConvertOther(kind string, node *yaml.Node, out map[string]any) bool {
+	var enableTLS, udpTransport bool
 	switch kind {
-	case "hysteria", "hysteria2", "tuic", "anytls", "socks5", "http":
+	case "hysteria", "hysteria2", "tuic":
+		enableTLS, udpTransport = true, true
+	case "anytls":
+		enableTLS = true
+	case "socks5", "http":
 	default:
 		return false
 	}
-	var opts struct {
-		clashTLSFields    `yaml:",inline"`
-		TLS               *bool
-		UDP               *bool
-		ClientFingerprint string               `yaml:"client-fingerprint"`
-		Reality           map[string]yaml.Node `yaml:"reality-opts"`
-		Smux              struct{ Enabled bool }
-	}
-	if node.Decode(&opts) != nil || opts.Smux.Enabled || len(opts.Reality) != 0 || opts.ServerName != "" {
+	var opts clashOtherOptions
+	if node.Decode(&opts) != nil || opts.Smux.Enabled || len(opts.Reality) != 0 || opts.ServerName != "" ||
+		kind != "anytls" && opts.ClientFingerprint != "" {
 		return false
 	}
-	tlsRequired := kind != "socks5" && kind != "http"
-	enableTLS := tlsRequired
 	if opts.TLS != nil {
-		enableTLS = *opts.TLS
-		if tlsRequired && !enableTLS || kind == "socks5" && enableTLS {
-			return false // The native SOCKS outbound cannot negotiate TLS.
+		if kind == "http" {
+			enableTLS = *opts.TLS
+		} else if *opts.TLS != enableTLS {
+			return false // Required-TLS protocols cannot disable TLS; native SOCKS cannot negotiate it.
 		}
 	}
-	if kind != "anytls" && opts.ClientFingerprint != "" ||
-		kind == "http" && (len(opts.ALPN) != 0 || !clashStreamEmpty(&opts.ECHOpts)) {
-		return false
-	}
+	// Capture the original server name before TUIC may replace out["server"] with its ip field.
 	fallbackSNI := out["server"].(string)
-	disableSNI := false
-	if tlsRequired && kind != "anytls" {
+	if udpTransport {
 		// The upstream transport is UDP; the TCP dial options do not apply.
 		delete(out, "tcp_fast_open")
 		delete(out, "tcp_multi_path")
 	}
-	switch kind {
-	case "hysteria":
-		if !clashHysteria(node, out) || opts.ALPN != nil && len(opts.ALPN) == 0 {
-			return false
-		}
-	case "hysteria2":
-		if !clashHysteria2(node, out) {
-			return false
-		}
-	case "tuic":
-		var ok bool
-		disableSNI, ok = clashTUIC(node, out)
-		if !ok || opts.ALPN != nil && len(opts.ALPN) == 0 {
-			return false
-		}
-		if opts.ALPN == nil {
-			opts.ALPN = []string{"h3"}
-		}
-		// Mihomo also disables standard certificate verification when clearing SNI.
-		opts.SkipCertVerify = opts.SkipCertVerify || disableSNI
-	case "anytls":
-		if opts.UDP != nil && !*opts.UDP || out["tcp_fast_open"] == true || !clashAnyTLS(node, out) {
-			return false
-		}
-	case "socks5", "http":
-		if kind == "http" && opts.UDP != nil && *opts.UDP || !clashSimpleProxy(kind, node, out) {
-			return false
-		}
-		if kind == "socks5" && (opts.UDP == nil || !*opts.UDP) {
-			out["network"] = "tcp"
-		}
+	disableSNI, ok := opts.convert(kind, node, out)
+	if !ok {
+		return false
 	}
 	tls, ok := opts.clashTLSFields.outbound(enableTLS, fallbackSNI)
 	if !ok {
@@ -96,6 +73,8 @@ func clashConvertOther(kind string, node *yaml.Node, out map[string]any) bool {
 				return false
 			}
 			tls["disable_sni"] = true
+			// Mihomo also disables standard certificate verification when clearing SNI.
+			tls["insecure"] = true
 		}
 		fingerprint, ok := clashClientFingerprint(opts.ClientFingerprint)
 		if !ok {
@@ -107,6 +86,47 @@ func clashConvertOther(kind string, node *yaml.Node, out map[string]any) bool {
 		out["tls"] = tls
 	}
 	return true
+}
+
+// convert applies protocol-specific constraints and delegates to the matching
+// converter. It may update opts.ALPN for TUIC defaults and mutate out, so
+// callers must capture fallbackSNI before calling it.
+func (opts *clashOtherOptions) convert(kind string, node *yaml.Node, out map[string]any) (disableSNI, ok bool) {
+	switch kind {
+	case "hysteria":
+		return false, clashHysteria(node, out) && (opts.ALPN == nil || len(opts.ALPN) != 0)
+	case "hysteria2":
+		return false, clashHysteria2(node, out)
+	case "tuic":
+		disableSNI, ok = clashTUIC(node, out)
+		if opts.ALPN == nil {
+			opts.ALPN = []string{"h3"}
+		}
+		return disableSNI, ok && len(opts.ALPN) != 0
+	case "anytls":
+		if opts.UDP != nil && !*opts.UDP || out["tcp_fast_open"] == true {
+			return false, false
+		}
+		return false, clashAnyTLS(node, out)
+	case "http":
+		if len(opts.ALPN) != 0 || !clashStreamEmpty(&opts.ECHOpts) {
+			return false, false
+		}
+		if opts.UDP != nil && *opts.UDP {
+			return false, false
+		}
+		return false, clashSimpleProxy(kind, node, out)
+	case "socks5":
+		if !clashSimpleProxy(kind, node, out) {
+			return false, false
+		}
+		if opts.UDP == nil || !*opts.UDP {
+			out["network"] = "tcp"
+		}
+		return false, true
+	default:
+		return false, false
+	}
 }
 
 const (

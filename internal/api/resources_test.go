@@ -140,6 +140,16 @@ func TestResourceExchangeBodyLimit(t *testing.T) {
 	h := s.Handler()
 	path := resourcePreviewPath + "?format=txt"
 	const octets = "application/octet-stream"
+	t.Run("declared oversized body is not read", func(t *testing.T) {
+		body := &resourceUnreadBody{}
+		req := resourceRequest(path, octets, body, s.Token)
+		req.ContentLength = resourceexchange.MaxFileBytes + 1
+		resourceError(t, h, req, http.StatusRequestEntityTooLarge)
+		if body.read {
+			t.Fatal("declared oversized body was read")
+		}
+	})
+
 	exact := "#" + strings.Repeat(" ", resourceexchange.MaxFileBytes-1)
 	if got := resourceResponse[resourceexchange.Preview](t, h, resourceRequest(path, octets, strings.NewReader(exact), s.Token), http.StatusOK); !got.Valid {
 		t.Fatalf("preview at size limit failed: %+v", got)

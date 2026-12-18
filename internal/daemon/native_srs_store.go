@@ -206,6 +206,36 @@ func (d *Daemon) collectNativeSRSLocked(dir, replacing string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	keep, canCollect := d.nativeSRSCollectionPolicyLocked()
+	cutoff := time.Now().Add(-nativeSRSStageLifetime)
+	replacement := replacing + ".srs"
+	var used int64
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == replacement {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return 0, err
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if canCollect && expiredNativeSRSStaging(name, info.ModTime(), cutoff, keep) {
+			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+				return 0, err
+			}
+			continue
+		}
+		used += info.Size()
+	}
+	return used, nil
+}
+
+// nativeSRSCollectionPolicyLocked protects live and recoverable revisions and
+// allows expiry only when the saved history is readable or absent.
+func (d *Daemon) nativeSRSCollectionPolicyLocked() (map[string]bool, bool) {
 	keep := map[string]bool{}
 	retain := func(cfg *model.Config) {
 		if cfg != nil {
@@ -220,37 +250,22 @@ func (d *Daemon) collectNativeSRSLocked(dir, replacing string) (int64, error) {
 	for _, state := range d.nativeSRSState {
 		keep[state.PendingDigest] = true
 	}
-	canCollect := true
-	if d.opt.ConfigPath != "" {
-		current, currentErr := configstore.Load(d.opt.ConfigPath)
-		previous, previousErr := configstore.Previous(d.opt.ConfigPath)
-		retain(current)
-		retain(previous)
-		canCollect = (currentErr == nil || errors.Is(currentErr, os.ErrNotExist)) &&
-			(previousErr == nil || errors.Is(previousErr, os.ErrNotExist) || errors.Is(previousErr, configstore.ErrNoPrevious))
+	if d.opt.ConfigPath == "" {
+		return keep, true
 	}
-	cutoff := time.Now().Add(-nativeSRSStageLifetime)
-	var used int64
-	for _, entry := range entries {
-		digest, blob := strings.CutSuffix(entry.Name(), ".srs")
-		if blob && digest == replacing {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return 0, err
-		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		owned := blob && validNativeDigest(digest) && !keep[digest] || strings.HasPrefix(entry.Name(), ".stage-")
-		if canCollect && owned && info.ModTime().Before(cutoff) {
-			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
-				return 0, err
-			}
-			continue
-		}
-		used += info.Size()
+	current, currentErr := configstore.Load(d.opt.ConfigPath)
+	previous, previousErr := configstore.Previous(d.opt.ConfigPath)
+	retain(current)
+	retain(previous)
+	return keep, (currentErr == nil || errors.Is(currentErr, os.ErrNotExist)) &&
+		(previousErr == nil || errors.Is(previousErr, os.ErrNotExist) || errors.Is(previousErr, configstore.ErrNoPrevious))
+}
+
+// expiredNativeSRSStaging leaves unknown names alone even when they are old.
+func expiredNativeSRSStaging(name string, modified, cutoff time.Time, keep map[string]bool) bool {
+	if !modified.Before(cutoff) {
+		return false
 	}
-	return used, nil
+	digest, blob := strings.CutSuffix(name, ".srs")
+	return blob && validNativeDigest(digest) && !keep[digest] || strings.HasPrefix(name, ".stage-")
 }

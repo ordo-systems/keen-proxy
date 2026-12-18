@@ -116,6 +116,30 @@ func TestFinalizeAnswerTTLs(t *testing.T) {
 			ok:    true,
 			ttl:   28,
 		},
+		{
+			name:  "all zero CNAME chain stays live",
+			lines: []string{"www.example.com. 0 IN CNAME cdn.example.net.", "cdn.example.net. 0 IN A 203.0.113.1"},
+			now:   received.Add(5 * time.Second),
+			ok:    true,
+			ttl:   0,
+		},
+		{
+			name: "mixed zero and positive multi-hop chain uses smallest positive hop",
+			lines: []string{
+				"www.example.com. 10 IN CNAME a.example.net.",
+				"a.example.net. 0 IN CNAME b.example.net.",
+				"b.example.net. 4294967295 IN CNAME c.example.net.",
+				"c.example.net. 20 IN A 203.0.113.1",
+			},
+			now: received.Add(10 * time.Second),
+			ok:  false,
+		},
+		{
+			name:  "root CNAME target terminates at owner",
+			lines: []string{"www.example.com. 30 IN CNAME .", "www.example.com. 1 IN A 203.0.113.1"},
+			now:   received.Add(2 * time.Second),
+			ok:    false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := finalizeTestMessage(t, "www.example.com.", tc.lines...)
@@ -124,6 +148,49 @@ func TestFinalizeAnswerTTLs(t *testing.T) {
 			}
 			if tc.ok && firstATTL(m) != tc.ttl {
 				t.Fatalf("A TTL = %d, want %d", firstATTL(m), tc.ttl)
+			}
+		})
+	}
+}
+
+func TestFinalizeAnswerTTLsCycles(t *testing.T) {
+	received := time.Unix(1000, 0)
+	now := received.Add(5 * time.Second)
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		ok    bool
+		ttls  []uint32
+	}{
+		{
+			name: "cycle with A rejected and records aged",
+			lines: []string{
+				"www.example.com. 30 IN CNAME a.example.net.",
+				"a.example.net. 20 IN CNAME www.example.com.",
+				"other.example.net. 15 IN A 203.0.113.1",
+			},
+			ok:   false,
+			ttls: []uint32{25, 15, 10},
+		},
+		{
+			name: "cycle without A accepted and records aged",
+			lines: []string{
+				"www.example.com. 30 IN CNAME a.example.net.",
+				"a.example.net. 20 IN CNAME www.example.com.",
+			},
+			ok:   true,
+			ttls: []uint32{25, 15},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := finalizeTestMessage(t, "www.example.com.", tc.lines...)
+			if ok := finalizeAnswerTTLs(m, received, now); ok != tc.ok {
+				t.Fatalf("finalize = %v, want %v", ok, tc.ok)
+			}
+			for i, want := range tc.ttls {
+				if got := m.Answer[i].Header().Ttl; got != want {
+					t.Fatalf("answer[%d] TTL = %d, want %d", i, got, want)
+				}
 			}
 		})
 	}

@@ -158,30 +158,42 @@ func dnsClientIPNeedsToken(before, after model.DNS) bool {
 	return previousErr != nil || nextErr != nil || dnsTarget(before, previous) != dnsTarget(after, next)
 }
 
+// dnsDestinationsApproved checks which DNS routes and resolvers a token-exempt
+// caller may use without changing the applied egress permissions.
 func dnsDestinationsApproved(current, next *model.Config) bool {
 	var before model.DNS
 	if current != nil {
 		before = current.DNS
 	}
 	after := next.DNS
-	tunneled := after.Route == "connection"
-	if tunneled && (before.Route != "connection" || before.Connection != after.Connection ||
-		(before.Failure == "direct") != (after.Failure == "direct") || !dnsRouteMatches(current, next)) {
-		return false
+	if after.Route == "connection" {
+		if before.Route != "connection" || before.Connection != after.Connection ||
+			(before.Failure == "direct") != (after.Failure == "direct") || !dnsRouteMatches(current, next) {
+			return false
+		}
+	} else if before.Route == "connection" {
+		// Applied tunnel destinations do not grant any direct destinations.
+		before.Upstreams = nil
 	}
+	return dnsFallbacksApproved(before, after) && dnsUpstreamsApproved(before, after)
+}
+
+func dnsFallbacksApproved(before, after model.DNS) bool {
 	// The legacy fallback is a separate route; even a new public fallback
 	// needs approval. It is not used at all in explicit routing modes.
 	if after.Route == "" && after.Fallback != "" && !sameDNSFallback(before, after) {
 		return false
 	}
 	// The opt-in UDP fallback uses the literal endpoint, never a bootstrap pin.
-	if after.UDPFallback != "" {
-		old, oldErr := netip.ParseAddrPort(before.UDPFallback)
-		next, nextErr := netip.ParseAddrPort(after.UDPFallback)
-		if oldErr != nil || nextErr != nil || old != next {
-			return false
-		}
+	if after.UDPFallback == "" {
+		return true
 	}
+	old, oldErr := netip.ParseAddrPort(before.UDPFallback)
+	next, nextErr := netip.ParseAddrPort(after.UDPFallback)
+	return oldErr == nil && nextErr == nil && old == next
+}
+
+func dnsUpstreamsApproved(before, after model.DNS) bool {
 	var approved map[dnsDestination]struct{}
 	for _, raw := range after.Upstreams {
 		u, err := model.ParseUpstream(raw)
@@ -189,27 +201,28 @@ func dnsDestinationsApproved(current, next *model.Config) bool {
 			return false
 		}
 		target := dnsTarget(after, u)
-		if !tunneled {
-			if publicip.Allowed(target.dialIP) {
-				continue
-			}
-			if before.Route == "connection" {
-				return false
-			}
+		if after.Route != "connection" && publicip.Allowed(target.dialIP) {
+			continue
 		}
 		if approved == nil {
-			approved = make(map[dnsDestination]struct{}, len(before.Upstreams))
-			for _, raw := range before.Upstreams {
-				if u, err := model.ParseUpstream(raw); err == nil {
-					approved[dnsTarget(before, u)] = struct{}{}
-				}
-			}
+			approved = dnsUpstreamTargets(before)
 		}
 		if _, ok := approved[target]; !ok {
 			return false
 		}
 	}
 	return true
+}
+
+// dnsUpstreamTargets indexes parsed destinations, not raw strings or positions.
+func dnsUpstreamTargets(policy model.DNS) map[dnsDestination]struct{} {
+	targets := make(map[dnsDestination]struct{}, len(policy.Upstreams))
+	for _, raw := range policy.Upstreams {
+		if u, err := model.ParseUpstream(raw); err == nil {
+			targets[dnsTarget(policy, u)] = struct{}{}
+		}
+	}
+	return targets
 }
 
 func sameDNSFallback(before, after model.DNS) bool {
@@ -229,15 +242,13 @@ func dnsRouteMatches(current, next *model.Config) bool {
 	}
 	id := next.DNS.Connection
 	before, after := current.SubscriptionByID(id), next.SubscriptionByID(id)
+	if !sameDNSFeedRoute(before, after) {
+		return false
+	}
 	var profiles []string
-	if before == nil && after == nil {
+	if after == nil {
 		profiles = next.Chain(id)
 	} else {
-		if before == nil || after == nil || before.Disabled != after.Disabled || before.URL != after.URL ||
-			before.Mode != after.Mode || before.Selected != after.Selected || before.SelectionRequired != after.SelectionRequired ||
-			!slices.Equal(before.ManualBackups, after.ManualBackups) {
-			return false
-		}
 		profiles = next.SubscriptionMembers(id)
 		if !slices.Equal(current.SubscriptionMembers(id), profiles) {
 			return false
@@ -247,13 +258,30 @@ func dnsRouteMatches(current, next *model.Config) bool {
 		if id == model.TargetDirect {
 			continue
 		}
-		a, b := findDNSProfile(current, id), findDNSProfile(next, id)
-		if !sameDNSProfile(a, b) || b.Detour != "" &&
-			!sameDNSProfile(findDNSProfile(current, b.Detour), findDNSProfile(next, b.Detour)) {
+		if !sameDNSRouteProfile(current, next, id) {
 			return false
 		}
 	}
 	return true
+}
+
+// sameDNSFeedRoute compares feed selection settings, excluding display and
+// refresh metadata. Neither route resolves to a feed when both are nil.
+func sameDNSFeedRoute(before, after *model.Subscription) bool {
+	if before == nil || after == nil {
+		return before == after
+	}
+	return before.Disabled == after.Disabled && before.URL == after.URL &&
+		before.Mode == after.Mode && before.Selected == after.Selected &&
+		before.SelectionRequired == after.SelectionRequired &&
+		slices.Equal(before.ManualBackups, after.ManualBackups)
+}
+
+// sameDNSRouteProfile checks the exact carrier, not its fallback chain.
+func sameDNSRouteProfile(current, next *model.Config, id string) bool {
+	a, b := findDNSProfile(current, id), findDNSProfile(next, id)
+	return sameDNSProfile(a, b) && (b.Detour == "" ||
+		sameDNSProfile(findDNSProfile(current, b.Detour), findDNSProfile(next, b.Detour)))
 }
 
 func findDNSProfile(cfg *model.Config, id string) *model.Connection {

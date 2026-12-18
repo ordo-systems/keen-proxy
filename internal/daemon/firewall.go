@@ -99,61 +99,73 @@ func (d *Daemon) installFirewallPlan(ctx context.Context) error {
 	if d.fakeIPWithoutIngress() {
 		d.fenceFakeIPRecoveryLocked()
 	}
-	if isNativeNFT(d.plan) && ctx.Err() != nil {
-		d.planPending = true
+	err := d.applyFirewallPlan(ctx)
+	d.planPending = err != nil
+	return err
+}
+
+// applyFirewallPlan owns the ordering of route, legacy guards, and rule writes.
+func (d *Daemon) applyFirewallPlan(ctx context.Context) error {
+	native := isNativeNFT(d.plan)
+	if native && ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err := d.ensureTProxyRouteLocked(); err != nil {
-		d.planPending = true
 		return fmt.Errorf("%w: %w", errPolicyRouteAcquisition, err)
 	}
-	// Legacy Apply and watchdog recompilations may leave an ephemeral port unset.
-	if !isNativeNFT(d.plan) && d.plan.DNSPort == 0 && d.dns != nil {
-		addr, err := netip.ParseAddrPort(d.dns.Addr())
-		if err != nil {
-			d.planPending = true
-			return fmt.Errorf("bound DNS address: %w", err)
-		}
-		d.plan.DNSPort = addr.Port()
-	}
-	if !isNativeNFT(d.plan) && d.plan.ScopeGuardOnly {
-		// Stop admitting scoped traffic before changing the ordinary entry rules.
-		d.scopeMayExist = true
-		if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.plan); err != nil {
-			d.planPending = true
+	if !native {
+		if err := d.prepareLegacyFirewallPlan(ctx); err != nil {
 			return err
 		}
-		d.installedScope = d.plan
 	}
 	// A failed restore can still leave some tables or entry jumps installed.
 	d.planOn = true
 	if err := d.opt.Firewall.Apply(ctx, d.plan); err != nil {
-		d.planPending = true
 		return err
 	}
-	if d.plan.ScopeGuardOnly || isNativeNFT(d.plan) {
-		d.planPending = false
+	if native || d.plan.ScopeGuardOnly {
 		return nil
 	}
-	if d.plan.OpenWrtScope != nil {
-		// Commit the scope only after the legacy app/DNS fallback guards exist.
-		if err := d.opt.Firewall.CheckOpenWrtScopePlatform(ctx); err != nil {
-			d.planPending = true
-			return err
+	return d.commitLegacyFirewallScope(ctx)
+}
+
+// prepareLegacyFirewallPlan resolves runtime dependencies before ordinary rules change.
+func (d *Daemon) prepareLegacyFirewallPlan(ctx context.Context) error {
+	// Legacy Apply and watchdog recompilations may leave an ephemeral port unset.
+	if d.plan.DNSPort == 0 && d.dns != nil {
+		addr, err := netip.ParseAddrPort(d.dns.Addr())
+		if err != nil {
+			return fmt.Errorf("bound DNS address: %w", err)
 		}
-		// Cancellation can win after the kernel commits, while nft still exits
-		// with an error. Rollback must account for that possible table.
-		d.scopeMayExist = true
-		if err := d.opt.Firewall.InstallOpenWrtScope(ctx, d.plan); err != nil {
-			d.planPending = true
-			return err
-		}
-		d.installedScope = d.plan
-	} else if err := d.removeOpenWrtScope(ctx); err != nil {
-		d.planPending = true
+		d.plan.DNSPort = addr.Port()
+	}
+	if !d.plan.ScopeGuardOnly {
+		return nil
+	}
+	// Stop admitting scoped traffic before changing the ordinary entry rules.
+	d.scopeMayExist = true
+	if err := d.opt.Firewall.GuardOpenWrtScope(ctx, d.plan); err != nil {
 		return err
 	}
-	d.planPending = false
+	d.installedScope = d.plan
+	return nil
+}
+
+// commitLegacyFirewallScope changes scope only after the ordinary fallback guards exist.
+func (d *Daemon) commitLegacyFirewallScope(ctx context.Context) error {
+	if d.plan.OpenWrtScope == nil {
+		return d.removeOpenWrtScope(ctx)
+	}
+	if err := d.opt.Firewall.CheckOpenWrtScopePlatform(ctx); err != nil {
+		return err
+	}
+	// Cancellation can win after the kernel commits, while nft still exits
+	// with an error. Rollback must account for that possible table.
+	d.scopeMayExist = true
+	if err := d.opt.Firewall.InstallOpenWrtScope(ctx, d.plan); err != nil {
+		return err
+	}
+	d.installedScope = d.plan
 	return nil
 }
 
@@ -216,7 +228,8 @@ func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
 	if ctx.Err() != nil || d.planDetachPending || d.rollbackPending != nil || (!d.planOn && !d.planPending) {
 		return
 	}
-	if isNativeNFT(d.plan) {
+	native := isNativeNFT(d.plan)
+	if native {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeoutCause(ctx, firewallNativeTimeout, errNFTReconcileTimeout)
 		defer cancel()
@@ -227,31 +240,58 @@ func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
 		d.ingressInstalled = false
 	}
 	event := &journal.FirewallEvent{Trigger: trigger, Before: journalFirewallCheck(before)}
-	switch {
-	case ctx.Err() != nil:
-		// Record a local timeout below; parent cancellation is shutdown.
-	case isNativeNFT(d.plan) && before != nil && before.Reason != "missing_table" && before.Reason != "nft_hook_drift":
-		// An unrecognized observation is not evidence that the kernel table
-		// is missing or damaged; leave it alone until it can be inspected.
-		event.Outcome = "inspect_failed"
-		if before.Reason == "nft_output_unsupported" {
-			event.Outcome = "inspect_unsupported"
-		}
-	case before == nil && !d.planPending && d.nativeRouteHealthyLocked():
-		if ctx.Err() == nil {
-			if isNativeNFT(d.plan) || trigger == "fw4_event" {
-				d.firewallRun.succeeded(false)
-			}
-			d.ingressInstalled = true
-			d.resumeDNSAfterFirewallLocked()
-			return
-		}
-	default:
-		if ctx.Err() == nil {
-			d.fenceFakeIPRecoveryLocked()
-			d.repairFirewall(ctx, event)
-		}
+	if d.reconcileFirewallObservation(ctx, native, event) {
+		return
 	}
+	d.finishFirewallRecovery(ctx, event, started)
+}
+
+// A native table may be changed only when drift is confirmed or a valid
+// observation permits a pending plan or policy route to be reconciled.
+func nativeFirewallInspectionOutcome(native bool, before *journal.FirewallCheck) string {
+	if !native || before == nil {
+		return ""
+	}
+	switch before.Reason {
+	case "missing_table", "nft_hook_drift":
+		return ""
+	case "nft_output_unsupported":
+		return "inspect_unsupported"
+	default:
+		return "inspect_failed"
+	}
+}
+
+// reconcileFirewallObservation returns true only for unchanged, healthy rules;
+// all other outcomes pass through recovery accounting and cancellation handling.
+func (d *Daemon) reconcileFirewallObservation(ctx context.Context, native bool, event *journal.FirewallEvent) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	event.Outcome = nativeFirewallInspectionOutcome(native, event.Before)
+	if event.Outcome != "" {
+		return false
+	}
+	healthy := event.Before == nil && !d.planPending && d.nativeRouteHealthyLocked()
+	if ctx.Err() != nil {
+		return false
+	}
+	if !healthy {
+		d.fenceFakeIPRecoveryLocked()
+		d.repairFirewall(ctx, event)
+		return false
+	}
+	if native || event.Trigger == "fw4_event" {
+		d.firewallRun.succeeded(false)
+	}
+	d.ingressInstalled = true
+	d.resumeDNSAfterFirewallLocked()
+	return true
+}
+
+// finishFirewallRecovery distinguishes a local timeout from shutdown and
+// records unknown observations without exposing tool output or duplicating audit entries.
+func (d *Daemon) finishFirewallRecovery(ctx context.Context, event *journal.FirewallEvent, started time.Time) {
 	if ctx.Err() != nil {
 		if !errors.Is(context.Cause(ctx), errNFTReconcileTimeout) {
 			return
@@ -259,7 +299,8 @@ func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
 		event.Outcome = "timeout"
 	}
 	repeatedUnknown := false
-	if event.Outcome == "inspect_failed" || event.Outcome == "inspect_unsupported" || event.Outcome == "timeout" {
+	switch event.Outcome {
+	case "inspect_failed", "inspect_unsupported", "timeout":
 		repeatedUnknown = d.firewallRun.lastError == event.Outcome
 		event.ApplyError = ""
 		for _, evidence := range []*journal.FirewallCheck{event.Before, event.After} {
@@ -339,16 +380,20 @@ func (d *Daemon) applyAndVerifyFirewall(ctx context.Context, event *journal.Fire
 		}
 		return
 	}
+	d.verifyFirewallRecovery(ctx, event)
+}
+
+// verifyFirewallRecovery checks the installed plan before activating FakeIP.
+func (d *Daemon) verifyFirewallRecovery(ctx context.Context, event *journal.FirewallEvent) {
 	event.After = journalFirewallCheck(d.opt.Firewall.Check(ctx, d.plan))
 	if event.After != nil {
-		if isNativeNFT(d.plan) && event.After.Reason == "nft_output_unsupported" {
-			d.planPending = true
-			event.Outcome = "inspect_unsupported"
-			return // Retry only once we can observe the ruleset again.
-		}
+		native := isNativeNFT(d.plan)
 		// Retry even if the jumps reappear before the next check.
-		d.planPending = d.plan.FakeIP || isNativeNFT(d.plan)
+		d.planPending = d.plan.FakeIP || native
 		event.Outcome = "verify_failed"
+		if native && event.After.Reason == "nft_output_unsupported" {
+			event.Outcome = "inspect_unsupported" // Wait until the ruleset is observable again.
+		}
 		return
 	}
 	if err := d.activateFakeIP(); err != nil {

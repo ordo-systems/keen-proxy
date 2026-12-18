@@ -150,14 +150,15 @@ func (m *Manager) read(s model.FilterSource) (snapshot, error) {
 
 // Match returns the first blocking source ID, honoring global and source-local exceptions.
 func (m *Manager) Match(name string) string {
+	name = strings.ToLower(name)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if matches(m.cfg.Exceptions, name) {
+	if matchesLowercase(m.cfg.Exceptions, name) {
 		return ""
 	}
 	for _, s := range m.cfg.Sources {
 		p := m.loaded[s.ID]
-		if s.Enabled && p.URL == s.URL && matches(p.Parsed.Domains, name) && !matches(p.Parsed.Allow, name) {
+		if s.Enabled && p.URL == s.URL && matchesLowercase(p.Parsed.Domains, name) && !matchesLowercase(p.Parsed.Allow, name) {
 			return s.ID
 		}
 	}

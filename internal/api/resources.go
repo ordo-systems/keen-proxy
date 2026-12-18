@@ -130,15 +130,27 @@ func exportResources(w http.ResponseWriter, format resourceexchange.Format, body
 
 // Read entries individually: the byte limit alone would still allow millions
 // of empty objects to expand into a large []resourceexchange.Entry.
-func readResourceList(body io.Reader) (list resourceexchange.List, err error) {
+func readResourceList(body io.Reader) (resourceexchange.List, error) {
 	dec := json.NewDecoder(body)
 	dec.UseNumber()
-	first, err := dec.Token()
+	list, err := readResourceListObject(dec)
 	if err != nil {
 		return list, err
 	}
-	if first != json.Delim('{') {
+	// Read through trailing whitespace to EOF so it also counts toward the limit.
+	switch _, err := dec.Token(); err {
+	case io.EOF:
+		return list, nil
+	case nil:
 		return list, errInvalidResourceList
+	default:
+		return list, err
+	}
+}
+
+func readResourceListObject(dec *json.Decoder) (list resourceexchange.List, err error) {
+	if err := startResourceObject(dec); err != nil {
+		return list, err
 	}
 
 	var haveName, haveEntries bool
@@ -148,9 +160,8 @@ func readResourceList(body io.Reader) (list resourceexchange.List, err error) {
 			return list, err
 		}
 		switch {
-		case key == "name" && !haveName:
-			haveName = true
-			list.Name, err = readResourceScalar[string](dec)
+		case key == "name":
+			err = readResourceScalar(dec, &list.Name, &haveName)
 		case key == "entries" && !haveEntries:
 			haveEntries = true
 			err = readResourceEntries(dec, &list.Entries)
@@ -161,20 +172,7 @@ func readResourceList(body io.Reader) (list resourceexchange.List, err error) {
 			return list, err
 		}
 	}
-	if !haveEntries {
-		return list, errInvalidResourceList
-	}
-	if _, err := dec.Token(); err != nil {
-		return list, err
-	}
-	// Read through trailing whitespace to EOF so it also counts toward the limit.
-	if _, err := dec.Token(); err != io.EOF {
-		if err == nil {
-			err = errInvalidResourceList
-		}
-		return list, err
-	}
-	return list, nil
+	return list, finishResourceObject(dec, haveEntries)
 }
 
 func readResourceEntries(dec *json.Decoder, entries *[]resourceexchange.Entry) error {
@@ -200,12 +198,8 @@ func readResourceEntries(dec *json.Decoder, entries *[]resourceexchange.Entry) e
 }
 
 func readResourceEntry(dec *json.Decoder) (entry resourceexchange.Entry, err error) {
-	first, err := dec.Token()
-	if err != nil {
+	if err := startResourceObject(dec); err != nil {
 		return entry, err
-	}
-	if first != json.Delim('{') {
-		return entry, errInvalidResourceList
 	}
 
 	// Decode tokens instead of a struct so fields are exact, unique and non-null.
@@ -215,16 +209,13 @@ func readResourceEntry(dec *json.Decoder) (entry resourceexchange.Entry, err err
 		if err != nil {
 			return entry, err
 		}
-		switch {
-		case key == "type" && !haveType:
-			haveType = true
-			entry.Type, err = readResourceScalar[string](dec)
-		case key == "value" && !haveValue:
-			haveValue = true
-			entry.Value, err = readResourceScalar[string](dec)
-		case key == "disabled" && !haveDisabled:
-			haveDisabled = true
-			entry.Disabled, err = readResourceScalar[bool](dec)
+		switch key {
+		case "type":
+			err = readResourceScalar(dec, &entry.Type, &haveType)
+		case "value":
+			err = readResourceScalar(dec, &entry.Value, &haveValue)
+		case "disabled":
+			err = readResourceScalar(dec, &entry.Disabled, &haveDisabled)
 		default:
 			return entry, errInvalidResourceList
 		}
@@ -232,21 +223,44 @@ func readResourceEntry(dec *json.Decoder) (entry resourceexchange.Entry, err err
 			return entry, err
 		}
 	}
-	if !haveType || !haveValue {
-		return entry, errInvalidResourceList
-	}
-	_, err = dec.Token()
-	return entry, err
+	return entry, finishResourceObject(dec, haveType && haveValue)
 }
 
-func readResourceScalar[T string | bool](dec *json.Decoder) (value T, err error) {
+// A duplicate field is invalid before its value is read, even if the first
+// occurrence held a zero value.
+func readResourceScalar[T string | bool](dec *json.Decoder, dst *T, seen *bool) error {
+	if *seen {
+		return errInvalidResourceList
+	}
+	*seen = true
 	token, err := dec.Token()
 	if err != nil {
-		return value, err
+		return err
 	}
 	value, ok := token.(T)
 	if !ok {
-		return value, errInvalidResourceList
+		return errInvalidResourceList
 	}
-	return value, nil
+	*dst = value
+	return nil
+}
+
+func startResourceObject(dec *json.Decoder) error {
+	token, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if token != json.Delim('{') {
+		return errInvalidResourceList
+	}
+	return nil
+}
+
+// Missing required fields take precedence over reading the closing token.
+func finishResourceObject(dec *json.Decoder, complete bool) error {
+	if !complete {
+		return errInvalidResourceList
+	}
+	_, err := dec.Token()
+	return err
 }

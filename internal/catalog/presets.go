@@ -133,7 +133,7 @@ func Update(g model.Group, p Preset) (model.Group, Diff) {
 			addExclusion(s)
 		}
 		for s := range next {
-			if current[s] || base[s] || off[s] {
+			if current[s] || off[s] {
 				continue
 			}
 			if strings.ContainsRune(s, '/') {
@@ -155,39 +155,30 @@ func Update(g model.Group, p Preset) (model.Group, Diff) {
 			}
 		}
 	}
-	for s := range current {
-		if !base[s] {
-			next[s] = true
-		}
-	}
 	out := []string{}
 	diff := Diff{Added: []string{}, Removed: []string{}}
+	baseline := []string{}
+	for s := range current {
+		if !base[s] {
+			out = append(out, s)
+			delete(next, s)
+		} else if !next[s] {
+			diff.Removed = append(diff.Removed, s)
+		}
+	}
 	for s := range next {
 		out = append(out, s)
+		baseline = append(baseline, s)
 		if !current[s] {
 			diff.Added = append(diff.Added, s)
 		}
 	}
-	for s := range current {
-		if !next[s] {
-			diff.Removed = append(diff.Removed, s)
-		}
+	for s := range excluded {
+		baseline = append(baseline, s)
 	}
 	sort.Strings(out)
 	sort.Strings(diff.Added)
 	sort.Strings(diff.Removed)
-	for s := range current {
-		if !base[s] {
-			delete(next, s)
-		}
-	}
-	for s := range excluded {
-		next[s] = true
-	}
-	baseline := []string{}
-	for s := range next {
-		baseline = append(baseline, s)
-	}
 	sort.Strings(baseline)
 	g.Entries = out
 	g.Preset = &model.Preset{ID: p.ID, Version: p.revision(), Base: baseline, AutoUpdate: auto}

@@ -57,16 +57,20 @@ func geoDownloadChanged(prev, next *model.Config) bool {
 			return true
 		}
 	}
-	if slices.Equal(prev.GeoIP.Databases, next.GeoIP.Databases) {
+	return geoDownloadSourcesChanged(prev.GeoIP.Databases, next.GeoIP.Databases)
+}
+
+// Enablement, order and names do not change the source of a download.
+// In particular, a manual update may finish after enabling that database.
+func geoDownloadSourcesChanged(prev, next []model.GeoIPDatabase) bool {
+	if slices.Equal(prev, next) {
 		return false
 	}
-	// Enablement, order and names do not change the source of a download.
-	// In particular, a manual update may finish after enabling that database.
-	if len(prev.GeoIP.Databases) != len(next.GeoIP.Databases) {
+	if len(prev) != len(next) {
 		return true
 	}
-	for _, a := range prev.GeoIP.Databases {
-		if !slices.ContainsFunc(next.GeoIP.Databases, func(b model.GeoIPDatabase) bool {
+	for _, a := range prev {
+		if !slices.ContainsFunc(next, func(b model.GeoIPDatabase) bool {
 			return a.ID == b.ID && a.URL == b.URL && a.File == b.File
 		}) {
 			return true
@@ -130,10 +134,7 @@ func (d *Daemon) openGeoClientLocked(a *geoUpdate, cfg *model.Config) (*http.Cli
 	if cn.Disabled {
 		return nil, fmt.Errorf("GeoIP download connection %q is disabled", cn.ID)
 	}
-	if d.startupBlocked != nil || d.rollbackPending != nil || d.dependenciesPending {
-		return nil, fmt.Errorf("GeoIP download connection %q is not running", cn.ID)
-	}
-	out, engCtx, ok := d.eng.Outbound(cn.ID)
+	out, engCtx, ok := d.geoDownloadOutboundLocked(cn.ID)
 	if !ok {
 		return nil, fmt.Errorf("GeoIP download connection %q is not running", cn.ID)
 	}
@@ -154,6 +155,14 @@ func (d *Daemon) openGeoClientLocked(a *geoUpdate, cfg *model.Config) (*http.Cli
 	stopEngine := context.AfterFunc(engCtx, func() { a.cancel(errGeoEngineClosed) })
 	a.close = func() { stopEngine(); closeClient() }
 	return client, nil
+}
+
+// geoDownloadOutboundLocked exposes only the selected outbound of a ready runtime.
+func (d *Daemon) geoDownloadOutboundLocked(tag string) (adapter.Outbound, context.Context, bool) {
+	if d.startupBlocked != nil || d.rollbackPending != nil || d.dependenciesPending {
+		return nil, nil, false
+	}
+	return d.eng.Outbound(tag)
 }
 
 // newGeoDirectClient retains normal proxy, TLS and redirect behavior, but never
@@ -346,7 +355,7 @@ func geoDialHost(ctx context.Context, resolver *dnsfront.Server, host string, di
 		if err := context.Cause(ctx); err != nil {
 			return nil, err
 		}
-		if r.Rcode != dns.RcodeSuccess || r.Truncated || len(r.Question) != 1 || r.Question[0] != q.Question[0] {
+		if !geoUsableDNSAnswer(q.Question[0], r) {
 			dnsErr = fmt.Errorf("GeoIP DNS lookup for %s did not return a usable %s answer (%s)", host, dns.TypeToString[kind], dns.RcodeToString[r.Rcode])
 			continue
 		}
@@ -367,43 +376,59 @@ func geoDialHost(ctx context.Context, resolver *dnsfront.Server, host string, di
 	return nil, fmt.Errorf("GeoIP DNS returned no addresses for %s", host)
 }
 
+// geoUsableDNSAnswer requires a complete success that echoes the exact question.
+func geoUsableDNSAnswer(q dns.Question, r *dns.Msg) bool {
+	return r.Rcode == dns.RcodeSuccess && !r.Truncated && len(r.Question) == 1 && r.Question[0] == q
+}
+
 // geoAnswerIPs accepts addresses from the question's own alias chain, not
 // unrelated glue. Bound the number of aliases and candidate sockets per name.
 func geoAnswerIPs(q dns.Question, answer []dns.RR) []netip.Addr {
-	name := q.Name
 	for range min(len(answer)+1, 16) {
-		var ips []netip.Addr
-		alias := ""
-		for _, rr := range answer {
-			h := rr.Header()
-			if h.Class != q.Qclass || !strings.EqualFold(name, h.Name) {
-				continue
-			}
-			if cn, ok := rr.(*dns.CNAME); ok {
-				alias = cn.Target
-				continue
-			}
-			if h.Rrtype != q.Qtype {
-				continue
-			}
-			var ip net.IP
-			switch rr := rr.(type) {
-			case *dns.A:
-				ip = rr.A
-			case *dns.AAAA:
-				ip = rr.AAAA
-			}
-			if a, ok := netip.AddrFromSlice(ip); ok && !slices.Contains(ips, a.Unmap()) {
-				ips = append(ips, a.Unmap())
-				if len(ips) == 16 {
-					break
-				}
-			}
-		}
+		ips, alias := geoAnswerAtName(q, answer)
 		if alias == "" {
 			return ips
 		}
-		name = alias
+		q.Name = alias
 	}
 	return nil
+}
+
+// geoAnswerAtName scans one owner in wire order, stopping once its candidate budget is full.
+func geoAnswerAtName(q dns.Question, answer []dns.RR) ([]netip.Addr, string) {
+	var ips []netip.Addr
+	alias := ""
+	for _, rr := range answer {
+		h := rr.Header()
+		if h.Class != q.Qclass || !strings.EqualFold(q.Name, h.Name) {
+			continue
+		}
+		if cn, ok := rr.(*dns.CNAME); ok {
+			alias = cn.Target
+			continue
+		}
+		if h.Rrtype != q.Qtype {
+			continue
+		}
+		if a := geoRecordIP(rr); a.IsValid() && !slices.Contains(ips, a) {
+			ips = append(ips, a)
+			if len(ips) == 16 {
+				break
+			}
+		}
+	}
+	return ips, alias
+}
+
+// geoRecordIP converts only address records and normalizes mapped IPv4 for deduplication.
+func geoRecordIP(rr dns.RR) netip.Addr {
+	var ip net.IP
+	switch rr := rr.(type) {
+	case *dns.A:
+		ip = rr.A
+	case *dns.AAAA:
+		ip = rr.AAAA
+	}
+	addr, _ := netip.AddrFromSlice(ip)
+	return addr.Unmap()
 }

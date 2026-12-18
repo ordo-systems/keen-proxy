@@ -87,6 +87,11 @@ func (d *Daemon) openGeoSite(ctx context.Context, url string) (*resourceexchange
 		return d.geoSite.catalog, nil
 	}
 	d.closeGeoSite()
+	return d.downloadGeoSite(ctx, url, lan)
+}
+
+// downloadGeoSite owns the temporary file until it publishes a readable catalog.
+func (d *Daemon) downloadGeoSite(ctx context.Context, url string, lan []string) (*resourceexchange.GeoSite, error) {
 	// GeoSite can exceed the available RAM-backed /tmp on small routers.
 	dir := filepath.Dir(d.nativeSRSDir)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -96,17 +101,16 @@ func (d *Daemon) openGeoSite(ctx context.Context, url string) (*resourceexchange
 	if err != nil {
 		return nil, NativeSRSDiagnostic("cannot allocate GeoSite download storage")
 	}
-	// Linux keeps the open inode readable and reclaims it if the daemon exits.
-	if err := os.Remove(file.Name()); err != nil {
-		file.Close()
-		return nil, NativeSRSDiagnostic("cannot unlink temporary GeoSite download")
-	}
 	ready := false
 	defer func() {
 		if !ready {
 			file.Close()
 		}
 	}()
+	// Linux keeps the open inode readable and reclaims it if the daemon exits.
+	if err := os.Remove(file.Name()); err != nil {
+		return nil, NativeSRSDiagnostic("cannot unlink temporary GeoSite download")
+	}
 	if err := subscription.DownloadGeoSite(ctx, url, resourceexchange.MaxGeoSiteBytes, lan, file); err != nil {
 		return nil, NativeSRSDiagnostic(err.Error())
 	}

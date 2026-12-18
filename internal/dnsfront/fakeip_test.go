@@ -63,6 +63,12 @@ func TestFakeIPPreservesIneligibleAnswers(t *testing.T) {
 		return &dns.A{Hdr: dns.RR_Header{Name: name, Class: dns.ClassINET, Rrtype: dns.TypeA, Ttl: 60}, A: ip.AsSlice()}
 	}
 	alias := &dns.CNAME{Hdr: dns.RR_Header{Name: "alias.test.", Class: dns.ClassINET, Rrtype: dns.TypeCNAME, Ttl: 10}, Target: "target.test."}
+	ad := func(reqAD, respAD bool) func(*dns.Msg, *dns.Msg) {
+		return func(q, r *dns.Msg) {
+			q.AuthenticatedData, r.AuthenticatedData = reqAD, respAD
+			r.Answer = []dns.RR{alias, a("target.test.", real)}
+		}
+	}
 	for _, tc := range []struct {
 		name    string
 		set     func(*dns.Msg, *dns.Msg)
@@ -72,6 +78,9 @@ func TestFakeIPPreservesIneligibleAnswers(t *testing.T) {
 		{"unrelated answer", func(_ *dns.Msg, r *dns.Msg) { r.Answer = []dns.RR{alias, a("unrelated.test.", real)} }, false},
 		{"mixed public and private", func(_ *dns.Msg, r *dns.Msg) { r.Answer = []dns.RR{a("alias.test.", real), a("alias.test.", escaped)} }, false},
 		{"DNSSEC", func(q, r *dns.Msg) { q.SetEdns0(1232, true); r.Answer = []dns.RR{a("alias.test.", real)} }, false},
+		{"AD request and response", ad(true, true), false},
+		{"AD request only", ad(true, false), true},
+		{"AD response only", ad(false, true), true},
 		{"authoritative denial", func(_ *dns.Msg, r *dns.Msg) { r.Rcode = dns.RcodeNameError }, false},
 		{"resolver failure", func(_ *dns.Msg, r *dns.Msg) { r.Rcode = dns.RcodeServerFailure }, false},
 		{"HTTPS hints", func(q, r *dns.Msg) {

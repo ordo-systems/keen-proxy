@@ -410,7 +410,7 @@ func (s *Server) putConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
-	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
+	ctx = withPanelActor(ctx, r)
 	tokenOK := s.tokenOK(r)
 	if !tokenOK {
 		ctx = daemon.RestrictPanelAccess(ctx)
@@ -515,16 +515,14 @@ func (s *Server) parseLink(w http.ResponseWriter, r *http.Request) {
 	}
 	link := strings.TrimSpace(req.Link)
 	if strings.HasPrefix(link, "tt://") {
-		outbound, err := trusttunnel.ParseOutbound(link)
+		outbound, tlvName, err := trusttunnel.ParseOutboundWithName(link)
 		if err != nil {
 			writeError(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}
 		name := links.Name(link)
 		if name == "" {
-			if ep, err := trusttunnel.ParseLink(link); err == nil {
-				name = ep.Name
-			}
+			name = tlvName
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"type": model.ConnLink, "name": name, "protocol": "trusttunnel",
@@ -635,7 +633,7 @@ func (s *Server) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
+	ctx = withPanelActor(ctx, r)
 	if err := s.D.RefreshSubscription(ctx, strings.TrimSpace(req.ID)); err != nil {
 		if errors.Is(err, daemon.ErrStaleRevision) {
 			writeError(w, http.StatusConflict, err.Error())
@@ -666,7 +664,7 @@ func (s *Server) subscriptionApply(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "config_revision and pending_revision are required; reload the panel and review the current update")
 		return
 	}
-	ctx := daemon.WithActor(r.Context(), daemon.Actor{Who: "user", From: clientIP(r)})
+	ctx := withPanelActor(r.Context(), r)
 	if err := s.D.ApplyPendingSubscription(ctx, strings.TrimSpace(req.ID), req.ConfigRevision, req.PendingRevision); err != nil {
 		if errors.Is(err, daemon.ErrStaleRevision) {
 			writeError(w, http.StatusConflict, err.Error())

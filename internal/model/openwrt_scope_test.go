@@ -21,6 +21,26 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		t.Fatalf("round trip lost scoped route: %+v", got.OpenWrtScope)
 	}
 	for _, tc := range []struct {
+		name, prefix, want string
+	}{
+		{"non-private prefix", "203.0.113.0/24", "wholly within a private IPv4 range"},
+		{"overlapping private prefix", "172.16.0.0/24", "overlaps the scoped DNS listener"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := cfg.Clone()
+			c.OpenWrtScope.DNSListen = "172.16.0.5:15354"
+			g := &c.Groups[0]
+			g.Entries = append(g.Entries, tc.prefix)
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("active prefix %q: wanted %q, got %v", tc.prefix, tc.want, err)
+			}
+			g.DisabledEntries = []string{tc.prefix}
+			if err := c.Validate(); err != nil {
+				t.Fatalf("disabled prefix %q: %v", tc.prefix, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
 		name string
 		edit func(*Config)
 		want string

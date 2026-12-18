@@ -64,7 +64,12 @@ func TestParseClashOther(t *testing.T) {
 		{
 			name: "tuic native relay by default", kind: "tuic",
 			yaml: `port: 443, uuid: "00000000-0000-0000-0000-000000000001", password: fixture`,
-			want: map[string]any{"udp_relay_mode": nil, "udp_over_stream": nil},
+			want: map[string]any{"udp_relay_mode": nil, "udp_over_stream": nil, "congestion_control": nil},
+		},
+		{
+			name: "tuic standard BBR profile is not emitted", kind: "tuic",
+			yaml: `port: 443, uuid: "00000000-0000-0000-0000-000000000001", password: fixture, bbr-profile: standard`,
+			want: map[string]any{"bbr_profile": nil},
 		},
 		{
 			name: "tuic UDP over stream version two", kind: "tuic",
@@ -122,6 +127,44 @@ func TestParseClashOther(t *testing.T) {
 			yaml: `port: 8080, headers: {X-Proxy-Group: default}`,
 			want: map[string]any{"server_port": 8080, "tls": nil, "headers": map[string]string{"X-Proxy-Group": "default"}},
 		},
+		{
+			name: "HTTP proxy-authorization header alone", kind: "http",
+			yaml: `port: 8080, headers: {proxy-authorization: "Fixture example"}`,
+			want: map[string]any{"headers": map[string]string{"Proxy-Authorization": "Fixture example"}},
+		},
+		{
+			name: "hysteria2 explicit TLS drops TCP dial options", kind: "hysteria2",
+			yaml: `ports: "12300-12305", password: fixture, tls: true, tfo: true, mptcp: true`,
+			want: map[string]any{
+				"tcp_fast_open": nil, "tcp_multi_path": nil,
+				"tls": map[string]any{"enabled": true, "server_name": "edge.example"},
+			},
+		},
+		{
+			name: "tuic disable-sni implies insecure and preserves explicit ALPN", kind: "tuic",
+			yaml: `port: 443, uuid: "00000000-0000-0000-0000-000000000001", password: fixture, disable-sni: true, alpn: [h3, custom]`,
+			want: map[string]any{
+				"tls": map[string]any{"enabled": true, "server_name": "edge.example", "insecure": true, "disable_sni": true, "alpn": []string{"h3", "custom"}},
+			},
+		},
+		{
+			name: "anytls keeps mptcp with explicit TLS", kind: "anytls",
+			yaml: `port: 443, password: fixture, tls: true, mptcp: true`,
+			want: map[string]any{
+				"tcp_multi_path": true,
+				"tls":            map[string]any{"enabled": true, "server_name": "edge.example"},
+			},
+		},
+		{
+			name: "socks5 explicit false TLS and UDP stays TCP only", kind: "socks5",
+			yaml: `port: 1080, tls: false, udp: false`,
+			want: map[string]any{"type": "socks", "version": "5", "tls": nil, "network": "tcp"},
+		},
+		{
+			name: "plain HTTP CONNECT explicit false TLS", kind: "http",
+			yaml: `port: 8080, tls: false`,
+			want: map[string]any{"server_port": 8080, "tls": nil},
+		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,6 +175,12 @@ func TestParseClashOther(t *testing.T) {
 			}
 			out := servers[0].Outbound
 			for key, want := range tc.want {
+				if want == nil {
+					if _, present := out[key]; present {
+						t.Errorf("%s is present, want omitted", key)
+					}
+					continue
+				}
 				if got := out[key]; !reflect.DeepEqual(got, want) {
 					t.Errorf("%s = %#v, want %#v", key, got, want)
 				}
@@ -164,12 +213,15 @@ func TestRejectNonportableClashOther(t *testing.T) {
 		"Hysteria2 malformed hopping ranges":     hy2 + `ports: "12000-65536"`,
 		"Hysteria2 rate cannot fit integer Mbps": hy2 + `up: "200 Kbps"`,
 		"Hysteria2 Realm mode":                   hy2 + `realm-opts: {enable: true}`,
+		"Hysteria2 unsupported BBR profile":      hy2 + "bbr-profile: unsupported",
 		"unknown Hysteria2 obfs":                 hy2 + `obfs: unsupported, obfs-password: fixture`,
 		"missing Hysteria2 obfs password":        hy2 + `obfs: salamander`,
 		"invalid Gecko packet sizes":             hy2 + `obfs: gecko, obfs-password: fixture, obfs-min-packet-size: 1000, obfs-max-packet-size: 700`,
 		"TUIC v4 token":                          `type: tuic, port: 443, token: fixture`,
 		"invalid TUIC UUID":                      `type: tuic, port: 443, uuid: invalid, password: fixture`,
 		"TUIC nonportable heartbeat":             tuic + "heartbeat-interval: 5000",
+		"TUIC unsupported congestion controller": tuic + "congestion-controller: unsupported",
+		"TUIC aggressive BBR profile":            tuic + "bbr-profile: aggressive",
 		"TUIC legacy UDP over stream":            tuic + "udp-over-stream: true",
 		"TUIC invalid relay":                     tuic + "udp-relay-mode: unknown",
 		"TUIC non-address IP override":           tuic + "ip: override.example",
@@ -178,10 +230,25 @@ func TestRejectNonportableClashOther(t *testing.T) {
 		"AnyTLS custom metadata":                 anytls + "client-metadata: custom",
 		"negative AnyTLS timeout":                anytls + "idle-session-timeout: -1",
 		"nonportable SOCKS TLS":                  socks + "tls: true",
+		"SOCKS password without username":        socks + "password: fixture",
 		"HTTP full certificate pin":              http + "tls: true, fingerprint: abcd",
 		"HTTP independent verification name":     http + "tls: true, name-cert-verify: cert.example",
 		"unsupported header list":                http + "headers: {X-Proxy-Group: [first, second]}",
+		"HTTP proxy-authorization credentials":   http + `username: user, password: fixture, headers: {proxy-authorization: "Fixture example"}`,
+		"HTTP duplicate headers ignoring case":   http + "headers: {X-Proxy-Group: first, x-proxy-group: second}",
+		"HTTP username alone":                    http + "username: user",
 		"SOCKS mux wrapper":                      socks + "smux: {enabled: true}",
+		"Hysteria2 mux wrapper":                  hy2 + "smux: {enabled: true}",
+		"Hysteria explicit false TLS":            hy + "tls: false",
+		"Hysteria empty ALPN list":               hy + "alpn: []",
+		"Hysteria2 client fingerprint":           hy2 + "client-fingerprint: chrome",
+		"TUIC empty ALPN list":                   tuic + "alpn: []",
+		"TUIC disable-sni with ECH":              tuic + "disable-sni: true, ech-opts: {enable: true, query-server-name: configs.example}",
+		"AnyTLS invalid client fingerprint":      anytls + "client-fingerprint: invalid",
+		"AnyTLS TCP fast open":                   anytls + "tfo: true",
+		"HTTP UDP enabled":                       http + "udp: true",
+		"HTTP TLS ALPN":                          http + "tls: true, alpn: [h2]",
+		"HTTP TLS ECH":                           http + "tls: true, ech-opts: {enable: true, query-server-name: configs.example}",
 		"nonexistent standalone ShadowTLS":       "type: shadow-tls, port: 443, password: fixture",
 		"nonexistent standalone Naive":           "type: naive, port: 443, username: u, password: fixture",
 	}

@@ -113,16 +113,8 @@ func (m *Manager) packageState() (managed, transactionPending bool, blocked erro
 	info, err := os.Lstat(path)
 	if !errors.Is(err, os.ErrNotExist) {
 		blocked = ErrUnavailable
-		if err == nil && info.Mode().IsRegular() && info.Size() <= 32 {
-			if f, err := os.Open(path); err == nil {
-				b, err := io.ReadAll(io.LimitReader(f, 33))
-				f.Close()
-				name := strings.TrimSpace(string(b))
-				managed = err == nil && len(b) <= 32 && (name == "keenproxy" || name == "keenproxy-lite")
-				if managed {
-					blocked = ErrPackageManaged
-				}
-			}
+		if err == nil && info.Mode().IsRegular() && info.Size() <= 32 && readKnownPackageOwner(path) {
+			managed, blocked = true, ErrPackageManaged
 		}
 	}
 	transactionPending = m.packageTransactionPending()
@@ -130,6 +122,19 @@ func (m *Manager) packageState() (managed, transactionPending bool, blocked erro
 		blocked = ErrBusy
 	}
 	return managed, transactionPending, blocked
+}
+
+// readKnownPackageOwner reads a regular marker with an observed size of at
+// most 32 bytes. The read limit also detects growth past that size.
+func readKnownPackageOwner(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	b, err := io.ReadAll(io.LimitReader(f, 33))
+	f.Close()
+	name := strings.TrimSpace(string(b))
+	return err == nil && len(b) <= 32 && (name == "keenproxy" || name == "keenproxy-lite")
 }
 
 // Either transaction marker can remain after an interrupted package operation.
@@ -155,7 +160,7 @@ func readInstall(r io.Reader) installState {
 		}
 	}
 	s := installState{Current: fields["current"], Variant: fields["variant"]}
-	if !stable.MatchString(s.Current) || (s.Variant != "full" && s.Variant != "lite") || scan.Err() != nil {
+	if !validInstallIdentity(s.Current, s.Variant) || scan.Err() != nil {
 		return installState{}
 	}
 	previousVariant, ok := fields["previous_variant"]
@@ -163,10 +168,15 @@ func readInstall(r io.Reader) installState {
 		previousVariant = s.Variant
 	}
 	previousTag := fields["previous"]
-	if stable.MatchString(previousTag) && previousTag != s.Current && (previousVariant == "full" || previousVariant == "lite") {
+	if validInstallIdentity(previousTag, previousVariant) && previousTag != s.Current {
 		s.Previous = releaseIdentity{tag: previousTag, variant: previousVariant}
 	}
 	return s
+}
+
+// Both installed and rollback identities must name a stable, supported release.
+func validInstallIdentity(tag, variant string) bool {
+	return stable.MatchString(tag) && (variant == "full" || variant == "lite")
 }
 
 func defaultSchedule() schedule {

@@ -22,7 +22,7 @@ func eventDaemon(t *testing.T, interval time.Duration) (*Daemon, *watchdogRunner
 		t.Fatal(err)
 	}
 	runner := &watchdogRunner{missing: true, applyDelay: 5 * time.Millisecond}
-	d := New(Options{ARPPath: arp, WatchInterval: interval, Firewall: &netfilter.Firewall{Run: runner, IPTables: "iptables", Restore: "iptables-restore"}})
+	d := New(Options{ARPPath: arp, RuleSetDir: t.TempDir(), WatchInterval: interval, Firewall: &netfilter.Firewall{Run: runner, IPTables: "iptables", Restore: "iptables-restore"}})
 	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
 		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()}}, nil
 	}
@@ -40,6 +40,36 @@ func TestFirewallEventRecoversBeforePolling(t *testing.T) {
 	t.Run("firewall4", func(t *testing.T) {
 		testFirewallEventRecovery(t, (*Daemon).NotifyFW4Change, "fw4_event")
 	})
+}
+
+func TestHealthyLegacyFirewallRecordsFW4Check(t *testing.T) {
+	ctx := t.Context()
+	d, runner := eventDaemon(t, time.Hour)
+	d.runCtx = ctx
+	d.cfg.Intercept.Mode = model.InterceptRedirect
+	d.plan.Mode = model.InterceptRedirect
+	runner.missing = false
+	if got := d.FirewallStatus(ctx); got.Backend != model.FirewallBackendIPTables || got.State != "active" || got.LastReconcile != nil {
+		t.Fatalf("expected healthy iptables rules before the first reconciliation: %+v", got)
+	}
+
+	notifyAndCheckFW4(t, d)
+	if got := d.FirewallStatus(ctx); got.State != "active" || got.LastReconcile == nil || runner.applyCalls != 0 {
+		t.Fatalf("healthy fw4 check should record a reconciliation without reinstalling: state=%s lastReconcile=%v restores=%d",
+			got.State, got.LastReconcile, runner.applyCalls)
+	}
+}
+
+// notifyAndCheckFW4 consumes the synchronous notification without a watchdog goroutine.
+func notifyAndCheckFW4(t *testing.T, d *Daemon) {
+	t.Helper()
+	d.NotifyFW4Change()
+	select {
+	case trigger := <-d.firewallWake:
+		d.checkFirewallEvent(t.Context(), trigger)
+	default:
+		t.Fatal("NotifyFW4Change did not queue a firewall check")
+	}
 }
 
 func testFirewallEventRecovery(t *testing.T, notify func(*Daemon), trigger string) {

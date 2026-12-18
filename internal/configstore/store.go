@@ -8,11 +8,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"golang.org/x/sys/unix"
-	"gopkg.in/yaml.v3"
 )
 
 // ErrDurabilityUncertain means the new root is visible but its directory sync
@@ -153,28 +151,6 @@ func (s *store) readRoot() (manifest, []byte, error) {
 		return m, nil, nil
 	}
 	return manifest{}, raw, nil
-}
-
-func parseLegacy(raw []byte) (*model.Config, error) {
-	cfg, err := model.Parse(raw)
-	if err != nil {
-		return nil, err
-	}
-	if cfg.SchemaVersion != 1 {
-		return nil, fmt.Errorf("unsupported legacy schema_version %d", cfg.SchemaVersion)
-	}
-	return cfg, nil
-}
-
-func decodeLegacySnapshot(raw []byte) (*model.Config, error) {
-	m, err := decodeRoot(raw)
-	if err != nil {
-		return nil, err
-	}
-	if m.Rules != "" {
-		return nil, errors.New("expected a self-contained legacy snapshot")
-	}
-	return parseLegacy(raw)
 }
 
 func (s *store) load(m *manifest) (*model.Config, error) {
@@ -401,33 +377,10 @@ func (s *store) saveLegacy(cfg *model.Config, legacy []byte) error {
 	return nil
 }
 
-func encodeCandidate(cfg *model.Config) (manifest, []byte, error) {
-	// Validate canonicalizes legacy connections in place. Clone that slice
-	// rather than round-tripping the entire live model, including its rules.
-	checked := *cfg
-	checked.Connections = slices.Clone(cfg.Connections)
-	if err := checked.Validate(); err != nil {
-		return manifest{}, nil, err
-	}
-	return splitConfig(&checked)
-}
-
-func sameRevision(a, b *manifest) (bool, error) {
-	if a.Rules != b.Rules {
-		return false, nil
-	}
-	x, err := yaml.Marshal(&a.Settings)
-	if err != nil {
-		return false, err
-	}
-	y, err := yaml.Marshal(&b.Settings)
-	return bytes.Equal(x, y), err
-}
-
 func (s *store) putSnapshot(m *manifest) (string, error) {
 	snapshot := *m
 	snapshot.Previous = ""
-	raw, err := yaml.Marshal(&snapshot)
+	raw, err := snapshot.encode()
 	if err != nil {
 		return "", err
 	}
@@ -436,7 +389,7 @@ func (s *store) putSnapshot(m *manifest) (string, error) {
 }
 
 func (s *store) commit(m *manifest) error {
-	raw, err := yaml.Marshal(m)
+	raw, err := m.encode()
 	if err != nil {
 		return err
 	}

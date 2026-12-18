@@ -189,6 +189,18 @@ func requiredTLSOptions(q url.Values, defaultSNI string, legacyNoTLS bool) (map[
 	return t, nil
 }
 
+// httpTransport builds the HTTP transport shared by TCP HTTP headers and HTTP/h2.
+func httpTransport(host, path string) map[string]any {
+	t := map[string]any{"type": "http"}
+	if host != "" {
+		t["host"] = splitList(host)
+	}
+	if path != "" {
+		t["path"] = path
+	}
+	return t
+}
+
 // transport maps ws, grpc, http/h2, and httpupgrade; tcp/raw needs no transport.
 func transport(q url.Values) (map[string]any, error) {
 	kind := strings.ToLower(q.Get("type"))
@@ -205,14 +217,7 @@ func transport(q url.Values) (map[string]any, error) {
 	switch kind {
 	case "", "tcp", "raw":
 		if q.Get("headerType") == "http" {
-			t := map[string]any{"type": "http"}
-			if host != "" {
-				t["host"] = splitList(host)
-			}
-			if path != "" {
-				t["path"] = path
-			}
-			return t, nil
+			return httpTransport(host, path), nil
 		}
 		return nil, nil
 	case "ws", "websocket":
@@ -239,14 +244,7 @@ func transport(q url.Values) (map[string]any, error) {
 		}
 		return t, nil
 	case "http", "h2":
-		t := map[string]any{"type": "http"}
-		if host != "" {
-			t["host"] = splitList(host)
-		}
-		if path != "" {
-			t["path"] = path
-		}
-		return t, nil
+		return httpTransport(host, path), nil
 	case "httpupgrade":
 		t := map[string]any{"type": "httpupgrade"}
 		if host != "" {

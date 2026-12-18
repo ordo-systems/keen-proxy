@@ -217,10 +217,23 @@ func TestSubscriptionMemberTargetsRejected(t *testing.T) {
 }
 
 func TestSubscriptionSelectorTagCollision(t *testing.T) {
-	c := subscriptionConfig()
-	c.Connections = append(c.Connections, Connection{ID: "subscription-feed", Type: ConnLink, Link: "trojan://pw@c.example:443#C"})
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "collides") {
-		t.Errorf("generated selector tag collision accepted: %v", err)
+	for _, tc := range []struct {
+		name, feedID, tag string
+	}{
+		{"named feed", "feed", "subscription-feed"},
+		{"empty id", "", "subscription-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := subscriptionConfig()
+			if tc.feedID == "" {
+				c.Subscriptions = []Subscription{{URL: "https://feed.example/sub", Mode: SubscriptionAuto}}
+				c.Connections = nil
+			}
+			c.Connections = append(c.Connections, Connection{ID: tc.tag, Type: ConnLink, Link: "trojan://pw@c.example:443#C"})
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), `selector tag "`+tc.tag+`" collides`) {
+				t.Errorf("generated selector tag collision accepted: %v", err)
+			}
+		})
 	}
 }
 
@@ -250,5 +263,24 @@ func TestFeedDisabled(t *testing.T) {
 	}
 	if got := c.ActiveChain("feed-aaa"); len(got) != 1 || got[0] != TargetBlock {
 		t.Errorf("member of a disabled feed must block: %v", got)
+	}
+}
+
+func TestSameSubscription(t *testing.T) {
+	if !SameSubscription(Subscription{}, Subscription{ManualBackups: []string{}}) {
+		t.Error("omitted and empty manual backups must compare equal")
+	}
+	a := Subscription{ManualBackups: []string{"a", "b"}}
+	b := Subscription{ManualBackups: []string{"a", "b"}}
+	if !SameSubscription(a, b) {
+		t.Error("equal ordered manual backups must compare equal")
+	}
+	b.SelectionRequired = true
+	if SameSubscription(a, b) {
+		t.Error("different selection_required must compare unequal")
+	}
+	reordered := Subscription{ManualBackups: []string{"b", "a"}}
+	if SameSubscription(a, reordered) {
+		t.Error("reordered manual backups must compare unequal")
 	}
 }

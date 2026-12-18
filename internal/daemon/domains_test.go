@@ -1159,6 +1159,72 @@ func TestLongSuccessCompletionWaitsForPeriodicPublication(t *testing.T) {
 	waitRuleSetIP(t, path, "203.0.113.2", 2*time.Second)
 }
 
+func TestLateManualDNSResult(t *testing.T) {
+	const name = "generation.test"
+	at := time.Unix(1000, 0)
+	d := New(Options{RuleSetDir: t.TempDir()})
+	d.domains = domaincache.New(func() time.Time { return at })
+	old := d.domainGeneration.Load()
+	d.resetDomainGeneration()
+	current := d.domainGeneration.Load()
+	defer current.cancel()
+
+	reply := dnsAnswer(name+".", 60, "203.0.113.9")
+	d.commitDomain(old, d.domains, name, reply, "", at)
+	if got := d.domains.Snapshot(nil); len(got) != 0 {
+		t.Fatalf("manual reply from the replaced generation was stored: %+v", got)
+	}
+	d.commitDomain(current, d.domains, name, reply, "", at)
+	if got := d.domains.Snapshot(nil); len(got) != 1 || got[0].Name != name ||
+		len(got[0].Addresses) != 1 || got[0].Addresses[0].IP != "203.0.113.9" {
+		t.Fatalf("manual reply from the current generation was not stored: %+v", got)
+	}
+}
+
+func TestAbortedDNSCanReserveAgain(t *testing.T) {
+	d := New(Options{RuleSetDir: t.TempDir()})
+	gen := d.domainGeneration.Load()
+	defer gen.cancel()
+
+	const name = "cancel.test"
+	res, ok := d.domains.Reserve(name, false)
+	if !ok {
+		t.Fatal("initial reservation refused")
+	}
+	d.commitScheduledDomain(gen, res, nil, "", time.Time{})
+	if got := d.domains.Snapshot(nil); len(got) != 0 {
+		t.Fatalf("canceled query stored a record: %+v", got)
+	}
+	if _, ok := d.domains.Reserve(name, false); !ok {
+		t.Fatal("canceled query blocked the next reservation")
+	}
+}
+
+func TestFailedScheduledProbeIsPaced(t *testing.T) {
+	const name, failure = "retry.test", "DNS: SERVFAIL"
+	at := time.Unix(1000, 0)
+	d := New(Options{RuleSetDir: t.TempDir()})
+	d.domains = domaincache.New(func() time.Time { return at })
+	gen := d.domainGeneration.Load()
+	defer gen.cancel()
+
+	res, ok := d.domains.Reserve(name, false)
+	if !ok {
+		t.Fatal("initial reservation refused")
+	}
+	d.commitScheduledDomain(gen, res, nil, failure, at)
+	records := d.domains.Snapshot([]string{name})
+	if len(records) != 1 || records[0].Error != failure || !records[0].AttemptedAt.Equal(at) {
+		t.Fatalf("scheduled DNS failure or attempt time was not stored: %+v", records)
+	}
+	if domainRefreshDue(records[0], at.Add(29*time.Second)) {
+		t.Fatal("failed probe became eligible before the 30-second retry floor")
+	}
+	if !domainRefreshDue(records[0], at.Add(30*time.Second)) {
+		t.Fatal("failed probe was not eligible at the 30-second retry floor")
+	}
+}
+
 // A result from a replaced configuration generation must release its promise
 // and leave the cache usable for the next generation.
 func TestStaleGenerationCommitReleasesReservation(t *testing.T) {

@@ -260,6 +260,7 @@ func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
+	checkGeoDownloadReadiness(t, ctx, d)
 	if !d.eng.Select(compile.FailoverTagPrefix+"download", model.TargetDirect) {
 		t.Fatal("could not select direct in the LAN fallback chain")
 	}
@@ -346,6 +347,51 @@ func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
 		if info.ID == "literal" && (info.Failures != 2 || !strings.Contains(info.Error, "is disabled")) {
 			t.Fatalf("route failure not recorded for backoff: %+v", info)
 		}
+	}
+}
+
+// Check readiness with the same applied outbound in each case, without making a request.
+func checkGeoDownloadReadiness(t *testing.T, ctx context.Context, d *Daemon) {
+	t.Helper()
+	for _, tt := range []struct {
+		name  string
+		block func(*Daemon)
+	}{
+		{name: "ready"},
+		{name: "startup blocked", block: func(d *Daemon) { d.startupBlocked = make(chan struct{}) }},
+		{name: "rollback pending", block: func(d *Daemon) { d.rollbackPending = d.cfg }},
+		{name: "dependencies pending", block: func(d *Daemon) { d.dependenciesPending = true }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d.mu.Lock()
+			defer d.mu.Unlock()
+			if d.startupBlocked != nil || d.rollbackPending != nil || d.dependenciesPending || d.geoUpdate != nil {
+				t.Fatal("fixture is not ready and idle")
+			}
+			attemptCtx, cancel := context.WithCancelCause(ctx)
+			a := &geoUpdate{ctx: attemptCtx, cancel: cancel}
+			d.geoUpdate = a
+			defer func() {
+				cancel(nil)
+				if a.close != nil {
+					a.close()
+				}
+				d.geoUpdate = nil
+				d.startupBlocked, d.rollbackPending, d.dependenciesPending = nil, nil, false
+			}()
+			if tt.block != nil {
+				tt.block(d)
+			}
+
+			client, err := d.openGeoClientLocked(a, d.cfg)
+			if tt.block == nil {
+				if err != nil || client == nil {
+					t.Fatalf("ready route did not open: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), `"download" is not running`) || client != nil {
+				t.Fatalf("unready route: client=%t error=%v; want not running", client != nil, err)
+			}
+		})
 	}
 }
 

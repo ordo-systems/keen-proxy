@@ -17,6 +17,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/subscription/members"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -78,7 +79,7 @@ func TestUnchangedFetchClearsSupersededPending(t *testing.T) {
 	d := New(Options{RuleSetDir: t.TempDir()})
 	cfg := stageConfig()
 	cfg.Subscriptions[0].URL = feed.URL
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	d.cfg = cfg
 	st := d.subStateLocked("feed")
 	st.pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), since: time.Now(), reason: "periodic", revision: "withdrawn"}
@@ -125,7 +126,7 @@ func TestStaleConfigRevisionRejected(t *testing.T) {
 }
 
 // An applied configuration whose YAML write failed stays live, is reported as
-// unsaved, and is persisted by a later retry without another engine restart.
+// unsaved, and is persisted by a later retry without reinstalling the firewall.
 func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	holdMemoryLimit(t)
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
@@ -133,11 +134,12 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	if err := os.Mkdir(cfgPath, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	d := newMemoryDaemon(t, cfgPath, &gateRunner{})
+	runner := &watchdogRunner{missing: true}
+	d := newMemoryDaemon(t, cfgPath, runner)
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkB))
 	cfg.Revision = d.nextRevisionLocked()
 	d.cfg = cfg
 	oldMember := cfg.SubscriptionMembers("feed")[0]
@@ -161,11 +163,17 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 		t.Error("status must report the pending save")
 	}
 
-	// Unblock the path; the retry persists without touching the engine again.
+	applies := runner.applyCalls
+	d.subscriptionTick(t.Context())
+	if !d.Status(t.Context()).SavePending {
+		t.Error("failed retry cleared the pending save")
+	}
+
+	// Unblock the path; the next tick should only persist the live configuration.
 	if err := os.Remove(cfgPath); err != nil {
 		t.Fatal(err)
 	}
-	d.retryPersistLocked()
+	d.subscriptionTick(t.Context())
 	persisted, err := configstore.Load(cfgPath)
 	if err != nil {
 		t.Fatalf("retry did not persist a valid config: %v", err)
@@ -175,6 +183,9 @@ func TestAppliedButUnsavedRetriesPersistence(t *testing.T) {
 	}
 	if d.Config().Revision != applied.Revision {
 		t.Fatal("writing an already live configuration changed its revision")
+	}
+	if runner.applyCalls != applies {
+		t.Errorf("persistence retries reapplied the firewall: restores=%d, want %d", runner.applyCalls, applies)
 	}
 	if st := d.Status(t.Context()); st.SavePending {
 		t.Error("status must clear the pending save after the retry")
@@ -187,7 +198,7 @@ func TestRetireRemovedConnections(t *testing.T) {
 	dir := t.TempDir()
 	d := New(Options{RuleSetDir: dir})
 	cfg := stageConfig()
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	d.cfg = cfg
 	memberID := cfg.SubscriptionMembers("feed")[0]
 	classFile := filepath.Join(dir, compile.FullClientRuleSetFilename(memberID))
@@ -297,7 +308,7 @@ func TestStartupIssuesDistinctRevisions(t *testing.T) {
 // intent must follow a unique endpoint match instead of re-enabling the server.
 func TestRotationCarriesDisabledIntent(t *testing.T) {
 	cfg := stageConfig()
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	var disabledID string
 	for i := range cfg.Connections {
 		if cfg.Connections[i].Subscription == "feed" && cfg.Connections[i].Link == linkA {
@@ -308,7 +319,7 @@ func TestRotationCarriesDisabledIntent(t *testing.T) {
 	}
 	// Rotate credentials on the same endpoint: the ID changes, disabled stays.
 	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
-	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, rotated, linkB))
+	next, changed := members.Refresh(cfg, "feed", parseServers(t, rotated, linkB))
 	if !changed {
 		t.Fatal("rotation must change the config")
 	}
@@ -333,7 +344,7 @@ func TestRotationCarriesDisabledIntent(t *testing.T) {
 // replacement keeps the route blocked rather than silently flowing.
 func TestManualRemapUniqueKeepsBlocked(t *testing.T) {
 	cfg := stageConfig()
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	cfg.Subscriptions[0].Mode = model.SubscriptionManual
 	var selected string
 	for _, cn := range cfg.Connections {
@@ -348,7 +359,7 @@ func TestManualRemapUniqueKeepsBlocked(t *testing.T) {
 		}
 	}
 	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
-	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, rotated, linkB))
+	next, _ := members.Refresh(cfg, "feed", parseServers(t, rotated, linkB))
 	s := next.Subscriptions[0]
 	if s.Mode != model.SubscriptionManual || s.Selected == "" || s.Selected == selected {
 		t.Fatalf("manual selection not remapped uniquely: %+v", s)
@@ -379,7 +390,7 @@ func TestPendingRevisionChangesWithSourceAndRestaging(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: old.URL, Mode: model.SubscriptionAuto}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkB))
 	if err := d.Apply(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -448,7 +459,7 @@ func TestForceConfirmationRejectsUnrelatedConfigChange(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://provider.example/sub", Mode: model.SubscriptionAuto}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkB))
 	if err := d.Apply(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -490,7 +501,7 @@ func TestURLChangeFetchesAfterRestartWithoutAutoUpdate(t *testing.T) {
 	t.Cleanup(feed.Close)
 	cfg := quietConfig(t)
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Feed", URL: "https://old.example/sub", Mode: model.SubscriptionManual}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA))
+	cfg, _ = members.Refresh(cfg, "feed", parseServers(t, linkA))
 	path := writeSavedConfig(t, cfg)
 	d := startSubscriptionTestDaemon(t, path)
 	next := d.Config()
@@ -531,7 +542,7 @@ func TestManualRotationRequiresUnambiguousUnchangedProfile(t *testing.T) {
 		{"different TLS identity", []string{linkA}, []string{otherTLS}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg, _ := stageRefreshedConfig(stageConfig(), "feed", parseServers(t, tt.old...))
+			cfg, _ := members.Refresh(stageConfig(), "feed", parseServers(t, tt.old...))
 			sub := cfg.SubscriptionByID("feed")
 			sub.Mode = model.SubscriptionManual
 			for i := range cfg.Connections {
@@ -541,7 +552,7 @@ func TestManualRotationRequiresUnambiguousUnchangedProfile(t *testing.T) {
 					break
 				}
 			}
-			next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, tt.next...))
+			next, changed := members.Refresh(cfg, "feed", parseServers(t, tt.next...))
 			if s := next.SubscriptionByID("feed"); !changed || s.Mode != model.SubscriptionManual || !s.SelectionRequired || s.Selected != "" {
 				t.Fatalf("non-unique or changed profile must not get the old pin: %+v", s)
 			}
@@ -571,15 +582,18 @@ func TestIdenticalFetchHonorsApplyBackoff(t *testing.T) {
 		t.Fatal("fixture should fail the activation preflight")
 	}
 	st := d.subs["feed"]
-	retry := st.nextApplyRetry
-	pending := st.pending
-	if pending == nil || !time.Now().Before(retry) {
+	retry, failures := st.nextApplyRetry, st.applyFailures
+	if st.pending == nil || st.pending.revision == "" || failures != 1 || !time.Now().Before(retry) {
 		t.Fatal("transient failure must keep the staged list and set backoff")
 	}
+	pendingRevision := st.pending.revision
 	if err := d.RefreshSubscription(t.Context(), "feed"); err != nil {
 		t.Fatalf("an identical re-fetch must not retry activation yet: %v", err)
 	}
-	if st.nextApplyRetry != retry || st.pending != pending || st.applyFailures != 1 {
+	if st.pending == nil || st.pending.revision != pendingRevision {
+		t.Fatal("identical re-fetch invalidated the pending confirmation")
+	}
+	if !st.nextApplyRetry.Equal(retry) || st.applyFailures != failures {
 		t.Fatal("re-fetching identical content consumed an extra apply attempt")
 	}
 }

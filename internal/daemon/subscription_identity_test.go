@@ -11,6 +11,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	submembers "github.com/ordo-systems/keen-proxy/internal/subscription/members"
 )
 
 // Legacy builds persisted member IDs as subID-<16 hex digits of the unkeyed
@@ -101,7 +102,7 @@ func TestSubscriptionIdentityLegacyMigrationPreservesSelectedAndDisabled(t *test
 		legacyFeedMember(legacyFeedIDTwo, linkB, true),
 	)
 
-	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	next, changed := submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	if !changed {
 		t.Fatal("legacy digest IDs must be replaced on refresh")
 	}
@@ -144,7 +145,7 @@ func TestSubscriptionIdentityLegacyMigrationSurvivesReloadAndRepeat(t *testing.T
 		legacyFeedMember(legacyFeedIDOne, linkA, false),
 		legacyFeedMember(legacyFeedIDTwo, linkB, true),
 	)
-	migrated, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	migrated, _ := submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 
 	raw, err := migrated.Marshal()
 	if err != nil {
@@ -165,7 +166,7 @@ func TestSubscriptionIdentityLegacyMigrationSurvivesReloadAndRepeat(t *testing.T
 	}
 
 	// Shuffled provider order after a restart must not churn IDs.
-	repeated, changed := stageRefreshedConfig(reloaded, "feed", parseServers(t, linkB, linkA))
+	repeated, changed := submembers.Refresh(reloaded, "feed", parseServers(t, linkB, linkA))
 	if changed {
 		t.Fatal("repeat of the same feed after reload reported a change")
 	}
@@ -190,7 +191,7 @@ func TestSubscriptionIdentitySameEndpointCredentialsKeepIDsAcrossShuffle(t *test
 		legacyFeedMember(legacyFeedIDTwo, sharedEdgeLinkTwo, true),
 	)
 
-	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, sharedEdgeLinkTwo, sharedEdgeLinkOne))
+	next, changed := submembers.Refresh(cfg, "feed", parseServers(t, sharedEdgeLinkTwo, sharedEdgeLinkOne))
 	if !changed {
 		t.Fatal("legacy lists on a shared endpoint must still migrate")
 	}
@@ -216,7 +217,7 @@ func TestSubscriptionIdentitySameEndpointCredentialsKeepIDsAcrossShuffle(t *test
 		{sharedEdgeLinkOne, sharedEdgeLinkTwo},
 		{sharedEdgeLinkTwo, sharedEdgeLinkOne},
 	} {
-		repeated, changed := stageRefreshedConfig(next, "feed", parseServers(t, order...))
+		repeated, changed := submembers.Refresh(next, "feed", parseServers(t, order...))
 		if changed {
 			t.Fatalf("repeat order %v reported a change", order)
 		}
@@ -235,7 +236,7 @@ func TestSubscriptionIdentitySameEndpointCredentialsKeepIDsAcrossShuffle(t *test
 	if err != nil {
 		t.Fatalf("shared endpoint configuration does not reload: %v", err)
 	}
-	afterReload, changed := stageRefreshedConfig(reloaded, "feed", parseServers(t, sharedEdgeLinkTwo, sharedEdgeLinkOne))
+	afterReload, changed := submembers.Refresh(reloaded, "feed", parseServers(t, sharedEdgeLinkTwo, sharedEdgeLinkOne))
 	if changed {
 		t.Fatal("shared endpoint IDs churned after reload")
 	}
@@ -251,12 +252,12 @@ func TestSubscriptionIdentitySameEndpointCredentialsKeepIDsAcrossShuffle(t *test
 // credentials (and must stay opaque).
 func TestSubscriptionIdentityCredentialRotationCarriesUnambiguousManualChoice(t *testing.T) {
 	cfg := legacyFeedConfig(t, legacyFeedIDOne, legacyFeedMember(legacyFeedIDOne, linkA, false))
-	migrated, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA))
+	migrated, _ := submembers.Refresh(cfg, "feed", parseServers(t, linkA))
 	before := membersByLink(t, migrated)[linkA]
 	requireOpaqueFeedMemberID(t, before.ID, legacyFeedIDOne)
 
 	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A-Rotated"
-	next, changed := stageRefreshedConfig(migrated, "feed", parseServers(t, rotated))
+	next, changed := submembers.Refresh(migrated, "feed", parseServers(t, rotated))
 	if !changed {
 		t.Fatal("credential rotation must replace the persisted ID")
 	}
@@ -284,7 +285,7 @@ func TestSubscriptionIdentityCredentialRotationCarriesUnambiguousManualChoice(t 
 	if err != nil {
 		t.Fatalf("rotated configuration does not reload: %v", err)
 	}
-	stable, changed := stageRefreshedConfig(reloaded, "feed", parseServers(t, rotated))
+	stable, changed := submembers.Refresh(reloaded, "feed", parseServers(t, rotated))
 	if changed || stable.SubscriptionByID("feed").Selected != after.ID {
 		t.Fatalf("rotated selection churned after reload: changed=%v sub=%+v", changed, stable.SubscriptionByID("feed"))
 	}
@@ -299,7 +300,7 @@ func TestSubscriptionIdentityAmbiguousRotationDropsManualChoice(t *testing.T) {
 		legacyFeedMember(legacyFeedIDTwo, sharedEdgeLinkTwo, true),
 	)
 
-	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, sharedEdgeRotated, sharedEdgeLinkTwo))
+	next, changed := submembers.Refresh(cfg, "feed", parseServers(t, sharedEdgeRotated, sharedEdgeLinkTwo))
 	if !changed {
 		t.Fatal("ambiguous rotation must persist the new credential profile")
 	}
@@ -327,7 +328,7 @@ func TestSubscriptionIdentityAmbiguousRotationDropsManualChoice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ambiguous rotation configuration does not reload: %v", err)
 	}
-	stable, changed := stageRefreshedConfig(reloaded, "feed", parseServers(t, sharedEdgeLinkTwo, sharedEdgeRotated))
+	stable, changed := submembers.Refresh(reloaded, "feed", parseServers(t, sharedEdgeLinkTwo, sharedEdgeRotated))
 	if changed {
 		t.Fatal("ambiguous rotation churned IDs after reload")
 	}
@@ -419,7 +420,7 @@ func TestSubscriptionRefreshLegacyModelMigratesOverLoopback(t *testing.T) {
 		!reloadedMembers[linkB].Disabled || reloadedMembers[linkA].Disabled {
 		t.Fatalf("reload after refresh lost intent: sub=%+v members=%+v", reloaded.SubscriptionByID("feed"), reloadedMembers)
 	}
-	repeated, changed := stageRefreshedConfig(reloaded, "feed", parseServers(t, linkB, linkA))
+	repeated, changed := submembers.Refresh(reloaded, "feed", parseServers(t, linkB, linkA))
 	if changed {
 		t.Fatal("reloaded daemon would restart the engine on the next identical feed")
 	}

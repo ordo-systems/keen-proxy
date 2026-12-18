@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"cmp"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -54,13 +55,7 @@ func (o *clashTLSFields) outbound(enabled bool, fallbackSNI string) (map[string]
 	if !enabled {
 		return nil, o.SNI == "" && o.ServerName == "" && len(o.ALPN) == 0 && !o.SkipCertVerify && o.Certificate == "" && o.PrivateKey == "" && ech == nil
 	}
-	sni := o.ServerName
-	if sni == "" {
-		sni = o.SNI
-	}
-	if sni == "" {
-		sni = fallbackSNI
-	}
+	sni := cmp.Or(o.ServerName, o.SNI, fallbackSNI)
 	out := map[string]any{"enabled": true, "server_name": sni}
 	if len(o.ALPN) != 0 {
 		for _, protocol := range o.ALPN {
@@ -526,10 +521,7 @@ func clashStreamWebSocket(node *yaml.Node, trojan bool, sni, serverName string) 
 	}
 	host := headers["Host"]
 	if host == "" && trojan {
-		host = sni
-		if host == "" {
-			host = serverName
-		}
+		host = cmp.Or(sni, serverName)
 		if host != "" {
 			headers["Host"] = host
 		}
@@ -547,13 +539,13 @@ func clashStreamWebSocket(node *yaml.Node, trojan bool, sni, serverName string) 
 		}
 		delete(headers, "Host")
 	} else if o.EarlyData != 0 {
-		if o.DataHeader != "" && !httpguts.ValidHeaderFieldName(o.DataHeader) {
-			return nil, "", false
-		}
-		out["max_early_data"] = o.EarlyData
 		if o.DataHeader != "" {
+			if !httpguts.ValidHeaderFieldName(o.DataHeader) {
+				return nil, "", false
+			}
 			out["early_data_header_name"] = o.DataHeader
 		}
+		out["max_early_data"] = o.EarlyData
 	}
 	if len(headers) != 0 {
 		out["headers"] = headers

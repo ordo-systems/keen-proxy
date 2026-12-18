@@ -23,6 +23,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
+	submembers "github.com/ordo-systems/keen-proxy/internal/subscription/members"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -123,7 +124,7 @@ const linkB = "trojan://pw@b.example:443#B"
 
 func TestStageRefreshedConfigMaterializes(t *testing.T) {
 	cfg := stageConfig()
-	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	next, changed := submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	if !changed {
 		t.Fatal("first materialization must report a change")
 	}
@@ -143,7 +144,7 @@ func TestStageRefreshedConfigMaterializes(t *testing.T) {
 		t.Fatalf("refreshed config invalid: %v", err)
 	}
 	// Same feed again: no change.
-	_, changedAgain := stageRefreshedConfig(next, "feed", parseServers(t, linkA, linkB))
+	_, changedAgain := submembers.Refresh(next, "feed", parseServers(t, linkA, linkB))
 	if changedAgain {
 		t.Error("identical feed reported as changed")
 	}
@@ -151,8 +152,8 @@ func TestStageRefreshedConfigMaterializes(t *testing.T) {
 
 func TestStageRefreshedConfigStableOrder(t *testing.T) {
 	cfg := stageConfig()
-	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
-	reordered, changed := stageRefreshedConfig(next, "feed", parseServers(t, linkB, linkA))
+	next, _ := submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
+	reordered, changed := submembers.Refresh(next, "feed", parseServers(t, linkB, linkA))
 	if changed {
 		t.Error("provider reshuffle must not change the config")
 	}
@@ -182,7 +183,7 @@ func TestStageRefreshedConfigPlacesMembers(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := stageConfig()
 			cfg.Connections = tt.conns
-			next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+			next, _ := submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 			got := make([]string, 0, len(next.Connections))
 			for _, cn := range next.Connections {
 				if cn.Subscription == "feed" {
@@ -200,14 +201,14 @@ func TestStageRefreshedConfigPlacesMembers(t *testing.T) {
 
 func TestStageRefreshedConfigPreservesDisabled(t *testing.T) {
 	cfg := stageConfig()
-	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	next, _ := submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	for i := range next.Connections {
 		if next.Connections[i].Subscription == "feed" {
 			next.Connections[i].Disabled = true
 			break
 		}
 	}
-	again, _ := stageRefreshedConfig(next, "feed", parseServers(t, linkA, linkB))
+	again, _ := submembers.Refresh(next, "feed", parseServers(t, linkA, linkB))
 	found := false
 	for _, cn := range again.Connections {
 		if cn.Subscription == "feed" && cn.Disabled {
@@ -221,7 +222,7 @@ func TestStageRefreshedConfigPreservesDisabled(t *testing.T) {
 
 func TestStageRefreshedConfigRemapsManualSelection(t *testing.T) {
 	cfg := stageConfig()
-	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	next, _ := submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	next.Subscriptions[0].Mode = model.SubscriptionManual
 	var selected string
 	for _, cn := range next.Connections {
@@ -232,7 +233,7 @@ func TestStageRefreshedConfigRemapsManualSelection(t *testing.T) {
 	next.Subscriptions[0].Selected = selected
 	// Rotate credentials on the same endpoint: the ID changes, selection follows.
 	rotated := "vless://99999999-8888-7777-6666-555555555555@a.example:443?security=tls#A2"
-	refreshed, changed := stageRefreshedConfig(next, "feed", parseServers(t, rotated, linkB))
+	refreshed, changed := submembers.Refresh(next, "feed", parseServers(t, rotated, linkB))
 	if !changed {
 		t.Fatal("credential rotation must change the config")
 	}
@@ -246,7 +247,7 @@ func TestStageRefreshedConfigRemapsManualSelection(t *testing.T) {
 		}
 	}
 	// Losing the pin must not authorize automatic routing, even after restart.
-	dropped, _ := stageRefreshedConfig(refreshed, "feed", parseServers(t, linkB))
+	dropped, _ := submembers.Refresh(refreshed, "feed", parseServers(t, linkB))
 	raw, err := dropped.Marshal()
 	if err != nil {
 		t.Fatal(err)
@@ -257,7 +258,7 @@ func TestStageRefreshedConfigRemapsManualSelection(t *testing.T) {
 	}
 	// Even if the formerly selected server returns, only the operator can
 	// release a lost selection.
-	returned, _ := stageRefreshedConfig(reloaded, "feed", parseServers(t, rotated, linkB))
+	returned, _ := submembers.Refresh(reloaded, "feed", parseServers(t, rotated, linkB))
 	for _, cfg := range []*model.Config{dropped, reloaded, returned} {
 		s := cfg.Subscriptions[0]
 		if s.Mode != model.SubscriptionManual || s.Selected != "" || !s.SelectionRequired {
@@ -266,45 +267,11 @@ func TestStageRefreshedConfigRemapsManualSelection(t *testing.T) {
 	}
 }
 
-func TestStageRefreshedConfigManualInitialSelection(t *testing.T) {
-	cfg := stageConfig()
-	cfg.Subscriptions[0].Mode = model.SubscriptionManual
-	servers := parseServers(t, linkA, linkB)
-	reversed := parseServers(t, linkB, linkA)
-	next, changed := stageRefreshedConfig(cfg, "feed", servers)
-	if !changed {
-		t.Fatal("first materialization must report a change")
-	}
-	if err := next.Validate(); err != nil {
-		t.Fatalf("materialized manual config invalid: %v", err)
-	}
-	assertSelected := func(cfg *model.Config, want string) {
-		t.Helper()
-		if selected := cfg.SubscriptionByID("feed").Selected; selected != membersByLink(t, cfg)[want].ID || selected == "" {
-			t.Fatalf("manual selection is %q, want first provider endpoint %q", selected, want)
-		}
-	}
-	assertSelected(next, linkA)
-	again, changed := stageRefreshedConfig(next, "feed", reversed)
-	if changed {
-		t.Fatal("reordering the feed changed the existing manual selection or order")
-	}
-	assertSelected(again, linkA)
-
-	// Reuse fixed IDs for both orderings so one assertion always catches an
-	// implementation that selects by opaque ID rather than provider order.
-	next.SubscriptionByID("feed").Selected = ""
-	for _, order := range [][]subscription.Server{servers, reversed} {
-		materialized, _ := stageRefreshedConfig(next, "feed", order)
-		assertSelected(materialized, order[0].Link)
-	}
-}
-
 func TestStageRefreshedConfigNameOnly(t *testing.T) {
 	cfg := stageConfig()
-	next, _ := stageRefreshedConfig(cfg, "feed", parseServers(t, linkA))
+	next, _ := submembers.Refresh(cfg, "feed", parseServers(t, linkA))
 	renamed := "vless://11111111-2222-3333-4444-555555555555@a.example:443?security=tls#NewName"
-	refreshed, changed := stageRefreshedConfig(next, "feed", parseServers(t, renamed))
+	refreshed, changed := submembers.Refresh(next, "feed", parseServers(t, renamed))
 	if !changed {
 		t.Fatal("rename must persist")
 	}
@@ -353,7 +320,7 @@ func TestManualBackupsRefresh(t *testing.T) {
 	const rotated = "trojan://new@b.example:443#B"
 	cfg := stageConfig()
 	cfg.Subscriptions[0].Mode = model.SubscriptionManual
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkC, linkB))
+	cfg, _ = submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkC, linkB))
 	members := membersByLink(t, cfg)
 	primary, first, second := members[linkA].ID, members[linkB].ID, members[linkC].ID
 	cfg.Subscriptions[0].ManualBackups = []string{first, second}
@@ -368,30 +335,30 @@ func TestManualBackupsRefresh(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	shuffled, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, linkC, linkB, linkA))
+	shuffled, changed := submembers.Refresh(cfg, "feed", parseServers(t, linkC, linkB, linkA))
 	if changed {
 		t.Error("provider reshuffle changed config")
 	}
 	check(shuffled, first, second)
 	// A JSON client can explicitly send an empty array instead of omitting it.
 	shuffled.Subscriptions[0].ManualBackups = []string{}
-	if _, changed := stageRefreshedConfig(shuffled, "feed", parseServers(t, linkA, linkB, linkC)); changed {
+	if _, changed := submembers.Refresh(shuffled, "feed", parseServers(t, linkA, linkB, linkC)); changed {
 		t.Fatal("empty backup list triggered a redundant refresh Apply")
 	}
 
-	next, changed := stageRefreshedConfig(cfg, "feed", parseServers(t, linkC, linkA, rotated))
+	next, changed := submembers.Refresh(cfg, "feed", parseServers(t, linkC, linkA, rotated))
 	replacement := membersByLink(t, next)[rotated].ID
 	if !changed || replacement == "" || replacement == first {
 		t.Fatalf("rotated profile did not get a new ID: %q, previous %q", replacement, first)
 	}
 	check(next, replacement, second)
 
-	ambiguous, _ := stageRefreshedConfig(next, "feed", parseServers(t, linkC, linkA,
+	ambiguous, _ := submembers.Refresh(next, "feed", parseServers(t, linkC, linkA,
 		"trojan://two@b.example:443#B2", "trojan://three@b.example:443#B3"))
 	check(ambiguous, second)
 
 	for _, remaining := range []string{linkA, rotated} {
-		dropped, _ := stageRefreshedConfig(next, "feed", parseServers(t, remaining))
+		dropped, _ := submembers.Refresh(next, "feed", parseServers(t, remaining))
 		sub := dropped.Subscriptions[0]
 		if len(sub.ManualBackups) != 0 || sub.SelectionRequired != (remaining != linkA) {
 			t.Fatalf("unexpected selection after member removal: %+v", sub)
@@ -435,15 +402,16 @@ func applySubscriptionOutbounds(t *testing.T, d *Daemon) bool {
 }
 
 func TestManualBackupApply(t *testing.T) {
-	for _, scenario := range []string{"new probe target", "rollback"} {
+	for _, scenario := range []string{"new probe target", "rollback", "rollback with disabled primary"} {
 		t.Run(scenario, func(t *testing.T) {
-			rollback := scenario == "rollback"
+			disablePrimary := scenario == "rollback with disabled primary"
+			rollback := scenario == "rollback" || disablePrimary
 			runner := &failedRestoreSequence{}
 			d := newMemoryDaemon(t, filepath.Join(t.TempDir(), "config.yaml"), runner)
 			t.Cleanup(d.shutdown)
 			cfg := quietConfig(t)
 			cfg.Subscriptions = stageConfig().Subscriptions
-			cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB, "trojan://pw@c.example:443#C"))
+			cfg, _ = submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB, "trojan://pw@c.example:443#C"))
 			m := cfg.SubscriptionMembers("feed")
 			s := &cfg.Subscriptions[0]
 			s.Mode, s.Selected = model.SubscriptionManual, m[0]
@@ -471,16 +439,39 @@ func TestManualBackupApply(t *testing.T) {
 				check(m[1])
 				d.health[m[0]].record(true, time.Millisecond, "", now)
 				draft.Subscriptions[0].Selected = m[2]
+				if disablePrimary {
+					for i := range draft.Connections {
+						if draft.Connections[i].ID == m[0] {
+							draft.Connections[i].Disabled = true
+						}
+					}
+				}
 				fail := errors.New("fixture restore failure")
 				runner.errs = []error{fail}
+				core := d.eng.Generation()
 				if err := d.Apply(t.Context(), draft); !errors.Is(err, fail) {
 					t.Fatalf("want firewall failure, got %v", err)
 				}
+				restoredCore := d.eng.Generation()
+				if changed := restoredCore != core; changed != disablePrimary {
+					t.Fatalf("core generation changed across rollback: %t, want %t", changed, disablePrimary)
+				}
 				check(m[1])
+				if got := d.Status(t.Context()).Health[m[0]]; !got.OK || got.Unknown || !got.Checked.Equal(now) {
+					t.Fatalf("rollback did not restore the former primary's successful probe at %v: %+v", now, got)
+				}
 				if err := d.Apply(t.Context(), draft); err != nil {
 					t.Fatal(err)
 				}
+				if changed := d.eng.Generation() != restoredCore; changed != disablePrimary {
+					t.Fatalf("core generation changed on retry: %t, want %t", changed, disablePrimary)
+				}
 				check(m[2])
+				if disablePrimary {
+					if _, ok := d.health[m[0]]; ok {
+						t.Fatal("successful retry retained cached health for the disabled former primary")
+					}
+				}
 				return
 			}
 			check(m[0])
@@ -498,7 +489,7 @@ func TestManualBackupOrder(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.yaml")
 	cfg := quietConfig(t)
 	cfg.Subscriptions = stageConfig().Subscriptions
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB,
+	cfg, _ = submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB,
 		"trojan://pw@c.example:443#C", "trojan://pw@d.example:443#D"))
 	m := cfg.SubscriptionMembers("feed")
 	s := &cfg.Subscriptions[0]
@@ -583,7 +574,7 @@ func TestManualSelectionSwitchesBackToFirstMember(t *testing.T) {
 	d := New(Options{RuleSetDir: t.TempDir()})
 	cfg := stageConfig()
 	cfg.Subscriptions[0].Mode = model.SubscriptionManual
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg, _ = submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	members := cfg.SubscriptionMembers("feed")
 	if len(members) != 2 {
 		t.Fatalf("members: %v", members)
@@ -634,7 +625,7 @@ func TestRefreshRejectedByValidationKeepsConfig(t *testing.T) {
 	}
 	// The feed then materializes an engine-valid outbound that strict DNS
 	// forbids; applying it must fail before any runtime or disk change.
-	next, changed := stageRefreshedConfig(cfg, "feed", []subscription.Server{{
+	next, changed := submembers.Refresh(cfg, "feed", []subscription.Server{{
 		Name: "st", Outbound: map[string]any{"type": "shadowtls", "server": "st.example", "server_port": 443, "version": 3, "password": "pw"},
 	}})
 	if !changed {
@@ -745,81 +736,6 @@ func TestSubscriptionRefreshLegacyJSONOptionsOverLoopback(t *testing.T) {
 	}
 }
 
-func TestStageRefreshedConfigLegacyJSONHysteriaOptions(t *testing.T) {
-	const profile = `{"type":"hysteria2","server":"edge.example","server_port":443,"server_ports":["443:444"],"hop_interval":"5s","password":"one"`
-	for key, value := range map[string]string{"hop_interval_max": "10s", "bbr_profile": "standard"} {
-		t.Run(key, func(t *testing.T) {
-			old, err := subscription.Parse([]byte(`[` + profile + `}]`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg := legacyFeedConfig(t, legacyFeedIDOne, model.Connection{
-				ID: legacyFeedIDOne, Name: "Edge", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[0].Outbound,
-			})
-			servers, err := subscription.Parse(fmt.Appendf(nil, `[%s,%q:%q}]`, profile, key, value))
-			if err != nil {
-				t.Fatal(err)
-			}
-			next, _ := stageRefreshedConfig(cfg, "feed", servers)
-			sub := next.SubscriptionByID("feed")
-			if sub.SelectionRequired || sub.Selected != next.Connections[0].ID {
-				t.Fatalf("newly retained option lost the legacy selection: %+v", sub)
-			}
-			if got := next.Connections[0].Outbound[key]; got != value {
-				t.Fatalf("newly retained option %q = %v, want %q", key, got, value)
-			}
-		})
-	}
-}
-
-func TestStageRefreshedConfigLegacyJSONRejectsAmbiguousIntent(t *testing.T) {
-	const profile = `{"type":"socks","server":"edge.example","server_port":1080,"password":"one"`
-	const tcp = profile + `,"network":"tcp"}`
-	const udp = profile + `,"network":"udp"}`
-	for _, tc := range []struct {
-		name        string
-		oldID       string
-		oldSiblings string
-		newProfiles string
-	}{
-		{"two newly distinct variants", legacyFeedIDOne, "", tcp + `,` + udp},
-		{"variant alongside old shape", legacyFeedIDOne, "", tcp + `,` + profile + `}`},
-		{"already materialized sibling", legacyFeedIDOne, `,` + tcp, udp},
-		{"ordinary opaque profile update", feedMemberPrefix + "base", "", tcp},
-		{"ambiguous upgrade and credential rotation", legacyFeedIDOne, "", tcp + `,` + udp + `,` + strings.Replace(profile, `"one"`, `"two"`, 1) + `}`},
-		{"unverified credential change", legacyFeedIDOne, "", strings.Replace(tcp, `"one"`, `"two"`, 1)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			old, err := subscription.Parse([]byte(`[` + profile + `}` + tc.oldSiblings + `]`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			members := []model.Connection{{
-				ID: tc.oldID, Name: "Selected", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[0].Outbound, Disabled: true,
-			}}
-			if len(old) == 2 {
-				members = append(members, model.Connection{
-					ID: feedMemberPrefix + "tcp", Name: "TCP", Subscription: "feed", Type: model.ConnSingBox, Outbound: old[1].Outbound,
-				})
-			}
-			cfg := legacyFeedConfig(t, tc.oldID, members...)
-			servers, err := subscription.Parse([]byte(`[` + tc.newProfiles + `]`))
-			if err != nil {
-				t.Fatal(err)
-			}
-			next, _ := stageRefreshedConfig(cfg, "feed", servers)
-			if sub := next.SubscriptionByID("feed"); sub.Selected != "" || !sub.SelectionRequired {
-				t.Fatalf("refresh transferred an ambiguous manual selection: %+v", sub)
-			}
-			for _, cn := range next.Connections {
-				if cn.Disabled {
-					t.Fatalf("refresh transferred ambiguous disabled state to %q", cn.Name)
-				}
-			}
-		})
-	}
-}
-
 func TestRefreshClashYAMLPreservesLastGoodAndMemberID(t *testing.T) {
 	holdMemoryLimit(t)
 	initial := `proxies:
@@ -923,7 +839,7 @@ func TestOversizedRefreshKeepsWorkingConfigAndRetries(t *testing.T) {
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: feed.URL, Mode: model.SubscriptionAuto, AutoUpdate: true, RefreshInterval: 600}}
 	// JSON's HTML escapes fill the budget without a large YAML fixture.
 	cfg.Groups = []model.Group{{Name: strings.Repeat("<", (MaxConfigJSONBytes-(8<<10))/6), Target: model.TargetDirect, Disabled: true}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkB))
+	cfg, _ = submembers.Refresh(cfg, "feed", parseServers(t, linkB))
 	if err := d.Apply(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -1163,7 +1079,7 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	tcp.Close()
 	udp.Close()
 	cfg.Subscriptions = []model.Subscription{{ID: "feed", URL: "https://feed.example/sub", Mode: model.SubscriptionAuto}}
-	cfg, _ = stageRefreshedConfig(cfg, "feed", parseServers(t, linkA, linkB))
+	cfg, _ = submembers.Refresh(cfg, "feed", parseServers(t, linkA, linkB))
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}

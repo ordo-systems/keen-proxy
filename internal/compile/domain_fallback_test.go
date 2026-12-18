@@ -47,18 +47,64 @@ func TestDNSFallbackOnlyWithoutDomain(t *testing.T) {
 }
 
 func TestDuplicateGroupsDoNotDuplicateDNSDeclarations(t *testing.T) {
-	g := model.Group{Name: "same", Target: "direct", Entries: []string{"example.com"}}
-	cfg := &model.Config{Groups: []model.Group{g, g}}
-	sets, _, _, _ := groupRuleSets(cfg, t.TempDir(), "")
-	seen := map[string]bool{}
-	for _, set := range sets {
-		tag := set["tag"].(string)
-		if seen[tag] {
-			t.Fatal("duplicate tag", tag)
-		}
-		seen[tag] = true
+	cfg, err := model.Parse([]byte(`
+groups:
+  - {name: Same, target: direct, entries: [example.com]}
+  - {name: Same, target: direct, entries: [example.com]}
+networks:
+  - {name: Home, cidr: 192.0.2.0/24, mode: split}
+`))
+	if err != nil {
+		t.Fatal(err)
 	}
-
+	out, err := Compile(Input{Config: cfg, RuleSetDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	type routeRule struct {
+		RuleSet []string    `json:"rule_set"`
+		Rules   []routeRule `json:"rules"`
+	}
+	var compiled struct {
+		Route struct {
+			RuleSet []struct{ Tag string } `json:"rule_set"`
+			Rules   []routeRule            `json:"rules"`
+		} `json:"route"`
+	}
+	if err := json.Unmarshal(out.SingBox, &compiled); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	dnsDeclarations := 0
+	for _, set := range compiled.Route.RuleSet {
+		if seen[set.Tag] {
+			t.Errorf("duplicate rule-set declaration %q", set.Tag)
+		}
+		seen[set.Tag] = true
+		if strings.HasPrefix(set.Tag, dnsTagPrefix) {
+			dnsDeclarations++
+		}
+	}
+	if dnsDeclarations != 1 {
+		t.Errorf("DNS rule-set declarations = %d, want 1", dnsDeclarations)
+	}
+	dnsReferenced := false
+	var checkReferences func([]routeRule)
+	checkReferences = func(rules []routeRule) {
+		for _, r := range rules {
+			for _, tag := range r.RuleSet {
+				if !seen[tag] {
+					t.Errorf("unresolved route rule-set reference %q", tag)
+				}
+				dnsReferenced = dnsReferenced || strings.HasPrefix(tag, dnsTagPrefix)
+			}
+			checkReferences(r.Rules)
+		}
+	}
+	checkReferences(compiled.Route.Rules)
+	if !dnsReferenced {
+		t.Error("routes do not reference the DNS rule set")
+	}
 }
 
 func TestFallbackGroupsReordered(t *testing.T) {

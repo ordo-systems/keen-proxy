@@ -145,15 +145,17 @@ func normalizeHost(raw string) string {
 	if raw == "" || len(raw) > maxHostLen+1 {
 		return InvalidHost
 	}
-	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
-		addr, err := netip.ParseAddr(raw[1 : len(raw)-1])
-		if err == nil && addr.Is6() && addr.Zone() == "" {
+	// An IP literal starts with an ASCII digit (IPv4) or contains ':' (IPv6,
+	// mapped, or bracketed). Bracketed IPv4 has neither and stays out; a
+	// numeric-leading DNS name enters the parse, fails, and falls through.
+	if (raw[0] >= '0' && raw[0] <= '9') || strings.Contains(raw, ":") {
+		literal := raw
+		if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+			literal = raw[1 : len(raw)-1]
+		}
+		if addr, err := netip.ParseAddr(literal); err == nil && addr.Zone() == "" {
 			return addr.Unmap().String()
 		}
-		return InvalidHost
-	}
-	if addr, err := netip.ParseAddr(raw); err == nil && addr.Zone() == "" {
-		return addr.Unmap().String()
 	}
 	s := strings.TrimSuffix(raw, ".")
 	if !isValidDNSName(s) {
@@ -455,17 +457,42 @@ func (t *Tracker) Hosts(tag, query string, limit int) (list []Host, total int) {
 // It also returns the match count before limiting.
 // The caller protects the host map from concurrent structural changes.
 func topHosts(hosts map[string]*hostStat, limit int, query string, less func(a, b Host) bool) ([]Host, int) {
-	out := make([]Host, 0, len(hosts))
+	// Snapshot asks for 5 rows and the panel preview asks for 10, so only small
+	// positive limits keep a bounded sorted slice instead of sorting every match.
+	bounded := limit > 0 && limit <= 10
+	capHint := len(hosts)
+	if bounded {
+		capHint = min(limit, capHint)
+	}
+	out := make([]Host, 0, capHint)
+	matched := 0
 	for name, h := range hosts {
 		if query != "" && !strings.Contains(name, query) {
 			continue
 		}
-		out = append(out, Host{Host: name, Down: h.down.Load(), Up: h.up.Load(), Requests: h.requests.Load(), LastSeen: h.lastSeen.Load()})
+		host := Host{Host: name, Down: h.down.Load(), Up: h.up.Load(), Requests: h.requests.Load(), LastSeen: h.lastSeen.Load()}
+		matched++
+		if !bounded {
+			out = append(out, host)
+			continue
+		}
+		if len(out) < limit {
+			out = append(out, Host{})
+		} else if !less(host, out[limit-1]) {
+			continue
+		}
+		i := len(out) - 1
+		for i > 0 && less(host, out[i-1]) {
+			out[i] = out[i-1]
+			i--
+		}
+		out[i] = host
 	}
-	sort.Slice(out, func(i, j int) bool { return less(out[i], out[j]) })
-	matched := len(out)
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
+	if !bounded {
+		sort.Slice(out, func(i, j int) bool { return less(out[i], out[j]) })
+		if limit > 0 && len(out) > limit {
+			out = out[:limit]
+		}
 	}
 	return out, matched
 }

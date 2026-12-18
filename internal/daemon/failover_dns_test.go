@@ -650,14 +650,17 @@ func TestProbeHostRejectsAnswerFromReplacedResolver(t *testing.T) {
 }
 
 func TestFailoverDiscardsProbeCycleAfterDependencyReplacement(t *testing.T) {
-	for _, dependency := range []string{"engine", "resolver"} {
+	for _, dependency := range []string{"engine", "resolver", "config"} {
 		t.Run(dependency, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			entered := make(chan struct{})
+			entered := make(chan struct{}, 2)
 			replaced := make(chan struct{})
 			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
-				close(entered)
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
 				select {
 				case <-replaced:
 				case <-ctx.Done():
@@ -666,8 +669,9 @@ func TestFailoverDiscardsProbeCycleAfterDependencyReplacement(t *testing.T) {
 				panic(http.ErrAbortHandler)
 			}))
 			t.Cleanup(srv.Close)
-			d := newMultiDirectProbeDaemon(t, "vpn")
+			d := newMultiDirectProbeDaemon(t, "vpn", "keep")
 			d.cfg = d.live.Load()
+			d.cfg.Revision = "fixture:old"
 			d.cfg.Failover = model.Failover{
 				URL: strings.Replace(srv.URL, "127.0.0.1", "probe.example", 1), Interval: 60, DownAfter: 30, UpAfter: 60,
 			}
@@ -680,7 +684,8 @@ func TestFailoverDiscardsProbeCycleAfterDependencyReplacement(t *testing.T) {
 			h.record(false, 0, "previous failure", previous)
 			d.health = map[string]*health{"vpn": h}
 			d.allDown = map[string]bool{}
-			raw := `{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"vpn"},{"type":"direct","tag":"direct"},{"type":"selector","tag":"fc-vpn","outbounds":["vpn","direct"],"default":"vpn"}]}`
+			oldCfg := d.cfg
+			raw := `{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"vpn"},{"type":"direct","tag":"keep"},{"type":"direct","tag":"direct"},{"type":"selector","tag":"fc-vpn","outbounds":["vpn","direct"],"default":"vpn"}]}`
 			if _, err := d.eng.Apply([]byte(raw)); err != nil {
 				t.Fatal(err)
 			}
@@ -715,22 +720,47 @@ func TestFailoverDiscardsProbeCycleAfterDependencyReplacement(t *testing.T) {
 			}
 
 			d.mu.Lock()
-			if dependency == "engine" {
+			switch dependency {
+			case "engine":
 				// This publishes a distinct engine generation with the same chain.
 				restarted, err := d.eng.Apply([]byte(raw + "\n"))
 				if err != nil || !restarted {
 					d.mu.Unlock()
 					t.Fatalf("replace engine: restarted=%v, err=%v", restarted, err)
 				}
-			} else {
+			case "resolver":
 				d.dns = dnsfront.New(dnsfront.Config{})
 				t.Cleanup(func() { _ = d.dns.Close() })
+			case "config":
+				generation, resolver, targetGeneration := d.eng.Generation(), d.dns, d.probeTargetGeneration
+				next := d.cfg.Clone()
+				next.Revision = "fixture:new"
+				next.Connections[0].Disabled = true
+				d.cfg = next
+				d.live.Store(next)
+				if d.eng.Generation() != generation || d.dns != resolver || d.probeTargetGeneration != targetGeneration {
+					d.mu.Unlock()
+					t.Fatal("config swap changed engine, resolver, or target generation")
+				}
 			}
 			d.mu.Unlock()
 			close(replaced)
 			<-done
-			if active := d.active["vpn"]; active != "vpn" {
-				t.Errorf("obsolete HTTP cycle switched selector to %q", active)
+			if dependency == "config" {
+				if oldCfg == d.cfg || oldCfg.Revision != "fixture:old" || oldCfg.Connections[0].Disabled ||
+					d.cfg.Revision != "fixture:new" || !d.cfg.Connections[0].Disabled {
+					t.Errorf("config swap aliased or mutated old snapshot: old=%+v new=%+v", oldCfg, d.cfg)
+				}
+				if keep := d.health["keep"]; keep == nil || (keep.checked.IsZero() && keep.probeChecked.IsZero()) {
+					t.Errorf("config swap cycle did not commit eligible keep health: %+v", keep)
+				}
+			} else {
+				if active := d.active["vpn"]; active != "vpn" {
+					t.Errorf("obsolete HTTP cycle switched selector to %q", active)
+				}
+				if d.health["keep"] != nil {
+					t.Errorf("rejected dependency cycle published keep health: %+v", d.health["keep"])
+				}
 			}
 			if !h.checked.Equal(previous) || h.unknown {
 				t.Errorf("obsolete HTTP cycle changed last confirmed health: %+v", h)
@@ -1037,7 +1067,7 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 				if now.IsZero() {
 					now = time.Now()
 				}
-				d.commitProbeResultsLocked(results, now)
+				d.commitProbeResultsLocked(results, "", now)
 				d.mu.Unlock()
 				return results
 			}

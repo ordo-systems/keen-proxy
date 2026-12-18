@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -392,6 +393,7 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			}
 			before := d.FirewallStatus(ctx)
 			core, dns := d.eng.Generation(), d.Status(ctx).DNS
+			listener := d.dns
 			failure := errors.New("synthetic native " + stage + " failure")
 			switch stage {
 			case "foreign_scope":
@@ -411,8 +413,10 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			}
 			next := d.Config()
 			next.Firewall.Backend = model.FirewallBackendNFTables
-			runner.dnsPort = freeTCPPort(t)
-			next.DNS.Listen = "0.0.0.0:" + strconv.Itoa(int(runner.dnsPort))
+			// Pin the legacy listener's original port-zero address to a fixed
+			// port; the legacy listener holds the port until Apply closes it.
+			runner.dnsPort = netip.MustParseAddrPort(dns).Port()
+			next.DNS.Listen = dns
 			err = d.Apply(ctx, next)
 			if stage == "foreign_scope" {
 				if err == nil || !strings.Contains(err.Error(), "keenproxy_scope") ||
@@ -427,6 +431,10 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			} else if !errors.Is(err, failure) {
 				t.Fatalf("native migration returned %v, want %v", err, failure)
 			}
+			if d.Config().DNS.Listen != cfg.DNS.Listen || d.Status(ctx).DNS == "" {
+				t.Fatalf("failed migration did not restore legacy DNS listener: config=%q status=%q",
+					d.Config().DNS.Listen, d.Status(ctx).DNS)
+			}
 			got := d.FirewallStatus(ctx)
 			if got.State != "active" || got.Backend != "iptables" || runner.missing || d.Config().Firewall.EffectiveBackend() != "iptables" {
 				t.Fatalf("legacy firewall not restored: %+v, legacy jump missing=%t", got, runner.missing)
@@ -437,7 +445,7 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 					wantChecks = 1
 				}
 				if runner.nftChecks != wantChecks || runner.nftCommits != 0 || runner.applyCalls != 1 ||
-					d.eng.Generation() != core || d.Status(ctx).DNS != dns || *before.Generation != *got.Generation {
+					d.eng.Generation() != core || d.dns != listener || d.Status(ctx).DNS != dns || *before.Generation != *got.Generation {
 					t.Fatal("preflight rejection disturbed active legacy dependencies")
 				}
 			} else if stage == "commit" && (runner.nftCommits != 1 || runner.applyCalls != 2) {
@@ -682,7 +690,8 @@ func TestNativeWatchdogDoesNotChangeUninspectableFirewall(t *testing.T) {
 	}
 }
 
-func TestNativeFW4EventsRestoreOnceAndShutdownRemovesOwnedTable(t *testing.T) {
+func nativeFW4Daemon(t *testing.T) (*Daemon, *nativeLifecycleRunner) {
+	t.Helper()
 	d, _ := eventDaemon(t, time.Hour)
 	runner := &nativeLifecycleRunner{}
 	d.opt.Firewall.Run = runner
@@ -693,16 +702,26 @@ func TestNativeFW4EventsRestoreOnceAndShutdownRemovesOwnedTable(t *testing.T) {
 		Interfaces: []string{"br-lan"}, DNSPort: 1053, TCPPort: 19080}
 	d.runCtx = t.Context()
 	t.Cleanup(d.shutdown)
+	return d, runner
+}
 
-	for range 2 {
-		d.NotifyFW4Change()
-		d.checkFirewallEvent(t.Context(), <-d.firewallWake)
+func TestNativeFW4EventsRestoreOnceAndShutdownRemovesOwnedTable(t *testing.T) {
+	d, runner := nativeFW4Daemon(t)
+
+	notifyAndCheckFW4(t, d)
+	installed := d.FirewallStatus(t.Context()).Generation
+	if installed == nil {
+		t.Fatal("first restoration did not publish a firewall generation")
 	}
+	notifyAndCheckFW4(t, d)
 	got := d.FirewallStatus(t.Context())
 	if got.State != "active" || got.Generation == nil || got.TablePresent == nil || !*got.TablePresent ||
 		got.LastReconcile == nil || got.LastError != nil || got.TProxyRoute != nil ||
 		!got.Hooks["dns"] || !got.Hooks["tcp_redirect"] || !got.Hooks["quic_guard"] {
 		t.Fatalf("recovered firewall status: %+v", got)
+	}
+	if *got.Generation != *installed {
+		t.Errorf("healthy event changed the firewall generation: got %q, want %q", *got.Generation, *installed)
 	}
 	if runner.nftChecks != 1 || runner.nftCommits != 1 || d.restored != 1 {
 		t.Fatalf("repeated event replaced healthy hooks: checks=%d commits=%d restorations=%d", runner.nftChecks, runner.nftCommits, d.restored)
@@ -717,6 +736,39 @@ func TestNativeFW4EventsRestoreOnceAndShutdownRemovesOwnedTable(t *testing.T) {
 	got = d.FirewallStatus(t.Context())
 	if got.ProcessRunning || got.State != "inactive" || got.TablePresent == nil || *got.TablePresent || runner.nftCommits != 2 || runner.installed {
 		t.Fatalf("native table left behind at shutdown: status=%+v commits=%d installed=%t", got, runner.nftCommits, runner.installed)
+	}
+}
+
+func TestNativeFirewallInspectionClearsPreviousError(t *testing.T) {
+	for _, trigger := range []string{"fw4_event", "watchdog"} {
+		t.Run(trigger, func(t *testing.T) {
+			ctx := t.Context()
+			d, runner := nativeFW4Daemon(t)
+			notifyAndCheckFW4(t, d)
+			installed := d.FirewallStatus(ctx).Generation
+			if installed == nil || runner.nftCommits != 1 {
+				t.Fatalf("fixture did not install the firewall: generation=%v, commits=%d", installed, runner.nftCommits)
+			}
+
+			runner.malformed = true
+			notifyAndCheckFW4(t, d)
+			if got := d.FirewallStatus(ctx); got.LastError == nil || *got.LastError != "inspect_unsupported" {
+				t.Fatalf("inspection failure was not recorded: %+v", got)
+			}
+			runner.malformed = false
+			if trigger == "watchdog" {
+				d.watch(ctx)
+			} else {
+				notifyAndCheckFW4(t, d)
+			}
+			got := d.FirewallStatus(ctx)
+			if got.State != "active" || got.LastError != nil {
+				t.Errorf("healthy inspection did not clear the error: state=%s errorPresent=%t", got.State, got.LastError != nil)
+			}
+			if got.Generation == nil || *got.Generation != *installed || runner.nftCommits != 1 {
+				t.Errorf("healthy inspection should not reinstall or change generation: generation=%v, commits=%d", got.Generation, runner.nftCommits)
+			}
+		})
 	}
 }
 

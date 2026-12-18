@@ -268,19 +268,7 @@ func (t *localDeliveryTracker) startWatch() (<-chan error, error) {
 	subDead := false
 	t.stateMu.Unlock()
 
-	onChange := func() {
-		t.stateMu.Lock()
-		active := !subDead && t.activeSub == subID
-		if active {
-			t.epoch++
-			t.snapshot.Store(nil)
-		}
-		t.stateMu.Unlock()
-		if active {
-			t.signalRefresh()
-		}
-	}
-	onLoss := func() {
+	invalidateActive := func() {
 		t.stateMu.Lock()
 		active := !subDead && t.activeSub == subID
 		if active {
@@ -304,7 +292,7 @@ func (t *localDeliveryTracker) startWatch() (<-chan error, error) {
 		}
 		t.stateMu.Unlock()
 	}
-	stop, watchDone, err := t.watch(onChange, onLoss, onDead)
+	stop, watchDone, err := t.watch(invalidateActive, invalidateActive, onDead)
 	if err != nil {
 		return nil, err
 	}

@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/update"
 )
@@ -65,7 +64,7 @@ func (s *Server) mutateKernelModule(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
+	ctx = withPanelActor(ctx, r)
 	err := s.Updates.WithoutInstall(func() error {
 		if change.Enabled != nil {
 			return d.SetKernelModuleAutoload(ctx, feature, *change.Enabled)

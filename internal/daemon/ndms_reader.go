@@ -75,17 +75,34 @@ func readNDMSSnapshot(ctx context.Context, client *http.Client, base string) (nd
 	if reason != "" {
 		return ndmsSnapshot{}, reason
 	}
+	policies := parseNDMSPolicies(catalog)
+	if policies == nil {
+		return ndmsSnapshot{}, ndmsFormat
+	}
+	hotspot, reason := readNDMSObject(ctx, client, base+ndmsHotspotPath)
+	if reason != "" {
+		return ndmsSnapshot{}, reason
+	}
+	hosts := parseNDMSHosts(hotspot["host"], catalog)
+	if hosts == nil {
+		return ndmsSnapshot{}, ndmsFormat
+	}
+	return ndmsSnapshot{policies: policies, hosts: hosts}, ""
+}
+
+// Nil means an invalid catalog; an empty catalog is a valid result.
+func parseNDMSPolicies(catalog map[string]json.RawMessage) []NDMSPolicy {
 	policies := make([]NDMSPolicy, 0, len(catalog))
 	for id, raw := range catalog {
 		row, ok := ndmsObject(raw)
 		if !ok || strings.TrimSpace(id) == "" {
-			return ndmsSnapshot{}, ndmsFormat
+			return nil
 		}
 		name := id
 		if description, present := row["description"]; present {
 			value, ok := ndmsString(description)
 			if !ok {
-				return ndmsSnapshot{}, ndmsFormat
+				return nil
 			}
 			if strings.TrimSpace(value) != "" {
 				name = value
@@ -94,41 +111,43 @@ func readNDMSSnapshot(ctx context.Context, client *http.Client, base string) (nd
 		policies = append(policies, NDMSPolicy{ID: id, Name: name})
 	}
 	slices.SortFunc(policies, func(a, b NDMSPolicy) int { return strings.Compare(a.ID, b.ID) })
-	hotspot, reason := readNDMSObject(ctx, client, base+ndmsHotspotPath)
-	if reason != "" {
-		return ndmsSnapshot{}, reason
-	}
+	return policies
+}
+
+// Validate the full host table against the validated catalog before publishing it.
+func parseNDMSHosts(rawHosts json.RawMessage, catalog map[string]json.RawMessage) map[string]string {
 	var rows []json.RawMessage
-	if json.Unmarshal(hotspot["host"], &rows) != nil || rows == nil {
-		return ndmsSnapshot{}, ndmsFormat
+	if json.Unmarshal(rawHosts, &rows) != nil || rows == nil {
+		return nil
 	}
 	hosts := make(map[string]string, len(rows))
 	for _, raw := range rows {
 		row, ok := ndmsObject(raw)
 		if !ok {
-			return ndmsSnapshot{}, ndmsFormat
+			return nil
 		}
 		value, _ := ndmsString(row["mac"])
 		mac, err := net.ParseMAC(value)
 		if err != nil || len(mac) != 6 {
-			return ndmsSnapshot{}, ndmsFormat
+			return nil
 		}
 		key := mac.String()
 		if _, duplicate := hosts[key]; duplicate {
-			return ndmsSnapshot{}, ndmsFormat
+			return nil
 		}
 		var id string
 		if policy, present := row["policy"]; present {
 			id, ok = ndmsString(policy)
 			if !ok || catalog[id] == nil {
-				return ndmsSnapshot{}, ndmsFormat
+				return nil
 			}
 		}
 		hosts[key] = id
 	}
-	return ndmsSnapshot{policies: policies, hosts: hosts}, ""
+	return hosts
 }
 
+// readNDMSObject owns the response body and returns only stable reason codes on failure.
 func readNDMSObject(ctx context.Context, client *http.Client, url string) (map[string]json.RawMessage, string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -139,16 +158,29 @@ func readNDMSObject(ctx context.Context, client *http.Client, url string) (map[s
 		return nil, ndmsRead
 	}
 	defer resp.Body.Close()
-	switch {
-	case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
-		return nil, ndmsAccess
-	case resp.StatusCode == http.StatusNotImplemented:
-		return nil, ndmsAPI
-	case resp.StatusCode >= 500:
-		return nil, ndmsRead
-	case resp.StatusCode != http.StatusOK:
-		return nil, ndmsAPI
+	if reason := ndmsHTTPReason(resp.StatusCode); reason != "" {
+		return nil, reason
 	}
+	return readNDMSResponseBody(resp)
+}
+
+// An unsupported endpoint (501) is an API mismatch, not a read failure.
+func ndmsHTTPReason(status int) string {
+	switch {
+	case status == http.StatusOK:
+		return ""
+	case status == http.StatusUnauthorized, status == http.StatusForbidden:
+		return ndmsAccess
+	case status == http.StatusNotImplemented:
+		return ndmsAPI
+	case status >= http.StatusInternalServerError:
+		return ndmsRead
+	}
+	return ndmsAPI
+}
+
+// Check the declared size before reading; consume at most one byte past the wire limit.
+func readNDMSResponseBody(resp *http.Response) (map[string]json.RawMessage, string) {
 	if resp.ContentLength > ndmsBodyLimit {
 		return nil, ndmsFormat
 	}
@@ -164,22 +196,30 @@ func readNDMSObject(ctx context.Context, client *http.Client, url string) (map[s
 		return nil, ndmsFormat
 	}
 	if status, exists := object["status"]; exists {
-		// An RCI status envelope is not a successful show payload. Only
-		// recognize structurally valid envelopes; never expose their text.
-		var entries []json.RawMessage
-		if json.Unmarshal(status, &entries) != nil || len(entries) == 0 {
-			return nil, ndmsFormat
-		}
-		for _, raw := range entries {
-			entry, ok := ndmsObject(raw)
-			level, _ := ndmsString(entry["status"])
-			if !ok || (level != "error" && level != "warning" && level != "message") {
-				return nil, ndmsFormat
-			}
-		}
-		return nil, ndmsAPI
+		return nil, ndmsStatusReason(status)
 	}
 	return object, ""
+}
+
+// An RCI status envelope is not a show payload. Validate its shape without exposing its text.
+func ndmsStatusReason(status json.RawMessage) string {
+	var entries []json.RawMessage
+	if json.Unmarshal(status, &entries) != nil || len(entries) == 0 {
+		return ndmsFormat
+	}
+	for _, raw := range entries {
+		entry, ok := ndmsObject(raw)
+		if !ok {
+			return ndmsFormat
+		}
+		level, _ := ndmsString(entry["status"])
+		switch level {
+		case "error", "warning", "message":
+			continue
+		}
+		return ndmsFormat
+	}
+	return ndmsAPI
 }
 
 // Decoding into a map directly would silently accept duplicate fields,

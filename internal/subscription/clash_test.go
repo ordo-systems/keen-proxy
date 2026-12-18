@@ -23,7 +23,8 @@ rules:
   - MATCH,Auto
 `
 	compact := `{proxies: [{name: "\U0001F1E9\U0001F1EA Berlin", type: vless, server: one.example, port: 443, uuid: "11111111-2222-4333-8444-555555555555", tls: true, servername: one.example}]}`
-	feeds := map[string]string{"plain": plain, "BOM": "\ufeff" + plain, "flow": compact,
+	plainWithURL := plain + "health-check:\n  url: https://example.com/health\n"
+	feeds := map[string]string{"plain": plain, "plain with URL": plainWithURL, "BOM": "\ufeff" + plain, "flow": compact,
 		"flow after comments": "# example\n---\n" + compact, "flow after marker": "--- " + compact,
 		"quoted port": strings.Replace(plain, "port: 443", `port: "443"`, 1),
 		"quoted key":  strings.Replace(plain, "proxies:", "'proxies':", 1)}
@@ -34,6 +35,7 @@ rules:
 		body := enc.EncodeToString([]byte("\ufeff" + plain))
 		feeds[name] = body[:50] + "\r\n" + body[50:]
 	}
+	feeds["base64 with URL"] = base64.StdEncoding.EncodeToString([]byte("\ufeff" + plainWithURL))
 	for name, body := range feeds {
 		t.Run(name, func(t *testing.T) {
 			servers, err := Parse([]byte(body))

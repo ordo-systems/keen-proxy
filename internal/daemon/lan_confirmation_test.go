@@ -182,6 +182,38 @@ func TestApplyRemovingScopeDoesNotGrantImplicitLANConsent(t *testing.T) {
 	}
 }
 
+func TestLANConfirmationTopologyFailurePreservesAppliedConfig(t *testing.T) {
+	holdMemoryLimit(t)
+	ctx := t.Context()
+	cfg := quietConfig(t)
+	cfg.LAN.Interface = "br-lan"
+	path := writeSavedConfig(t, cfg)
+	runner := &watchdogRunner{}
+	d := newMemoryDaemon(t, path, runner)
+	t.Cleanup(d.shutdown)
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	applies := runner.applyCalls
+	draft := d.Config()
+	draft.LAN.ConfirmedLANs = map[string]string{"br-lan": strings.Repeat("a", 64)}
+	unavailable := errors.New("topology unavailable")
+	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+		return netfilter.Topology{}, unavailable
+	}
+	if err := d.Apply(ctx, draft); !errors.Is(err, unavailable) {
+		t.Fatalf("confirmation lost topology error: %v", err)
+	}
+	saved, err := configstore.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := d.Config()
+	if runner.applyCalls != applies || live.Revision != cfg.Revision || len(live.LAN.ConfirmedLANs) != 0 || len(saved.LAN.ConfirmedLANs) != 0 {
+		t.Fatal("failed confirmation changed the firewall, active configuration or saved LAN policy")
+	}
+}
+
 func TestApplyLANConfirmationAdmissionAndRuntimeVeto(t *testing.T) {
 	holdMemoryLimit(t)
 	ctx := t.Context()

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"gopkg.in/yaml.v3"
@@ -22,6 +23,12 @@ type manifest struct {
 	Settings      yaml.Node `yaml:"settings"`
 	Rules         string    `yaml:"rules"`
 	Previous      string    `yaml:"previous,omitempty"`
+}
+
+// encode serializes a manifest as stored YAML. Snapshot callers clear Previous
+// on a shallow copy first so the original manifest is not mutated.
+func (m *manifest) encode() ([]byte, error) {
+	return yaml.Marshal(m)
 }
 
 func digest(raw []byte) string {
@@ -105,11 +112,17 @@ func decodeRoot(raw []byte) (manifest, error) {
 	}
 }
 
+// stringScalar reports whether node is a YAML string scalar, the only shape
+// accepted for manifest field names and references.
+func stringScalar(node *yaml.Node) bool {
+	return node.Kind == yaml.ScalarNode && node.ShortTag() == "!!str"
+}
+
 func parseManifest(root *yaml.Node) (manifest, error) {
 	m := manifest{SchemaVersion: diskSchema}
 	for i := 0; i < len(root.Content); i += 2 {
 		key, value := root.Content[i], root.Content[i+1]
-		if key.Kind != yaml.ScalarNode || key.ShortTag() != "!!str" {
+		if !stringScalar(key) {
 			return manifest{}, errors.New("expected a configuration field name")
 		}
 		switch key.Value {
@@ -120,7 +133,7 @@ func parseManifest(root *yaml.Node) (manifest, error) {
 			}
 			for j := 0; j < len(value.Content); j += 2 {
 				k := value.Content[j]
-				if k.Kind != yaml.ScalarNode || k.ShortTag() != "!!str" || k.Value == "groups" || k.Value == "schema_version" {
+				if !stringScalar(k) || k.Value == "groups" || k.Value == "schema_version" {
 					return manifest{}, errors.New("settings cannot contain groups, schema_version or non-field keys")
 				}
 			}
@@ -130,7 +143,7 @@ func parseManifest(root *yaml.Node) (manifest, error) {
 			if key.Value == "previous" {
 				ref = &m.Previous
 			}
-			if *ref != "" || value.Kind != yaml.ScalarNode || value.ShortTag() != "!!str" || !validDigest(value.Value) {
+			if *ref != "" || !stringScalar(value) || !validDigest(value.Value) {
 				return manifest{}, fmt.Errorf("invalid or duplicate %s reference", key.Value)
 			}
 			*ref = value.Value
@@ -142,6 +155,28 @@ func parseManifest(root *yaml.Node) (manifest, error) {
 		return manifest{}, errors.New("configuration requires settings and a rules reference")
 	}
 	return m, nil
+}
+
+func parseLegacy(raw []byte) (*model.Config, error) {
+	cfg, err := model.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.SchemaVersion != 1 {
+		return nil, fmt.Errorf("unsupported legacy schema_version %d", cfg.SchemaVersion)
+	}
+	return cfg, nil
+}
+
+func decodeLegacySnapshot(raw []byte) (*model.Config, error) {
+	m, err := decodeRoot(raw)
+	if err != nil {
+		return nil, err
+	}
+	if m.Rules != "" {
+		return nil, errors.New("expected a self-contained legacy snapshot")
+	}
+	return parseLegacy(raw)
 }
 
 func splitConfig(cfg *model.Config) (manifest, []byte, error) {
@@ -171,6 +206,29 @@ func splitConfig(cfg *model.Config) (manifest, []byte, error) {
 		return manifest{}, nil, err
 	}
 	return manifest{SchemaVersion: diskSchema, Settings: *node, Rules: digest(rules)}, rules, nil
+}
+
+func encodeCandidate(cfg *model.Config) (manifest, []byte, error) {
+	// Validate canonicalizes legacy connections in place. Clone that slice
+	// rather than round-tripping the entire live model, including its rules.
+	checked := *cfg
+	checked.Connections = slices.Clone(cfg.Connections)
+	if err := checked.Validate(); err != nil {
+		return manifest{}, nil, err
+	}
+	return splitConfig(&checked)
+}
+
+func sameRevision(a, b *manifest) (bool, error) {
+	if a.Rules != b.Rules {
+		return false, nil
+	}
+	x, err := yaml.Marshal(&a.Settings)
+	if err != nil {
+		return false, err
+	}
+	y, err := yaml.Marshal(&b.Settings)
+	return bytes.Equal(x, y), err
 }
 
 func (m *manifest) decodeSettings() (*model.Config, error) {

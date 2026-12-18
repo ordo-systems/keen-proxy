@@ -38,9 +38,6 @@ var (
 // TProxyReadiness checks the configured firewall tools without installing rules.
 // A legacy kernel inventory does not describe the nftables backend.
 func (f *Firewall) TProxyReadiness(ctx context.Context) TProxyReadiness {
-	if f == nil || f.IPTables == "" {
-		return TProxyReadiness{State: TProxyUnknown, Reason: TProxyProbeFailed}
-	}
 	return f.probeTProxy(ctx, os.ReadFile, os.Stat, iptablesVersion)
 }
 
@@ -77,12 +74,7 @@ func probeTProxyInventory(ctx context.Context, release string, readFile func(str
 		return unknown
 	}
 	if !inventoryContains(targets, "TPROXY") {
-		reason := "target_not_registered"
-		if info, err := stat(filepath.Join("/lib/modules", release, "xt_TPROXY.ko")); err == nil && info.Mode().IsRegular() {
-			if modules, err := readFile(kernelModules); err == nil && !moduleListed(modules, "xt_TPROXY") {
-				reason = "module_not_loaded"
-			}
-		}
+		reason := missingTProxyTargetReason(release, readFile, stat)
 		if ctx.Err() != nil {
 			return unknown
 		}
@@ -99,6 +91,16 @@ func probeTProxyInventory(ctx context.Context, release string, readFile func(str
 		return TProxyReadiness{State: TProxyReady}
 	}
 	return TProxyReadiness{State: TProxyUnknown}
+}
+
+// missingTProxyTargetReason attributes an absent target to an unloaded module only with positive inventory evidence.
+func missingTProxyTargetReason(release string, readFile func(string) ([]byte, error), stat func(string) (os.FileInfo, error)) string {
+	if info, err := stat(filepath.Join("/lib/modules", release, "xt_TPROXY.ko")); err == nil && info.Mode().IsRegular() {
+		if modules, err := readFile(kernelModules); err == nil && !moduleListed(modules, "xt_TPROXY") {
+			return "module_not_loaded"
+		}
+	}
+	return "target_not_registered"
 }
 
 func inventoryContains(inventory []byte, name string) bool {

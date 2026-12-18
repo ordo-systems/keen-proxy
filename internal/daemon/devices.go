@@ -46,43 +46,68 @@ func (d *Daemon) Devices() []Device {
 			}
 		}
 	}
-	multiLAN := d.cfg != nil && len(d.cfg.LAN.AdditionalInterfaces) != 0
+	neighbors := d.neighbors
 	var owners map[netip.Addr]string
-	if multiLAN {
-		owners = devices.IPv4Owners(d.neighbors)
+	if d.cfg != nil && len(d.cfg.LAN.AdditionalInterfaces) != 0 {
+		owners = devices.IPv4Owners(neighbors)
+	} else {
+		neighbors.Multiple = nil
 	}
+
+	out, seen := d.discoveredDevicesLocked(neighbors, owners, known, ndmsMembers)
+	out = appendPinnedNDMSDevices(out, seen, known, ndmsMembers)
+	// Sampling after the pinned projection avoids using labels that expired
+	// while that projection was built.
+	if time.Now().Before(d.labelsUntil) {
+		out = appendLabeledDevices(out, seen, known, d.routerLabels)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		a, _ := netip.ParseAddr(out[i].IP)
+		b, _ := netip.ParseAddr(out[j].IP)
+		if a.IsValid() != b.IsValid() {
+			return a.IsValid()
+		}
+		if a != b {
+			return a.Less(b)
+		}
+		return out[i].MAC < out[j].MAC
+	})
+	return out
+}
+
+// discoveredDevicesLocked returns the learned rows and their MAC index without
+// choosing an address for a MAC with several distinct IPv4s.
+func (d *Daemon) discoveredDevicesLocked(neighbors devices.Neighbors, owners map[netip.Addr]string, known map[string]model.Client, ndmsMembers map[string]string) ([]Device, map[string]bool) {
 	var out []Device
-	seen := make(map[string]bool, len(d.neighbors.Unique)+len(d.neighbors.Multiple))
-	for mac, binding := range d.neighbors.Unique {
+	seen := make(map[string]bool, len(neighbors.Unique)+len(neighbors.Multiple))
+	for mac, binding := range neighbors.Unique {
 		seen[mac] = true
 		ip := binding.IP
 		dev := Device{MAC: mac, IP: ip.String()}
 		if owner, observed := owners[ip]; observed && owner == "" {
 			dev.AddressConflict = true
 		}
-		if cached, ok := d.deviceNames[mac]; ok && cached.ip == ip && time.Now().Before(cached.expires) {
+		if cached, ok := d.deviceNames[mac]; ok && cached.validFor(ip, time.Now()) {
 			dev.Hostname, dev.HostnameSource = cached.name.Hostname, cached.name.Source
 		}
 		dev.setRouting(known, ndmsMembers)
 		out = append(out, dev)
 	}
-	if multiLAN {
-		for mac := range d.neighbors.Multiple {
-			if _, ok := d.neighbors.Unique[mac]; ok {
-				continue // The same IPv4 on several interfaces is still one binding.
-			}
-			seen[mac] = true
-			// Leave IP empty: an arbitrary address would imply the wrong
-			// network policy or suggest that the address can be pinned.
-			dev := Device{MAC: mac, BindingUnresolved: true}
-			dev.setRouting(known, ndmsMembers)
-			out = append(out, dev)
+	for mac := range neighbors.Multiple {
+		if _, ok := neighbors.Unique[mac]; ok {
+			continue // The same IPv4 on several interfaces is still one binding.
 		}
+		seen[mac] = true
+		dev := Device{MAC: mac, BindingUnresolved: true}
+		dev.setRouting(known, ndmsMembers)
+		out = append(out, dev)
 	}
-	// A pinned client covered by the accepted overlay can be temporarily absent
-	// from ARP. Report its effective NDMS policy without inventing discovery:
-	// online is false and there is no hostname. An explicit mode or target
-	// already carries its own routing and needs no projection.
+	return out, seen
+}
+
+// appendPinnedNDMSDevices projects only pinned clients with an effective NDMS
+// policy, and indexes those rows so labels cannot create a duplicate.
+func appendPinnedNDMSDevices(out []Device, seen map[string]bool, known map[string]model.Client, ndmsMembers map[string]string) []Device {
 	for mac, cl := range known {
 		if cl.IP == "" || seen[mac] || cl.Mode != model.ModeInherit || cl.Target != "" {
 			continue
@@ -96,30 +121,21 @@ func (d *Daemon) Devices() []Device {
 		seen[mac] = true
 		out = append(out, dev)
 	}
-	if time.Now().Before(d.labelsUntil) {
-		// A label can describe an offline configured MAC but must never
-		// invent a neighbor or an effective NDMS policy.
-		for mac, cl := range known {
-			if !seen[mac] && d.routerLabels[mac] != "" {
-				online := false
-				out = append(out, Device{MAC: mac, Client: cl.Name, IP: cl.IP, Online: &online})
-			}
-		}
-		for i := range out {
-			out[i].RouterLabel = d.routerLabels[out[i].MAC]
+	return out
+}
+
+// appendLabeledDevices can describe an offline configured MAC but never invents
+// a neighbor or an effective NDMS policy.
+func appendLabeledDevices(out []Device, seen map[string]bool, known map[string]model.Client, labels map[string]string) []Device {
+	for mac, cl := range known {
+		if !seen[mac] && labels[mac] != "" {
+			online := false
+			out = append(out, Device{MAC: mac, Client: cl.Name, IP: cl.IP, Online: &online})
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		a, _ := netip.ParseAddr(out[i].IP)
-		b, _ := netip.ParseAddr(out[j].IP)
-		if a.IsValid() != b.IsValid() {
-			return a.IsValid()
-		}
-		if a != b {
-			return a.Less(b)
-		}
-		return out[i].MAC < out[j].MAC
-	})
+	for i := range out {
+		out[i].RouterLabel = labels[out[i].MAC]
+	}
 	return out
 }
 

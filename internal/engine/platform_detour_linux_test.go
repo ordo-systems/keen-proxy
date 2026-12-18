@@ -27,6 +27,15 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
+// Shared native-platform listeners stay below the usual Linux ephemeral port
+// range (32768-60999) to avoid collisions with ephemeral connections from
+// earlier package downloads.
+const (
+	platformAPIListen    = "127.0.0.1:28086"
+	platformDNSListen    = "0.0.0.0:25354"
+	platformRedirectPort = 27901
+)
+
 // TestPlatformNativeDetourTraffic runs only in the privileged platform containers.
 // The runners provide the real daemon, firewall binaries and the LAN/WAN veth pairs.
 func TestPlatformNativeDetourTraffic(t *testing.T) {
@@ -42,7 +51,6 @@ func TestPlatformNativeDetourTraffic(t *testing.T) {
 		carrierIP       = "203.0.113.71"
 		carrierClientIP = "203.0.113.72"
 		innerClientIP   = "203.0.113.73"
-		apiListen       = "127.0.0.1:38086"
 		token           = "platform-detour-fixture-token"
 		payload         = "platform AWG 3.1 through AWG 3.1"
 	)
@@ -150,10 +158,10 @@ func TestPlatformNativeDetourTraffic(t *testing.T) {
 	dir := t.TempDir()
 	configPath, tokenPath := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "token")
 	cfg := model.Config{
-		API:         model.API{Listen: apiListen, TokenFile: tokenPath},
+		API:         model.API{Listen: platformAPIListen, TokenFile: tokenPath},
 		LAN:         model.LAN{Interface: "kp-lan", WAN: "kp-wan"},
-		DNS:         model.DNS{Listen: "0.0.0.0:35354", Upstreams: []string{"udp://198.51.100.2:53"}},
-		Intercept:   model.Intercept{Mode: model.InterceptRedirect, TCPPort: 37901},
+		DNS:         model.DNS{Listen: platformDNSListen, Upstreams: []string{"udp://198.51.100.2:53"}},
+		Intercept:   model.Intercept{Mode: model.InterceptRedirect, TCPPort: platformRedirectPort},
 		Failover:    model.Failover{URL: "http://127.0.0.1:1/", Interval: 60},
 		Connections: []model.Connection{child, outer},
 		Networks:    []model.Network{{Name: "LAN client", CIDR: "192.0.2.2/32", Mode: model.ModeFull, Target: child.ID}},
@@ -177,7 +185,7 @@ func TestPlatformNativeDetourTraffic(t *testing.T) {
 	t.Cleanup(client.CloseIdleConnections)
 	api := func(method string, body []byte) (model.Config, error) {
 		var applied model.Config
-		r, err := http.NewRequest(method, "http://"+apiListen+"/api/config", bytes.NewReader(body))
+		r, err := http.NewRequest(method, "http://"+platformAPIListen+"/api/config", bytes.NewReader(body))
 		if err != nil {
 			return applied, err
 		}

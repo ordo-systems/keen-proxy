@@ -2,18 +2,13 @@ package daemon
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
-	"sort"
-	"strings"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
@@ -21,6 +16,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
+	"github.com/ordo-systems/keen-proxy/internal/subscription/members"
 	"golang.org/x/sys/unix"
 )
 
@@ -100,10 +96,21 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 	if ctx.Err() != nil {
 		return
 	}
+	for _, id := range d.prepareSubscriptionTick(ctx) {
+		if ctx.Err() != nil {
+			return
+		}
+		d.refreshSubscription(ctx, id, "periodic")
+	}
+}
+
+// prepareSubscriptionTick completes maintenance and snapshots the due feeds
+// in configuration order, all before releasing the lock for refreshes.
+func (d *Daemon) prepareSubscriptionTick(ctx context.Context) []string {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.cfg == nil || d.startupBlocked != nil || d.closed {
-		d.mu.Unlock()
-		return
+		return nil
 	}
 	d.retryPersistLocked()
 	d.retireRemovedLocked()
@@ -114,32 +121,39 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 			continue
 		}
 		st := d.subStateLocked(s.ID)
-		if st.pending != nil {
-			d.applyPendingLocked(ctx, s.ID, false)
-		}
-		// Downloads stay eligible while a revision is stuck in apply backoff:
-		// the provider may publish a list the current config accepts.
-		if st.cancelFetch != nil || now.Before(st.nextRetry) {
-			continue
-		}
-		switch {
-		case st.pending == nil && len(d.cfg.SubscriptionMembers(s.ID)) == 0:
-			due = append(due, s.ID)
-		case s.AutoUpdate && (st.lastCheck.IsZero() || now.Sub(st.lastCheck) >= time.Duration(s.RefreshInterval)*time.Second):
-			due = append(due, s.ID)
-		case s.AutoUpdate && d.subscriptionInUseLocked(s.ID) && d.subscriptionDownLocked(s.ID, now) && now.Sub(st.healthFetch) >= healthFetchCooldown:
-			st.healthFetch = now
+		d.applyPendingLocked(ctx, s.ID, false)
+		if d.subscriptionRefreshDueLocked(s, st, now) {
 			due = append(due, s.ID)
 		}
 	}
-	d.mu.Unlock()
+	return due
+}
 
-	for _, id := range due {
-		if ctx.Err() != nil {
-			return
-		}
-		d.refreshSubscription(ctx, id, "periodic")
+// subscriptionRefreshDueLocked prefers initial and periodic checks, and
+// leaves downloads eligible even when activation has its own backoff.
+func (d *Daemon) subscriptionRefreshDueLocked(s model.Subscription, st *subState, now time.Time) bool {
+	if st.cancelFetch != nil || now.Before(st.nextRetry) {
+		return false
 	}
+	if st.pending == nil && len(d.cfg.SubscriptionMembers(s.ID)) == 0 {
+		return true
+	}
+	if !s.AutoUpdate {
+		return false
+	}
+	return st.lastCheck.IsZero() ||
+		now.Sub(st.lastCheck) >= time.Duration(s.RefreshInterval)*time.Second ||
+		d.reserveSubscriptionHealthRefreshLocked(s.ID, st, now)
+}
+
+// reserveSubscriptionHealthRefreshLocked consumes the cooldown when a feed
+// is scheduled, using configured references rather than observed traffic.
+func (d *Daemon) reserveSubscriptionHealthRefreshLocked(id string, st *subState, now time.Time) bool {
+	if d.subscriptionInUseLocked(id) && d.subscriptionDownLocked(id, now) && now.Sub(st.healthFetch) >= healthFetchCooldown {
+		st.healthFetch = now
+		return true
+	}
+	return false
 }
 
 func (d *Daemon) subStateLocked(id string) *subState {
@@ -201,23 +215,10 @@ func (d *Daemon) RefreshSubscription(ctx context.Context, id string) error {
 // same source and enabled state.
 func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) error {
 	d.mu.Lock()
-	if d.cfg == nil || d.closed {
+	sub, st, err := d.admitSubscriptionRefreshLocked(id)
+	if err != nil {
 		d.mu.Unlock()
-		return fmt.Errorf("daemon is not running")
-	}
-	sub := d.cfg.SubscriptionByID(id)
-	if sub == nil {
-		d.mu.Unlock()
-		return fmt.Errorf("unknown subscription %q", id)
-	}
-	if sub.Disabled {
-		d.mu.Unlock()
-		return fmt.Errorf("subscription %q is disabled", id)
-	}
-	st := d.subStateLocked(id)
-	if st.cancelFetch != nil {
-		d.mu.Unlock()
-		return fmt.Errorf("subscription %q is already refreshing", id)
+		return err
 	}
 	fetchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -250,7 +251,8 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	st.failures = 0
 	st.nextRetry = time.Time{}
 	st.userinfo = userinfo
-	if _, changed := stageRefreshedConfig(d.cfg, id, servers); !changed {
+	next, changed := members.Refresh(d.cfg, id, servers)
+	if !changed {
 		// The feed confirms the live list: a superseded staged revision was
 		// withdrawn by the provider and must not apply on a later idle tick.
 		st.pending = nil
@@ -266,7 +268,27 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	st.pending = &pendingSubscriptionUpdate{servers: servers, since: time.Now(), reason: reason, revision: d.nextRevisionLocked()}
 	st.applyFailures = 0
 	st.nextApplyRetry = time.Time{}
-	return d.applyPendingLocked(ctx, id, false)
+	return d.applyPreparedPendingLocked(ctx, st, id, next, false)
+}
+
+// admitSubscriptionRefreshLocked checks whether the caller can reserve a
+// fetch slot. The caller must take ownership before releasing the daemon lock.
+func (d *Daemon) admitSubscriptionRefreshLocked(id string) (*model.Subscription, *subState, error) {
+	if d.cfg == nil || d.closed {
+		return nil, nil, fmt.Errorf("daemon is not running")
+	}
+	sub := d.cfg.SubscriptionByID(id)
+	if sub == nil {
+		return nil, nil, fmt.Errorf("unknown subscription %q", id)
+	}
+	if sub.Disabled {
+		return nil, nil, fmt.Errorf("subscription %q is disabled", id)
+	}
+	st := d.subStateLocked(id)
+	if st.cancelFetch != nil {
+		return nil, nil, fmt.Errorf("subscription %q is already refreshing", id)
+	}
+	return sub, st, nil
 }
 
 // fetchBackoff spaces repeated download failures from 30 s up to 10 min.
@@ -299,40 +321,48 @@ func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) 
 	}
 	p := st.pending
 	// Rebase onto the current config so concurrent user edits survive.
-	next, changed := stageRefreshedConfig(d.cfg, id, p.servers)
+	next, changed := members.Refresh(d.cfg, id, p.servers)
 	if !changed {
 		st.pending = nil
 		return nil
 	}
+	return d.applyPreparedPendingLocked(ctx, st, id, next, force)
+}
+
+// applyPreparedPendingLocked activates a staged update whose member refresh
+// already ran against the current config. It clears the staged list before
+// activation and restores it only for retryable outcomes.
+func (d *Daemon) applyPreparedPendingLocked(ctx context.Context, st *subState, id string, next *model.Config, force bool) error {
+	p := st.pending
 	st.pending = nil
 	err := d.applySubscriptionConfigLocked(ctx, next, id, p.reason, force)
-	if err != nil && !errors.Is(err, ErrConfigNotSaved) {
-		if errors.Is(err, engine.ErrRestartDeferred) {
-			// The old core kept running; retry the same revision next tick.
-			st.pending = p
-			return nil
-		}
-		st.err = err.Error()
-		if errors.Is(err, errInvalidRevision) {
-			// Keep the last good config and leave the next fetch eligible;
-			// retrying a deterministically invalid revision would jam the
-			// scheduler even after the provider publishes a valid list.
-			st.failures++
-			st.nextRetry = time.Now().Add(fetchBackoff(st.failures))
-			d.audit("subscription", "Subscription update rejected", id, "error", err.Error())
-			return err
-		}
-		// A transient environment failure backs off activation but keeps
-		// downloads eligible, and never carries permission to interrupt live
-		// traffic into later automatic retries.
-		st.applyFailures++
-		st.nextApplyRetry = time.Now().Add(applyBackoff(st.applyFailures))
-		st.pending = p
+	if configApplied(err) {
+		// Once the list is live, even if unsaved, only the YAML write can retry.
+		st.applyFailures = 0
+		st.nextApplyRetry = time.Time{}
 		return err
 	}
-	// Once the list is live, even if unsaved, only the YAML write can retry.
-	st.applyFailures = 0
-	st.nextApplyRetry = time.Time{}
+	if errors.Is(err, engine.ErrRestartDeferred) {
+		// The old core kept running; retry the same revision next tick.
+		st.pending = p
+		return nil
+	}
+	st.err = err.Error()
+	if errors.Is(err, errInvalidRevision) {
+		// Keep the last good config and leave the next fetch eligible;
+		// retrying a deterministically invalid revision would jam the
+		// scheduler even after the provider publishes a valid list.
+		st.failures++
+		st.nextRetry = time.Now().Add(fetchBackoff(st.failures))
+		d.audit("subscription", "Subscription update rejected", id, "error", err.Error())
+		return err
+	}
+	// A transient environment failure backs off activation but keeps
+	// downloads eligible, and never carries permission to interrupt live
+	// traffic into later automatic retries.
+	st.applyFailures++
+	st.nextApplyRetry = time.Now().Add(applyBackoff(st.applyFailures))
+	st.pending = p
 	return err
 }
 
@@ -401,7 +431,7 @@ func (d *Daemon) applySubscriptionConfigLocked(ctx context.Context, cfg *model.C
 	}
 	actx = WithActor(actx, Actor{Who: "subscription", From: id})
 	err = d.applyConfigLocked(actx, cfg, true)
-	if err != nil && !errors.Is(err, ErrConfigNotSaved) {
+	if !configApplied(err) {
 		return err
 	}
 	st := d.subStateLocked(id)
@@ -442,342 +472,6 @@ func (d *Daemon) checkRefreshedConfigSizeLocked(cfg *model.Config) error {
 	default:
 		return nil
 	}
-}
-
-// stageRefreshedConfig materializes parsed servers as member connections.
-// Full profiles and unambiguous 1.0 JSON projections retain user intent.
-// A credential rotation can carry intent only when unambiguous. Engine restarts
-// are decided later from the compiled input and the live-flow checks.
-func stageRefreshedConfig(cfg *model.Config, subID string, servers []subscription.Server) (next *model.Config, changed bool) {
-	next = cfg.Clone()
-	sub := next.SubscriptionByID(subID)
-	old := map[string]model.Connection{}
-	oldByProfile := make(map[[32]byte]string)
-	used := make(map[string]bool, len(next.Connections))
-	prefix := subID + "-m-"
-	backupIndex := make(map[string]int, len(sub.ManualBackups))
-	for i, id := range sub.ManualBackups {
-		backupIndex[id] = i
-		sub.ManualBackups[i] = ""
-	}
-	// Only unambiguous matches may inherit a position in the manual order.
-	remap := func(previousID, id string) {
-		if sub.Selected == previousID {
-			sub.Selected = id
-		}
-		if i, ok := backupIndex[previousID]; ok {
-			sub.ManualBackups[i] = id
-		}
-	}
-	var hasIntent, hasLegacyJSONIntent bool
-	kept := make([]model.Connection, 0, len(next.Connections))
-	for _, cn := range next.Connections {
-		used[cn.ID] = true
-		if cn.Subscription == subID {
-			old[cn.ID] = cn
-			key := (subscription.Server{Link: cn.Link, Outbound: cn.Outbound}).ProfileKey()
-			if _, duplicate := oldByProfile[key]; duplicate {
-				oldByProfile[key] = ""
-			} else {
-				oldByProfile[key] = cn.ID
-			}
-			_, backup := backupIndex[cn.ID]
-			intent := cn.Disabled || cn.ID == sub.Selected || backup
-			hasIntent = hasIntent || intent
-			hasLegacyJSONIntent = hasLegacyJSONIntent || (intent && cn.Type == model.ConnSingBox && !strings.HasPrefix(cn.ID, prefix))
-			continue
-		}
-		kept = append(kept, cn)
-	}
-	var keys [][32]byte
-	var legacyHandled map[string]bool
-	if hasLegacyJSONIntent {
-		keys, legacyHandled = matchLegacyJSONProfiles(old, oldByProfile, servers, prefix)
-	}
-	var rotated bool
-	fresh := make([]model.Connection, 0, len(servers))
-	exact := make([]bool, 0, len(servers))
-	for i, s := range servers {
-		var key [32]byte
-		if keys != nil {
-			key = keys[i]
-		} else {
-			key = s.ProfileKey()
-		}
-		previousID := oldByProfile[key]
-		id := previousID
-		if !strings.HasPrefix(id, prefix) {
-			// A persisted ID must not reveal a fingerprint of credentials.
-			for {
-				id = prefix + strings.ToLower(rand.Text())
-				if !used[id] {
-					break
-				}
-			}
-			used[id] = true
-		}
-		cn := model.Connection{ID: id, Name: s.Name, Subscription: subID}
-		if s.Link != "" {
-			cn.Type, cn.Link = model.ConnLink, s.Link
-		} else {
-			cn.Type, cn.Outbound = model.ConnSingBox, s.Outbound
-		}
-		if prev, matched := old[previousID]; matched {
-			cn.Disabled = prev.Disabled
-			remap(previousID, id)
-		} else {
-			rotated = true
-		}
-		if cn.Name == "" {
-			cn.Name = subscriptionServerName(s, id)
-		}
-		exact = append(exact, previousID != "")
-		fresh = append(fresh, cn)
-	}
-	if rotated && hasIntent {
-		carryRotationIntent(old, fresh, exact, legacyHandled, remap)
-	}
-	sub.ManualBackups = slices.DeleteFunc(sub.ManualBackups, func(id string) bool { return id == "" })
-	if len(sub.ManualBackups) == 0 {
-		sub.ManualBackups = nil
-	}
-
-	if sub.Mode == model.SubscriptionManual && !sub.SelectionRequired {
-		switch {
-		case sub.Selected == "" && len(fresh) > 0:
-			// Only first materialization is allowed to make a manual choice.
-			sub.Selected = fresh[0].ID
-		case sub.Selected != "" && !slices.ContainsFunc(fresh, func(cn model.Connection) bool { return cn.ID == sub.Selected }):
-			sub.Selected, sub.SelectionRequired = "", true
-			sub.ManualBackups = nil
-		}
-	}
-	// Choose the initial manual member in feed order, then store a stable
-	// order so subsequent provider reshuffles do not restart the engine.
-	sort.Slice(fresh, func(i, j int) bool { return fresh[i].ID < fresh[j].ID })
-
-	// Keep members where the feed lived before, for readable YAML.
-	insert := len(kept)
-	if first := firstMemberIndex(cfg, subID); first >= 0 && first < insert {
-		insert = first
-	}
-	// slices.Insert sizes the result with an overflow check of its own.
-	next.Connections = slices.Insert(kept, insert, fresh...)
-	changed = !sameSubscription(*sub, *cfg.SubscriptionByID(subID)) || !slices.EqualFunc(cfg.Connections, next.Connections, func(a, b model.Connection) bool {
-		return a.ID == b.ID && a.Name == b.Name && a.Disabled == b.Disabled && a.Subscription == b.Subscription
-	})
-	return next, changed
-}
-
-// An omitted backup list and an empty array both mean a pinned primary.
-func sameSubscription(a, b model.Subscription) bool {
-	if !slices.Equal(a.ManualBackups, b.ManualBackups) {
-		return false
-	}
-	a.ManualBackups, b.ManualBackups = nil, nil
-	return reflect.DeepEqual(a, b)
-}
-
-func firstMemberIndex(cfg *model.Config, subID string) int {
-	for i, cn := range cfg.Connections {
-		if cn.Subscription == subID {
-			return i
-		}
-	}
-	return -1
-}
-
-func subscriptionServerName(s subscription.Server, fallback string) string {
-	if o, err := s.ParseOutbound(); err == nil {
-		if host, _ := o["server"].(string); host != "" {
-			return host
-		}
-	}
-	return fallback
-}
-
-// matchLegacyJSONProfiles remaps legacy JSON match keys only when the old
-// projection identifies one profile on each side, including profiles that did
-// not gain options. An ambiguous legacy key must not fall through to credential
-// rotation, nor may a successful match hand its intent to a second member.
-func matchLegacyJSONProfiles(old map[string]model.Connection, oldByProfile map[[32]byte]string, servers []subscription.Server, prefix string) ([][32]byte, map[string]bool) {
-	candidates := make(map[[32]byte]int)
-	for i, s := range servers {
-		if key, added := s.LegacyJSONProfileKey(); added {
-			id := oldByProfile[key]
-			if id == "" || old[id].Type != model.ConnSingBox || strings.HasPrefix(id, prefix) {
-				continue
-			}
-			if _, duplicate := candidates[key]; duplicate {
-				candidates[key] = -1
-			} else {
-				candidates[key] = i
-			}
-		}
-	}
-	if len(candidates) == 0 {
-		return nil, nil
-	}
-	keys := make([][32]byte, len(servers))
-	for i, s := range servers {
-		key := s.ProfileKey()
-		keys[i] = key
-		if _, exists := candidates[key]; exists {
-			candidates[key] = -1
-		}
-	}
-	for _, cn := range old {
-		s := subscription.Server{Link: cn.Link, Outbound: cn.Outbound}
-		if key, added := s.LegacyJSONProfileKey(); added {
-			if _, exists := candidates[key]; exists {
-				candidates[key] = -1
-			}
-		}
-	}
-	handled := make(map[string]bool, len(candidates))
-	for key, i := range candidates {
-		id := oldByProfile[key]
-		handled[id] = true
-		delete(oldByProfile, key)
-		if i >= 0 {
-			oldByProfile[keys[i]] = id
-		}
-	}
-	return keys, handled
-}
-
-// carryRotationIntent matches credentials changed on an otherwise identical
-// profile, and only when that profile is unique on both sides. Stronger profile
-// matches, including legacy projections, take precedence.
-func carryRotationIntent(old map[string]model.Connection, fresh []model.Connection, exact []bool, legacyHandled map[string]bool, remap func(string, string)) {
-	oldIDs := make(map[string]string, len(old))
-	for id, cn := range old {
-		if key := connectionRotationKey(cn); key != "" {
-			if _, duplicate := oldIDs[key]; duplicate {
-				oldIDs[key] = ""
-			} else {
-				oldIDs[key] = id
-			}
-		}
-	}
-	newIndices := make(map[string]int, len(fresh))
-	for i, cn := range fresh {
-		if key := connectionRotationKey(cn); oldIDs[key] != "" {
-			if _, duplicate := newIndices[key]; duplicate {
-				newIndices[key] = -1
-			} else {
-				newIndices[key] = i
-			}
-		}
-	}
-	for key, i := range newIndices {
-		if i < 0 || exact[i] || legacyHandled[oldIDs[key]] {
-			continue
-		}
-		cn := &fresh[i]
-		prev := old[oldIDs[key]]
-		cn.Disabled = prev.Disabled
-		remap(prev.ID, cn.ID)
-	}
-}
-
-func connectionRotationKey(cn model.Connection) string {
-	s := subscription.Server{Link: cn.Link, Outbound: cn.Outbound}
-	o, err := s.ParseOutbound()
-	host, _ := o["server"].(string)
-	if err != nil || host == "" || (o["server_port"] == nil && o["server_ports"] == nil) {
-		return ""
-	}
-	identity := make(map[string]any, len(o))
-	for k, v := range o {
-		switch k {
-		case "tag", "uuid", "username", "password", "auth", "auth_str", "obfs_password":
-			// Keep TLS and transport identity, not client credentials.
-		case "obfs":
-			if fields, ok := v.(map[string]any); ok {
-				if _, hasPassword := fields["password"]; hasPassword {
-					fields = maps.Clone(fields)
-					delete(fields, "password")
-				}
-				v = fields
-			}
-			identity[k] = v
-		default:
-			identity[k] = v
-		}
-	}
-	raw, err := json.Marshal(identity)
-	if err != nil {
-		return ""
-	}
-	return string(raw)
-}
-
-// pickSubscription chooses the active member. Manual mode uses the explicit
-// order or stays pinned without backups; auto mode keeps a healthy current
-// member unless another is clearly faster, and moves to the best responsive
-// member once the current is down.
-func pickSubscription(sc compile.SubscriptionChain, cur string, hs map[string]*health, now time.Time, downAfter, upAfter time.Duration) string {
-	if len(sc.ManualOrder) > 0 {
-		return pick(sc.ManualOrder, cur, hs, now, downAfter, upAfter)
-	}
-	if sc.Mode == model.SubscriptionManual || len(sc.Members) == 0 || sc.Members[0] == model.TargetBlock {
-		return sc.DefaultMember()
-	}
-	if !slices.Contains(sc.Members, cur) {
-		cur = sc.Members[0]
-	}
-	best := ""
-	var bestLatency time.Duration
-	for _, m := range sc.Members {
-		h := hs[m]
-		if !h.healthy() {
-			continue
-		}
-		if best == "" || h.latency < bestLatency {
-			best, bestLatency = m, h.latency
-		}
-	}
-	h := hs[cur]
-	if h.healthy() {
-		// A substantial margin avoids flapping between close servers.
-		if best != "" && best != cur && bestLatency*2 < h.latency && h.latency-bestLatency > 50*time.Millisecond {
-			return best
-		}
-		return cur
-	}
-	if h != nil && h.down(now, downAfter) && best != "" {
-		return best
-	}
-	return cur
-}
-
-// switchSubscriptionsLocked selects each subscription's active member.
-func (d *Daemon) switchSubscriptionsLocked(now time.Time) {
-	downAfter := time.Duration(d.cfg.Failover.DownAfter) * time.Second
-	upAfter := time.Duration(d.cfg.Failover.UpAfter) * time.Second
-	for _, sc := range d.subChains {
-		cur := d.active[sc.ID]
-		next := pickSubscription(sc, cur, d.health, now, downAfter, upAfter)
-		if next == "" || next == cur {
-			continue
-		}
-		if !d.eng.Select(sc.Tag, next) {
-			d.log.Error("subscription selector did not switch", "subscription", sc.ID, "to", next)
-			continue
-		}
-		d.active[sc.ID] = next
-		d.log.Info("subscription switched server", "subscription", sc.ID, "from", cur, "to", next)
-		d.audit("subscription", "Subscription server selected", sc.ID, "ok",
-			fmt.Sprintf("«%s» now routes via «%s»", d.subscriptionName(sc.ID), d.connName(next)))
-	}
-}
-
-func (d *Daemon) subscriptionName(id string) string {
-	if s := d.cfg.SubscriptionByID(id); s != nil && s.Name != "" {
-		return s.Name
-	}
-	return id
 }
 
 // SubscriptionInfo exposes feed state and runtime selection to the panel.
@@ -824,39 +518,6 @@ func (d *Daemon) subscriptionInfoLocked() map[string]SubscriptionInfo {
 		out[sc.ID] = info
 	}
 	return out
-}
-
-// prepareSubscriptionChanges removes old-source members before validation
-// when a URL is changed. Persisting the replacement as an empty feed both
-// blocks old credentials and schedules the first download after a restart.
-func prepareSubscriptionChanges(prev, next *model.Config) {
-	if prev == nil {
-		return
-	}
-	var changed map[string]bool
-	for i := range next.Subscriptions {
-		s := &next.Subscriptions[i]
-		old := prev.SubscriptionByID(s.ID)
-		if old == nil {
-			continue
-		}
-		if s.Mode == model.SubscriptionManual && s.Selected == "" && old.SelectionRequired {
-			s.SelectionRequired = true
-		}
-		if old.URL != s.URL {
-			s.ManualBackups = nil
-			if changed == nil {
-				changed = make(map[string]bool)
-			}
-			changed[s.ID] = true
-			if s.Mode == model.SubscriptionManual && (s.Selected != "" || old.Selected != "" || old.SelectionRequired) {
-				s.Selected, s.SelectionRequired = "", true
-			}
-		}
-	}
-	if len(changed) > 0 {
-		next.Connections = slices.DeleteFunc(next.Connections, func(cn model.Connection) bool { return changed[cn.Subscription] })
-	}
 }
 
 // syncSubscriptionSourcesLocked invalidates state only on commit, after the

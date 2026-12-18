@@ -121,45 +121,16 @@ func interfaceIngressSnapshot(d Daemon) (model.LAN, netfilter.IngressSelection, 
 func describeInterfaces(rows []routerInterface, links []net.Interface, topology interfaceTopology, lan model.LAN, roles wanroles.View, applied netfilter.IngressSelection, known bool, dnsVPN func(string) bool) []routerInterface {
 	ingress := lan.IngressInterfaces()
 	warnings, manualWAN, aliases := interfaceUplinkWarnings(links, topology, lan, roles.Protected)
-	names := make(map[string]bool, len(links)+len(rows))
-	for _, link := range links {
-		// In particular, omitted loopback devices are present, not missing.
-		names[link.Name] = true
-	}
-	for _, row := range rows {
-		names[row.Name] = true
-	}
-	wans := lan.WANInterfaces()
-	wans = slices.DeleteFunc(wans, func(name string) bool { return aliases[name] })
-	for _, name := range slices.Concat(ingress, wans) {
-		if name != "" && !names[name] {
-			rows = append(rows, routerInterface{Name: name, Missing: true})
-			names[name] = true
-		}
-	}
+	wans := slices.DeleteFunc(lan.WANInterfaces(), func(name string) bool { return aliases[name] })
+	rows = appendMissingInterfaceRows(rows, links, slices.Concat(ingress, wans))
 	for i := range rows {
 		row := &rows[i]
 		selected := slices.Contains(ingress, row.Name)
-		var warning string
-		if !row.Missing {
-			warning = warnings[row.Name]
-			// A protected firmware identity without a label may be ambiguous.
-			// Do not replace that decision with legacy address-based metadata.
-			if label := roles.Labels[row.Name]; label != "" || roles.Protected[row.Name] != "" {
-				row.Label = label
-			}
-		}
-		switch {
-		case lan.IsWAN(row.Name):
-			row.Role, warning = "wan", "configured WAN interface"
-		case warning != "":
-			row.Role = "wan"
-		case row.Role == "wan":
-			warning = "interface discovery reports uplink evidence"
-		}
+		configuredWAN := lan.IsWAN(row.Name)
+		warning := interfaceDiscoveryWarning(row, configuredWAN, warnings, roles)
 		// Firmware egress evidence protects LAN ingress but does not disqualify
 		// a verified outbound tunnel from carrying encrypted DNS.
-		if !row.Missing && row.Kind == "wireguard" && !selected && !lan.IsWAN(row.Name) && manualWAN[row.Name] == "" {
+		if !row.Missing && row.Kind == "wireguard" && !selected && !configuredWAN && manualWAN[row.Name] == "" {
 			row.DNSVPN = dnsVPN(row.Name)
 		}
 		row.Ingress, row.IngressReason = interfaceIngress(*row, selected, applied, known)
@@ -167,6 +138,51 @@ func describeInterfaces(rows []routerInterface, links []net.Interface, topology 
 		row.DiscoveryWarning = warning
 	}
 	return rows
+}
+
+// appendMissingInterfaceRows preserves inventory order and adds each absent
+// configured name once, in configuration order.
+func appendMissingInterfaceRows(rows []routerInterface, links []net.Interface, configured []string) []routerInterface {
+	names := make(map[string]bool, len(links)+len(rows)+1)
+	names[""] = true // An unset configured name must not create a placeholder.
+	for _, link := range links {
+		// In particular, omitted loopback devices are present, not missing.
+		names[link.Name] = true
+	}
+	for _, row := range rows {
+		names[row.Name] = true
+	}
+	for _, name := range configured {
+		if !names[name] {
+			rows = append(rows, routerInterface{Name: name, Missing: true})
+			names[name] = true
+		}
+	}
+	return rows
+}
+
+// interfaceDiscoveryWarning applies label and role evidence independently of
+// the installed ingress status and returns the highest-priority warning.
+func interfaceDiscoveryWarning(row *routerInterface, configuredWAN bool, warnings map[string]string, roles wanroles.View) string {
+	var warning string
+	if !row.Missing {
+		warning = warnings[row.Name]
+		// A protected firmware identity without a label may be ambiguous.
+		// Do not replace that decision with legacy address-based metadata.
+		if label := roles.Labels[row.Name]; label != "" || roles.Protected[row.Name] != "" {
+			row.Label = label
+		}
+	}
+	switch {
+	case configuredWAN:
+		row.Role = "wan"
+		return "configured WAN interface"
+	case warning != "":
+		row.Role = "wan"
+	case row.Role == "wan":
+		return "interface discovery reports uplink evidence"
+	}
+	return warning
 }
 
 func interfaceIngress(row routerInterface, selected bool, applied netfilter.IngressSelection, known bool) (string, string) {
@@ -275,144 +291,171 @@ func ndmInterfaces(raw []byte) map[netip.Addr]ndmInterface {
 	return parseNDMInterfaces(raw, false)
 }
 
+const (
+	ndmOutsideRecord = -2
+	ndmAwaitingID    = -1
+)
+
+// ndmInterfaceParser keeps the current record separate from the address matches
+// already emitted. The colon position of the first id field sets the alignment.
+type ndmInterfaceParser struct {
+	records     map[netip.Addr]ndmInterface
+	idUses      map[string]int
+	info        ndmInterface
+	addresses   []netip.Addr
+	column      int
+	single      bool
+	inWireGuard bool
+}
+
 func parseNDMInterfaces(raw []byte, single bool) map[netip.Addr]ndmInterface {
 	if len(raw) == 0 {
 		return nil
 	}
-	records := make(map[netip.Addr]ndmInterface)
-	var idRecords map[string]int
-	if !single {
-		idRecords = make(map[string]int)
-	}
-	duplicateID := false
-	var addresses []netip.Addr
-	var info ndmInterface
-	column := -2 // No top-level record; -1 means the header is waiting for its id.
-	inWireGuard := false
+	p := ndmInterfaceParser{records: make(map[netip.Addr]ndmInterface), column: ndmOutsideRecord, single: single}
 	if single {
 		// The dedicated server command can return a single unheaded record.
-		info.record, column = 1, -1
-	}
-	flush := func() {
-		if !single && info.wireguard && len(addresses) > 1 {
-			info.assignedAddrs = slices.Clone(addresses)
-		}
-		for _, address := range addresses {
-			if previous, duplicate := records[address]; duplicate {
-				// The match is unusable for enrichment, but neither record
-				// can rule out that this address belongs to an uplink or VPN.
-				records[address] = ndmInterface{
-					record:    -1,
-					wireguard: previous.wireguard || info.wireguard,
-					defaultGW: previous.defaultGW || info.defaultGW,
-				}
-			} else {
-				records[address] = info
-			}
-		}
-		addresses = addresses[:0]
-		info = ndmInterface{record: info.record + 1}
+		p.info.record, p.column = 1, ndmAwaitingID
+	} else {
+		p.idUses = make(map[string]int)
 	}
 	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	for scanner.Scan() {
 		line := scanner.Text()
-		if ndmCLIError(line) {
+		if ndmCLIError(line) || !p.readLine(line) {
 			return nil
-		}
-		// Headers are unindented. Indented subrecords can also have their own
-		// id fields, and the top-level alignment varies between interface types.
-		if strings.HasPrefix(line, "Interface, name = ") {
-			if single {
-				if column != -1 || info.id != "" {
-					return nil
-				}
-				continue
-			}
-			flush()
-			column = -1
-			continue
-		}
-		i := strings.IndexByte(line, ':')
-		if i < 0 {
-			continue
-		}
-		key := strings.TrimSpace(line[:i])
-		if column == -1 {
-			if key == "id" && i > 0 {
-				info.id = strings.TrimSpace(line[i+1:])
-				if !single && info.id != "" {
-					if _, exists := idRecords[info.id]; exists {
-						duplicateID = true
-						idRecords[info.id] = -1
-					} else {
-						idRecords[info.id] = info.record
-					}
-				}
-				column = i
-			} else {
-				column = -2
-			}
-			continue
-		}
-		if key == "id" && i == column {
-			if single {
-				return nil
-			}
-			// An unexpected record boundary must not mix fields from two links.
-			addresses = addresses[:0]
-			column = -2
-			continue
-		}
-		if i != column {
-			if single && inWireGuard && i > column && key == "server-owned" && strings.TrimSpace(line[i+1:]) == "" {
-				info.vpnServer = true
-			}
-			continue
-		}
-		value := strings.TrimSpace(line[i+1:])
-		if single {
-			inWireGuard = key == "wireguard" && value == ""
-		}
-		switch key {
-		case "address":
-			address, err := netip.ParseAddr(value)
-			if err != nil {
-				prefix, _ := netip.ParsePrefix(value)
-				address = prefix.Addr()
-			}
-			if address.Is4() && !address.IsUnspecified() && !address.IsLoopback() && !slices.Contains(addresses, address) {
-				addresses = append(addresses, address)
-			}
-		case "system-name":
-			if info.systemName == "" {
-				info.systemName = value
-			} else if info.systemName != value {
-				info.systemName = " " // Conflicting names must not match a kernel link.
-			}
-		case "description":
-			info.label = ""
-			if len(value) <= 253 && strings.IndexFunc(value, unicode.IsControl) < 0 {
-				info.label = value
-			}
-		case "type":
-			info.wireguard = strings.EqualFold(value, "Wireguard")
-		case "defaultgw":
-			info.defaultGW = value == "yes"
 		}
 	}
 	if scanner.Err() != nil {
 		return nil
 	}
-	flush()
-	if duplicateID {
-		for addr, entry := range records {
-			if idRecords[entry.id] == -1 {
-				entry.id = ""
-				records[addr] = entry
-			}
+	p.flush()
+	for addr, entry := range p.records {
+		if p.idUses[entry.id] > 1 {
+			entry.id = ""
+			p.records[addr] = entry
 		}
 	}
-	return records
+	return p.records
+}
+
+// readLine returns false when the dedicated server reply cannot be a single record.
+func (p *ndmInterfaceParser) readLine(line string) bool {
+	if strings.HasPrefix(line, "Interface, name = ") {
+		return p.startRecord()
+	}
+	i := strings.IndexByte(line, ':')
+	if i < 0 {
+		return true
+	}
+	key := strings.TrimSpace(line[:i])
+	value := line[i+1:]
+	switch {
+	case p.column == ndmAwaitingID:
+		p.readID(key, value, i)
+	case i == p.column:
+		return p.readField(key, strings.TrimSpace(value))
+	case p.inWireGuard && i > p.column && key == "server-owned" && strings.TrimSpace(value) == "":
+		p.info.vpnServer = true
+	}
+	return true
+}
+
+func (p *ndmInterfaceParser) startRecord() bool {
+	if p.single {
+		return p.column == ndmAwaitingID
+	}
+	p.flush()
+	p.column = ndmAwaitingID
+	return true
+}
+
+func (p *ndmInterfaceParser) readID(key, value string, column int) {
+	p.column = ndmOutsideRecord
+	if key != "id" {
+		return
+	}
+	p.column = column
+	p.info.id = strings.TrimSpace(value)
+	// Count IDs at the header, even if the record never yields an address.
+	if !p.single && p.info.id != "" {
+		p.idUses[p.info.id]++
+	}
+}
+
+func (p *ndmInterfaceParser) readField(key, value string) bool {
+	p.inWireGuard = p.single && key == "wireguard" && value == ""
+	switch key {
+	case "id":
+		return p.discardRecord()
+	case "address":
+		p.readAddress(value)
+	case "system-name":
+		p.info.systemName = ndmSystemName(p.info.systemName, value)
+	case "description":
+		p.info.label = ndmInterfaceLabel(value)
+	case "type":
+		p.info.wireguard = strings.EqualFold(value, "Wireguard")
+	case "defaultgw":
+		p.info.defaultGW = value == "yes"
+	}
+	return true
+}
+
+// A second aligned id is a bad boundary, not a continuation of this record.
+func (p *ndmInterfaceParser) discardRecord() bool {
+	if p.single {
+		return false
+	}
+	p.addresses = p.addresses[:0]
+	p.column = ndmOutsideRecord
+	return true
+}
+
+func (p *ndmInterfaceParser) readAddress(value string) {
+	address, err := netip.ParseAddr(value)
+	if err != nil {
+		prefix, _ := netip.ParsePrefix(value)
+		address = prefix.Addr()
+	}
+	if address.Is4() && !address.IsUnspecified() && !address.IsLoopback() && !slices.Contains(p.addresses, address) {
+		p.addresses = append(p.addresses, address)
+	}
+}
+
+func ndmSystemName(previous, value string) string {
+	if previous != "" && previous != value {
+		return " " // Conflicting names must not match a kernel link.
+	}
+	return value
+}
+
+func ndmInterfaceLabel(value string) string {
+	if len(value) > 253 || strings.IndexFunc(value, unicode.IsControl) >= 0 {
+		return ""
+	}
+	return value
+}
+
+func (p *ndmInterfaceParser) flush() {
+	if !p.single && p.info.wireguard && len(p.addresses) > 1 {
+		p.info.assignedAddrs = slices.Clone(p.addresses)
+	}
+	for _, address := range p.addresses {
+		if previous, duplicate := p.records[address]; duplicate {
+			// A shared address cannot identify a link, but it can still
+			// provide conservative evidence of an uplink or VPN.
+			p.records[address] = ndmInterface{
+				record:    -1,
+				wireguard: previous.wireguard || p.info.wireguard,
+				defaultGW: previous.defaultGW || p.info.defaultGW,
+			}
+		} else {
+			p.records[address] = p.info
+		}
+	}
+	p.addresses = p.addresses[:0]
+	p.info = ndmInterface{record: p.info.record + 1}
 }
 
 // The KeeneticOS 5.0 CLI guide §2.2 shows a Configurator error[code]: message
@@ -486,120 +529,167 @@ func interfaceInventory(links []net.Interface, topology interfaceTopology, ndm m
 	for i := range links {
 		link := &links[i]
 		loopback := link.Flags&net.FlagLoopback != 0
-		if loopback && !needNDM {
-			continue
-		}
 		row := routerInterface{Name: link.Name, Up: link.Flags&net.FlagUp != 0}
-		var ips []interfaceAddress
-		if topology.ipv4Addrs != nil && topology.links[link.Index].name == link.Name {
-			ips = topology.ipv4Addrs[link.Index]
-		} else if needNDM {
-			// The fallback may give the local host the peer's prefix length.
-			// Use only exact local addresses for NDM matching, not subnets.
-			fallback, err := fallbackAddrs(link)
-			if err != nil {
-				complete = false
-			} else {
-				for _, raw := range fallback {
-					if ip, ok := raw.(*net.IPNet); ok {
-						if prefix := ipv4InterfacePrefix(ip); prefix.IsValid() {
-							ips = append(ips, interfaceAddress{prefix: prefix})
-						}
-					}
-				}
-			}
-		}
-		var subnets []netip.Prefix
-		blockLAN := false
-		for _, ip := range ips {
-			addr := ip.prefix.Addr()
-			if info := ndm[addr]; info.record != 0 {
-				if info.systemName == "" || info.systemName == link.Name {
-					blockLAN = blockLAN || info.wireguard || info.defaultGW
-				}
-				if owner, found := owners[addr]; found && owner != link.Name {
-					owners[addr] = ""
-				} else {
-					owners[addr] = link.Name
-				}
-			}
-			if !loopback && ip.usableSubnet {
-				if p := usableInterfacePrefix(addr, ip.prefix.Bits()); p.IsValid() {
-					subnets = append(subnets, p)
-				}
-			}
-		}
-		if blockLAN {
-			matches[link.Name] = ndmMatch{blockLAN: true}
+		ips, ok := inventoryAddresses(link, topology, needNDM, fallbackAddrs)
+		complete = complete && ok
+		if needNDM {
+			// Loopback is hidden, but its addresses still affect ownership.
+			recordNDMOwners(link.Name, ips, ndm, owners, matches)
 		}
 		if loopback {
 			continue
 		}
-		slices.SortFunc(subnets, func(a, b netip.Prefix) int {
-			if cmpAddr := a.Addr().Compare(b.Addr()); cmpAddr != 0 {
-				return cmpAddr
-			}
-			return cmp.Compare(a.Bits(), b.Bits())
-		})
-		if subnets = slices.Compact(subnets); len(subnets) > 0 {
-			row.IPv4Subnets = make([]string, len(subnets))
-			for i, prefix := range subnets {
-				row.IPv4Subnets[i] = prefix.String()
-			}
-		}
+		row.IPv4Subnets = inventorySubnets(ips)
 		result = append(result, row)
 	}
 	if complete {
-		var serverOwner string
-		var serverRecord int
-		for addr, name := range owners {
-			info := ndm[addr]
-			if name == "" || info.record <= 0 || info.systemName != "" && info.systemName != name {
-				continue
-			}
-			match := matches[name]
-			if info.vpnServer {
-				// Secondary addresses still count against a match even if NDM
-				// reported them on more than one interface.
-				if !slices.ContainsFunc(info.assignedAddrs, func(addr netip.Addr) bool {
-					owner, seen := owners[addr]
-					return seen && owner != name
-				}) {
-					serverOwner, serverRecord = name, info.record
-				}
-				info.vpnServer = false
-			}
-			if info.label != "" && info.systemName == "" {
-				switch {
-				case match.label == "" && !match.labelConflict:
-					match.label = info.label
-				case match.label != info.label:
-					match.label, match.labelConflict = "", true
-				}
-			}
-			if match.info.record != 0 && match.info.record != info.record {
-				// Do not combine role evidence from two records matched to
-				// one link; their display labels can still agree.
-				match.info = ndmInterface{record: -1}
-			} else {
-				match.info = info
-			}
-			matches[name] = match
+		resolveNDMMatches(ndm, owners, matches)
+	}
+	classifyInventory(result, links, topology, lan, matches, tunnelBridges)
+	slices.SortFunc(result, func(a, b routerInterface) int { return strings.Compare(a.Name, b.Name) })
+	return result
+}
+
+// inventoryAddresses reads the fallback only when a firmware match needs it.
+func inventoryAddresses(link *net.Interface, topology interfaceTopology, needNDM bool, fallbackAddrs func(*net.Interface) ([]net.Addr, error)) ([]interfaceAddress, bool) {
+	if topology.ipv4Addrs != nil && topology.links[link.Index].name == link.Name {
+		return topology.ipv4Addrs[link.Index], true
+	}
+	if !needNDM {
+		return nil, true
+	}
+	fallback, err := fallbackAddrs(link)
+	if err != nil {
+		return nil, false
+	}
+	// The fallback may give the local host the peer's prefix length.
+	// Use only exact local addresses for NDM matching, not subnets.
+	var ips []interfaceAddress
+	for _, raw := range fallback {
+		ip, ok := raw.(*net.IPNet)
+		if !ok {
+			continue
 		}
-		if serverOwner != "" {
-			match := matches[serverOwner]
-			if match.info.record == serverRecord {
-				match.info.vpnServer = true
-				matches[serverOwner] = match
-			}
+		if prefix := ipv4InterfacePrefix(ip); prefix.IsValid() {
+			ips = append(ips, interfaceAddress{prefix: prefix})
 		}
 	}
+	return ips, true
+}
+
+// recordNDMOwners also saves conservative LAN exclusions that do not require a complete lookup.
+func recordNDMOwners(name string, ips []interfaceAddress, ndm map[netip.Addr]ndmInterface, owners map[netip.Addr]string, matches map[string]ndmMatch) {
+	for _, ip := range ips {
+		addr := ip.prefix.Addr()
+		info := ndm[addr]
+		if info.record == 0 {
+			continue
+		}
+		if (info.wireguard || info.defaultGW) && ndmNameAgrees(info.systemName, name) {
+			matches[name] = ndmMatch{blockLAN: true}
+		}
+		if owner, found := owners[addr]; found && owner != name {
+			owners[addr] = ""
+		} else {
+			owners[addr] = name
+		}
+	}
+}
+
+// An unspecified firmware name does not rule out an address match.
+func ndmNameAgrees(systemName, linkName string) bool {
+	return systemName == "" || systemName == linkName
+}
+
+// inventorySubnets exports unique kernel subnets ordered by address then length.
+func inventorySubnets(ips []interfaceAddress) []string {
+	var subnets []netip.Prefix
+	for _, ip := range ips {
+		if !ip.usableSubnet {
+			continue
+		}
+		if prefix := usableInterfacePrefix(ip.prefix.Addr(), ip.prefix.Bits()); prefix.IsValid() {
+			subnets = append(subnets, prefix)
+		}
+	}
+	if len(subnets) == 0 {
+		return nil
+	}
+	slices.SortFunc(subnets, func(a, b netip.Prefix) int {
+		if cmpAddr := a.Addr().Compare(b.Addr()); cmpAddr != 0 {
+			return cmpAddr
+		}
+		return cmp.Compare(a.Bits(), b.Bits())
+	})
+	subnets = slices.Compact(subnets)
+	result := make([]string, len(subnets))
+	for i, prefix := range subnets {
+		result[i] = prefix.String()
+	}
+	return result
+}
+
+// resolveNDMMatches adds positive evidence only after every address lookup succeeded.
+func resolveNDMMatches(ndm map[netip.Addr]ndmInterface, owners map[netip.Addr]string, matches map[string]ndmMatch) {
+	var serverOwner string
+	var serverRecord int
+	for addr, name := range owners {
+		info := ndm[addr]
+		if name == "" || info.record <= 0 || !ndmNameAgrees(info.systemName, name) {
+			continue
+		}
+		if ndmServerOwnedByLink(info, name, owners) {
+			serverOwner, serverRecord = name, info.record
+		}
+		// Defer the server role until all matching records have been considered.
+		info.vpnServer = false
+		match := matches[name]
+		match.mergeRecord(info)
+		matches[name] = match
+	}
+	if serverOwner != "" {
+		match := matches[serverOwner]
+		if match.info.record == serverRecord {
+			match.info.vpnServer = true
+			matches[serverOwner] = match
+		}
+	}
+}
+
+func ndmServerOwnedByLink(info ndmInterface, name string, owners map[netip.Addr]string) bool {
+	// Secondary addresses still count against a match even if NDM
+	// reported them on more than one interface.
+	return info.vpnServer && !slices.ContainsFunc(info.assignedAddrs, func(addr netip.Addr) bool {
+		owner, seen := owners[addr]
+		return seen && owner != name
+	})
+}
+
+// mergeRecord keeps label agreement separate from conflicts in role evidence.
+func (match *ndmMatch) mergeRecord(info ndmInterface) {
+	if info.label != "" && info.systemName == "" && match.label != info.label {
+		if match.label == "" && !match.labelConflict {
+			match.label = info.label
+		} else {
+			match.label, match.labelConflict = "", true
+		}
+	}
+	if match.info.record != 0 && match.info.record != info.record {
+		// Do not combine role evidence from records matched to the same link.
+		match.info = ndmInterface{record: -1}
+	} else {
+		match.info = info
+	}
+}
+
+// classifyInventory applies evidence to the still-unsorted rows for non-loopback links.
+func classifyInventory(rows []routerInterface, links []net.Interface, topology interfaceTopology, lan model.LAN, matches map[string]ndmMatch, tunnelBridges map[int]bool) {
 	j := 0
 	for _, raw := range links {
 		if raw.Flags&net.FlagLoopback != 0 {
 			continue
 		}
-		row := &result[j]
+		row := &rows[j]
 		j++
 		link := topology.links[raw.Index]
 		if link.name != raw.Name {
@@ -610,10 +700,9 @@ func interfaceInventory(links []net.Interface, topology interfaceTopology, ndm m
 		blockLAN := match.blockLAN || tunnelBridges[raw.Index]
 		classifyInterface(row, link, match.info, lan, topology.routesKnown, link.name != "" && topology.defaults[raw.Index], blockLAN)
 	}
-	slices.SortFunc(result, func(a, b routerInterface) int { return strings.Compare(a.Name, b.Name) })
-	return result
 }
 
+// classifyInterface applies link role evidence in priority order.
 func classifyInterface(row *routerInterface, link kernelInterface, ndm ndmInterface, lan model.LAN, routesKnown, defaultRoute, blockLAN bool) {
 	row.Kind = link.kind
 	if row.Kind == "" && ndm.wireguard {
@@ -622,28 +711,42 @@ func classifyInterface(row *routerInterface, link kernelInterface, ndm ndmInterf
 	switch {
 	case lan.IsWAN(row.Name):
 		row.Role = "wan"
-	case ndm.vpnServer:
-		if row.Kind == "wireguard" && link.master == 0 {
+	case ndm.vpnServer, isVPNTunnelKind(row.Kind):
+		classifyVPNInterface(row, link.master, ndm.vpnServer, lan)
+	case !ndm.wireguard:
+		// Contradictory kind evidence rules out both LAN and WAN inference.
+		classifyUplinkOrLAN(row, link.master, lan.Interface, defaultRoute || ndm.defaultGW, routesKnown && !blockLAN)
+	}
+}
+
+// classifyVPNInterface only assigns a VPN role to standalone links.
+func classifyVPNInterface(row *routerInterface, master int, server bool, lan model.LAN) {
+	if master != 0 {
+		return
+	}
+	switch {
+	case server:
+		if row.Kind == "wireguard" {
 			row.Role = "vpn-server"
 		}
-	case isVPNTunnelKind(row.Kind):
-		// Neither the kernel kind nor NDM's Wireguard type says which way
-		// traffic goes. Explicitly enrolled ingress isn't an outbound suggestion.
-		if link.master == 0 && row.Name != lan.Interface && !slices.Contains(lan.AdditionalInterfaces, row.Name) {
-			row.Role = "vpn-candidate"
-		}
-	case ndm.wireguard:
-		// Contradictory evidence is not a safe LAN suggestion.
+	case row.Name != lan.Interface && !slices.Contains(lan.AdditionalInterfaces, row.Name):
+		// Tunnel kind alone does not establish traffic direction.
+		row.Role = "vpn-candidate"
+	}
+}
+
+// classifyUplinkOrLAN infers roles only for the supported LAN-capable kinds.
+func classifyUplinkOrLAN(row *routerInterface, master int, primaryLAN string, uplink, lanAllowed bool) {
+	switch row.Kind {
+	case "ether", "bridge", "vlan", "bond":
 	default:
-		switch row.Kind {
-		case "ether", "bridge", "vlan", "bond":
-			switch {
-			case defaultRoute || ndm.defaultGW:
-				row.Role = "wan"
-			case routesKnown && !blockLAN && link.master == 0 && (row.Kind == "bridge" || row.Name == lan.Interface):
-				row.Role = "lan"
-			}
-		}
+		return
+	}
+	switch {
+	case uplink:
+		row.Role = "wan"
+	case lanAllowed && master == 0 && (row.Kind == "bridge" || row.Name == primaryLAN):
+		row.Role = "lan"
 	}
 }
 
@@ -654,25 +757,7 @@ func isVPNTunnelKind(kind string) bool {
 // interfaceUplinkWarnings projects WAN, firmware and default-route hints onto
 // connected master/port families. It does not establish who uses the routes.
 func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, lan model.LAN, detected map[string]string) (warnings, manualWAN map[string]string, aliases map[string]bool) {
-	names := make(map[int]string, len(links))
-	manualWAN = make(map[string]string)
-	aliases = make(map[string]bool)
-	for _, link := range links {
-		info := topology.links[link.Index]
-		if info.name != link.Name {
-			continue // Do not attribute an old kernel index to a replacement device.
-		}
-		names[link.Index] = link.Name
-		for _, alias := range info.aliases {
-			if lan.IsWAN(alias) {
-				manualWAN[link.Name] = fmt.Sprintf("matches configured WAN alternative name %q", alias)
-				aliases[alias] = true
-			}
-		}
-		if lan.IsWAN(link.Name) {
-			manualWAN[link.Name] = "configured WAN interface"
-		}
-	}
+	names, manualWAN, aliases := configuredInterfaceUplinks(links, topology.links, lan)
 	neighbors := make(map[string][]string)
 	for _, link := range links {
 		name, master := names[link.Index], names[topology.links[link.Index].master]
@@ -697,6 +782,31 @@ func interfaceUplinkWarnings(links []net.Interface, topology interfaceTopology, 
 	}
 	extendUplinkWarnings(warnings, neighbors)
 	return warnings, manualWAN, aliases
+}
+
+// configuredInterfaceUplinks returns links confirmed by the topology snapshot
+// and their direct configured WAN evidence, including alternative names.
+func configuredInterfaceUplinks(links []net.Interface, topology map[int]kernelInterface, lan model.LAN) (names map[int]string, manualWAN map[string]string, aliases map[string]bool) {
+	names = make(map[int]string, len(links))
+	manualWAN = make(map[string]string)
+	aliases = make(map[string]bool)
+	for _, link := range links {
+		info := topology[link.Index]
+		if info.name != link.Name {
+			continue // Do not attribute an old kernel index to a replacement device.
+		}
+		names[link.Index] = link.Name
+		for _, alias := range info.aliases {
+			if lan.IsWAN(alias) {
+				manualWAN[link.Name] = fmt.Sprintf("matches configured WAN alternative name %q", alias)
+				aliases[alias] = true
+			}
+		}
+		if lan.IsWAN(link.Name) {
+			manualWAN[link.Name] = "configured WAN interface"
+		}
+	}
+	return names, manualWAN, aliases
 }
 
 func extendUplinkWarnings(warnings map[string]string, neighbors map[string][]string) {

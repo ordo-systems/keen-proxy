@@ -2,7 +2,6 @@ package model
 
 import (
 	"fmt"
-	"net/url"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -32,34 +31,32 @@ const GeoIPKindCategory = geoip.KindCategory
 // runtime updates report their unavailability rather than switching routes.
 func (c *Config) GeoIPDownloadConnection() (*Connection, error) {
 	id := c.GeoIP.DownloadVia
-	if id == "" || id == TargetDirect {
+	switch id {
+	case "", TargetDirect:
 		return nil, nil
-	}
-	if id == TargetBlock {
+	case TargetBlock:
 		return nil, fmt.Errorf("geoip.download_via: %q is not a download route", id)
 	}
 	if c.SubscriptionByID(id) != nil {
 		return nil, fmt.Errorf("geoip.download_via: %q is a subscription, not a standalone connection", id)
 	}
-	for i := range c.Connections {
-		cn := &c.Connections[i]
-		if cn.ID != id {
-			continue
-		}
-		if cn.Subscription != "" {
-			return nil, fmt.Errorf("geoip.download_via: %q is a subscription member, not a standalone connection", id)
-		}
-		switch cn.Type {
-		case ConnWireGuard, ConnAmneziaWG, ConnLink:
-			return cn, nil
-		case ConnSingBox:
-			if geoIPRawProfile(cn) {
-				return cn, nil
-			}
-		}
-		return nil, fmt.Errorf("geoip.download_via: %q is not a TCP-capable tunnel or bound router interface", id)
+	i := slices.IndexFunc(c.Connections, func(cn Connection) bool { return cn.ID == id })
+	if i < 0 {
+		return nil, fmt.Errorf("geoip.download_via: unknown connection %q", id)
 	}
-	return nil, fmt.Errorf("geoip.download_via: unknown connection %q", id)
+	cn := &c.Connections[i]
+	if cn.Subscription != "" {
+		return nil, fmt.Errorf("geoip.download_via: %q is a subscription member, not a standalone connection", id)
+	}
+	switch cn.Type {
+	case ConnWireGuard, ConnAmneziaWG, ConnLink:
+		return cn, nil
+	case ConnSingBox:
+		if geoIPRawProfile(cn) {
+			return cn, nil
+		}
+	}
+	return nil, fmt.Errorf("geoip.download_via: %q is not a TCP-capable tunnel or bound router interface", id)
 }
 
 func geoIPRawProfile(cn *Connection) bool {
@@ -135,29 +132,34 @@ func (d GeoIPDatabase) DisplayName() string {
 // A new configuration uses the built-in default states; built-ins introduced
 // after a configuration was written start disabled so routing does not change.
 func (g *GeoIP) defaults() {
-	fresh := len(g.Databases) == 0
-	if fresh && (g.URL != "" || g.File != "") {
-		dbip, _ := geoip.FindBuiltin("dbip")
-		if g.File != "" || g.URL != dbip.Source.(geoip.URLSource).URL {
-			legacy := GeoIPDatabase{ID: LegacyGeoIPID, Name: "Custom", URL: g.URL, File: g.File, Enabled: true}
-			if g.File != "" {
-				// A local file used to disable downloads entirely.
-				legacy.URL = ""
-			}
-			g.Databases = []GeoIPDatabase{legacy}
-			fresh = false
-		}
-		g.URL, g.File = "", ""
+	if len(g.Databases) == 0 {
+		g.migrateLegacyDatabase()
 	}
+	fresh := len(g.Databases) == 0
 	for _, b := range geoip.Builtins {
-		found := false
-		for _, d := range g.Databases {
-			found = found || d.ID == b.ID
-		}
-		if !found {
+		if !slices.ContainsFunc(g.Databases, func(d GeoIPDatabase) bool { return d.ID == b.ID }) {
 			g.Databases = append(g.Databases, GeoIPDatabase{ID: b.ID, Enabled: fresh && b.Enabled})
 		}
 	}
+}
+
+// migrateLegacyDatabase consumes the legacy fields only for an unconfigured list.
+func (g *GeoIP) migrateLegacyDatabase() {
+	file, url := g.File, g.URL
+	g.URL, g.File = "", ""
+	switch {
+	case file != "":
+		// A local file used to disable downloads entirely.
+		url = ""
+	case url == "":
+		return
+	default:
+		dbip, _ := geoip.FindBuiltin("dbip")
+		if url == dbip.Source.(geoip.URLSource).URL {
+			return
+		}
+	}
+	g.Databases = []GeoIPDatabase{{ID: LegacyGeoIPID, Name: "Custom", URL: url, File: file, Enabled: true}}
 }
 
 func (g GeoIP) validate(add func(string, ...any)) {
@@ -180,25 +182,29 @@ func (g GeoIP) validate(add func(string, ...any)) {
 		if utf8.RuneCountInString(d.Name) > 64 {
 			add("%s: name is longer than 64 characters", where)
 		}
-		if d.IsBuiltin() {
-			if d.URL != "" || d.File != "" || d.Name != "" || d.Kind != "" {
-				add("%s: built-in databases cannot change name, kind, url or file", where)
-			}
-			continue
+		d.validateSource(where, add)
+	}
+}
+
+// validateSource leaves built-in source metadata to the catalog.
+func (d GeoIPDatabase) validateSource(where string, add func(string, ...any)) {
+	if d.IsBuiltin() {
+		if d != (GeoIPDatabase{ID: d.ID, Enabled: d.Enabled}) {
+			add("%s: built-in databases cannot change name, kind, url or file", where)
 		}
-		if d.Kind != "" && d.Kind != GeoIPKindCategory {
-			add("%s: kind can only be %q", where, GeoIPKindCategory)
+		return
+	}
+	if d.Kind != "" && d.Kind != GeoIPKindCategory {
+		add("%s: kind can only be %q", where, GeoIPKindCategory)
+	}
+	switch {
+	case (d.URL == "") == (d.File == ""):
+		add("%s: set either url or file", where)
+	case d.URL != "":
+		if !validHTTPSDownloadURL(d.URL) {
+			add("%s: requires an HTTPS URL without user name or password", where)
 		}
-		switch {
-		case (d.URL == "") == (d.File == ""):
-			add("%s: set either url or file", where)
-		case d.URL != "":
-			u, err := url.Parse(d.URL)
-			if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
-				add("%s: requires an HTTPS URL without user name or password", where)
-			}
-		case !filepath.IsAbs(d.File):
-			add("%s: file must be an absolute path", where)
-		}
+	case !filepath.IsAbs(d.File):
+		add("%s: file must be an absolute path", where)
 	}
 }

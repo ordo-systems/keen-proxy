@@ -48,17 +48,23 @@ func Parse(r io.Reader) (Parsed, error) {
 	lr := &io.LimitedReader{R: r, N: MaxBytes + 1}
 	sc := bufio.NewScanner(lr)
 	sc.Buffer(make([]byte, 4096), 65536)
+	var scratch [8]string
+lines:
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") || strings.HasPrefix(line, "[") {
+		if line == "" || strings.IndexByte("#![", line[0]) >= 0 {
 			continue
 		}
-		if strings.Contains(line, "##") || strings.Contains(line, "#@#") || strings.Contains(line, "#?#") || strings.Contains(line, "#$#") {
-			p.Skipped++
-			continue
-		}
-		if i := strings.IndexByte(line, '#'); i >= 0 && i > 0 && (line[i-1] == ' ' || line[i-1] == '\t') {
-			line = strings.TrimSpace(line[:i])
+		if hash := strings.IndexByte(line, '#'); hash > 0 {
+			for _, marker := range [...]string{"##", "#@#", "#?#", "#$#"} {
+				if strings.Contains(line[hash:], marker) {
+					p.Skipped++
+					continue lines
+				}
+			}
+			if strings.IndexByte(" \t", line[hash-1]) >= 0 {
+				line = strings.TrimSpace(line[:hash])
+			}
 		}
 		allow := strings.HasPrefix(line, "@@||")
 		if allow {
@@ -67,7 +73,16 @@ func Parse(r io.Reader) (Parsed, error) {
 		if strings.HasPrefix(line, "||") && strings.HasSuffix(line, "^") {
 			line = strings.TrimSuffix(strings.TrimPrefix(line, "||"), "^")
 		}
-		fields := strings.Fields(line)
+		// Reuse fixed storage for short lines; wide lines use strings.Fields so
+		// the scratch slice never grows or retains a large backing array.
+		fields := scratch[:0]
+		for f := range strings.FieldsSeq(line) {
+			if len(fields) == len(scratch) {
+				fields = strings.Fields(line)
+				break
+			}
+			fields = append(fields, f)
+		}
 		if len(fields) > 1 {
 			if a, err := netip.ParseAddr(fields[0]); err == nil && (a.IsUnspecified() || a.IsLoopback()) {
 				fields = fields[1:]
@@ -107,9 +122,11 @@ func Parse(r io.Reader) (Parsed, error) {
 	}
 	return p, nil
 }
-func matches(domains []string, name string) bool {
+
+// matchesLowercase matches a lowercase name against sorted lowercase domain suffixes.
+func matchesLowercase(domains []string, name string) bool {
 	for {
-		name = strings.TrimSuffix(strings.ToLower(name), ".")
+		name = strings.TrimSuffix(name, ".")
 		if _, ok := slices.BinarySearch(domains, name); ok {
 			return true
 		}

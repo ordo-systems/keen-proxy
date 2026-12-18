@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -59,6 +60,96 @@ func dnsTestConnectProxy(t *testing.T, upstream net.Addr, connects *atomic.Int32
 func TestEncryptedDNSThroughEngineOutbound(t *testing.T) {
 	t.Run("HTTP1", func(t *testing.T) { testEncryptedDNSThroughEngineOutbound(t, false) })
 	t.Run("HTTP2", func(t *testing.T) { testEncryptedDNSThroughEngineOutbound(t, true) })
+}
+
+func TestCheckDNSActiveCoreReadiness(t *testing.T) {
+	var accepts, connects atomic.Int32
+	// The DNS destination is the proxy fixture itself. The proxy never forwards
+	// and records the CONNECT before completing the synchronous DoT dial.
+	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		want := r.Context().Value(http.LocalAddrContextKey).(net.Addr).String()
+		if r.Method != http.MethodConnect || r.RequestURI != want {
+			t.Errorf("proxy request = %s %s, want CONNECT %s", r.Method, r.RequestURI, want)
+		} else {
+			connects.Add(1)
+		}
+		http.Error(w, "fixture refuses CONNECT", http.StatusBadGateway)
+	}))
+	t.Cleanup(proxy.Close)
+	addr := proxy.Listener.Addr().(*net.TCPAddr)
+	if !addr.IP.Equal(net.IPv4(127, 0, 0, 1)) {
+		t.Fatal("proxy fixture must bind IPv4 loopback")
+	}
+	proxy.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			accepts.Add(1)
+		}
+	}
+	proxy.Start()
+
+	profile := map[string]any{"type": "http", "server": "127.0.0.1", "server_port": addr.Port}
+	cfg := &model.Config{
+		Connections: []model.Connection{{ID: "vpn", Type: model.ConnSingBox, Outbound: profile}},
+		DNS: model.DNS{Route: "connection", Connection: "vpn", Failure: "strict",
+			Upstreams: []string{"tls://" + addr.String()}},
+	}
+	cfg.Defaults()
+	raw, err := json.Marshal(map[string]any{"outbounds": []map[string]any{{
+		"type": "http", "tag": "vpn", "server": "127.0.0.1", "server_port": addr.Port,
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := &Daemon{cfg: cfg, log: slog.Default()}
+	d.live.Store(cfg)
+	if _, err := d.eng.Apply(raw); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.eng.Close() })
+	generation := d.eng.Generation()
+	if _, _, ok := d.eng.OutboundAt("vpn", generation); !ok {
+		t.Fatal("fixture tunnel is not present in the running engine")
+	}
+
+	probe := func(t *testing.T, wantHits int32) {
+		t.Helper()
+		beforeAccepts, beforeConnects := accepts.Load(), connects.Load()
+		got, err := d.CheckDNS(t.Context(), cfg.Clone())
+		gotAccepts, gotConnects := accepts.Load()-beforeAccepts, connects.Load()-beforeConnects
+		t.Logf("rcode=%s, proxy accepts=%d, CONNECT requests=%d", dns.RcodeToString[got.RCode], gotAccepts, gotConnects)
+		if err != nil || got.RCode != dns.RcodeServerFailure || got.Error != "SERVFAIL" || got.Route != "" ||
+			gotAccepts != wantHits || gotConnects != wantHits || d.eng.Generation() != generation {
+			t.Fatalf("check = %+v, %v; accepts=%d CONNECTs=%d, want SERVFAIL with no route and %d hits on each counter in the same generation",
+				got, err, gotAccepts, gotConnects, wantHits)
+		}
+	}
+	if !t.Run("ready", func(t *testing.T) { probe(t, 1) }) {
+		return
+	}
+	for _, tc := range []struct {
+		name  string
+		block func()
+	}{
+		{"startup", func() { d.startupBlocked = make(chan struct{}) }},
+		{"rollback", func() { d.rollbackPending = cfg }},
+		{"dependencies", func() { d.dependenciesPending = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Run("blocked", func(t *testing.T) {
+				d.mu.Lock()
+				startup, rollback, dependencies := d.startupBlocked, d.rollbackPending, d.dependenciesPending
+				tc.block()
+				d.mu.Unlock()
+				t.Cleanup(func() {
+					d.mu.Lock()
+					d.startupBlocked, d.rollbackPending, d.dependenciesPending = startup, rollback, dependencies
+					d.mu.Unlock()
+				})
+				probe(t, 0)
+			})
+			t.Run("restored", func(t *testing.T) { probe(t, 1) })
+		})
+	}
 }
 
 func testEncryptedDNSThroughEngineOutbound(t *testing.T, http2 bool) {

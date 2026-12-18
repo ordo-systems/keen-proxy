@@ -88,180 +88,206 @@ func connections(c *model.Config) (connOut, error) {
 	return connectionGraph(c, false)
 }
 
+// connectionCompiler holds the carrier index and ordered output for a single
+// compile. The index covers later and disabled carriers as well as active ones.
+type connectionCompiler struct {
+	connOut
+	disabled          map[string]bool
+	routerInterfaces  map[string]string
+	validateTransport bool
+	usedTags          map[string]bool // initialized only when emitting subscription egress
+}
+
 func connectionGraph(c *model.Config, validateTransport bool) (connOut, error) {
-	out := connOut{hosts: map[string]string{}}
-	var disabled map[string]bool
-	var routerInterfaces map[string]string
+	g := connectionCompiler{
+		connOut:           connOut{hosts: map[string]string{}},
+		disabled:          make(map[string]bool),
+		routerInterfaces:  make(map[string]string),
+		validateTransport: validateTransport,
+	}
+	g.indexCarriers(c)
 	for i := range c.Connections {
 		cn := &c.Connections[i]
-		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
-			if disabled == nil {
-				disabled = make(map[string]bool)
-			}
-			disabled[cn.ID] = true
-		}
-		if iface := cn.RouterCarrierInterface(); iface != "" {
-			if routerInterfaces == nil {
-				routerInterfaces = make(map[string]string)
-			}
-			routerInterfaces[cn.ID] = iface
-		}
-	}
-	addServer := func(cn *model.Connection, host string, exemptLAN bool) {
-		if _, seen := out.hosts[cn.ID]; !seen && host != "" {
-			out.hosts[cn.ID] = host
-		}
-		// The nested server is reached inside its carrier, not on the WAN, so it
-		// never adds a destination exemption of its own. Host metadata is still
-		// kept above for country lookup. A WARP-in-WARP peer may share the
-		// carrier's public address: the carrier's own exemption already covers
-		// that literal, so sharing adds no new exposure. An unrelated standalone
-		// profile can still justify its independent exemption for the same IP.
-		if !exemptLAN || cn.Detour != "" {
-			return
-		}
-		if a, err := netip.ParseAddr(host); err == nil {
-			a = a.Unmap()
-			if a.Is4() {
-				out.servers = append(out.servers, a)
-			}
-		}
-	}
-	// addConnection takes ownership of o. Native carriers own the dial;
-	// router carriers only pin the source socket. A disabled router carrier
-	// replaces the source transport with a block at its original tag.
-	addConnection := func(cn *model.Connection, o obj, endpoint bool) {
-		if tag := cn.Detour; tag != "" {
-			if iface := routerInterfaces[tag]; iface != "" {
-				if disabled[tag] && !validateTransport {
-					out.blockedRouterTransports = true
-					clear(o)
-					o["type"] = "block"
-					endpoint = false
-				} else {
-					o["bind_interface"] = iface
-				}
-			} else {
-				if disabled[tag] {
-					tag = model.TargetBlock
-					out.blockedDetour = true
-				}
-				o["detour"] = tag
-			}
-		}
-		o["tag"] = cn.ID
-		if endpoint {
-			out.endpoints = append(out.endpoints, o)
-		} else {
-			out.outbounds = append(out.outbounds, o)
-		}
-	}
-	addOutbound := func(cn *model.Connection, o obj) {
-		// Collect metadata before a disabled carrier can replace the object.
-		if host, ok := o["server"].(string); ok {
-			// A LAN application may connect to the same SOCKS server using
-			// its own routing rule. The router's dial does not enter via LAN.
-			addServer(cn, host, o["type"] != "socks")
-		}
-		addConnection(cn, o, false)
-	}
-	var usedTags map[string]bool
-	for i := range c.Connections {
-		cn := &c.Connections[i]
-		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
+		if inactiveConnection(c, cn) {
 			continue
 		}
 		if cn.Subscription != "" {
-			member, err := subscriptionMember(cn)
-			if errors.Is(err, links.ErrLegacyTLSDisabled) {
-				return out, &linkTLSError{connection: cn.ID, feedMember: true}
-			}
-			if err != nil {
-				return out, fmt.Errorf("connection %q: %w", cn.ID, err)
-			}
-			if usedTags == nil {
-				usedTags = make(map[string]bool, len(c.Connections))
-				for _, other := range c.Connections {
-					usedTags[other.ID] = true
-				}
-			}
-			baseTag := "keenproxy-subscription-egress-" + cn.ID
-			tag := baseTag
-			for i := 1; usedTags[tag]; i++ {
-				tag = baseTag + "-" + strconv.Itoa(i)
-			}
-			usedTags[tag] = true
-			member["tag"], member["detour"] = cn.ID, tag
-			egress := obj{"type": "subscription-egress", "tag": tag}
-			if lan := c.LAN.IngressInterfaces(); len(lan) > 0 {
-				egress["lan_interfaces"] = lan
-			}
-			// sing-box does not apply socket options at the proxy when it uses a detour.
-			for _, field := range [...]string{"connect_timeout", "tcp_fast_open", "tcp_multi_path", "udp_fragment", "domain_strategy"} {
-				if value, ok := member[field]; ok {
-					egress[field] = value
-				}
-			}
-			out.outbounds = append(out.outbounds, member, egress)
-			// Keep country lookup without letting feeds install LAN interception bypasses.
-			if host, ok := member["server"].(string); ok && host != "" {
-				out.hosts[cn.ID] = host
+			if err := g.addSubscription(c, cn); err != nil {
+				return g.connOut, err
 			}
 			continue
 		}
-		switch cn.Type {
-		case model.ConnWireGuard:
-			if problems := model.WireGuardProblems(cn.WireGuard); len(problems) > 0 {
-				return out, &WireGuardError{Connection: cn.ID, Problems: problems}
-			}
-			ep, host, err := wireGuard(cn)
-			if err != nil {
-				return out, fmt.Errorf("connection %q: wireguard: %w", cn.ID, err)
-			}
-			addServer(cn, host, true)
-			addConnection(cn, ep, true)
-		case model.ConnAmneziaWG:
-			e, err := awg.Parse(cn.AmneziaWG)
-			if err != nil {
-				return out, fmt.Errorf("connection %q: amneziawg: %w", cn.ID, err)
-			}
-			for _, peer := range e["peers"].([]map[string]any) {
-				addServer(cn, peer["address"].(string), true)
-			}
-			addConnection(cn, e, true)
-		case model.ConnLink:
-			o, err := links.Parse(cn.Link)
-			if errors.Is(err, links.ErrMalformedQuery) {
-				return out, &LinkQueryError{Connection: cn.ID}
-			}
-			if errors.Is(err, links.ErrLegacyTLSDisabled) {
-				return out, &linkTLSError{connection: cn.ID}
-			}
-			if err != nil {
-				return out, fmt.Errorf("connection %q: %w", cn.ID, err)
-			}
-			addOutbound(cn, o)
-		case model.ConnSingBox:
-			if cn.Outbound != nil {
-				addOutbound(cn, maps.Clone(cn.Outbound))
-			} else {
-				e := maps.Clone(cn.Endpoint)
-				addConnection(cn, e, true)
-				peers, _ := e["peers"].([]any)
-				for _, p := range peers {
-					if pm, ok := p.(map[string]any); ok {
-						if host, ok := pm["address"].(string); ok {
-							addServer(cn, host, true)
-						}
-					}
-				}
-			}
+		if err := g.addStandalone(cn); err != nil {
+			return g.connOut, err
 		}
 	}
-	if out.blockedDetour {
-		out.outbounds = append(out.outbounds, blockOutbound())
+	if g.blockedDetour {
+		g.outbounds = append(g.outbounds, blockOutbound())
 	}
-	return out, nil
+	return g.connOut, nil
+}
+
+func inactiveConnection(c *model.Config, cn *model.Connection) bool {
+	return cn.Disabled || c.FeedDisabled(cn.Subscription)
+}
+
+func (g *connectionCompiler) indexCarriers(c *model.Config) {
+	for i := range c.Connections {
+		cn := &c.Connections[i]
+		if inactiveConnection(c, cn) {
+			g.disabled[cn.ID] = true
+		}
+		if iface := cn.RouterCarrierInterface(); iface != "" {
+			g.routerInterfaces[cn.ID] = iface
+		}
+	}
+}
+
+func (g *connectionCompiler) addServer(cn *model.Connection, host string, exemptLAN bool) {
+	if host == "" {
+		return
+	}
+	if g.hosts[cn.ID] == "" {
+		g.hosts[cn.ID] = host
+	}
+	// A nested server is reached inside its carrier, not on the WAN. Keep
+	// country lookup metadata from its first peer without opening a LAN bypass.
+	if exemptLAN && cn.Detour == "" {
+		addr, _ := netip.ParseAddr(host)
+		addr = addr.Unmap()
+		if addr.Is4() {
+			g.servers = append(g.servers, addr)
+		}
+	}
+}
+
+// addTransport takes ownership of o. Native carriers own the dial; router
+// carriers only pin the source socket. At runtime a disabled router carrier
+// replaces the source transport with a block at its original tag.
+func (g *connectionCompiler) addTransport(cn *model.Connection, o obj, endpoint bool) {
+	if tag := cn.Detour; tag != "" {
+		if iface := g.routerInterfaces[tag]; iface != "" {
+			if g.disabled[tag] && !g.validateTransport {
+				g.blockedRouterTransports = true
+				clear(o)
+				o["type"] = "block"
+				endpoint = false
+			} else {
+				o["bind_interface"] = iface
+			}
+		} else {
+			if g.disabled[tag] {
+				tag = model.TargetBlock
+				g.blockedDetour = true
+			}
+			o["detour"] = tag
+		}
+	}
+	o["tag"] = cn.ID
+	if endpoint {
+		g.endpoints = append(g.endpoints, o)
+	} else {
+		g.outbounds = append(g.outbounds, o)
+	}
+}
+
+func (g *connectionCompiler) addOutbound(cn *model.Connection, o obj) {
+	// Collect metadata before a disabled carrier can replace the object. A
+	// LAN application using the same SOCKS server still needs its own route.
+	host, _ := o["server"].(string)
+	g.addServer(cn, host, o["type"] != "socks")
+	g.addTransport(cn, o, false)
+}
+
+func (g *connectionCompiler) addRaw(cn *model.Connection) {
+	if cn.Outbound != nil {
+		g.addOutbound(cn, maps.Clone(cn.Outbound))
+		return
+	}
+	e := maps.Clone(cn.Endpoint)
+	g.addTransport(cn, e, true)
+	// Read peers from the emitted object: a router block has no peers.
+	peers, _ := e["peers"].([]any)
+	for _, peer := range peers {
+		p, _ := peer.(obj)
+		host, _ := p["address"].(string)
+		g.addServer(cn, host, true)
+	}
+}
+
+func (g *connectionCompiler) addStandalone(cn *model.Connection) error {
+	switch cn.Type {
+	case model.ConnWireGuard:
+		e, host, err := wireGuard(cn)
+		if err != nil {
+			return err
+		}
+		g.addServer(cn, host, true)
+		g.addTransport(cn, e, true)
+	case model.ConnAmneziaWG:
+		e, err := awg.Parse(cn.AmneziaWG)
+		if err != nil {
+			return fmt.Errorf("connection %q: amneziawg: %w", cn.ID, err)
+		}
+		for _, peer := range e["peers"].([]obj) {
+			g.addServer(cn, peer["address"].(string), true)
+		}
+		g.addTransport(cn, e, true)
+	case model.ConnLink:
+		o, err := links.Parse(cn.Link)
+		if err != nil {
+			return connectionProfileError(cn, err)
+		}
+		g.addOutbound(cn, o)
+	case model.ConnSingBox:
+		g.addRaw(cn)
+	}
+	return nil
+}
+
+// connectionProfileError keeps saved-link repair messages free of link details.
+func connectionProfileError(cn *model.Connection, err error) error {
+	switch {
+	case errors.Is(err, links.ErrMalformedQuery):
+		return &LinkQueryError{Connection: cn.ID}
+	case errors.Is(err, links.ErrLegacyTLSDisabled):
+		return &linkTLSError{connection: cn.ID, feedMember: cn.Subscription != ""}
+	default:
+		return fmt.Errorf("connection %q: %w", cn.ID, err)
+	}
+}
+
+func (g *connectionCompiler) addSubscription(c *model.Config, cn *model.Connection) error {
+	member, err := subscriptionMember(cn)
+	if err != nil {
+		return connectionProfileError(cn, err)
+	}
+	if g.usedTags == nil {
+		g.usedTags = make(map[string]bool, len(c.Connections))
+		for i := range c.Connections {
+			g.usedTags[c.Connections[i].ID] = true
+		}
+	}
+	baseTag := "keenproxy-subscription-egress-" + cn.ID
+	tag := baseTag
+	for i := 1; g.usedTags[tag]; i++ {
+		tag = baseTag + "-" + strconv.Itoa(i)
+	}
+	g.usedTags[tag] = true
+	member["tag"], member["detour"] = cn.ID, tag
+	egress := obj{"type": "subscription-egress", "tag": tag, "lan_interfaces": c.LAN.IngressInterfaces()}
+	// sing-box applies these socket options at the detour, not at the proxy.
+	for _, field := range [...]string{"connect_timeout", "tcp_fast_open", "tcp_multi_path", "udp_fragment", "domain_strategy"} {
+		if value, ok := member[field]; ok {
+			egress[field] = value
+		}
+	}
+	g.outbounds = append(g.outbounds, member, egress)
+	// Keep country lookup without letting feeds install LAN interception bypasses.
+	if host, _ := member["server"].(string); host != "" {
+		g.hosts[cn.ID] = host
+	}
+	return nil
 }
 
 // subscriptionMember revalidates persisted feed profiles before giving them
@@ -290,13 +316,16 @@ func subscriptionMember(cn *model.Connection) (obj, error) {
 	return nil, ErrSubscriptionProfile
 }
 
-// wireGuard translates a checked tunnel into a sing-box userspace endpoint
-// and returns the peer host. A bad endpoint is an error, never port 0.
+// wireGuard checks and translates a tunnel into a sing-box userspace endpoint
+// and returns its peer host. A bad endpoint is an error, never port 0.
 func wireGuard(cn *model.Connection) (obj, string, error) {
 	wg := cn.WireGuard
+	if problems := model.WireGuardProblems(wg); len(problems) > 0 {
+		return nil, "", &WireGuardError{Connection: cn.ID, Problems: problems}
+	}
 	host, p, err := model.ParseHostPort(wg.Peer.Endpoint)
 	if err != nil {
-		return nil, "", fmt.Errorf("peer.endpoint: %w", err)
+		return nil, "", fmt.Errorf("connection %q: wireguard: %w", cn.ID, fmt.Errorf("peer.endpoint: %w", err))
 	}
 	allowed := wg.Peer.AllowedIPs
 	if len(allowed) == 0 {

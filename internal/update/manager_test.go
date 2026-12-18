@@ -242,6 +242,42 @@ func TestScheduledInstallDoesNotStartAfterMinute(t *testing.T) {
 	}
 }
 
+func TestScheduledInstallWarnsWhenBusyRecoveryFails(t *testing.T) {
+	m := fixtureManager(t)
+	var logs bytes.Buffer
+	m.log = slog.New(slog.NewTextHandler(&logs, nil))
+	now := time.Date(2026, 11, 7, 4, 30, 0, 0, time.Local)
+	if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
+		t.Fatal(err)
+	}
+	m.client = &http.Client{Transport: releaseTransport(func(*http.Request) (*http.Response, error) {
+		body := releaseAssetBody("v0.5.0", "keenproxy-linux-arm64", "SHA256SUMS", "S99keenproxy", "install.sh")
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	originalSync := syncFile
+	t.Cleanup(func() { syncFile = originalSync })
+	const restoreFailure = "synthetic restore failure"
+	m.start = func(installState, releaseIdentity) error {
+		// Let the initial attempt persist, then fail only the restoration.
+		syncFile = func(*os.File) error { return errors.New(restoreFailure) }
+		return ErrBusy
+	}
+
+	if m.scheduled(t.Context(), func() time.Time { return now }) {
+		t.Error("requested a retry despite failure to restore the previous attempt state")
+	}
+	if s, err := m.settings(); err != nil || s.AttemptDate != "2026-11-07" {
+		t.Errorf("expected persisted attempt to survive failed recovery: %+v, %v", s, err)
+	}
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, ErrBusy.Error()) &&
+			strings.Contains(line, restoreFailure) {
+			return
+		}
+	}
+	t.Errorf("expected a warning with both the busy and recovery errors; got %q", logs.String())
+}
+
 func TestRollbackDisablesAutoInstallOnlyWhenAccepted(t *testing.T) {
 	m := fixtureManager(t)
 	prefs := Preferences{Enabled: true, Time: "04:30"}

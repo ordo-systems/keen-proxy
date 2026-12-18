@@ -51,91 +51,15 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 		backup.LAN.ConfirmedLANs = nil
 		backup.LAN.StrictIngress = true
 	}
-	c = &backup
 	name := "keenproxy-backup.yaml"
 	redacted := r.URL.Query().Get("redacted") == "1"
 	if redacted {
-		// An intentionally non-restorable support file. Clear entire connection
-		// profiles, including AmneziaWG text, instead of guessing secret field names.
-		cp := c.Clone()
-		cp.API.TLSCertFile, cp.API.TLSKeyFile = "", ""
-		cp.LocalPresets = nil
-		cp.GeoSiteURL = ""
-		cp.NativeRuleSets = nil
-		aliases := make(map[string]string)
-		alias := func(kind, name string) string {
-			if name == "" {
-				return ""
-			}
-			key := kind + "\x00" + name
-			if value, exists := aliases[key]; exists {
-				return value
-			}
-			value := kind + ":" + strconv.Itoa(len(aliases)+1)
-			aliases[key] = value
-			return value
-		}
-		cp.NDMSPolicy = alias("ndms-policy", cp.NDMSPolicy)
-		for i := range cp.NDMSProfiles {
-			cp.NDMSProfiles[i].ID = alias("ndms-policy", cp.NDMSProfiles[i].ID)
-		}
-		cp.LAN.Interface = alias("interface", cp.LAN.Interface)
-		cp.LAN.WAN = alias("interface", cp.LAN.WAN)
-		for i, name := range cp.LAN.AdditionalInterfaces {
-			cp.LAN.AdditionalInterfaces[i] = alias("interface", name)
-		}
-		for i, name := range cp.LAN.AdditionalWANs {
-			cp.LAN.AdditionalWANs[i] = alias("interface", name)
-		}
-		// Clients.vue can store a detected kernel name as a network label.
-		// Alias every network name in the support-only export without guessing
-		// where the label came from; ordinary backups keep the original.
-		for i := range cp.Networks {
-			cp.Networks[i].Name = alias("network", cp.Networks[i].Name)
-			cp.Networks[i].DirectSourceIPv4, cp.Networks[i].DirectSourceIPv6 = "", ""
-		}
-		for i := range cp.Clients {
-			cp.Clients[i].DirectSourceIPv4, cp.Clients[i].DirectSourceIPv6 = "", ""
-		}
-		cp.DNS.Upstreams = []string{"REDACTED"}
-		cp.DNS.ClientIPUpstream = ""
-		cp.DNS.UDPFallback = ""
-		cp.DNS.BypassSources = nil
-		cp.OpenWrtScope = nil
-		cp.InterceptionBypass = nil
-		for i := range cp.GeoIP.Databases {
-			if cp.GeoIP.Databases[i].URL != "" {
-				cp.GeoIP.Databases[i].URL = "REDACTED"
-			}
-		}
-		cp.Failover.URL = "REDACTED"
-		for i := range cp.Filters.Sources {
-			cp.Filters.Sources[i].URL = "REDACTED"
-		}
-		for i := range cp.Subscriptions {
-			cp.Subscriptions[i].URL = "REDACTED"
-		}
-		for i := range cp.Connections {
-			cn := &cp.Connections[i]
-			cn.Link = "REDACTED"
-			cn.WireGuard = nil
-			cn.Outbound = nil
-			cn.Endpoint = nil
-			cn.TrustTunnel = nil
-			cn.AmneziaWG = ""
-		}
-		for i := range cp.Groups {
-			cp.Groups[i].DisabledEntries = nil
-			cp.Groups[i].NativeRuleSets = nil
-			for j, id := range cp.Groups[i].NDMSProfiles {
-				cp.Groups[i].NDMSProfiles[j] = alias("ndms-policy", id)
-			}
-		}
-		c = cp
+		c = redactedYAMLConfig(&backup)
 		name = "keenproxy-support-redacted.yaml"
 	} else {
 		// Change only the backup's wire version, not the live snapshot.
-		c.SchemaVersion = portableSchemaVersion
+		backup.SchemaVersion = portableSchemaVersion
+		c = &backup
 	}
 	raw, err := c.Marshal()
 	if err != nil {
@@ -149,6 +73,91 @@ func (s *Server) yamlExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`"`)
 	w.Write(raw)
+}
+
+// redactedYAMLConfig strips sensitive fields without changing the applied snapshot.
+func redactedYAMLConfig(backup *model.Config) *model.Config {
+	cp := backup.Clone()
+	redactYAMLTopology(cp)
+	cp.API.TLSCertFile, cp.API.TLSKeyFile = "", ""
+	cp.LocalPresets = nil
+	cp.GeoSiteURL = ""
+	cp.NativeRuleSets = nil
+	for i := range cp.Clients {
+		cp.Clients[i].DirectSourceIPv4, cp.Clients[i].DirectSourceIPv6 = "", ""
+	}
+	cp.DNS.Upstreams = []string{"REDACTED"}
+	cp.DNS.ClientIPUpstream = ""
+	cp.DNS.UDPFallback = ""
+	cp.DNS.BypassSources = nil
+	cp.OpenWrtScope = nil
+	cp.InterceptionBypass = nil
+	for i := range cp.GeoIP.Databases {
+		if cp.GeoIP.Databases[i].URL != "" {
+			cp.GeoIP.Databases[i].URL = "REDACTED"
+		}
+	}
+	cp.Failover.URL = "REDACTED"
+	for i := range cp.Filters.Sources {
+		cp.Filters.Sources[i].URL = "REDACTED"
+	}
+	for i := range cp.Subscriptions {
+		cp.Subscriptions[i].URL = "REDACTED"
+	}
+	// Clear entire profiles, including AmneziaWG text, rather than guessing secret fields.
+	for i := range cp.Connections {
+		cn := &cp.Connections[i]
+		cn.Link = "REDACTED"
+		cn.WireGuard = nil
+		cn.Outbound = nil
+		cn.Endpoint = nil
+		cn.TrustTunnel = nil
+		cn.AmneziaWG = ""
+	}
+	return cp
+}
+
+// redactYAMLTopology aliases names and references in a private copy. Numbering
+// is shared across kinds and assigned in first-use order within this export.
+func redactYAMLTopology(cp *model.Config) {
+	aliases := make(map[string]string)
+	alias := func(kind, name string) string {
+		if name == "" {
+			return ""
+		}
+		key := kind + "\x00" + name
+		if value, exists := aliases[key]; exists {
+			return value
+		}
+		value := kind + ":" + strconv.Itoa(len(aliases)+1)
+		aliases[key] = value
+		return value
+	}
+	cp.NDMSPolicy = alias("ndms-policy", cp.NDMSPolicy)
+	for i := range cp.NDMSProfiles {
+		cp.NDMSProfiles[i].ID = alias("ndms-policy", cp.NDMSProfiles[i].ID)
+	}
+	cp.LAN.Interface = alias("interface", cp.LAN.Interface)
+	cp.LAN.WAN = alias("interface", cp.LAN.WAN)
+	for i, name := range cp.LAN.AdditionalInterfaces {
+		cp.LAN.AdditionalInterfaces[i] = alias("interface", name)
+	}
+	for i, name := range cp.LAN.AdditionalWANs {
+		cp.LAN.AdditionalWANs[i] = alias("interface", name)
+	}
+	// Clients.vue can store a detected kernel name as a network label.
+	// Alias every network name without guessing where the label came from.
+	for i := range cp.Networks {
+		cp.Networks[i].Name = alias("network", cp.Networks[i].Name)
+		cp.Networks[i].DirectSourceIPv4, cp.Networks[i].DirectSourceIPv6 = "", ""
+	}
+	for i := range cp.Groups {
+		cp.Groups[i].DisabledEntries = nil
+		cp.Groups[i].NativeRuleSets = nil
+		for j, id := range cp.Groups[i].NDMSProfiles {
+			cp.Groups[i].NDMSProfiles[j] = alias("ndms-policy", id)
+		}
+	}
 }
 
 // previousConfig returns the optional prior configuration as an uncached draft candidate.

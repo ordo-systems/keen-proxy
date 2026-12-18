@@ -1,14 +1,12 @@
 package netfilter
 
 import (
-	"context"
-	"errors"
+	"cmp"
 	"fmt"
 	"maps"
 	"net"
 	"net/netip"
 	"slices"
-	"time"
 
 	"github.com/vishvananda/netlink"
 	"go4.org/netipx"
@@ -17,93 +15,6 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/wanroles"
 )
-
-// ReadTopology resolves eligible ingress against a fresh link and route view.
-// Policy defaults protect ingress but do not grant destination exceptions.
-func ReadTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, false, true, "")
-}
-
-// ReadScopedTopology verifies the dedicated DNS address on the eligible ingress,
-// even on installations with only one configured LAN interface.
-func ReadScopedTopology(lan model.LAN, scope *model.OpenWrtScope) (Topology, error) {
-	return readTopology(lan, scope, false, false, "")
-}
-
-func readScopedConfigTopology(cfg *model.Config) (Topology, error) {
-	return readTopology(cfg.LAN, cfg.OpenWrtScope, false, false, scopedDirectCarrier(cfg))
-}
-
-func readFakeIPTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, true, true, "")
-}
-
-func readNativeTopology(lan model.LAN) (Topology, error) {
-	return readTopology(lan, nil, false, false, "")
-}
-
-func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy bool, scopeCarrier string) (Topology, error) {
-	h, err := netlink.NewHandle(unix.NETLINK_ROUTE)
-	if err != nil {
-		return Topology{}, err
-	}
-	defer h.Close()
-	if err := h.SetSocketTimeout(time.Second); err != nil {
-		return Topology{}, err
-	}
-	links, err := h.LinkList()
-	if err != nil {
-		return Topology{}, err
-	}
-	names := lan.IngressInterfaces()
-	interfaces := make([]net.Interface, 0, len(links))
-	addrs := make(map[int][]netlink.Addr, len(names))
-	for _, link := range links {
-		a := link.Attrs()
-		interfaces = append(interfaces, net.Interface{Index: a.Index, Name: a.Name, Flags: a.Flags, HardwareAddr: a.HardwareAddr, MTU: a.MTU})
-	}
-	addresses, err := h.AddrList(nil, netlink.FAMILY_ALL)
-	if err != nil {
-		return Topology{}, err
-	}
-	for _, addr := range addresses {
-		addrs[addr.LinkIndex] = append(addrs[addr.LinkIndex], addr)
-	}
-	roles := wanroles.Read(context.Background(), interfaces)
-	singleIngress := scope == nil && len(lan.AdditionalInterfaces) == 0
-	routes, err := readTopologyRoutes(h.RouteListFilteredIter, singleIngress)
-	if err != nil {
-		return Topology{}, err
-	}
-	return topologyFromSnapshot(links, routes, addrs, nil, roles, lan, scope, trackPrimary, legacy, scopeCarrier)
-}
-
-// Keep IPv4 destination routes, but include unicast defaults in both families
-// as ingress exclusion signals. An unsupported IPv6 family has no such routes.
-func readTopologyRoutes(list func(int, *netlink.Route, uint64, func(netlink.Route) bool) error, singleIngress bool) ([]netlink.Route, error) {
-	filter := netlink.Route{Table: unix.RT_TABLE_UNSPEC}
-	var routes []netlink.Route
-	err := list(netlink.FAMILY_V4, &filter, netlink.RT_FILTER_TABLE, func(route netlink.Route) bool {
-		if route.Table == unix.RT_TABLE_LOCAL || !singleIngress && route.Table == unix.RT_TABLE_MAIN || isDefaultRoute(route) {
-			routes = append(routes, route)
-		}
-		return true
-	})
-	if err != nil {
-		return nil, err
-	}
-	err = list(netlink.FAMILY_V6, &filter, netlink.RT_FILTER_TABLE, func(route netlink.Route) bool {
-		if isDefaultRoute(route) {
-			route.Family = netlink.FAMILY_V6
-			routes = append(routes, route)
-		}
-		return true
-	})
-	if err != nil && !errors.Is(err, unix.EAFNOSUPPORT) && !errors.Is(err, unix.EPROTONOSUPPORT) && !errors.Is(err, unix.EOPNOTSUPP) {
-		return nil, fmt.Errorf("read IPv6 default routes: %w", err)
-	}
-	return routes, nil
-}
 
 func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error, roles wanroles.View, lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy bool, scopeCarrier string) (Topology, error) {
 	manual := manualUplinks(links, lan)
@@ -170,13 +81,20 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 			}
 		}
 	}
+	setScopedTopology(&topology, links, addrs, scope, carrierReason)
+	return topology, nil
+}
+
+// Scope availability is separate from ordinary ingress and reports a carrier
+// conflict before checking the scope's own interface and address.
+func setScopedTopology(topology *Topology, links []netlink.Link, addrs map[int][]netlink.Addr, scope *model.OpenWrtScope, carrierReason string) {
 	if carrierReason != "" {
 		topology.ScopeCarrierConflict = true
 		topology.ScopeUnavailable = carrierReason
-		return topology, nil
+		return
 	}
 	if scope == nil || !slices.Contains(topology.Ingress.Interfaces, scope.Ingress) {
-		return topology, nil
+		return
 	}
 	listen, _ := netip.ParseAddrPort(scope.DNSListen)
 	for _, link := range links {
@@ -187,13 +105,12 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 		for _, addr := range addrs[attr.Index] {
 			if ip, ok := netip.AddrFromSlice(addr.IP); ok && ip.Unmap() == listen.Addr() {
 				topology.ScopeIfIndex = attr.Index
-				return topology, nil
+				return
 			}
 		}
 		break
 	}
 	topology.ScopeUnavailable = fmt.Sprintf("scoped DNS listen address %s is not assigned to ingress %q", listen.Addr(), scope.Ingress)
-	return topology, nil
 }
 
 func localHostPrefixes(routes []netlink.Route) ([]netip.Prefix, error) {
@@ -246,10 +163,11 @@ func defaultEgress(routes []netlink.Route, forIngress bool) (map[int]int, error)
 				egress[index] = route.Table
 			}
 		}
+		identified := len(route.MultiPath) > 0
 		if route.LinkIndex > 0 {
 			add(route.LinkIndex)
+			identified = true
 		}
-		identified := route.LinkIndex > 0 || len(route.MultiPath) > 0
 		for _, hop := range route.MultiPath {
 			if hop == nil || hop.LinkIndex <= 0 {
 				identified = false
@@ -388,17 +306,16 @@ func ingressProtection(links []netlink.Link, routes []netlink.Route, manual map[
 	protected := make(map[string]string, len(manual)+len(byRoute)+len(byFirmware))
 	for _, link := range links {
 		a := link.Attrs()
-		if reason := manual[a.Index]; reason != "" {
-			protected[a.Name] = reason
-		} else if reason := byFirmware[a.Index]; reason != "" {
-			protected[a.Name] = reason
-		} else if reason := byRoute[a.Index]; reason != "" {
-			protected[a.Name] = reason
-		} else if incomplete != nil {
+		reason := cmp.Or(manual[a.Index], byFirmware[a.Index], byRoute[a.Index])
+		if reason == "" {
+			if incomplete == nil {
+				continue
+			}
 			// The unseen nexthop could be this link; fail closed for both
 			// interception and scoped/FakeIP socket authorization.
-			protected[a.Name] = incomplete.Error()
+			reason = incomplete.Error()
 		}
+		protected[a.Name] = reason
 	}
 	return protected, confirmable, legacyOnLink
 }
@@ -448,55 +365,51 @@ func ingressSelection(links []netlink.Link, addrs map[int][]netlink.Addr, addrEr
 	names := lan.IngressInterfaces()
 	// Keep the eligible names in the same buffer, in configured order.
 	out := IngressSelection{Interfaces: names[:0]}
-	skip := func(name, reason string) {
-		out.Skipped = append(out.Skipped, IngressSkip{Interface: name, Reason: reason})
-	}
 	byName := make(map[string]netlink.Link, len(links))
 	for _, link := range links {
 		byName[link.Attrs().Name] = link
 	}
 	for _, name := range names {
-		if reason := protected[name]; reason != "" {
-			skip(name, reason)
-			continue
-		}
-		link, ok := byName[name]
-		if !ok {
-			skip(name, "interface is missing")
-			continue
-		}
-		a := link.Attrs()
-		// Historically a single legacy ingress can explicitly be "lo".
-		if a.Flags&net.FlagLoopback != 0 && !(allowLoopback && name == "lo") {
-			skip(name, "loopback interface")
-			continue
-		}
-		if err := addrErr[a.Index]; err != nil {
-			skip(name, "IPv4 address unavailable: "+err.Error())
-			continue
-		}
-		numbered := false
-		for _, addr := range addrs[a.Index] {
-			if addr.IPNet == nil {
-				continue
-			}
-			ip, ok := netip.AddrFromSlice(addr.IP)
-			if !ok {
-				continue
-			}
-			ip = ip.Unmap()
-			if ip.Is4() && !ip.IsUnspecified() && !ip.IsMulticast() {
-				numbered = true
-				break
-			}
-		}
-		if !numbered {
-			skip(name, "no IPv4 address")
+		if reason := ingressRejection(name, protected, byName, addrs, addrErr, allowLoopback); reason != "" {
+			out.Skipped = append(out.Skipped, IngressSkip{Interface: name, Reason: reason})
 			continue
 		}
 		out.Interfaces = append(out.Interfaces, name)
 	}
 	return out
+}
+
+// ingressRejection returns the first applicable skip reason, or empty for an eligible name.
+func ingressRejection(name string, protected map[string]string, byName map[string]netlink.Link, addrs map[int][]netlink.Addr, addrErr map[int]error, allowLoopback bool) string {
+	if reason := protected[name]; reason != "" {
+		return reason
+	}
+	link, ok := byName[name]
+	if !ok {
+		return "interface is missing"
+	}
+	a := link.Attrs()
+	// Historically a single legacy ingress can explicitly be "lo".
+	if a.Flags&net.FlagLoopback != 0 && !(allowLoopback && name == "lo") {
+		return "loopback interface"
+	}
+	if err := addrErr[a.Index]; err != nil {
+		return "IPv4 address unavailable: " + err.Error()
+	}
+	for _, addr := range addrs[a.Index] {
+		if addr.IPNet == nil {
+			continue
+		}
+		ip, ok := netip.AddrFromSlice(addr.IP)
+		if !ok {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.Is4() && !ip.IsUnspecified() && !ip.IsMulticast() {
+			return ""
+		}
+	}
+	return "no IPv4 address"
 }
 
 func ipv4RoutePrefix(route netlink.Route) netip.Prefix {
@@ -523,12 +436,15 @@ func protectionVerdict(route netlink.Route, p netip.Prefix, links map[int]bool) 
 		if p.Bits() == 0 {
 			return false, nil
 		}
+		connectedLAN := func(protected bool, gw net.IP, via netlink.Destination, encap netlink.Encap) bool {
+			return protected && len(gw) == 0 && via == nil && encap == nil
+		}
 		if len(route.MultiPath) == 0 {
-			return links[route.LinkIndex] && len(route.Gw) == 0 && route.Via == nil && route.Encap == nil, nil
+			return connectedLAN(links[route.LinkIndex], route.Gw, route.Via, route.Encap), nil
 		}
 		var lan, provider bool
 		for _, hop := range route.MultiPath {
-			if links[hop.LinkIndex] && len(hop.Gw) == 0 && hop.Via == nil && hop.Encap == nil {
+			if connectedLAN(links[hop.LinkIndex], hop.Gw, hop.Via, hop.Encap) {
 				lan = true
 			} else {
 				provider = true
@@ -542,6 +458,31 @@ func protectionVerdict(route netlink.Route, p netip.Prefix, links map[int]bool) 
 		// A native routing failure does not identify an attached LAN.
 		return false, nil
 	}
+}
+
+// Only the best metric participates in the FIB decision. Equal best routes
+// must agree on protection or the snapshot is ambiguous.
+func bestMetricProtection(prefix netip.Prefix, candidates []netlink.Route, links map[int]bool) (bool, error) {
+	metric := candidates[0].Priority
+	for _, route := range candidates[1:] {
+		metric = min(metric, route.Priority)
+	}
+	var protect bool
+	decided := false
+	for _, route := range candidates {
+		if route.Priority != metric {
+			continue
+		}
+		verdict, err := protectionVerdict(route, prefix, links)
+		if err != nil {
+			return false, fmt.Errorf("route %s at metric %d: %w", prefix, metric, err)
+		}
+		if decided && verdict != protect {
+			return false, fmt.Errorf("route %s has equal-metric best routes that disagree on LAN protection", prefix)
+		}
+		protect, decided = verdict, true
+	}
+	return protect, nil
 }
 
 func protectedPrefixes(links []netlink.Link, routes []netlink.Route, lan model.LAN, known map[int]string) ([]netip.Prefix, error) {
@@ -577,36 +518,14 @@ func protectedPrefixes(links []netlink.Link, routes []netlink.Route, lan model.L
 		}
 	}
 
-	chosen := make(map[netip.Prefix]bool, len(main))
-	for prefix, candidates := range main {
-		metric := candidates[0].Priority
-		for _, route := range candidates[1:] {
-			metric = min(metric, route.Priority)
-		}
-		// Only the best metric participates in the FIB decision. Equal best
-		// routes must agree on protection or the snapshot is ambiguous.
-		var protect bool
-		decided := false
-		for _, route := range candidates {
-			if route.Priority != metric {
-				continue
-			}
-			verdict, err := protectionVerdict(route, prefix, protected)
-			if err != nil {
-				return nil, fmt.Errorf("route %s at metric %d: %w", prefix, metric, err)
-			}
-			if decided && verdict != protect {
-				return nil, fmt.Errorf("route %s has equal-metric best routes that disagree on LAN protection", prefix)
-			}
-			protect, decided = verdict, true
-		}
-		chosen[prefix] = protect
-	}
-
 	// Layer from least to most specific. An overlapping unprotected route
 	// carves a hole in the bypass, so a more-specific WAN route still proxies.
 	var layers [33]struct{ add, remove []netip.Prefix }
-	for prefix, protect := range chosen {
+	for prefix, candidates := range main {
+		protect, err := bestMetricProtection(prefix, candidates, protected)
+		if err != nil {
+			return nil, err
+		}
 		layer := &layers[prefix.Bits()]
 		if protect {
 			layer.add = append(layer.add, prefix)

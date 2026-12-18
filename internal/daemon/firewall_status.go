@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"strconv"
@@ -55,16 +56,31 @@ func (d *Daemon) FirewallStatus(ctx context.Context) FirewallStatus {
 		Backend: model.FirewallBackendIPTables, State: "unknown", Hooks: map[string]bool{},
 		ProcessRunning: d.runCtx != nil && d.runCtx.Err() == nil && !d.closed,
 	}
-	cfg := d.cfg
-	if d.rollbackPending != nil {
-		cfg = d.rollbackPending
-	}
-	if cfg == nil {
-		cfg = d.opt.InitialConfig
-	}
+	cfg := cmp.Or(d.rollbackPending, d.cfg, d.opt.InitialConfig)
 	if cfg == nil {
 		return st
 	}
+	d.snapshotFirewallStatusLocked(cfg, &st)
+
+	ready := d.firewallPlanReadyLocked()
+	if st.Backend == model.FirewallBackendNFTables {
+		live, err := d.inspectNativeFirewallStatusLocked(ctx, &st)
+		if err != nil {
+			return st
+		}
+		ready = ready && live
+	} else if ready {
+		ready = d.opt.Firewall.Healthy(ctx, d.plan)
+	}
+	if ctx.Err() == nil {
+		st.State = d.firewallStatusStateLocked(st, ready)
+	}
+	return st
+}
+
+// snapshotFirewallStatusLocked copies reconciliation evidence and observes the
+// selected configuration's policy route before probing the plan's rules.
+func (d *Daemon) snapshotFirewallStatusLocked(cfg *model.Config, st *FirewallStatus) {
 	st.Backend = cfg.Firewall.EffectiveBackend()
 	if d.firewallRun.generation != 0 {
 		generation := d.revisionEpoch + ":fw:" + strconv.FormatUint(d.firewallRun.generation, 36)
@@ -83,50 +99,72 @@ func (d *Daemon) FirewallStatus(ctx context.Context) FirewallStatus {
 		st.TProxyMark = &mark
 		st.TProxyRoute = d.tproxyRouteStatusLocked(cfg)
 	}
+}
 
-	ready := d.firewallPlanReadyLocked()
-	if st.Backend == model.FirewallBackendNFTables {
-		plan := d.plan
-		if !isNativeNFT(plan) || plan.Mode == "" {
-			present, err := d.opt.Firewall.NFTTablePresent(ctx)
-			if err != nil {
-				return st
-			}
-			st.TablePresent = &present
-			ready = false
-		} else {
-			present, hooks, err := d.opt.Firewall.NFTStatus(ctx, plan)
-			if err == nil || present {
-				st.TablePresent = &present
-			}
-			if err != nil {
-				return st
-			}
-			ready = ready && present && len(hooks) != 0
-			for name, active := range hooks {
-				switch name {
-				case "dns", "tcp_redirect", "udp_tproxy", "quic_guard", "dns_guard_input", "dns_guard_forward":
-					st.Hooks[name] = active
-					ready = ready && active
-				default:
-					ready = false
-				}
-			}
+// inspectNativeFirewallStatusLocked distinguishes a merely present table from
+// verified hooks, retaining confirmed presence if the hook inspection fails.
+func (d *Daemon) inspectNativeFirewallStatusLocked(ctx context.Context, st *FirewallStatus) (bool, error) {
+	plan := d.plan
+	if !isNativeNFT(plan) || plan.Mode == "" {
+		present, err := d.opt.Firewall.NFTTablePresent(ctx)
+		if err != nil {
+			return false, err
 		}
-	} else if ready {
-		ready = d.opt.Firewall.Healthy(ctx, d.plan)
+		st.TablePresent = &present
+		return false, nil
 	}
+	present, hooks, err := d.opt.Firewall.NFTStatus(ctx, plan)
+	if err == nil || present {
+		st.TablePresent = &present
+	}
+	if err != nil {
+		return false, err
+	}
+	active := recordFirewallStatusHooks(st.Hooks, hooks)
+	return present && active, nil
+}
+
+// recordFirewallStatusHooks publishes only supported hook names; empty or
+// unrecognized hook evidence cannot establish readiness.
+func recordFirewallStatusHooks(dst, hooks map[string]bool) bool {
+	ready := len(hooks) != 0
+	for name, active := range hooks {
+		switch name {
+		case "dns", "tcp_redirect", "udp_tproxy", "quic_guard", "dns_guard_input", "dns_guard_forward":
+			dst[name] = active
+			ready = ready && active
+		default:
+			ready = false
+		}
+	}
+	return ready
+}
+
+// firewallStatusStateLocked requires route evidence only when the TPROXY
+// rules are otherwise ready. Missing rules already establish incompleteness.
+func (d *Daemon) firewallStatusStateLocked(st FirewallStatus, ready bool) string {
+	if ready && st.TProxyMark != nil {
+		if st.TProxyRoute == nil {
+			return "unknown"
+		}
+		ready = *st.TProxyRoute
+	}
+	return d.firewallLifecycleStateLocked(ready && st.ProcessRunning, st.TablePresent)
+}
+
+// firewallLifecycleStateLocked reports remaining or pending interception
+// evidence even after the process stops.
+func (d *Daemon) firewallLifecycleStateLocked(active bool, tablePresent *bool) string {
 	switch {
-	case ctx.Err() != nil || (st.TProxyMark != nil && st.TProxyRoute == nil && ready):
-		st.State = "unknown"
-	case ready && st.ProcessRunning && (st.TProxyRoute == nil || *st.TProxyRoute):
-		st.State = "active"
-	case d.planOn || d.planPending || d.planDetachPending || (st.TablePresent != nil && *st.TablePresent):
-		st.State = "incomplete"
+	case active:
+		return "active"
+	case d.planOn || d.planPending || d.planDetachPending || (tablePresent != nil && *tablePresent):
+		return "incomplete"
 	case d.startupBlocked != nil || d.closed:
-		st.State = "inactive"
+		return "inactive"
+	default:
+		return "unknown"
 	}
-	return st
 }
 
 func (d *Daemon) firewallPlanReadyLocked() bool {

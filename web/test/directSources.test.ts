@@ -43,10 +43,11 @@ test('Direct source distinguishes missing, invalid, and unknown inventory', () =
 })
 
 test('resetting routing keeps the separate Direct source setting on a discovered client', () => {
-  const client: Client = { name: '', mac: '02:00:00:00:00:10', mode: 'full', target: 'direct', direct_source_ipv4: 'system' }
+  const originalMac = '02:00:00:00:00:10'
+  const client: Client = { name: '', mac: originalMac, mode: 'full', target: 'direct', direct_source_ipv4: 'system' }
   const clients = [client]
   resetClientOverride(clients, client, true)
-  assert.deepEqual(clients, [{ name: '', mac: client.mac, direct_source_ipv4: 'system' }])
+  assert.deepEqual(clients, [{ name: '', mac: originalMac, direct_source_ipv4: 'system' }])
   assert.equal(clientRouting(client, network).mode, 'split')
 })
 

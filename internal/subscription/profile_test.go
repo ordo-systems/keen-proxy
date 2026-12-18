@@ -1,6 +1,7 @@
 package subscription
 
 import (
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
@@ -194,6 +195,27 @@ func TestParseJSONRejectsTruncatedDocument(t *testing.T) {
 	}
 }
 
+func TestParseJSONMissingEmptyAndTrailingErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"missing outbounds", `{}`, "subscription JSON has no outbounds array"},
+		{"empty array", `[]`, "subscription JSON contains no supported proxy outbounds"},
+		{"empty outbounds", `{"outbounds":[]}`, "subscription JSON contains no supported proxy outbounds"},
+		{"empty array trailing", `[] x`, "subscription JSON contains no supported proxy outbounds"},
+		{"missing trailing valid", `{} []`, "subscription JSON has trailing data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.body)); err == nil || err.Error() != tc.want {
+				t.Fatalf("Parse(%q) error = %v, want %q", tc.body, err, tc.want)
+			}
+		})
+	}
+	if _, err := Parse([]byte(`{} x`)); err == nil || !strings.HasPrefix(err.Error(), "subscription JSON:") {
+		t.Fatalf("Parse({} x) error = %v, want subscription JSON: prefix", err)
+	}
+}
+
 func TestParseJSONRejectsMalformedEndpoints(t *testing.T) {
 	for _, entry := range []string{
 		`{"type":"vless","server":"","server_port":443}`,
@@ -294,8 +316,8 @@ func TestParseJSONCapsServers(t *testing.T) {
 	}
 	b.WriteString(`]}`)
 	servers, err := Parse([]byte(b.String()))
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(servers) != 1 {
+		t.Fatalf("identical entries must deduplicate to one: %d, %v", len(servers), err)
 	}
 	// Identical entries deduplicate to one; vary the port to count the cap.
 	b.Reset()
@@ -304,16 +326,155 @@ func TestParseJSONCapsServers(t *testing.T) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString(`{"type":"trojan","server":"a.example","server_port":`)
+		b.WriteString(`{"type":"trojan","tag":"N`)
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(`","server":"a.example","server_port":`)
 		b.WriteString(strconv.Itoa(1000 + i))
 		b.WriteString(`,"password":"pw"}`)
 	}
-	b.WriteString(`]}`)
-	servers, err = Parse([]byte(b.String()))
-	if err != nil {
-		t.Fatal(err)
+	prefix := b.String()
+	servers, err = Parse([]byte(prefix + `,{"ignored":{"nested":[1,2]}}]}`))
+	if err != nil || len(servers) != MaxServers || servers[0].Name != "N0" ||
+		servers[MaxServers-1].Name != "N"+strconv.Itoa(MaxServers-1) {
+		t.Fatalf("server cap must keep the first %d entries in order: %d, %v", MaxServers, len(servers), err)
 	}
-	if len(servers) != MaxServers {
-		t.Fatalf("server cap not applied during parse: %d", len(servers))
+	if servers, err := Parse([]byte(prefix + `,{"tail":{"nested":[1,2}}]}`)); err == nil ||
+		len(servers) != 0 || !strings.HasPrefix(err.Error(), "subscription JSON:") {
+		t.Fatalf("malformed nested tail after cap: %d profiles, %v", len(servers), err)
+	}
+}
+
+func TestSanitizeOutboundOptionalNestedObjects(t *testing.T) {
+	type obj = map[string]any
+	base := func(extra obj) obj {
+		o := obj{"type": "vless", "server": "a.example", "server_port": 443}
+		for k, v := range extra {
+			o[k] = v
+		}
+		return o
+	}
+
+	accept := []struct {
+		name  string
+		extra obj
+		want  obj
+	}{
+		{"nil optional objects omitted", obj{"tls": nil, "multiplex": nil, "transport": nil}, nil},
+		{"explicit nil dial option preserved", obj{"tcp_fast_open": nil, "tls": nil}, obj{"tcp_fast_open": nil}},
+		{"empty tls and multiplex preserved", obj{"tls": obj{}, "multiplex": obj{}}, obj{"tls": obj{}, "multiplex": obj{}}},
+		{"nil nested tls deleted", obj{"tls": obj{"enabled": true, "utls": nil, "reality": nil, "ech": nil}}, obj{"tls": obj{"enabled": true}}},
+		{
+			"empty nested tls preserved",
+			obj{"tls": obj{"enabled": true, "utls": obj{}, "reality": obj{}, "ech": obj{}}},
+			obj{"tls": obj{"enabled": true, "utls": obj{}, "reality": obj{}, "ech": obj{}}},
+		},
+		{
+			"multiplex allowlist",
+			obj{"multiplex": obj{"enabled": true, "protocol": "h2mux", "brutal": obj{"enabled": true}}},
+			obj{"multiplex": obj{"enabled": true, "protocol": "h2mux"}},
+		},
+		{"xhttp missing xmux", obj{"transport": obj{"type": "xhttp", "path": "/x"}}, obj{"transport": obj{"type": "xhttp", "path": "/x"}}},
+		{"xhttp nil xmux omitted", obj{"transport": obj{"type": "xhttp", "xmux": nil}}, obj{"transport": obj{"type": "xhttp"}}},
+		{"xhttp empty xmux preserved", obj{"transport": obj{"type": "xhttp", "xmux": obj{}}}, obj{"transport": obj{"type": "xhttp", "xmux": obj{}}}},
+		{"xhttp malformed xmux dropped", obj{"transport": obj{"type": "xhttp", "path": "/x", "xmux": "bad"}}, obj{"transport": obj{"type": "xhttp", "path": "/x"}}},
+		{
+			"xhttp xmux allowlist",
+			obj{"transport": obj{"type": "xhttp", "xmux": obj{"max_concurrency": "4", "unlisted": "drop"}}},
+			obj{"transport": obj{"type": "xhttp", "xmux": obj{"max_concurrency": "4"}}},
+		},
+	}
+	for _, tc := range accept {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := SanitizeOutbound(base(tc.extra))
+			if !ok {
+				t.Fatal("SanitizeOutbound rejected valid profile")
+			}
+			if want := base(tc.want); !reflect.DeepEqual(got, want) {
+				t.Fatalf("SanitizeOutbound = %#v\nwant             = %#v", got, want)
+			}
+		})
+	}
+
+	reject := []struct {
+		name  string
+		extra obj
+	}{
+		{"malformed tls", obj{"tls": "bad"}},
+		{"malformed multiplex", obj{"multiplex": true}},
+		{"malformed transport", obj{"transport": "ws"}},
+		{"empty transport without type", obj{"transport": obj{}}},
+		{"unknown transport type", obj{"transport": obj{"type": "unknown"}}},
+	}
+	for _, tc := range reject {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, ok := SanitizeOutbound(base(tc.extra)); ok || out != nil {
+				t.Fatalf("SanitizeOutbound accepted invalid profile: %#v", out)
+			}
+		})
+	}
+}
+
+func TestSanitizeOutboundIsolatesNestedMaps(t *testing.T) {
+	type obj = map[string]any
+	makeInput := func() obj {
+		return obj{
+			"type": "vless", "server": "a.example", "server_port": 443, "unlisted": "keep",
+			"tls": obj{
+				"enabled": true, "unlisted": "keep",
+				"utls":    obj{"enabled": true, "fingerprint": "chrome", "unlisted": "keep"},
+				"reality": obj{"enabled": true, "public_key": "pub", "unlisted": "keep"},
+				"ech":     obj{"enabled": true, "query_server_name": "ech.example", "config_path": "/local"},
+			},
+			"multiplex": obj{"enabled": true, "protocol": "h2mux", "unlisted": "keep"},
+			"transport": obj{"type": "xhttp", "path": "/x", "unlisted": "keep", "xmux": obj{"max_concurrency": "4", "unlisted": "keep"}},
+		}
+	}
+
+	in, wantIn := makeInput(), makeInput()
+	out, ok := SanitizeOutbound(in)
+	if !ok {
+		t.Fatal("SanitizeOutbound rejected valid profile")
+	}
+	if !reflect.DeepEqual(in, wantIn) {
+		t.Fatalf("SanitizeOutbound mutated input: %#v", in)
+	}
+
+	out["server"] = "mutated.example"
+	outTLS := out["tls"].(obj)
+	outTLS["server_name"] = "mutated.example"
+	outTLS["utls"].(obj)["fingerprint"] = "firefox"
+	outTLS["reality"].(obj)["public_key"] = "mutated"
+	outTLS["ech"].(obj)["query_server_name"] = "mutated.example"
+	out["multiplex"].(obj)["protocol"] = "smux"
+	outTransport := out["transport"].(obj)
+	outTransport["path"] = "/mutated"
+	outTransport["xmux"].(obj)["max_concurrency"] = "99"
+
+	if !reflect.DeepEqual(in, wantIn) {
+		t.Fatalf("mutating output affected input: %#v", in)
+	}
+}
+
+func TestSanitizeOutboundDropsInvalidOptionalScalars(t *testing.T) {
+	in := map[string]any{
+		"type":             "hysteria2",
+		"server":           "a.example",
+		"server_port":      float64(443),
+		"hop_interval":     "10s",
+		"hop_interval_max": "9s",
+		"bbr_profile":      "invalid",
+	}
+	got, ok := SanitizeOutbound(in)
+	if !ok {
+		t.Fatal("SanitizeOutbound rejected hysteria2 profile with invalid optional scalars")
+	}
+	want := map[string]any{
+		"type":         "hysteria2",
+		"server":       "a.example",
+		"server_port":  443,
+		"hop_interval": "10s",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("SanitizeOutbound = %#v\nwant             = %#v", got, want)
 	}
 }

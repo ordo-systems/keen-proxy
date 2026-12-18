@@ -28,6 +28,7 @@ func TestTProxyReadiness(t *testing.T) {
 	unverified := TProxyReadiness{State: TProxyUnknown}
 	tests := []struct {
 		name, release, version string
+		versionErr             error
 		targets                string
 		missingTargets         bool
 		moduleFile             bool
@@ -38,6 +39,7 @@ func TestTProxyReadiness(t *testing.T) {
 		want                   TProxyReadiness
 		readsVersion           bool
 	}{
+		{name: "Keenetic with failed version command", release: keenetic, versionErr: fs.ErrPermission, want: unknown, readsVersion: true},
 		{name: "Keenetic without registered target", release: keenetic, version: legacy, targets: absent, want: targetMissing, readsVersion: true},
 		{name: "Keenetic with unloaded firmware module", release: keenetic, version: legacy, targets: absent, moduleFile: true, modules: "xt_socket 8600 1 - Live 0x0\n", want: TProxyReadiness{State: TProxyUnavailable, Reason: "module_not_loaded"}, readsVersion: true},
 		{name: "Keenetic with listed module but absent target", release: keenetic, version: legacy, targets: absent, moduleFile: true, modules: "xt_TPROXY 8600 0 - Live 0x0\n", want: targetMissing, readsVersion: true},
@@ -96,7 +98,7 @@ func TestTProxyReadiness(t *testing.T) {
 				if _, ok := ctx.Deadline(); !ok || name != "fixture-iptables" {
 					t.Errorf("invalid version check for %q (deadline: %v)", name, ok)
 				}
-				return []byte(tc.version), nil
+				return []byte(tc.version), tc.versionErr
 			}
 			if got := firewall.probeTProxy(context.Background(), read, stat, version); got != tc.want || readsVersion != tc.readsVersion {
 				t.Fatalf("got %+v (version=%v), want %+v (version=%v)", got, readsVersion, tc.want, tc.readsVersion)

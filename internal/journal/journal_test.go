@@ -686,13 +686,19 @@ func TestDescribeNDMSProfileRule(t *testing.T) {
 	classes := map[string]string{
 		"bound-profile": "clients-profile-0",
 		"bound-full":    "clients-full-fi",
+		"bound-direct":  "clients-off",
 	}
 	for raw, want := range map[string]string{
-		"rule_set=clients-profile-0 && !(rule_set=geoip-ru)": "device: group «Assigned» (all except RU)",
-		"rule_set=clients-profile-0":                         "device: no group matched — direct",
-		"rule_set=bound-profile && !(rule_set=geoip-ru)":     "device: group «Assigned» (all except RU)",
-		"rule_set=bound-full":                                "device in full tunnel",
-		"rule_set=unmapped-bound-lookalike":                  "rule_set=unmapped-bound-lookalike",
+		"rule_set=clients-profile-0 && !(rule_set=geoip-ru)":                      "device: group «Assigned» (all except RU)",
+		"rule_set=clients-profile-0":                                              "device: no group matched — direct",
+		"rule_set=bound-profile && !(rule_set=geoip-ru)":                          "device: group «Assigned» (all except RU)",
+		"rule_set=bound-full":                                                     "device in full tunnel",
+		"rule_set=unmapped-bound-lookalike":                                       "rule_set=unmapped-bound-lookalike",
+		"rule_set=bound-direct":                                                   "device in full Direct mode",
+		"rule_set=bound-direct && rule_set=group-1":                               "device in full Direct mode: group «Assigned»",
+		"source_ip_cidr=192.168.7.0/24 rule_set=bound-direct":                     "device in full Direct mode",
+		"source_ip_cidr=192.168.7.0/24 rule_set=bound-direct && rule_set=group-1": "device in full Direct mode: group «Assigned»",
+		"source_ip_cidr=192.168.7.0/24 rule_set=group-1":                          "network 192.168.7.0/24: group «Assigned»",
 	} {
 		if got := DescribeRuleWithClientClasses(cfg, raw, classes); got != want {
 			t.Errorf("%q: got %q; want %q", raw, got, want)
@@ -701,18 +707,104 @@ func TestDescribeNDMSProfileRule(t *testing.T) {
 }
 
 func TestDescribeNativeSRSRule(t *testing.T) {
-	digest := strings.Repeat("a", 64)
+	first := strings.Repeat("a", 64)
+	second := strings.Repeat("b", 64)
+	third := strings.Repeat("c", 64)
+	firstTag := compile.NativeRuleSetTagPrefix + first
+	secondTag := compile.NativeRuleSetTagPrefix + second
 	cfg := &model.Config{
-		NDMSProfiles:   []model.NDMSProfile{{ID: "region"}},
-		NativeRuleSets: []model.NativeRuleSet{{ID: "feed", Digest: digest}},
+		NDMSProfiles: []model.NDMSProfile{{ID: "region"}},
+		NativeRuleSets: []model.NativeRuleSet{
+			{ID: "feed", Digest: first},
+			{ID: "alias", Digest: first},
+			{ID: "other", Digest: second},
+			{ID: "third", Digest: third},
+		},
 		Groups: []model.Group{
+			{Name: "Reversed", NativeRuleSets: []string{"other", "feed"}},
+			{Name: "Partial", NativeRuleSets: []string{"feed", "third"}},
+			{Name: "Duplicate", NativeRuleSets: []string{"feed", "alias"}},
+			{Name: "Alias", NativeRuleSets: []string{"alias", "other"}},
 			{Name: "Unassigned", NativeRuleSets: []string{"feed"}},
 			{Name: "Assigned", NativeRuleSets: []string{"feed"}, NDMSProfiles: []string{"region"}},
 		},
 	}
-	rule := "rule_set=clients-profile-0 && rule_set=" + compile.NativeRuleSetTagPrefix + digest
-	if got, want := DescribeRule(cfg, rule), "device: native SRS: group «Assigned»"; got != want {
-		t.Fatalf("route description = %q, want %q", got, want)
+	for _, tc := range []struct {
+		name, rule, want string
+	}{
+		{"profile eligible", "rule_set=clients-profile-0 && rule_set=" + firstTag, "device: native SRS: group «Assigned»"},
+		{"shared digest alias and first eligible", "rule_set=" + firstTag, "native SRS: group «Duplicate»"},
+		{"reversed order", "rule_set=[" + secondTag + " " + firstTag + "]", "native SRS: group «Reversed»"},
+		{"partial progress then later match", "rule_set=[" + firstTag + " " + secondTag + "]", "native SRS: group «Alias»"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DescribeRule(cfg, tc.rule); got != tc.want {
+				t.Fatalf("DescribeRule(%q) = %q, want %q", tc.rule, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDescribeRuleGroupEligibility(t *testing.T) {
+	digest := strings.Repeat("b", 64)
+	srsTag := compile.NativeRuleSetTagPrefix + digest
+	offDNS := model.Group{Name: "OffDNS", Disabled: true, Entries: []string{"off.example"}}
+	blockDNS := model.Group{Name: "BlockDNS", Target: model.TargetBlock, Entries: []string{"ads.example"}, NDMSProfiles: []string{"region"}}
+	unassignedDNS := model.Group{Name: "UnassignedDNS", Entries: []string{"open.example"}}
+	assignedDNS := model.Group{Name: "AssignedDNS", Entries: []string{"reg.example"}, NDMSProfiles: []string{"region"}}
+
+	cfg := &model.Config{
+		NDMSProfiles:   []model.NDMSProfile{{ID: "region"}},
+		NativeRuleSets: []model.NativeRuleSet{{ID: "feed", Digest: digest}},
+		Groups: []model.Group{
+			offDNS,
+			blockDNS,
+			unassignedDNS,
+			assignedDNS,
+			{Name: "OffSRS", Disabled: true, NativeRuleSets: []string{"feed"}},
+			{Name: "BlockSRS", Target: model.TargetBlock, NativeRuleSets: []string{"feed"}},
+			{Name: "UnassignedSRS", NativeRuleSets: []string{"feed"}},
+			{Name: "AssignedSRS", NativeRuleSets: []string{"feed"}, NDMSProfiles: []string{"region"}},
+			{Name: "SecondAssignedSRS", NativeRuleSets: []string{"feed"}, NDMSProfiles: []string{"region"}},
+			{Name: "OffGeo", Disabled: true, Countries: []string{"US"}},
+			{Name: "BlockGeo", Target: model.TargetBlock, Countries: []string{"US"}, NDMSProfiles: []string{"region"}},
+			{Name: "UnassignedGeo", Countries: []string{"US"}},
+			{Name: "AssignedGeo", Countries: []string{"US"}, NDMSProfiles: []string{"region"}},
+			{Name: "SecondAssignedGeo", Countries: []string{"US"}, NDMSProfiles: []string{"region"}},
+		},
+	}
+
+	offTag := compile.DomainTag(offDNS)
+	blockTag := compile.DomainTag(blockDNS)
+	unassignedTag := compile.DomainTag(unassignedDNS)
+	assignedTag := compile.DomainTag(assignedDNS)
+
+	for _, tc := range []struct {
+		name string
+		cfg  *model.Config
+		rule string
+		want string
+	}{
+		{"dns disabled skipped", cfg, "rule_set=" + offTag, "rule_set=" + offTag},
+		{"dns block matched without profile", cfg, "rule_set=" + blockTag, "DNS IP fallback: group «BlockDNS»"},
+		{"dns block skipped with profile", cfg, "rule_set=clients-profile-0 && rule_set=" + blockTag, "device: no group matched — direct"},
+		{"dns unassigned matched without profile", cfg, "rule_set=" + unassignedTag, "DNS IP fallback: group «UnassignedDNS»"},
+		{"dns unassigned skipped with profile", cfg, "rule_set=clients-profile-0 && rule_set=" + unassignedTag, "device: no group matched — direct"},
+		{"dns assigned matched with profile", cfg, "rule_set=clients-profile-0 && rule_set=" + assignedTag, "device: DNS IP fallback: group «AssignedDNS»"},
+		{"dns no match preserves prior what", cfg, "rule_set=group-2 && rule_set=dns-0000000000000000", "group «UnassignedDNS»"},
+		{"dns nil cfg", nil, "rule_set=" + assignedTag, "rule_set=" + assignedTag},
+		{"srs skips disabled and block without profile", cfg, "rule_set=" + srsTag, "native SRS: group «UnassignedSRS»"},
+		{"srs first assigned match with profile", cfg, "rule_set=clients-profile-0 && rule_set=" + srsTag, "device: native SRS: group «AssignedSRS»"},
+		{"srs nil cfg", nil, "rule_set=" + srsTag, "native SRS rule set"},
+		{"geo skips disabled and matches block without profile", cfg, "rule_set=geoip-us", "group «BlockGeo» (countries US)"},
+		{"geo skips disabled block unassigned and picks first assigned", cfg, "rule_set=clients-profile-0 && rule_set=geoip-us", "device: group «AssignedGeo» (countries US)"},
+		{"geo nil cfg with profile", nil, "rule_set=clients-profile-0 && rule_set=geoip-us", "device: countries US"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DescribeRuleWithClientClasses(tc.cfg, tc.rule, nil); got != tc.want {
+				t.Fatalf("DescribeRuleWithClientClasses(%q) = %q, want %q", tc.rule, got, tc.want)
+			}
+		})
 	}
 }
 

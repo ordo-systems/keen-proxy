@@ -11,10 +11,7 @@ import (
 // policy boundary. Only questions covered by routing rules lose ECH.
 func scopeRoutingReply(req, resp *dns.Msg, match func(string) bool) *dns.Msg {
 	if (resp.Rcode != dns.RcodeSuccess && resp.Rcode != dns.RcodeNameError) ||
-		resp.Truncated || (req.AuthenticatedData && resp.AuthenticatedData) {
-		return resp
-	}
-	if opt := req.IsEdns0(); opt != nil && opt.Do() {
+		resp.Truncated || dnssecPrecludesRewrite(req, resp) {
 		return resp
 	}
 

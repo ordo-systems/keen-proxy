@@ -38,11 +38,8 @@ func (f *Firewall) nftStatus(ctx context.Context, p Plan, exact bool) (bool, map
 		return false, hooks, err
 	}
 	table, present := tables[nativeNFTID]
-	if err := tables.requireScopeAbsent(); err != nil {
+	if err := tables.requireScopeAbsent(); err != nil || !present {
 		return present, hooks, err
-	}
-	if !present {
-		return false, hooks, nil
 	}
 	if err := f.checkNFTOwnership(ctx, table); err != nil {
 		return false, hooks, err
@@ -50,44 +47,53 @@ func (f *Firewall) nftStatus(ctx context.Context, p Plan, exact bool) (bool, map
 	if _, fw4 := tables[nftTableID{"inet", "fw4"}]; !fw4 {
 		return true, hooks, nil
 	}
+	return true, hooks, f.inspectNFTHookStatus(ctx, table.Handle, want, hooks, exact)
+}
+
+// Inspect the same owned table and update the status of its required hooks.
+func (f *Firewall) inspectNFTHookStatus(ctx context.Context, handle uint64, want []nftChain, hooks map[string]bool, exact bool) error {
 	// Without -S nft leaves ports numeric while preserving symbolic protocol
 	// values. -s discards runtime counter values, not rule expressions.
 	objects, err := f.nftObjects(ctx, "-s", "list", "table", "ip", nativeNFTTable)
 	if err != nil {
-		return true, hooks, fmt.Errorf("inspect nftables firewall: %w", err)
+		return fmt.Errorf("inspect nftables firewall: %w", err)
 	}
-	live, err := readNFTLiveHooks(objects, table.Handle)
-	if err != nil {
-		return true, hooks, err
+	live, err := readNFTLiveHooks(objects, handle)
+	if err != nil || live.unexpected {
+		return err
 	}
-	if live.unexpected {
-		return true, hooks, nil
-	}
+	return live.markActive(want, hooks, exact)
+}
+
+// Compare required hooks in rendered order, retaining prior results on error.
+func (live nftLiveHooks) markActive(want []nftChain, hooks map[string]bool, exact bool) error {
+	found := 0
 	for _, c := range want {
-		if got, ok := live.chains[c.name]; !ok || !got.matches(c) {
+		got, ok := live.chains[c.name]
+		if !ok {
+			continue
+		}
+		found++
+		if !got.matches(c) {
 			continue
 		}
 		if !exact && c.neighborDependent {
 			hooks[c.name] = true
 			continue
 		}
-		ok, err := nftRulesMatch(c.rules, live.rules[c.name])
+		active, err := nftRulesMatch(c.rules, live.rules[c.name])
 		if err != nil {
-			return true, hooks, err
+			return err
 		}
-		hooks[c.name] = ok
+		hooks[c.name] = active
 	}
-	for name := range live.chains {
-		// A known hook with the wrong attributes is already marked inactive.
-		// Unexpected chains may intercept independently of every known hook.
-		if _, required := hooks[name]; !required {
-			for name := range hooks {
-				hooks[name] = false
-			}
-			break
+	// Unexpected chains may intercept independently of every required hook.
+	if len(live.chains) > found {
+		for name := range hooks {
+			hooks[name] = false
 		}
 	}
-	return true, hooks, nil
+	return nil
 }
 
 type nftLiveChain struct {
@@ -110,62 +116,82 @@ type nftLiveHooks struct {
 func readNFTLiveHooks(objects []map[string]json.RawMessage, handle uint64) (nftLiveHooks, error) {
 	live := nftLiveHooks{chains: map[string]nftLiveChain{}, rules: map[string][][]nftExpr{}}
 	found := false
-	validTable := func(family, table string) bool { return family == "ip" && table == nativeNFTTable }
 	for _, o := range objects {
+		var err error
 		switch {
 		case o["metainfo"] != nil:
 			continue
 		case o["table"] != nil:
-			var table nftLiveTable
-			err := json.Unmarshal(o["table"], &table)
-			if err != nil || found || !validTable(table.Family, table.Name) || table.Handle != handle {
-				return live, fmt.Errorf("%w: managed table identity changed or is missing", errNFTUnsupportedOutput)
-			}
-			if table.Comment != nil && *table.Comment != nativeNFTComment {
-				return live, ErrNFTForeignTable
-			}
+			err = live.observeTable(o["table"], handle, found)
 			found = true
-			switch string(table.Flags) {
-			case "", "null", "[]":
-			default:
-				// Dormant tables retain their hook definitions but evaluate no rules.
-				live.unexpected = true
-			}
 		case o["chain"] != nil:
-			var chain nftLiveChain
-			err := json.Unmarshal(o["chain"], &chain)
-			if err != nil || !validTable(chain.Family, chain.Table) || chain.Name == "" || live.chains[chain.Name].Name != "" {
-				return live, fmt.Errorf("%w: invalid managed chain", errNFTUnsupportedOutput)
-			}
-			live.chains[chain.Name] = chain
+			err = live.observeChain(o["chain"])
 		case o["rule"] != nil:
-			var rule struct {
-				Family, Table, Chain string
-				Expr                 []nftExpr
-			}
-			err := json.Unmarshal(o["rule"], &rule)
-			if err != nil || !validTable(rule.Family, rule.Table) || rule.Chain == "" || len(rule.Expr) == 0 {
-				return live, fmt.Errorf("%w: invalid managed rule", errNFTUnsupportedOutput)
-			}
-			for _, expr := range rule.Expr {
-				if len(expr) != 1 {
-					return live, fmt.Errorf("%w: invalid managed rule expression", errNFTUnsupportedOutput)
-				}
-			}
-			live.rules[rule.Chain] = append(live.rules[rule.Chain], rule.Expr)
+			err = live.observeRule(o["rule"])
 		default:
 			live.unexpected = true
 		}
+		if err != nil {
+			return live, err
+		}
 	}
+	return live, live.validateComplete(found)
+}
+
+func (live *nftLiveHooks) observeTable(raw json.RawMessage, handle uint64, found bool) error {
+	var table nftLiveTable
+	if err := json.Unmarshal(raw, &table); err != nil || found || (nftTableID{table.Family, table.Name}) != nativeNFTID || table.Handle != handle {
+		return fmt.Errorf("%w: managed table identity changed or is missing", errNFTUnsupportedOutput)
+	}
+	if table.Comment != nil && *table.Comment != nativeNFTComment {
+		return ErrNFTForeignTable
+	}
+	switch string(table.Flags) {
+	case "", "null", "[]":
+	default:
+		// Dormant tables retain their hook definitions but evaluate no rules.
+		live.unexpected = true
+	}
+	return nil
+}
+
+func (live *nftLiveHooks) observeChain(raw json.RawMessage) error {
+	var chain nftLiveChain
+	err := json.Unmarshal(raw, &chain)
+	_, duplicate := live.chains[chain.Name]
+	if err != nil || (nftTableID{chain.Family, chain.Table}) != nativeNFTID || chain.Name == "" || duplicate {
+		return fmt.Errorf("%w: invalid managed chain", errNFTUnsupportedOutput)
+	}
+	live.chains[chain.Name] = chain
+	return nil
+}
+
+func (live *nftLiveHooks) observeRule(raw json.RawMessage) error {
+	var rule struct {
+		Family, Table, Chain string
+		Expr                 []nftExpr
+	}
+	if err := json.Unmarshal(raw, &rule); err != nil || (nftTableID{rule.Family, rule.Table}) != nativeNFTID || rule.Chain == "" || len(rule.Expr) == 0 {
+		return fmt.Errorf("%w: invalid managed rule", errNFTUnsupportedOutput)
+	}
+	if slices.ContainsFunc(rule.Expr, func(expr nftExpr) bool { return len(expr) != 1 }) {
+		return fmt.Errorf("%w: invalid managed rule expression", errNFTUnsupportedOutput)
+	}
+	live.rules[rule.Chain] = append(live.rules[rule.Chain], rule.Expr)
+	return nil
+}
+
+// Check cross-object requirements only after the stream has been read.
+func (live *nftLiveHooks) validateComplete(found bool) error {
 	if !found {
-		return live, fmt.Errorf("%w: missing managed table", errNFTUnsupportedOutput)
+		return fmt.Errorf("%w: missing managed table", errNFTUnsupportedOutput)
 	}
 	for name := range live.rules {
 		if _, ok := live.chains[name]; !ok {
-			return live, fmt.Errorf("%w: rule has no managed chain", errNFTUnsupportedOutput)
+			return fmt.Errorf("%w: rule has no managed chain", errNFTUnsupportedOutput)
 		}
 	}
-	return live, nil
+	return nil
 }
 
 func (f *Firewall) checkNFT(ctx context.Context, p Plan) *CheckFailure {

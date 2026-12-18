@@ -357,6 +357,59 @@ func TestUDPFallbackDoHSuccessClass(t *testing.T) {
 	}
 }
 
+func TestUDPFallbackDoHResponseSizeBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"max-wire-size", 65535},
+		{"one-byte-over", 65536},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const (
+				dohAnswer      = "192.0.2.44"
+				fallbackAnswer = "192.0.2.33"
+			)
+			traffic := new(fallbackTraffic)
+			q := fallbackQuestion(tc.name)
+			upstream := q.Copy()
+			upstream.Id = 0
+			// Pad a complete DNS reply with an EDNS0 padding option so the
+			// boundary cases are valid DNS messages at the exact wire size.
+			reply := makeAReply(upstream, dohAnswer)
+			opt := &dns.OPT{Hdr: dns.RR_Header{Name: ".", Rrtype: dns.TypeOPT}}
+			reply.Extra = []dns.RR{opt}
+			wire, err := reply.Pack()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pad := tc.size - len(wire) - 4 // EDNS0 padding option header
+			if pad < 0 {
+				t.Fatalf("DoH reply base = %d bytes, want %d", len(wire), tc.size)
+			}
+			opt.Option = []dns.EDNS0{&dns.EDNS0_PADDING{Padding: make([]byte, pad)}}
+			wire, err = reply.Pack()
+			if err != nil || len(wire) != tc.size {
+				t.Fatalf("padded DoH reply = %d bytes, err %v; want %d", len(wire), err, tc.size)
+			}
+			cfg := udpFallbackFixture(t, traffic,
+				func(string, *dns.Msg) *dns.Msg { return reply.Copy() },
+				func(q *dns.Msg) *dns.Msg { return makeAReply(q, fallbackAnswer) },
+			)
+			s := New(cfg)
+			t.Cleanup(s.CloseIdle)
+			resp := s.Resolve(t.Context(), q)
+			if tc.size == 65535 {
+				checkFallbackIP(t, resp, dohAnswer)
+				traffic.check(t, "tunnel", "route:connection:fixture")
+			} else {
+				checkFallbackIP(t, resp, fallbackAnswer)
+				traffic.check(t, "tunnel", "direct", "attempt", "udp", "route:udp-fallback")
+			}
+		})
+	}
+}
+
 func TestUDPFallbackLocalSetupDoesNotAuthorizePlaintext(t *testing.T) {
 	for _, mode := range []string{"bootstrap", "url", "pack", "id", "failed-tunnel"} {
 		t.Run(mode, func(t *testing.T) {

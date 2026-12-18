@@ -211,7 +211,7 @@ esac
         if running:
             self.write('running', 'original\n')
 
-    def native(self, version='24.10.5', *, clean=False):
+    def native(self, version='24.10.5', *, clean=False, stock_var=False):
         self.platform = 'openwrt'
         self.arch = 'aarch64_cortex-a53'
         self.binary = 'usr/bin/keenproxy'
@@ -221,7 +221,12 @@ esac
         self.migration = 'usr/share/keenproxy/migration-in-progress'
         self.fresh_barrier = 'usr/share/keenproxy/package-install-in-progress'
         self.write('etc/openwrt_release', f"DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='{version}'\n")
-        self.write('etc/opkg.conf', 'option check_signature\n')
+        self.write('etc/opkg.conf',
+                   'dest root /\ndest ram /tmp\nlists_dir ext /var/opkg-lists\n'
+                   'option overlay_root /overlay\noption check_signature\n')
+        if stock_var:
+            (self.prefix / 'tmp').mkdir(parents=True, exist_ok=True)
+            (self.prefix / 'var').symlink_to('tmp')
         self.write('sbin/procd', '#!/bin/sh\nexit 0\n', executable=True)
         self.write('etc/rc.common', '#!/bin/sh\nexec sh "$@"\n', executable=True)
         restore = '''#!/bin/sh
@@ -370,12 +375,46 @@ cmp "$7" "$FIXTURES/Packages"
         self.write('running', 'package\n')
         return result
 
-    def install_native_opkg(self, version='1.2.4'):
-        self.native()
-        self.publish(version=version)
-        result = self.run_script(INSTALLER, '--version', f'v{version}')
+    def publish_native_mixed(self, version, package):
+        other = 'keenproxy-lite' if package == 'keenproxy' else 'keenproxy'
+        other_entry = self.publish(version=version, package=other)
+        wrong_arch_entry = self.publish(version='1.2.6', package=package,
+                                        arch='mips_24kc')
+        wrong_arch_other = self.publish(version='1.2.6', package=other,
+                                        arch='mips_24kc')
+        target_entry = self.publish(version=version, package=package)
+        self.write_index(target_entry, other_entry, wrong_arch_entry, wrong_arch_other)
+
+    def install_native_opkg(self, version='1.2.4', package='keenproxy', *, mixed=False):
+        self.native(stock_var=True)
+        if mixed:
+            self.publish_native_mixed(version, package)
+        else:
+            self.publish(version=version, package=package)
+        args = ['--version', f'v{version}']
+        if package == 'keenproxy-lite':
+            args.append('--lite')
+        result = self.run_script(INSTALLER, *args)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
+
+    def assert_native_opkg_by_name_actions(self, package, offset=0):
+        actions = self.action_lines()[offset:]
+        self.assertIn('update', actions)
+        self.assertIn(f'--noaction install {package}', actions)
+        self.assertIn(f'install {package}', actions)
+        self.assertFalse(any('.ipk' in action for action in actions), actions)
+        self.assertFalse(any(action.startswith(('remove', 'upgrade'))
+                             for action in actions), actions)
+        self.assertEqual(actions.count('update'), 1, actions)
+        update_index = actions.index('update')
+        noaction_index = actions.index(f'--noaction install {package}')
+        install_index = actions.index(f'install {package}')
+        self.assertLess(update_index, noaction_index)
+        self.assertLess(noaction_index, install_index)
+        self.assertGreaterEqual(actions[update_index:noaction_index].count('list'), 1)
+        self.assertGreaterEqual(actions[noaction_index:install_index].count('list'), 1)
+        return actions
 
     def install_native_apk(self, version='1.2.4'):
         self.native_apk()
@@ -811,6 +850,692 @@ esac
         result = self.migrate()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.4-1\n')
+
+    def test_native_opkg_full_and_lite_fresh_use_signed_feed_by_name(self):
+        for package, extra, variant in (('keenproxy', (), 'full'),
+                                        ('keenproxy-lite', ('--lite',), 'lite')):
+            with self.subTest(package=package):
+                self.setUp()
+                self.native(stock_var=True)
+                self.assertEqual(os.readlink(self.prefix / 'var'), 'tmp')
+                self.write('etc/opkg/distfeeds.conf',
+                           'src/gz base https://example.invalid/base\n')
+                conf_text = (self.prefix / 'etc/opkg.conf').read_text()
+                dist_text = (self.prefix / 'etc/opkg/distfeeds.conf').read_text()
+                self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+                self.assertFalse((self.prefix / 'etc/opkg/keys').exists())
+                self.publish_native_mixed('1.2.4', package)
+                result = self.run_script(INSTALLER, '--version', 'v1.2.4', *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('installed via opkg', result.stdout)
+                self.assertEqual((self.prefix / self.installed).read_text(),
+                                 f'{package} 1.2.4-1\n')
+                self.assertEqual((self.prefix / self.owner).read_text(), f'{package}\n')
+                self.assertEqual((self.prefix / self.record).read_text(),
+                                 f'current v1.2.4\nvariant {variant}\n')
+                self.assertEqual((self.prefix / self.binary).read_bytes(),
+                                 (self.fixtures / 'candidate').read_bytes())
+                self.assertEqual((self.prefix / self.service).read_bytes(),
+                                 (self.fixtures / 'controller').read_bytes())
+                self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+                self.assertEqual((self.prefix / 'etc/opkg/keenproxy.conf').read_text(),
+                                 self.entware_feed_text())
+                self.assertEqual(
+                    (self.prefix / 'etc/opkg/keys/0123456789abcdef').read_text(),
+                    'pinned usign key\n')
+                cache = self.prefix / 'tmp/opkg-lists'
+                self.assertEqual((cache / 'keenproxy').read_bytes(),
+                                 (self.fixtures / 'Packages.gz').read_bytes())
+                self.assertEqual((cache / 'keenproxy.sig').read_bytes(),
+                                 (self.fixtures / 'Packages.sig').read_bytes())
+                self.assertEqual(
+                    (self.prefix / 'var/opkg-lists/keenproxy').read_bytes(),
+                    (self.fixtures / 'Packages.gz').read_bytes())
+                self.assertEqual((self.prefix / 'etc/opkg.conf').read_text(), conf_text)
+                self.assertEqual((self.prefix / 'etc/opkg/distfeeds.conf').read_text(),
+                                 dist_text)
+                self.assert_native_opkg_by_name_actions(package)
+                self.assertFalse(((self.prefix / self.fresh_barrier).parent / 'raw-only').exists())
+
+    def test_native_opkg_fresh_provisions_prerequisites_then_registers_signed_feed(self):
+        self.native(clean=True, stock_var=True)
+        self.publish(version='1.2.4')
+        self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+        self.assertFalse((self.prefix / 'etc/opkg/keys').exists())
+        self.assertFalse((self.prefix / 'usr/bin/stat').exists())
+        self.assertFalse((self.prefix / 'bin/stat').exists())
+        result = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actions = self.action_lines()
+        updates = [i for i, action in enumerate(actions) if action == 'update']
+        self.assertEqual(len(updates), 2, actions)
+        prerequisites = actions.index(
+            'install coreutils-stat kmod-ipt-nat-extra kmod-nft-nat iptables-nft ip6tables-nft')
+        preflight = actions.index('--noaction install keenproxy')
+        install = actions.index('install keenproxy')
+        self.assertLess(updates[0], prerequisites)
+        self.assertLess(prerequisites, updates[1])
+        self.assertLess(updates[1], preflight)
+        self.assertLess(preflight, install)
+        self.assertTrue((self.prefix / 'bin/stat').exists())
+        self.assertEqual((self.prefix / 'etc/opkg/keenproxy.conf').read_text(),
+                         self.entware_feed_text())
+        self.assertEqual((self.prefix / 'etc/opkg/keys/0123456789abcdef').read_text(),
+                         'pinned usign key\n')
+        self.assertEqual((self.prefix / 'tmp/opkg-lists/keenproxy').read_bytes(),
+                         (self.fixtures / 'Packages.gz').read_bytes())
+        self.assertEqual((self.prefix / 'var/opkg-lists/keenproxy').read_bytes(),
+                         (self.fixtures / 'Packages.gz').read_bytes())
+        self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.4-1\n')
+        self.assertEqual((self.prefix / self.owner).read_text(), 'keenproxy\n')
+        self.assertIn('installed via opkg', result.stdout)
+
+    def test_native_opkg_accepts_stock_var_tmp_symlink(self):
+        self.native(stock_var=True)
+        self.publish(version='1.2.4')
+        self.assertTrue((self.prefix / 'var').is_symlink())
+        self.assertEqual(os.readlink(self.prefix / 'var'), 'tmp')
+        result = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('installed via opkg', result.stdout)
+        self.assertTrue((self.prefix / 'var').is_symlink())
+        self.assertEqual((self.prefix / 'tmp/opkg-lists/keenproxy').read_bytes(),
+                         (self.fixtures / 'Packages.gz').read_bytes())
+        self.assertEqual((self.prefix / 'var/opkg-lists/keenproxy.sig').read_bytes(),
+                         (self.fixtures / 'Packages.sig').read_bytes())
+        self.assert_native_opkg_by_name_actions('keenproxy')
+        self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.4-1\n')
+
+    def test_native_opkg_rejects_unsafe_var_and_cache_symlinks(self):
+        for case in ('absolute-var', 'relative-var-slip', 'absolute-tmp',
+                     'tmp-symlink', 'cache-symlink', 'cache-relative-slip'):
+            with self.subTest(case=case):
+                self.setUp()
+                outside = self.root / 'outside'
+                outside.mkdir()
+                self.native()
+                self.publish(version='1.2.4')
+                if case == 'absolute-var':
+                    (self.prefix / 'var').symlink_to(str(outside))
+                elif case == 'relative-var-slip':
+                    (self.prefix / 'var').symlink_to('../outside')
+                elif case == 'absolute-tmp':
+                    (self.prefix / 'var').symlink_to('/tmp')
+                elif case == 'tmp-symlink':
+                    (self.prefix / 'tmp').symlink_to(str(outside))
+                    (self.prefix / 'var').symlink_to('tmp')
+                else:
+                    (self.prefix / 'tmp').mkdir()
+                    (self.prefix / 'var').symlink_to('tmp')
+                    target = str(outside) if case == 'cache-symlink' else '../../outside'
+                    (self.prefix / 'tmp/opkg-lists').symlink_to(target)
+                failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn('unsafe OpenWrt opkg cache path', failed.stderr)
+                self.assertEqual(self.action_lines(), [])
+                self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+                self.assertFalse(
+                    (self.prefix / 'etc/opkg/keys/0123456789abcdef').exists())
+                self.assertFalse((self.prefix / self.installed).exists())
+                self.assertFalse((self.prefix / self.binary).exists())
+                self.assertFalse((self.prefix / 'native-refreshed').exists())
+                self.assertFalse(
+                    (self.prefix / 'var/lock/keenproxy-install.lock').exists())
+
+    def test_native_opkg_rejects_external_opkg_conf_dir_before_update(self):
+        for mode in ('fresh-prereqs', 'upgrade'):
+            with self.subTest(mode=mode):
+                self.setUp()
+                if mode == 'fresh-prereqs':
+                    self.native(clean=True, stock_var=True)
+                    self.publish(version='1.2.4')
+                    args = ('--version', 'v1.2.4')
+                    before = len(self.action_lines())
+                else:
+                    self.install_native_opkg('1.2.4')
+                    old_binary = (self.prefix / self.binary).read_bytes()
+                    (self.prefix / self.config).write_text('user configuration\n')
+                    self.publish(version='1.2.5')
+                    args = ('--upgrade', '--version', 'v1.2.5',
+                            '--expect-current', 'v1.2.4', '--expect-variant', 'full')
+                    before = len(self.action_lines())
+                external = self.root / 'external-opkg'
+                external.mkdir()
+                alt_conf = external / 'opkg.conf'
+                alt_conf.write_text('dest root /\n')
+                alt_text = alt_conf.read_text()
+                self.manager_env['OPKG_CONF_DIR'] = str(external)
+                failed = self.run_script(INSTALLER, *args)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn('OPKG_CONF_DIR is not supported', failed.stderr)
+                self.assertEqual(len(self.action_lines()), before)
+                self.assertFalse(
+                    (self.prefix / 'var/lock/keenproxy-install.lock').exists())
+                self.assertFalse((self.prefix / self.fresh_barrier).exists())
+                self.assertEqual(alt_conf.read_text(), alt_text)
+                if mode == 'fresh-prereqs':
+                    self.assertFalse((self.prefix / 'native-refreshed').exists())
+                    self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+                    self.assertFalse(
+                        (self.prefix / 'etc/opkg/keys/0123456789abcdef').exists())
+                    self.assertFalse((self.prefix / self.installed).exists())
+                    self.assertFalse((self.prefix / self.binary).exists())
+                else:
+                    self.assertEqual((self.prefix / self.binary).read_bytes(), old_binary)
+                    self.assertEqual((self.prefix / self.installed).read_text(),
+                                     'keenproxy 1.2.4-1\n')
+                    self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+                    self.assertEqual((self.prefix / self.config).read_text(),
+                                     'user configuration\n')
+                    self.assertFalse((self.prefix / 'service-actions').exists())
+
+    def test_native_opkg_rejects_duplicate_or_alias_feed_sources_before_update(self):
+        canonical_url = ('https://github.com/ordo-systems/keen-proxy/'
+                         'releases/latest/download')
+        canonical = f'src/gz keenproxy {canonical_url}\n'
+        cases = (
+            ('main duplicate canonical',
+             {'etc/opkg.conf': ('append', canonical)}),
+            ('main wrong-name duplicate',
+             {'etc/opkg.conf': ('append',
+                                'src/gz keenproxy https://example.invalid/feed\n')}),
+            ('extra duplicate source name',
+             {'etc/opkg/distfeeds.conf': ('write',
+                                          'src/gz keenproxy https://example.invalid/feed\n')}),
+            ('extra alias latest url',
+             {'etc/opkg/distfeeds.conf': ('write',
+                                          f'src/gz mirror {canonical_url}\n')}),
+            ('extra alias tagged url',
+             {'etc/opkg/customfeeds.conf': ('write',
+                                            'src/gz mirror '
+                                            'https://github.com/ordo-systems/keen-proxy/'
+                                            'releases/download/v1.2.4\n')}),
+            ('extra alias plain src',
+             {'etc/opkg/customfeeds.conf': ('write',
+                                            f'src mirror {canonical_url}\n')}),
+            ('feed duplicate lines',
+             {'etc/opkg/keenproxy.conf': ('write', canonical + canonical)}),
+            ('existing feed plus alias',
+             {'etc/opkg/keenproxy.conf': ('write', canonical),
+              'etc/opkg/distfeeds.conf': ('write',
+                                          f'src/gz mirror {canonical_url}\n')}),
+        )
+        watched = ('etc/opkg.conf', 'etc/opkg/distfeeds.conf',
+                   'etc/opkg/customfeeds.conf', 'etc/opkg/keenproxy.conf')
+        for label, files in cases:
+            with self.subTest(case=label):
+                self.setUp()
+                self.native(clean=True, stock_var=True)
+                self.publish(version='1.2.4')
+                for rel, (action, text) in files.items():
+                    path = self.prefix / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if action == 'append':
+                        path.write_text(path.read_text() + text)
+                    else:
+                        path.write_text(text)
+                saved = {rel: (self.prefix / rel).read_text()
+                         for rel in watched if (self.prefix / rel).exists()}
+                failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn('require single canonical src/gz keenproxy', failed.stderr)
+                self.assertEqual(self.action_lines(), [])
+                self.assertFalse((self.prefix / 'native-refreshed').exists())
+                self.assertFalse(
+                    (self.prefix / 'etc/opkg/keys/0123456789abcdef').exists())
+                self.assertFalse((self.prefix / self.installed).exists())
+                self.assertFalse((self.prefix / self.binary).exists())
+                self.assertFalse((self.prefix / self.fresh_barrier).exists())
+                self.assertFalse(
+                    (self.prefix / 'var/lock/keenproxy-install.lock').exists())
+                for rel, text in saved.items():
+                    self.assertEqual((self.prefix / rel).read_text(), text)
+        self.setUp()
+        self.install_native_opkg('1.2.4')
+        old_binary = (self.prefix / self.binary).read_bytes()
+        (self.prefix / self.config).write_text('user configuration\n')
+        self.publish(version='1.2.5')
+        distfeeds = self.prefix / 'etc/opkg/distfeeds.conf'
+        distfeeds_text = f'src/gz mirror {canonical_url}\n'
+        distfeeds.write_text(distfeeds_text)
+        before = len(self.action_lines())
+        failed = self.upgrade('v1.2.5', 'v1.2.4')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('require single canonical src/gz keenproxy', failed.stderr)
+        self.assertEqual(len(self.action_lines()), before)
+        self.assertEqual((self.prefix / self.binary).read_bytes(), old_binary)
+        self.assertEqual((self.prefix / self.installed).read_text(),
+                         'keenproxy 1.2.4-1\n')
+        self.assertEqual((self.prefix / self.record).read_text(),
+                         'current v1.2.4\nvariant full\n')
+        self.assertEqual((self.prefix / self.config).read_text(),
+                         'user configuration\n')
+        self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+        self.assertFalse((self.prefix / 'service-actions').exists())
+        self.assertFalse((self.prefix / self.fresh_barrier).exists())
+        self.assertEqual(distfeeds.read_text(), distfeeds_text)
+
+    def test_native_opkg_rejects_foreign_existing_feed_file_before_update(self):
+        canonical_line = ('src/gz keenproxy https://github.com/ordo-systems/keen-proxy/'
+                          'releases/latest/download\n')
+        for label, content in (
+                ('empty', ''),
+                ('comment', '# foreign feed\n'),
+                ('unrelated source', 'src/gz other https://example.invalid/feed\n'),
+                ('canonical plus extra', canonical_line + '# extra\n'),
+                ('canonical plus blank', canonical_line + '\n')):
+            with self.subTest(case=label):
+                self.setUp()
+                self.native(clean=True, stock_var=True)
+                self.publish(version='1.2.4')
+                feed = self.prefix / 'etc/opkg/keenproxy.conf'
+                feed.parent.mkdir(parents=True, exist_ok=True)
+                feed.write_text(content)
+                original = feed.read_bytes()
+                failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn('existing file differs from canonical OpenWrt opkg '
+                              'feed definition', failed.stderr)
+                self.assertIn('require single canonical src/gz keenproxy', failed.stderr)
+                self.assertEqual(self.action_lines(), [])
+                self.assertFalse((self.prefix / 'native-refreshed').exists())
+                self.assertFalse(
+                    (self.prefix / 'etc/opkg/keys/0123456789abcdef').exists())
+                self.assertFalse((self.prefix / self.installed).exists())
+                self.assertFalse((self.prefix / self.binary).exists())
+                self.assertFalse((self.prefix / self.fresh_barrier).exists())
+                self.assertFalse(
+                    (self.prefix / 'var/lock/keenproxy-install.lock').exists())
+                self.assertEqual(feed.read_bytes(), original)
+        self.setUp()
+        self.install_native_opkg('1.2.4')
+        old_binary = (self.prefix / self.binary).read_bytes()
+        (self.prefix / self.config).write_text('user configuration\n')
+        self.publish(version='1.2.5')
+        feed = self.prefix / 'etc/opkg/keenproxy.conf'
+        feed.write_text('# foreign managed feed\n')
+        original = feed.read_bytes()
+        before = len(self.action_lines())
+        failed = self.upgrade('v1.2.5', 'v1.2.4')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('existing file differs from canonical OpenWrt opkg '
+                      'feed definition', failed.stderr)
+        self.assertIn('require single canonical src/gz keenproxy', failed.stderr)
+        self.assertEqual(len(self.action_lines()), before)
+        self.assertEqual(feed.read_bytes(), original)
+        self.assertEqual((self.prefix / self.binary).read_bytes(), old_binary)
+        self.assertEqual((self.prefix / self.installed).read_text(),
+                         'keenproxy 1.2.4-1\n')
+        self.assertEqual((self.prefix / self.record).read_text(),
+                         'current v1.2.4\nvariant full\n')
+        self.assertEqual((self.prefix / self.config).read_text(),
+                         'user configuration\n')
+        self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+        self.assertFalse((self.prefix / 'service-actions').exists())
+        self.assertFalse((self.prefix / self.fresh_barrier).exists())
+
+    def test_native_opkg_rejects_alternate_signature_config_before_update(self):
+        cases = (
+            ('extra verify_program',
+             {'etc/opkg/distfeeds.conf': ('write',
+                                          'option verify_program /bin/true\n')}),
+            ('extra check_signature',
+             {'etc/opkg/customfeeds.conf': ('write',
+                                            'option check_signature\n')}),
+            ('extra signature option',
+             {'etc/opkg/customfeeds.conf': ('write',
+                                            'option no_check_signature\n')}),
+            ('main duplicate check_signature',
+             {'etc/opkg.conf': ('append', 'option check_signature\n')}),
+            ('main check_signature argument',
+             {'etc/opkg.conf': ('append', 'option check_signature 0\n')}),
+            ('main verify_program',
+             {'etc/opkg.conf': ('append',
+                                'option verify_program /bin/true\n')}),
+        )
+        watched = ('etc/opkg.conf', 'etc/opkg/distfeeds.conf',
+                   'etc/opkg/customfeeds.conf')
+        for label, files in cases:
+            with self.subTest(case=label):
+                self.setUp()
+                self.native(clean=True, stock_var=True)
+                self.publish(version='1.2.4')
+                for rel, (action, text) in files.items():
+                    path = self.prefix / rel
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if action == 'append':
+                        path.write_text(path.read_text() + text)
+                    else:
+                        path.write_text(text)
+                saved = {rel: (self.prefix / rel).read_text()
+                         for rel in watched if (self.prefix / rel).exists()}
+                failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn('OpenWrt opkg signature policy must be enabled once',
+                              failed.stderr)
+                self.assertEqual(self.action_lines(), [])
+                self.assertFalse((self.prefix / 'native-refreshed').exists())
+                self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+                self.assertFalse(
+                    (self.prefix / 'etc/opkg/keys/0123456789abcdef').exists())
+                self.assertFalse((self.prefix / self.installed).exists())
+                self.assertFalse((self.prefix / self.binary).exists())
+                self.assertFalse((self.prefix / self.fresh_barrier).exists())
+                for rel, text in saved.items():
+                    self.assertEqual((self.prefix / rel).read_text(), text)
+
+    def test_native_opkg_full_and_lite_managed_upgrade_use_signed_feed(self):
+        for package, extra, variant in (('keenproxy', (), 'full'),
+                                        ('keenproxy-lite', ('--lite',), 'lite')):
+            with self.subTest(package=package):
+                self.setUp()
+                self.install_native_opkg('1.2.4', package, mixed=True)
+                self.assertTrue((self.prefix / 'var').is_symlink())
+                self.assertEqual(os.readlink(self.prefix / 'var'), 'tmp')
+                config = self.prefix / self.config
+                config.write_text('user configuration\n')
+                token, prefs, raw_only = self.write_retained()
+                (self.prefix / 'enabled').write_text('')
+                self.publish_native_mixed('1.2.5', package)
+                before = len(self.action_lines())
+                result = self.upgrade('v1.2.5', 'v1.2.4', variant, *extra)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.prefix / self.installed).read_text(),
+                                 f'{package} 1.2.5-1\n')
+                self.assertEqual((self.prefix / self.owner).read_text(), f'{package}\n')
+                self.assertEqual((self.prefix / self.record).read_text(),
+                                 f'current v1.2.5\nvariant {variant}\n')
+                self.assertEqual((self.prefix / self.binary).read_bytes(),
+                                 (self.fixtures / 'candidate').read_bytes())
+                self.assertEqual((self.prefix / self.service).read_bytes(),
+                                 (self.fixtures / 'controller').read_bytes())
+                self.assertEqual(config.read_text(), 'user configuration\n')
+                self.assertEqual(token.read_text(), 'private token\n')
+                self.assertEqual(prefs.read_text(), '{"enabled":false,"time":"04:00"}\n')
+                self.assertEqual(raw_only.read_text(), '1\n')
+                self.assertTrue((self.prefix / 'enabled').exists())
+                self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+                self.assertEqual((self.prefix / 'etc/opkg/keenproxy.conf').read_text(),
+                                 self.entware_feed_text())
+                self.assertEqual(
+                    (self.prefix / 'etc/opkg/keys/0123456789abcdef').read_text(),
+                    'pinned usign key\n')
+                cache = self.prefix / 'var/opkg-lists'
+                self.assertEqual((cache / 'keenproxy').read_bytes(),
+                                 (self.fixtures / 'Packages.gz').read_bytes())
+                self.assertEqual((cache / 'keenproxy.sig').read_bytes(),
+                                 (self.fixtures / 'Packages.sig').read_bytes())
+                self.assertFalse((self.prefix / self.fresh_barrier).exists())
+                self.assertFalse((self.prefix / 'forwarding-guard').exists())
+                actions = self.assert_native_opkg_by_name_actions(package, before)
+                self.assertFalse(any(action.startswith(
+                    ('install coreutils-stat', 'install kmod-', 'install iptables-',
+                     'install ip6tables-')) for action in actions), actions)
+
+    def test_native_opkg_fresh_rejects_invalid_or_missing_feed_before_install(self):
+        cases = (
+            ('bad signature exit zero',
+             {'OPKG_UPDATE_BAD_SIG': '1'},
+             'OpenWrt opkg update reported a signature verification failure'),
+            ('missing index',
+             {'OPKG_UPDATE_MISSING_INDEX': '1',
+              'OPKG_UPDATE_DIAGNOSTIC': 'opkg_download: Failed to download Packages.gz'},
+             'OpenWrt opkg update failed (exit 1)'),
+            ('missing signature',
+             {'OPKG_UPDATE_MISSING_SIG': '1'},
+             'OpenWrt opkg update failed (exit 1)'),
+            ('missing cache after exit zero',
+             {'OPKG_UPDATE_NO_WRITE': '1'},
+             'OpenWrt KeenProxy cached index or signature is missing'),
+            ('stale cache after exit zero',
+             {'OPKG_UPDATE_NO_WRITE': '1', 'PRESEED_STALE_CACHE': '1'},
+             'OpenWrt KeenProxy cached index is stale'),
+            ('duplicate feed candidate',
+             {'OPKG_DUPLICATE_FEED': '1'},
+             'ambiguous OpenWrt opkg candidates for keenproxy'),
+            ('wrong candidate version',
+             {'OPKG_LIST_OVERRIDE': 'keenproxy - 1.2.6-1 - fixture package'},
+             'candidate version does not match expected'),
+        )
+        for label, raw_env, message in cases:
+            with self.subTest(case=label):
+                self.setUp()
+                self.native(stock_var=True)
+                self.publish(version='1.2.4')
+                conf_text = (self.prefix / 'etc/opkg.conf').read_text()
+                env = dict(raw_env)
+                if env.pop('PRESEED_STALE_CACHE', None) == '1':
+                    cache = self.prefix / 'tmp/opkg-lists'
+                    cache.mkdir(parents=True, exist_ok=True)
+                    (cache / 'keenproxy').write_bytes(b'stale cached index\n')
+                    (cache / 'keenproxy.sig').write_bytes(b'stale cached signature\n')
+                self.manager_env.update(env)
+                failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(message, failed.stderr)
+                if message == 'OpenWrt KeenProxy cached index is stale':
+                    self.assertIn(
+                        'signed Latest must match requested/expected version v1.2.4',
+                        failed.stderr)
+                if 'OPKG_UPDATE_DIAGNOSTIC' in env:
+                    self.assertIn('Failed to download Packages.gz', failed.stderr)
+                if env.get('OPKG_UPDATE_BAD_SIG') == '1':
+                    self.assertIn('Remove wrong Signature file', failed.stderr)
+                actions = self.action_lines()
+                self.assertIn('update', actions)
+                self.assertFalse(any(action.startswith(('install ', '--noaction '))
+                                     for action in actions), actions)
+                self.assertFalse(any('.ipk' in action for action in actions), actions)
+                self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+                self.assertFalse(
+                    (self.prefix / 'etc/opkg/keys/0123456789abcdef').exists())
+                self.assertFalse((self.prefix / self.installed).exists())
+                self.assertFalse((self.prefix / self.binary).exists())
+                self.assertFalse((self.prefix / self.service).exists())
+                self.assertFalse((self.prefix / self.owner).exists())
+                self.assertFalse((self.prefix / self.record).exists())
+                self.assertFalse((self.prefix / 'running').exists())
+                self.assertFalse((self.prefix / self.fresh_barrier).exists())
+                self.assertFalse(
+                    (self.prefix / 'var/lock/keenproxy-install.lock').exists())
+                self.assertFalse(((self.prefix / self.fresh_barrier).parent / 'raw-only').exists())
+                self.assertEqual((self.prefix / 'etc/opkg.conf').read_text(), conf_text)
+                self.assertEqual(
+                    list((self.prefix / self.fresh_barrier).parent.glob(
+                        'keenproxy-package.*')), [])
+
+    def test_native_opkg_upgrade_rejects_stale_wrong_tag_or_invalid_cache_before_install(self):
+        for case, message in (
+                ('no-write-stale-index', 'OpenWrt KeenProxy cached index is stale'),
+                ('wrong-tag-index', 'OpenWrt KeenProxy cached index is stale'),
+                ('wrong-tag-signature', 'OpenWrt KeenProxy cached signature differs'),
+                ('wrong-version', 'candidate version does not match expected'),
+                ('duplicate-feed', 'ambiguous OpenWrt opkg candidates for keenproxy')):
+            with self.subTest(case=case):
+                self.setUp()
+                self.install_native_opkg('1.2.4')
+                config = self.prefix / self.config
+                config.write_text('user configuration\n')
+                old_binary = (self.prefix / self.binary).read_bytes()
+                old_cache_gz = (self.fixtures / 'Packages.gz').read_bytes()
+                self.publish(version='1.2.5')
+                stale_gz = self.root / 'old-tag-Packages.gz'
+                stale_gz.write_bytes(old_cache_gz)
+                wrong_sig = self.root / 'wrong-tag.sig'
+                wrong_sig.write_bytes(b'wrong tag signature\n')
+                env = {}
+                if case == 'no-write-stale-index':
+                    env['OPKG_UPDATE_NO_WRITE'] = '1'
+                elif case == 'wrong-tag-index':
+                    env['OPKG_UPDATE_INDEX_SOURCE'] = str(stale_gz)
+                elif case == 'wrong-tag-signature':
+                    env['OPKG_UPDATE_SIG_SOURCE'] = str(wrong_sig)
+                elif case == 'wrong-version':
+                    env['OPKG_LIST_OVERRIDE'] = 'keenproxy - 1.2.6-1 - fixture package'
+                else:
+                    env['OPKG_DUPLICATE_FEED'] = '1'
+                self.manager_env.update(env)
+                before = len(self.action_lines())
+                failed = self.upgrade('v1.2.5', 'v1.2.4')
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(message, failed.stderr)
+                if case in ('no-write-stale-index', 'wrong-tag-index',
+                            'wrong-tag-signature'):
+                    self.assertIn(
+                        'signed Latest must match requested/expected version v1.2.5',
+                        failed.stderr)
+                new_actions = self.action_lines()[before:]
+                self.assertIn('update', new_actions)
+                self.assertFalse(any(action.startswith(('install ', '--noaction '))
+                                     for action in new_actions), new_actions)
+                self.assertFalse(any('.ipk' in action for action in new_actions))
+                self.assertEqual((self.prefix / self.installed).read_text(),
+                                 'keenproxy 1.2.4-1\n')
+                self.assertEqual((self.prefix / self.binary).read_bytes(), old_binary)
+                self.assertEqual((self.prefix / self.record).read_text(),
+                                 'current v1.2.4\nvariant full\n')
+                self.assertEqual(config.read_text(), 'user configuration\n')
+                self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+                self.assertFalse((self.prefix / 'service-actions').exists())
+                self.assertFalse((self.prefix / self.fresh_barrier).exists())
+                self.assertFalse((self.prefix / 'forwarding-guard').exists())
+                self.assertFalse(((self.prefix / self.fresh_barrier).parent / 'raw-only').exists())
+                self.assertTrue((self.prefix / 'etc/opkg/keenproxy.conf').is_file())
+                self.assertTrue(
+                    (self.prefix / 'etc/opkg/keys/0123456789abcdef').is_file())
+
+    def test_native_opkg_rechecks_cached_index_and_candidate_before_install(self):
+        for sabotage, message in (
+                ('duplicate', 'ambiguous OpenWrt opkg candidates for keenproxy'),
+                ('stale', 'OpenWrt KeenProxy cached index is stale'),
+                ('missing-sig', 'OpenWrt KeenProxy cached index or signature is missing')):
+            with self.subTest(sabotage=sabotage):
+                self.setUp()
+                self.install_native_opkg('1.2.4')
+                old_binary = (self.prefix / self.binary).read_bytes()
+                self.publish(version='1.2.5')
+                self.manager_env['OPKG_PREFLIGHT_SABOTAGE'] = sabotage
+                before = len(self.action_lines())
+                failed = self.upgrade('v1.2.5', 'v1.2.4')
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(message, failed.stderr)
+                new_actions = self.action_lines()[before:]
+                self.assertIn('--noaction install keenproxy', new_actions)
+                self.assertNotIn('install keenproxy', new_actions)
+                self.assertFalse(any(action.startswith('install ')
+                                     for action in new_actions), new_actions)
+                self.assertFalse(any('.ipk' in action for action in new_actions))
+                if sabotage == 'duplicate':
+                    after_preflight = new_actions[
+                        new_actions.index('--noaction install keenproxy') + 1:]
+                    self.assertIn('list', after_preflight)
+                self.assertEqual((self.prefix / self.installed).read_text(),
+                                 'keenproxy 1.2.4-1\n')
+                self.assertEqual((self.prefix / self.binary).read_bytes(), old_binary)
+                self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+                self.assertFalse((self.prefix / 'service-actions').exists())
+                self.assertFalse((self.prefix / self.fresh_barrier).exists())
+                self.assertFalse(((self.prefix / self.fresh_barrier).parent / 'raw-only').exists())
+
+    def test_native_opkg_rejects_wrong_installed_version_without_raw_fallback(self):
+        self.native(stock_var=True)
+        self.publish(version='1.2.4')
+        self.manager_env['OPKG_INSTALL_WRONG_VERSION'] = '1'
+        failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('requested package was not activated', failed.stderr)
+        self.assertIn('install keenproxy', self.action_lines())
+        self.assertNotIn('installed via opkg', failed.stdout)
+        for path in (self.installed, self.binary, self.service, self.owner,
+                     self.record, self.config, 'running',
+                     'etc/opkg/keenproxy.conf', 'etc/opkg/keys/0123456789abcdef',
+                     self.fresh_barrier, 'var/lock/keenproxy-install.lock'):
+            self.assertFalse((self.prefix / path).exists(), path)
+        self.assertFalse(((self.prefix / self.fresh_barrier).parent / 'raw-only').exists())
+
+    def test_native_opkg_managed_wrong_installed_version_preserves_recovery(self):
+        self.install_native_opkg('1.2.4')
+        self.publish(version='1.2.5')
+        self.manager_env['OPKG_INSTALL_WRONG_VERSION'] = '1'
+        failed = self.upgrade('v1.2.5', 'v1.2.4')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('requested package was not activated', failed.stderr)
+        self.assertIn('rollback incomplete', failed.stderr)
+        self.assertNotIn('installed via opkg', failed.stdout)
+        marker = self.prefix / self.fresh_barrier
+        self.assertTrue(marker.is_file())
+        work = Path(marker.read_text().strip())
+        self.assertTrue(work.is_dir())
+        self.assertEqual(work.parent, marker.parent)
+        self.assertTrue((work / 'installer.pid').is_file())
+        self.assertIn(f'recovery directory: {work}', failed.stderr)
+        self.assertFalse((marker.parent / 'raw-only').exists())
+        self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.5-2\n')
+
+    def test_native_opkg_uses_configured_cache_path_and_rejects_unsupported_config(self):
+        self.native(stock_var=True)
+        self.write('etc/opkg.conf',
+                   'dest root /\ndest ram /tmp\n'
+                   'lists_dir ext /var/custom-opkg-lists\n'
+                   'option overlay_root /overlay\noption check_signature\n')
+        self.publish(version='1.2.4')
+        result = self.run_script(INSTALLER, '--version', 'v1.2.4')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        cache = self.prefix / 'tmp/custom-opkg-lists'
+        self.assertEqual((cache / 'keenproxy').read_bytes(),
+                         (self.fixtures / 'Packages.gz').read_bytes())
+        self.assertEqual((cache / 'keenproxy.sig').read_bytes(),
+                         (self.fixtures / 'Packages.sig').read_bytes())
+        self.assertFalse((self.prefix / 'var/opkg-lists').exists())
+        self.assert_native_opkg_by_name_actions('keenproxy')
+
+        for label, opkg_conf, distfeeds, message in (
+                ('missing lists_dir',
+                 'dest root /\noption check_signature\n',
+                 None,
+                 'unsupported OpenWrt opkg lists_dir configuration'),
+                ('duplicate lists_dir',
+                 'dest root /\nlists_dir ext /var/opkg-lists\n'
+                 'lists_dir ext /var/other\noption check_signature\n',
+                 None,
+                 'unsupported OpenWrt opkg lists_dir configuration'),
+                ('relative lists_dir',
+                 'dest root /\nlists_dir ext var/opkg-lists\noption check_signature\n',
+                 None,
+                 'unsupported OpenWrt opkg lists_dir configuration'),
+                ('traversal lists_dir',
+                 'dest root /\nlists_dir ext /var/../var/opkg-lists\n'
+                 'option check_signature\n',
+                 None,
+                 'unsupported OpenWrt opkg lists_dir configuration'),
+                ('lists_dir in feed config',
+                 'dest root /\nlists_dir ext /var/opkg-lists\noption check_signature\n',
+                 'src/gz base https://example.invalid/base\n'
+                 'lists_dir ext /var/opkg-lists\n',
+                 'configure it only in /etc/opkg.conf')):
+            with self.subTest(case=label):
+                self.setUp()
+                self.native(stock_var=True)
+                self.write('etc/opkg.conf', opkg_conf)
+                if distfeeds is not None:
+                    self.write('etc/opkg/distfeeds.conf', distfeeds)
+                self.publish(version='1.2.4')
+                before_conf = (self.prefix / 'etc/opkg.conf').read_text()
+                failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn(message, failed.stderr)
+                self.assertFalse(any(action.startswith(('install ', '--noaction '))
+                                     for action in self.action_lines()))
+                self.assertFalse((self.prefix / 'etc/opkg/keenproxy.conf').exists())
+                self.assertFalse(
+                    (self.prefix / 'etc/opkg/keys/0123456789abcdef').exists())
+                self.assertFalse((self.prefix / self.installed).exists())
+                self.assertFalse((self.prefix / self.binary).exists())
+                self.assertFalse(((self.prefix / self.fresh_barrier).parent / 'raw-only').exists())
+                self.assertEqual((self.prefix / 'etc/opkg.conf').read_text(), before_conf)
+                if distfeeds is not None:
+                    self.assertEqual((self.prefix / 'etc/opkg/distfeeds.conf').read_text(),
+                                     distfeeds)
 
     def test_entware_opkg_stale_opposite_variant_blocks_but_same_variant_can_recover(self):
         self.old_release()
@@ -1366,12 +2091,15 @@ exec /usr/bin/grep "$@"
         self.assertFalse((self.prefix / self.fresh_barrier).exists())
         self.assertFalse((self.prefix / 'forwarding-guard').exists())
         new_actions = self.action_lines()[before:]
-        target = 'keenproxy_1.2.5-1_aarch64_cortex-a53.ipk'
-        self.assertTrue(any(action.startswith('--noaction install ') and
-                            action.endswith(target) for action in new_actions), new_actions)
-        self.assertTrue(any(action.startswith('install ') and action.endswith(target)
-                            for action in new_actions), new_actions)
-        self.assertFalse(any(action.startswith(('update', 'remove'))
+        self.assertIn('update', new_actions)
+        self.assertIn('--noaction install keenproxy', new_actions)
+        self.assertIn('install keenproxy', new_actions)
+        self.assertFalse(any('.ipk' in action for action in new_actions), new_actions)
+        self.assertFalse(any(action.startswith(('remove', 'upgrade'))
+                             for action in new_actions), new_actions)
+        self.assertFalse(any(action.startswith(('install coreutils-stat',
+                                                'install kmod-', 'install iptables-',
+                                                'install ip6tables-'))
                              for action in new_actions), new_actions)
 
     def test_native_apk_upgrade_uses_upgrade_cli_and_retains_key(self):

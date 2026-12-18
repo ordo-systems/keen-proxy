@@ -1,5 +1,33 @@
 set -eu
 cd "$KEENPROXY_PREFIX"
+opkg_lists_relative() {
+    lists=$(awk '$1 == "lists_dir" && $2 == "ext" && NF == 3 {print $3; exit}' etc/opkg.conf 2>/dev/null || :)
+    test -n "$lists" || return 1
+    printf '%s\n' "${lists#/}"
+}
+list_cached_packages() {
+    cache=$(opkg_lists_relative) || return 1
+    [ -d "$cache" ] || return 0
+    for file in "$cache"/*; do
+        [ -f "$file" ] || continue
+        case "$file" in *.sig) continue ;; esac
+        gzip -dc "$file" 2>/dev/null | awk -v arch="${PACKAGE_ARCH:-}" '
+            BEGIN { RS = ""; FS = "\n" }
+            {
+                pkg = ver = architecture = desc = ""
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^Package: /) pkg = substr($i, 10)
+                    else if ($i ~ /^Version: /) ver = substr($i, 10)
+                    else if ($i ~ /^Architecture: /) architecture = substr($i, 15)
+                    else if ($i ~ /^Description: /) desc = substr($i, 14)
+                }
+                if (desc == "") desc = "fixture package"
+                if (pkg != "" && ver != "" &&
+                    (architecture == arch || architecture == "all" || architecture == "noarch"))
+                    print pkg " - " ver " - " desc
+            }'
+    done
+}
 verify_entware_isolation() {
     mode=$1
     offline_root=$2
@@ -142,6 +170,56 @@ verify_install_transaction() {
         test ! -e running
     fi
 }
+install_package_payload() {
+    name=$1
+    version=$2
+    verify_install_transaction
+    upgrading=0
+    [ ! -f "$DB_PATH" ] || upgrading=1
+    was_running=0
+    [ ! -e running ] || was_running=1
+    if [ "${FAIL_BEFORE_MUTATION:-}" = 1 ]; then exit 35; fi
+    if [ "${FAIL_AFTER_PAYLOAD_CHANGE:-}" = 1 ]; then
+        printf '# modified despite opkg error\n' >> "$BINARY_PATH"
+        exit 35
+    fi
+    mkdir -p "${BINARY_PATH%/*}" "${SERVICE_PATH%/*}" "${RECORD_PATH%/*}" "${DB_PATH%/*}"
+    cp "$FIXTURES/candidate" "$BINARY_PATH"
+    chmod +x "$BINARY_PATH"
+    cp "$FIXTURES/controller" "$SERVICE_PATH"
+    chmod +x "$SERVICE_PATH"
+    case "$name" in keenproxy) variant=full ;; keenproxy-lite) variant=lite ;; *) exit 37 ;; esac
+    printf 'current v%s\nvariant %s\n' "${version%-1}" "$variant" > "$RECORD_PATH"
+    printf '%s %s\n' "$name" "$version" > "$DB_PATH"
+    if [ "${FAIL_NO_OWNER:-}" = 1 ]; then
+        test -f "$FRESH_BARRIER"
+        exit 34
+    fi
+    printf '%s\n' "$name" > "$OWNER_PATH"
+    if [ "${HOLD_PACKAGE_GUARD:-}" = 1 ]; then
+        touch forwarding-guard
+    fi
+    if [ "${CHANGE_AUTOSTART:-}" = 1 ]; then rm -f enabled; fi
+    if [ "${FAIL_PACKAGE_INSTALL:-}" = 1 ]; then
+        printf 'failed package wrote config\n' > etc/keenproxy/config.yaml
+        if [ "${FAIL_MUTATE_RETAINED:-}" = 1 ]; then
+            mkdir -p etc/keenproxy var/lib/keenproxy/updates
+            printf 'changed token\n' > etc/keenproxy/token
+            printf '{"enabled":true,"time":"01:00"}\n' > var/lib/keenproxy/updates/preferences.json
+            printf '2\n' > share/keenproxy/raw-only
+        fi
+        exit 34
+    fi
+    if [ ! -e "$MIGRATION_PATH" ]; then
+        if [ ! -f etc/keenproxy/config.yaml ]; then
+            mkdir -p etc/keenproxy
+            printf 'starter configuration\n' > etc/keenproxy/config.yaml
+        fi
+        if [ "$upgrading" = 0 ] || [ "$was_running" = 1 ]; then
+            printf 'package\n' > running
+        fi
+    fi
+}
 case "$1" in
     print-architecture)
         if [ -n "${OPKG_ARCHITECTURES:-}" ]; then printf '%s\n' "$OPKG_ARCHITECTURES"
@@ -165,10 +243,101 @@ case "$1" in
         ;;
     info)
         if [ -f "$FIXTURES/opkg-info-$2" ]; then cat "$FIXTURES/opkg-info-$2"; fi ;;
-    update|list-installed) exec sh "$FIXTURES/prereqs.stub" opkg "$@" ;;
-    --noaction) test "$2" = install && test -f "$3" ;;
+    update|list-installed)
+        if [ "$1" = list-installed ] || [ "$KEENPROXY_PLATFORM" != openwrt ] ||
+            [ ! -e etc/opkg/keenproxy.conf ]; then
+            exec sh "$FIXTURES/prereqs.stub" opkg "$@"
+        fi
+        cache=$(opkg_lists_relative) || exit 87
+        mkdir -p "$cache"
+        if [ "${OPKG_UPDATE_RC:-0}" != 0 ]; then
+            [ -z "${OPKG_UPDATE_DIAGNOSTIC:-}" ] || printf '%s\n' "$OPKG_UPDATE_DIAGNOSTIC" >&2
+            exit "${OPKG_UPDATE_RC}"
+        fi
+        if [ "${OPKG_UPDATE_BAD_SIG:-}" = 1 ]; then
+            rm -f "$cache/keenproxy" "$cache/keenproxy.sig"
+            printf 'Signature check failed. Remove wrong Signature file.\nFailed to decode signature\n' >&2
+            exit 0
+        fi
+        if [ "${OPKG_UPDATE_MISSING_INDEX:-}" = 1 ]; then
+            [ -z "${OPKG_UPDATE_DIAGNOSTIC:-}" ] || printf '%s\n' "$OPKG_UPDATE_DIAGNOSTIC" >&2
+            exit 1
+        fi
+        if [ "${OPKG_UPDATE_MISSING_SIG:-}" = 1 ]; then
+            rm -f "$cache/keenproxy" "$cache/keenproxy.sig"
+            exit 1
+        fi
+        if [ "${OPKG_UPDATE_NO_WRITE:-}" != 1 ]; then
+            index_source=${OPKG_UPDATE_INDEX_SOURCE:-$FIXTURES/Packages.gz}
+            sig_source=${OPKG_UPDATE_SIG_SOURCE:-$FIXTURES/Packages.sig}
+            if [ -e "$index_source" ]; then cp "$index_source" "$cache/keenproxy"; else rm -f "$cache/keenproxy"; fi
+            if [ -e "$sig_source" ]; then cp "$sig_source" "$cache/keenproxy.sig"; else rm -f "$cache/keenproxy.sig"; fi
+        fi
+        if [ "${OPKG_DUPLICATE_FEED:-0}" = 1 ]; then
+            [ ! -e "$cache/keenproxy" ] || cp "$cache/keenproxy" "$cache/dup"
+            [ ! -e "$cache/keenproxy.sig" ] || cp "$cache/keenproxy.sig" "$cache/dup.sig"
+        fi
+        [ -z "${OPKG_UPDATE_DIAGNOSTIC:-}" ] || printf '%s\n' "$OPKG_UPDATE_DIAGNOSTIC" >&2
+        exit 0 ;;
+    list)
+        if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
+            [ "${OPKG_LIST_FAIL:-0}" != 1 ] || exit 87
+            if [ -n "${OPKG_LIST_OVERRIDE:-}" ]; then
+                printf '%s\n' "$OPKG_LIST_OVERRIDE"
+                exit 0
+            fi
+            if [ "${OPKG_LIST_EMPTY:-0}" = 1 ]; then
+                list_cached_packages >/dev/null || exit 1
+                exit 0
+            fi
+            list_cached_packages || exit 1
+            [ -z "${OPKG_LIST_EXTRA:-}" ] || printf '%s\n' "$OPKG_LIST_EXTRA"
+            exit 0
+        fi
+        exit 38 ;;
+    --noaction)
+        test "$2" = install
+        case "$3" in
+            /*) test -f "$3"; exit $? ;;
+        esac
+        if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
+            case "$3" in keenproxy|keenproxy-lite) ;; *) exit 1 ;; esac
+            list_output=$(list_cached_packages) || exit 1
+            printf '%s\n' "$list_output" | grep -q "^$3 - " || exit 1
+            if [ -n "${OPKG_PREFLIGHT_SABOTAGE:-}" ]; then
+                cache=$(opkg_lists_relative) || exit 87
+                case "$OPKG_PREFLIGHT_SABOTAGE" in
+                    duplicate) cp "$cache/keenproxy" "$cache/dup" ;;
+                    stale) printf 'stale cached index\n' > "$cache/keenproxy" ;;
+                    missing-sig) rm -f "$cache/keenproxy.sig" ;;
+                    *) exit 87 ;;
+                esac
+            fi
+            [ "${FAIL_NATIVE_PREFLIGHT:-}" != 1 ] || exit 45
+            [ "${NATIVE_PREFLIGHT_CORRUPT:-}" != 1 ] || exit 255
+            exit 0
+        fi
+        exit 1 ;;
     compare-versions) test "$3" = '>>' && test "$2" != "$4" ;;
     install)
+        if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
+            case "$2" in
+                /*) ;;
+                keenproxy|keenproxy-lite)
+                    list_output=$(list_cached_packages) || exit 1
+                    fixture_version=$(cat "$FIXTURES/fixture-version")
+                    fixture_package=$(cat "$FIXTURES/fixture-package")
+                    test "$2" = "$fixture_package"
+                    version="${fixture_version}-1"
+                    printf '%s\n' "$list_output" | grep -q "^$2 - $version - " || exit 39
+                    if [ "${OPKG_INSTALL_WRONG_VERSION:-0}" = 1 ]; then
+                        version="${fixture_version}-2"
+                    fi
+                    install_package_payload "$2" "$version"
+                    exit 0 ;;
+                *) exec sh "$FIXTURES/prereqs.stub" opkg "$@" ;;
+            esac
+        fi
         path=$2
         case "$path" in
             /*) ;;
@@ -179,52 +348,7 @@ case "$1" in
         version=${name#*_}
         version=${version%%_*}
         name=${name%%_*}
-        verify_install_transaction
-        upgrading=0
-        [ ! -f "$DB_PATH" ] || upgrading=1
-        was_running=0
-        [ ! -e running ] || was_running=1
-        if [ "${FAIL_BEFORE_MUTATION:-}" = 1 ]; then exit 35; fi
-        if [ "${FAIL_AFTER_PAYLOAD_CHANGE:-}" = 1 ]; then
-            printf '# modified despite opkg error\n' >> "$BINARY_PATH"
-            exit 35
-        fi
-        mkdir -p "${BINARY_PATH%/*}" "${SERVICE_PATH%/*}" "${RECORD_PATH%/*}" "${DB_PATH%/*}"
-        cp "$FIXTURES/candidate" "$BINARY_PATH"
-        chmod +x "$BINARY_PATH"
-        cp "$FIXTURES/controller" "$SERVICE_PATH"
-        chmod +x "$SERVICE_PATH"
-        case "$name" in keenproxy) variant=full ;; keenproxy-lite) variant=lite ;; *) exit 37 ;; esac
-        printf 'current v%s\nvariant %s\n' "${version%-1}" "$variant" > "$RECORD_PATH"
-        printf '%s %s\n' "$name" "$version" > "$DB_PATH"
-        if [ "${FAIL_NO_OWNER:-}" = 1 ]; then
-            test -f "$FRESH_BARRIER"
-            exit 34
-        fi
-        printf '%s\n' "$name" > "$OWNER_PATH"
-        if [ "${HOLD_PACKAGE_GUARD:-}" = 1 ]; then
-            touch forwarding-guard
-        fi
-        if [ "${CHANGE_AUTOSTART:-}" = 1 ]; then rm -f enabled; fi
-        if [ "${FAIL_PACKAGE_INSTALL:-}" = 1 ]; then
-            printf 'failed package wrote config\n' > etc/keenproxy/config.yaml
-            if [ "${FAIL_MUTATE_RETAINED:-}" = 1 ]; then
-                mkdir -p etc/keenproxy var/lib/keenproxy/updates
-                printf 'changed token\n' > etc/keenproxy/token
-                printf '{"enabled":true,"time":"01:00"}\n' > var/lib/keenproxy/updates/preferences.json
-                printf '2\n' > share/keenproxy/raw-only
-            fi
-            exit 34
-        fi
-        if [ ! -e "$MIGRATION_PATH" ]; then
-            if [ ! -f etc/keenproxy/config.yaml ]; then
-                mkdir -p etc/keenproxy
-                printf 'starter configuration\n' > etc/keenproxy/config.yaml
-            fi
-            if [ "$upgrading" = 0 ] || [ "$was_running" = 1 ]; then
-                printf 'package\n' > running
-            fi
-        fi
+        install_package_payload "$name" "$version"
         ;;
     remove)
         verify_transaction

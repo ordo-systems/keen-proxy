@@ -124,6 +124,32 @@ safe_path() {
         case "$p" in */*) p=${p%/*} ;; *) p=. ;; esac
     done
 }
+# Permit only the stock OpenWrt /var -> tmp relative mapping inside the root.
+# Any other symlink, absolute target, or symlink under tmp/cache is unsafe.
+safe_native_root_path() {
+    rel=$1
+    effective=
+    while [ -n "$rel" ]; do
+        case "$rel" in
+            */*) part=${rel%%/*}; rest=${rel#*/} ;;
+            *) part=$rel; rest= ;;
+        esac
+        case "$part" in ''|.|..) return 1 ;; esac
+        if [ -z "$effective" ] && [ "$part" = var ] && [ -L "$root/$part" ]; then
+            target=$(readlink "$root/$part") || return 1
+            [ "$target" = tmp ] || return 1
+            effective=tmp
+        else
+            case "$effective" in
+                '') effective=$part ;;
+                *) effective="$effective/$part" ;;
+            esac
+        fi
+        [ ! -L "$root/$effective" ] || return 1
+        rel=$rest
+    done
+    return 0
+}
 paths="$binary_path $service_path $share_path/release"
 if [ "$platform" = entware ]; then
     prefs_rel=var/lib/keenproxy/updates/preferences.json
@@ -156,6 +182,8 @@ guard6="$root/$firewall_path/ip6tables"
 kind=opkg
 keyname=keenproxy.pem
 release_page=https://github.com/ordo-systems/keen-proxy/releases
+feed_url="$release_page/latest/download"
+feed_line="src/gz keenproxy $feed_url"
 if [ "$platform" = entware ]; then
     [ -x "$root/etc/init.d/rc.unslung" ] || fail 'dependency error: missing Entware (etc/init.d/rc.unslung); install Entware before retrying'
     manager="$root/bin/opkg"
@@ -186,6 +214,10 @@ else
     esac
 fi
 regular "$manager" && [ -x "$manager" ] || fail "dependency error: missing package manager: $manager"
+native_opkg=0
+if [ "$platform" = openwrt ] && [ "$kind" = opkg ] && [ "$migrate" = 0 ]; then
+    native_opkg=1
+fi
 if [ "$platform" = openwrt ] && [ -n "$root" ]; then
     safe_path "${manager#"$root"/}" || fail 'unsafe native package manager path'
     if [ "$kind" = opkg ]; then
@@ -201,6 +233,7 @@ fi
 package_command() (
     # The waiting installer owns the legacy-compatible lock directories.
     # Close stdin so a nested script cannot read the rest of a pipe install.
+    if [ "$native_opkg" = 1 ]; then unset OPKG_CONF_DIR; fi
     if [ "$kind" = apk ] && [ -n "$root" ]; then set -- --root "$root" "$@"; fi
     if [ "$kind" = opkg ] && [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
         if regular "$root/etc/opkg.conf"; then set -- -f "$root/etc/opkg.conf" "$@"; fi
@@ -513,6 +546,192 @@ prepare_entware_opkg() {
         } > "$private_conf"
     ) || fail 'dependency error: cannot write isolated opkg configuration'
     chmod 600 "$private_conf" || fail 'dependency error: cannot protect isolated opkg configuration'
+}
+
+# Prove the OpenWrt 24.10 cache path from one narrow supported lists_dir line.
+resolve_native_opkg_cache() {
+    opkg_conf="$root/etc/opkg.conf"
+    safe_path etc/opkg.conf && regular "$opkg_conf" ||
+        fail 'dependency error: invalid OpenWrt /etc/opkg.conf'
+    opkg_lists_dir=$(awk '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*$/ { next }
+        $1 == "lists_dir" {
+            count++
+            if (NF != 3 || $2 != "ext" ||
+                $3 !~ "^/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$") { bad=1; exit }
+            n = split($3, parts, "/")
+            for (i=2; i<=n; i++) if (parts[i] == "." || parts[i] == "..") { bad=1; exit }
+            value=$3
+        }
+        END {
+            if (bad || count != 1 || value == "") exit 1
+            print value
+        }' "$opkg_conf") ||
+        fail 'dependency error: unsupported OpenWrt opkg lists_dir configuration; expected one absolute "lists_dir ext PATH" in /etc/opkg.conf'
+    case "$root" in
+        '') native_cache_dir=$opkg_lists_dir ;;
+        *) native_cache_dir="$root$opkg_lists_dir" ;;
+    esac
+    case "$native_cache_dir" in
+        /*) ;;
+        *) fail 'dependency error: invalid OpenWrt opkg cache path' ;;
+    esac
+    cache_relative=${native_cache_dir#"$root"}
+    while [ "${cache_relative#/}" != "$cache_relative" ]; do cache_relative=${cache_relative#/}; done
+    [ -n "$cache_relative" ] || fail 'dependency error: invalid OpenWrt opkg cache path'
+    safe_native_root_path "$cache_relative" ||
+        fail "dependency error: unsafe OpenWrt opkg cache path: $native_cache_dir"
+}
+
+# Bind the effective native opkg config before any update: preserve the main
+# signature policy, reject extra signature/lists overrides, and require one
+# canonical KeenProxy src/gz definition (absent only before registration).
+validate_native_opkg_config() {
+    mode=${1:-allow-missing}
+    case "$mode" in
+        allow-missing) require_feed=0 ;;
+        require-feed) require_feed=1 ;;
+        *) fail 'dependency error: invalid native opkg config validation mode' ;;
+    esac
+    resolve_native_opkg_cache
+    safe_native_root_path var/lock && safe_native_root_path var/run/keenproxy ||
+        fail 'unsafe installer or service state path'
+    feed_conf="$root/etc/opkg/keenproxy.conf"
+    if exists "$feed_conf"; then
+        regular "$feed_conf" ||
+            fail "dependency error: unsupported OpenWrt opkg configuration file: $feed_conf"
+        printf '%s\n' "$feed_line" | cmp -s - "$feed_conf" ||
+            fail "integrity error: existing file differs from canonical OpenWrt opkg feed definition; require single canonical $feed_line exactly in $feed_conf"
+    fi
+    set -- "$opkg_conf"
+    for conf in "$root"/etc/opkg/*.conf; do
+        [ -e "$conf" ] || [ -L "$conf" ] || continue
+        regular "$conf" || fail "dependency error: unsupported OpenWrt opkg configuration file: $conf"
+        set -- "$@" "$conf"
+    done
+    native_config_result=$(awk -v main="$opkg_conf" -v feed="$feed_conf"         -v canonical="$feed_url" -v require="$require_feed" '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*$/ { next }
+        FILENAME != main && $1 == "lists_dir" {
+            if (extra_lists == "") extra_lists = FILENAME ":" FNR
+        }
+        $1 == "option" {
+            name=$2
+            if (FILENAME == main) {
+                if (name == "check_signature") {
+                    if (NF == 2) sig_ok++
+                    else sig_bad=1
+                } else if (name == "verify_program" || name ~ /signature/) {
+                    sig_bad=1
+                }
+            } else if (name == "check_signature" || name == "verify_program" || name ~ /signature/) {
+                if (extra_sig == "") extra_sig = FILENAME ":" FNR
+            }
+        }
+        $1 == "src" || $1 == "src/gz" {
+            low_name=tolower($2)
+            low_url=tolower($3)
+            if ($2 == "keenproxy" || low_name ~ /keenproxy/ ||
+                index(low_url, "ordo-systems/keen-proxy") > 0 ||
+                index(low_url, "keenproxy") > 0 || index(low_url, "keen-proxy") > 0) {
+                total++
+                if (FILENAME == feed && $1 == "src/gz" && NF == 3 &&
+                    $2 == "keenproxy" && $3 == canonical) {
+                    good++
+                } else {
+                    if (bad == "") bad = FILENAME ":" FNR
+                }
+            }
+        }
+        END {
+            if (extra_lists != "") { print "extra_lists " extra_lists; exit 0 }
+            if (sig_bad || extra_sig != "" || sig_ok != 1) {
+                detail = extra_sig != "" ? extra_sig : main
+                print "signature " detail; exit 0
+            }
+            if (bad != "") { print "source_bad " bad; exit 0 }
+            if (total == 0) { print (require ? "source_missing" : "ok"); exit 0 }
+            if (total == 1 && good == 1) { print "ok"; exit 0 }
+            print "source_bad " feed; exit 0
+        }' "$@") || fail 'dependency error: cannot inspect OpenWrt opkg configuration'
+    case "$native_config_result" in
+        ok) ;;
+        source_missing)
+            fail "integrity error: missing canonical KeenProxy opkg source definition in $feed_conf; refusing to refresh feeds" ;;
+        extra_lists\ *)
+            fail "dependency error: unsupported OpenWrt opkg lists_dir in ${native_config_result#extra_lists }; configure it only in /etc/opkg.conf" ;;
+        signature\ *)
+            fail "integrity error: OpenWrt opkg signature policy must be enabled once in /etc/opkg.conf without alternate signature or verify_program overrides (${native_config_result#signature })" ;;
+        source_bad\ *)
+            fail "integrity error: existing file differs or duplicate KeenProxy opkg source definition; require single canonical $feed_line (${native_config_result#source_bad })" ;;
+        *) fail 'dependency error: unexpected OpenWrt opkg configuration state' ;;
+    esac
+}
+
+# Independently verify the refreshed cached index, pinned signature, and the
+# stock opkg list candidate for the expected package/version/ABI.
+verify_native_opkg_candidate() {
+    validate_native_opkg_config require-feed
+    cache_list="$native_cache_dir/keenproxy"
+    cache_sig="$native_cache_dir/keenproxy.sig"
+    [ -f "$cache_list" ] && [ ! -L "$cache_list" ] &&
+        [ -f "$cache_sig" ] && [ ! -L "$cache_sig" ] ||
+        fail "integrity error: OpenWrt KeenProxy cached index or signature is missing: $cache_list"
+    # Canonical Latest is never rewritten to a tag URL; it must serve the
+    # requested version, so preserve the stale/different reason and state it.
+    cmp -s "$cache_list" "$work/Packages.gz" ||
+        fail "integrity error: OpenWrt KeenProxy cached index is stale or differs from the expected signed release index; signed Latest must match requested/expected version $tag"
+    gzip -dc "$cache_list" | cmp -s - "$work/Packages" ||
+        fail 'integrity error: OpenWrt KeenProxy cached index bytes do not verify against the pinned signature'
+    cmp -s "$cache_sig" "$work/Packages.sig" ||
+        fail "integrity error: OpenWrt KeenProxy cached signature differs from the expected signed release signature; signed Latest must match requested/expected version $tag"
+    usign -V -p "$key_dest" -x "$cache_sig" -m "$work/Packages" ||
+        fail 'integrity error: OpenWrt KeenProxy cached index signature verification failed'
+    opkg_list_output=$(package_command list 2>/dev/null) ||
+        fail 'dependency error: cannot list OpenWrt opkg packages; check configured feeds and retry'
+    candidate_state=$(printf '%s\n' "$opkg_list_output" | awk -v name="$package" -v version="$pkg_version" '
+        $1 == name {
+            if (NF < 4 || $2 != "-" || $4 != "-") { bad=1; exit }
+            count++
+            if (count == 1) actual=$3
+        }
+        END {
+            if (bad) exit 1
+            if (count == 0) { print "missing"; exit 0 }
+            if (count > 1) { print "ambiguous"; exit 0 }
+            if (actual != version) { print "wrong " actual; exit 0 }
+            print "ok"
+        }') || fail 'dependency error: could not parse OpenWrt opkg list output'
+    case "$candidate_state" in
+        ok) ;;
+        missing)
+            fail "dependency error: expected OpenWrt package $package $pkg_version is missing from the refreshed feed" ;;
+        ambiguous)
+            fail "integrity error: ambiguous OpenWrt opkg candidates for $package; duplicate or competing cached feed entries found" ;;
+        wrong\ *)
+            fail "integrity error: refreshed OpenWrt opkg candidate version does not match expected $package $pkg_version (got ${candidate_state#wrong })" ;;
+        *) fail 'dependency error: unexpected OpenWrt opkg candidate state' ;;
+    esac
+}
+
+# Refresh all configured feeds with plain opkg update, reject signature
+# diagnostics even with exit 0, then verify the KeenProxy cache and candidate.
+# Separate opkg invocations cannot pin bytes atomically; callers recheck before install.
+refresh_native_opkg_index() {
+    validate_native_opkg_config require-feed
+    update_status=0
+    update_output=$(package_command update 2>&1) || update_status=$?
+    if [ "$update_status" != 0 ]; then
+        [ -z "$update_output" ] || printf '%s\n' "$update_output" >&2
+        fail "dependency error: OpenWrt opkg update failed (exit $update_status); check configured feeds and retry"
+    fi
+    case "$update_output" in
+        *'Signature check failed'*|*'Remove wrong Signature file'*|*'Failed to decode signature'*)
+            [ -z "$update_output" ] || printf '%s\n' "$update_output" >&2
+            fail 'integrity error: OpenWrt opkg update reported a signature verification failure; refusing the KeenProxy feed' ;;
+    esac
+    verify_native_opkg_candidate
 }
 
 service_action() (
@@ -1021,10 +1240,24 @@ feed_added=0
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 
+if [ "$native_opkg" = 1 ]; then
+    if [ -n "${OPKG_CONF_DIR:-}" ]; then
+        fail 'integrity error: OPKG_CONF_DIR is not supported for native OpenWrt opkg operations; unset it and retry'
+    fi
+    unset OPKG_CONF_DIR
+    validate_native_opkg_config allow-missing
+fi
+
 # Match the bootstrap's legacy mkdir barrier. Its flock-based implementation
 # also requires creating the path, so neither installer can enter twice.
 if [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
-    safe_path var/lock && safe_path var/run/keenproxy || fail 'unsafe installer or service state path'
+    if [ "$native_opkg" = 1 ]; then
+        safe_native_root_path var/lock && safe_native_root_path var/run/keenproxy ||
+            fail 'unsafe installer or service state path'
+    else
+        safe_path var/lock && safe_path var/run/keenproxy ||
+            fail 'unsafe installer or service state path'
+    fi
 fi
 [ ! -L "$state" ] || fail 'unsafe service state path'
 mkdir -p "${installer_lock%/*}"
@@ -1182,7 +1415,7 @@ if [ "$platform" = entware ]; then
     key_dest="$root/$share_path/keenproxy.pem"
     feed_dest="$root/etc/opkg/keenproxy.conf"
     verify_key_continuity "$key_dest" "$work/$keyname" 'Entware release key'
-    printf 'src/gz keenproxy %s/latest/download\n' "$release_page" > "$work/feed"
+    printf '%s\n' "$feed_line" > "$work/feed"
 elif [ "$kind" = apk ]; then
     key_dest="$root/etc/apk/keys/$keyname"
     feed_dest="$root/etc/apk/repositories.d/keenproxy.list"
@@ -1229,7 +1462,7 @@ else
             fail "integrity error: existing OpenWrt opkg feed has a missing or different trusted key: $feed_dest; refusing key substitution"
         fi
         verify_key_continuity "$key_dest" "$work/$keyname" 'OpenWrt opkg release key'
-        printf 'src/gz keenproxy %s/latest/download\n' "$release_page" > "$work/feed"
+        printf '%s\n' "$feed_line" > "$work/feed"
     fi
     # The feed mixes Entware and OpenWrt records. Entware may register an ABI
     # that the feed does not ship, so rank only exact Entware index matches.
@@ -1351,6 +1584,10 @@ if [ "$kind" = apk ]; then
         package_command add --simulate "$archive" ||
             fail 'APK preflight could not resolve the package; check missing dependencies or conflicts and retry'
     fi
+elif [ "$native_opkg" = 1 ]; then
+    refresh_native_opkg_index
+    package_command --noaction install "$package" ||
+        fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies or repository state, then retry'
 elif [ "$platform" = entware ]; then
     entware_package_command --noaction -f "$private_conf" install "$archive" ||
         fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies or repository state, then retry'
@@ -1435,6 +1672,9 @@ if [ "$updating" = 1 ]; then
         validate_config
     fi
 fi
+if [ "$native_opkg" = 1 ]; then
+    verify_native_opkg_candidate
+fi
 
 install_attempted=1
 if [ "$kind" = apk ]; then
@@ -1445,6 +1685,9 @@ if [ "$kind" = apk ]; then
         package_command add "$archive" ||
             fail 'APK installation failed; check the package-manager output and prerequisites before retrying'
     fi
+elif [ "$native_opkg" = 1 ]; then
+    package_command install "$package" ||
+        fail 'opkg installation failed; check the package-manager output and prerequisites before retrying'
 elif [ "$platform" = entware ]; then
     entware_package_command -f "$private_conf" install "$archive" ||
         fail 'opkg installation failed; check the package-manager output and prerequisites before retrying'

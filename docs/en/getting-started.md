@@ -68,7 +68,7 @@ keenproxy --key -config /etc/keenproxy/config.yaml
 /etc/init.d/keenproxy status
 ```
 
-Append `-s -- --version vX.Y.Z` to `/bin/sh` to select a release and add `--lite` to select lite on a fresh install. See [panel updates](#update-from-the-panel) and [removal by installation mode](#uninstall). For a raw installation only, append `-s -- --uninstall` to stop and disable the native service and remove its binary and init script while retaining settings and dependencies.
+Append `-s -- --version vX.Y.Z` to `/bin/sh` to specify a release, and add `--lite` to select lite on a fresh install. On the [OpenWrt 24.10 native package path](#openwrt-2410-package-path), the tag is an expectation for signed Latest, not a way to select another version. See [panel updates](#update-from-the-panel) and [removal by installation mode](#uninstall). For a raw installation only, append `-s -- --uninstall` to stop and disable the native service and remove its binary and init script while retaining settings and dependencies.
 
 With a local copy of the script, `KEENPROXY_PLATFORM=openwrt /bin/sh ./bootstrap.sh --uninstall` needs no network and installs no packages. The native OpenWrt uninstaller [requires executable `/usr/sbin/nft`](troubleshooting.md#openwrt-uninstall-nft) to check for a leftover table, even when the configured backend is `iptables`.
 
@@ -180,7 +180,7 @@ Releases that include `keenproxy.spdx.json` also ship an SPDX software bill of m
 
 ## Installation and update ownership { #install-and-update-ownership }
 
-On the package path the bootstrap downloads the installer from `main` and checks its SHA-256 against the pin in the trusted bootstrap before executing it. The installer uses the requested release tag and variant to select the package independently of its own version. The panel updater uses its embedded installer. Use `--raw` for a deliberate binary-and-service installation outside the package manager. In particular, `v1.1.1` does not include signed packages and is not a package install or migration target. Packaging support in source does not mean the signed feed is published.
+On the package path the bootstrap downloads the installer from `main` and checks its SHA-256 against the pin in the trusted bootstrap before executing it. The package target is independent of the installer's own version; [OpenWrt 24.10](#openwrt-2410-package-path) requires the requested tag to match signed Latest. The panel updater uses its embedded installer. Use `--raw` for a deliberate binary-and-service installation outside the package manager. In particular, `v1.1.1` does not include signed packages and is not a package install or migration target. Packaging support in source does not mean the signed feed is published.
 
 In stage 1 (`package_default=0`), a fresh installation defaults to raw without saving an opt-out. In stage 2 (`package_default=1`), a fresh installation defaults to a signed package; maintainers switch to that stage only after verifying the first signed Latest release. Pass `--raw` explicitly if you want to stay raw after rollout.
 
@@ -224,6 +224,14 @@ Native OpenWrt packages declare the tools and modules needed for file checks and
 
 If dependency resolution or a firewall check fails, check the diagnostics and make sure the standard feeds match your running firmware and kernel. If a hook reports that it cannot check ownership or permissions, make sure `coreutils-stat` is available and inspect the reported path; do not loosen permissions to pass the check. If `REDIRECT` or the IPv6 guard is unavailable, check the matching kernel modules or firewall tools before retrying from the LAN. Do not ignore dependencies or force a backend switch.
 
+#### OpenWrt 24.10 package install and managed upgrade { #openwrt-2410-package-path }
+
+For a clean package installation or an upgrade of an existing package installation, this path uses stock `opkg` by package name against the registered, signed HTTPS Latest feed. `--version vX.Y.Z` specifies the expected tag: it cannot force an older or otherwise different tag. The installer refreshes the indexes and requires the expected signed KeenProxy index and one unambiguous candidate matching the package, version and architecture. If a check before installation finds that Latest has moved or that the refreshed index or candidate cannot be verified, the installer refuses before replacing the package or changing the running service. There is no raw or local IPK fallback. Other feeds' configuration is unchanged; a normal refresh can update their caches. This path does not cover automatic migration from raw.
+
+No native `opkg` lock spans both the final candidate check and the install, so the check does not pin selection atomically. The candidate can change in that gap, and verification of the installed version or file bytes may fail after `opkg` has already changed the installation. On a clean install the installer attempts to remove the package; on a managed upgrade that changed the installation it retains recovery evidence rather than overwriting package-owned files with the old files. Check the actual installed and running versions and follow [updates and recovery](#updates-and-recovery) before retrying.
+
+#### Manual feed setup and updates
+
 For manual feed setup, obtain the signing public key through an independently trusted channel before adding the feed.
 
 | Firmware | Add the trusted key | Add the signed feed and install |
@@ -239,6 +247,8 @@ For manual feed-based updates on native OpenWrt, target only the installed KeenP
 After installing or upgrading, use `opkg status` or `apk list --installed` with the package name to verify the installed version. For a service that should be running, also check `/etc/init.d/keenproxy status`, confirm the running version in the panel, and test interception from a client. On 25.12, allow storage for both the staged APK contents and live files, plus temporary replacements. If live files conflict, `apk` can register the package without activating KeenProxy. Do not force an overwrite; see [updates and recovery](#updates-and-recovery).
 
 ### Migrate a raw installation { #migrate-to-packages }
+
+On OpenWrt 24.10, the [native by-name package path](#openwrt-2410-package-path) covers clean package installation and managed upgrades, not automatic raw-to-package migration.
 
 **If automatic updates are already enabled, the next eligible update can migrate a raw installation without anyone opening the panel.** Migration is enabled by default in the updater that supports this policy; the policy does not enable automatic updates. The `v1.1.1` updater cannot save this preference. Its ordinary update to a supporting release stays raw; the new default applies to the *following* update. If you need to make the decision before any scheduled update, turn off automatic updates on the older panel first.
 

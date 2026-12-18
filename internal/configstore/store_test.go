@@ -406,6 +406,36 @@ func TestMigratePreservesRevisionsAndCompilerOutput(t *testing.T) {
 	checkFile(t, path, root)
 }
 
+func TestMigrateRejectsSymlinkedLegacyPreviousSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	target := filepath.Join(dir, "rollback.yaml")
+	legacy := []byte(legacyFixture)
+	previous := []byte("# Older settings\r\ngroups: []\r\n")
+	putFile(t, path, legacy)
+	putFile(t, target, previous)
+	if err := os.Symlink(target, path+".previous"); err != nil {
+		t.Fatal(err)
+	}
+
+	err := Migrate(path)
+	if err == nil || !strings.HasPrefix(err.Error(), "rollback snapshot could not be read:") {
+		t.Fatalf("migration with symlinked rollback snapshot: %v", err)
+	}
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) || pathErr.Path != path+".previous" {
+		t.Fatalf("rollback snapshot read error = %v, pathErr = %#v, want path %s", err, pathErr, path+".previous")
+	}
+	checkFile(t, path, legacy)
+	checkFile(t, target, previous)
+	if linkTarget, err := os.Readlink(path + ".previous"); err != nil || linkTarget != target {
+		t.Fatalf("legacy previous symlink changed: %q, %v", linkTarget, err)
+	}
+	if _, err := os.Lstat(path + ".store"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("store directory lstat = %v, want os.ErrNotExist", err)
+	}
+}
+
 func TestFirstLegacySaveArchivesBothFiles(t *testing.T) {
 	for _, previous := range []string{"# old snapshot\ngroups: []\n", "# Invalid previous YAML is still archived\n["} {
 		path := filepath.Join(t.TempDir(), "router.yaml")

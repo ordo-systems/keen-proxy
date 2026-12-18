@@ -645,7 +645,6 @@ func finalizeAnswerTTLs(m *dns.Msg, receivedAt, now time.Time) bool {
 	if len(m.Question) == 1 && m.Question[0].Qtype == dns.TypeA {
 		current := normalizeName(m.Question[0].Name)
 		var chain uint32
-		chainPositive := false
 		var cnames map[string]*dns.CNAME
 		for _, rr := range m.Answer {
 			cn, ok := rr.(*dns.CNAME)
@@ -671,9 +670,7 @@ func finalizeAnswerTTLs(m *dns.Msg, receivedAt, now time.Time) bool {
 					break
 				}
 				next := normalizeName(cn.Target)
-				if cn.Hdr.Ttl > 0 && (!chainPositive || cn.Hdr.Ttl < chain) {
-					chain, chainPositive = cn.Hdr.Ttl, true
-				}
+				chain = minPositiveTTL(chain, cn.Hdr.Ttl)
 				if next == "" {
 					terminal = true
 					break
@@ -685,9 +682,7 @@ func finalizeAnswerTTLs(m *dns.Msg, receivedAt, now time.Time) bool {
 			// A cycle has no terminal owner. Reject only when the answer
 			// actually issues an IPv4 address; a non-address answer must still
 			// reach the client aged.
-			if hasAAnswer(m) {
-				live = false
-			}
+			live = !hasAAnswer(m)
 		} else {
 			for _, rr := range m.Answer {
 				a, ok := rr.(*dns.A)
@@ -697,10 +692,7 @@ func finalizeAnswerTTLs(m *dns.Msg, receivedAt, now time.Time) bool {
 				// A zero-TTL record keeps its transaction-only meaning, but it
 				// must not suppress the expiry of a positive link elsewhere in
 				// the path.
-				life := a.Hdr.Ttl
-				if chainPositive && (life == 0 || chain < life) {
-					life = chain
-				}
+				life := minPositiveTTL(chain, a.Hdr.Ttl)
 				if life != 0 && !receivedAt.Add(time.Duration(life)*time.Second).After(now) {
 					live = false
 				}
@@ -727,6 +719,19 @@ func finalizeAnswerTTLs(m *dns.Msg, receivedAt, now time.Time) bool {
 		}
 	}
 	return live
+}
+
+// minPositiveTTL returns the smaller positive TTL, treating zero as the
+// identity so a transaction-only record does not mask positive-TTL expiry
+// elsewhere in the CNAME/A chain.
+func minPositiveTTL(a, b uint32) uint32 {
+	if a == 0 {
+		return b
+	}
+	if b == 0 {
+		return a
+	}
+	return min(a, b)
 }
 
 func normalizeName(name string) string {

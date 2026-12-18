@@ -96,6 +96,22 @@ class ScenarioTests(unittest.TestCase):
             self.assertEqual(value["api_stats"], {"outbounds": []})
             self.assertTrue(any("socket inspection unavailable" in row["output"] for row in value[fixture.wan]))
 
+    def test_failure_snapshot_keeps_kernel_tcp_counters_per_namespace(self):
+        with tempfile.TemporaryDirectory(prefix="memory-fixture-unit-") as directory:
+            fixture = scenario.Fixture(SimpleNamespace(), Path(directory), scenario.Cleanup())
+            counters = {"/proc/net/netstat": "TcpExt: TCPMemoryPressures PruneCalled\nTcpExt: 4 747\n",
+                        "/proc/net/snmp": "Tcp: RetransSegs\nTcp: 80\n",
+                        "/proc/net/sockstat": "TCP: inuse 66 orphan 0 tw 0 alloc 244 mem 28388\n"}
+            def execute(namespace, *args, **kwargs):
+                return namespace + " " + counters.get(args[-1], "")
+            with patch.object(fixture, "execute", side_effect=execute), patch.object(fixture, "api", return_value={}):
+                fixture.failure_snapshot()
+            value = json.loads((Path(directory) / "failure-topology.json").read_text())
+            for namespace in (fixture.router, fixture.client, fixture.wan):
+                outputs = {row["command"][-1]: row["output"] for row in value[namespace]}
+                for path, text in counters.items():
+                    self.assertEqual(outputs[path], namespace + " " + text)
+
     def test_proc_metrics_use_current_rss_not_lifetime_high_water(self):
         metrics = scenario.parse_status("VmRSS:\t2048 kB\nRssAnon: 1024 kB\nVmHWM: 9999 kB\n")
         self.assertEqual(metrics, {"rss_bytes": 2097152, "anon_bytes": 1048576})

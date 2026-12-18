@@ -219,7 +219,8 @@ try_flock() {
 }
 
 # Parse GNU/BSD stat output for a path owned by the effective UID and not
-# group/other writable. Terse BusyBox stat is handled separately below.
+# group/other writable. Terse BusyBox stat and stock POSIX ls output are
+# handled separately below.
 updater_lock_stat_ok() {
     updater_stat_owner=${1%% *}
     updater_stat_mode=${1#* }
@@ -230,23 +231,58 @@ updater_lock_stat_ok() {
     [ "$((0$updater_stat_mode & 022))" -eq 0 ]
 }
 
+# Stock OpenWrt BusyBox has no stat applet. Read only the fixed leading fields
+# of one POSIX ls -nd record, including the expected file type, so names with
+# spaces, newlines, or injected text cannot change the metadata verdict.
+updater_lock_ls_path_safe() {
+    updater_ls_type=$1
+    updater_ls_path=$2
+    [ ! -L "$updater_ls_path" ] || return 1
+    updater_ls_output=$(LC_ALL=C ls -nd "$updater_ls_path" 2>/dev/null) || return 1
+    case "$updater_ls_output" in
+        *'
+'*) return 1 ;;
+    esac
+    printf '%s\n' "$updater_ls_output" | awk -v type="$updater_ls_type" -v uid="$updater_lock_uid" '
+        function safe_mode(mode) {
+            return (length(mode) == 10 ||
+                    (length(mode) == 11 && substr(mode, 11, 1) ~ /^[.+@]$/)) &&
+                substr(mode, 1, 1) == type &&
+                substr(mode, 2, 9) ~ /^[-rwxstST]+$/ &&
+                substr(mode, 6, 1) != "w" && substr(mode, 9, 1) != "w"
+        }
+        NR == 1 && NF >= 9 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ &&
+            $4 ~ /^[0-9]+$/ && $3 == uid && safe_mode($1) { ok = 1 }
+        END { if (NR == 1 && ok) exit 0; exit 1 }'
+}
+
 updater_lock_path_safe() {
-    [ ! -L "$1" ] || return 1
-    if updater_stat_output=$(stat -c '%u %a' "$1" 2>/dev/null) &&
+    updater_lock_expected_type=$1
+    updater_lock_path=$2
+    [ ! -L "$updater_lock_path" ] || return 1
+    case "$updater_lock_expected_type" in
+        d) [ -d "$updater_lock_path" ] || return 1 ;;
+        -) [ -f "$updater_lock_path" ] || return 1 ;;
+        *) return 1 ;;
+    esac
+    if updater_stat_output=$(stat -c '%u %a' "$updater_lock_path" 2>/dev/null) &&
         updater_lock_stat_ok "$updater_stat_output"; then
         return 0
     fi
-    if updater_stat_output=$(stat -f '%u %Lp' "$1" 2>/dev/null) &&
+    if updater_stat_output=$(stat -f '%u %Lp' "$updater_lock_path" 2>/dev/null) &&
         updater_lock_stat_ok "$updater_stat_output"; then
         return 0
     fi
-    updater_stat_output=$(stat -t "$1" 2>/dev/null) || return 1
-    case "$updater_stat_output" in "$1 "*) ;; *) return 1 ;; esac
-    updater_stat_hex=$(printf '%s\n' "${updater_stat_output#"$1 "}" | awk -v uid="$updater_lock_uid" '
-        NR == 1 && NF >= 4 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ &&
-            $3 ~ /^[48][[:xdigit:]][[:xdigit:]][[:xdigit:]]$/ && $4 == uid { print $3; ok=1 }
-        END { if (NR != 1 || !ok) exit 1 }') || return 1
-    [ "$((0x$updater_stat_hex & 022))" -eq 0 ]
+    if updater_stat_output=$(stat -t "$updater_lock_path" 2>/dev/null); then
+        case "$updater_stat_output" in "$updater_lock_path "*) ;; *) return 1 ;; esac
+        updater_stat_hex=$(printf '%s\n' "${updater_stat_output#"$updater_lock_path "}" | awk -v uid="$updater_lock_uid" '
+            NR == 1 && NF >= 4 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ &&
+                $3 ~ /^[48][[:xdigit:]][[:xdigit:]][[:xdigit:]]$/ && $4 == uid { print $3; ok=1 }
+            END { if (NR != 1 || !ok) exit 1 }') || return 1
+        [ "$((0x$updater_stat_hex & 022))" -eq 0 ] || return 1
+        return 0
+    fi
+    updater_lock_ls_path_safe "$updater_lock_expected_type" "$updater_lock_path"
 }
 
 # Take the updater's persistent job.lock inode for implicit CLI migration
@@ -294,7 +330,7 @@ acquire_updater_job_lock() {
         if [ -e "$updater_lock_walk" ] || [ -L "$updater_lock_walk" ]; then
             [ ! -L "$updater_lock_walk" ] && [ -d "$updater_lock_walk" ] ||
                 fail "unsafe updater job lock directory: $updater_lock_walk"
-            updater_lock_path_safe "$updater_lock_walk" ||
+            updater_lock_path_safe d "$updater_lock_walk" ||
                 fail "unsafe updater job lock directory: $updater_lock_walk"
         else
             mkdir "$updater_lock_walk" || fail "cannot create updater job lock directory: $updater_lock_walk"
@@ -305,12 +341,12 @@ acquire_updater_job_lock() {
     if [ -e "$updater_job_lock" ] || [ -L "$updater_job_lock" ]; then
         [ ! -L "$updater_job_lock" ] && [ -f "$updater_job_lock" ] ||
             fail "unsafe updater job lock path: $updater_job_lock"
-        updater_lock_path_safe "$updater_job_lock" ||
+        updater_lock_path_safe - "$updater_job_lock" ||
             fail "unsafe updater job lock path: $updater_job_lock"
     fi
     exec 7<> "$updater_job_lock" || fail "cannot open updater job lock: $updater_job_lock"
     updater_job_lock_held=1
-    updater_lock_path_safe "$updater_job_lock" ||
+    updater_lock_path_safe - "$updater_job_lock" ||
         fail "unsafe updater job lock path: $updater_job_lock"
     if ! try_flock 7; then
         fail 'updater job lock is busy or in use; retry after the current update or preference change completes'

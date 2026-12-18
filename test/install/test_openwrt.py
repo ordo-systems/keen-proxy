@@ -1615,3 +1615,132 @@ exit 1
         self.assertEqual((self.prefix / 'actions').read_bytes(), actions)
         self.assertEqual(self.release_record.read_bytes(), first_record)
         self.assert_installed(first)
+
+
+class NoStatUpdaterLockTest(NativeFixture):
+    def hide_stat(self):
+        self.command('stat', 'exit 127')
+
+    def test_explicit_raw_full_and_lite_succeeds_without_stat(self):
+        for lite in (False, True):
+            with self.subTest(lite=lite):
+                self.setUp()
+                self.hide_stat()
+                self.executable(self.prefix / 'bin/opkg', '''
+printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/opkg-calls"
+case "$*" in
+    *' status keenproxy'|*' status keenproxy-lite') exit 0 ;;
+    *) exit 77 ;;
+esac''')
+                candidate = self.release('v1.2.3', lite=lite)
+                args = ['--version', 'v1.2.3'] + (['--lite'] if lite else [])
+                result = self.install(*args)
+                self.assert_panel_access(result)
+                variant = 'lite' if lite else 'full'
+                self.assertEqual(self.binary.read_bytes(), candidate.read_bytes())
+                self.assertEqual(self.release_record.read_text(),
+                                 f'current v1.2.3\nprevious \nvariant {variant}\n')
+                share = self.prefix / 'usr/share/keenproxy'
+                self.assertEqual((share / 'raw-only').read_bytes(), b'1\n')
+                lock = share / 'updates/job.lock'
+                self.assertTrue(lock.is_file() and not lock.is_symlink())
+                self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(lock.parent.stat().st_mode & 0o777, 0o700)
+                self.assertTrue((self.prefix / 'running').exists())
+                calls = (self.prefix / 'opkg-calls').read_text().splitlines()
+                self.assertTrue(calls)
+                self.assertTrue(all(' status keenproxy' in call for call in calls), calls)
+
+    def test_implicit_migration_full_and_lite_succeeds_without_stat(self):
+        for lite in (False, True):
+            with self.subTest(lite=lite):
+                self.setUp()
+                self.hide_stat()
+                variant = 'lite' if lite else 'full'
+                (self.prefix / 'etc/openwrt_release').write_text(
+                    "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='24.10.5'\n")
+                self.executable(self.prefix / 'bin/opkg', 'exit 0')
+                self.release('v1.2.3', lite=lite)
+                self.executable(self.binary, 'echo old-openwrt')
+                self.executable(self.service,
+                                '# KeenProxy OpenWrt service\nexit 0')
+                self.release_record.write_text(
+                    f'current v1.2.3\nprevious \nvariant {variant}\n')
+                self.release_record.chmod(0o600)
+                self.release('v1.2.4', lite=lite)
+                self.add_package_assets('v1.2.4')
+                installer_sha = self.package_installer()
+                self.bootstrap_script = self.private_bootstrap(1, installer_sha)
+                result = self.bootstrap('--version', 'v1.2.4')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual((self.prefix / 'installer-calls').read_text().splitlines(), [
+                    f'fixture-installer --migrate --version v1.2.4 '
+                    f'--expect-current v1.2.3 --expect-variant {variant}'
+                ])
+                self.assertEqual(self.release_record.read_text(),
+                                 f'current v1.2.3\nprevious \nvariant {variant}\n')
+                self.assertFalse((self.prefix / 'usr/share/keenproxy/raw-only').exists())
+
+    def test_fail_closed_lock_metadata_without_stat(self):
+        wrong_uid = 1 if os.geteuid() != 1 else 2
+        for name in ('group-writable directory', 'other-writable directory',
+                     'group-writable lock', 'other-writable lock',
+                     'lock directory', 'lock symlink', 'wrong owner'):
+            with self.subTest(name=name):
+                self.setUp()
+                self.hide_stat()
+                self.release('v1.2.3')
+                share = self.prefix / 'usr/share/keenproxy'
+                updates = share / 'updates'
+                lock = updates / 'job.lock'
+                if name == 'group-writable directory':
+                    updates.mkdir(mode=0o775)
+                    updates.chmod(0o775)
+                    lock.write_text('')
+                    lock.chmod(0o600)
+                elif name == 'other-writable directory':
+                    updates.mkdir(mode=0o757)
+                    updates.chmod(0o757)
+                    lock.write_text('')
+                    lock.chmod(0o600)
+                elif name == 'group-writable lock':
+                    updates.mkdir(mode=0o700)
+                    lock.write_text('')
+                    lock.chmod(0o660)
+                elif name == 'other-writable lock':
+                    updates.mkdir(mode=0o700)
+                    lock.write_text('')
+                    lock.chmod(0o602)
+                elif name == 'lock directory':
+                    updates.mkdir(mode=0o700)
+                    lock.mkdir(mode=0o700)
+                elif name == 'lock symlink':
+                    updates.mkdir(mode=0o700)
+                    external = self.root / 'external-lock'
+                    external.write_text('external\n')
+                    lock.symlink_to(external)
+                else:
+                    updates.mkdir(mode=0o700)
+                    lock.write_text('')
+                    lock.chmod(0o600)
+                    if os.geteuid() == 0:
+                        os.chown(lock, wrong_uid, 0)
+                    else:
+                        self.command('ls', f'''
+last=
+for arg in "$@"; do last=$arg; done
+case "$last" in
+    */updates/job.lock) printf '%s\\n' "-rw------- 1 {wrong_uid} 0 0 Jan 1 00:00 $last" ;;
+    *) exec {shlex.quote(shutil.which('ls'))} "$@" ;;
+esac
+''')
+                result = self.install('--version', 'v1.2.3')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('unsafe updater job lock', result.stderr)
+                self.assertFalse(self.binary.exists())
+                self.assertFalse(self.config.exists())
+                self.assertFalse(self.service.exists())
+                self.assertFalse(self.release_record.exists())
+                self.assertFalse((share / 'raw-only').exists())
+                self.assertFalse((self.prefix / 'running').exists())
+                self.assertFalse((self.prefix / 'installer-calls').exists())

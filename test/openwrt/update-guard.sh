@@ -283,8 +283,19 @@ uci set 'firewall.@defaults[0].flow_offloading=0'
 uci commit firewall
 probe-forwarding open
 
-if install v1.2.4; then
+if out=$(install v1.2.4 2>&1); then
+    printf '%s\n' "$out"
     echo 'FAIL: candidate unexpectedly started' >&2
+    exit 1
+fi
+if ! printf '%s\n' "$out" | grep -Fxq 'KeenProxy: new service failed to start with routing'; then
+    printf '%s\n' "$out"
+    echo 'FAIL: candidate did not fail during service start and routing verification' >&2
+    exit 1
+fi
+if ! printf '%s\n' "$out" | grep -Fxq 'KeenProxy: restoring the previous installation'; then
+    printf '%s\n' "$out"
+    echo 'FAIL: failed candidate startup did not restore the previous release' >&2
     exit 1
 fi
 test ! -e /tmp/forwarding-leak

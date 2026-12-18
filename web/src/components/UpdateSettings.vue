@@ -10,7 +10,7 @@ import { store } from '../store'
 import type { UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
 import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, releaseSelection, saveMigrationChoice } from '../updateConfirmation'
 import type { MigrationChoice } from '../updateConfirmation'
-import { updateActionAvailable, updatePanelMode, updatesAvailable } from '../updatePanel'
+import { updateActionAvailable, updateJobMessage, updatePanelMode, updatesAvailable } from '../updatePanel'
 
 type Release = { target: string; rollback: boolean; managed: boolean; current?: string; savedMigration?: boolean }
 type Mutation = { kind: 'schedule'; prefs: UpdatePreferences }
@@ -45,6 +45,7 @@ const scheduleDraft = computed(() => {
   return prefs !== undefined && (prefs.enabled !== enabled.value || prefs.time !== time.value)
 })
 const running = computed(() => status.value?.job?.state === 'running')
+const jobMessage = computed(() => status.value && updateJobMessage(status.value))
 const locked = computed(() => busy.value !== undefined || running.value)
 const releaseMigrationChoice = computed(() => release.value?.savedMigration !== undefined)
 const releaseMigrationUnavailable = computed(() => {
@@ -305,7 +306,7 @@ function reloadPanel() {
       </template>
 
       <NAlert v-if="status.job && (mode !== 'unavailable' || status.job.state === 'failed')" :type="status.job.state === 'failed' ? 'error' : status.job.state === 'success' ? 'success' : 'info'">
-        {{ t(status.demo && status.job.state === 'running' ? 'updates.demoRunning' : `updates.job.${status.job.state}`, { version: status.job.target }) }}
+        {{ jobMessage ? t(jobMessage.key, jobMessage.params) : '' }}
         <div v-if="status.job.state === 'success' && !status.demo">
           <NButton text size="small" :disabled="routingDraft || scheduleDraft" @click="reloadPanel">{{ t('updates.reload') }}</NButton>
         </div>

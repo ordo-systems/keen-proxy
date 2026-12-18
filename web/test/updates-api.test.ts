@@ -2,7 +2,9 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { api, ApiError, setUnauthorizedHandler } from '../src/api.ts'
 import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, releaseSelection, saveMigrationChoice } from '../src/updateConfirmation.ts'
-import { updateActionAvailable, updatePanelMode, updatesAvailable } from '../src/updatePanel.ts'
+import { updateActionAvailable, updateJobMessage, updatePanelMode, updatesAvailable } from '../src/updatePanel.ts'
+import en from '../src/locales/en.ts'
+import ru from '../src/locales/ru.ts'
 import type { UpdateStatus } from '../src/types.ts'
 
 test('update commands use the session and send the confirmed release tag', async (t) => {
@@ -150,6 +152,32 @@ test('managed updates share the release target, without migration or rollback', 
   assert.equal(releaseSelection(status, { target: status.previous!, rollback: true }, false), undefined)
   assert.equal(releaseSelection({ ...status, package_transaction_pending: true }, target, false), undefined)
   assert.equal(releaseSelection({ ...status, job: { state: 'running', target: target.target } }, target, false), undefined)
+})
+
+test('a successful update alert stays generic when the installed version differs from the target', () => {
+  const status: UpdateStatus = {
+    available: true,
+    current: 'v1.2.5',
+    package_managed: true,
+    prefs: { enabled: false, time: '03:00' },
+    job: { state: 'success', target: 'v1.2.4' },
+  }
+  const message = updateJobMessage(status)
+  assert.deepEqual(message, { key: 'updates.job.success', params: {} })
+  assert.deepEqual(message?.params, {}, 'success must not assert the requested target')
+  for (const messages of [en, ru]) {
+    assert.ok(!messages.updates.job.success.includes('{'), `${messages.languageName}: success alert must not interpolate a version`)
+    assert.ok(!messages.updates.job.success.includes(status.job!.target))
+    assert.ok(!messages.updates.job.success.includes(status.current!))
+    for (const state of ['running', 'failed'] as const) {
+      const alert = updateJobMessage({ ...status, job: { state, target: 'v1.2.4' } })
+      assert.deepEqual(alert, { key: `updates.job.${state}`, params: { version: 'v1.2.4' } })
+      assert.ok(messages.updates.job[state].includes('{version}'), `${messages.languageName}: ${state} alert names the requested target`)
+    }
+    assert.deepEqual(updateJobMessage({
+      ...status, demo: true, job: { state: 'running', target: 'v1.2.4' },
+    }), { key: 'updates.demoRunning', params: { version: 'v1.2.4' } })
+  }
 })
 
 test('a pending package transaction opens recovery even without installer access or a job', async (t) => {

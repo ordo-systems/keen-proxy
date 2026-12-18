@@ -1121,7 +1121,7 @@ const en: Messages = {
     authorize: 'Sign in and continue',
     job: {
       running: 'Installing {version}. The panel may briefly disconnect.',
-      success: '{version} installed.',
+      success: 'Update installed.',
       failed: 'Could not install {version}. Check the installed version before retrying.',
     },
   },

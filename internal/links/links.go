@@ -109,12 +109,13 @@ func splitList(v string) []string {
 }
 
 // tlsOptions maps Xray-style security, sni, fp, alpn, allowInsecure/insecure,
-// and REALITY pbk/sid/key_share plus sing-box fragment flags.
-func tlsOptions(q url.Values, defaultSNI string, forceTLS bool) (map[string]any, error) {
-	if err := rejectUnrepresentableTLS(q); err != nil {
+// and REALITY pbk/sid/key_share plus sing-box fragment flags. Only VLESS and
+// Trojan REALITY links ignore spx.
+func tlsOptions(q url.Values, defaultSNI string, forceTLS, isVLESSOrTrojan bool) (map[string]any, error) {
+	security := strings.ToLower(q.Get("security"))
+	if err := rejectUnrepresentableTLS(q, isVLESSOrTrojan && security == "reality"); err != nil {
 		return nil, err
 	}
-	security := strings.ToLower(q.Get("security"))
 	if security == "" && forceTLS {
 		security = "tls"
 	}
@@ -176,7 +177,7 @@ func tlsOptions(q url.Values, defaultSNI string, forceTLS bool) (map[string]any,
 // returning a nil TLS map. Only protocols that formerly returned an outbound
 // with TLS disabled can mark it as a legacy value for configuration recovery.
 func requiredTLSOptions(q url.Values, defaultSNI string, legacyNoTLS bool) (map[string]any, error) {
-	t, err := tlsOptions(q, defaultSNI, true)
+	t, err := tlsOptions(q, defaultSNI, true, false)
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +265,7 @@ func transport(q url.Values) (map[string]any, error) {
 // withTLSAndTransport mutates an outbound with supported TLS and transport options.
 // Unsupported transport settings return an error rather than being dropped.
 func withTLSAndTransport(o Outbound, q url.Values, host string, forceTLS bool) error {
-	t, err := tlsOptions(q, host, forceTLS)
+	t, err := tlsOptions(q, host, forceTLS, o["type"] == "vless" || o["type"] == "trojan")
 	if err != nil {
 		return err
 	}

@@ -14,16 +14,22 @@ func TestStartupLogPrivacy(t *testing.T) {
 	for _, tc := range []struct {
 		name, reason string
 		badYAML      bool
+		startupState bool
 	}{
 		{name: "load", reason: "invalid YAML fields or values", badYAML: true},
 		{name: "activation", reason: "publish rule sets"},
+		{name: "activation startup state", reason: "publish rule sets", startupState: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			cfg := filepath.Join(dir, "config.yaml")
 			ruleSets := filepath.Join(dir, private)
+			statePath := filepath.Join(dir, "startup-state")
+			if tc.startupState {
+				t.Setenv("KEENPROXY_STARTUP_STATE_FILE", statePath)
+			}
 			if tc.badYAML {
-				if err := os.WriteFile(cfg, []byte("intercept: {tcp_port: " + private + "}\n"), 0o600); err != nil {
+				if err := os.WriteFile(cfg, []byte("intercept: {tcp_port: "+private+"}\n"), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			} else {
@@ -36,6 +42,14 @@ func TestStartupLogPrivacy(t *testing.T) {
 			stdout, stderr, code := runKeenproxy(t, "-config", cfg, "-rule-sets", ruleSets,
 				"-arp", filepath.Join(dir, "arp"), "-iptables", filepath.Join(dir, "no-iptables"),
 				"-iptables-restore", filepath.Join(dir, "no-iptables-restore"))
+			if tc.startupState {
+				// This checks only final marker absence, not async callback execution.
+				if _, err := os.Lstat(statePath); err == nil {
+					t.Fatal("startup state marker exists after failed activation")
+				} else if !os.IsNotExist(err) {
+					t.Fatalf("cannot inspect startup state: %v", err)
+				}
+			}
 			if code != 1 || stdout != "" || !strings.Contains(stderr, tc.reason) || strings.Contains(stderr, private) {
 				t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
 			}

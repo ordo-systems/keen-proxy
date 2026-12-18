@@ -112,11 +112,11 @@ func ParseLink(link string) (Endpoint, error) {
 	if e.Version > supportedVersion {
 		return Endpoint{}, fmt.Errorf("link version %d is newer than supported version %d", e.Version, supportedVersion)
 	}
-	if e.SubscriptionURL != "" && e.Hostname == "" {
-		return Endpoint{}, fmt.Errorf("subscription link without server parameters is not supported yet")
-	}
 	switch {
 	case e.Hostname == "":
+		if e.SubscriptionURL != "" {
+			return Endpoint{}, fmt.Errorf("subscription link without server parameters is not supported yet")
+		}
 		return Endpoint{}, fmt.Errorf("link is missing hostname")
 	case len(e.Addresses) == 0:
 		return Endpoint{}, fmt.Errorf("link is missing server addresses")

@@ -107,9 +107,11 @@ func Parse(r io.Reader) (Parsed, error) {
 	}
 	return p, nil
 }
-func matches(domains []string, name string) bool {
+
+// matchesLowercase matches a lowercase name against sorted lowercase domain suffixes.
+func matchesLowercase(domains []string, name string) bool {
 	for {
-		name = strings.TrimSuffix(strings.ToLower(name), ".")
+		name = strings.TrimSuffix(name, ".")
 		if _, ok := slices.BinarySearch(domains, name); ok {
 			return true
 		}

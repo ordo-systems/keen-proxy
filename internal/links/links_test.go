@@ -41,6 +41,30 @@ func TestParse(t *testing.T) {
 			"vless://uuid@h.example:443?security=tls&type=grpc&serviceName=svc",
 			map[string]any{"transport.type": "grpc", "transport.service_name": "svc"},
 		},
+		{
+			"vless://uuid@h.example:443?type=tcp&headerType=http&host=a.example,b.example&path=%2Ftcp%3Fed%3D2048",
+			map[string]any{"transport": map[string]any{"type": "http", "host": []string{"a.example", "b.example"}, "path": "/tcp?ed=2048"}},
+		},
+		{
+			"vless://uuid@h.example:443?type=raw&headerType=http",
+			map[string]any{"transport": map[string]any{"type": "http"}},
+		},
+		{
+			"vless://uuid@h.example:443?type=http&host=a.example,b.example&path=%2Fh2%3Fed%3D2048",
+			map[string]any{"transport": map[string]any{"type": "http", "host": []string{"a.example", "b.example"}, "path": "/h2?ed=2048"}},
+		},
+		{
+			"vless://uuid@h.example:443?type=h2",
+			map[string]any{"transport": map[string]any{"type": "http"}},
+		},
+		{
+			"vless://uuid@h.example:443?type=tcp&headerType=HTTP&host=a.example&path=%2Fplain",
+			map[string]any{"transport": nil},
+		},
+		{
+			"vless://uuid@h.example:443?type=httpupgrade&host=a.example,b.example&path=%2Fup%3Fed%3D2048",
+			map[string]any{"transport": map[string]any{"type": "httpupgrade", "host": "a.example,b.example", "path": "/up?ed=2048"}},
+		},
 		{vmess, map[string]any{"type": "vmess", "server": "vm.example.com", "transport.type": "ws", "transport.path": "/ws", "tls.server_name": "cdn.example.com", "security": "auto"}},
 		{vmessLink(`{"add":"vm.example.com","port":"443","id":"11111111-2222-3333-4444-555555555555","net":"grpc","path":"svc","tls":"tls"}`),
 			map[string]any{"transport.type": "grpc", "transport.service_name": "svc"}},

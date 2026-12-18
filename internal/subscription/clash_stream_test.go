@@ -261,6 +261,14 @@ func TestClashStreamHTTPUpgrade(t *testing.T) {
 	if tr := opts.Transport; tr == nil || tr.Type != "httpupgrade" || tr.HTTPUpgradeOptions.Host != "cover.example" || tr.HTTPUpgradeOptions.Path != "/s" || opts.TLS.ServerName != "cover.example" {
 		t.Fatalf("HTTP upgrade was not preserved: transport=%+v TLS=%+v", tr, opts.TLS)
 	}
+	var trojan option.TrojanOutboundOptions
+	parseClashStreamTest(t, "trojan", clashStreamTestTrojan+`  servername: cover.example
+  network: ws
+  ws-opts: {v2ray-http-upgrade: true}
+`, &trojan)
+	if tr := trojan.Transport; tr == nil || tr.Type != "httpupgrade" || tr.HTTPUpgradeOptions.Host != "cover.example" || trojan.TLS == nil || trojan.TLS.ServerName != "cover.example" {
+		t.Fatalf("Trojan HTTP upgrade fallback was not preserved: transport=%+v TLS=%+v", tr, trojan.TLS)
+	}
 }
 
 func TestClashStreamWSEarlyData(t *testing.T) {
@@ -303,6 +311,32 @@ func TestClashStreamUsesBareDefaultHost(t *testing.T) {
 	parseClashStreamTest(t, "vless", clashStreamTestUUID+"  network: ws\n  ws-opts: {v2ray-http-upgrade: true}\n", &upgrade)
 	if ws.Transport.WebsocketOptions.Headers.Build().Get("Host") != "192.0.2.1" || upgrade.Transport.HTTPUpgradeOptions.Host != "192.0.2.1" {
 		t.Fatal("WS and HTTP Upgrade must default to the bare server host")
+	}
+}
+
+func TestClashStreamTrojanWSHost(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		fields     string
+		host       string
+		serverName string
+	}{
+		{"sni", "  sni: cover.example\n  network: ws\n", "cover.example", "cover.example"},
+		{"servername", "  servername: cover.example\n  network: ws\n", "cover.example", "cover.example"},
+		{"bare server", "  network: ws\n", "192.0.2.1", "192.0.2.1"},
+		{"explicit Host", "  sni: sni.example\n  network: ws\n  ws-opts: {headers: {Host: edge.example}}\n", "edge.example", "sni.example"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var opts option.TrojanOutboundOptions
+			parseClashStreamTest(t, "trojan", clashStreamTestTrojan+tc.fields, &opts)
+			tr := opts.Transport
+			if tr == nil || tr.Type != "ws" || tr.WebsocketOptions.Headers.Build().Get("Host") != tc.host {
+				t.Fatalf("Trojan WS transport = %+v, want Host %q", tr, tc.host)
+			}
+			if opts.TLS == nil || opts.TLS.ServerName != tc.serverName {
+				t.Fatalf("Trojan TLS = %+v, want ServerName %q", opts.TLS, tc.serverName)
+			}
+		})
 	}
 }
 
@@ -373,6 +407,7 @@ func TestClashStreamRejectsUnrepresentableOptions(t *testing.T) {
 		{"custom gRPC agent", "trojan", clashStreamTestTrojan + "  network: grpc\n  grpc-opts: {grpc-user-agent: custom}\n"},
 		{"Trojan-Go SS encryption", "trojan", clashStreamTestTrojan + "  ss-opts: {enabled: true, method: aes-128-gcm, password: secret}\n"},
 		{"Trojan without TLS", "trojan", clashStreamTestTrojan + "  tls: false\n"},
+		{"Trojan WS conflicting TLS names", "trojan", clashStreamTestTrojan + "  sni: one.example\n  servername: two.example\n  network: ws\n"},
 		{"SS plugin", "ss", clashStreamTestSS + "  plugin: obfs\n  plugin-opts: {mode: tls}\n"},
 		{"SS plugin options alone", "ss", clashStreamTestSS + "  plugin-opts: {mode: tls}\n"},
 		{"SS unknown UoT version", "ss", clashStreamTestSS + "  udp: true\n  udp-over-tcp: true\n  udp-over-tcp-version: 3\n"},

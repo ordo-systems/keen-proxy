@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"gopkg.in/yaml.v3"
@@ -22,6 +23,12 @@ type manifest struct {
 	Settings      yaml.Node `yaml:"settings"`
 	Rules         string    `yaml:"rules"`
 	Previous      string    `yaml:"previous,omitempty"`
+}
+
+// encode serializes a manifest as stored YAML. Snapshot callers clear Previous
+// on a shallow copy first so the original manifest is not mutated.
+func (m *manifest) encode() ([]byte, error) {
+	return yaml.Marshal(m)
 }
 
 func digest(raw []byte) string {
@@ -144,6 +151,28 @@ func parseManifest(root *yaml.Node) (manifest, error) {
 	return m, nil
 }
 
+func parseLegacy(raw []byte) (*model.Config, error) {
+	cfg, err := model.Parse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if cfg.SchemaVersion != 1 {
+		return nil, fmt.Errorf("unsupported legacy schema_version %d", cfg.SchemaVersion)
+	}
+	return cfg, nil
+}
+
+func decodeLegacySnapshot(raw []byte) (*model.Config, error) {
+	m, err := decodeRoot(raw)
+	if err != nil {
+		return nil, err
+	}
+	if m.Rules != "" {
+		return nil, errors.New("expected a self-contained legacy snapshot")
+	}
+	return parseLegacy(raw)
+}
+
 func splitConfig(cfg *model.Config) (manifest, []byte, error) {
 	if cfg.SchemaVersion != 0 && cfg.SchemaVersion != 1 {
 		return manifest{}, nil, fmt.Errorf("unsupported logical schema_version %d", cfg.SchemaVersion)
@@ -171,6 +200,29 @@ func splitConfig(cfg *model.Config) (manifest, []byte, error) {
 		return manifest{}, nil, err
 	}
 	return manifest{SchemaVersion: diskSchema, Settings: *node, Rules: digest(rules)}, rules, nil
+}
+
+func encodeCandidate(cfg *model.Config) (manifest, []byte, error) {
+	// Validate canonicalizes legacy connections in place. Clone that slice
+	// rather than round-tripping the entire live model, including its rules.
+	checked := *cfg
+	checked.Connections = slices.Clone(cfg.Connections)
+	if err := checked.Validate(); err != nil {
+		return manifest{}, nil, err
+	}
+	return splitConfig(&checked)
+}
+
+func sameRevision(a, b *manifest) (bool, error) {
+	if a.Rules != b.Rules {
+		return false, nil
+	}
+	x, err := yaml.Marshal(&a.Settings)
+	if err != nil {
+		return false, err
+	}
+	y, err := yaml.Marshal(&b.Settings)
+	return bytes.Equal(x, y), err
 }
 
 func (m *manifest) decodeSettings() (*model.Config, error) {

@@ -42,7 +42,10 @@ if [ "$family" = ip6tables ]; then barrier=$barrier-ipv6; fi
 case "$*" in
     --version) printf '%s v1.8.11 (nf_tables)\n' "$family" ;;
     '-w -t nat -S') exit 0 ;;
-    '-w -t filter -C FORWARD '*) test -e "$barrier" ;;
+    '-w -t filter -C FORWARD '*)
+        if [ -e "$barrier" ]; then exit 0; fi
+        printf '%s: Bad rule (does a matching rule exist in that chain?).\n' "$family" >&2
+        exit 1 ;;
     '-w -t filter -I FORWARD '*)
         test -e "$running"
         test ! -e /tmp/keenproxy-fixture-reject-barrier
@@ -60,7 +63,11 @@ case "$*" in
         fi
         if [ "$family" = iptables ]; then printf 'barrier-down\n' >> "$actions"; fi
         rm "$barrier" ;;
-    '-w -t filter -S FORWARD') echo '-P FORWARD ACCEPT' ;;
+    '-w -t filter -S FORWARD')
+        echo '-P FORWARD ACCEPT'
+        if [ -e "$barrier" ]; then
+            echo '-A FORWARD -m comment --comment keenproxy-release-guard -j DROP'
+        fi ;;
     '-w -t nat -C PREROUTING -j '*)
         test -e "$running"
         test ! -e /tmp/keenproxy-fixture-reject-routing ;;

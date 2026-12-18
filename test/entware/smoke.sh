@@ -3,11 +3,19 @@
 set -eu
 
 [ -f /.dockerenv ] && [ -f /work/keenproxy ] && [ -f /work/releases/v0.9.2/SHA256SUMS ] &&
-    [ -f /work/releases/v0.14.4/bootstrap.sh ] ||
+    [ -f /work/releases/v0.14.4/bootstrap.sh ] && [ -f /work/releases/v1.1.1/bootstrap.sh ] ||
     { echo 'Run this scenario with make integration-entware' >&2; exit 1; }
 
 config=/opt/etc/keenproxy/config.yaml
 install_lock=/opt/var/lock/keenproxy-install.lock
+raw_marker=/opt/share/keenproxy/raw-only
+assert_raw_optout() {
+    [ -f "$raw_marker" ] && [ ! -L "$raw_marker" ] &&
+        printf '1\n' | cmp -s - "$raw_marker"
+}
+assert_no_raw_optout() {
+    [ ! -e "$raw_marker" ] && [ ! -L "$raw_marker" ]
+}
 . /work/topology.sh
 
 # The update guard must prove that both IPv4 and IPv6 forwarding are blocked.
@@ -87,6 +95,12 @@ rmdir() {
 }
 # Sample the stopped window before delegating to the unmodified controller.
 sh() {
+    if [ "$#" = 2 ] && [ "$1" = /opt/etc/init.d/S99keenproxy ] && [ "$2" = start ] &&
+        [ -n "${KP_REQUIRE_RAW_MARKER:-}" ]; then
+        [ -f /opt/share/keenproxy/raw-only ] && [ ! -L /opt/share/keenproxy/raw-only ] &&
+            printf '1\n' | cmp -s - /opt/share/keenproxy/raw-only ||
+            { echo 'FAIL: explicit --raw did not persist its opt-out before service start' >&2; return 1; }
+    fi
     if [ "$#" = 2 ] && [ "$1" = /opt/etc/init.d/S99keenproxy ] &&
         [ "$2" = start ] && [ -f /tmp/check-forwarding ]; then
         # Rollback restores the controller shipped with the previous release.
@@ -124,7 +138,11 @@ export KEENPROXY_PLATFORM=entware KEENPROXY_PREFIX=/opt
 SH
 
 bootstrap() { /opt/bin/sh /tmp/observe-bootstrap.sh "$@"; }
-install() { bootstrap --version "$1"; }
+install() { bootstrap --raw --version "$1"; }
+install_marked() (
+    export KP_REQUIRE_RAW_MARKER=1
+    bootstrap --raw --version "$1"
+)
 stock_install() {
     SMOKE_BOOTSTRAP=/tmp/mirror/v0.14.4/bootstrap.sh bootstrap --version "$@"
 }
@@ -145,7 +163,8 @@ assert_ready() {
     ip netns exec lan ping -n -c 2 -W 2 2001:db8:2::2
 }
 
-install v0.9.2
+install_marked v0.9.2
+assert_raw_optout
 assert_ready v0.9.2
 touch /tmp/check-forwarding
 if install v1.2.4; then
@@ -155,10 +174,12 @@ fi
 test -f /tmp/candidate-launched
 test ! -e /tmp/forwarding-leak
 test "$(wc -l </tmp/guarded-starts)" -eq 2
+assert_raw_optout
 assert_ready v0.9.2
-install v1.2.5
+install_marked v1.2.5
 test ! -e /tmp/forwarding-leak
 test "$(wc -l </tmp/guarded-starts)" -eq 3
+assert_raw_optout
 assert_ready v1.2.5
 
 # Entware tools alone must not authorize firmware loading on Docker's kernel.
@@ -196,11 +217,13 @@ cmp /tmp/pre-scope.yaml /opt/etc/keenproxy/config.yaml
 ip netns exec lan ping -n -c 1 -W 2 198.51.100.2
 echo 'PASS: OpenWrt scope rejected without disrupting Entware'
 /opt/bin/sh /opt/etc/init.d/S99keenproxy stop
+assert_raw_optout
 printf '%s\n' 'PASS: Entware S99keenproxy update and rollback with real IPv4/IPv6 packets'
 
 # Start another upgrade with the released 0.14.4 bootstrap and real ARM64 daemon.
 rm -f /tmp/check-forwarding
 bootstrap --uninstall
+assert_no_raw_optout
 rm -rf "$config.store"
 cat >/tmp/config-v1.yaml <<'YAML'
 # Legacy snapshot, including formatting the downgrade backup must preserve.
@@ -226,6 +249,7 @@ sed 's/Current/Previous/; s/current\.example/previous.example/; s/:53'\''/:54'\'
 cp /tmp/config-v1.yaml "$config"
 cp /tmp/previous-v1.yaml "$config.previous"
 stock_install v0.14.4
+assert_no_raw_optout
 assert_ready v0.14.4
 legacy=/tmp/mirror/v0.14.4
 legacy_backup=$(mktemp -d)
@@ -253,10 +277,12 @@ cmp /tmp/previous-v1.yaml "$config.previous"
 cmp /tmp/mirror/v0.14.4/keenproxy-linux-arm64 /opt/bin/keenproxy
 cmp /tmp/mirror/v0.14.4/S99keenproxy /opt/etc/init.d/S99keenproxy
 test "$old_pid" != "$(cat /var/run/keenproxy/pid)"
+assert_no_raw_optout
 assert_ready v0.14.4
 
 EXPECT_AT_UNLOCK=v1.2.5 stock_install v1.2.5 --expect-current v0.14.4 --expect-variant full
 test -f /tmp/legacy-at-unlock-v1.2.5
+assert_no_raw_optout
 wait_for_migration
 config_api http://127.0.0.1:8086/api/status > /tmp/migration-status.json
 if grep -q '"config_migration_pending":true' /tmp/migration-status.json; then
@@ -341,6 +367,39 @@ grep -Fxq 'schema_version: 2' "$backup/config/config.yaml"
 grep -Fxq 'current v1.2.5' "$backup/release"
 /opt/bin/sh /opt/etc/init.d/S99keenproxy stop
 echo 'PASS: offline downgrade restores v0.14.4 with both legacy snapshots and LAN DNS forwarding'
+
+# The actual v1.1.1 bootstrap is the updater embedded in that release. Its
+# expected-current update stays raw and cannot record a migration preference.
+assert_no_raw_optout
+if (
+    export SMOKE_BOOTSTRAP=/tmp/mirror/v1.1.1/bootstrap.sh
+    bootstrap --version v1.2.5 --expect-current v0.14.4 --expect-variant full --no-pkg-install
+) >/tmp/v111-upgrade.log 2>&1; then
+    :
+else
+    cat /tmp/v111-upgrade.log
+    exit 1
+fi
+assert_no_raw_optout
+wait_for_migration
+assert_ready v1.2.5
+grep -Fxq 'current v1.2.5' /opt/share/keenproxy/release
+
+# The supporting raw worker keeps the legacy expected-current form without
+# --raw and must not record or clear a migration preference.
+if bootstrap --version v1.2.5 --expect-current v1.2.5 --expect-variant full --no-pkg-install \
+    >/tmp/legacy-worker.log 2>&1; then
+    :
+else
+    cat /tmp/legacy-worker.log
+    exit 1
+fi
+assert_no_raw_optout
+grep -Fxq 'current v1.2.5' /opt/share/keenproxy/release
+assert_ready v1.2.5
+/opt/bin/sh /opt/etc/init.d/S99keenproxy stop
+echo 'PASS: v1.1.1 bootstrap keeps an expected-current update raw without an opt-out'
+echo 'PASS: legacy expected-current raw worker does not change the migration preference'
 
 # The later AdGuard fixture tests the candidate's live Apply, not the legacy API.
 mv /opt/etc/keenproxy "$backup/downgraded-config"

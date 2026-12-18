@@ -3,7 +3,7 @@ import { resolveObjectURL } from 'node:buffer'
 import { test } from 'node:test'
 import { api, setUnauthorizedHandler } from '../src/demo/api.ts'
 import release from '../src/demo/release.json' with { type: 'json' }
-import { demoRevision, demoVersion } from '../src/demo/updates.ts'
+import { createDemoUpdates, demoRevision, demoVersion } from '../src/demo/updates.ts'
 import { manualConnection } from '../src/connectionDraft.ts'
 import { dnsUDPProfileEndpoint, setDNSUDPOptIn } from '../src/dnsSettings.ts'
 import { ndmsSelectable } from '../src/ndmsPolicy.ts'
@@ -1064,18 +1064,89 @@ test('demo updates, rolls back, and saves a schedule without fetching', async (t
   assert.equal((await api.status()).build?.version, rolledBack.current)
   assert.equal((await api.status()).build?.revision, demoRevision(rolledBack.current))
   assert.notEqual((await api.status()).build?.revision, demoRevision(before.current))
+  assert.equal(rolledBack.package_migration_available, true)
+  const optOut = await api.saveUpdatePreferences({ ...rolledBack.prefs, migrate_to_package: false })
+  assert.equal(optOut.prefs.enabled, false)
   assert.equal((await api.installUpdate({ rollback: false, target: rolledBack.latest! })).job?.state, 'running')
   t.mock.timers.tick(3000)
   const upgraded = await api.updates()
   assert.equal(upgraded.current, before.current)
   assert.equal(upgraded.latest, undefined)
+  assert.equal(upgraded.package_managed, false)
+  assert.equal(upgraded.prefs.migrate_to_package, false)
   assert.equal((await api.status()).build?.version, upgraded.current)
   await api.installUpdate({ rollback: true, target: before.previous })
   t.mock.timers.tick(3000)
-  await api.saveUpdatePreferences({ enabled: true, time: new Date(Date.now()).toISOString().slice(11, 16) })
+  const scheduled = await api.saveUpdatePreferences({ enabled: true, time: new Date(Date.now()).toISOString().slice(11, 16) })
+  assert.equal(scheduled.prefs.migrate_to_package, false, 'a schedule-only save preserves opt-out')
   assert.equal((await api.updates()).job?.state, 'running')
   t.mock.timers.tick(3000)
   assert.equal((await api.updates()).current, before.current)
+  assert.equal((await api.updates()).package_managed, false)
+  await api.installUpdate({ rollback: true, target: before.previous })
+  t.mock.timers.tick(3000)
+  const reenabling = await api.saveUpdatePreferences({ ...(await api.updates()).prefs, migrate_to_package: true })
+  assert.equal(reenabling.prefs.enabled, false)
+  assert.equal(reenabling.prefs.migrate_to_package, true)
+  const pending = await api.installUpdate({ rollback: false, target: before.current, migrate_to_package: true })
+  assert.equal(pending.package_transaction_pending, true)
+  assert.equal(pending.job?.state, 'running')
+  await assert.rejects(api.saveUpdatePreferences({ enabled: true, time: '04:30' }))
+  t.mock.timers.tick(3000)
+  const managed = await api.checkUpdates()
+  assert.equal(managed.available, true)
+  assert.equal(managed.package_managed, true)
+  assert.equal(managed.package_transaction_pending, false)
+  assert.equal(managed.previous, undefined)
+  assert.equal(managed.current, before.current)
+  await assert.rejects(api.installUpdate({ rollback: true, target: before.previous }))
+  assert.equal((await api.saveUpdatePreferences({ enabled: true, time: '04:30' })).prefs.enabled, true)
+})
+
+test('a scheduled demo update uses the historical migration default without a manual check', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-07T02:00:00Z') })
+  const updates = createDemoUpdates()
+  const initial = updates.status()
+  assert.equal(initial.prefs.migrate_to_package, undefined)
+  assert.equal(initial.prefs.enabled, false)
+  updates.install({ target: initial.previous!, rollback: true })
+  t.mock.timers.tick(3000)
+  updates.save({ enabled: true, time: '02:01' })
+  t.mock.timers.tick(57000)
+  const pending = updates.status()
+  assert.equal(pending.package_transaction_pending, true)
+  assert.equal(pending.job?.target, initial.current)
+  t.mock.timers.tick(3000)
+  const managed = updates.status()
+  assert.equal(managed.package_managed, true)
+  assert.equal(managed.prefs.enabled, true)
+  assert.equal(managed.prefs.time, '02:01')
+})
+
+test('demo rejects unchecked, failed and ineligible package migration without falling back', (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: new Date('2026-11-07T02:00:00Z') })
+  for (const options of [{ checkFails: true }, { packageAvailable: false }]) {
+    const updates = createDemoUpdates(options)
+    const initial = updates.status()
+    updates.install({ target: initial.previous!, rollback: true })
+    t.mock.timers.tick(3000)
+    const selection = { target: initial.current!, rollback: false }
+    assert.equal(updates.status().checked_at, undefined)
+    assert.throws(() => updates.install({ ...selection, migrate_to_package: true }), { status: 409 })
+    const checked = updates.check()
+    assert.ok(checked.checked_at)
+    assert.equal(checked.check_failed, !!options.checkFails)
+    assert.equal(checked.package_migration_available, false)
+    assert.throws(() => updates.install(selection), { status: 409 }, 'saved default must not fall back to raw')
+    assert.throws(() => updates.install({ ...selection, migrate_to_package: true }), { status: 409 })
+    assert.equal(updates.status().current, initial.previous)
+    assert.equal(updates.status().job?.state, 'success', 'the rejected attempts did not start an update')
+    updates.save({ enabled: true, time: new Date(Date.now()).toISOString().slice(11, 16) })
+    assert.equal(updates.status().job?.state, 'success', 'the schedule cannot fall back either')
+    if (!options.checkFails) {
+      assert.equal(updates.install({ ...selection, migrate_to_package: false }).job?.state, 'running')
+    }
+  }
 })
 
 test('demo NDMS policy projects Split and Off without overriding configured rows', async (t) => {

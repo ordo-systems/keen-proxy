@@ -1,5 +1,8 @@
 #!/bin/sh
-# Install an authenticated KeenProxy package or explicitly migrate a bootstrap release.
+unset trusted_pub_sha256 trusted_pem_sha256
+trusted_pub_sha256=3ea052e221b9b94826c8f0892a49dadf619bea43ace930547ba8dfbc7acfd255
+trusted_pem_sha256=24983685ff1a37d733938751614b136896487f485acc52a13f4f0c87a7f8cdb3
+# Install an authenticated KeenProxy package, upgrade it, or migrate a bootstrap release.
 (
 set -eu
 umask 077
@@ -11,7 +14,8 @@ exec 3<&-
 fail() { printf 'KeenProxy: %s\n' "$*" >&2; exit 1; }
 usage() {
     printf '%s\n' 'Usage: sh -s -- [--version vX.Y.Z] [--lite]' \
-        '       sh -s -- --migrate --version vX.Y.Z --expect-current vX.Y.Z --expect-variant full|lite [--lite]'
+        '       sh -s -- --migrate --version vX.Y.Z --expect-current vX.Y.Z --expect-variant full|lite [--lite]' \
+        '       sh -s -- --upgrade --version vX.Y.Z --expect-current vX.Y.Z --expect-variant full|lite [--lite]'
 }
 valid_tag() {
     case "$1" in ''|*[!v0-9.]*) return 1 ;; esac
@@ -20,13 +24,27 @@ valid_tag() {
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 regular() { [ -f "$1" ] && [ ! -L "$1" ]; }
 release_field() { awk -v field="$1" '$1 == field && NF == 2 {print $2}' "$2"; }
-required() { command -v "$1" >/dev/null 2>&1 || fail "missing dependency: $1"; }
+required() { command -v "$1" >/dev/null 2>&1 || fail "dependency error: missing dependency: $1; install it and retry"; }
+valid_sha256() {
+    case "$1" in *[!0-9a-f]*) return 1 ;; esac
+    [ "${#1}" = 64 ]
+}
+tag_newer() {
+    awk -v newer="${1#v}" -v older="${2#v}" 'BEGIN {
+        split(newer, a, "."); split(older, b, ".")
+        if (a[1]+0 != b[1]+0) exit !(a[1]+0 > b[1]+0)
+        if (a[2]+0 != b[2]+0) exit !(a[2]+0 > b[2]+0)
+        exit !(a[3]+0 > b[3]+0)
+    }'
+}
 
 tag=
 expected_tag=
 expected_variant=
 variant=full
+lite_requested=0
 migrate=0
+upgrade=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version|--expect-current) [ "$#" -ge 2 ] && valid_tag "$2" || fail "invalid value for $1"
@@ -36,18 +54,27 @@ while [ "$#" -gt 0 ]; do
             case "$2" in full|lite) expected_variant=$2 ;; *) fail 'invalid expected variant' ;; esac
             shift ;;
         --migrate) migrate=1 ;;
-        --lite) variant=lite ;;
+        --upgrade) upgrade=1 ;;
+        --lite) variant=lite; lite_requested=1 ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; fail "unknown option: $1" ;;
     esac
     shift
 done
-if [ "$migrate" = 1 ]; then
+if [ "$migrate" = 1 ] && [ "$upgrade" = 1 ]; then
+    fail '--migrate and --upgrade cannot be combined'
+fi
+if [ "$migrate" = 1 ] || [ "$upgrade" = 1 ]; then
     [ -n "$tag" ] && [ -n "$expected_tag" ] && [ -n "$expected_variant" ] ||
-        fail 'migration requires --version, --expect-current and --expect-variant'
-    if [ "$expected_variant" = lite ]; then variant=lite; fi
+        fail "$(if [ "$migrate" = 1 ]; then echo migration; else echo upgrade; fi) requires --version, --expect-current and --expect-variant"
+    if [ "$migrate" = 1 ]; then
+        if [ "$lite_requested" = 1 ] && [ "$expected_variant" = full ]; then
+            fail '--migrate cannot switch variants: --expect-variant full contradicts --lite'
+        fi
+        if [ "$expected_variant" = lite ]; then variant=lite; fi
+    fi
 else
-    [ -z "$expected_tag$expected_variant" ] || fail 'expected state requires --migrate'
+    [ -z "$expected_tag$expected_variant" ] || fail 'expected state requires --migrate or --upgrade'
 fi
 
 platform=${KEENPROXY_PLATFORM:-}
@@ -98,8 +125,14 @@ safe_path() {
     done
 }
 paths="$binary_path $service_path $share_path/release"
-for path in $paths "$share_path/package-owner" "$share_path/migration-in-progress" \
-    "$share_path/package-install-in-progress" etc/keenproxy/config.yaml; do
+if [ "$platform" = entware ]; then
+    prefs_rel=var/lib/keenproxy/updates/preferences.json
+else
+    prefs_rel=usr/share/keenproxy/updates/preferences.json
+fi
+for path in $paths "$share_path/package-owner" "$share_path/keenproxy.pem" \
+    "$share_path/migration-in-progress" "$share_path/package-install-in-progress" \
+    "$share_path/raw-only" etc/keenproxy/config.yaml etc/keenproxy/token "$prefs_rel"; do
     safe_path "$path" || fail "unsupported symlink destination: $path"
     if exists "$root/$path"; then regular "$root/$path" || fail "not a regular file: $path"; fi
 done
@@ -109,7 +142,10 @@ record="$root/$share_path/release"
 owner="$root/$share_path/package-owner"
 migration="$root/$share_path/migration-in-progress"
 fresh_barrier="$root/$share_path/package-install-in-progress"
+raw_only="$root/$share_path/raw-only"
 config="$root/etc/keenproxy/config.yaml"
+token_file="$root/etc/keenproxy/token"
+prefs_file="$root/$prefs_rel"
 state="$root/var/run/keenproxy"
 if [ "$platform:$root" = entware:/opt ]; then state=/var/run/keenproxy; fi
 installer_lock="$root/var/lock/keenproxy-install.lock"
@@ -121,13 +157,13 @@ kind=opkg
 keyname=keenproxy.pem
 release_page=https://github.com/ordo-systems/keen-proxy/releases
 if [ "$platform" = entware ]; then
-    [ -x "$root/etc/init.d/rc.unslung" ] || fail 'install Entware first'
+    [ -x "$root/etc/init.d/rc.unslung" ] || fail 'dependency error: missing Entware (etc/init.d/rc.unslung); install Entware before retrying'
     manager="$root/bin/opkg"
     command -v openssl >/dev/null 2>&1 ||
-        fail 'install a trusted openssl (Entware openssl-util) before retrying'
+        fail 'dependency error: missing trusted openssl; install openssl (Entware openssl-util) before retrying'
 else
     for path in etc/openwrt_release etc/rc.common sbin/procd; do
-        safe_path "$path" && regular "$root/$path" || fail "invalid OpenWrt prerequisite: $path"
+        safe_path "$path" && regular "$root/$path" || fail "dependency error: invalid OpenWrt prerequisite: $path"
     done
     grep -Fxq -e "DISTRIB_ID='OpenWrt'" -e 'DISTRIB_ID="OpenWrt"' "$root/etc/openwrt_release" ||
         fail 'native installation requires OpenWrt'
@@ -139,7 +175,7 @@ else
             required usign
             regular "$root/etc/opkg.conf" &&
                 grep -Eq '^[[:space:]]*option[[:space:]]+check_signature([[:space:]]*(#.*)?)$' "$root/etc/opkg.conf" ||
-                fail 'OpenWrt opkg signature checking must be enabled in /etc/opkg.conf'
+                fail 'dependency error: OpenWrt opkg signature checking must be enabled in /etc/opkg.conf'
             ;;
         25.12|25.12.*)
             kind=apk
@@ -149,7 +185,7 @@ else
         *) fail 'supported native releases are OpenWrt 24.10 (opkg) and 25.12 (apk)' ;;
     esac
 fi
-regular "$manager" && [ -x "$manager" ] || fail "missing package manager: $manager"
+regular "$manager" && [ -x "$manager" ] || fail "dependency error: missing package manager: $manager"
 if [ "$platform" = openwrt ] && [ -n "$root" ]; then
     safe_path "${manager#"$root"/}" || fail 'unsafe native package manager path'
     if [ "$kind" = opkg ]; then
@@ -172,6 +208,15 @@ package_command() (
     fi
     exec "$manager" "$@" </dev/null
 )
+# Entware local IPK simulation/install must not see cached remote feed entries.
+# Keep the non-native offline root, but skip only package_command's automatic
+# config file so exactly one private -f is passed.
+entware_package_command() (
+    if [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
+        set -- -o "$root" "$@"
+    fi
+    exec "$manager" "$@" </dev/null
+)
 
 # Query the manager, not just live files: APK can register a failed activation.
 db_version() {
@@ -183,19 +228,31 @@ db_version() {
         printf '%s\n' "$db" | awk '$1 == "Version:" && NF == 2 {print $2}'
     fi
 }
+# Normalize package-manager status so recovery comparisons work for both modes.
+package_status() {
+    if [ "$kind" = apk ]; then
+        status_text=$(package_command list --installed "$1") || return 1
+        status_version=$(printf '%s\n' "$status_text" | awk -v name="$1" '
+            $1 ~ ("^" name "-[0-9]") {print substr($1, length(name)+2); exit}') || return 1
+        [ -n "$status_version" ] || return 1
+        printf 'Version: %s\nStatus: package installed\n%s\n' "$status_version" "$status_text"
+    else
+        package_command status "$1"
+    fi
+}
 
 # Verify installed native packages rather than treating a successful add as proof.
 native_package_installed() {
     if [ "$kind" = apk ]; then
-        installed=$(package_command list --installed "$1") || fail 'could not query OpenWrt APK packages'
+        installed=$(package_command list --installed "$1") || fail 'could not query OpenWrt APK packages; retry when the package database is available'
     else
-        installed=$(package_command list-installed "$1") || fail 'could not query OpenWrt opkg packages'
+        installed=$(package_command list-installed "$1") || fail 'could not query OpenWrt opkg packages; retry when the package database is available'
     fi
     match=$(printf '%s\n' "$installed" | awk -v package="$1" -v kind="$kind" '
         kind == "opkg" && $1 == package && $2 == "-" { print "installed"; exit }
         kind == "apk" && index($1, package "-") == 1 && substr($1, length(package)+2, 1) ~ /[0-9]/ {
             print "installed"; exit
-        }') || fail "could not parse OpenWrt $kind installed packages"
+        }') || fail "could not parse OpenWrt $kind installed packages; retry after checking the package manager"
     [ "$match" = installed ]
 }
 
@@ -205,7 +262,7 @@ native_firewall_providers() {
     if [ "$kind" = apk ]; then
         package_command info -e iptables >/dev/null 2>&1 && package_command info -e ip6tables >/dev/null 2>&1
     else
-        statuses=$(package_command status) || fail 'could not query OpenWrt opkg package providers'
+        statuses=$(package_command status) || fail 'could not query OpenWrt opkg package providers; retry when the package database is available'
         printf '%s\n' "$statuses" | awk '
             BEGIN { RS=""; FS="\n" }
             {
@@ -237,7 +294,7 @@ native_tool() {
 
 native_backend() (
     native_tool "$1" && version=$("$1" --version 2>/dev/null) ||
-        fail "cannot identify the OpenWrt firewall backend for ${1##*/}; repair it before retrying"
+        fail "dependency error: cannot identify the OpenWrt firewall backend for ${1##*/}; repair it before retrying"
     case "$version" in
         *' (nf_tables)') backend=nft; version=${version% *} ;;
         *' (legacy)') backend=legacy; version=${version% *} ;;
@@ -251,23 +308,24 @@ native_backend() (
 )
 
 ensure_openwrt_prerequisites() (
+    provision=${1:-provision}
     native_root=
-    if [ -n "$root" ]; then native_root=$(cd -P "$root" && pwd -P) || fail 'cannot resolve the native root'; fi
+    if [ -n "$root" ]; then native_root=$(cd -P "$root" && pwd -P) || fail 'dependency error: cannot resolve the native root'; fi
     restore="$root/$firewall_path/iptables-restore"
     ipv4=missing
     if exists "$guard4" || exists "$restore"; then
         ipv4=$(native_backend "$guard4") && restore_backend=$(native_backend "$restore") &&
             [ "$ipv4" = "$restore_backend" ] ||
-            fail 'OpenWrt iptables and iptables-restore backends are missing or inconsistent; repair them manually'
+            fail 'dependency error: OpenWrt iptables and iptables-restore backends are missing or inconsistent; repair them manually'
     fi
     ipv6=missing
     if exists "$guard6"; then
         ipv6=$(native_backend "$guard6") ||
-            fail 'cannot verify the OpenWrt ip6tables backend; repair it manually'
+            fail 'dependency error: cannot verify the OpenWrt ip6tables backend; repair it manually'
     fi
     case "$ipv4:$ipv6" in
         legacy:legacy|nft:nft|missing:missing|nft:missing|missing:nft) ;;
-        *) fail 'OpenWrt IPv4 and IPv6 firewall backends are missing or inconsistent; repair them manually' ;;
+        *) fail 'dependency error: OpenWrt IPv4 and IPv6 firewall backends are missing or inconsistent; repair them manually' ;;
     esac
 
     set -- coreutils-stat kmod-ipt-nat-extra kmod-nft-nat
@@ -278,48 +336,50 @@ ensure_openwrt_prerequisites() (
         if ! native_package_installed "$dependency"; then missing="$missing $dependency"; fi
     done
     if [ -n "$missing" ]; then
+        [ "$provision" = provision ] ||
+            fail "dependency error: missing OpenWrt prerequisite packages:$missing; install them with the package manager before updating"
         refresh_status=0
         refresh_output=$(package_command update 2>&1) || refresh_status=$?
         [ -z "$refresh_output" ] || printf '%s\n' "$refresh_output" >&2
         if [ "$kind" = opkg ]; then
             case "$refresh_output" in
                 *'Signature check failed'*|*'Remove wrong Signature file'*)
-                    fail 'could not refresh OpenWrt opkg package indexes: signature verification failed' ;;
+                    fail 'integrity error: could not refresh OpenWrt opkg package indexes: signature verification failed' ;;
             esac
         fi
-        [ "$refresh_status" = 0 ] || fail "could not refresh OpenWrt $kind package indexes"
+        [ "$refresh_status" = 0 ] || fail "network error: could not refresh OpenWrt $kind package indexes; check connectivity and retry"
         # All names in this list are literal dependencies selected above.
         if [ "$kind" = apk ]; then
-            package_command add $missing || fail "could not install OpenWrt packages:$missing"
+            package_command add $missing || fail "dependency error: could not install OpenWrt packages:$missing"
         else
-            package_command install $missing || fail "could not install OpenWrt packages:$missing"
+            package_command install $missing || fail "dependency error: could not install OpenWrt packages:$missing"
         fi
         for dependency do
-            native_package_installed "$dependency" || fail "OpenWrt prerequisite not installed: $dependency"
+            native_package_installed "$dependency" || fail "dependency error: OpenWrt prerequisite not installed: $dependency"
         done
     fi
 
-    native_firewall_providers || fail 'OpenWrt package database lacks an installed iptables or ip6tables provider'
+    native_firewall_providers || fail 'dependency error: OpenWrt package database lacks an installed iptables or ip6tables provider'
     expected_backend=nft
     if [ "$ipv4" = legacy ]; then expected_backend=legacy; fi
     for tool in "$guard4" "$restore" "$guard6"; do
         [ "$(native_backend "$tool")" = "$expected_backend" ] ||
-            fail 'OpenWrt firewall backend is missing or changed; repair it manually'
+            fail 'dependency error: OpenWrt firewall backend is missing or changed; repair it manually'
     done
     stat_tool="$root/usr/bin/stat"
     [ -x "$stat_tool" ] || stat_tool="$root/bin/stat"
     native_tool "$stat_tool" && stat_info=$("$stat_tool" -c '%u %a' "$work" 2>/dev/null) &&
         printf '%s\n' "$stat_info" | grep -Eq '^[0-9]+ [0-7]{1,4}$' ||
-        fail 'OpenWrt coreutils-stat did not provide a usable stat command'
+        fail 'dependency error: OpenWrt coreutils-stat did not provide a usable stat command'
     "$guard4" -w -t nat -S >/dev/null 2>&1 &&
         printf '*nat\nCOMMIT\n' | "$restore" --noflush --test >/dev/null 2>&1 ||
-        fail 'OpenWrt iptables NAT or restore probe failed; check the current backend and firewall modules'
+        fail 'dependency error: OpenWrt iptables NAT or restore probe failed; check the current backend and firewall modules and retry'
 )
 
 # opkg status can omit a failed install that info still exposes as preferred.
 reject_opkg_variant_conflict() (
     if [ "$package" = keenproxy ]; then opposite=keenproxy-lite; else opposite=keenproxy; fi
-    info=$(package_command info "$opposite") || fail "cannot query opkg info for $opposite"
+    info=$(package_command info "$opposite") || fail "cannot query opkg info for $opposite; retry when the package database is available"
     conflict=$(printf '%s\n' "$info" | awk -v name="$opposite" -v requested="$package" '
         BEGIN { RS=""; FS="\n" }
         {
@@ -338,22 +398,121 @@ reject_opkg_variant_conflict() (
     case "$conflict" in
         clear) ;;
         conflict)
-            fail "opkg has a stale conflicting $opposite record; inspect 'opkg info $opposite' and repair the package state before retrying" ;;
-        *) fail "cannot parse opkg info for $opposite" ;;
+            fail "dependency error: opkg has a stale conflicting $opposite record; inspect 'opkg info $opposite' and repair the package state before retrying" ;;
+        *) fail "cannot parse opkg info for $opposite; retry after checking the package database" ;;
     esac
 )
 
 fetch() {
+    fetch_status=0
     curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 \
-        --max-time 240 --retry 2 "$1" -o "$2" || fail "download failed: $1"
+        --max-time 240 --retry 2 "$1" -o "$2" || fetch_status=$?
+    if [ "$fetch_status" != 0 ]; then
+        case "$fetch_status" in
+            22) fail "missing release asset: $1 (HTTP error); confirm the release publishes signed package assets for this platform and retry" ;;
+            6|7|28|35|52|55|56)
+                fail "network error: download failed: $1 (curl exit $fetch_status); check DNS, connectivity, and the clock, then retry" ;;
+            *) fail "network error: download failed: $1 (curl exit $fetch_status); check connectivity and retry" ;;
+        esac
+    fi
 }
 checksum() {
     sum=$(sha256sum "$1") || return 1
     printf '%s\n' "${sum%% *}"
 }
 verify_digest() {
-    case "$2" in *[!0-9a-f]*) fail "invalid SHA-256 entry for ${1##*/}" ;; esac
-    [ "${#2}" = 64 ] && [ "$(checksum "$1")" = "$2" ] || fail "SHA-256 mismatch for ${1##*/}"
+    case "$2" in ''|*[!0-9a-f]*) fail "integrity error: invalid SHA-256 entry for ${1##*/}" ;; esac
+    [ "${#2}" = 64 ] && [ "$(checksum "$1")" = "$2" ] ||
+        fail "integrity error: SHA-256 mismatch for ${1##*/}"
+}
+# The trusted key digest is a literal in this reviewed script, not an input.
+verify_trusted_key() {
+    key_file=$1
+    key_pin=$2
+    key_label=$3
+    case "$key_pin" in
+        UNCONFIRMED|'')
+            fail "integrity error: trusted $key_label SHA-256 pin is unconfigured; refusing to trust release key ${key_file##*/}" ;;
+    esac
+    valid_sha256 "$key_pin" ||
+        fail "integrity error: trusted $key_label SHA-256 pin is invalid; refusing to trust release key ${key_file##*/}"
+    [ "$(checksum "$key_file")" = "$key_pin" ] ||
+        fail "integrity error: trusted $key_label SHA-256 mismatch for ${key_file##*/}; refusing key substitution"
+}
+verify_key_continuity() {
+    if exists "$1"; then
+        regular "$1" || fail "integrity error: unsafe previously trusted $3: $1"
+        cmp -s "$2" "$1" ||
+            fail "integrity error: previously trusted $3 differs: $1; refusing key substitution"
+    fi
+}
+
+# Build an isolated opkg config for the verified local IPK. It lists no feeds,
+# keeps the live database at dest root /, and gives Entware an empty private
+# lists directory so cached remote candidates cannot replace the local archive.
+prepare_entware_opkg() {
+    private_conf="$work/private-opkg.conf"
+    private_lists="$work/opkg-lists"
+    case "$private_lists" in
+        /*) ;;
+        *) fail 'dependency error: isolated opkg path must be absolute' ;;
+    esac
+    case "$private_lists" in
+        *[!A-Za-z0-9._/-]*) fail 'dependency error: unsafe isolated opkg path' ;;
+    esac
+    case "$arch" in
+        ''|*[!A-Za-z0-9_.-]*) fail 'dependency error: invalid package architecture' ;;
+    esac
+    case "$arch_priority" in
+        ''|*[!0-9]*) fail 'dependency error: invalid opkg architecture priority' ;;
+    esac
+    all_priority=$(printf '%s\n' "$arch_list" | awk '
+        BEGIN { found = 0; value = ""; bad = 0 }
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line !~ /^arch[[:space:]]+all([[:space:]]|$)/) next
+            n = split(line, fields, /[[:space:]]+/)
+            if (n != 3 || fields[1] != "arch" || fields[2] != "all" ||
+                fields[3] !~ /^[0-9]+$/) { bad = 1; exit }
+            if (found && value != fields[3]) { bad = 1; exit }
+            value = fields[3]; found = 1
+        }
+        END {
+            if (bad) exit 1
+            if (!found) value = "100"
+            print value
+        }') || fail 'dependency error: invalid opkg architecture declaration'
+    mkdir "$private_lists" || fail 'dependency error: cannot create isolated opkg lists directory'
+    chmod 700 "$private_lists" || fail 'dependency error: cannot protect isolated opkg lists directory'
+    lists_value=$private_lists
+    if [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
+        # Offline-root opkg prefixes lists_dir with the offline root. Express the
+        # private lists path inside that root so it resolves to the same $work.
+        case "$work" in
+            "$root"/?*) work_relative=${work#"$root"/} ;;
+            *) fail 'dependency error: isolated opkg work path is outside the offline root' ;;
+        esac
+        case "$work_relative" in
+            ''|*[!A-Za-z0-9._/-]*) fail 'dependency error: unsafe isolated opkg work path' ;;
+        esac
+        lists_value="/$work_relative/opkg-lists"
+        [ "$root$lists_value" = "$private_lists" ] ||
+            fail 'dependency error: isolated opkg lists path does not resolve under the offline root'
+    fi
+    (
+        umask 077
+        {
+            printf 'dest root /\n'
+            printf 'dest ram /opt/tmp\n'
+            printf 'lists_dir ext %s\n' "$lists_value"
+            printf 'option tmp_dir /opt/tmp\n'
+            printf 'arch all %s\n' "$all_priority"
+            printf 'arch %s %s\n' "$arch" "$arch_priority"
+        } > "$private_conf"
+    ) || fail 'dependency error: cannot write isolated opkg configuration'
+    chmod 600 "$private_conf" || fail 'dependency error: cannot protect isolated opkg configuration'
 }
 
 service_action() (
@@ -369,39 +528,157 @@ service_action() (
 
 # Use the bootstrap's forwarding barrier while neither release is routing.
 guard_rule() { "$1" -w -t filter "$2" FORWARD -m comment --comment keenproxy-release-guard -j DROP; }
+# 0: a release guard rule is present; 1: confirmed absent; 2: cannot check.
+guard_family_state() {
+    guard_probe_family=$1
+    case "$guard_probe_family" in
+        iptables) guard_probe_path=$guard4 ;;
+        ip6tables) guard_probe_path=$guard6 ;;
+        *) return 2 ;;
+    esac
+    [ -x "$guard_probe_path" ] || return 2
+    guard_probe_rules=$(LC_ALL=C "$guard_probe_path" -w -t filter -S FORWARD 2>/dev/null) || return 2
+    guard_probe_match=0
+    printf '%s\n' "$guard_probe_rules" | grep -Fxq \
+        -e '-A FORWARD -m comment --comment keenproxy-release-guard -j DROP' \
+        -e '-A FORWARD -m comment --comment "keenproxy-release-guard" -j DROP' || guard_probe_match=$?
+    case "$guard_probe_match" in
+        0) return 0 ;;
+        1) ;;
+        *) return 2 ;;
+    esac
+    guard_probe_status=0
+    guard_probe_error=$(LC_ALL=C guard_rule "$guard_probe_path" -C 2>&1) || guard_probe_status=$?
+    case "$guard_probe_status" in
+        0) return 0 ;;
+        1)
+            case "$guard_probe_error" in
+                *'Bad rule (does a matching rule exist in that chain?).') return 1 ;;
+                *) return 2 ;;
+            esac ;;
+        *) return 2 ;;
+    esac
+}
+# Both families are required so a retained marker cannot hide an IPv6 guard
+# when ip6tables is missing.
+forwarding_guard_present() {
+    for guard_probe_family in iptables ip6tables; do
+        guard_probe_state=0
+        guard_family_state "$guard_probe_family" || guard_probe_state=$?
+        case "$guard_probe_state" in
+            0) return 0 ;;
+            1) ;;
+            *) return 2 ;;
+        esac
+    done
+    return 1
+}
+remove_guard() {
+    guard_remove_family=$1
+    case "$guard_remove_family" in
+        iptables) guard_remove_path=$guard4 ;;
+        ip6tables) guard_remove_path=$guard6 ;;
+        *) return 1 ;;
+    esac
+    delete_status=0
+    delete_error=$(LC_ALL=C guard_rule "$guard_remove_path" -D 2>&1) || delete_status=$?
+    if [ "$delete_status" = 0 ]; then return 0; fi
+    guard_remove_probe=0
+    guard_family_state "$guard_remove_family" || guard_remove_probe=$?
+    case "$guard_remove_probe" in
+        1) return 0 ;;
+        0) reason='rule is still present' ;;
+        *) reason='could not verify that the rule is absent' ;;
+    esac
+    printf 'KeenProxy: could not release %s forwarding guard: %s\n' "$guard_remove_family" "$reason" >&2
+    if [ -n "$delete_error" ]; then printf '%s\n' "$delete_error" >&2; fi
+    return 1
+}
+release_forwarding() {
+    if [ "$held4" = 1 ]; then
+        remove_guard iptables || return 1
+        held4=0
+    fi
+    if [ "$held6" = 1 ]; then
+        remove_guard ip6tables || return 1
+        held6=0
+    fi
+}
 hold_forwarding() {
-    [ -x "$guard4" ] || fail 'iptables is required to guard migration'
+    if [ ! -x "$guard4" ]; then
+        guard_setup_unresolved=1
+        fail 'iptables is required to guard migration'
+    fi
     if [ "$platform" = openwrt ]; then
-        required uci
-        required nft
+        if ! command -v uci >/dev/null 2>&1 || ! command -v nft >/dev/null 2>&1; then
+            guard_setup_unresolved=1
+            fail 'uci and nft are required to check for OpenWrt flow offloading'
+        fi
         for option in flow_offloading flow_offloading_hw; do
             case "$(uci -q get "firewall.@defaults[0].$option" 2>/dev/null || :)" in
-                1|on|true|yes) fail 'disable OpenWrt flow offloading before migrating' ;;
+                1|on|true|yes)
+                    guard_setup_unresolved=1
+                    fail 'disable OpenWrt flow offloading before migrating' ;;
             esac
         done
         if nft list flowtable inet fw4 ft >/dev/null 2>&1; then
+            guard_setup_unresolved=1
             fail 'reload the OpenWrt firewall with flow offloading disabled before migrating'
         fi
     fi
-    if guard_rule "$guard4" -C >/dev/null 2>&1; then
-        fail 'existing IPv4 forwarding guard; recover the previous update before migrating'
-    fi
-    if [ -x "$guard6" ] && guard_rule "$guard6" -C >/dev/null 2>&1; then
-        fail 'existing IPv6 forwarding guard; recover the previous update before migrating'
-    fi
-    guard_rule "$guard4" -I || fail 'could not guard IPv4 forwarding; service left unchanged'
-    held4=1
+    ipv6_forwarding=0
     for control in /proc/sys/net/ipv6/conf/*/forwarding; do
         if [ -r "$control" ] && [ "$(cat "$control")" = 1 ]; then
-            guard_rule "$guard6" -I || fail 'could not guard IPv6 forwarding; service left unchanged'
-            held6=1
+            ipv6_forwarding=1
             break
         fi
     done
-}
-release_forwarding() {
-    if [ "$held4" = 1 ]; then guard_rule "$guard4" -D || return 1; held4=0; fi
-    if [ "$held6" = 1 ]; then guard_rule "$guard6" -D || return 1; held6=0; fi
+    # An existing guard or an inconclusive probe belongs to another or
+    # uncertain transaction. Preserve the marker and work instead of adding a
+    # guard or stopping the old service.
+    guard_probe_state=0
+    guard_family_state iptables || guard_probe_state=$?
+    case "$guard_probe_state" in
+        0)
+            guard_setup_unresolved=1
+            fail 'existing IPv4 forwarding guard; recover the previous update before migrating' ;;
+        1) ;;
+        *)
+            guard_setup_unresolved=1
+            fail 'cannot verify the IPv4 forwarding guard; repair the firewall tools before migrating' ;;
+    esac
+    if [ -x "$guard6" ]; then
+        guard_probe_state=0
+        guard_family_state ip6tables || guard_probe_state=$?
+        case "$guard_probe_state" in
+            0)
+                guard_setup_unresolved=1
+                fail 'existing IPv6 forwarding guard; recover the previous update before migrating' ;;
+            1) ;;
+            *)
+                guard_setup_unresolved=1
+                fail 'cannot verify the IPv6 forwarding guard; repair the firewall tools before migrating' ;;
+        esac
+    elif [ "$ipv6_forwarding" = 1 ]; then
+        guard_setup_unresolved=1
+        fail 'could not guard IPv6 forwarding; service left unchanged'
+    fi
+    # Mark unresolved before insertion so a signal or failed command before the
+    # held flag is recorded cannot discard a newly created guard.
+    guard_setup_unresolved=1
+    if ! guard_rule "$guard4" -I; then
+        fail 'could not guard IPv4 forwarding; service left unchanged'
+    fi
+    held4=1
+    guard_setup_unresolved=0
+    if [ "$ipv6_forwarding" = 1 ]; then
+        guard_setup_unresolved=1
+        if ! guard_rule "$guard6" -I; then
+            fail 'could not guard IPv6 forwarding; service left unchanged'
+        fi
+        held6=1
+        guard_setup_unresolved=0
+    fi
 }
 routing_ready() {
     remaining=5
@@ -448,8 +725,12 @@ check_lifecycle_guard() {
     lifecycle_guard_clear || guard_status=$?
     case "$guard_status" in
         0) return 0 ;;
-        1) fail 'package forwarding guard remains active; recover the service from the LAN' ;;
-        *) fail 'cannot verify the package forwarding guard' ;;
+        1)
+            guard_setup_unresolved=1
+            fail 'package forwarding guard remains active; recover the service from the LAN' ;;
+        *)
+            guard_setup_unresolved=1
+            fail 'cannot verify the package forwarding guard' ;;
     esac
 }
 
@@ -478,7 +759,7 @@ snapshot_upgrade() (
     else echo stopped
     fi
     lifecycle_guard_clear || return 1
-    status_text=$(package_command status "$package") || return 1
+    status_text=$(package_status "$package") || return 1
     [ "$(printf '%s\n' "$status_text" | awk '$1 == "Version:" && NF == 2 {print $2}')" = "$active_version" ] &&
         printf '%s\n' "$status_text" | grep -Eq '^Status: .+ installed$' || return 1
     printf '%s\n' "$status_text"
@@ -508,7 +789,7 @@ upgrade_unchanged() {
 
 publish_file() {
     if exists "$2"; then
-        regular "$2" && cmp -s "$1" "$2" || fail "existing file differs; inspect $2"
+        regular "$2" && cmp -s "$1" "$2" || fail "integrity error: existing file differs; inspect $2"
         return
     fi
     mkdir -p "${2%/*}"
@@ -518,7 +799,9 @@ publish_file() {
     (umask 022; cat "$1" > "$publish_tmp/${2##*/}") &&
         ln "$publish_tmp/${2##*/}" "${2%/*}/" || fail "cannot register $2"
     case "$2" in "$key_dest") key_added=1 ;; "$feed_dest") feed_added=1 ;; esac
-    rm -rf "$publish_tmp"
+    if ! rm -rf "$publish_tmp"; then
+        fail "cleanup failed: could not remove publish temporary directory $publish_tmp; recovery directory: $work"
+    fi
     publish_tmp=
 }
 
@@ -545,6 +828,57 @@ remove_new_package() {
     done
 }
 
+restore_retained() {
+    if [ "$token_saved" = 1 ]; then
+        safe_path etc/keenproxy/token &&
+            { ! exists "$token_file" || regular "$token_file"; } &&
+            cp -p "$work/token.backup" "$work/token.restore" &&
+            mv -f "$work/token.restore" "$token_file" || return 1
+    elif [ "$token_saved" = absent ]; then
+        if exists "$token_file"; then
+            safe_path etc/keenproxy/token && regular "$token_file" && rm -f "$token_file" || return 1
+        fi
+    fi
+    if [ "$prefs_saved" = 1 ]; then
+        safe_path "$prefs_rel" &&
+            { ! exists "$prefs_file" || regular "$prefs_file"; } &&
+            cp -p "$work/prefs.backup" "$work/prefs.restore" &&
+            mv -f "$work/prefs.restore" "$prefs_file" || return 1
+    elif [ "$prefs_saved" = absent ]; then
+        if exists "$prefs_file"; then
+            safe_path "$prefs_rel" && regular "$prefs_file" && rm -f "$prefs_file" || return 1
+        fi
+    fi
+    if [ "$raw_only_saved" = 1 ]; then
+        safe_path "$share_path/raw-only" &&
+            { ! exists "$raw_only" || regular "$raw_only"; } &&
+            cp -p "$work/raw-only.backup" "$work/raw-only.restore" &&
+            mv -f "$work/raw-only.restore" "$raw_only" || return 1
+    elif [ "$raw_only_saved" = absent ]; then
+        if exists "$raw_only"; then
+            safe_path "$share_path/raw-only" && regular "$raw_only" && rm -f "$raw_only" || return 1
+        fi
+    fi
+}
+
+verify_retained() {
+    if [ "$token_saved" = 1 ]; then
+        regular "$token_file" && cmp -s "$work/token.backup" "$token_file" || return 1
+    elif [ "$token_saved" = absent ]; then
+        ! exists "$token_file" || return 1
+    fi
+    if [ "$prefs_saved" = 1 ]; then
+        regular "$prefs_file" && cmp -s "$work/prefs.backup" "$prefs_file" || return 1
+    elif [ "$prefs_saved" = absent ]; then
+        ! exists "$prefs_file" || return 1
+    fi
+    if [ "$raw_only_saved" = 1 ]; then
+        regular "$raw_only" && cmp -s "$work/raw-only.backup" "$raw_only" || return 1
+    elif [ "$raw_only_saved" = absent ]; then
+        ! exists "$raw_only" || return 1
+    fi
+}
+
 rollback() {
     [ -n "$work" ] || return 0
     if [ "$new_started" = 1 ]; then service_action stop || return 1; fi
@@ -564,6 +898,7 @@ rollback() {
                 mv "$work/restore" "$root/$path" || return 1
         fi
     done
+    restore_retained || return 1
     restore_autostart || return 1
     if [ "$restart_old" = 1 ]; then
         # Restore management access even if the old interception plan cannot be verified.
@@ -574,35 +909,90 @@ rollback() {
     release_forwarding
 }
 
+mark_failed() {
+    if [ "$status" = 0 ]; then status=1; fi
+}
+cleanup_failure() {
+    cleanup_failed=1
+    keep=1
+    mark_failed
+    if [ -n "$work" ]; then
+        printf 'KeenProxy: cleanup failed: %s; recovery directory: %s\n' "$1" "$work" >&2
+    else
+        printf 'KeenProxy: cleanup failed: %s\n' "$1" >&2
+    fi
+}
 finish() {
     status=$?
     trap - EXIT
     keep=0
+    cleanup_failed=0
     if [ "$complete" = 0 ]; then
         if { [ "$updating" = 0 ] && ! rollback; } ||
             { [ "$updating" = 1 ] && [ "$install_attempted" = 1 ] && ! upgrade_unchanged; }; then
             printf 'KeenProxy: rollback incomplete; do not overwrite package files; recovery directory: %s\n' "$work" >&2
             keep=1
-            status=1
+            mark_failed
         fi
-        if [ "$feed_added" = 1 ]; then rm -f "$feed_dest" || status=1; fi
-        if [ "$key_added" = 1 ]; then rm -f "$key_dest" || status=1; fi
+        if [ "$feed_added" = 1 ]; then
+            if ! rm -f "$feed_dest"; then
+                cleanup_failure "could not remove feed file $feed_dest"
+            fi
+        fi
+        if [ "$key_added" = 1 ]; then
+            if ! rm -f "$key_dest"; then
+                cleanup_failure "could not remove key file $key_dest"
+            fi
+        fi
     fi
-    if [ "$held4$held6" != 00 ]; then
-        # A guard can remain even after activation has committed.
-        keep=1
-        status=1
-        printf 'KeenProxy: forwarding guard remains active; recover the service from the LAN; recovery directory: %s\n' "$work" >&2
+    if [ "$held4$held6" != 00 ] || [ "$guard_setup_unresolved" = 1 ]; then
+        guard_probe_state=0
+        forwarding_guard_present || guard_probe_state=$?
+        case "$guard_probe_state" in
+            0)
+                keep=1
+                mark_failed
+                printf 'KeenProxy: forwarding guard remains active; recover the service from the LAN; recovery directory: %s\n' "$work" >&2 ;;
+            1)
+                held4=0
+                held6=0
+                guard_setup_unresolved=0 ;;
+            *)
+                keep=1
+                mark_failed
+                printf 'KeenProxy: cannot verify that forwarding guards are absent; recover the service from the LAN; recovery directory: %s\n' "$work" >&2 ;;
+        esac
     fi
     if [ -n "$transaction_barrier" ] && [ "$keep" = 0 ]; then
-        rm -f "$transaction_barrier" || { keep=1; status=1; }
+        if ! rm -f "$transaction_barrier"; then
+            cleanup_failure "could not remove package transaction marker $transaction_barrier"
+        fi
     fi
     if [ "$action_owned" = 1 ]; then
-        rm -f "$action_lock/owner" && rmdir "$action_lock" || status=1
+        if ! { rm -f "$action_lock/owner" && rmdir "$action_lock"; }; then
+            cleanup_failure "could not release service action lock $action_lock"
+        fi
     fi
-    if [ -n "$publish_tmp" ]; then rm -rf "$publish_tmp" || status=1; fi
-    if [ "$keep" = 0 ] && [ -n "$work" ]; then rm -rf "$work" || status=1; fi
-    if [ "$installer_owned" = 1 ]; then rmdir "$installer_lock" || status=1; fi
+    if [ -n "$publish_tmp" ]; then
+        if ! rm -rf "$publish_tmp"; then
+            cleanup_failure "could not remove publish temporary directory $publish_tmp"
+        fi
+    fi
+    if [ "$installer_owned" = 1 ]; then
+        if ! rmdir "$installer_lock"; then
+            cleanup_failure "could not release installer lock $installer_lock"
+        fi
+    fi
+    if [ "$keep" = 0 ] && [ -n "$work" ]; then
+        if ! rm -rf "$work"; then
+            cleanup_failed=1
+            mark_failed
+            printf 'KeenProxy: cleanup failed: could not remove recovery directory: %s\n' "$work" >&2
+        fi
+    fi
+    if [ "$complete" = 1 ] && [ "$status" = 0 ] && [ "$keep" = 0 ] && [ "$cleanup_failed" = 0 ]; then
+        printf 'KeenProxy %s (%s) installed via %s.\n' "$tag" "$package" "$kind"
+    fi
     exit "$status"
 }
 
@@ -611,14 +1001,19 @@ installer_owned=0
 action_owned=0
 transaction_barrier=
 publish_tmp=
+cleanup_failed=0
 install_attempted=0
 updating=0
 complete=0
 held4=0
 held6=0
+guard_setup_unresolved=0
 restart_old=0
 new_started=0
 config_saved=0
+token_saved=0
+prefs_saved=0
+raw_only_saved=0
 autostart_saved=0
 was_enabled=0
 key_added=0
@@ -639,8 +1034,8 @@ if exists "$migration" || exists "$fresh_barrier"; then
     fail 'package transaction is interrupted; inspect its recovery directory'
 fi
 
-full_version=$(db_version keenproxy) || fail 'cannot query the package database'
-lite_version=$(db_version keenproxy-lite) || fail 'cannot query the package database'
+full_version=$(db_version keenproxy) || fail 'dependency error: cannot query the package database; retry when the package manager is available'
+lite_version=$(db_version keenproxy-lite) || fail 'dependency error: cannot query the package database; retry when the package manager is available'
 if exists "$owner"; then
     regular "$owner" || fail 'invalid package ownership marker'
     case "$(cat "$owner")" in
@@ -650,24 +1045,50 @@ if exists "$owner"; then
             active_version=$lite_version; [ -z "$full_version" ] || fail 'conflicting packages registered' ;;
         *) fail 'invalid package ownership marker' ;;
     esac
-    [ "$migrate" = 0 ] && [ "$platform" = entware ] ||
-        fail 'already package-managed; use the package manager for native OpenWrt'
-    [ -n "$active_version" ] && regular "$record" && regular "$binary" && [ -x "$binary" ] &&
+    if [ "$migrate" = 1 ]; then
+        fail 'already package-managed; migration left it unchanged'
+    elif [ "$platform" = entware ] || [ "$upgrade" = 1 ]; then
+        updating=1
+    else
+        fail 'already package-managed; use --upgrade or the package manager for native OpenWrt updates'
+    fi
+    installed_tag=$(release_field current "$record")
+    installed_variant=$(release_field variant "$record")
+    case "$kind" in
+        apk) installed_db_version="${installed_tag#v}-r1" ;;
+        *) installed_db_version="${installed_tag#v}-1" ;;
+    esac
+    [ -n "$active_version" ] && valid_tag "$installed_tag" &&
+        [ "$active_version" = "$installed_db_version" ] &&
+        regular "$record" && regular "$binary" && [ -x "$binary" ] &&
         regular "$service" && [ -x "$service" ] && grep -Fxq "$marker" "$service" &&
-        [ "$(release_field current "$record")" = "v${active_version%-1}" ] &&
-        [ "$(release_field variant "$record")" = "$variant" ] ||
+        [ "$installed_variant" = "$variant" ] ||
         fail 'package database and live installation differ; repair the package before updating'
-    updating=1
+    if [ "$upgrade" = 1 ]; then
+        [ "$installed_tag" = "$expected_tag" ] ||
+            fail "installed release changed; upgrade left it unchanged (expected $expected_tag, installed $installed_tag)"
+        [ "$variant" = "$expected_variant" ] ||
+            fail "installed variant changed; upgrade left it unchanged (expected $expected_variant, installed $variant)"
+    fi
+    current_tag=$installed_tag
 else
     [ -z "$full_version$lite_version" ] || fail 'package registered but not active; inspect its package-manager status'
+    if [ "$upgrade" = 1 ]; then
+        fail 'upgrade requires a package-managed installation; migration left it unchanged'
+    fi
     if [ "$migrate" = 1 ]; then
         regular "$service" && [ -x "$service" ] && grep -Fxq "$marker" "$service" &&
             grep -Fq KEENPROXY_SERVICE_LOCK_TOKEN "$service" &&
             regular "$binary" && [ -x "$binary" ] && regular "$record" && regular "$config" ||
             fail 'migration requires a complete managed bootstrap installation'
-        [ "$(release_field current "$record")" = "$expected_tag" ] &&
-            [ "$(release_field variant "$record")" = "$expected_variant" ] ||
+        installed_tag=$(release_field current "$record")
+        installed_variant=$(release_field variant "$record")
+        [ "$installed_tag" = "$expected_tag" ] && [ "$installed_variant" = "$expected_variant" ] ||
             fail 'installed release or variant changed; migration left it unchanged'
+        if [ "$tag" != "$installed_tag" ] && ! tag_newer "$tag" "$installed_tag"; then
+            fail 'package downgrade is not supported by this installer'
+        fi
+        current_tag=$installed_tag
     else
         for path in $paths; do
             if exists "$root/$path"; then fail 'existing installation; only an explicit managed migration is supported'; fi
@@ -678,9 +1099,11 @@ required pidof
 if [ "$migrate$updating" = 00 ] && pidof keenproxy >/dev/null 2>&1; then
     fail 'stop the existing unmanaged KeenProxy process before installing'
 fi
-if [ "$platform" = entware ] && [ "$migrate$updating" = 00 ]; then
+# Entware firewall tools are shared prerequisites for fresh, migration and update.
+if [ "$platform" = entware ]; then
     for tool in iptables iptables-restore; do
-        [ -x "$root/$firewall_path/$tool" ] || fail "install the platform's $tool before running the package installer"
+        [ -x "$root/$firewall_path/$tool" ] ||
+            fail "dependency error: missing Entware prerequisite $root/$firewall_path/$tool; install compatible iptables and iptables-restore before retrying"
     done
 fi
 for tool in curl sha256sum; do required "$tool"; done
@@ -689,9 +1112,15 @@ if regular "$root/etc/ssl/certs/ca-certificates.crt"; then
 fi
 
 if [ -z "$tag" ]; then
+    latest_status=0
     latest=$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 \
-        --max-time 30 --retry 2 "$release_page/latest" -o /dev/null -w '%{url_effective}') ||
-        fail 'cannot find the latest stable release'
+        --max-time 30 --retry 2 "$release_page/latest" -o /dev/null -w '%{url_effective}') || latest_status=$?
+    if [ "$latest_status" != 0 ]; then
+        case "$latest_status" in
+            22) fail 'missing release: cannot find the latest stable release; select --version explicitly and retry' ;;
+            *) fail 'network error: cannot find the latest stable release; check connectivity and retry' ;;
+        esac
+    fi
     case "$latest" in "$release_page/tag/"*) tag=${latest#"$release_page/tag/"} ;; esac
     valid_tag "$tag" || fail 'latest release is not a stable version'
 fi
@@ -705,40 +1134,63 @@ if [ "$kind" = apk ]; then
     # --print-arch can report the compiled-in machine architecture, not
     # OpenWrt's configured package ABI (e.g. aarch64 vs aarch64_generic).
     if exists "$root/etc/apk/arch"; then
-        safe_path etc/apk/arch && regular "$root/etc/apk/arch" || fail 'invalid APK architecture file'
+        safe_path etc/apk/arch && regular "$root/etc/apk/arch" || fail 'dependency error: invalid APK architecture file'
         arch=$(cat "$root/etc/apk/arch")
     else
         arch=$(awk -F"['\"]" '$1 == "DISTRIB_ARCH=" {print $2}' "$root/etc/openwrt_release")
     fi
     pkg_version="${tag#v}-r1"
 else
-    arch_list=$(package_command print-architecture) || fail 'cannot determine opkg architecture'
+    arch_list=$(package_command print-architecture) || fail 'dependency error: cannot determine opkg architecture; check opkg print-architecture and retry'
     if [ "$platform" = openwrt ]; then
         arch=$(printf '%s\n' "$arch_list" | awk '
             $1 == "arch" && NF == 3 && $2 != "all" && $2 != "noarch" && $3 ~ /^[0-9]+$/ {
                 if (!count || $3+0 > best) { best=$3+0; selected=$2; count=1 }
                 else if ($3+0 == best) count++
-            } END { if (count == 1) print selected; else exit 1 }') || fail 'ambiguous opkg architecture'
+            } END { if (count == 1) print selected; else exit 1 }') || fail 'dependency error: ambiguous opkg architecture; select one architecture and retry'
     fi
 fi
 if [ "$platform" = openwrt ]; then
-    case "$arch" in ''|*[!a-zA-Z0-9_.-]*) fail 'invalid package architecture' ;; esac
+    case "$arch" in ''|*[!a-zA-Z0-9_.-]*) fail 'dependency error: invalid package architecture' ;; esac
 fi
 if [ "$updating" = 1 ]; then
     if [ "$active_version" = "$pkg_version" ]; then printf 'KeenProxy %s already installed.\n' "$tag"; exit 0; fi
-    package_command compare-versions "$pkg_version" '>>' "$active_version" ||
-        fail 'package downgrade is not supported by this installer'
+    tag_newer "$tag" "$current_tag" || fail 'package downgrade is not supported by this installer'
 fi
 
 # Stage on persistent storage, not router RAM. Extraction also checks that
 # space exists for the candidate while the old installation is still intact.
 mkdir -p "$root/$share_path"
 work=$(mktemp -d "$root/$share_path/keenproxy-package.XXXXXX")
+# Every package transaction records the live installer before its marker.
+(umask 077; printf '%s\n' "$$" > "$work/installer.pid") ||
+    fail 'cannot record installer PID in the recovery directory'
 fetch "$base/SHA256SUMS" "$work/SHA256SUMS"
 fetch "$base/$keyname" "$work/$keyname"
 verify_digest "$work/$keyname" "$(awk -v name="$keyname" '$2 == name {print $1}' "$work/SHA256SUMS")"
+if [ "$keyname" = keenproxy.pub ]; then
+    key_pin=$trusted_pub_sha256
+    key_label='usign public key'
+else
+    key_pin=$trusted_pem_sha256
+    key_label='RSA public key'
+fi
+verify_trusted_key "$work/$keyname" "$key_pin" "$key_label"
 key_dest=
 feed_dest=
+if [ "$platform" = entware ]; then
+    key_dest="$root/$share_path/keenproxy.pem"
+    feed_dest="$root/etc/opkg/keenproxy.conf"
+    verify_key_continuity "$key_dest" "$work/$keyname" 'Entware release key'
+    printf 'src/gz keenproxy %s/latest/download\n' "$release_page" > "$work/feed"
+elif [ "$kind" = apk ]; then
+    key_dest="$root/etc/apk/keys/$keyname"
+    feed_dest="$root/etc/apk/repositories.d/keenproxy.list"
+    if exists "$feed_dest" && ! exists "$key_dest"; then
+        fail "integrity error: existing OpenWrt APK feed has a missing or different trusted key: $feed_dest; refusing key substitution"
+    fi
+    verify_key_continuity "$key_dest" "$work/$keyname" 'OpenWrt APK release key'
+fi
 mkdir "$work/extracted"
 if [ "$kind" = apk ]; then
     archive="$work/$package-$pkg_version-$arch.apk"
@@ -750,31 +1202,33 @@ if [ "$kind" = apk ]; then
         --repository "$base/packages-$arch.adb" fetch --output "$work" \
         --pkgname-spec '${name}-${version}-${arch}.apk' "$package" &&
         regular "$archive" ||
-        fail "cannot fetch requested signed APK $package $pkg_version for $arch"
-    package_command --keys-dir "$work/keys" verify "$archive" || fail 'APK signature verification failed'
+        fail "dependency error: cannot fetch requested signed APK $package $pkg_version for $arch; verify the architecture and signed feed, then retry"
+    package_command --keys-dir "$work/keys" verify "$archive" || fail 'integrity error: APK signature verification failed'
     package_command --keys-dir "$work/keys" extract --destination "$work/extracted" "$archive" ||
-        fail 'cannot extract verified APK; check free storage'
+        fail 'integrity error: cannot extract verified APK; check free storage'
     candidate_root="$work/extracted/usr/share/keenproxy-package/$package"
-    key_dest="$root/etc/apk/keys/$keyname"
-    feed_dest="$root/etc/apk/repositories.d/keenproxy.list"
     printf '%s/latest/download/packages-%s.adb\n' "$release_page" "$arch" > "$work/feed"
 else
     required gzip
     required tar
     fetch "$base/Packages.gz" "$work/Packages.gz"
-    gzip -dc "$work/Packages.gz" > "$work/Packages" || fail 'invalid opkg index'
+    gzip -dc "$work/Packages.gz" > "$work/Packages" || fail 'integrity error: invalid opkg index'
     if [ "$platform" = entware ]; then
         fetch "$base/Packages.rsa" "$work/Packages.rsa"
         openssl dgst -sha256 -verify "$work/$keyname" -signature "$work/Packages.rsa" "$work/Packages" ||
-            fail 'Entware index signature verification failed'
+            fail 'integrity error: Entware index signature verification failed'
     else
         fetch "$base/Packages.sig" "$work/Packages.sig"
         usign -V -p "$work/$keyname" -x "$work/Packages.sig" -m "$work/Packages" ||
-            fail 'OpenWrt index signature verification failed'
-        fingerprint=$(usign -F -p "$work/$keyname") || fail 'cannot identify the OpenWrt feed key'
-        case "$fingerprint" in ''|*[!0-9a-f]*) fail 'invalid OpenWrt feed key fingerprint' ;; esac
+            fail 'integrity error: OpenWrt index signature verification failed'
+        fingerprint=$(usign -F -p "$work/$keyname") || fail 'integrity error: cannot identify the OpenWrt feed key'
+        case "$fingerprint" in ''|*[!0-9a-f]*) fail 'integrity error: invalid OpenWrt feed key fingerprint' ;; esac
         key_dest="$root/etc/opkg/keys/$fingerprint"
         feed_dest="$root/etc/opkg/keenproxy.conf"
+        if exists "$feed_dest" && ! exists "$key_dest"; then
+            fail "integrity error: existing OpenWrt opkg feed has a missing or different trusted key: $feed_dest; refusing key substitution"
+        fi
+        verify_key_continuity "$key_dest" "$work/$keyname" 'OpenWrt opkg release key'
         printf 'src/gz keenproxy %s/latest/download\n' "$release_page" > "$work/feed"
     fi
     # The feed mixes Entware and OpenWrt records. Entware may register an ABI
@@ -831,11 +1285,18 @@ else
                 } else if (priority[cpu] == priority[selected]) tied=1
             }
             if (selected == "" || tied || count[selected] != 1 || digest[selected] == "") exit 1
-            print selected, digest[selected]
+            if (arch == "") print selected, digest[selected], priority[selected]
+            else print selected, digest[selected]
         }' "$work/Packages") ||
         fail "requested $package $pkg_version${arch:+ for $arch} is not unique in the signed index"
-    arch=${selection%% *}
-    digest=${selection#* }
+    if [ "$platform" = entware ]; then
+        arch=$(printf '%s\n' "$selection" | awk '{print $1}')
+        digest=$(printf '%s\n' "$selection" | awk '{print $2}')
+        arch_priority=$(printf '%s\n' "$selection" | awk '{print $3}')
+    else
+        arch=${selection%% *}
+        digest=${selection#* }
+    fi
     filename="${package}_${pkg_version}_${arch}.ipk"
     archive="$work/$filename"
     fetch "$base/$filename" "$archive"
@@ -857,22 +1318,45 @@ regular "$candidate" && [ -x "$candidate" ] &&
     regular "$candidate_record" && [ "$(release_field current "$candidate_record")" = "$tag" ] &&
     [ "$(release_field variant "$candidate_record")" = "$variant" ] &&
     regular "$candidate_owner" && [ "$(cat "$candidate_owner")" = "$package" ] ||
-    fail 'verified archive does not contain the requested release payload'
-if [ -n "$feed_dest" ]; then
+    fail 'integrity error: verified archive does not contain the requested release payload'
+if [ -n "$key_dest" ] || [ -n "$feed_dest" ]; then
     for path in "$key_dest" "$feed_dest"; do
+        [ -n "$path" ] || continue
         safe_path "${path#"$root"/}" || fail "unsafe feed destination: $path"
     done
 fi
 if [ "$kind" = opkg ]; then reject_opkg_variant_conflict; fi
-if [ "$platform" = openwrt ]; then ensure_openwrt_prerequisites; fi
-if [ -n "$feed_dest" ]; then
+if [ "$platform" = openwrt ]; then
+    if [ "$updating" = 1 ]; then
+        ensure_openwrt_prerequisites verify
+    else
+        ensure_openwrt_prerequisites provision
+    fi
+fi
+private_conf=
+if [ "$platform" = entware ]; then
+    prepare_entware_opkg
+fi
+if [ -n "$key_dest" ]; then
     publish_file "$work/$keyname" "$key_dest"
+fi
+if [ -n "$feed_dest" ]; then
     publish_file "$work/feed" "$feed_dest"
 fi
 if [ "$kind" = apk ]; then
-    package_command add --simulate "$archive" || fail 'APK preflight could not resolve the package'
+    if [ "$updating" = 1 ]; then
+        package_command add --upgrade --simulate "$archive" ||
+            fail 'APK preflight could not resolve the package; check missing dependencies or conflicts and retry'
+    else
+        package_command add --simulate "$archive" ||
+            fail 'APK preflight could not resolve the package; check missing dependencies or conflicts and retry'
+    fi
+elif [ "$platform" = entware ]; then
+    entware_package_command --noaction -f "$private_conf" install "$archive" ||
+        fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies or repository state, then retry'
 else
-    package_command --noaction install "$archive" || fail 'opkg preflight could not resolve the package'
+    package_command --noaction install "$archive" ||
+        fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies and repository state, then retry'
 fi
 
 validate_config() {
@@ -894,7 +1378,6 @@ if [ "$migrate" = 1 ]; then
     mkdir "$action_lock" 2>/dev/null || fail 'service action is already in progress or interrupted'
     action_owned=1
     printf '%s\n' "$work" > "$action_lock/owner"
-    printf '%s\n' "$$" > "$work/installer.pid"
     validate_config
     reserve_barrier "$migration"
     export KEENPROXY_PACKAGE_MIGRATION=1
@@ -916,6 +1399,22 @@ if [ "$migrate" = 1 ]; then
     validate_config
     cp -p "$config" "$work/config.backup"
     config_saved=1
+    for retained in token prefs raw_only; do
+        case "$retained" in
+            token) retained_path=$token_file; retained_rel=etc/keenproxy/token; backup_name=token ;;
+            prefs) retained_path=$prefs_file; retained_rel=$prefs_rel; backup_name=prefs ;;
+            raw_only) retained_path=$raw_only; retained_rel="$share_path/raw-only"; backup_name=raw-only ;;
+        esac
+        if exists "$retained_path"; then
+            regular "$retained_path" && safe_path "$retained_rel" ||
+                fail "unsafe retained $retained path: $retained_path"
+            cp -p "$retained_path" "$work/$backup_name.backup" ||
+                fail "cannot back up retained $retained: $retained_path"
+            eval "${retained}_saved=1"
+        else
+            eval "${retained}_saved=absent"
+        fi
+    done
     for path in $paths; do
         mkdir -p "$work/previous/${path%/*}"
         mv "$root/$path" "$work/previous/$path" || fail "cannot move previous $path"
@@ -938,10 +1437,22 @@ if [ "$updating" = 1 ]; then
 fi
 
 install_attempted=1
-if [ "$kind" = apk ]; then package_command add "$archive" || fail 'APK installation failed'
-else package_command install "$archive" || fail 'opkg installation failed'
+if [ "$kind" = apk ]; then
+    if [ "$updating" = 1 ]; then
+        package_command add --upgrade "$archive" ||
+            fail 'APK installation failed; check the package-manager output and prerequisites before retrying'
+    else
+        package_command add "$archive" ||
+            fail 'APK installation failed; check the package-manager output and prerequisites before retrying'
+    fi
+elif [ "$platform" = entware ]; then
+    entware_package_command -f "$private_conf" install "$archive" ||
+        fail 'opkg installation failed; check the package-manager output and prerequisites before retrying'
+else
+    package_command install "$archive" ||
+        fail 'opkg installation failed; check the package-manager output and prerequisites before retrying'
 fi
-installed_version=$(db_version "$package") || fail 'cannot verify installed package'
+installed_version=$(db_version "$package") || fail 'dependency error: cannot verify installed package; retry when the package manager is available'
 [ "$installed_version" = "$pkg_version" ] &&
     regular "$owner" && [ "$(cat "$owner")" = "$package" ] &&
     regular "$record" && [ "$(release_field current "$record")" = "$tag" ] &&
@@ -951,16 +1462,21 @@ installed_version=$(db_version "$package") || fail 'cannot verify installed pack
     fail 'requested package was not activated; inspect the package-manager output'
 if [ "$migrate" = 1 ]; then
     regular "$config" && cmp -s "$work/config.backup" "$config" || fail 'package changed the retained configuration'
+    verify_retained || fail 'package changed retained settings, preferences, or the raw-only marker'
     restore_autostart || fail 'could not preserve service autostart'
     if [ "$restart_old" = 1 ]; then
         new_started=1
         service_action start && routing_ready "$planned_firewall" || fail 'package service did not restore routing'
+    else
+        if service_action check; then fail 'migration started a stopped service'; fi
     fi
 fi
 if [ "$updating" = 1 ]; then
     if [ "$was_running" = 1 ]; then
         validate_config
         service_action check && routing_ready "$planned_firewall" || fail 'package update did not restore routing'
+    else
+        if service_action check; then fail 'package update started a stopped service'; fi
     fi
     check_lifecycle_guard
 elif [ "$migrate" = 0 ]; then
@@ -969,5 +1485,4 @@ fi
 # Activation is committed even if the remaining forwarding guard cannot be removed.
 complete=1
 release_forwarding || fail 'package installed, but could not release the forwarding guard'
-printf 'KeenProxy %s (%s) installed via %s.\n' "$tag" "$package" "$kind"
 )

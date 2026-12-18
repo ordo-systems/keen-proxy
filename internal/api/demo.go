@@ -31,6 +31,8 @@ type Demo struct {
 	started     time.Time
 	journals    journal.Set
 	geoFetched  map[string]bool // synthetic remote databases available in this session
+	updatesOnce sync.Once
+	updates     *demoUpdates
 }
 
 // NewDemo seeds in-memory configuration, DNS observations, and synthetic journal activity.

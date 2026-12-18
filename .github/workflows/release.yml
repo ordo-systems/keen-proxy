@@ -434,6 +434,8 @@ jobs:
     environment: release-packages
     permissions:
       contents: read
+    outputs:
+      digest: ${{ steps.verify.outputs.digest }}
     env:
       RELEASE_TAG: ${{ needs.version.outputs.tag }}
       RELEASE_REVISION: ${{ needs.version.outputs.revision }}
@@ -493,8 +495,29 @@ jobs:
           trap 'rm -rf "$keys"' EXIT
           : "${USIGN_SECRET:?Missing usign secret key}" "${USIGN_PUBLIC:?Missing usign public key}" \
             "${APK_PRIVATE:?Missing APK private key}"
+          tagged_package_install="$GITHUB_WORKSPACE/release-source/tools/package-install.sh"
+          [[ -f "$tagged_package_install" && ! -L "$tagged_package_install" ]] || {
+            echo 'Missing tagged tools/package-install.sh for trusted package key pins.' >&2
+            exit 1
+          }
+          # Reject UNCONFIRMED or malformed pins, including the PEM pin, before writing keys.
+          python3 -I "$GITHUB_WORKSPACE/packaging-ci/package-keys.py" \
+            confirm-pins "$tagged_package_install"
+          case "$USIGN_PUBLIC" in
+            *$'\n\n')
+              echo 'The usign public key input must end with at most one LF.' >&2
+              exit 1
+              ;;
+          esac
           printf '%s\n' "$USIGN_SECRET" > "$keys/usign.sec"
-          printf '%s\n' "$USIGN_PUBLIC" > "$keys/usign.pub"
+          # Preserve the input bytes and end the published key with exactly one LF.
+          if [[ "$USIGN_PUBLIC" == *$'\n' ]]; then
+            printf '%s' "$USIGN_PUBLIC" > "$keys/usign.pub"
+          else
+            printf '%s\n' "$USIGN_PUBLIC" > "$keys/usign.pub"
+          fi
+          python3 -I "$GITHUB_WORKSPACE/packaging-ci/package-keys.py" \
+            verify-pub "$tagged_package_install" "$keys/usign.pub"
           printf '%s\n' "$APK_PRIVATE" > "$keys/apk.pem"
           unset USIGN_SECRET USIGN_PUBLIC APK_PRIVATE
           KEENPROXY_USIGN_SECRET_KEY="$keys/usign.sec" \
@@ -502,6 +525,16 @@ jobs:
             KEENPROXY_APK_PRIVATE_KEY="$keys/apk.pem" \
             bash "$GITHUB_WORKSPACE/packaging/build.sh" \
               "$RELEASE_TAG" "$GITHUB_WORKSPACE/dist" "$RUNNER_TEMP/keenproxy-packages"
+          python3 -I "$GITHUB_WORKSPACE/packaging-ci/package-keys.py" \
+            verify-keys "$tagged_package_install" \
+              "$RUNNER_TEMP/keenproxy-packages/keys/keenproxy.pub" \
+              "$RUNNER_TEMP/keenproxy-packages/keys/keenproxy.pem"
+      - name: Verify signed package integrity
+        id: verify
+        run: |
+          digest=$(python3 -I packaging-ci/package-integrity.py verify \
+            "$RELEASE_TAG" packaging/architectures.txt "$RUNNER_TEMP/keenproxy-packages")
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
       - name: Validate package release files
         run: |
           python3 -I packaging-ci/package-assets.py "$RELEASE_TAG" \
@@ -518,7 +551,9 @@ jobs:
 
   publish:
     needs: [version, checks, assets, packages]
-    # A disabled/unsupported package job is optional, a failed signing job is not.
+    # A skipped package job may reach preflight only for historical/non-package
+    # drafts and published-tag repairs; new package-supporting drafts fail closed
+    # in preflight, and a failed signing job never reaches publish.
     if: >-
       !cancelled() && needs.version.result == 'success' && needs.checks.result == 'success' &&
       needs.assets.result == 'success' &&
@@ -540,6 +575,8 @@ jobs:
       RELEASE_SBOM: ${{ needs.assets.outputs.sbom }}
       RELEASE_ARCHITECTURES: ${{ needs.assets.outputs.architectures }}
       RELEASE_RECOVERY: ${{ needs.version.outputs.recovery }}
+      RELEASE_PACKAGE_SOURCE: ${{ needs.assets.outputs.packages }}
+      RELEASE_PACKAGE_DIGEST: ${{ needs.packages.outputs.digest }}
       GH_REPO: ${{ github.repository }}
     steps:
       - name: Check out trusted publishing tools

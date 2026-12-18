@@ -33,7 +33,7 @@ func TestStatusPackageTransactionPending(t *testing.T) {
 		{name: "running install with owner", marker: "package-install-in-progress", owner: "keenproxy", job: "running", wantJob: "running", locked: true, pending: true, managed: true, blocked: ErrBusy},
 		{name: "unrelated installer lock", job: "running", wantJob: "running", locked: true},
 		{name: "invalid owner without a transaction", owner: privateDetail, blocked: ErrUnavailable},
-		{name: "valid owner without a transaction", owner: "keenproxy", managed: true, blocked: ErrPackageManaged},
+		{name: "valid owner without a transaction", owner: "keenproxy", managed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := fixtureManager(t)
@@ -572,6 +572,11 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrTarget) {
 				t.Fatalf("migration accepted an unchecked target: %v", err)
 			}
+			bootstrapStarts := 0
+			m.start = func(installState, releaseIdentity) error {
+				bootstrapStarts++
+				return nil
+			}
 			checkRelease := func(packageAssets ...string) {
 				t.Helper()
 				body := releaseAssetBody("v0.5.0", append(assets, packageAssets...)...)
@@ -588,6 +593,13 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 				}
 				if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrMigrationUnavailable) {
 					t.Fatalf("migration accepted without eligible assets or local prerequisites: %v", err)
+				}
+				before := bootstrapStarts
+				if err := m.Start("v0.5.0", false); !errors.Is(err, ErrMigrationUnavailable) {
+					t.Fatalf("default update fell back to raw without eligible migration: %v", err)
+				}
+				if bootstrapStarts != before {
+					t.Fatal("default update launched raw bootstrap without eligible migration")
 				}
 			}
 			const cfg = "mode: redirect\n"
@@ -652,21 +664,38 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 			if got := m.Status(); !got.PackageMigrationAvailable {
 				t.Fatalf("not offering checked, eligible package migration: %+v", got)
 			}
-			bootstrapStarts := 0
-			m.start = func(installState, releaseIdentity) error {
-				bootstrapStarts++
-				return nil
+			if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30", MigrateToPackage: preferenceBool(false)}); err != nil {
+				t.Fatal(err)
+			}
+			if got := m.Status(); !got.PackageMigrationAvailable || got.Preferences.MigrateToPackage == nil ||
+				*got.Preferences.MigrateToPackage {
+				t.Fatalf("saved opt-out changed eligibility or preference: %+v", got)
 			}
 			if err := m.Start("v0.5.0", false); err != nil {
 				t.Fatal(err)
 			}
 			now := time.Date(2026, 12, 14, 4, 30, 0, 0, time.Local)
-			if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
-				t.Fatal(err)
-			}
 			m.scheduled(context.Background(), func() time.Time { return now })
 			if bootstrapStarts != 2 {
-				t.Fatalf("package assets changed the regular or scheduled updater, got %d bootstrap launches", bootstrapStarts)
+				t.Fatalf("raw opt-out did not keep regular and scheduled updates raw: %d", bootstrapStarts)
+			}
+			if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:31", MigrateToPackage: preferenceBool(true)}); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Start("v0.5.0", false); err != nil {
+				t.Fatal(err)
+			}
+			awaitWorkerResult(t, m, "success", "v0.5.0")
+			args, err := os.ReadFile(filepath.Join(root, "migration-arguments"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := tc.platform + "\n--migrate\n--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\n" + tc.variant + "\n"
+			if tc.variant == "lite" {
+				want += "--lite\n"
+			}
+			if string(args) != want {
+				t.Fatalf("default saved migration arguments = %q, want %q", args, want)
 			}
 			writeTreeFile(t, m.metadata, "current v0.4.0\nvariant other\n", 0644)
 			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrUnavailable) {
@@ -709,13 +738,9 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 				t.Fatal(err)
 			}
 			awaitWorkerResult(t, m, "success", "v0.5.0")
-			args, err := os.ReadFile(filepath.Join(root, "migration-arguments"))
+			args, err = os.ReadFile(filepath.Join(root, "migration-arguments"))
 			if err != nil {
 				t.Fatal(err)
-			}
-			want := tc.platform + "\n--migrate\n--version\nv0.5.0\n--expect-current\nv0.4.0\n--expect-variant\n" + tc.variant + "\n"
-			if tc.variant == "lite" {
-				want += "--lite\n"
 			}
 			if string(args) != want {
 				t.Fatalf("package installer arguments = %q, want %q", args, want)

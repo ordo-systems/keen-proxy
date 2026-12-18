@@ -6,12 +6,10 @@ import (
 	"bufio"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 )
 
 // NewManaged enables updates only for a root-owned managed installation.
@@ -60,22 +58,6 @@ func releaseArch(goarch string) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-func newManager(metadata, dir, prefix, shell, arch, platform string, log *slog.Logger) *Manager {
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		log.Warn("could not prepare update state", "err", err)
-		return nil
-	}
-	m := &Manager{
-		metadata: metadata, dir: dir, arch: arch, platform: platform, log: log,
-		prefix: prefix, shell: shell,
-		client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}},
-	}
-	m.start = m.launch
-	return m
 }
 
 func managedPaths(prefix, exe, config string) bool {

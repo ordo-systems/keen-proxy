@@ -110,6 +110,13 @@ KEENPROXY_USIGN_SECRET_KEY="$work/usign.key" KEENPROXY_USIGN_PUBLIC_KEY="$work/u
 cp packages/keys/* release/
 cp packages/feed/* release/
 (cd release; sha256sum keenproxy.pem keenproxy.pub *.apk *.adb *.ipk Packages.* >> SHA256SUMS)
+# Pin the private installer copy to the exact disposable public key bytes.
+pub_sha256=$(sha256sum release/keenproxy.pub | awk '{print $1}')
+pem_sha256=$(sha256sum release/keenproxy.pem | awk '{print $1}')
+sed -E \
+    -e "s/^trusted_pub_sha256=.*/trusted_pub_sha256=$pub_sha256/" \
+    -e "s/^trusted_pem_sha256=.*/trusted_pem_sha256=$pem_sha256/" \
+    /src/tools/package-install.sh > "$work/package-install.sh"
 
 # OpenWrt's apk build uses wget for repository downloads. Do not stub apk:
 # both transports hand the original bytes to the real resolver/verifier.
@@ -162,10 +169,14 @@ barrier=barrier-$family
 case "$*" in
     '--version') printf '%s v1.8.9 (nf_tables)\n' "$family" ;;
     '-t nat -S'|'-w -t nat -S') echo '-P PREROUTING ACCEPT' ;;
-    '-w -t filter -C FORWARD '*) test -f "$barrier" ;;
+    '-w -t filter -C FORWARD '*)
+        if [ -f "$barrier" ]; then exit 0; fi
+        printf '%s: Bad rule (does a matching rule exist in that chain?).\n' "$family" >&2
+        exit 1 ;;
     '-w -t filter -I FORWARD '*) test -f running; touch "$barrier"; echo "barrier-up:$family" >> actions ;;
     '-w -t filter -D FORWARD '*) test -f running; rm "$barrier"; echo "barrier-down:$family" >> actions ;;
     '-w -t filter -S FORWARD')
+        echo '-P FORWARD ACCEPT'
         if [ -f "$barrier" ]; then
             echo '-A FORWARD -m comment --comment keenproxy-release-guard -j DROP'
         fi ;;
@@ -200,7 +211,7 @@ printf "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.0'\n" > /etc/openwrt_releas
 apk --repositories-file /dev/null add --initdb
 apk add "${prereqs[@]}"
 
-installer() { sh -s -- --version "$tag" "$@" < /src/tools/package-install.sh; }
+installer() { sh -s -- --version "$tag" "$@" < "$work/package-install.sh"; }
 migrate() { installer --migrate --expect-current v1.2.3 --expect-variant full; }
 old_release() {
     mkdir -p "$share" /etc/keenproxy

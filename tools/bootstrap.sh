@@ -4,14 +4,23 @@
 set -eu
 umask 077
 
-# Consume this marker before a restarted service can inherit it.
+# Rollout switch and pinned installer digest. Ready to change only through a reviewed release step.
+package_default=0
+package_installer_sha256=3c945b7a255058f295762e7639f5873d31b83847561a3dc4fac2843fed744332
+
+# Consume these markers before a restarted service can inherit them.
 bootstrap_retry=${KEENPROXY_BOOTSTRAP_RETRY:-0}
 unset KEENPROXY_BOOTSTRAP_RETRY
+bootstrap_raw_fallback=${KEENPROXY_BOOTSTRAP_RAW_FALLBACK:-0}
+unset KEENPROXY_BOOTSTRAP_RAW_FALLBACK
 
 fail() { printf 'KeenProxy: %s\n' "$*" >&2; exit 1; }
 usage() {
-    printf '%s\n' 'Usage: sh -s -- [--version vX.Y.Z] [--lite] [--require-guard] [--no-pkg-install]' \
-        '       sh -s -- --version vX.Y.Z --expect-current vX.Y.Z [--expect-variant full|lite] [--lite] [--require-guard] [--no-pkg-install]' \
+    if [ "$package_default" = 1 ]; then
+        printf '%s\n' 'Fresh installs use signed packages by default; use --raw for the binary release.'
+    fi
+    printf '%s\n' 'Usage: sh -s -- [--version vX.Y.Z] [--lite] [--raw] [--require-guard] [--no-pkg-install]' \
+        '       sh -s -- --version vX.Y.Z --expect-current vX.Y.Z [--expect-variant full|lite] [--lite] [--raw] [--require-guard] [--no-pkg-install]' \
         '       sh -s -- --uninstall'
 }
 
@@ -59,14 +68,17 @@ fi
 export PATH
 release_page=https://github.com/ordo-systems/keen-proxy/releases
 releases="$release_page/download"
+main_installer=https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/package-install.sh
 version=
 expected_current=
 expected_variant=
 variant=full
+lite_requested=0
 uninstall=0
 require_guard=0
 no_pkg_install=0
 legacy_optout=0
+raw=0
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version) [ "$#" -ge 2 ] && [ -n "$2" ] || fail 'missing --version value'; version=$2; shift ;;
@@ -74,7 +86,8 @@ while [ "$#" -gt 0 ]; do
         --expect-variant) [ "$#" -ge 2 ] || fail 'missing --expect-variant value'
             case "$2" in full|lite) expected_variant=$2 ;; *) fail 'invalid expected variant' ;; esac
             shift ;;
-        --lite) variant=lite ;;
+        --lite) variant=lite; lite_requested=1 ;;
+        --raw) raw=1 ;;
         --require-guard) require_guard=1 ;;
         --no-pkg-install) no_pkg_install=1 ;;
         # Preserve the old updater/CLI input without installing a separate client.
@@ -94,6 +107,13 @@ if [ -n "$expected_current" ] && [ -z "$version" ]; then
 fi
 if [ -n "$expected_variant" ] && [ -z "$expected_current" ]; then
     fail '--expect-variant requires --expect-current'
+fi
+# Legacy raw panel/scripted inputs without an explicit --raw keep the raw path
+# without recording a migration opt-out.
+legacy_raw=0
+if [ "$raw" = 0 ] && { [ -n "$expected_current" ] || [ "$no_pkg_install" = 1 ] ||
+    [ "$legacy_optout" = 1 ] || [ "$require_guard" = 1 ] || [ "$bootstrap_raw_fallback" = 1 ]; }; then
+    legacy_raw=1
 fi
 
 case "$prefix" in /*) ;; *) fail 'installation prefix must be absolute' ;; esac
@@ -198,6 +218,105 @@ try_flock() {
     if [ "$flock_uses_busybox" = 1 ]; then busybox flock -n "$1"; else flock -n "$1"; fi
 }
 
+# Parse GNU/BSD stat output for a path owned by the effective UID and not
+# group/other writable. Terse BusyBox stat is handled separately below.
+updater_lock_stat_ok() {
+    updater_stat_owner=${1%% *}
+    updater_stat_mode=${1#* }
+    [ "$updater_stat_owner" != "$1" ] || return 1
+    case "$updater_stat_owner" in ''|*[!0-9]*) return 1 ;; esac
+    case "$updater_stat_mode" in ''|*[!0-7]*|?????*) return 1 ;; esac
+    [ "$updater_stat_owner" = "$updater_lock_uid" ] || return 1
+    [ "$((0$updater_stat_mode & 022))" -eq 0 ]
+}
+
+updater_lock_path_safe() {
+    [ ! -L "$1" ] || return 1
+    if updater_stat_output=$(stat -c '%u %a' "$1" 2>/dev/null) &&
+        updater_lock_stat_ok "$updater_stat_output"; then
+        return 0
+    fi
+    if updater_stat_output=$(stat -f '%u %Lp' "$1" 2>/dev/null) &&
+        updater_lock_stat_ok "$updater_stat_output"; then
+        return 0
+    fi
+    updater_stat_output=$(stat -t "$1" 2>/dev/null) || return 1
+    case "$updater_stat_output" in "$1 "*) ;; *) return 1 ;; esac
+    updater_stat_hex=$(printf '%s\n' "${updater_stat_output#"$1 "}" | awk -v uid="$updater_lock_uid" '
+        NR == 1 && NF >= 4 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ &&
+            $3 ~ /^[48][[:xdigit:]][[:xdigit:]][[:xdigit:]]$/ && $4 == uid { print $3; ok=1 }
+        END { if (NR != 1 || !ok) exit 1 }') || return 1
+    [ "$((0x$updater_stat_hex & 022))" -eq 0 ]
+}
+
+# Take the updater's persistent job.lock inode for implicit CLI migration
+# (after network preflight, before package-install.sh) or an explicit --raw
+# marker transaction (before snapshot/rollback). The descriptor stays open in
+# the invoking shell or handoff subshell and is closed for installer, service
+# and fallback children so none can inherit the lock.
+release_updater_job_lock() {
+    if [ "${updater_job_lock_held:-0}" = 1 ]; then
+        exec 7<&- 2>/dev/null || :
+        updater_job_lock_held=0
+    fi
+}
+
+acquire_updater_job_lock() {
+    if [ "$platform" = openwrt ]; then
+        updater_lock_rel=usr/share/keenproxy/updates/job.lock
+    else
+        updater_lock_rel=var/lib/keenproxy/updates/job.lock
+    fi
+    updater_lock_uid=$(id -u 2>/dev/null) || updater_lock_uid=$(busybox id -u 2>/dev/null) ||
+        fail 'dependency error: cannot determine effective UID for the updater job lock'
+    case "$updater_lock_uid" in ''|*[!0-9]*) fail 'dependency error: cannot determine effective UID for the updater job lock' ;; esac
+    if [ -d /proc/self/fd ]; then
+        updater_fd7_path=/proc/self/fd/7
+    elif [ -d /dev/fd ]; then
+        updater_fd7_path=/dev/fd/7
+    else
+        fail 'dependency error: cannot verify updater job lock descriptor 7 is free; migration refused'
+    fi
+    if [ -e "$updater_fd7_path" ] || [ -L "$updater_fd7_path" ]; then
+        fail 'updater job lock descriptor 7 is already in use; migration refused'
+    fi
+    find_flock || fail 'dependency error: flock is required for package migration; install flock and retry'
+    updater_lock_dir_rel=${updater_lock_rel%/*}
+    updater_lock_walk=$prefix
+    updater_lock_remaining=$updater_lock_dir_rel
+    while [ -n "$updater_lock_remaining" ]; do
+        case "$updater_lock_remaining" in
+            */*) updater_lock_component=${updater_lock_remaining%%/*}
+                updater_lock_remaining=${updater_lock_remaining#*/} ;;
+            *) updater_lock_component=$updater_lock_remaining; updater_lock_remaining= ;;
+        esac
+        updater_lock_walk="$updater_lock_walk/$updater_lock_component"
+        if [ -e "$updater_lock_walk" ] || [ -L "$updater_lock_walk" ]; then
+            [ ! -L "$updater_lock_walk" ] && [ -d "$updater_lock_walk" ] ||
+                fail "unsafe updater job lock directory: $updater_lock_walk"
+            updater_lock_path_safe "$updater_lock_walk" ||
+                fail "unsafe updater job lock directory: $updater_lock_walk"
+        else
+            mkdir "$updater_lock_walk" || fail "cannot create updater job lock directory: $updater_lock_walk"
+            chmod 700 "$updater_lock_walk" || fail "cannot protect updater job lock directory: $updater_lock_walk"
+        fi
+    done
+    updater_job_lock="$prefix/$updater_lock_rel"
+    if [ -e "$updater_job_lock" ] || [ -L "$updater_job_lock" ]; then
+        [ ! -L "$updater_job_lock" ] && [ -f "$updater_job_lock" ] ||
+            fail "unsafe updater job lock path: $updater_job_lock"
+        updater_lock_path_safe "$updater_job_lock" ||
+            fail "unsafe updater job lock path: $updater_job_lock"
+    fi
+    exec 7<> "$updater_job_lock" || fail "cannot open updater job lock: $updater_job_lock"
+    updater_job_lock_held=1
+    updater_lock_path_safe "$updater_job_lock" ||
+        fail "unsafe updater job lock path: $updater_job_lock"
+    if ! try_flock 7; then
+        fail 'updater job lock is busy or in use; retry after the current update or preference change completes'
+    fi
+}
+
 lock_installer() {
     lock_root="$prefix/var/lock"
     lock_namespace=.keenproxy-install-v1
@@ -269,13 +388,16 @@ retry_release_bootstrap() {
     if [ "$require_guard" = 1 ]; then set -- "$@" --require-guard; fi
     if [ "$no_pkg_install" = 1 ]; then set -- "$@" --no-pkg-install; fi
     if [ "$legacy_optout" = 1 ]; then set -- "$@" --without-trusttunnel; fi
+    if [ "$raw" = 1 ]; then set -- "$@" --raw; fi
     # The fallback takes its own installer lock and revalidates installed state.
     unlock_installer || fail 'could not release installer lock for fallback'
-    if KEENPROXY_BOOTSTRAP_RETRY=1 sh -s -- "$@" < "$work/bootstrap.sh"; then exit 0; fi
+    if KEENPROXY_BOOTSTRAP_RETRY=1 KEENPROXY_BOOTSTRAP_RAW_FALLBACK=1 sh -s -- "$@" 7>&- < "$work/bootstrap.sh"; then exit 0; fi
     if [ "$no_pkg_install" = 1 ]; then
         echo 'KeenProxy: managed update fallback requires a bootstrap with --no-pkg-install support; install this release manually from the LAN if the release bootstrap does not recognize it' >&2
     elif [ -n "$expected_variant" ]; then
         echo 'KeenProxy: panel fallback requires a bootstrap with --expect-variant support; retry from the LAN if the release bootstrap does not recognize it' >&2
+    elif [ "$raw" = 1 ]; then
+        echo 'KeenProxy: raw fallback requires a bootstrap with --raw support; retry from the LAN if the release bootstrap does not recognize it' >&2
     fi
     exit 1
 }
@@ -560,7 +682,7 @@ service_action() (
     # The waiting shell retains both locks if the installer dies here, but
     # the controller must not pass them on to a long-lived daemon.
     status=0
-    KEENPROXY_SERVICE_LOCK_TOKEN="$work" sh "$@" 8<&- 9<&- || status=$?
+    KEENPROXY_SERVICE_LOCK_TOKEN="$work" sh "$@" 8<&- 9<&- 7<&- || status=$?
     exit "$status"
 )
 
@@ -797,17 +919,355 @@ managed_service() {
     [ -f "$service" ] && [ ! -L "$service" ] && grep -Fxq "$marker" "$service"
 }
 
-refuse_package_writes() {
-    package_dir="$prefix/${release_record%/*}"
-    if [ -e "$package_dir/package-owner" ] || [ -L "$package_dir/package-owner" ]; then
-        fail 'package-managed installation; use the package manager'
+# The opt-out marker is a regular file beside release containing exactly 1 and
+# a newline; any other existing form fails closed.
+valid_raw_only_file() {
+    [ -f "$1" ] && [ ! -L "$1" ] || return 1
+    printf '1\n' | cmp -s - "$1"
+}
+
+validate_raw_only_marker() {
+    raw_only_present=0
+    if [ -e "$prefix/$raw_only_path" ] || [ -L "$prefix/$raw_only_path" ]; then
+        valid_raw_only_file "$prefix/$raw_only_path" ||
+            fail "unsafe or invalid raw-only marker: $raw_only_path"
+        raw_only_present=1
     fi
-    for package_barrier in migration-in-progress package-install-in-progress; do
-        if [ -e "$package_dir/$package_barrier" ] || [ -L "$package_dir/$package_barrier" ]; then
+}
+
+# Detect ownership recorded in the platform package database when the marker
+# file is missing. Query only: never refresh indexes or provision packages.
+package_database_state() (
+    query_opkg() {
+        pkg=$1
+        if [ "$platform" = entware ] && [ "$prefix" = /opt ]; then
+            out=$("$manager" status "$pkg" 2>/dev/null) || exit 2
+        elif [ "$platform" = openwrt ] && [ "$prefix" = / ]; then
+            out=$("$manager" status "$pkg" 2>/dev/null) || exit 2
+        elif [ "$platform" = openwrt ]; then
+            [ -f "$prefix/etc/opkg.conf" ] && [ ! -L "$prefix/etc/opkg.conf" ] || exit 2
+            if ! out=$("$manager" -o "$prefix" -f "$prefix/etc/opkg.conf" status "$pkg" 2>/dev/null); then
+                out=$("$manager" --offline-root "$prefix" --conf-file "$prefix/etc/opkg.conf" status "$pkg" 2>/dev/null) || exit 2
+            fi
+        else
+            set -- status "$pkg"
+            if [ -f "$prefix/etc/opkg.conf" ] && [ ! -L "$prefix/etc/opkg.conf" ]; then
+                set -- -f "$prefix/etc/opkg.conf" "$@"
+            fi
+            set -- -o "$prefix" "$@"
+            out=$("$manager" "$@" 2>/dev/null) || exit 2
+        fi
+        printf '%s\n' "$out" | awk '$1 == "Status:" && $NF == "installed" { found=1 } END { exit !found }'
+    }
+    query_apk() {
+        pkg=$1
+        if [ "$prefix" = / ]; then
+            out=$("$manager" list --installed "$pkg" 2>/dev/null) || exit 2
+        else
+            out=$("$manager" --root "$prefix" list --installed "$pkg" 2>/dev/null) || exit 2
+        fi
+        printf '%s\n' "$out" | awk -v name="$pkg" '
+            index($1, name "-") == 1 && substr($1, length(name) + 2, 1) ~ /[0-9]/ { found=1 }
+            END { exit !found }'
+    }
+    if [ "$platform" = entware ]; then
+        manager="$prefix/bin/opkg"
+        [ -f "$manager" ] && [ ! -L "$manager" ] && [ -x "$manager" ] || exit 1
+        for pkg in keenproxy keenproxy-lite; do
+            if query_opkg "$pkg"; then exit 0; fi
+        done
+        exit 1
+    fi
+    checked=0
+    opkg="$prefix/bin/opkg"
+    if [ -f "$opkg" ] && [ ! -L "$opkg" ] && [ -x "$opkg" ]; then
+        checked=1
+        manager=$opkg
+        for pkg in keenproxy keenproxy-lite; do
+            if query_opkg "$pkg"; then exit 0; fi
+        done
+    fi
+    apk="$prefix/usr/bin/apk"
+    if [ ! -f "$apk" ] || [ -L "$apk" ] || [ ! -x "$apk" ]; then apk="$prefix/sbin/apk"; fi
+    if [ -f "$apk" ] && [ ! -L "$apk" ] && [ -x "$apk" ]; then
+        checked=1
+        manager=$apk
+        for pkg in keenproxy keenproxy-lite; do
+            if query_apk "$pkg"; then exit 0; fi
+        done
+    fi
+    [ "$checked" = 1 ] || exit 1
+    exit 1
+)
+
+validate_package_state() {
+    package_managed=0
+    package_name=
+    for barrier_path in "$migration_barrier_path" "$package_barrier_path"; do
+        if [ -e "$prefix/$barrier_path" ] || [ -L "$prefix/$barrier_path" ]; then
             fail 'package transaction in progress or interrupted; inspect its recovery directory before retrying'
         fi
     done
+    if [ -e "$prefix/$package_owner_path" ] || [ -L "$prefix/$package_owner_path" ]; then
+        if [ -L "$prefix/$package_owner_path" ] || [ ! -f "$prefix/$package_owner_path" ]; then
+            fail 'invalid or ambiguous package-managed ownership marker; use the package manager'
+        fi
+        package_name=$(cat "$prefix/$package_owner_path")
+        case "$package_name" in
+            keenproxy|keenproxy-lite) ;;
+            *) fail 'invalid or ambiguous package-managed ownership marker; use the package manager' ;;
+        esac
+        package_managed=1
+    fi
 }
+
+refuse_package_writes() {
+    validate_package_state
+    if [ "$package_managed" = 1 ]; then
+        fail 'package-managed installation; use the package manager'
+    fi
+}
+
+# Suggest raw only for a fresh installation when the selected release also
+# publishes a compatible raw binary and service. Never for network/integrity
+# errors or for existing raw/package installations.
+raw_hint_available() {
+    [ "$fresh_install" = 1 ] || return 1
+    hint_arch=$(architecture 2>/dev/null) || return 1
+    hint_tag=${tag:-}
+    if [ -z "$hint_tag" ]; then
+        if [ -n "$version" ]; then
+            hint_tag="v${version#v}"
+        else
+            hint_latest=$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 \
+                --max-time 30 --retry 2 "$release_page/latest" -o /dev/null -w '%{url_effective}' 2>/dev/null) || return 1
+            case "$hint_latest" in
+                "$release_page/tag/"*) hint_tag=${hint_latest#"$release_page/tag/"} ;;
+                *) return 1 ;;
+            esac
+        fi
+    fi
+    valid_release_tag "$hint_tag" || return 1
+    hint_manifest=$pkg_work/release-SHA256SUMS
+    if [ ! -f "$hint_manifest" ]; then
+        hint_manifest=$pkg_work/raw-hint-SHA256SUMS
+        curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 \
+            --max-time 60 --retry 2 "$releases/$hint_tag/SHA256SUMS" -o "$hint_manifest" 2>/dev/null ||
+            return 1
+    fi
+    [ -s "$hint_manifest" ] || return 1
+    awk 'NF == 0 { next } NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-fA-F]/ { exit 1 }' \
+        "$hint_manifest" 2>/dev/null || return 1
+    if [ "$variant" = lite ]; then hint_binary="keenproxy-lite-linux-$hint_arch"; else hint_binary="keenproxy-linux-$hint_arch"; fi
+    for hint_asset in "$hint_binary" "$controller"; do
+        hint_digest=$(awk -v name="$hint_asset" '$2 == name {print $1}' "$hint_manifest" | tr -d '\r')
+        [ -n "$hint_digest" ] || return 1
+        case "$hint_digest" in
+            *'
+'*|*[!0-9a-fA-F]*) return 1 ;;
+        esac
+        [ "${#hint_digest}" -eq 64 ] || return 1
+    done
+    return 0
+}
+
+package_missing() {
+    if raw_hint_available; then
+        printf 'KeenProxy: %s; rerun with --raw on a compatible fresh installation to use the binary release\n' "$*" >&2
+    else
+        printf 'KeenProxy: %s\n' "$*" >&2
+    fi
+    exit 1
+}
+
+prepare_package_platform() {
+    if [ "$platform" = entware ]; then
+        package_manager="$prefix/bin/opkg"
+        { [ -f "$package_manager" ] && [ ! -L "$package_manager" ] && [ -x "$package_manager" ]; } ||
+            package_missing "dependency error: missing package manager: $package_manager"
+        package_kind=opkg
+        package_key=keenproxy.pem
+        package_signature=Packages.rsa
+    else
+        firmware=$(awk -F"['\"]" '$1 == "DISTRIB_RELEASE=" {print $2}' "$prefix/etc/openwrt_release")
+        case "$firmware" in
+            24.10|24.10.*)
+                package_manager="$prefix/bin/opkg"
+                { [ -f "$package_manager" ] && [ ! -L "$package_manager" ] && [ -x "$package_manager" ]; } ||
+                    package_missing "dependency error: missing OpenWrt opkg package manager: $package_manager"
+                package_kind=opkg
+                package_key=keenproxy.pub
+                package_signature=Packages.sig ;;
+            25.12|25.12.*)
+                package_manager="$prefix/usr/bin/apk"
+                if [ ! -f "$package_manager" ] || [ -L "$package_manager" ] || [ ! -x "$package_manager" ]; then
+                    package_manager="$prefix/sbin/apk"
+                fi
+                { [ -f "$package_manager" ] && [ ! -L "$package_manager" ] && [ -x "$package_manager" ]; } ||
+                    package_missing "dependency error: missing OpenWrt apk package manager"
+                package_kind=apk
+                package_key=keenproxy.pem
+                package_signature=Packages.sig ;;
+            *) package_missing "dependency error: unsupported native OpenWrt release ${firmware:-unknown}; supported package releases are 24.10 (opkg) and 25.12 (apk)" ;;
+        esac
+    fi
+}
+
+package_fetch() {
+    curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 \
+        --max-time 240 --retry 2 "$1" -o "$2" || fail "network error: download failed: $1"
+}
+
+verify_package_installer() {
+    package_fetch "$main_installer" "$pkg_work/package-install.sh"
+    actual_installer_sha=$(checksum "$pkg_work/package-install.sh") ||
+        fail 'integrity error: cannot hash package-install.sh'
+    [ "$actual_installer_sha" = "$expected_installer_sha" ] ||
+        fail 'integrity error: trusted package installer SHA256 mismatch; refusing to execute'
+}
+
+# The package installer verifies the signed index and payload itself. Only the
+# target manifest entries are checked here so missing and corrupt manifests are
+# classified without redundant asset downloads.
+verify_target_package_assets() {
+    manifest=$pkg_work/release-SHA256SUMS
+    [ -s "$manifest" ] || fail "integrity error: corrupt target package asset manifest for $tag"
+    [ -n "$(tr -d '[:space:]' < "$manifest")" ] ||
+        fail "integrity error: corrupt target package asset manifest for $tag"
+    awk 'NF == 0 { next } NF != 2 || length($1) != 64 || $1 ~ /[^0-9a-fA-F]/ { exit 1 }' \
+        "$manifest" 2>/dev/null ||
+        fail "integrity error: corrupt target package asset manifest for $tag"
+    required_assets="$package_key Packages.gz $package_signature"
+    missing_assets=
+    corrupt_manifest=0
+    for asset in $required_assets; do
+        entries=$(awk -v name="$asset" '$2 == name {print $1}' "$manifest" | tr -d '\r')
+        if [ -z "$entries" ]; then missing_assets="$missing_assets $asset"; continue; fi
+        case "$entries" in
+            *'
+'*) corrupt_manifest=1; continue ;;
+        esac
+        case "$entries" in *[!0-9a-fA-F]*) corrupt_manifest=1; continue ;; esac
+        [ "${#entries}" -eq 64 ] || corrupt_manifest=1
+    done
+    [ "$corrupt_manifest" = 0 ] || fail "integrity error: corrupt target package asset manifest for $tag"
+    if [ -n "$missing_assets" ]; then
+        package_missing "dependency error: missing target package assets in $tag:$missing_assets"
+    fi
+}
+
+handoff_package() (
+    pkg_work=
+    updater_job_lock_held=0
+    cleanup_package_work() {
+        release_updater_job_lock
+        [ -z "$pkg_work" ] || rm -rf "$pkg_work" || :
+    }
+    trap cleanup_package_work EXIT
+    trap 'exit 1' HUP INT TERM
+
+    current_tag=
+    current_variant=
+    if [ "$install_mode" = package_migrate ]; then
+        current_tag=$(release_field current)
+        current_variant=$(release_field variant)
+        valid_release_tag "$current_tag" ||
+            fail 'installed release is not recorded; cannot migrate to packages'
+        case "$current_variant" in
+            full|lite) ;;
+            *) fail 'installed variant is not recorded; cannot migrate to packages' ;;
+        esac
+    elif [ "$install_mode" = package_existing ]; then
+        current_tag=$package_installed_tag
+        current_variant=$package_installed_variant
+    fi
+
+    for tool in curl sha256sum; do
+        command -v "$tool" >/dev/null 2>&1 || fail "dependency error: missing dependency: $tool"
+    done
+    if [ -f "$prefix/etc/ssl/certs/ca-certificates.crt" ]; then
+        export CURL_CA_BUNDLE="$prefix/etc/ssl/certs/ca-certificates.crt"
+    fi
+    # Validate the pinned digest syntax before touching any temp or network.
+    case "$package_installer_sha256" in
+        UNCONFIRMED) fail 'integrity error: package installer SHA256 is unconfirmed; refusing to execute' ;;
+    esac
+    expected_installer_sha=$(printf '%s' "$package_installer_sha256" | tr 'A-F' 'a-f')
+    case "$expected_installer_sha" in *[!0-9a-f]*) fail 'integrity error: invalid trusted package installer SHA256' ;; esac
+    [ "${#expected_installer_sha}" -eq 64 ] ||
+        fail 'integrity error: invalid trusted package installer SHA256'
+
+    if [ "$platform" = openwrt ]; then package_work_dir="$prefix/usr/share/keenproxy"; else package_work_dir="$prefix/tmp"; fi
+    package_work_rel=${package_work_dir#"$prefix"}
+    package_work_rel=${package_work_rel#/}
+    if [ -n "$package_work_rel" ]; then
+        package_work_parent=$package_work_rel
+        while [ -n "$package_work_parent" ] && [ "$package_work_parent" != . ]; do
+            [ ! -L "$prefix/$package_work_parent" ] ||
+                fail "unsupported symlink package work directory: $package_work_parent"
+            case "$package_work_parent" in
+                */*) package_work_parent=${package_work_parent%/*} ;;
+                *) package_work_parent= ;;
+            esac
+        done
+    fi
+    package_work_dir_created=0
+    if [ ! -d "$package_work_dir" ]; then
+        mkdir -p "$package_work_dir" || fail 'could not create package work directory'
+        package_work_dir_created=1
+    fi
+    pkg_work=$(mktemp -d "$package_work_dir/keenproxy-bootstrap.XXXXXX") || pkg_work=
+    if [ -z "$pkg_work" ] || [ ! -d "$pkg_work" ]; then
+        [ "$package_work_dir_created" = 0 ] || rmdir "$package_work_dir" 2>/dev/null || :
+        fail 'could not create package work directory'
+    fi
+
+    verify_package_installer
+    prepare_package_platform
+
+    if [ -z "$version" ]; then
+        latest=$(curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 20 \
+            --max-time 30 --retry 2 "$release_page/latest" -o /dev/null -w '%{url_effective}') ||
+            fail 'network error: could not find the latest published release'
+        case "$latest" in
+            "$release_page/tag/"*) version=${latest#"$release_page/tag/"} ;;
+            *) fail 'network error: unexpected latest release URL' ;;
+        esac
+        printf '%s\n' "$version" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' ||
+            fail 'network error: latest release is not a stable version'
+    fi
+    tag="v${version#v}"
+    valid_release_tag "$tag" || fail 'invalid release version'
+    base="$releases/$tag"
+    package_fetch "$base/SHA256SUMS" "$pkg_work/release-SHA256SUMS"
+    verify_target_package_assets
+
+    case "$install_mode" in
+        package_migrate)
+            set -- --migrate --version "$tag" --expect-current "$current_tag" --expect-variant "$current_variant" ;;
+        package_existing)
+            set -- --upgrade --version "$tag" --expect-current "$current_tag" --expect-variant "$current_variant" ;;
+        *)
+            set -- --version "$tag" ;;
+    esac
+    if [ "$lite_requested" = 1 ]; then set -- "$@" --lite; fi
+    installer_status=0
+    if [ "$install_mode" = package_migrate ]; then
+        acquire_updater_job_lock
+        validate_raw_only_marker
+        if [ "$raw_only_present" = 1 ]; then
+            fail 'raw-only opt-out was saved during migration preflight; migration refused without package or raw changes'
+        fi
+        validate_package_state
+        if [ "$package_managed" = 1 ]; then
+            fail 'package ownership changed during migration preflight; migration refused'
+        fi
+        sh "$pkg_work/package-install.sh" "$@" </dev/null 7>&- || installer_status=$?
+    else
+        sh "$pkg_work/package-install.sh" "$@" </dev/null || installer_status=$?
+    fi
+    exit "$installer_status"
+)
 
 valid_release_tag() {
     case "$1" in ''|*[!0-9A-Za-z.-]*) return 1 ;; esac
@@ -948,6 +1408,7 @@ finish() {
     if [ -n "$service_lock" ]; then unlock_service || :; fi
     if [ -n "$work" ] && [ "$keep_work" = 0 ]; then rm -rf "$work"; fi
     if [ -n "$lock" ]; then unlock_installer || result=1; fi
+    release_updater_job_lock
     exit "$result"
 }
 
@@ -1007,6 +1468,9 @@ uninstall_release() {
             fi
             rm -f "$prefix/$hook" || fail "could not remove $hook"
         fi
+        if valid_raw_only_file "$prefix/$raw_only_path"; then
+            rm -f "$prefix/$raw_only_path" || fail "could not remove $raw_only_path"
+        fi
         echo 'KeenProxy: no managed installation found'
         return
     fi
@@ -1014,6 +1478,9 @@ uninstall_release() {
     find_forwarding_guard
     if [ "$platform" = entware ]; then
         grep -Fq 'KEENPROXY_SERVICE_LOCK_TOKEN' "$service" || fail 'init script does not support installer locking; no files removed'
+    fi
+    if [ -e "$prefix/$raw_only_path" ] || [ -L "$prefix/$raw_only_path" ]; then
+        payload="$payload $raw_only_path"
     fi
     for path in $payload; do backup_file "$path"; done
     save_autostart
@@ -1042,6 +1509,11 @@ uninstall_release() {
 
 service="$prefix/$service_path"
 config="$prefix/etc/keenproxy/config.yaml"
+share_dir="${release_record%/*}"
+raw_only_path="$share_dir/raw-only"
+package_owner_path="$share_dir/package-owner"
+migration_barrier_path="$share_dir/migration-in-progress"
+package_barrier_path="$share_dir/package-install-in-progress"
 payload="$binary_path $service_path $release_record"
 # Reject linked ancestors too: an isolated root must never redirect writes.
 for path in $payload etc/keenproxy/config.yaml; do
@@ -1051,14 +1523,106 @@ for path in $payload etc/keenproxy/config.yaml; do
         case "$parent" in */*) parent=${parent%/*} ;; *) parent=. ;; esac
     done
 done
-refuse_package_writes
+
+validate_raw_only_marker
+validate_package_state
+raw_service=0
 if [ -e "$service" ] || [ -L "$service" ]; then
     managed_service || fail 'existing init script is not managed by this installer'
+    raw_service=1
 fi
+if [ "$package_managed" = 0 ]; then
+    package_db_status=0
+    package_database_state || package_db_status=$?
+    if [ "$package_db_status" = 0 ]; then
+        fail 'package-managed installation; the package database owns KeenProxy but the ownership marker is missing; use the package manager'
+    fi
+    if [ "$package_db_status" != 1 ]; then
+        fail 'ambiguous package-managed ownership: cannot verify the package database; raw writes are disabled'
+    fi
+fi
+if [ "$raw_service" = 0 ] && [ "$package_managed" = 0 ]; then
+    for existing_path in "$binary_path" "$release_record"; do
+        if [ -e "$prefix/$existing_path" ] || [ -L "$prefix/$existing_path" ]; then
+            fail 'unmanaged or ambiguous KeenProxy files are present; no files changed'
+        fi
+    done
+fi
+# Preserve an existing raw Lite variant for ordinary CLI reruns when no --lite
+# was requested. Legacy worker/script argv without --raw remains authoritative:
+# an omitted --lite there explicitly selects the Full target build.
+if [ "$package_managed" = 0 ] && [ "$raw_service" = 1 ] && [ "$lite_requested" = 0 ] &&
+    [ "$legacy_raw" = 0 ]; then
+    existing_variant=$(release_field variant)
+    if [ "$existing_variant" = lite ]; then variant=lite; fi
+fi
+
+install_mode=
+raw_write_marker=0
+fresh_install=0
+if [ "$package_managed" = 1 ]; then
+    if [ "$uninstall" = 1 ]; then
+        fail "package-managed installation ($package_name); remove it with the targeted package manager (opkg remove $package_name or apk del $package_name); raw cleanup is disabled"
+    fi
+    if [ "$raw" = 1 ] || [ "$legacy_raw" = 1 ]; then
+        fail 'package-managed installation; raw writes are not allowed; use the package manager'
+    fi
+    package_installed_tag=$(release_field current)
+    package_installed_variant=$(release_field variant)
+    valid_release_tag "$package_installed_tag" ||
+        fail 'package-managed installation has no valid installed release record; repair the package before updating'
+    case "$package_installed_variant" in
+        full|lite) ;;
+        *) fail 'package-managed installation has no valid installed variant record; repair the package before updating' ;;
+    esac
+    case "$package_name" in
+        keenproxy) owner_variant=full ;;
+        keenproxy-lite) owner_variant=lite ;;
+    esac
+    [ "$package_installed_variant" = "$owner_variant" ] ||
+        fail 'package ownership marker and installed variant differ; repair the package before updating'
+    if [ "$lite_requested" = 1 ] && [ "$owner_variant" != lite ]; then
+        fail 'cannot switch package variants in place'
+    fi
+    if [ "$owner_variant" = lite ]; then variant=lite; fi
+    install_mode=package_existing
+elif [ "$uninstall" = 1 ]; then
+    install_mode=raw
+elif [ "$raw" = 1 ]; then
+    install_mode=raw
+    raw_write_marker=1
+elif [ "$legacy_raw" = 1 ]; then
+    install_mode=raw
+elif [ "$raw_service" = 1 ] || [ "$raw_only_present" = 1 ]; then
+    if [ "$package_default" = 1 ] && [ "$raw_only_present" = 0 ]; then
+        if [ "$lite_requested" = 1 ] && [ "$(release_field variant)" != lite ]; then
+            fail 'cannot switch package variants during migration; use --raw --lite to change the raw variant'
+        fi
+        install_mode=package_migrate
+    else
+        install_mode=raw
+    fi
+else
+    if [ "$package_default" = 1 ]; then
+        install_mode=package_new
+        fresh_install=1
+    else
+        install_mode=raw
+    fi
+fi
+if [ "$raw_write_marker" = 1 ]; then
+    payload="$payload $raw_only_path"
+fi
+case "$install_mode" in
+    package_new|package_existing|package_migrate)
+        handoff_package
+        exit $? ;;
+esac
 lock=
 legacy_lock=0
 work=
 service_lock=
+updater_job_lock_held=0
 state="$prefix/var/run/keenproxy"
 if [ "$prefix" = /opt ]; then state=/var/run/keenproxy; fi
 service_lock_namespace=.keenproxy-action-v1
@@ -1198,6 +1762,13 @@ cp -p "$work/$controller" "$work/payload/$service_path"
 [ "$(checksum "$work/payload/$service_path")" = "$controller_sha" ] ||
     fail 'staged controller differs from the verified release'
 
+if [ "$raw_write_marker" = 1 ]; then
+    # Explicit --raw owns the raw-only preference transaction. Acquire before
+    # any package provisioning, service lock, snapshot, or rollback so a
+    # concurrent shared-lock preference save cannot be overwritten or deleted.
+    acquire_updater_job_lock
+    validate_raw_only_marker
+fi
 if [ "$planned_firewall" != nftables ]; then provision_iptables_tools; fi
 lock_service
 if [ "$config_source" = "$config" ]; then
@@ -1210,6 +1781,10 @@ if [ "$was_running" = 0 ] && pidof keenproxy >/dev/null 2>&1; then
     fail 'stop the existing unmanaged KeenProxy process before installing'
 fi
 stage_release_record
+if [ "$raw_write_marker" = 1 ]; then
+    mkdir -p "$work/payload/${raw_only_path%/*}"
+    printf '1\n' > "$work/payload/$raw_only_path"
+fi
 changed=0
 for path in $payload; do
     backup_file "$path"

@@ -18,7 +18,7 @@ func TestUpdateStatusVisibilityRegression(t *testing.T) {
 	}
 	available := Status{
 		Available: true, Current: "v2.5.0", Previous: "v2.4.0",
-		Preferences: Preferences{Enabled: true, Time: "06:20"}, Job: job,
+		Preferences: Preferences{Enabled: true, Time: "06:20", MigrateToPackage: preferenceBool(true)}, Job: job,
 	}
 	ready := available
 	ready.Latest, ready.CheckedAt = "v2.6.0", &checked
@@ -34,11 +34,12 @@ func TestUpdateStatusVisibilityRegression(t *testing.T) {
 		}
 		assertStatusVisibility(t, m.Status(), Status{Preferences: fallback})
 	})
-	t.Run("package_owner_hides_capabilities_but_keeps_current_and_job", func(t *testing.T) {
+	t.Run("package_owner_offers_package_updates_without_rollback", func(t *testing.T) {
 		m := newStatusVisibilityFixture(t, checked)
 		writeStatusVisibilityFile(t, m, "package-owner", "keenproxy\n")
 		assertStatusVisibility(t, m.Status(), Status{
-			PackageManaged: true, Current: "v2.5.0", Preferences: fallback, Job: job,
+			Available: true, PackageManaged: true, Current: "v2.5.0",
+			CheckedAt: &checked, Preferences: available.Preferences, Job: job,
 		})
 	})
 	t.Run("pending_transaction_without_metadata_keeps_job", func(t *testing.T) {
@@ -82,7 +83,7 @@ func TestUpdateStatusVisibilityRegression(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := ready
-		want.Preferences = fallback
+		want.Preferences = Preferences{Time: "04:00", MigrateToPackage: preferenceBool(true)}
 		assertStatusVisibility(t, m.Status(), want)
 	})
 	t.Run("native_history_requires_current_variant_confirmation", func(t *testing.T) {

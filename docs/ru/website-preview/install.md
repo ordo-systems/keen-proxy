@@ -16,7 +16,9 @@
 opkg update && opkg install curl ca-bundle ca-certificates
 ```
 
-Запустите официальный установщик. Команда загружает скрипт из `main` и выполняет его на роутере. По умолчанию скрипт выбирает последний опубликованный стабильный релиз и проверяет загруженные файлы перед установкой.
+Проверьте [способ установки и этап перехода на пакеты](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#install-and-update-ownership). Для подписанных пакетов выполните `opkg update && opkg install openssl-util` из доверенного репозитория Entware. Если нет совместимых `iptables` и `iptables-restore`, выполните `opkg install iptables` и проверьте [требования к межсетевому экрану](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#package-feeds). Временная установка без пакета по умолчанию не требует `openssl-util` для проверки пакетов и не сохраняет отказ от перехода. Явный `--raw` сохраняет отказ.
+
+Запустите bootstrap из `main`. По умолчанию он выбирает последний опубликованный стабильный релиз.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | /opt/bin/sh
@@ -24,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 ## Проверьте запуск службы
 
-При чистой установке скрипт создаёт начальные настройки в `/opt/etc/keenproxy/config.yaml` и запускает KeenProxy. В конце он выводит адрес панели, если может его определить. Адрес и токен входа — разные вещи: установщик не печатает токен. Чтобы проверить службу, выполните в той же оболочке:
+При чистой установке скрипт создаёт начальные настройки в `/opt/etc/keenproxy/config.yaml` и запускает KeenProxy. Чтобы узнать адрес панели, выполните `keenproxy --url`. Чтобы проверить службу, выполните в той же оболочке:
 
 ```sh
 /opt/etc/init.d/S99keenproxy status

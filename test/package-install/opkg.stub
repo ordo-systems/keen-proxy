@@ -1,11 +1,147 @@
 set -eu
 cd "$KEENPROXY_PREFIX"
+verify_entware_isolation() {
+    mode=$1
+    offline_root=$2
+    private_conf=$3
+    archive_path=$4
+    case "$private_conf" in
+        "$KEENPROXY_PREFIX/share/keenproxy/keenproxy-package."*/private-opkg.conf) ;;
+        *) return 1 ;;
+    esac
+    work=${private_conf%/private-opkg.conf}
+    [ "$private_conf" = "$work/private-opkg.conf" ]
+    [ -d "$work" ] && [ ! -L "$work" ]
+    [ -f "$private_conf" ] && [ ! -L "$private_conf" ]
+    [ "$(ls -ld "$private_conf" | cut -c1-10)" = "-rw-------" ]
+    lists=$work/opkg-lists
+    [ -d "$lists" ] && [ ! -L "$lists" ]
+    [ "$(ls -ld "$lists" | cut -c1-10)" = "drwx------" ]
+    [ -z "$(ls -A "$lists")" ]
+    [ "$(wc -l < "$private_conf" | tr -d '[:space:]')" = 6 ]
+    [ "$(sed -n '1p' "$private_conf")" = 'dest root /' ]
+    [ "$(sed -n '2p' "$private_conf")" = 'dest ram /opt/tmp' ]
+    if [ "$KEENPROXY_PREFIX" = /opt ]; then
+        [ -z "$offline_root" ]
+        [ "$(sed -n '3p' "$private_conf")" = "lists_dir ext $lists" ]
+    else
+        [ "$offline_root" = "$KEENPROXY_PREFIX" ]
+        [ "$(sed -n '3p' "$private_conf")" = "lists_dir ext /${lists#"$KEENPROXY_PREFIX"/}" ]
+    fi
+    [ "$(sed -n '4p' "$private_conf")" = 'option tmp_dir /opt/tmp' ]
+    printf '%s\n' "$(sed -n '5p' "$private_conf")" | grep -Eq '^arch all [0-9]+$'
+    printf '%s\n' "$(sed -n '6p' "$private_conf")" | grep -Eq '^arch [a-zA-Z0-9_.-]+ [0-9]+$'
+    selected=$(sed -n '6p' "$private_conf" | awk '{print $2}')
+    case " x64-3.2 armv5-3.2 armv7-3.2 aarch64-3.10 mipsel-3.4 mips-3.4 " in
+        *" $selected "*) ;;
+        *) return 1 ;;
+    esac
+    case "$archive_path" in "$work"/*) ;; *) return 1 ;; esac
+    [ -f "$archive_path" ] && [ ! -L "$archive_path" ]
+    if grep -Eq '^[[:space:]]*(src|src/gz|option[[:space:]]+check_signature)' "$private_conf"; then
+        return 1
+    fi
+    if [ -n "${ISOLATION_EVIDENCE:-}" ]; then
+        printf '%s %s %s %s\n' "$mode" "${offline_root:-none}" "$private_conf" "$archive_path" >> "$ISOLATION_EVIDENCE"
+    fi
+}
 if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
     test "$1 $2 $3 $4" = "-o $KEENPROXY_PREFIX -f $KEENPROXY_PREFIX/etc/opkg.conf"
+fi
+offline_root=
+entware_isolated=0
+if [ "$KEENPROXY_PLATFORM" = entware ]; then
+    if [ "$1" = -o ]; then
+        test "$KEENPROXY_PREFIX" != /opt
+        test "$#" -ge 3
+        test "$2" = "$KEENPROXY_PREFIX"
+        offline_root=$2
+        shift 2
+    fi
+    case "$1" in
+        --noaction)
+            test "$#" = 5
+            test "$2" = -f
+            test "$4" = install
+            if [ "$KEENPROXY_PREFIX" != /opt ]; then
+                test -n "$offline_root"
+            fi
+            verify_entware_isolation preflight "$offline_root" "$3" "$5"
+            archive_path=$5
+            if [ "${FAIL_ISOLATED_PREFLIGHT:-}" = 1 ]; then exit 45; fi
+            set -- --noaction install "$archive_path"
+            entware_isolated=1
+            ;;
+        -f)
+            case "$2" in
+                */private-opkg.conf)
+                    test "$#" = 4
+                    test "$3" = install
+                    if [ "$KEENPROXY_PREFIX" != /opt ]; then
+                        test -n "$offline_root"
+                    fi
+                    verify_entware_isolation install "$offline_root" "$2" "$4"
+                    archive_path=$4
+                    if [ "${FAIL_ISOLATED_INSTALL_CHECK:-}" = 1 ]; then exit 46; fi
+                    set -- install "$archive_path"
+                    entware_isolated=1
+                    ;;
+            esac
+            ;;
+    esac
+    if [ "$entware_isolated" = 0 ]; then
+        for arg do
+            case "$arg" in
+                install|--noaction|*.ipk)
+                    # Local Entware operations must use the isolated form.
+                    exit 62 ;;
+            esac
+        done
+    fi
 fi
 if [ "$1" = -o ]; then shift 2; fi
 if [ "$1" = -f ]; then shift 2; fi
 printf '%s\n' "$*" >> manager-actions
+subcommand=$1
+if [ -n "${OPKG_ROOT_EVIDENCE:-}" ]; then
+    printf '%s %s\n' "$subcommand" "${offline_root:-none}" >> "$OPKG_ROOT_EVIDENCE"
+fi
+verify_transaction() {
+    if [ -e "$MIGRATION_PATH" ]; then
+        [ -f "$MIGRATION_PATH" ] && [ ! -L "$MIGRATION_PATH" ]
+        test "$KEENPROXY_PACKAGE_MIGRATION" = 1
+        work=$(cat "$MIGRATION_PATH")
+        test "$work" = "$(cat var/run/keenproxy/action.lock/owner)"
+    else
+        [ -f "$FRESH_BARRIER" ] && [ ! -L "$FRESH_BARRIER" ]
+        work=$(cat "$FRESH_BARRIER")
+    fi
+    case "$work" in
+        "$KEENPROXY_PREFIX/share/keenproxy/keenproxy-package."*|"$KEENPROXY_PREFIX/usr/share/keenproxy/keenproxy-package."*) ;;
+        *) return 1 ;;
+    esac
+    [ -d "$work" ] && [ ! -L "$work" ]
+    [ -f "$work/installer.pid" ] && [ ! -L "$work/installer.pid" ]
+    installer=$(cat "$work/installer.pid")
+    case "$installer" in ''|*[!0-9]*) return 1 ;; esac
+    ancestor=$$
+    while [ "$ancestor" != "$installer" ] && [ "$ancestor" -gt 1 ]; do
+        ancestor=$(ps -o ppid= -p "$ancestor" | tr -d '[:space:]')
+    done
+    test "$ancestor" = "$installer"
+    if [ -n "${TRANSACTION_EVIDENCE:-}" ]; then
+        evidence_barrier=$FRESH_BARRIER
+        [ ! -e "$MIGRATION_PATH" ] || evidence_barrier=$MIGRATION_PATH
+        printf '%s %s %s\n' "$subcommand" "${evidence_barrier##*/}" "$installer" >> "$TRANSACTION_EVIDENCE"
+    fi
+}
+verify_install_transaction() {
+    verify_transaction
+    if [ -e "$MIGRATION_PATH" ]; then
+        test ! -e "$BINARY_PATH" && test ! -e "$SERVICE_PATH" && test ! -e "$RECORD_PATH"
+        test ! -e running
+    fi
+}
 case "$1" in
     print-architecture)
         if [ -n "${OPKG_ARCHITECTURES:-}" ]; then printf '%s\n' "$OPKG_ARCHITECTURES"
@@ -43,21 +179,11 @@ case "$1" in
         version=${name#*_}
         version=${version%%_*}
         name=${name%%_*}
-        if [ -e "$MIGRATION_PATH" ]; then
-            [ -f "$MIGRATION_PATH" ] && [ ! -L "$MIGRATION_PATH" ]
-            test "$KEENPROXY_PACKAGE_MIGRATION" = 1
-            test ! -e "$BINARY_PATH" && test ! -e "$SERVICE_PATH" && test ! -e "$RECORD_PATH"
-            test ! -e running
-            work=$(cat "$MIGRATION_PATH")
-            test "$work" = "$(cat var/run/keenproxy/action.lock/owner)"
-            test -f "$work/installer.pid" && test ! -L "$work/installer.pid"
-            installer=$(cat "$work/installer.pid")
-            ancestor=$$
-            while [ "$ancestor" != "$installer" ] && [ "$ancestor" -gt 1 ]; do
-                ancestor=$(ps -o ppid= -p "$ancestor" | tr -d '[:space:]')
-            done
-            test "$ancestor" = "$installer"
-        fi
+        verify_install_transaction
+        upgrading=0
+        [ ! -f "$DB_PATH" ] || upgrading=1
+        was_running=0
+        [ ! -e running ] || was_running=1
         if [ "${FAIL_BEFORE_MUTATION:-}" = 1 ]; then exit 35; fi
         if [ "${FAIL_AFTER_PAYLOAD_CHANGE:-}" = 1 ]; then
             printf '# modified despite opkg error\n' >> "$BINARY_PATH"
@@ -82,6 +208,12 @@ case "$1" in
         if [ "${CHANGE_AUTOSTART:-}" = 1 ]; then rm -f enabled; fi
         if [ "${FAIL_PACKAGE_INSTALL:-}" = 1 ]; then
             printf 'failed package wrote config\n' > etc/keenproxy/config.yaml
+            if [ "${FAIL_MUTATE_RETAINED:-}" = 1 ]; then
+                mkdir -p etc/keenproxy var/lib/keenproxy/updates
+                printf 'changed token\n' > etc/keenproxy/token
+                printf '{"enabled":true,"time":"01:00"}\n' > var/lib/keenproxy/updates/preferences.json
+                printf '2\n' > share/keenproxy/raw-only
+            fi
             exit 34
         fi
         if [ ! -e "$MIGRATION_PATH" ]; then
@@ -89,13 +221,13 @@ case "$1" in
                 mkdir -p etc/keenproxy
                 printf 'starter configuration\n' > etc/keenproxy/config.yaml
             fi
-            printf 'package\n' > running
+            if [ "$upgrading" = 0 ] || [ "$was_running" = 1 ]; then
+                printf 'package\n' > running
+            fi
         fi
         ;;
     remove)
-        if [ "${KEENPROXY_PACKAGE_MIGRATION:-}" = 1 ]; then test -f "$MIGRATION_PATH"
-        else test -f "$FRESH_BARRIER"
-        fi
+        verify_transaction
         test "$(cut -d' ' -f1 "$DB_PATH")" = "$2"
         [ "${FAIL_PACKAGE_REMOVE:-}" != 1 ] || exit 35
         rm "$DB_PATH" "$BINARY_PATH" "$SERVICE_PATH" "$RECORD_PATH" "$OWNER_PATH"

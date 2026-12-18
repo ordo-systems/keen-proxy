@@ -332,10 +332,18 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	build := runningBuild
+	if s.Updates == nil {
+		if d, ok := s.D.(*Demo); ok {
+			version := d.demoUpdates().currentVersion()
+			build.Version, build.Variant, build.Arch = version, "lite", "arm64"
+			build.Revision, build.Dirty = demoRevision(version), false
+		}
+	}
 	writeJSON(w, http.StatusOK, struct {
 		daemon.Status
 		Build buildIdentity `json:"build"`
-	}{s.D.Status(r.Context()), runningBuild})
+	}{s.D.Status(r.Context()), build})
 }
 
 func (s *Server) firewallStatus(w http.ResponseWriter, r *http.Request) {

@@ -16,6 +16,7 @@ import {
 } from '@lucide/vue'
 import { api } from '../api'
 import { store } from '../store'
+import { updatesAvailable } from '../updatePanel'
 import { useStats } from '../useStats'
 import { bits, mbit } from '../format'
 import { protocolOf } from '../conn'
@@ -107,8 +108,9 @@ async function loadFeatures() {
 async function loadUpdateNotice() {
   try {
     const status = await api.updates()
-    managedUpdates.value = status.available && !status.demo
-    updateVersion.value = status.job?.state === 'running' ? '' : (status.latest ?? '')
+    const supported = updatesAvailable(status)
+    managedUpdates.value = supported && !status.demo
+    updateVersion.value = supported && status.job?.state !== 'running' && !status.check_failed ? status.latest ?? '' : ''
   } catch {
     managedUpdates.value = false
     // Release checks are independent of the routing dashboard.

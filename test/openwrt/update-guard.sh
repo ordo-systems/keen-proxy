@@ -4,6 +4,14 @@ set -eu
 
 config=/etc/keenproxy/config.yaml
 lock=/var/lock/keenproxy-install.lock
+raw_marker=/usr/share/keenproxy/raw-only
+assert_raw_optout() {
+    [ -f "$raw_marker" ] && [ ! -L "$raw_marker" ] &&
+        printf '1\n' | cmp -s - "$raw_marker"
+}
+assert_no_raw_optout() {
+    [ ! -e "$raw_marker" ] && [ ! -L "$raw_marker" ]
+}
 unchanged_legacy() {
     cmp /tmp/legacy-current.yaml "$config"
     cmp /tmp/legacy-previous.yaml "$config.previous"
@@ -156,8 +164,19 @@ for tag in v1.2.3 v1.2.4 v1.2.5; do
     {
         printf '%s\n' '#!/bin/sh /etc/rc.common' \
             'if [ "${action:-}" = start ] && [ -f /tmp/check-forwarding ]; then probe-forwarding blocked || exit 1; fi'
-        sed '1d; s/^service_started()/stock_service_started()/' /work/tools/keenproxy.openwrt
+        sed -e '1d' -e 's/^start_service()/stock_start_service()/' \
+            -e 's/^service_started()/stock_service_started()/' /work/tools/keenproxy.openwrt
         cat <<'SH'
+start_service() {
+    if [ -n "${KP_REQUIRE_RAW_MARKER:-}" ]; then
+        [ -f /usr/share/keenproxy/raw-only ] && [ ! -L /usr/share/keenproxy/raw-only ] &&
+            printf '1\n' | cmp -s - /usr/share/keenproxy/raw-only || {
+                echo 'FAIL: explicit --raw did not persist its opt-out before service start' >&2
+                return 1
+            }
+    fi
+    stock_start_service
+}
 service_started() {
     stock_service_started || return 1
     [ -z "${KP_LEGACY_UPGRADE:-}" ] ||
@@ -171,8 +190,20 @@ SH
     (cd "$dir" && sha256sum keenproxy-linux-arm64 keenproxy.openwrt >SHA256SUMS)
 done
 
-install() { KEENPROXY_PLATFORM=openwrt sh /work/tools/bootstrap.sh --version "$1"; }
 legacy=/tmp/mirror/v0.14.4
+legacy111=/tmp/mirror/v1.1.1
+# Baseline installed by the released v0.14.4 bootstrap: an old raw
+# installation with no raw-only opt-out marker.
+legacy_install() {
+    KEENPROXY_PLATFORM=openwrt sh -s -- --version v0.14.4 <"$legacy/bootstrap.sh"
+}
+# The updated bootstrap's raw paths are explicit so a package default cannot
+# select package installation for the synthetic raw releases.
+install() { KEENPROXY_PLATFORM=openwrt sh /work/tools/bootstrap.sh --raw --version "$1"; }
+install_marked() {
+    KP_REQUIRE_RAW_MARKER=1 KEENPROXY_PLATFORM=openwrt \
+        sh /work/tools/bootstrap.sh --raw --version "$1"
+}
 legacy_upgrade() {
     KP_LEGACY_UPGRADE="$1" KEENPROXY_PLATFORM=openwrt sh -s -- \
         --version v1.2.3 --expect-current v0.14.4 --expect-variant full <"$legacy/bootstrap.sh"
@@ -190,7 +221,8 @@ if ! probe-forwarding open; then
     echo 'FAIL: OpenWrt packet test requires direct forwarding before upgrade' >&2
     exit 1
 fi
-install v0.14.4
+legacy_install
+assert_no_raw_optout
 legacy_backup=$(mktemp -d)
 cp -p /usr/share/keenproxy/release /etc/keenproxy/token "$legacy_backup"
 touch /tmp/check-forwarding
@@ -211,6 +243,7 @@ cmp "$legacy_backup/release" /usr/share/keenproxy/release
 cmp "$legacy/keenproxy-linux-arm64" /usr/bin/keenproxy
 cmp "$legacy/keenproxy.openwrt" /etc/init.d/keenproxy
 iptables -t nat -C PREROUTING -j KEENPROXY_DNS
+assert_no_raw_optout
 probe-forwarding open
 snapshot_config old
 
@@ -232,6 +265,7 @@ rm -f "$config.previous"
 snapshot_config migrated
 cmp /tmp/old-config.routing /tmp/migrated-config.routing
 cmp /tmp/old-previous.routing /tmp/migrated-previous.routing
+assert_no_raw_optout
 echo 'OpenWrt: v0.14.4 rollback leaves v1 intact; successful upgrade migrates current and previous after unlock'
 
 cat >/etc/config/firewall <<'UCI'
@@ -244,6 +278,7 @@ if install v1.2.5; then
     exit 1
 fi
 test "$(cat /var/run/keenproxy/startup-state)" = "$before"
+assert_no_raw_optout
 uci set 'firewall.@defaults[0].flow_offloading=0'
 uci commit firewall
 probe-forwarding open
@@ -253,17 +288,20 @@ if install v1.2.4; then
     exit 1
 fi
 test ! -e /tmp/forwarding-leak
+assert_no_raw_optout
 grep -Fxq 'current v1.2.3' /usr/share/keenproxy/release
 grep -Fxq 'previous v0.14.4' /usr/share/keenproxy/release
 iptables -t nat -C PREROUTING -j KEENPROXY_DNS
 probe-forwarding open
 
-install v1.2.5
+install_marked v1.2.5
 test ! -e /tmp/forwarding-leak
+assert_raw_optout
 grep -Fxq 'current v1.2.5' /usr/share/keenproxy/release
 iptables -t nat -C PREROUTING -j KEENPROXY_DNS
 probe-forwarding open
 /etc/init.d/keenproxy stop
+assert_raw_optout
 echo 'OpenWrt: procd update and rollback block IPv4/IPv6 forwarding and preserve LAN access'
 
 # Exercise the offline procedure after the final guarded update, without an installer.
@@ -311,3 +349,25 @@ cmp /tmp/mirror/v1.2.5/keenproxy-linux-arm64 "$backup/keenproxy"
 cmp /tmp/mirror/v1.2.5/keenproxy.openwrt "$backup/keenproxy.openwrt"
 /etc/init.d/keenproxy stop
 echo 'OpenWrt: offline downgrade restores v0.14.4 with both legacy snapshots and LAN DNS forwarding'
+
+# The released v1.1.1 bootstrap is the updater embedded in that release. It
+# preserves the stored raw-only opt-out and applies its expected-current update
+# without offering a migration preference.
+assert_raw_optout
+if KEENPROXY_PLATFORM=openwrt sh -s -- --version v1.2.5 --expect-current v0.14.4 \
+    --expect-variant full --no-pkg-install <"$legacy111/bootstrap.sh" >/tmp/v111-upgrade.log 2>&1; then :; else
+    cat /tmp/v111-upgrade.log
+    exit 1
+fi
+for attempt in $(seq 1 15); do
+    if grep -qx 'schema_version: 2' "$config" && [ ! -e "$lock" ]; then break; fi
+    sleep 1
+done
+grep -qx 'schema_version: 2' "$config"
+test ! -e "$lock"
+grep -Fxq 'current v1.2.5' /usr/share/keenproxy/release
+assert_raw_optout
+grep -Eq '^active [0-9]+$' /var/run/keenproxy/startup-state
+probe-forwarding open
+/etc/init.d/keenproxy stop
+echo 'PASS: v1.1.1 bootstrap preserves the stored raw opt-out across an update'

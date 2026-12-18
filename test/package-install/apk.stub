@@ -3,6 +3,47 @@ cd "$KEENPROXY_PREFIX"
 test "$1 $2" = "--root $KEENPROXY_PREFIX"
 shift 2
 printf '%s\n' "$*" >> manager-actions
+fixture_tag=$(cat "$FIXTURES/fixture-tag")
+fixture_package=$(cat "$FIXTURES/fixture-package")
+fixture_version=$(cat "$FIXTURES/fixture-version")
+fixture_variant=$(cat "$FIXTURES/fixture-variant")
+subcommand=$1
+verify_transaction() {
+    if [ -e "$MIGRATION_PATH" ]; then
+        [ -f "$MIGRATION_PATH" ] && [ ! -L "$MIGRATION_PATH" ]
+        test "$KEENPROXY_PACKAGE_MIGRATION" = 1
+        work=$(cat "$MIGRATION_PATH")
+        test "$work" = "$(cat var/run/keenproxy/action.lock/owner)"
+    else
+        [ -f "$FRESH_BARRIER" ] && [ ! -L "$FRESH_BARRIER" ]
+        work=$(cat "$FRESH_BARRIER")
+    fi
+    case "$work" in
+        "$KEENPROXY_PREFIX/usr/share/keenproxy/keenproxy-package."*) ;;
+        *) return 1 ;;
+    esac
+    [ -d "$work" ] && [ ! -L "$work" ]
+    [ -f "$work/installer.pid" ] && [ ! -L "$work/installer.pid" ]
+    installer=$(cat "$work/installer.pid")
+    case "$installer" in ''|*[!0-9]*) return 1 ;; esac
+    ancestor=$$
+    while [ "$ancestor" != "$installer" ] && [ "$ancestor" -gt 1 ]; do
+        ancestor=$(ps -o ppid= -p "$ancestor" | tr -d '[:space:]')
+    done
+    test "$ancestor" = "$installer"
+    if [ -n "${TRANSACTION_EVIDENCE:-}" ]; then
+        evidence_barrier=$FRESH_BARRIER
+        [ ! -e "$MIGRATION_PATH" ] || evidence_barrier=$MIGRATION_PATH
+        printf '%s %s %s\n' "$subcommand" "${evidence_barrier##*/}" "$installer" >> "$TRANSACTION_EVIDENCE"
+    fi
+}
+verify_install_transaction() {
+    verify_transaction
+    if [ -e "$MIGRATION_PATH" ]; then
+        test ! -e "$BINARY_PATH" && test ! -e "$SERVICE_PATH" && test ! -e "$RECORD_PATH"
+        test ! -e running
+    fi
+}
 case "$1" in
     --print-arch) echo aarch64 ;;
     info|update) exec sh "$FIXTURES/prereqs.stub" apk "$@" ;;
@@ -21,10 +62,10 @@ case "$1" in
         test "$3" = --keys-dir
         test "$(cat "$4/keenproxy.pem")" = 'pinned RSA key'
         test "$5 $6 $7 $8" = '--repositories-file /dev/null --no-cache --repository'
-        test "$9" = "https://github.com/ordo-systems/keen-proxy/releases/download/v1.2.4/packages-$PACKAGE_ARCH.adb"
+        test "$9" = "https://github.com/ordo-systems/keen-proxy/releases/download/$fixture_tag/packages-$PACKAGE_ARCH.adb"
         shift 9
-        test "$1 $2 $4 $5 $6" = 'fetch --output --pkgname-spec ${name}-${version}-${arch}.apk keenproxy'
-        cp "$FIXTURES/fixture.apk" "$3/keenproxy-1.2.4-r1-$PACKAGE_ARCH.apk"
+        test "$1 $2 $4 $5 $6" = "fetch --output --pkgname-spec \${name}-\${version}-\${arch}.apk $fixture_package"
+        cp "$FIXTURES/fixture.apk" "$3/$fixture_package-$fixture_version-r1-$PACKAGE_ARCH.apk"
         ;;
     --keys-dir)
         test "$(cat "$2/keenproxy.pem")" = 'pinned RSA key'
@@ -34,37 +75,79 @@ case "$1" in
             extract)
                 test "$2" = --destination
                 cmp "$4" "$FIXTURES/fixture.apk"
-                base="$3/usr/share/keenproxy-package/keenproxy"
+                base="$3/usr/share/keenproxy-package/$fixture_package"
                 mkdir -p "$base/${BINARY_PATH%/*}" "$base/${SERVICE_PATH%/*}" "$base/${RECORD_PATH%/*}"
                 install -m 755 "$FIXTURES/candidate" "$base/$BINARY_PATH"
                 install -m 755 "$FIXTURES/controller" "$base/$SERVICE_PATH"
-                printf 'current v1.2.4\nvariant full\n' > "$base/$RECORD_PATH"
-                printf 'keenproxy\n' > "$base/$OWNER_PATH"
+                printf 'current %s\nvariant %s\n' "$fixture_tag" "$fixture_variant" > "$base/$RECORD_PATH"
+                printf '%s\n' "$fixture_package" > "$base/$OWNER_PATH"
                 ;;
             *) exit 55 ;;
         esac
         ;;
     add)
-        if [ "$2" = --simulate ]; then shift; cmp "$2" "$FIXTURES/fixture.apk"; exit 0; fi
         case "$2" in
-            /*) ;;
+            --simulate|--upgrade|/*) ;;
             *) exec sh "$FIXTURES/prereqs.stub" apk "$@" ;;
         esac
-        cmp "$2" "$FIXTURES/fixture.apk"
-        test -f "$FRESH_BARRIER"
+        shift
+        simulate=0
+        upgrade=0
+        archive=
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --simulate) simulate=1; shift ;;
+                --upgrade) upgrade=1; shift ;;
+                /*) [ -z "$archive" ] || exit 56; archive=$1; shift ;;
+                *) exit 56 ;;
+            esac
+        done
+        [ -n "$archive" ] || exit 56
+        [ -f "$archive" ] && cmp "$archive" "$FIXTURES/fixture.apk"
+        if [ "$simulate" = 1 ]; then
+            if [ "$upgrade" = 1 ]; then test -f "$DB_PATH"; fi
+            exit 0
+        fi
+        verify_install_transaction
+        upgrading=0
+        if [ -f "$DB_PATH" ]; then upgrading=1; fi
+        if [ "$upgrading" = 1 ] && [ "$upgrade" != 1 ]; then
+            # Plain APK add can exit successfully without replacing an installed package.
+            exit 0
+        fi
+        if [ "${FAIL_BEFORE_MUTATION:-}" = 1 ]; then exit 35; fi
+        if [ "${FAIL_AFTER_PAYLOAD_CHANGE:-}" = 1 ]; then
+            if [ -f "$BINARY_PATH" ]; then printf '# modified despite APK error\n' >> "$BINARY_PATH"; fi
+            exit 35
+        fi
+        was_running=0
+        if [ -f running ]; then was_running=1; fi
         mkdir -p "${DB_PATH%/*}"
-        printf 'keenproxy 1.2.4-r1\n' > "$DB_PATH"
+        printf '%s %s-r1\n' "$fixture_package" "$fixture_version" > "$DB_PATH"
         # APK may return 0 after a hook failed. Leave staged DB state only.
-        if [ "${FAIL_NO_OWNER:-}" = 1 ]; then exit 0; fi
+        if [ "${FAIL_NO_OWNER:-}" = 1 ] && [ "$upgrading" = 0 ]; then exit 0; fi
         mkdir -p "${BINARY_PATH%/*}" "${SERVICE_PATH%/*}" "${RECORD_PATH%/*}"
         install -m 755 "$FIXTURES/candidate" "$BINARY_PATH"
         install -m 755 "$FIXTURES/controller" "$SERVICE_PATH"
-        printf 'current v1.2.4\nvariant full\n' > "$RECORD_PATH"
-        printf 'keenproxy\n' > "$OWNER_PATH"
-        printf 'package\n' > running
+        printf 'current %s\nvariant %s\n' "$fixture_tag" "$fixture_variant" > "$RECORD_PATH"
+        printf '%s\n' "$fixture_package" > "$OWNER_PATH"
+        if [ "$upgrading" = 0 ] || [ "$was_running" = 1 ]; then
+            printf 'package\n' > running
+        fi
+        if [ "${CHANGE_AUTOSTART:-}" = 1 ] && [ "$upgrading" = 0 ]; then rm -f enabled; fi
+        if [ "${HOLD_PACKAGE_GUARD:-}" = 1 ]; then touch forwarding-guard; fi
+        if [ "${FAIL_PACKAGE_INSTALL:-}" = 1 ]; then
+            printf 'failed package wrote config\n' > etc/keenproxy/config.yaml
+            exit 34
+        fi
+        if [ "$upgrading" = 0 ] && [ ! -f etc/keenproxy/config.yaml ]; then
+            mkdir -p etc/keenproxy
+            printf 'starter configuration\n' > etc/keenproxy/config.yaml
+        fi
         ;;
     del)
-        test "$2" = keenproxy && test -f "$FRESH_BARRIER"
+        test "$2" = keenproxy || test "$2" = keenproxy-lite
+        verify_transaction
         rm "$DB_PATH"
         ;;
     *) exit 56 ;;

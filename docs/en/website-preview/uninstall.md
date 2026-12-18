@@ -10,7 +10,7 @@ Once interception stops, the router normally handles traffic with its own forwar
 
 ## Uninstall from the router shell
 
-In the router's root shell, run one of these commands:
+For a package installation, use the [targeted package-manager command](https://ordo-systems.github.io/keen-proxy/getting-started/#uninstall). For a raw installation only, run one of these commands in the router's root shell:
 
 **Entware**
 
@@ -33,7 +33,7 @@ If you already have a trusted local copy of `bootstrap.sh`, run the matching com
 
 ## Check the result
 
-Look for `KeenProxy uninstalled`. The old panel should no longer respond. From one test device, confirm that DNS and web access match your router's intended settings before reconnecting other devices. Do not rely on the old KeenProxy rules to protect them.
+Check that removal succeeded. The old panel should no longer respond. From one test device, confirm that DNS and web access match your router's intended settings before reconnecting other devices. Do not rely on the old KeenProxy rules to protect them.
 
 The configuration and token remain under `/opt/etc/keenproxy/` on Entware or `/etc/keenproxy/` on native OpenWrt. Uninstall does not remove Entware or firewall packages; it also leaves any old external TrustTunnel executable in place. Do not delete shared directories or packages as part of this procedure. To reuse retained settings, run the matching [Entware](install.html) or [native OpenWrt](openwrt.html) installer again.
 

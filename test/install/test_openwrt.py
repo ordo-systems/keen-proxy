@@ -657,6 +657,15 @@ class ArchitectureTest(NativeFixture):
                         if not folder.exists():
                             self.release(tag, arch=suffix, lite=lite)
                         self.env.update(CPU=cpu, ELF_HEADER=header)
+                        for relative in (
+                                'bin/keenproxy', 'usr/bin/keenproxy',
+                                'etc/init.d/S99keenproxy', 'etc/init.d/keenproxy',
+                                'share/keenproxy/release', 'usr/share/keenproxy/release',
+                                'share/keenproxy/raw-only', 'usr/share/keenproxy/raw-only',
+                                'running'):
+                            path = self.prefix / relative
+                            if path.exists() or path.is_symlink():
+                                path.unlink()
                         args = ['--version', tag] + (['--lite'] if lite else [])
                         result = self.install(*args)
                         self.assertEqual(result.returncode, 0, result.stderr)
@@ -929,6 +938,12 @@ esac
             script = f'''test "$1" = --offline-root && test "$2" = "$KEENPROXY_PREFIX" &&
     test "$3" = --conf-file && test "$4" = "$KEENPROXY_PREFIX/etc/opkg.conf" || exit 99
 shift 4
+if [ "$1 $2" = "status keenproxy" ] || [ "$1 $2" = "status keenproxy-lite" ]; then
+    if [ -f "$KEENPROXY_PREFIX/installed-$2" ]; then
+        printf 'Package: %s\\nStatus: install user installed\\n' "$2"
+    fi
+    exit 0
+fi
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
     update) {update_output or ':'}; exit {int(fail_at == 'update')} ;;
@@ -948,6 +963,12 @@ esac'''
         else:
             script = f'''test "$1" = --root && test "$2" = "$KEENPROXY_PREFIX" || exit 99
 shift 2
+if [ "$1 $2 $3" = "list --installed keenproxy" ] || [ "$1 $2 $3" = "list --installed keenproxy-lite" ]; then
+    if [ -f "$KEENPROXY_PREFIX/installed-$3" ]; then
+        printf '%s-1.0 aarch64_generic {{fixture}} [installed]\\n' "$3"
+    fi
+    exit 0
+fi
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 case "$1" in
     update) exit {int(fail_at == 'update')} ;;
@@ -1036,6 +1057,7 @@ esac'''
             path = self.prefix / ('bin/opkg' if kind == 'opkg' else 'usr/bin/apk')
             path.parent.mkdir(parents=True, exist_ok=True)
             self.executable(path, '''
+case "$*" in *keenproxy*) exit 0 ;; esac
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 exit 1''')
         binary = self.release('v1.2.3')
@@ -1193,6 +1215,7 @@ esac''')
         actions = (self.prefix / 'actions').read_bytes()
         self.remove_tools('iptables-restore')
         self.executable(self.prefix / 'bin/opkg', '''
+case "$*" in *keenproxy*) exit 0 ;; esac
 printf '%s|%s\\n' "$0" "$*" >> "$KEENPROXY_PREFIX/manager.log"
 exit 0''')
         self.release('v1.2.4')

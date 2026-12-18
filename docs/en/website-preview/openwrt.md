@@ -23,7 +23,7 @@ Make sure `curl` and CA certificates are installed using your firmware's package
 
 ## Run the native installer
 
-Paste this into the OpenWrt root shell. `KEENPROXY_PLATFORM=openwrt` explicitly selects the native path.
+Check the [installation mode and rollout status](https://ordo-systems.github.io/keen-proxy/getting-started/#install-and-update-ownership), then paste this into the OpenWrt root shell. `KEENPROXY_PLATFORM=openwrt` selects native OpenWrt, not Entware. An explicit `--raw` install saves the opt-out from package migration.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | KEENPROXY_PLATFORM=openwrt /bin/sh
@@ -35,7 +35,7 @@ The script downloads and checks the published stable release, installs the progr
 
 The default interception backend is iptables. If you opt into [native nftables interception](https://ordo-systems.github.io/keen-proxy/getting-started/#openwrt-firewall-backend), keep the iptables tools for protected updates.
 
-The installer prints a panel address if it can determine one. From the same shell you can check the service:
+From the same shell you can check the service:
 
 ```sh
 /etc/init.d/keenproxy status

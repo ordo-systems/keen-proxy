@@ -1,6 +1,7 @@
 import release from './release.json' with { type: 'json' }
 import { ApiError } from '../apiError.ts'
 import type { UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
+import { canMigrateToPackage, migrationPreferred } from '../updateConfirmation.ts'
 
 // Display form matches release tags and ui-demo ldflags: v + unprefixed JSON version.
 export function demoVersion(version = release.version): string {
@@ -34,23 +35,29 @@ function scheduled(prefs: UpdatePreferences, current: string, clock: string) {
 
 function selectedRelease(selection: UpdateSelection, status: UpdateStatus) {
   const target = selection.rollback ? status.previous : status.latest
-  if (!target || target !== selection.target || status.job?.state === 'running') {
+  if (!target || target !== selection.target || status.job?.state === 'running' ||
+      (!selection.rollback && (!status.checked_at || status.check_failed)) ||
+      (selection.rollback && selection.migrate_to_package !== undefined) ||
+      (status.package_managed && selection.migrate_to_package !== undefined)) {
     throw new ApiError(409, 'The simulated update state changed')
   }
   return target
 }
 
 // Simulate the updater entirely in this page, including the daily clock check.
-export function createDemoUpdates() {
+export function createDemoUpdates({ packageAvailable = true, checkFails = false } = {}) {
   let current = planned
   let previous = initialPrevious
+  let managed = false
+  let migrating = false
   let prefs: UpdatePreferences = { enabled: false, time: '04:00' }
   let job: UpdateStatus['job']
   let completeAt = 0
-  let checkedAt = new Date().toISOString()
+  let checkedAt: string | undefined
 
-  function begin(target: string, now: number) {
+  function begin(target: string, now: number, migrate: boolean) {
     job = { state: 'running', target }
+    migrating = migrate
     completeAt = now + installDelayMs
   }
 
@@ -59,12 +66,16 @@ export function createDemoUpdates() {
       if (now >= completeAt) {
         previous = current
         current = job.target
+        managed ||= migrating
+        migrating = false
         job = { state: 'success', target: current }
       }
       return
     }
     if (scheduled(prefs, current, clock)) {
-      begin(planned, now)
+      checkedAt = clock
+      const migrate = !managed && migrationPreferred(prefs)
+      if (!checkFails && (!migrate || packageAvailable)) begin(planned, now, migrate)
     }
   }
 
@@ -72,25 +83,37 @@ export function createDemoUpdates() {
     const now = Date.now()
     const clock = new Date(now).toISOString()
     advance(now, clock)
+    const latest = checkedAt && !checkFails && current !== planned ? planned : undefined
     return {
-      available: true, demo: true, current, previous,
-      latest: current === planned ? undefined : planned,
-      checked_at: checkedAt, prefs: { ...prefs }, job: job && { ...job }, router_time: clock,
+      available: !migrating, demo: true, current, previous: managed || migrating ? undefined : previous,
+      package_managed: managed,
+      package_transaction_pending: migrating,
+      package_migration_available: packageAvailable && !managed && !!latest && job?.state !== 'running',
+      latest, checked_at: checkedAt, check_failed: !!checkedAt && checkFails,
+      prefs: { ...prefs }, job: job && { ...job }, router_time: clock,
     }
   }
 
   function install(selection: UpdateSelection): UpdateStatus {
-    const target = selectedRelease(selection, status())
+    const state = status()
+    const target = selectedRelease(selection, state)
+    const migrate = !managed && !selection.rollback && (selection.migrate_to_package ?? migrationPreferred(prefs))
+    if (migrate && !canMigrateToPackage(state, selection)) {
+      throw new ApiError(409, 'No compatible simulated package for this release')
+    }
     if (selection.rollback) prefs.enabled = false
-    begin(target, Date.now())
+    begin(target, Date.now(), migrate)
     return status()
   }
 
   function save(next: UpdatePreferences): UpdateStatus {
+    if (status().job?.state === 'running' || (managed && next.migrate_to_package !== undefined)) {
+      throw new ApiError(409, 'The simulated update state changed')
+    }
     if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(next.time)) {
       throw new ApiError(400, 'Expected time in HH:MM format')
     }
-    prefs = { ...next }
+    prefs = { ...prefs, ...next }
     return status()
   }
 

@@ -33,6 +33,7 @@ func TestCheckedUpdateAdmissionRegression(t *testing.T) {
 	for _, tt := range []struct {
 		name, target, variant string
 		marker, contents      string
+		rawOnly               bool
 		uninstalled           bool
 		rollback, migrate     bool
 		wantErr               error
@@ -46,7 +47,8 @@ func TestCheckedUpdateAdmissionRegression(t *testing.T) {
 		{name: "checked_rollback_reports_preferences_failure", target: "v0.3.0", rollback: true},
 		{name: "migration_target_before_feed_check", target: "v0.6.0", migrate: true, wantErr: ErrTarget},
 		{name: "checked_migration_requires_feed", target: "v0.5.0", migrate: true, wantErr: ErrMigrationUnavailable},
-		{name: "checked_update_preserves_identity_and_error", target: "v0.5.0", wantErr: launchErr},
+		{name: "default_migration_requires_package_assets", target: "v0.5.0", wantErr: ErrMigrationUnavailable, rawOnly: false},
+		{name: "checked_update_preserves_identity_and_error", target: "v0.5.0", rawOnly: true, wantErr: launchErr},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -56,6 +58,9 @@ func TestCheckedUpdateAdmissionRegression(t *testing.T) {
 			}
 			if tt.marker != "" {
 				writeUpdateAdmissionFixture(t, filepath.Join(dir, tt.marker), tt.contents)
+			}
+			if tt.rawOnly {
+				writeUpdateAdmissionFixture(t, filepath.Join(dir, "raw-only"), "1\n")
 			}
 			variant := tt.variant
 			if variant == "" {

@@ -26,6 +26,21 @@ For native OpenWrt opkg, install the usign key at
 `/etc/apk/keys/keenproxy.pem`. Obtain trusted public keys out of band before
 enabling a feed.
 
+Before tagging the first supporting release, independently confirm the exact
+public-key bytes (including newlines) and pin their SHA-256 digests as
+`trusted_pub_sha256` and `trusted_pem_sha256` in `tools/package-install.sh`.
+Both pins must match the SHA-256 digests of the exact `keenproxy.pub` and
+`keenproxy.pem` files emitted by the signing job. Missing or empty pins or
+output files, `UNCONFIRMED` pins, mismatches, and skipped signing block
+publication of a package-bearing release. A key distributed beside a signed
+index does not establish trust by itself. Do not rotate pins without
+independent confirmation. See the [two-stage rollout](../RELEASING.md#signed-package-rollout).
+
+The CLI bootstrap pins the exact bytes of `main/tools/package-install.sh`
+with `package_installer_sha256`; update the pin when the installer changes.
+The target tag selects packages, not installer code. Panel and scheduled
+updates run the embedded installer.
+
 For native OpenWrt opkg, diagnostics matter: `opkg update` can return
 success after rejecting a feed signature. Do not proceed with an install
 or upgrade from that feed until verification succeeds. Check the actual
@@ -50,7 +65,7 @@ for a fixed release. Public keys are exported separately under `OUTPUT_DIR/keys/
 
 | Platform | Repository URL relative to the feed root | Package version for `vX.Y.Z` |
 | --- | --- | --- |
-| Entware | feed root (verify independently before using with opkg) | `X.Y.Z-1` |
+| Entware | tagged feed root for verified local IPKs; moving feed root for direct `opkg` with verified HTTPS | `X.Y.Z-1` |
 | OpenWrt 24.10 | feed root (opkg `src/gz`) | `X.Y.Z-1` |
 | OpenWrt 25.12 | `/packages-ARCH.adb` (APK repository) | `X.Y.Z-r1` |
 
@@ -62,15 +77,48 @@ Each APK architecture has its own signed v3 `packages-ARCH.adb` with
 package-name spec `${name}-${version}-${arch}.apk`, and adjacent signed
 `keenproxy-X.Y.Z-r1-ARCH.apk` and `keenproxy-lite-X.Y.Z-r1-ARCH.apk`.
 
-Stock Entware opkg does not verify usign signatures. The flat feed
-additionally publishes `Packages.rsa`, a detached RSA/SHA-256 signature
+Default Entware opkg cannot be relied on to verify usign signatures.
+In lab tests, some official Entware builds verified signatures with
+signature checking enabled, OpenWrt host helpers, and keys in the host's
+`/etc/opkg/keys`. `opkg update` could still exit with status 0 on verification
+failure. The flat feed additionally publishes `Packages.rsa`, a detached RSA/SHA-256 signature
 of the **uncompressed** index, signed with the same RSA key as APK.
-Verify it with the independently trusted public key before using the index:
+Verify it with the independently trusted public key before using the index.
+Verify the selected IPK against its record in the signed index, then pass the
+local IPK to opkg:
 
 ```sh
 gzip -dc Packages.gz > Packages
 openssl dgst -sha256 -verify keenproxy.pem -signature Packages.rsa Packages
 ```
+
+Bootstrap and panel updates (manual and scheduled) pin the RSA key and
+require both a valid signed index and the exact IPK SHA-256. A failure on
+this path does not fall back to direct `opkg` downloads.
+
+The direct Entware feed is `src/gz keenproxy https://github.com/ordo-systems/keen-proxy/releases/latest/download`
+in `/opt/etc/opkg/keenproxy.conf`. Use it only with a published compatible
+feed and verified HTTPS certificate validation in the downloader used by
+`opkg`, including redirects for the index and payload. It uses no mirror,
+wrapper, sync process, proxy, global policy changes, or HTTP fallback.
+Use `opkg update` and then upgrade only `keenproxy` or `keenproxy-lite`,
+matching ownership. Bootstrap and panel refresh are not required. The
+stock CLI gets the package checksum from the same HTTPS feed; it does not
+give the independent pinned RSA guarantee of the installer path.
+
+For [router checks before release](../RELEASING.md#router-checks-before-starting-the-release-workflow),
+use a separately prepared Linux candidate and isolated test trust. The
+builder verifies an existing staged payload; it does not produce router
+binaries or establish that a later CI build is byte-identical. Test keys
+do not satisfy the production installer pins. Do not start the release
+workflow to obtain router-test packages: it proceeds from signing to
+publication without a router-test pause.
+
+The [public Latest check](../RELEASING.md#check-public-latest-after-publication)
+compares the public indexes and all 12 Entware IPKs with the verified CI
+release payload over HTTPS after publication. A failure is reported and
+blocks the bootstrap-default switch; it does not prevent or undo the
+publication that already occurred.
 
 Use the exact package architecture from `opkg print-architecture` or
 OpenWrt's `/etc/apk/arch`, not the release suffix, `uname -m`, or
@@ -127,6 +175,28 @@ Otherwise the field is omitted. It is separate from `package_managed`
 A pending transaction blocks panel updates whether or not a package
 owner is recorded.
 
+Direct package-manager operations can also create
+`package-install-in-progress`: IPK hooks and APK activation reserve the
+marker before making changes and recheck the installer lock. It names a
+protected `keenproxy-package.XXXXXX` directory next to `package-owner`;
+hook-created directories contain a `hook` file with `package-hook`.
+Hooks reject unsafe markers and do not clear a live installer's marker.
+Successful package-manager recovery can clear a hook-owned or orphaned
+installer marker; an orphaned installer's work directory stays available
+for inspection.
+
+`available` indicates panel updater support for either owner type. Manual and
+scheduled package updates use the same target and preferences API as raw
+updates, but do not expose a previous version or rollback; failed transaction
+recovery is not downgrade. Routine managed upgrades require prerequisites
+already installed. The embedded package installer receives the exact target
+tag, expected current tag and expected variant for upgrade. A raw update
+can select migration where supported; package installs and rollback never
+migrate. The raw-only opt-out is a regular `raw-only` file beside `release`
+containing `1` and a newline; absence enables migration. The updater
+exposes the setting as `prefs.migrate_to_package`. Explicit `--raw` saves
+the opt-out; internal raw updates and rollback preserve it.
+
 A protected migration or upgrade of a running service places IPv4 and,
 when IPv6 forwarding is enabled, IPv6 forwarding guards before stopping
 the old controller. The guards use `iptables` and `ip6tables` even for
@@ -154,10 +224,17 @@ before retrying; do not edit the package database or remove user files.
 Do not use `opkg --force-reinstall` for
 an upgrade: opkg implements it as an uninstall followed by a fresh
 install, not as a guarded upgrade. For APK, inspect the active `release`
-record and resolve any retained guard from the LAN before retrying
-`apk fix keenproxy` (or `apk fix keenproxy-lite`). An upgrade of a stopped service leaves it
-stopped. Uninstall stops the service and disables OpenWrt boot startup,
-leaving settings in place.
+record and fix the original error from the LAN before retrying
+`apk fix keenproxy` (or `apk fix keenproxy-lite`). Both hooks record guarded
+upgrade state in `.package-upgrade`. For a retained APK guard, the hook
+checks the active files against the release record, starts the service if
+needed, validates the configuration and verifies interception before
+releasing the guard. If the staged files already match the active release,
+no second activation is needed. If interception cannot be verified or the
+guard cannot be released, do not consider recovery complete. Neither retry
+is a downgrade. An upgrade of a stopped service leaves it stopped.
+Uninstall stops the service and disables OpenWrt boot startup, leaving
+settings in place.
 
 The firewall checks require compatible `iptables` and `iptables-restore`
 in the platform's normal location and test NAT and restore without
@@ -189,6 +266,15 @@ With a valid marker, hooks still enforce package ownership but skip
 configuration, service actions, and enable/disable even if the package
 manager clears the environment. The installer removes the marker on
 completion and owns service recovery.
+
+Installer-owned transactions hold the installer lock across package-manager
+calls. For fresh install, upgrade, and migration, the installer writes its
+PID to a protected `installer.pid` in the work directory before publishing
+the transaction marker. While the installer lock is present, hooks reject
+an installer-owned marker if the PID file is missing, invalid, or does not
+identify a live ancestor. With no installer lock, a valid non-migration
+marker left by a stopped installer, including a legacy marker without a PID
+file, can be handled as orphaned state by package-manager recovery.
 
 APK does not abort unpacking after a failed pre-install hook. APK files
 therefore own only a staged copy under `/usr/share/keenproxy-package/NAME/`:

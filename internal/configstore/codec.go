@@ -112,11 +112,17 @@ func decodeRoot(raw []byte) (manifest, error) {
 	}
 }
 
+// stringScalar reports whether node is a YAML string scalar, the only shape
+// accepted for manifest field names and references.
+func stringScalar(node *yaml.Node) bool {
+	return node.Kind == yaml.ScalarNode && node.ShortTag() == "!!str"
+}
+
 func parseManifest(root *yaml.Node) (manifest, error) {
 	m := manifest{SchemaVersion: diskSchema}
 	for i := 0; i < len(root.Content); i += 2 {
 		key, value := root.Content[i], root.Content[i+1]
-		if key.Kind != yaml.ScalarNode || key.ShortTag() != "!!str" {
+		if !stringScalar(key) {
 			return manifest{}, errors.New("expected a configuration field name")
 		}
 		switch key.Value {
@@ -127,7 +133,7 @@ func parseManifest(root *yaml.Node) (manifest, error) {
 			}
 			for j := 0; j < len(value.Content); j += 2 {
 				k := value.Content[j]
-				if k.Kind != yaml.ScalarNode || k.ShortTag() != "!!str" || k.Value == "groups" || k.Value == "schema_version" {
+				if !stringScalar(k) || k.Value == "groups" || k.Value == "schema_version" {
 					return manifest{}, errors.New("settings cannot contain groups, schema_version or non-field keys")
 				}
 			}
@@ -137,7 +143,7 @@ func parseManifest(root *yaml.Node) (manifest, error) {
 			if key.Value == "previous" {
 				ref = &m.Previous
 			}
-			if *ref != "" || value.Kind != yaml.ScalarNode || value.ShortTag() != "!!str" || !validDigest(value.Value) {
+			if *ref != "" || !stringScalar(value) || !validDigest(value.Value) {
 				return manifest{}, fmt.Errorf("invalid or duplicate %s reference", key.Value)
 			}
 			*ref = value.Value

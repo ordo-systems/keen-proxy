@@ -58,6 +58,8 @@ Run `go mod download` after cloning; no Git submodules are required. Root `go.mo
 
 The WireGuard/AWG replacement pins the exact [Leadaxe fork](https://github.com/Leadaxe/wireguard-go-awg2-lx) revision used by the sing-box-lx release. The receive queue uses packet-sized buffers.
 
+The gVisor replacement pins [ordo-systems/gvisor-lx](https://github.com/ordo-systems/gvisor-lx): the Leadaxe gvisor-lx snapshot used by the sing-box-lx release plus one fix ported from upstream gVisor. Its TCP receiver accepts data and ACKs up to the furthest window edge it has already advertised. Without the fix, a tunnel connection with both directions backpressured could stall until an application timeout ([#240](https://github.com/ordo-systems/keen-proxy/issues/240)). Return to the Leadaxe pin once its snapshot includes the fix.
+
 KeenProxy limits WireGuard/AWG socket reads on Linux to 32 datagrams per batch instead of 128. Each receive loop reserves 2 MiB instead of 8 MiB for those slots. The smaller batch disables receive GRO but keeps batched reads and transmit GSO.
 
 Makefile and CI select Go **1.27.5** from the root `go.mod` `go` directive, preserving main's language floor. For direct commands, use `GOTOOLCHAIN=go1.27.5 go …` when your PATH selects a different compiler. Do not copy the entire upstream `LX_TAGS`: KeenProxy owns a smaller full/lite feature set and does not enable the tags requiring `-checklinkname=0`.

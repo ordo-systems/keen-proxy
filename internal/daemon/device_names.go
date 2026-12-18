@@ -15,6 +15,11 @@ type cachedDeviceName struct {
 	expires time.Time
 }
 
+// validFor reports whether the cached name still belongs to ip at now.
+func (c cachedDeviceName) validFor(ip netip.Addr, now time.Time) bool {
+	return c.ip == ip && now.Before(c.expires)
+}
+
 // runDeviceNames refreshes labels independently of API calls and routing work.
 func (d *Daemon) runDeviceNames(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
@@ -75,7 +80,7 @@ func (d *Daemon) updateDeviceNameCacheLocked(now time.Time, neighbors map[string
 		d.deviceNames = map[string]cachedDeviceName{}
 	}
 	for mac, cached := range d.deviceNames {
-		if d.neighbors.Unique[mac].IP != cached.ip || !now.Before(cached.expires) {
+		if !cached.validFor(d.neighbors.Unique[mac].IP, now) {
 			delete(d.deviceNames, mac)
 		}
 	}

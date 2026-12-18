@@ -87,7 +87,7 @@ func (d *Daemon) discoveredDevicesLocked(neighbors devices.Neighbors, owners map
 		if owner, observed := owners[ip]; observed && owner == "" {
 			dev.AddressConflict = true
 		}
-		if cached, ok := d.deviceNames[mac]; ok && cached.ip == ip && time.Now().Before(cached.expires) {
+		if cached, ok := d.deviceNames[mac]; ok && cached.validFor(ip, time.Now()) {
 			dev.Hostname, dev.HostnameSource = cached.name.Hostname, cached.name.Source
 		}
 		dev.setRouting(known, ndmsMembers)

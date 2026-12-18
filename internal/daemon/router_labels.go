@@ -73,7 +73,7 @@ func (d *Daemon) publishClientsLocked(now time.Time) {
 			continue
 		}
 		item := clientIdentity{manual: manual[mac], label: d.routerLabels[mac]}
-		if cached, ok := d.deviceNames[mac]; ok && cached.ip == ip && now.Before(cached.expires) {
+		if cached, ok := d.deviceNames[mac]; ok && cached.validFor(ip, now) {
 			item.local = cached
 		}
 		snapshot.owners[ip] = item

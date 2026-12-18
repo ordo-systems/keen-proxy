@@ -128,6 +128,11 @@ func TestParseClashOther(t *testing.T) {
 			want: map[string]any{"server_port": 8080, "tls": nil, "headers": map[string]string{"X-Proxy-Group": "default"}},
 		},
 		{
+			name: "HTTP proxy-authorization header alone", kind: "http",
+			yaml: `port: 8080, headers: {proxy-authorization: "Fixture example"}`,
+			want: map[string]any{"headers": map[string]string{"Proxy-Authorization": "Fixture example"}},
+		},
+		{
 			name: "hysteria2 explicit TLS drops TCP dial options", kind: "hysteria2",
 			yaml: `ports: "12300-12305", password: fixture, tls: true, tfo: true, mptcp: true`,
 			want: map[string]any{
@@ -229,6 +234,9 @@ func TestRejectNonportableClashOther(t *testing.T) {
 		"HTTP full certificate pin":              http + "tls: true, fingerprint: abcd",
 		"HTTP independent verification name":     http + "tls: true, name-cert-verify: cert.example",
 		"unsupported header list":                http + "headers: {X-Proxy-Group: [first, second]}",
+		"HTTP proxy-authorization credentials":   http + `username: user, password: fixture, headers: {proxy-authorization: "Fixture example"}`,
+		"HTTP duplicate headers ignoring case":   http + "headers: {X-Proxy-Group: first, x-proxy-group: second}",
+		"HTTP username alone":                    http + "username: user",
 		"SOCKS mux wrapper":                      socks + "smux: {enabled: true}",
 		"Hysteria2 mux wrapper":                  hy2 + "smux: {enabled: true}",
 		"Hysteria explicit false TLS":            hy + "tls: false",

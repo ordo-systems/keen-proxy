@@ -1,10 +1,14 @@
 package daemon
 
 import (
+	"archive/zip"
+	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -94,8 +98,9 @@ func TestDaemonConstructorInstallsRouterTimeResolver(t *testing.T) {
 	}
 }
 
-func TestStatusCETSummerMatchesSharedTimezoneFixture(t *testing.T) {
-	fixture, err := os.ReadFile(filepath.Join("..", "..", "test", "timezone", "cet-status.json"))
+func assertStatusTimezoneFixture(t *testing.T, d *Daemon, fixturePath string) {
+	t.Helper()
+	fixture, err := os.ReadFile(fixturePath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,13 +108,6 @@ func TestStatusCETSummerMatchesSharedTimezoneFixture(t *testing.T) {
 	if err := json.Unmarshal(fixture, &want); err != nil {
 		t.Fatal(err)
 	}
-	root := t.TempDir()
-	src := routerTimeSourcesForTest(root)
-	writeRouterTimeFixture(t, src.OpenWRTConfig, "package system\nconfig system\n\toption timezone 'CET-1CEST,M3.5.0,M10.5.0/3'\n")
-	summer := time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)
-	d := &Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
-		return routertime.Resolve(src, summer)
-	}}
 	raw, err := json.Marshal(d.Status(t.Context()))
 	if err != nil {
 		t.Fatal(err)
@@ -119,7 +117,7 @@ func TestStatusCETSummerMatchesSharedTimezoneFixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := map[string]any{}
-	for _, key := range []string{"router_timezone", "router_dst", "router_utc_offset_minutes"} {
+	for _, key := range []string{"router_timezone", "router_dst", "router_offset_intervals", "router_utc_offset_minutes"} {
 		if value, ok := statusFields[key]; ok {
 			got[key] = value
 		}
@@ -127,6 +125,196 @@ func TestStatusCETSummerMatchesSharedTimezoneFixture(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("serialized daemon.Status timezone fields = %#v, want shared fixture %#v", got, want)
 	}
+}
+
+// readZoneinfoTestData reads Go's portable zoneinfo.zip test data, never host
+// zone files or live sources.
+func readZoneinfoTestData(t *testing.T, name string) []byte {
+	t.Helper()
+	path := filepath.Join(runtime.GOROOT(), "lib", "time", "zoneinfo.zip")
+	archive, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatalf("open Go zoneinfo test data: %v", err)
+	}
+	defer archive.Close()
+	for _, file := range archive.File {
+		if file.Name != name {
+			continue
+		}
+		reader, err := file.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reader.Close()
+		data, err := io.ReadAll(io.LimitReader(reader, 1<<20))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	t.Fatalf("zoneinfo entry %q not found in %s", name, path)
+	return nil
+}
+
+func offsetAt(intervals []routertime.OffsetInterval, instant time.Time, fallback int) int {
+	for _, interval := range intervals {
+		if interval.From <= instant.Unix() && instant.Unix() < interval.Until {
+			return interval.Minutes
+		}
+	}
+	return fallback
+}
+
+func TestStatusBerlinDecemberMatchesSharedTimezoneFixture(t *testing.T) {
+	berlin := readZoneinfoTestData(t, "Europe/Berlin")
+	root := t.TempDir()
+	src := routerTimeSourcesForTest(root)
+	// An ordinary regular-file copy, with no UCI, TZ file, symlink, or
+	// /etc/timezone metadata naming the zone.
+	writeRouterTimeFixture(t, src.Localtime, string(berlin))
+	december := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	d := &Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
+		return routertime.Resolve(src, december)
+	}}
+	assertStatusTimezoneFixture(t, d, filepath.Join("..", "..", "test", "timezone", "berlin-december-status.json"))
+
+	// Reverse direction: a July 2026 snapshot is +120 and contains a
+	// 60-minute winter interval covering December 18, 2026 12:00Z.
+	summer := time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)
+	summerStatus := (&Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
+		return routertime.Resolve(src, summer)
+	}}).Status(t.Context())
+	if summerStatus.RouterUTCOffsetMinutes == nil || *summerStatus.RouterUTCOffsetMinutes != 120 {
+		t.Fatalf("July 2026 offset = %v, want 120", summerStatus.RouterUTCOffsetMinutes)
+	}
+	winterEvent := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	if got := offsetAt(summerStatus.RouterOffsetIntervals, winterEvent, *summerStatus.RouterUTCOffsetMinutes); got != 60 {
+		t.Fatalf("July 2026 snapshot offset at December 2026 = %d, want 60; intervals = %+v", got, summerStatus.RouterOffsetIntervals)
+	}
+}
+
+func withoutTZifFooter(data []byte) []byte {
+	last := bytes.LastIndexByte(data, '\n')
+	if last < 0 {
+		return data
+	}
+	prev := bytes.LastIndexByte(data[:last], '\n')
+	if prev < 0 {
+		return data[:last]
+	}
+	return data[:prev]
+}
+
+func withTZifFooter(data []byte, footer string) []byte {
+	body := append([]byte(nil), withoutTZifFooter(data)...)
+	if footer == "" {
+		return body
+	}
+	body = append(body, '\n')
+	body = append(body, footer...)
+	body = append(body, '\n')
+	return body
+}
+
+func assertBrokenFooterOmitted(t *testing.T, data []byte, instant time.Time) {
+	t.Helper()
+	root := t.TempDir()
+	src := routerTimeSourcesForTest(root)
+	writeRouterTimeFixture(t, src.Localtime, string(data))
+	d := &Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
+		return routertime.Resolve(src, instant)
+	}}
+	st := d.Status(t.Context())
+	if st.RouterUTCOffsetMinutes != nil || st.RouterDST != nil || len(st.RouterOffsetIntervals) != 0 {
+		t.Fatalf("broken footer status = %+v, want untrustworthy tail setting omitted", st)
+	}
+}
+
+func TestStatusBerlinBrokenFooterIsOmitted(t *testing.T) {
+	berlin := readZoneinfoTestData(t, "Europe/Berlin")
+	stripped := withoutTZifFooter(berlin)
+	corrupted := withTZifFooter(berlin, "not-a-tz")
+	december := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	location, err := time.LoadLocationFromTZData("test", stripped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := december.In(location)
+	if _, end := local.ZoneBounds(); !local.IsDST() || !end.IsZero() {
+		t.Skip("installed Go zoneinfo Europe/Berlin is not slim; synthetic test covers unbounded final DST")
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "stripped footer", data: stripped},
+		{name: "corrupted footer", data: corrupted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertBrokenFooterOmitted(t, tc.data, december)
+		})
+	}
+}
+
+func TestStatusLondonBrokenFooterStandardTailIsOmitted(t *testing.T) {
+	london := readZoneinfoTestData(t, "Europe/London")
+	stripped := withoutTZifFooter(london)
+	corrupted := withTZifFooter(london, "not-a-tz")
+	december := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	location, err := time.LoadLocationFromTZData("test", stripped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := december.In(location)
+	if _, end := local.ZoneBounds(); local.IsDST() || !end.IsZero() {
+		t.Skip("installed Go zoneinfo Europe/London is not slim standard tail; synthetic test covers")
+	}
+	for _, tc := range []struct {
+		name string
+		data []byte
+	}{
+		{name: "stripped footer", data: stripped},
+		{name: "corrupted footer", data: corrupted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assertBrokenFooterOmitted(t, tc.data, december)
+		})
+	}
+}
+
+func TestStatusBerlinDecember2027IncludesLeapYearJulyOffsets(t *testing.T) {
+	berlin := readZoneinfoTestData(t, "Europe/Berlin")
+	root := t.TempDir()
+	src := routerTimeSourcesForTest(root)
+	writeRouterTimeFixture(t, src.Localtime, string(berlin))
+	december := time.Date(2027, time.December, 18, 12, 0, 0, 0, time.UTC)
+	d := &Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
+		return routertime.Resolve(src, december)
+	}}
+	st := d.Status(t.Context())
+	if st.RouterUTCOffsetMinutes == nil || *st.RouterUTCOffsetMinutes != 60 {
+		t.Fatalf("December 2027 offset = %v, want 60", st.RouterUTCOffsetMinutes)
+	}
+	for _, july := range []time.Time{
+		time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC),
+		time.Date(2027, time.July, 18, 12, 0, 0, 0, time.UTC),
+		time.Date(2028, time.July, 18, 12, 0, 0, 0, time.UTC),
+	} {
+		if got := offsetAt(st.RouterOffsetIntervals, july, *st.RouterUTCOffsetMinutes); got != 120 {
+			t.Fatalf("July %d event offset = %d, want 120; intervals = %+v", july.Year(), got, st.RouterOffsetIntervals)
+		}
+	}
+}
+
+func TestStatusCETSummerMatchesSharedTimezoneFixture(t *testing.T) {
+	root := t.TempDir()
+	src := routerTimeSourcesForTest(root)
+	writeRouterTimeFixture(t, src.OpenWRTConfig, "package system\nconfig system\n\toption timezone 'CET-1CEST,M3.5.0,M10.5.0/3'\n")
+	summer := time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)
+	d := &Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
+		return routertime.Resolve(src, summer)
+	}}
+	assertStatusTimezoneFixture(t, d, filepath.Join("..", "..", "test", "timezone", "cet-status.json"))
 }
 
 func TestStatusRouterTimezoneJSONFields(t *testing.T) {
@@ -144,7 +332,7 @@ func TestStatusRouterTimezoneJSONFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	if strings.Contains(string(raw), "router_timezone") || strings.Contains(string(raw), "router_utc_offset_minutes") ||
-		strings.Contains(string(raw), "router_dst") {
+		strings.Contains(string(raw), "router_dst") || strings.Contains(string(raw), "router_offset_intervals") {
 		t.Fatalf("unknown timezone must be omitted: %s", raw)
 	}
 }

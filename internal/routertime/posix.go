@@ -16,11 +16,22 @@ const (
 // east of UTC plus normalized recurring DST rules when the string defines
 // daylight saving. Unsupported or malformed strings fail closed.
 func posixMinutes(spec string, now time.Time) (int, *DST, bool) {
+	return posixMinutesMode(spec, now, false)
+}
+
+// posixFooterMinutes validates a TZif v2/v3 footer against the stricter syntax
+// accepted by Go's TZif parser: no bare UTC/GMT and no compact hhmm extension.
+func posixFooterMinutes(spec string, now time.Time) bool {
+	_, _, ok := posixMinutesMode(spec, now, true)
+	return ok
+}
+
+func posixMinutesMode(spec string, now time.Time, strictFooter bool) (int, *DST, bool) {
 	spec = strings.TrimSpace(spec)
 	if len(spec) == 0 || len(spec) > maxTZSpecLength || !printableASCII(spec) {
 		return 0, nil, false
 	}
-	p := posixParser{spec: spec}
+	p := posixParser{spec: spec, strictFooter: strictFooter}
 	stdName, ok := p.name()
 	if !ok {
 		return 0, nil, false
@@ -31,8 +42,8 @@ func posixMinutes(spec string, now time.Time) (int, *DST, bool) {
 	}
 	if !present {
 		// Bare UTC/GMT appears in configuration even though POSIX requires an
-		// offset; both mean zero.
-		if p.i == len(spec) && (stdName == "UTC" || stdName == "GMT") {
+		// offset; both mean zero. TZif footers must use Go-compatible syntax.
+		if !strictFooter && p.i == len(spec) && (stdName == "UTC" || stdName == "GMT") {
 			return 0, nil, true
 		}
 		return 0, nil, false
@@ -118,8 +129,9 @@ func eastMinutes(seconds int) (int, bool) {
 }
 
 type posixParser struct {
-	spec string
-	i    int
+	spec         string
+	i            int
+	strictFooter bool
 }
 
 // name parses a POSIX timezone abbreviation: unquoted ASCII letters or a
@@ -186,6 +198,9 @@ func (p *posixParser) offset() (int, bool, bool) {
 	var ok bool
 	switch {
 	case digits == 4 && (p.i >= len(p.spec) || p.spec[p.i] != ':'):
+		if p.strictFooter {
+			return 0, false, false
+		}
 		hours = int(p.spec[digitsStart]-'0')*10 + int(p.spec[digitsStart+1]-'0')
 		minutes = int(p.spec[digitsStart+2]-'0')*10 + int(p.spec[digitsStart+3]-'0')
 		if minutes > 59 {

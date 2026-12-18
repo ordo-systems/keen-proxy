@@ -92,7 +92,14 @@ func requireNamedWithOffset(t *testing.T, got Settings, want string, minutes int
 // minimalTZif builds a bounded synthetic TZif v2 file whose binary transitions
 // cover the current era and whose footer text can differ from the actual zone.
 func minimalTZif(offsetSeconds int32, abbreviation, footer string) []byte {
-	const transitionCount, typeCount = 2, 1
+	transitions := []int64{
+		time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC).Unix(),
+		time.Date(2035, time.January, 1, 0, 0, 0, 0, time.UTC).Unix(),
+	}
+	return syntheticTZif(transitions, []byte{0, 0}, []int32{offsetSeconds}, []bool{false}, abbreviation, footer)
+}
+
+func syntheticTZif(transitions []int64, indices []byte, offsets []int32, isDST []bool, abbreviation, footer string) []byte {
 	var buf bytes.Buffer
 	write := func(value any) {
 		if err := binary.Write(&buf, binary.BigEndian, value); err != nil {
@@ -103,32 +110,35 @@ func minimalTZif(offsetSeconds int32, abbreviation, footer string) []byte {
 		buf.WriteString("TZif")
 		buf.WriteByte('2')
 		buf.Write(make([]byte, 15))
-		for _, count := range []uint32{0, 0, 0, transitionCount, typeCount, uint32(len(abbreviation) + 1)} {
+		counts := []uint32{0, 0, 0, uint32(len(transitions)), uint32(len(offsets)), uint32(len(abbreviation) + 1)}
+		for _, count := range counts {
 			write(count)
 		}
 	}
-	transitions := []int64{
-		time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC).Unix(),
-		time.Date(2035, time.January, 1, 0, 0, 0, 0, time.UTC).Unix(),
+	writeBlock := func(wide bool) {
+		writeHeader()
+		for _, at := range transitions {
+			if wide {
+				write(at)
+			} else {
+				write(int32(at))
+			}
+		}
+		buf.Write(indices)
+		for i := range offsets {
+			write(offsets[i])
+			if isDST[i] {
+				buf.WriteByte(1)
+			} else {
+				buf.WriteByte(0)
+			}
+			buf.WriteByte(0)
+		}
+		buf.WriteString(abbreviation)
+		buf.WriteByte(0)
 	}
-	writeHeader()
-	for _, at := range transitions {
-		write(int32(at))
-	}
-	buf.Write([]byte{0, 0})
-	write(offsetSeconds)
-	buf.Write([]byte{0, 0})
-	buf.WriteString(abbreviation)
-	buf.WriteByte(0)
-	writeHeader()
-	for _, at := range transitions {
-		write(at)
-	}
-	buf.Write([]byte{0, 0})
-	write(offsetSeconds)
-	buf.Write([]byte{0, 0})
-	buf.WriteString(abbreviation)
-	buf.WriteByte(0)
+	writeBlock(false)
+	writeBlock(true)
 	if footer != "" {
 		buf.WriteByte('\n')
 		buf.WriteString(footer)
@@ -663,6 +673,167 @@ func TestResolveTZifBinaryUsesActualDataNotFooter(t *testing.T) {
 			t.Fatalf("unsupported TZif version produced %+v, want omitted settings", got)
 		}
 	})
+}
+
+func TestResolveTZifBinaryFooterVariants(t *testing.T) {
+	winter := time.Date(2026, time.January, 18, 12, 0, 0, 0, time.UTC)
+	summer := time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)
+	cases := []struct{ name, footer string }{
+		{name: "missing footer", footer: ""},
+		{name: "bad footer", footer: "not-a-tz"},
+		{name: "matching winter footer with summer conflict", footer: "CET-1CEST,M3.5.0,M10.5.0/3"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data := string(minimalTZif(3600, "TST", tc.footer))
+			for _, instant := range []time.Time{winter, summer} {
+				f := newTestFixtures(t)
+				writeSource(t, f.varTZ, data)
+				got := f.resolve(instant)
+				requireOffset(t, got, 60)
+				if got.DST != nil || len(got.OffsetIntervals) != 0 {
+					t.Fatalf("footer %q at %v produced %+v, want authoritative constant +60 only", tc.footer, instant, got)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveTZifFooterRequiresGoCompatibleSyntax(t *testing.T) {
+	transitions := []int64{
+		time.Date(2025, time.March, 30, 1, 0, 0, 0, time.UTC).Unix(),
+		time.Date(2025, time.October, 26, 1, 0, 0, 0, time.UTC).Unix(),
+	}
+	now := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	for _, footer := range []string{"UTC", "GMT", "UTC-1030"} {
+		t.Run("reject "+footer, func(t *testing.T) {
+			data := syntheticTZif(transitions, []byte{1, 0}, []int32{3600, 7200}, []bool{false, true}, "TST", footer)
+			location, err := time.LoadLocationFromTZData("test", data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Go's own TZif parser rejects this footer and keeps the final
+			// explicit +60 standard transition.
+			if _, seconds := now.In(location).Zone(); seconds != 3600 {
+				t.Fatalf("Go Location offset with footer %q = %d, want fallback 3600", footer, seconds)
+			}
+			f := newTestFixtures(t)
+			writeSource(t, f.varTZ, string(data))
+			got := f.resolve(now)
+			if got.Timezone != "" || got.UTCOffsetMinutes != nil || got.DST != nil || len(got.OffsetIntervals) != 0 {
+				t.Fatalf("footer %q produced %+v, want untrustworthy tail omitted", footer, got)
+			}
+		})
+	}
+	t.Run("preserve UTC0", func(t *testing.T) {
+		data := syntheticTZif(transitions, []byte{1, 0}, []int32{3600, 7200}, []bool{false, true}, "TST", "UTC0")
+		f := newTestFixtures(t)
+		writeSource(t, f.varTZ, string(data))
+		requireOffset(t, f.resolve(now), 0)
+	})
+}
+
+func TestResolveTZifStandardTailWithoutFooterIsOmitted(t *testing.T) {
+	transitions := []int64{
+		time.Date(2025, time.March, 30, 1, 0, 0, 0, time.UTC).Unix(),
+		time.Date(2025, time.October, 26, 1, 0, 0, 0, time.UTC).Unix(),
+	}
+	at := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct{ name, footer string }{
+		{name: "missing footer", footer: ""},
+		{name: "corrupted footer", footer: "not-a-tz"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := string(syntheticTZif(transitions, []byte{1, 0}, []int32{3600, 7200}, []bool{false, true}, "TST", tc.footer))
+			f := newTestFixtures(t)
+			writeSource(t, f.varTZ, data)
+			got := f.resolve(at)
+			if got.Timezone != "" || got.UTCOffsetMinutes != nil || got.DST != nil || len(got.OffsetIntervals) != 0 {
+				t.Fatalf("standard tail with %s produced %+v, want omitted settings", tc.name, got)
+			}
+		})
+	}
+}
+
+func TestResolveTZifFixedWithoutTransitionsIsPreserved(t *testing.T) {
+	at := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	for _, footer := range []string{"", "not-a-tz"} {
+		t.Run("footer="+footer, func(t *testing.T) {
+			data := string(syntheticTZif(nil, nil, []int32{3600}, []bool{false}, "TST", footer))
+			f := newTestFixtures(t)
+			writeSource(t, f.varTZ, data)
+			got := f.resolve(at)
+			requireOffset(t, got, 60)
+			if got.DST != nil || len(got.OffsetIntervals) != 0 {
+				t.Fatalf("fixed zero-transition TZif produced %+v", got)
+			}
+		})
+	}
+}
+
+func TestResolveTZifValidFixedFooterAfterFinalTransitionIsPreserved(t *testing.T) {
+	data := string(syntheticTZif(
+		[]int64{time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC).Unix()},
+		[]byte{0}, []int32{3600}, []bool{false}, "TST", "UTC0",
+	))
+	at := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	f := newTestFixtures(t)
+	writeSource(t, f.varTZ, data)
+	requireOffset(t, f.resolve(at), 0)
+}
+
+func TestResolveTZifUnboundedFinalDSTIsOmitted(t *testing.T) {
+	data := string(syntheticTZif(
+		[]int64{time.Date(1996, time.March, 31, 1, 0, 0, 0, time.UTC).Unix()},
+		[]byte{1}, []int32{3600, 7200}, []bool{false, true}, "TST", "",
+	))
+	for _, instant := range []time.Time{
+		time.Date(2026, time.January, 18, 12, 0, 0, 0, time.UTC),
+		time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC),
+	} {
+		f := newTestFixtures(t)
+		writeSource(t, f.varTZ, data)
+		got := f.resolve(instant)
+		if got.Timezone != "" || got.UTCOffsetMinutes != nil || got.DST != nil || len(got.OffsetIntervals) != 0 {
+			t.Fatalf("unbounded final DST at %v produced %+v, want omitted settings", instant, got)
+		}
+	}
+}
+
+func TestResolveTZifStaleUnboundedDSTIntervalIsOmitted(t *testing.T) {
+	transitions := []int64{
+		time.Date(2025, time.March, 30, 1, 0, 0, 0, time.UTC).Unix(),
+		time.Date(2025, time.October, 26, 1, 0, 0, 0, time.UTC).Unix(),
+		time.Date(2027, time.March, 28, 1, 0, 0, 0, time.UTC).Unix(),
+	}
+	data := string(syntheticTZif(transitions, []byte{1, 0, 1}, []int32{3600, 7200}, []bool{false, true}, "TST", ""))
+	now := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
+	f := newTestFixtures(t)
+	writeSource(t, f.varTZ, data)
+	got := f.resolve(now)
+	requireOffset(t, got, 60)
+	if len(got.OffsetIntervals) != 1 || got.OffsetIntervals[0] != (OffsetInterval{
+		From: transitions[0], Until: transitions[1], Minutes: 120,
+	}) {
+		t.Fatalf("intervals = %+v, want only the explicit valid 2025 DST period", got.OffsetIntervals)
+	}
+}
+
+func TestLeapYearEndBoundary(t *testing.T) {
+	boundary := time.Date(2029, time.January, 1, 0, 0, 0, 0, time.UTC)
+	midnight := time.Date(2028, time.December, 31, 0, 0, 0, 0, time.UTC)
+	if got := leapYearEndBoundary(midnight); !got.Equal(boundary) {
+		t.Fatalf("leapYearEndBoundary(%v) = %v, want %v", midnight, got, boundary)
+	}
+	for _, instant := range []time.Time{
+		time.Date(2028, time.December, 31, 12, 0, 0, 0, time.UTC),
+		time.Date(2027, time.December, 31, 0, 0, 0, 0, time.UTC),
+		time.Date(2028, time.December, 30, 0, 0, 0, 0, time.UTC),
+	} {
+		if got := leapYearEndBoundary(instant); !got.IsZero() {
+			t.Fatalf("leapYearEndBoundary(%v) = %v, want zero", instant, got)
+		}
+	}
 }
 
 func TestResolveRefreshesWhenSourceChanges(t *testing.T) {

@@ -15,12 +15,13 @@ import (
 )
 
 const (
-	maxConfigBytes   = 16 << 10
-	maxTZBytes       = 64 << 10
-	maxZoneFileBytes = 256
-	maxTZSpecLength  = 128
-	maxZoneNameBytes = 64
-	maxLinkDepth     = 4
+	maxConfigBytes     = 16 << 10
+	maxTZBytes         = 64 << 10
+	maxZoneFileBytes   = 256
+	maxTZSpecLength    = 128
+	maxZoneNameBytes   = 64
+	maxLinkDepth       = 4
+	maxOffsetIntervals = 32
 )
 
 // Settings is the router timezone advertised through the API status.
@@ -31,6 +32,15 @@ type Settings struct {
 	Timezone         string
 	UTCOffsetMinutes *int
 	DST              *DST
+	OffsetIntervals  []OffsetInterval
+}
+
+// OffsetInterval is a half-open Unix-second period whose offset differs from
+// the current router offset; Minutes is signed east of UTC.
+type OffsetInterval struct {
+	From    int64 `json:"from"`
+	Until   int64 `json:"until"`
+	Minutes int   `json:"minutes"`
 }
 
 // DST is the normalized recurring daylight-saving contract for the status API.
@@ -169,7 +179,13 @@ func locationOffset(location *time.Location, now time.Time) (int, bool) {
 	if location == nil {
 		return 0, false
 	}
-	_, seconds := now.In(location).Zone()
+	local := now.In(location)
+	if local.IsDST() {
+		if _, end := local.ZoneBounds(); end.IsZero() {
+			return 0, false
+		}
+	}
+	_, seconds := local.Zone()
 	return eastMinutes(seconds)
 }
 
@@ -371,6 +387,18 @@ func readTimezoneFile(path string) string {
 type tzFile struct {
 	location *time.Location
 	posix    string
+	tail     tzifInfo
+}
+
+// tzifInfo records the final v2/v3 transition and exact footer text located
+// from validated header counts. v2 and hasTransitions distinguish explicit
+// transition tables needing footer trust from fixed files with zero
+// transitions or v1 files.
+type tzifInfo struct {
+	v2              bool
+	hasTransitions  bool
+	finalTransition int64
+	footer          string
 }
 
 // readTZSource reads a bounded source file. TZif data is parsed from the
@@ -381,64 +409,183 @@ func readTZSource(path string) (tzFile, bool) {
 		return tzFile{}, false
 	}
 	if len(data) >= 4 && string(data[:4]) == "TZif" {
-		if !validTZifHeader(data) {
+		info, ok := parseTZifInfo(data)
+		if !ok {
 			return tzFile{}, false
 		}
 		location, err := time.LoadLocationFromTZData("router", data)
 		if err != nil {
 			return tzFile{}, false
 		}
-		return tzFile{location: location}, true
+		return tzFile{location: location, tail: info}, true
 	}
 	return tzFile{posix: lastTZLine(data)}, true
 }
 
-// validTZifHeader bounds header counts by the file size before handing data
-// to the standard parser, avoiding oversized allocations for corrupt files.
-// Unsupported versions are rejected so a magic TZif header never falls through
-// to text parsing.
-func validTZifHeader(data []byte) bool {
+// parseTZifInfo validates bounded TZif headers and returns the final 64-bit
+// transition and footer from exact header-derived block boundaries.
+func parseTZifInfo(data []byte) (tzifInfo, bool) {
 	if len(data) < 44 || string(data[:4]) != "TZif" {
-		return false
+		return tzifInfo{}, false
 	}
 	version := data[4]
 	if version != 0 && version != '2' && version != '3' {
-		return false
+		return tzifInfo{}, false
 	}
 	limit := uint32(len(data))
-	var counts [6]uint32
-	for i := range counts {
+	var first [6]uint32
+	for i := range first {
 		value := binary.BigEndian.Uint32(data[20+i*4 : 24+i*4])
 		if value > limit {
-			return false
+			return tzifInfo{}, false
+		}
+		first[i] = value
+	}
+	if version == 0 {
+		return tzifInfo{}, true
+	}
+	second := int64(44) + int64(first[3])*4 + int64(first[3]) + int64(first[4])*6 +
+		int64(first[5]) + int64(first[2])*8 + int64(first[1]) + int64(first[0])
+	if second+44 > int64(len(data)) {
+		return tzifInfo{}, false
+	}
+	var counts [6]uint32
+	for i := range counts {
+		value := binary.BigEndian.Uint32(data[int(second)+20+i*4 : int(second)+24+i*4])
+		if value > limit {
+			return tzifInfo{}, false
 		}
 		counts[i] = value
 	}
-	if version == 0 {
-		return true
+	blockStart := second + 44
+	blockEnd := blockStart + int64(counts[3])*8 + int64(counts[3]) + int64(counts[4])*6 +
+		int64(counts[5]) + int64(counts[2])*12 + int64(counts[1]) + int64(counts[0])
+	if blockEnd > int64(len(data)) {
+		return tzifInfo{}, false
 	}
-	second := int64(44) + int64(counts[3])*4 + int64(counts[3]) + int64(counts[4])*6 +
-		int64(counts[5]) + int64(counts[2])*8 + int64(counts[1]) + int64(counts[0])
-	if second+44 > int64(len(data)) {
-		return false
+	info := tzifInfo{v2: true, hasTransitions: counts[3] > 0}
+	if info.hasTransitions {
+		last := blockStart + (int64(counts[3])-1)*8
+		info.finalTransition = int64(binary.BigEndian.Uint64(data[last : last+8]))
 	}
-	for i := 0; i < 6; i++ {
-		if binary.BigEndian.Uint32(data[int(second)+20+i*4:int(second)+24+i*4]) > limit {
-			return false
-		}
+	rest := data[blockEnd:]
+	if len(rest) > 2 && rest[0] == '\n' && rest[len(rest)-1] == '\n' {
+		info.footer = string(rest[1 : len(rest)-1])
 	}
-	return true
+	return info, true
 }
 
 func tzSettings(source tzFile, now time.Time) (Settings, bool) {
 	if source.location != nil {
-		minutes, ok := locationOffset(source.location, now)
+		cutoff := time.Time{}
+		if source.tail.v2 && source.tail.hasTransitions {
+			final := time.Unix(source.tail.finalTransition, 0).UTC()
+			limit := time.Date(now.UTC().Year()+2, time.January, 1, 0, 0, 0, 0, time.UTC)
+			if !now.Before(final) || final.Before(limit) {
+				usable := false
+				if footer := source.tail.footer; footer != "" && footer == strings.TrimSpace(footer) {
+					// Validate the footer only to trust an unbounded tail;
+					// Go's Location data remains the actual offset source.
+					usable = posixFooterMinutes(footer, now)
+				}
+				if !usable {
+					if !now.Before(final) {
+						return Settings{}, false
+					}
+					cutoff = final
+				}
+			}
+		}
+		var minutes int
+		var ok bool
+		if source.tail.v2 && !source.tail.hasTransitions {
+			// RFC 9636: with no transitions the time type 0 is authoritative.
+			_, seconds := now.In(source.location).Zone()
+			minutes, ok = eastMinutes(seconds)
+		} else {
+			minutes, ok = locationOffset(source.location, now)
+		}
 		if !ok {
 			return Settings{}, false
 		}
-		return Settings{UTCOffsetMinutes: &minutes}, true
+		return Settings{
+			UTCOffsetMinutes: &minutes,
+			OffsetIntervals:  offsetIntervals(source.location, now, minutes, cutoff),
+		}, true
 	}
 	return posixSettings(source.posix, now)
+}
+
+// offsetIntervals reports half-open periods in [Jan 1 UTC previous year, Jan 1
+// UTC two years ahead) whose offset differs from the current offset, using
+// the actual Location transitions via ZoneBounds. It preserves prior
+// trustworthy periods when dropping an untrusted unbounded final DST tail,
+// and returns nil on invalid or non-progressing transition data; callers keep
+// the current numeric offset.
+func offsetIntervals(location *time.Location, now time.Time, currentMinutes int, cutoff time.Time) []OffsetInterval {
+	year := now.UTC().Year()
+	limit := time.Date(year+2, time.January, 1, 0, 0, 0, 0, time.UTC)
+	if !cutoff.IsZero() && cutoff.Before(limit) {
+		limit = cutoff
+	}
+	cursor := time.Date(year-1, time.January, 1, 0, 0, 0, 0, time.UTC)
+	var intervals []OffsetInterval
+	for steps := 0; ; steps++ {
+		if !cursor.Before(limit) {
+			return intervals
+		}
+		if steps >= maxOffsetIntervals {
+			return nil
+		}
+		local := cursor.In(location)
+		_, end := local.ZoneBounds()
+		if end.IsZero() && local.IsDST() {
+			// A final DST period without an end (for example a slim TZif
+			// without a usable footer) is not trustworthy; omit its tail.
+			return intervals
+		}
+		if !end.IsZero() && !end.After(cursor) {
+			if !end.Equal(cursor) {
+				return nil
+			}
+			next := leapYearEndBoundary(cursor)
+			if next.IsZero() {
+				return nil
+			}
+			end = next
+		}
+		periodEnd := limit
+		if !end.IsZero() && end.Before(limit) {
+			periodEnd = end.UTC()
+		}
+		_, seconds := local.Zone()
+		minutes, ok := eastMinutes(seconds)
+		if !ok {
+			return nil
+		}
+		if minutes != currentMinutes {
+			from, until := cursor.Unix(), periodEnd.Unix()
+			if count := len(intervals); count > 0 && intervals[count-1].Until == from && intervals[count-1].Minutes == minutes {
+				intervals[count-1].Until = until
+			} else {
+				intervals = append(intervals, OffsetInterval{From: from, Until: until, Minutes: minutes})
+			}
+		}
+		cursor = periodEnd
+	}
+}
+
+// leapYearEndBoundary recognizes Go tzset's artificial year-end bound in a
+// leap year (exactly Dec 31 00:00:00 UTC instead of Jan 1). Only that known
+// boundary advances to the next UTC year; other non-progress inputs fail.
+func leapYearEndBoundary(cursor time.Time) time.Time {
+	utc := cursor.UTC()
+	year := utc.Year()
+	if !isLeapYear(year) || utc.Month() != time.December || utc.Day() != 31 ||
+		utc.Hour() != 0 || utc.Minute() != 0 || utc.Second() != 0 || utc.Nanosecond() != 0 {
+		return time.Time{}
+	}
+	return time.Date(year+1, time.January, 1, 0, 0, 0, 0, time.UTC)
 }
 
 // lastTZLine returns the last non-empty printable line from a text TZ file.

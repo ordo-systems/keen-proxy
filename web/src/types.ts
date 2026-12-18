@@ -361,11 +361,19 @@ export interface RouterDST {
   end: RouterDSTRule
 }
 
+// Offset differing from the current fallback for a half-open range of Unix seconds.
+export interface RouterOffsetInterval {
+  from: number
+  until: number
+  minutes: number
+}
+
 export interface Status {
   build?: BuildIdentity
   started: string
-  // Prefer IANA, then recurring POSIX rules, then the current offset in minutes east of UTC.
+  // Prefer IANA, then bounded TZif offsets or recurring POSIX rules, then the current offset.
   router_timezone?: string
+  router_offset_intervals?: RouterOffsetInterval[]
   router_dst?: RouterDST
   router_utc_offset_minutes?: number
   mode: string

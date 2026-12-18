@@ -40,18 +40,22 @@ type Status struct {
 	// RouterDST contains normalized recurring POSIX DST rules when available,
 	// preserving historical transitions for displays without an IANA name.
 	RouterDST *routertime.DST `json:"router_dst,omitempty"`
-	// RouterUTCOffsetMinutes is the current offset east of UTC when only a
-	// fixed or POSIX timezone setting is available.
-	RouterUTCOffsetMinutes *int   `json:"router_utc_offset_minutes,omitempty"`
-	Mode                   string `json:"mode"`
-	Sources                int    `json:"sources"`
-	Connections            int    `json:"connections"`
-	Groups                 int    `json:"groups"`
-	Entries                int    `json:"entries"`
-	Clients                int    `json:"clients"`
-	OnlineDevices          int    `json:"online_devices"`
-	DNS                    string `json:"dns"`
-	Firewall               bool   `json:"firewall"`
+	// RouterUTCOffsetMinutes is the current router offset east of UTC when
+	// numeric metadata is available, including alongside other timezone fields.
+	RouterUTCOffsetMinutes *int `json:"router_utc_offset_minutes,omitempty"`
+	// RouterOffsetIntervals lists half-open Unix-second periods whose offset
+	// differs from RouterUTCOffsetMinutes for unnamed TZif sources.
+	RouterOffsetIntervals []routertime.OffsetInterval `json:"router_offset_intervals,omitempty"`
+
+	Mode          string `json:"mode"`
+	Sources       int    `json:"sources"`
+	Connections   int    `json:"connections"`
+	Groups        int    `json:"groups"`
+	Entries       int    `json:"entries"`
+	Clients       int    `json:"clients"`
+	OnlineDevices int    `json:"online_devices"`
+	DNS           string `json:"dns"`
+	Firewall      bool   `json:"firewall"`
 	// OpenWrtScope is active when the scope firewall and both listeners are
 	// ready, guarded when only the fenced plan with ordinary rules is healthy,
 	// and unavailable for any other configured state. An empty value means the
@@ -88,6 +92,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	st := Status{
 		Started: d.started, Restored: d.restored, OnlineDevices: len(d.neighbors.Unique),
 		RouterTimezone: routerTime.Timezone, RouterDST: routerTime.DST, RouterUTCOffsetMinutes: routerTime.UTCOffsetMinutes,
+		RouterOffsetIntervals: routerTime.OffsetIntervals,
 	}
 	if d.cfg == nil {
 		return st

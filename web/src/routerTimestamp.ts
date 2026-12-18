@@ -1,6 +1,6 @@
 import { computed } from 'vue'
 import { store } from './store'
-import type { RouterDST, RouterDSTRule } from './types'
+import type { RouterDST, RouterDSTRule, RouterOffsetInterval } from './types'
 
 function validOffset(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && Math.abs(value) < 1440
@@ -58,9 +58,23 @@ function seasonalOffset(rules: RouterDST): (date: Date) => number {
   }
 }
 
+// TZif intervals are exceptions to the current offset, never repeating rules.
+function boundedOffset(intervals: RouterOffsetInterval[] | undefined, fallback: number): ((date: Date) => number) | undefined {
+  if (!Array.isArray(intervals) || !intervals.length || intervals.length > 32
+    || !intervals.every(i => i && Number.isSafeInteger(i.from) && Number.isSafeInteger(i.until)
+      && i.from < i.until && validOffset(i.minutes) && i.minutes !== fallback)) return
+
+  const ordered = [...intervals].sort((a, b) => a.from - b.from)
+  if (ordered.some((i, index) => index > 0 && ordered[index - 1].until > i.from)) return
+  return (date) => {
+    const seconds = date.getTime() / 1000
+    return ordered.find(i => seconds >= i.from && seconds < i.until)?.minutes ?? fallback
+  }
+}
+
 // Resolve from the latest status rather than from the component's initial snapshot.
 const routerZone = computed<string | ((date: Date) => number) | undefined>(() => {
-  const { router_timezone: name, router_dst: dst, router_utc_offset_minutes: offset } = store.state.status ?? {}
+  const { router_timezone: name, router_offset_intervals: intervals, router_dst: dst, router_utc_offset_minutes: offset } = store.state.status ?? {}
   if (typeof name === 'string' && name && !/^[+-]/.test(name)) {
     try {
       new Intl.DateTimeFormat(undefined, { timeZone: name })
@@ -69,13 +83,15 @@ const routerZone = computed<string | ((date: Date) => number) | undefined>(() =>
       if (!(error instanceof RangeError)) throw error
     }
   }
+  const bounded = validOffset(offset) ? boundedOffset(intervals, offset) : undefined
+  if (bounded) return bounded
   if (dst && validOffset(dst.standard_minutes) && validOffset(dst.daylight_minutes)
     && validRule(dst.start) && validRule(dst.end)) return seasonalOffset(dst)
   if (validOffset(offset)) return () => offset
 })
 
 // Format an ISO instant or epoch milliseconds using the caller's existing locale and shape.
-// For numeric or POSIX offsets, shift a display-only copy and use UTC to avoid browser DST.
+// For numeric offsets (including for TZif or POSIX), shift only a UTC display copy.
 export function routerTimestamp(
   instant: string | number,
   kind: 'time' | 'date' | 'datetime',
@@ -90,4 +106,9 @@ export function routerTimestamp(
   if (kind === 'time') return display.toLocaleTimeString(locale, format)
   if (kind === 'date') return display.toLocaleDateString(locale, format)
   return display.toLocaleString(locale, format)
+}
+
+// Keep Journal rows and grouped time ranges on the same locale and precision.
+export function journalTime(instant: string, locale: string): string {
+  return routerTimestamp(instant, 'time', locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }

@@ -3,6 +3,7 @@ import { register } from 'node:module'
 import { beforeEach, test } from 'node:test'
 import 'naive-ui'
 import { computed, effectScope } from 'vue'
+import berlinStatus from '../../test/timezone/berlin-december-status.json' with { type: 'json' }
 import cetStatus from '../../test/timezone/cet-status.json' with { type: 'json' }
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
@@ -115,18 +116,17 @@ test('router timezone refresh updates existing chart clock labels without changi
 })
 
 test('router timezone uses historical daylight saving and preserves localized event formats', async (t) => {
-  const { routerTimestamp } = await import('../src/routerTimestamp.ts')
+  const { journalTime, routerTimestamp } = await import('../src/routerTimestamp.ts')
   const { hhmm } = await import('../src/format.ts')
   const winter = '2026-01-18T08:13:52Z'
   const summer = '2026-07-18T08:13:52Z'
-  const journalOptions = { hour: '2-digit', minute: '2-digit', second: '2-digit' } as const
   let routerZone: Pick<Status, 'router_timezone' | 'router_utc_offset_minutes'> = { router_timezone: 'Australia/Sydney', router_utc_offset_minutes: 600 }
   t.mock.method(api, 'status', async () => ({ ...status(winter), ...routerZone }))
 
   await store.refreshStatus()
   assert.equal(hhmm(Date.parse(winter)), '19:13')
   assert.equal(hhmm(Date.parse(summer)), '18:13')
-  assert.equal(routerTimestamp(winter, 'time', 'ru', journalOptions), '19:13:52')
+  assert.equal(journalTime(winter, 'ru'), '19:13:52')
   assert.equal(routerTimestamp(winter, 'datetime', 'ru'), new Date('2026-01-18T19:13:52Z').toLocaleString('ru', { timeZone: 'UTC' }))
 
   routerZone = { router_timezone: 'Australia/Sydney' }
@@ -139,6 +139,73 @@ test('router timezone uses historical daylight saving and preserves localized ev
   const expiry = Date.parse('2026-01-18T02:00:00Z')
   assert.equal(routerTimestamp(expiry, 'date', 'en-GB'), '17/01/2026')
   assert.equal(hhmm(expiry), '22:30')
+})
+
+test('router timezone uses bounded TZif offsets for Journal events and reacts to status refresh', async (t) => {
+  const { journalTime } = await import('../src/routerTimestamp.ts')
+  const december = '2026-12-18T12:00:00Z'
+  const july = '2026-07-18T12:00:00Z'
+  const event = Object.freeze({ time: '2026-07-18T07:00:00-05:00' })
+  const rowTime = computed(() => journalTime(event.time, 'en-GB'))
+  const baseline = { ...status(december), router_utc_offset_minutes: berlinStatus.router_utc_offset_minutes }
+  let response: Status = { ...baseline, ...berlinStatus }
+  t.mock.method(api, 'status', async () => response)
+
+  await store.refreshStatus()
+  assert.equal(journalTime(july, 'en-GB'), '14:00:00')
+  assert.equal(journalTime(december, 'en-GB'), '13:00:00')
+  assert.equal(rowTime.value, '14:00:00')
+  assert.equal(event.time, '2026-07-18T07:00:00-05:00')
+  assert.equal(journalTime('2026-03-29T00:59:59.999Z', 'en-GB'), '01:59:59')
+  assert.equal(journalTime('2026-03-29T01:00:00Z', 'en-GB'), '03:00:00')
+  assert.equal(journalTime('2026-10-25T00:59:59.999Z', 'en-GB'), '02:59:59')
+  assert.equal(journalTime('2026-10-25T01:00:00Z', 'en-GB'), '02:00:00')
+  assert.equal(journalTime('2024-07-18T12:00:00Z', 'en-GB'), '13:00:00')
+  assert.equal(journalTime('2028-07-18T12:00:00Z', 'en-GB'), '13:00:00')
+
+  response = { ...baseline, ...berlinStatus, router_timezone: 'UTC' }
+  await store.refreshStatus()
+  assert.equal(rowTime.value, '12:00:00')
+
+  response = baseline
+  await store.refreshStatus()
+  assert.equal(rowTime.value, '13:00:00')
+
+  response = {
+    ...baseline,
+    router_utc_offset_minutes: 120,
+    router_offset_intervals: [{ from: Date.parse('2026-10-25T01:00:00Z') / 1000, until: Date.parse('2027-01-01T00:00:00Z') / 1000, minutes: 60 }],
+  }
+  await store.refreshStatus()
+  assert.equal(rowTime.value, '14:00:00')
+  assert.equal(journalTime(december, 'en-GB'), '13:00:00')
+
+  const dst = { ...cetStatus.router_dst, standard_minutes: 180, daylight_minutes: 240 } as RouterDST
+  for (const offset of [undefined, 1440]) {
+    response = { ...baseline, ...berlinStatus, router_utc_offset_minutes: offset, router_dst: dst }
+    await store.refreshStatus()
+    assert.equal(rowTime.value, '16:00:00')
+  }
+})
+
+test('router timezone ignores malformed TZif offset intervals', async (t) => {
+  const { journalTime } = await import('../src/routerTimestamp.ts')
+  const july = '2026-07-18T12:00:00Z'
+  const julySeconds = Date.parse(july) / 1000
+  const covered = berlinStatus.router_offset_intervals[1]
+  let response: Omit<Status, 'router_offset_intervals'> & { router_offset_intervals: unknown } = { ...status(july), ...berlinStatus }
+  t.mock.method(api, 'status', async () => response)
+  for (const intervals of [
+    [{ ...covered, minutes: '120' }],
+    [{ ...covered, from: covered.from + 0.5 }],
+    [{ ...covered, from: covered.until }],
+    [covered, { ...covered, minutes: 180 }],
+    Array.from({ length: 33 }, (_, i) => ({ from: julySeconds + i, until: julySeconds + i + 1, minutes: 120 })),
+  ]) {
+    response = { ...response, router_offset_intervals: intervals }
+    await store.refreshStatus()
+    assert.equal(journalTime(july, 'en-GB'), '13:00:00')
+  }
 })
 
 test('router timezone uses POSIX rules for events on both sides of the same DST transition', async (t) => {

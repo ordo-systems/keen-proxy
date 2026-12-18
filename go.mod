@@ -194,7 +194,7 @@ replace (
 	github.com/metacubex/utls => github.com/Leadaxe/utls-lx v1.8.8-0.20261114124401-5b1d579d1486
 	// The 20260805 gvisor-lx snapshot with the receive-window acceptance fix
 	// from google/gvisor c03e81540d50 (#240); drop when gvisor-lx includes it.
-	github.com/sagernet/gvisor => github.com/ordo-systems/gvisor-lx v0.0.0-20261218182033-b5d30e4a5489
+	github.com/sagernet/gvisor => github.com/ordo-systems/gvisor-lx v0.0.0-20261218191509-6d84d10341a4
 	github.com/sagernet/sing-box => github.com/Leadaxe/sing-box-lx v1.14.4-lx.37
 	github.com/sagernet/sing-tun => github.com/Leadaxe/sing-tun-lx v0.0.0-20261126080519-9204da09505e
 	github.com/sagernet/wireguard-go => github.com/Leadaxe/wireguard-go-awg2-lx v0.0.0-20261126042719-e587a0f47cfe

@@ -30,7 +30,7 @@ func TestKernelModuleAutoloadUnsupportedRegression(t *testing.T) {
 		return false, netfilter.ErrModuleAutoloadUnsupported
 	}
 	d.mu.Lock()
-	enrolled, err := d.autoloadKernelModulesLocked(t.Context(), true)
+	enrolled, err := d.autoloadKernelModulesLocked(t.Context())
 	d.mu.Unlock()
 
 	if want := []string{"guard", "tproxy"}; !slices.Equal(calls, want) {

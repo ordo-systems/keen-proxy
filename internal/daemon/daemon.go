@@ -493,7 +493,12 @@ func (d *Daemon) preflightStartupLocked(ctx context.Context, cfg *model.Config, 
 	if err := atConfigStage(validateSavedDNSRouterVPN(cfg), "validate saved DNS interface"); err != nil || nativeNFT {
 		return false, err
 	}
-	tproxyEnrolled, autoloadErr := d.autoloadKernelModulesLocked(ctx, cfg.Intercept.Mode == model.InterceptTProxy)
+	tproxyEnrolled, autoloadErr := d.autoloadKernelModulesLocked(ctx)
+	if cfg.Intercept.Mode != model.InterceptTProxy {
+		// Explicit opt-ins are still attempted, but their result is optional
+		// outside TPROXY and must not classify activation failures.
+		tproxyEnrolled, autoloadErr = false, nil
+	}
 	return tproxyEnrolled, d.tproxyPreflight(ctx, cfg, autoloadErr)
 }
 

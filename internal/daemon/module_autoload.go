@@ -186,10 +186,15 @@ func loadSavedKernelModule(ctx context.Context, configPath, feature string, load
 	return true, verified, err
 }
 
-func (d *Daemon) autoloadKernelModulesLocked(ctx context.Context, tproxy bool) (tproxyEnrolled bool, tproxyErr error) {
+// autoloadKernelModulesLocked attempts every explicitly enrolled firmware
+// module at startup regardless of interception mode. Cancellation of the
+// startup context stops further attempts without recording a firmware failure.
+// Failures are logged and audited; TPROXY enrollment and failure are returned
+// for the caller to apply only when TPROXY activation requires them.
+func (d *Daemon) autoloadKernelModulesLocked(ctx context.Context) (tproxyEnrolled bool, tproxyErr error) {
 	for _, feature := range [...]string{"guard", "tproxy"} {
-		if feature == "tproxy" && !tproxy {
-			continue
+		if ctx.Err() != nil {
+			break
 		}
 		enrolled, verified, err := loadSavedKernelModule(ctx, d.opt.ConfigPath, feature, d.moduleAutoload)
 		if errors.Is(err, netfilter.ErrModuleAutoloadUnsupported) {
@@ -199,6 +204,9 @@ func (d *Daemon) autoloadKernelModulesLocked(ctx context.Context, tproxy bool) (
 			tproxyEnrolled = enrolled
 		}
 		if err != nil {
+			if parentErr := ctx.Err(); parentErr != nil && errors.Is(err, parentErr) {
+				break
+			}
 			d.log.Warn("firmware module autoload failed", "feature", feature, "err", err)
 			d.audit("system", FirmwareModuleLoadAction, feature, "error", "autoload: "+err.Error())
 			if enrolled && feature == "tproxy" {

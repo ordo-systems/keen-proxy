@@ -251,6 +251,28 @@ func ipv6Forwarding(root fs.FS) (enabled, known bool) {
 	return false, known
 }
 
+// modulePlatformRelease resolves the Keenetic legacy iptables platform needed
+// to load a firmware module. An interrupted autoload reports the parent
+// context error even when the version command failed with a signal instead of
+// matching ctx.Err. Manual loading and live-parent probe failures keep
+// ErrModuleNotLoadable.
+func modulePlatformRelease(ctx context.Context, f *Firewall, autoload bool, readFile func(string) ([]byte, error), version func(context.Context, string) ([]byte, error)) (string, error) {
+	release, err := f.legacyKeenetic(ctx, readFile, version)
+	if release != "" {
+		return release, nil
+	}
+	if !autoload {
+		return "", ErrModuleNotLoadable
+	}
+	if err == nil {
+		return "", ErrModuleAutoloadUnsupported
+	}
+	if parentErr := ctx.Err(); parentErr != nil {
+		return "", parentErr
+	}
+	return "", ErrModuleNotLoadable
+}
+
 // LoadKernelModule rechecks eligibility and opens only an allowlisted firmware
 // file for the running kernel. It never applies firewall or routing changes.
 func (f *Firewall) LoadKernelModule(ctx context.Context, feature string) error {
@@ -271,12 +293,9 @@ func (f *Firewall) loadKernelModule(ctx context.Context, feature string, autoloa
 	if name == "" {
 		return false, ErrModuleNotLoadable
 	}
-	release, err := f.legacyKeenetic(ctx, os.ReadFile, iptablesVersion)
-	if release == "" {
-		if autoload && err == nil {
-			return false, ErrModuleAutoloadUnsupported
-		}
-		return false, ErrModuleNotLoadable
+	release, err := modulePlatformRelease(ctx, f, autoload, os.ReadFile, iptablesVersion)
+	if err != nil {
+		return false, err
 	}
 	root := os.DirFS("/")
 	registration := tproxyRegistration

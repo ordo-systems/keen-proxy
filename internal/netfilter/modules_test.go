@@ -110,6 +110,58 @@ func TestCanceledKernelModuleLoadDoesNotProbe(t *testing.T) {
 	}
 }
 
+func TestModulePlatformReleasePreservesAutoloadCancellation(t *testing.T) {
+	const (
+		release = "4.9-ndm-5\n"
+		legacy  = "iptables v1.4.21\n"
+	)
+	signalKilled := errors.New("signal: killed")
+	for _, tc := range []struct {
+		name        string
+		autoload    bool
+		release     string
+		version     string
+		versionErr  error
+		cancel      bool
+		wantRelease string
+		wantErr     error
+	}{
+		{name: "autoload reports parent cancellation over killed command error", autoload: true, release: release, versionErr: signalKilled, cancel: true, wantErr: context.Canceled},
+		{name: "autoload keeps not loadable on live-parent timeout", autoload: true, release: release, versionErr: context.DeadlineExceeded, wantErr: ErrModuleNotLoadable},
+		{name: "autoload keeps unsupported for non-Keenetic release", autoload: true, release: "6.6.119\n", wantErr: ErrModuleAutoloadUnsupported},
+		{name: "autoload keeps unsupported for non-legacy iptables", autoload: true, release: release, version: "iptables v1.8.10 (nf_tables)\n", wantErr: ErrModuleAutoloadUnsupported},
+		{name: "manual keeps not loadable after cancellation", autoload: false, release: release, versionErr: signalKilled, cancel: true, wantErr: ErrModuleNotLoadable},
+		{name: "manual keeps not loadable on platform failure", autoload: false, release: release, versionErr: fs.ErrPermission, wantErr: ErrModuleNotLoadable},
+		{name: "autoload resolves legacy Keenetic release", autoload: true, release: release, version: legacy, wantRelease: "4.9-ndm-5"},
+		{name: "manual resolves legacy Keenetic release", autoload: false, release: release, version: legacy, wantRelease: "4.9-ndm-5"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			readFile := func(path string) ([]byte, error) {
+				if path != kernelRelease {
+					t.Fatalf("unexpected file read: %s", path)
+				}
+				return []byte(tc.release), nil
+			}
+			version := func(_ context.Context, name string) ([]byte, error) {
+				if name != "fixture-iptables" {
+					t.Fatalf("unexpected version command: %q", name)
+				}
+				if tc.cancel {
+					cancel()
+				}
+				return []byte(tc.version), tc.versionErr
+			}
+			firewall := &Firewall{IPTables: "fixture-iptables"}
+			gotRelease, err := modulePlatformRelease(ctx, firewall, tc.autoload, readFile, version)
+			if gotRelease != tc.wantRelease || (tc.wantErr == nil && err != nil) || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) {
+				t.Fatalf("modulePlatformRelease = (%q, %v), want (%q, %v)", gotRelease, err, tc.wantRelease, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestKernelModuleAutoloadEnrollmentRequiresRegistrationAndFirmware(t *testing.T) {
 	for _, tc := range []struct {
 		registration string

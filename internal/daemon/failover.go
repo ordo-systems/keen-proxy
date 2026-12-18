@@ -17,6 +17,8 @@ func (d *Daemon) runFailover(ctx context.Context) {
 		d.mu.Lock()
 		f := d.cfg.Failover
 		members := probeMembers(d.cfg)
+		// Capture the revision with the member snapshot; old config is not retained.
+		revision := d.cfg.Revision
 		generation, resolver := d.eng.Generation(), d.dns
 		targetGeneration := d.probeTargetGeneration
 		d.mu.Unlock()
@@ -27,7 +29,7 @@ func (d *Daemon) runFailover(ctx context.Context) {
 			// A concurrent Apply can change what the completed cycle measured,
 			// even when the engine and resolver did not restart.
 			if d.eng.Generation() == generation && d.dns == resolver && d.probeTargetGeneration == targetGeneration {
-				d.commitProbeResultsLocked(results, time.Now())
+				d.commitProbeResultsLocked(results, revision, time.Now())
 			}
 			d.mu.Unlock()
 		}
@@ -41,10 +43,15 @@ func (d *Daemon) runFailover(ctx context.Context) {
 }
 
 // commitProbeResultsLocked updates health and selects from the same probe cycle.
-func (d *Daemon) commitProbeResultsLocked(results map[string]probeResult, now time.Time) {
+// Callers must pass probeRevision captured under d.mu with probeMembers and only
+// probeAll results for those members (use empty when unknown). A matching
+// revision permits skipping membership checks only under this provenance
+// invariant; the revision alone does not prove where results came from.
+func (d *Daemon) commitProbeResultsLocked(results map[string]probeResult, probeRevision string, now time.Time) {
+	sameRevision := probeRevision != "" && probeRevision == d.cfg.Revision
 	recovering := false
 	for id, r := range results {
-		if !connectionEnabled(d.cfg, id) {
+		if !sameRevision && !connectionEnabled(d.cfg, id) {
 			continue
 		}
 		h := d.health[id]
@@ -67,12 +74,19 @@ func (d *Daemon) commitProbeResultsLocked(results map[string]probeResult, now ti
 	d.observeCommittedProbeFailureLocked(results, now)
 }
 
+// connectionProbeEligible reports whether a configured connection can be
+// probed and have probe results committed.
+func connectionProbeEligible(cfg *model.Config, cn *model.Connection) bool {
+	return !cn.Disabled && !cfg.FeedDisabled(cn.Subscription)
+}
+
 // probeMembers includes standalone profiles so UI health does not depend on failover.
 func probeMembers(cfg *model.Config) []string {
 	ids := make([]string, 0, len(cfg.Connections))
-	for _, c := range cfg.Connections {
-		if !c.Disabled && !cfg.FeedDisabled(c.Subscription) {
-			ids = append(ids, c.ID)
+	for i := range cfg.Connections {
+		cn := &cfg.Connections[i]
+		if connectionProbeEligible(cfg, cn) {
+			ids = append(ids, cn.ID)
 		}
 	}
 	return ids
@@ -80,9 +94,10 @@ func probeMembers(cfg *model.Config) []string {
 
 func connectionEnabled(cfg *model.Config, id string) bool {
 	if cfg != nil {
-		for _, cn := range cfg.Connections {
+		for i := range cfg.Connections {
+			cn := &cfg.Connections[i]
 			if cn.ID == id {
-				return !cn.Disabled && !cfg.FeedDisabled(cn.Subscription)
+				return connectionProbeEligible(cfg, cn)
 			}
 		}
 	}
@@ -320,8 +335,9 @@ func subscriptionRestoreMember(sc compile.SubscriptionChain, cur string) string 
 // pruneProbeHealthLocked discards history for removed and disabled exits.
 func (d *Daemon) pruneProbeHealthLocked() {
 	members := map[string]bool{}
-	for _, cn := range d.cfg.Connections {
-		if !cn.Disabled && !d.cfg.FeedDisabled(cn.Subscription) {
+	for i := range d.cfg.Connections {
+		cn := &d.cfg.Connections[i]
+		if connectionProbeEligible(d.cfg, cn) {
 			members[cn.ID] = true
 		}
 	}

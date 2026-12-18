@@ -117,10 +117,19 @@ func TestPick(t *testing.T) {
 }
 
 func TestProbeMembersIncludesConnectionsWithoutFallback(t *testing.T) {
-	cfg := &model.Config{Connections: []model.Connection{{ID: "wg"}, {ID: "tt"}, {ID: "backup"}}}
+	cfg := &model.Config{
+		Connections: []model.Connection{
+			{ID: "wg"},
+			{ID: "disabled", Disabled: true},
+			{ID: "tt"},
+			{ID: "paused", Subscription: "off"},
+			{ID: "backup"},
+		},
+		Subscriptions: []model.Subscription{{ID: "off", Disabled: true}},
+	}
 	got := probeMembers(cfg)
 	if !reflect.DeepEqual(got, []string{"wg", "tt", "backup"}) {
-		t.Fatalf("not all profiles are probed: %v", got)
+		t.Fatalf("not all enabled profiles are probed or disabled exclusions leaked: %v", got)
 	}
 }
 

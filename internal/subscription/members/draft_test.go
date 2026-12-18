@@ -1,4 +1,4 @@
-package daemon
+package members
 
 import (
 	"reflect"
@@ -18,7 +18,7 @@ func TestSubscriptionChangePreparation(t *testing.T) {
 			}
 		}
 		next, want := draft(), draft()
-		prepareSubscriptionChanges(nil, next)
+		PrepareDraft(nil, next)
 		if !reflect.DeepEqual(next, want) {
 			t.Errorf("initial settings or members changed: subscriptions=%+v connections=%+v", next.Subscriptions, next.Connections)
 		}
@@ -77,7 +77,7 @@ func TestSubscriptionChangePreparation(t *testing.T) {
 					wantMemberIDs = []string{"primary"}
 				}
 
-				prepareSubscriptionChanges(prev, next)
+				PrepareDraft(prev, next)
 				if !reflect.DeepEqual(next.Subscriptions, []model.Subscription{want}) {
 					t.Errorf("prepared subscriptions = %+v, want %+v", next.Subscriptions, want)
 				}
@@ -110,7 +110,7 @@ func TestSubscriptionChangePreparation(t *testing.T) {
 		wantOrder := []model.Subscription{
 			{ID: "left", URL: newURL}, {ID: "added", URL: newURL}, {ID: "right", URL: newURL}, {ID: "stable", URL: oldURL},
 		}
-		prepareSubscriptionChanges(prev, next)
+		PrepareDraft(prev, next)
 		if want := []model.Connection{stable, standalone, added}; !reflect.DeepEqual(next.Connections, want) {
 			t.Errorf("retained connections = %+v, want %+v", next.Connections, want)
 		}

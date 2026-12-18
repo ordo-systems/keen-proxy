@@ -18,6 +18,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/subscription/members"
 )
 
 // ErrStaleConfig reports a PUT whose base revision no longer matches the
@@ -104,7 +105,7 @@ func (d *Daemon) preflightApplyDraftLocked(ctx context.Context, cfg *model.Confi
 		reject(ErrPanelAccess.Error())
 		return err
 	}
-	prepareSubscriptionChanges(d.cfg, cfg)
+	members.PrepareDraft(d.cfg, cfg)
 	if err := cfg.ValidateDraftAgainst(func() *model.Config { return d.cfg }); err != nil {
 		reject("validate configuration")
 		return err

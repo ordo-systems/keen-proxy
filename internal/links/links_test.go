@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -319,6 +320,38 @@ func TestREALITYKeyShareAndFragmentBooleans(t *testing.T) {
 	}
 }
 
+// VLESS REALITY imports ignore SpiderX paths; the security value matches the
+// parser's case-insensitive normalization.
+func TestVLESSREALITYIgnoresSpiderX(t *testing.T) {
+	for name, base := range map[string]string{
+		"reality": "vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?security=reality&pbk=PUBKEY&sid=ab&fp=chrome",
+		"REALITY": "vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?security=REALITY&pbk=PUBKEY&sid=ab&fp=chrome",
+	} {
+		t.Run(name, func(t *testing.T) {
+			want, err := Parse(base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for spxName, spx := range map[string]string{
+				"encoded slash":  "spx=%2F",
+				"raw slash":      "spx=/",
+				"arbitrary path": "spx=/crawl",
+				"encoded path":   "spx=%2Fcrawl%2Fpath%3Fed%3D2048",
+			} {
+				t.Run(spxName, func(t *testing.T) {
+					got, err := Parse(base + "&" + spx)
+					if err != nil {
+						t.Fatalf("Parse with %s: %v", spx, err)
+					}
+					if !reflect.DeepEqual(got, want) {
+						t.Fatalf("outbound = %#v, expected %#v without spx", got, want)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestREALITYRejectsUnrepresentableOptions(t *testing.T) {
 	for link, want := range map[string]string{
 		"vless://u@h:443?security=reality&pbk=PUBKEY&key_share=classic":                    "key_share",
@@ -326,7 +359,9 @@ func TestREALITYRejectsUnrepresentableOptions(t *testing.T) {
 		"vless://u@h:443?security=reality&pbk=PUBKEY&fragment=10-20,tlshello":              "boolean",
 		"vless://u@h:443?security=tls&record_fragment=maybe":                               "boolean",
 		"vless://u@h:443?security=reality&pbk=PUBKEY&pqv=abc":                              "pqv",
-		"vless://u@h:443?security=reality&pbk=PUBKEY&spx=/crawl":                           "spiderX",
+		"vless://u@h:443?security=reality&pbk=PUBKEY&spx=/a&spx=/b":                        "conflicting",
+		"vless://u@h:443?security=tls&spx=/crawl":                                          "spiderX",
+		"trojan://pw@h:443?security=reality&pbk=PUBKEY&spx=/crawl":                         "spiderX",
 		"vless://u@h:443?fm=1-3":                                                           "fm",
 		"vless://u@h:443?fragment=true":                                                    "security",
 		"vless://u@h:443?security=tls&allowInsecure=1&insecure=0":                          "conflicting",

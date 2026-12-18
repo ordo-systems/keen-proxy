@@ -36,7 +36,7 @@ func firstQuery(q url.Values, names ...string) (string, bool, error) {
 	return val, set, nil
 }
 
-func rejectUnrepresentableTLS(q url.Values) error {
+func rejectUnrepresentableTLS(q url.Values, allowSpiderX bool) error {
 	for name := range q {
 		if _, _, err := firstQuery(q, name); err != nil {
 			return err
@@ -48,7 +48,9 @@ func rejectUnrepresentableTLS(q url.Values) error {
 	if fm := strings.TrimSpace(q.Get("fm")); fm != "" {
 		return fmt.Errorf("xray fragment spec fm is not supported; use fragment or record_fragment")
 	}
-	if spx := q.Get("spx"); spx != "" && spx != "/" {
+	// VLESS REALITY imports ignore spx; other links keep rejecting custom paths
+	// because sing-box has no matching client option.
+	if spx := q.Get("spx"); spx != "" && spx != "/" && !allowSpiderX {
 		return fmt.Errorf("reality spiderX (spx) is not supported")
 	}
 	return nil

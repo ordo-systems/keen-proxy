@@ -47,6 +47,25 @@ func TestParseSkipsTUICSecurityNone(t *testing.T) {
 	}
 }
 
+func TestParseLinksIgnoresSpiderX(t *testing.T) {
+	const bad = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&pqv=abc&spx=%2Fcrawl#BadPqv\n" +
+		"vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&fm=1-3&spx=%2Fcrawl#BadFm"
+	for name, link := range map[string]string{
+		"encoded slash":  "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&sid=ab&spx=%2F#Encoded",
+		"arbitrary path": "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&sid=ab&spx=%2Fcrawl%2Fpath#Arbitrary",
+	} {
+		t.Run(name, func(t *testing.T) {
+			servers, err := Parse([]byte(bad + "\n" + link))
+			if err != nil || len(servers) != 1 || servers[0].Link != link {
+				t.Fatalf("Parse = %+v, %v; want only the SpiderX link retained", servers, err)
+			}
+			if _, err := servers[0].ParseOutbound(); err != nil {
+				t.Fatalf("ParseOutbound: %v", err)
+			}
+		})
+	}
+}
+
 func TestParseLinksRejectsUnsafeXHTTPAllocationRanges(t *testing.T) {
 	const prefix = "vless://11111111-2222-3333-4444-555555555555@example.com:443?type=xhttp"
 	const safe = prefix + "&xPaddingBytes=0-4096&sessionTable=hex&sessionLength=16-256"

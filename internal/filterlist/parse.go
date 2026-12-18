@@ -49,17 +49,22 @@ func Parse(r io.Reader) (Parsed, error) {
 	sc := bufio.NewScanner(lr)
 	sc.Buffer(make([]byte, 4096), 65536)
 	var scratch [8]string
+lines:
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "!") || strings.HasPrefix(line, "[") {
+		if line == "" || strings.IndexByte("#![", line[0]) >= 0 {
 			continue
 		}
-		if strings.Contains(line, "##") || strings.Contains(line, "#@#") || strings.Contains(line, "#?#") || strings.Contains(line, "#$#") {
-			p.Skipped++
-			continue
-		}
-		if i := strings.IndexByte(line, '#'); i > 0 && (line[i-1] == ' ' || line[i-1] == '\t') {
-			line = strings.TrimSpace(line[:i])
+		if hash := strings.IndexByte(line, '#'); hash > 0 {
+			for _, marker := range [...]string{"##", "#@#", "#?#", "#$#"} {
+				if strings.Contains(line[hash:], marker) {
+					p.Skipped++
+					continue lines
+				}
+			}
+			if strings.IndexByte(" \t", line[hash-1]) >= 0 {
+				line = strings.TrimSpace(line[:hash])
+			}
 		}
 		allow := strings.HasPrefix(line, "@@||")
 		if allow {

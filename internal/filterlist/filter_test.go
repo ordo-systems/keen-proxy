@@ -98,6 +98,55 @@ func TestParseInlineComments(t *testing.T) {
 	}
 }
 
+func TestParseMarkerSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, domains, allow string
+		skipped                     int
+	}{
+		{
+			"canonical markers",
+			"ok.test\n" +
+				"@@||safe.test^\n" +
+				"block.test ##\n" +
+				"block.test #@#\n" +
+				"block.test #?#\n" +
+				"block.test #$#\n" +
+				"@@||allow.bad.test^ ##\n" +
+				"@@||allow.bad.test^ #@#\n" +
+				"@@||allow.bad.test^ #?#\n" +
+				"@@||allow.bad.test^ #$#\n",
+			"ok.test", "safe.test", 8,
+		},
+		{"late marker after inline-looking hash", "ok.test\nlate.test # comment ##\n", "ok.test", "", 1},
+		{
+			"late marker after prior bad hash",
+			"ok.test\n" +
+				"0.0.0.0 good.test bad#x # comment #@#\n",
+			"ok.test", "", 1,
+		},
+		{"leading ignores do not skip", "ok.test\n#lead ##\n!lead #@#\n[lead #?#]\n", "ok.test", "", 0},
+		{"separated and split markers", "ok.test\nseparated.test #?# .ad\nsplit.test #? #\n", "ok.test split.test", "", 1},
+		{"nbsp is not inline whitespace", "ok.test\nascii.test # note\ntab.test\t# note\nunicode.test\u00a0# note\n", "ascii.test ok.test tab.test", "", 1},
+		{"first hash only on hosts line", "ok.test\n0.0.0.0 host.test bad#x # trailing.test\n", "host.test ok.test trailing.test", "", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := Parse(strings.NewReader(tc.input))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Join(p.Domains, " "); got != tc.domains {
+				t.Fatalf("domains = %q, want %q", got, tc.domains)
+			}
+			if got := strings.Join(p.Allow, " "); got != tc.allow {
+				t.Fatalf("allow = %q, want %q", got, tc.allow)
+			}
+			if p.Skipped != tc.skipped {
+				t.Fatalf("skipped = %d, want %d", p.Skipped, tc.skipped)
+			}
+		})
+	}
+}
+
 func TestParseRuleLimit(t *testing.T) {
 	block := strings.Repeat("a.test\n", MaxRules-2)
 	allow := strings.Repeat("@@||allow.test^\n", 2)

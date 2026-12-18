@@ -177,7 +177,7 @@ func demoRouteGeoException(cfg *model.Config) (*model.Group, string) {
 func tagsOf(g model.Group) string {
 	var tags []string
 	for c := range g.ActiveCountries() {
-		tags = append(tags, "geoip-"+strings.ToLower(c))
+		tags = append(tags, compile.CountryTagPrefix+strings.ToLower(c))
 	}
 	for c := range g.ActiveCategories() {
 		tags = append(tags, compile.CategoryTagPrefix+strings.ToLower(c))

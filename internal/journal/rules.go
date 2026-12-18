@@ -15,8 +15,6 @@ import (
 // Rule-set tags emitted by internal/compile.
 const (
 	tagGroup         = "group-"
-	tagGeoIP         = "geoip-"
-	tagGeoCat        = "geocat-"
 	tagClientOff     = "clients-off"
 	tagClientFull    = "clients-full-"
 	tagClientSplt    = "clients-split"
@@ -88,7 +86,7 @@ func DescribeRuleWithClientClasses(cfg *model.Config, rule string, classBases ma
 			}
 		case strings.HasPrefix(t, compile.NativeRuleSetTagPrefix):
 			what = nativeSRSGroup(cfg, profile, tags)
-		case strings.HasPrefix(t, tagGeoIP), strings.HasPrefix(t, tagGeoCat):
+		case strings.HasPrefix(t, compile.CountryTagPrefix), strings.HasPrefix(t, compile.CategoryTagPrefix):
 			what = countryGroup(cfg, profile, tags, invert)
 		}
 	}
@@ -174,10 +172,10 @@ group:
 func countryGroup(cfg *model.Config, profile *model.NDMSProfile, tags []string, invert bool) string {
 	var codes, cats []string
 	for _, t := range tags {
-		if c, ok := strings.CutPrefix(t, tagGeoCat); ok {
+		if c, ok := strings.CutPrefix(t, compile.CategoryTagPrefix); ok {
 			cats = append(cats, strings.ToUpper(c))
 		} else {
-			codes = append(codes, strings.ToUpper(strings.TrimPrefix(t, tagGeoIP)))
+			codes = append(codes, strings.ToUpper(strings.TrimPrefix(t, compile.CountryTagPrefix)))
 		}
 	}
 	all := strings.Join(append(append([]string{}, codes...), cats...), ", ")

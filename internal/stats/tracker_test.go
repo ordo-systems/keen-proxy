@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/adapter"
@@ -120,6 +121,9 @@ func TestTrackerCountsAndSamples(t *testing.T) {
 	defer client.Close()
 	meta := adapter.InboundContext{Domain: "YouTube.com", Destination: M.SocksaddrFrom(netip.MustParseAddr("142.250.1.1"), 443)}
 	c := tr.RoutedConnection(context.Background(), inbound, meta, nil, fakeOut{tag: "fi"})
+	if tr.Idle() {
+		t.Fatal("restart gate idle while the routed connection is active")
+	}
 
 	// The device sends 100 bytes (upload) and receives 300 bytes (download).
 	go func() { client.Write(make([]byte, 100)); io.ReadFull(client, make([]byte, 300)) }()
@@ -147,6 +151,9 @@ func TestTrackerCountsAndSamples(t *testing.T) {
 	}
 
 	c.Close()
+	if !tr.Idle() {
+		t.Fatal("restart gate still active after the routed connection closed")
+	}
 	tr.sample(time.Now())
 	o = tr.Snapshot(false).Outbounds[0]
 	if o.Active != 0 || o.Unique != 0 || o.PeakUniq != 1 || o.Down != 0 {
@@ -159,6 +166,34 @@ func TestTrackerCountsAndSamples(t *testing.T) {
 	if h, _ := tr.Hosts("fi", "nomatch", 10); len(h) != 0 {
 		t.Errorf("filter: %+v", h)
 	}
+}
+
+func TestTrackerRunStopsOnCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := NewTracker()
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			tr.Run(ctx)
+		}()
+		synctest.Wait() // Park Run before cancelling; no fake time has elapsed.
+		select {
+		case <-done:
+			t.Fatal("Run returned before context cancellation")
+		default:
+		}
+		cancel()
+		synctest.Wait()
+		// A regression that ignores cancellation leaves Run parked on its
+		// ticker; fail immediately instead of blocking the test.
+		select {
+		case <-done:
+		default:
+			t.Fatal("Run did not return after context cancellation")
+		}
+	})
 }
 
 func TestEvictsOldHosts(t *testing.T) {

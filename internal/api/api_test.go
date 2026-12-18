@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -476,17 +477,38 @@ func TestParseLink(t *testing.T) {
 	if w.Code != http.StatusUnprocessableEntity {
 		t.Errorf("invalid transport: %d %s", w.Code, w.Body)
 	}
-	w = do(t, s.Handler(), "POST", "/api/links/parse", `{"link":"`+ttPreviewLink()+`"}`, "secret", lan)
-	json.Unmarshal(w.Body.Bytes(), &got)
-	if w.Code != 200 || got["type"] != "link" || got["protocol"] != "trusttunnel" || got["name"] != "Finland" || got["server"] != "203.0.113.50" || got["tls"] != true {
-		t.Errorf("tt preview: %d %v", w.Code, got)
+	for _, tc := range []struct{ name, link, wantName string }{
+		{"no fragment", ttPreviewLink(), "Finland"},
+		{"escaped fragment", ttPreviewLink() + "#Escaped%20Name", "Escaped Name"},
+		{"empty fragment", ttPreviewLink() + "#", "Finland"},
+		{"malformed fragment", ttPreviewLink() + "#%zz", "Finland"},
+	} {
+		w = do(t, s.Handler(), "POST", "/api/links/parse", `{"link":"`+tc.link+`"}`, "secret", lan)
+		var preview map[string]any
+		json.Unmarshal(w.Body.Bytes(), &preview)
+		want := map[string]any{
+			"type": "link", "name": tc.wantName, "protocol": "trusttunnel",
+			"server": "203.0.113.50", "port": float64(443), "tls": true,
+		}
+		if w.Code != http.StatusOK || !reflect.DeepEqual(preview, want) {
+			t.Errorf("tt preview %s: %d %v, want %v", tc.name, w.Code, preview, want)
+		}
 	}
-	if _, ok := got["password"]; ok {
-		t.Errorf("preview exposed credentials: %v", got)
+	wantRejected := map[string]any{"error": "client_random_prefix is not supported; a server with that rule drops the TLS handshake. Export a link without client_random rules"}
+	bad := do(t, s.Handler(), "POST", "/api/links/parse", `{"link":"`+ttPreviewLink(ttField{0x0B, "aa"})+"#IgnoredName"+`"}`, "secret", lan)
+	var rejected map[string]any
+	err := json.Unmarshal(bad.Body.Bytes(), &rejected)
+	if err != nil || bad.Code != http.StatusUnprocessableEntity || !reflect.DeepEqual(rejected, wantRejected) {
+		t.Errorf("invalid tt preview: %d %v (%v), want 422 %v", bad.Code, rejected, err, wantRejected)
 	}
 }
 
-func ttPreviewLink() string {
+type ttField struct {
+	tag byte
+	val string
+}
+
+func ttPreviewLink(extra ...ttField) string {
 	var b []byte
 	field := func(tag byte, v string) { b = append(append(b, tag, byte(len(v))), v...) }
 	field(0x01, "vpn.example.com")
@@ -494,6 +516,9 @@ func ttPreviewLink() string {
 	field(0x05, "user")
 	field(0x06, "pass")
 	field(0x0C, "Finland")
+	for _, f := range extra {
+		field(f.tag, f.val)
+	}
 	return "tt://?" + base64.RawURLEncoding.EncodeToString(b)
 }
 

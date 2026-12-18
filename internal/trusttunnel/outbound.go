@@ -14,20 +14,27 @@ import (
 // Verification, a supplied certificate, SNI, and the dialed endpoint address
 // are preserved. Options the native outbound cannot represent are rejected.
 func ParseOutbound(link string) (map[string]any, error) {
+	out, _, err := ParseOutboundWithName(link)
+	return out, err
+}
+
+// ParseOutboundWithName is ParseOutbound plus the decoded TLV display name.
+// The name is returned only when outbound validation succeeds.
+func ParseOutboundWithName(link string) (map[string]any, string, error) {
 	ep, err := ParseLink(link)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if err := rejectUnsupported(ep); err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	host, port, err := dialAddress(ep.Addresses)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	tlsOpts, err := tlsOptions(ep)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	out := map[string]any{
 		"type":        "trusttunnel",
@@ -40,7 +47,7 @@ func ParseOutbound(link string) (map[string]any, error) {
 	if ep.HTTP3 {
 		out["quic"] = true
 	}
-	return out, nil
+	return out, ep.Name, nil
 }
 
 func rejectUnsupported(ep Endpoint) error {

@@ -515,16 +515,14 @@ func (s *Server) parseLink(w http.ResponseWriter, r *http.Request) {
 	}
 	link := strings.TrimSpace(req.Link)
 	if strings.HasPrefix(link, "tt://") {
-		outbound, err := trusttunnel.ParseOutbound(link)
+		outbound, tlvName, err := trusttunnel.ParseOutboundWithName(link)
 		if err != nil {
 			writeError(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}
 		name := links.Name(link)
 		if name == "" {
-			if ep, err := trusttunnel.ParseLink(link); err == nil {
-				name = ep.Name
-			}
+			name = tlvName
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"type": model.ConnLink, "name": name, "protocol": "trusttunnel",

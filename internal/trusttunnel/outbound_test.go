@@ -130,6 +130,7 @@ func TestParseOutboundRejectsUnrepresentableOptions(t *testing.T) {
 		0x02: []byte("203.0.113.8:443"),
 		0x05: []byte("user"),
 		0x06: []byte("pass"),
+		0x0C: []byte("Finland"),
 	}
 	cases := []struct {
 		name string
@@ -155,9 +156,13 @@ func TestParseOutboundRejectsUnrepresentableOptions(t *testing.T) {
 			if tc.name == "anti-dpi http3" && !quicAllowed() {
 				tc.want = "HTTP/3"
 			}
-			_, err := ParseOutbound(endpointLink(fields, nil))
+			link := endpointLink(fields, nil)
+			_, err := ParseOutbound(link)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+			if out, name, err := ParseOutboundWithName(link); out != nil || name != "" || err == nil {
+				t.Fatalf("ParseOutboundWithName = %#v, %q, %v; want nil, empty, error", out, name, err)
 			}
 		})
 	}

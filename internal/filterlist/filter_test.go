@@ -2,10 +2,13 @@ package filterlist
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
@@ -81,5 +84,74 @@ func TestParseFieldBoundariesAndReuse(t *testing.T) {
 	}
 	if len(p.Allow) != 0 || p.Skipped != 1 {
 		t.Fatalf("allow = %v, skipped = %d, want [] and 1", p.Allow, p.Skipped)
+	}
+}
+
+func TestParseInlineComments(t *testing.T) {
+	input := "ads.test # space comment\ntracker.test\t# tab comment\n@@||safe.test^ # allow comment\n"
+	p, err := Parse(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(p.Domains, " ") != "ads.test tracker.test" || strings.Join(p.Allow, " ") != "safe.test" || p.Skipped != 0 {
+		t.Fatalf("Parse() = %#v", p)
+	}
+}
+
+func TestParseRuleLimit(t *testing.T) {
+	block := strings.Repeat("a.test\n", MaxRules-2)
+	allow := strings.Repeat("@@||allow.test^\n", 2)
+	atLimit := block + allow
+	p, err := Parse(strings.NewReader(atLimit))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Domains) != 1 || p.Domains[0] != "a.test" || len(p.Allow) != 1 || p.Allow[0] != "allow.test" || p.Skipped != 0 {
+		t.Fatalf("at MaxRules: domains=%d allow=%d skipped=%d", len(p.Domains), len(p.Allow), p.Skipped)
+	}
+	p, err = Parse(io.MultiReader(strings.NewReader(atLimit), strings.NewReader("a.test\n")))
+	if err == nil || err.Error() != "at most 200000 rules" {
+		t.Fatalf("over MaxRules error = %v", err)
+	}
+	if len(p.Domains) != 0 || len(p.Allow) != 0 || p.Skipped != 0 {
+		t.Fatalf("over MaxRules returned partial result: domains=%d allow=%d skipped=%d", len(p.Domains), len(p.Allow), p.Skipped)
+	}
+}
+
+func TestParseByteLimit(t *testing.T) {
+	chunk := "#" + strings.Repeat("x", 4094) + "\n"
+	stream := func(n int64) io.Reader {
+		readers := make([]io.Reader, 0, MaxBytes/len(chunk)+2)
+		readers = append(readers, strings.NewReader("ads.test\n"))
+		for i := 0; i < MaxBytes+1; i += len(chunk) {
+			readers = append(readers, strings.NewReader(chunk))
+		}
+		return io.LimitReader(io.MultiReader(readers...), n)
+	}
+	p, err := Parse(stream(MaxBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.Domains) != 1 || p.Domains[0] != "ads.test" || len(p.Allow) != 0 || p.Skipped != 0 {
+		t.Fatalf("at MaxBytes: domains=%d allow=%d skipped=%d", len(p.Domains), len(p.Allow), p.Skipped)
+	}
+	p, err = Parse(stream(MaxBytes + 1))
+	if err == nil || err.Error() != "list exceeds 8 MiB" {
+		t.Fatalf("over MaxBytes error = %v", err)
+	}
+	if len(p.Domains) != 0 || len(p.Allow) != 0 || p.Skipped != 0 {
+		t.Fatalf("over MaxBytes returned partial result: domains=%d allow=%d skipped=%d", len(p.Domains), len(p.Allow), p.Skipped)
+	}
+}
+
+func TestParseLateReadError(t *testing.T) {
+	readErr := errors.New("late read failure")
+	input := "ads.test\nbad-prefix skip.test\n@@||allowed.test^\n"
+	p, err := Parse(io.MultiReader(strings.NewReader(input), iotest.ErrReader(readErr)))
+	if !errors.Is(err, readErr) {
+		t.Fatalf("err = %v, want %v", err, readErr)
+	}
+	if len(p.Domains) != 0 || len(p.Allow) != 0 || p.Skipped != 0 {
+		t.Fatalf("returned partial result: %#v", p)
 	}
 }

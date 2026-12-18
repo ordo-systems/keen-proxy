@@ -393,6 +393,7 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			}
 			before := d.FirewallStatus(ctx)
 			core, dns := d.eng.Generation(), d.Status(ctx).DNS
+			listener := d.dns
 			failure := errors.New("synthetic native " + stage + " failure")
 			switch stage {
 			case "foreign_scope":
@@ -412,14 +413,10 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			}
 			next := d.Config()
 			next.Firewall.Backend = model.FirewallBackendNFTables
-			// Reserve both transports on loopback. Apply still binds the
-			// wildcard, so non-loopback binds and the handoff can still collide.
-			udp, tcp := listenDNSPair(t)
-			runner.dnsPort = netip.MustParseAddrPort(tcp.Addr().String()).Port()
-			next.DNS.Listen = "0.0.0.0:" + strconv.Itoa(int(runner.dnsPort))
-			if err := errors.Join(udp.Close(), tcp.Close()); err != nil {
-				t.Fatalf("release DNS port reservation: %v", err)
-			}
+			// Pin the legacy listener's original port-zero address to a fixed
+			// port; the legacy listener holds the port until Apply closes it.
+			runner.dnsPort = netip.MustParseAddrPort(dns).Port()
+			next.DNS.Listen = dns
 			err = d.Apply(ctx, next)
 			if stage == "foreign_scope" {
 				if err == nil || !strings.Contains(err.Error(), "keenproxy_scope") ||
@@ -434,6 +431,10 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			} else if !errors.Is(err, failure) {
 				t.Fatalf("native migration returned %v, want %v", err, failure)
 			}
+			if d.Config().DNS.Listen != cfg.DNS.Listen || d.Status(ctx).DNS == "" {
+				t.Fatalf("failed migration did not restore legacy DNS listener: config=%q status=%q",
+					d.Config().DNS.Listen, d.Status(ctx).DNS)
+			}
 			got := d.FirewallStatus(ctx)
 			if got.State != "active" || got.Backend != "iptables" || runner.missing || d.Config().Firewall.EffectiveBackend() != "iptables" {
 				t.Fatalf("legacy firewall not restored: %+v, legacy jump missing=%t", got, runner.missing)
@@ -444,7 +445,7 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 					wantChecks = 1
 				}
 				if runner.nftChecks != wantChecks || runner.nftCommits != 0 || runner.applyCalls != 1 ||
-					d.eng.Generation() != core || d.Status(ctx).DNS != dns || *before.Generation != *got.Generation {
+					d.eng.Generation() != core || d.dns != listener || d.Status(ctx).DNS != dns || *before.Generation != *got.Generation {
 					t.Fatal("preflight rejection disturbed active legacy dependencies")
 				}
 			} else if stage == "commit" && (runner.nftCommits != 1 || runner.applyCalls != 2) {

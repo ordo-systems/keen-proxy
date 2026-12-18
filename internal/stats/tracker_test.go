@@ -394,3 +394,73 @@ func TestTrackerCollapsesOversizedAndInvalidHosts(t *testing.T) {
 		t.Errorf("collapsed host = %+v, want Host=%q Requests=%d", hosts[0], InvalidHost, len(inputs))
 	}
 }
+
+func TestTopHostsRankingLimitsBoundariesAndEmpty(t *testing.T) {
+	tr := NewTracker()
+	fixtures := make([]Host, 13)
+	for i := range fixtures {
+		fixtures[i] = Host{
+			Host:     "host-" + strconv.Itoa(i) + ".example",
+			Requests: int64(i + 1),
+			Down:     int64(13 - i),
+			Up:       int64((i*5+3)%13 + 1),
+			LastSeen: int64(1_700_000_000_000) + int64((i*7+5)%13+1),
+		}
+		c := tr.open(adapter.InboundContext{Domain: fixtures[i].Host}, "direct")
+		c.host.requests.Store(fixtures[i].Requests)
+		c.host.down.Store(fixtures[i].Down)
+		c.host.up.Store(fixtures[i].Up)
+		c.host.lastSeen.Store(fixtures[i].LastSeen)
+		tr.close(c)
+	}
+	snap := tr.Snapshot(false)
+	wantTop := []Host{fixtures[12], fixtures[11], fixtures[10], fixtures[9], fixtures[8]}
+	if len(snap.Outbounds) != 1 || !slices.Equal(snap.Outbounds[0].Top, wantTop) {
+		t.Fatalf("Snapshot Top = %+v, want %+v", snap.Outbounds, wantTop)
+	}
+	for _, tc := range []struct{ limit, rows int }{{-1, 13}, {0, 13}, {1, 1}, {5, 5}, {10, 10}, {11, 11}, {20, 13}} {
+		got, total := tr.Hosts("direct", "", tc.limit)
+		if total != len(fixtures) || !slices.Equal(got, fixtures[:tc.rows]) {
+			t.Fatalf("Hosts(limit=%d) = %+v total %d, want %d rows total %d", tc.limit, got, total, tc.rows, len(fixtures))
+		}
+	}
+	empty := NewTracker()
+	empty.mu.Lock()
+	empty.outboundLocked("empty")
+	empty.mu.Unlock()
+	if top := empty.Snapshot(false).Outbounds[0].Top; top == nil || len(top) != 0 {
+		t.Fatalf("empty Snapshot Top = %#v, want non-nil empty", top)
+	}
+	for _, tc := range []struct {
+		tr    *Tracker
+		tag   string
+		query string
+	}{{empty, "empty", ""}, {empty, "empty", "x"}, {tr, "missing", ""}, {tr, "direct", "nomatch"}} {
+		if got, total := tc.tr.Hosts(tc.tag, tc.query, 5); got == nil || len(got) != 0 || total != 0 {
+			t.Fatalf("Hosts(%q, %q) = %#v total %d, want non-nil empty and total 0", tc.tag, tc.query, got, total)
+		}
+	}
+}
+
+func TestTopHostsTiesAtCutoff(t *testing.T) {
+	tr := NewTracker()
+	scores := []int64{90, 60, 60, 50}
+	for i, score := range scores {
+		c := tr.open(adapter.InboundContext{Domain: "tie-" + strconv.Itoa(i) + ".example"}, "direct")
+		c.host.down.Store(score)
+		tr.close(c)
+	}
+	got, total := tr.Hosts("direct", "", 2)
+	if total != 4 || len(got) != 2 {
+		t.Fatalf("Hosts = %+v total %d, want 2 rows total 4", got, total)
+	}
+	if got[0].Host != "tie-0.example" || got[0].Down != 90 {
+		t.Fatalf("leader = %+v, want tie-0.example with Down 90", got[0])
+	}
+	if got[1].Host != "tie-1.example" && got[1].Host != "tie-2.example" {
+		t.Fatalf("runner-up = %+v, want one of the tied Down 60 hosts", got[1])
+	}
+	if got[1].Down != 60 {
+		t.Fatalf("runner-up = %+v, want Down 60", got[1])
+	}
+}

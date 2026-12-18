@@ -59,12 +59,14 @@ func DescribeRuleWithClientClasses(cfg *model.Config, rule string, classBases ma
 			t = base
 		}
 		switch {
-		case t == tagClientOff && bound:
+		case t == tagClientOff:
 			// Bound Full Direct shares the base Direct rule with OFF,
 			// but only Full Direct can have a bound class.
-			who = "device in full Direct mode"
-		case t == tagClientOff:
-			who = "device excluded"
+			if bound {
+				who = "device in full Direct mode"
+			} else {
+				who = "device excluded"
+			}
 		case strings.HasPrefix(t, tagClientFull):
 			who = "device in full tunnel"
 		case t == tagClientSplt:
@@ -95,14 +97,16 @@ func DescribeRuleWithClientClasses(cfg *model.Config, rule string, classBases ma
 			who = networkLabel(cfg, list(m[1]), what != "")
 		}
 	}
-	switch {
-	case who != "" && what != "":
-		return who + ": " + what
-	case what != "":
+	if what != "" {
+		if who != "" {
+			return who + ": " + what
+		}
 		return what
-	case who == "device":
+	}
+	if who == "device" {
 		return "device: no group matched — direct"
-	case who != "":
+	}
+	if who != "" {
 		return who
 	}
 	return rule

@@ -686,13 +686,19 @@ func TestDescribeNDMSProfileRule(t *testing.T) {
 	classes := map[string]string{
 		"bound-profile": "clients-profile-0",
 		"bound-full":    "clients-full-fi",
+		"bound-direct":  "clients-off",
 	}
 	for raw, want := range map[string]string{
-		"rule_set=clients-profile-0 && !(rule_set=geoip-ru)": "device: group «Assigned» (all except RU)",
-		"rule_set=clients-profile-0":                         "device: no group matched — direct",
-		"rule_set=bound-profile && !(rule_set=geoip-ru)":     "device: group «Assigned» (all except RU)",
-		"rule_set=bound-full":                                "device in full tunnel",
-		"rule_set=unmapped-bound-lookalike":                  "rule_set=unmapped-bound-lookalike",
+		"rule_set=clients-profile-0 && !(rule_set=geoip-ru)":                      "device: group «Assigned» (all except RU)",
+		"rule_set=clients-profile-0":                                              "device: no group matched — direct",
+		"rule_set=bound-profile && !(rule_set=geoip-ru)":                          "device: group «Assigned» (all except RU)",
+		"rule_set=bound-full":                                                     "device in full tunnel",
+		"rule_set=unmapped-bound-lookalike":                                       "rule_set=unmapped-bound-lookalike",
+		"rule_set=bound-direct":                                                   "device in full Direct mode",
+		"rule_set=bound-direct && rule_set=group-1":                               "device in full Direct mode: group «Assigned»",
+		"source_ip_cidr=192.168.7.0/24 rule_set=bound-direct":                     "device in full Direct mode",
+		"source_ip_cidr=192.168.7.0/24 rule_set=bound-direct && rule_set=group-1": "device in full Direct mode: group «Assigned»",
+		"source_ip_cidr=192.168.7.0/24 rule_set=group-1":                          "network 192.168.7.0/24: group «Assigned»",
 	} {
 		if got := DescribeRuleWithClientClasses(cfg, raw, classes); got != want {
 			t.Errorf("%q: got %q; want %q", raw, got, want)

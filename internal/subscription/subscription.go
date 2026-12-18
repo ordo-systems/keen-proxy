@@ -52,11 +52,9 @@ func Parse(body []byte) ([]Server, error) {
 	if looksLikeClash(text) {
 		return parseClash(text)
 	}
-	if decoded, ok := decodeBase64(text); ok {
-		text = decoded
-		if looksLikeClash(text) {
-			return parseClash(text)
-		}
+	text, isClash := unwrapBase64(text)
+	if isClash {
+		return parseClash(text)
 	}
 	var out []Server
 	seen := map[[32]byte]bool{}
@@ -95,10 +93,10 @@ func Parse(body []byte) ([]Server, error) {
 	return out, nil
 }
 
-// decodeBase64 accepts standard and URL alphabets with or without padding,
-// ignoring the whitespace some providers insert. Only recognize decoded
-// content that looks like a link list or a Clash subscription.
-func decodeBase64(text string) (string, bool) {
+// unwrapBase64 returns decoded Clash or link-list text, or the original text
+// when unrecognized. The bool reports Clash even when the decoded payload also
+// contains URLs.
+func unwrapBase64(text string) (payload string, clash bool) {
 	stripped := strings.Map(func(r rune) rune {
 		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
 			return -1
@@ -111,11 +109,12 @@ func decodeBase64(text string) (string, bool) {
 			continue
 		}
 		decoded := strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff"))
-		if strings.Contains(decoded, "://") || looksLikeClash(decoded) {
-			return decoded, true
+		isClash := looksLikeClash(decoded)
+		if isClash || strings.Contains(decoded, "://") {
+			return decoded, isClash
 		}
 	}
-	return "", false
+	return text, false
 }
 
 // maxJSONEntries bounds how many entries one feed may make the parser scan,

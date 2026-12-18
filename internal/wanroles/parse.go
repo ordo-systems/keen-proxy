@@ -123,7 +123,7 @@ func parsePolicyEgress(raw []byte) []string {
 	var destination, defaultRoute, viaGateway, inPolicy bool
 	routeColumn, fieldColumn := -1, -1
 	flush := func() {
-		if routeColumn >= 0 && destination && (defaultRoute || viaGateway) {
+		if destination && (defaultRoute || viaGateway) {
 			out = append(out, refs...)
 		}
 		refs = refs[:0]
@@ -145,11 +145,13 @@ func parsePolicyEgress(raw []byte) []string {
 		if i <= routeColumn {
 			flush()
 		}
-		if key == "route" && value == "" && routeColumn < 0 {
-			routeColumn = i
+		if routeColumn < 0 {
+			if key == "route" && value == "" {
+				routeColumn = i
+			}
 			continue
 		}
-		if routeColumn < 0 || fieldColumn >= 0 && i != fieldColumn {
+		if fieldColumn >= 0 && i != fieldColumn {
 			continue
 		}
 		fieldColumn = i

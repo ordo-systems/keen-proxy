@@ -2,6 +2,7 @@ package wanroles
 
 import (
 	"maps"
+	"slices"
 	"testing"
 )
 
@@ -182,5 +183,37 @@ Interface, name = Second:
 			got := fixtureView(testLinks("br3", "br4", "wlan2"), tt.raw, "", nil)
 			checkProtected(t, got, tt.want...)
 		})
+	}
+}
+
+// One aligned policy trace pins state resets across orphan fields, repeated
+// headers, truncated routes, connected LAN routes, and EOF; no route may bleed
+// destination, gateway, or interface refs into a later route.
+func TestParsePolicyEgressTrace(t *testing.T) {
+	const trace = `          interface: orphan
+policy, name = Policy0:
+        destination: 0.0.0.0/0
+            gateway: 198.51.100.1
+          interface: orphan0
+    route:
+        destination: 203.0.113.0/24
+            gateway: 198.51.100.1
+          interface: first
+policy, name = Policy0:
+    route:
+        destination: 0.0.0.0/0
+    route:
+            gateway: 198.51.100.1
+          interface: leakdest
+    route:
+        destination: 192.0.2.0/24
+          interface: lan0
+    route:
+        destination: 0.0.0.0/0
+            gateway: 0.0.0.0
+          interface: second`
+	got := parsePolicyEgress([]byte(trace))
+	if !slices.Equal(got, []string{"first", "second"}) {
+		t.Fatalf("parsePolicyEgress = %#v, want [first second]", got)
 	}
 }

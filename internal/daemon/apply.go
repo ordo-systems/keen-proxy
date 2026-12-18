@@ -15,6 +15,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/catalog"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
+	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
@@ -99,7 +100,9 @@ func configApplied(err error) bool {
 }
 
 // preflightApplyDraftLocked authorizes the edit before normalizing subscriptions
-// and validating against the current configuration.
+// and validating against the current configuration, then checks router sources,
+// retained GeoSite selections, and the compiled plan without changing runtime
+// state. The runtime preflight remains separate.
 func (d *Daemon) preflightApplyDraftLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
 	if err := CheckPanelAccess(ctx, d.cfg, cfg); err != nil {
 		reject(ErrPanelAccess.Error())
@@ -110,12 +113,6 @@ func (d *Daemon) preflightApplyDraftLocked(ctx context.Context, cfg *model.Confi
 		reject("validate configuration")
 		return err
 	}
-	return d.preflightApplySourcesLocked(ctx, cfg, reject)
-}
-
-// preflightApplySourcesLocked checks router addresses and interfaces and
-// prevents retained GeoSite selections from silently changing feed or parser.
-func (d *Daemon) preflightApplySourcesLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
 	if err := ValidateDirectSources(cfg, d.DirectSources); err != nil {
 		reject(err.Error())
 		return err
@@ -132,33 +129,29 @@ func (d *Daemon) preflightApplySourcesLocked(ctx context.Context, cfg *model.Con
 			return err
 		}
 	}
-	return d.preflightApplyPlanLocked(ctx, cfg, reject)
-}
-
-// preflightApplyPlanLocked catches compile errors and validates transports the
-// compiler temporarily replaced with block outbounds, before changing runtime state.
-func (d *Daemon) preflightApplyPlanLocked(ctx context.Context, cfg *model.Config, reject func(string)) error {
 	plan, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir, NativeRuleSetDir: d.nativeSRSDir})
 	if err != nil {
 		reject(configFailureReason(atConfigStage(err, "compile configuration")))
 		return err
 	}
-	if plan.BlockedRouterTransports {
-		raw, err := compile.ConnectionValidationConfig(cfg)
-		if err == nil {
-			err = engine.Validate(ctx, raw)
-		}
-		if err != nil {
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return ctxErr
-			}
-			// Constructor errors may contain secrets from connection parameters.
-			err = errors.New("core rejected connection parameters: check type, required fields, and keys")
-			reject(err.Error())
-			return err
-		}
+	if !plan.BlockedRouterTransports {
+		return nil
 	}
-	return nil
+	// Validate transports the compiler temporarily replaced with block outbounds.
+	raw, err := compile.ConnectionValidationConfig(cfg)
+	if err == nil {
+		err = engine.Validate(ctx, raw)
+	}
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	// Constructor errors may contain secrets from connection parameters.
+	err = errors.New("core rejected connection parameters: check type, required fields, and keys")
+	reject(err.Error())
+	return err
 }
 
 func applyActor(ctx context.Context) (by, from string) {
@@ -174,6 +167,17 @@ func (d *Daemon) applyAdmissionLocked(ctx context.Context) error {
 		return errDaemonStopping
 	}
 	return ctx.Err()
+}
+
+// applyAttemptState holds the runtime values replaced by one applied
+// configuration so a failed attempt can restore what it changed. Neighbors and
+// the rollback checkpoint are captured before the neighbor refresh; selections
+// and health are captured after it.
+type applyAttemptState struct {
+	neighbors devices.Neighbors
+	active    map[string]string
+	health    map[string]*health
+	rollback  applyRollbackCheckpoint
 }
 
 // applyConfigLocked is shared by draft Apply and saved recovery.
@@ -199,21 +203,24 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	prev := d.cfg
 	changes := configChanges(prev, cfg)
 	activation := d.startupBlocked
-	neighbors := d.neighbors
-	rollback := d.captureApplyRollbackLocked(prev)
+	attempt := applyAttemptState{
+		neighbors: d.neighbors,
+		rollback:  d.captureApplyRollbackLocked(prev),
+	}
 	if err := d.refreshApplyNeighborsLocked(cfg, topology.Ingress.Interfaces, save); err != nil {
 		reject(err.Error())
 		return err
 	}
 	routing, _ := d.runtimeNDMSCandidateLocked(cfg)
-	active, healthBefore := d.active, d.health
+	attempt.active, attempt.health = d.active, d.health
 	d.stageApplySubscriptionSelectionsLocked(prev, cfg)
 	if err := d.applyProtectedLocked(ctx, cfg, topology, routing, true); err != nil {
-		d.active, d.health = active, healthBefore
+		// Restore the attempt's staged runtime state before recovery.
+		d.active, d.health = attempt.active, attempt.health
 		// Keep the previous bindings unless the rollback topology changes their
 		// eligible interfaces. Never compile with neighbors from the draft.
-		d.neighbors = neighbors
-		err, entry := d.recoverProtectedApplyFailureLocked(err, rollback, activation != nil)
+		d.neighbors = attempt.neighbors
+		err, entry := d.recoverProtectedApplyFailureLocked(err, attempt.rollback, activation != nil)
 		if entry != nil {
 			entry.Actor = by
 			entry.Details += from
@@ -226,7 +233,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 	var saveErr error
 	if activation != nil {
 		if err := d.finishRecoveryApplyLocked(ctx, cfg, save); err != nil {
-			d.neighbors = neighbors
+			d.neighbors = attempt.neighbors
 			d.restoreInactiveLocked(prev)
 			reason := configFailureReason(err)
 			var savedFailure *savedRecoveryActivationError

@@ -5,6 +5,11 @@ import (
 	"strings"
 )
 
+// connectionInactive reports whether cn is disabled directly or through its subscription feed.
+func (c *Config) connectionInactive(cn *Connection) bool {
+	return cn.Disabled || c.FeedDisabled(cn.Subscription)
+}
+
 // ActiveChain retains fallback order while bypassing disabled profiles. An empty
 // effective chain blocks traffic; it must never become an implicit direct exit.
 func (c *Config) ActiveChain(id string) []string {
@@ -15,8 +20,9 @@ func (c *Config) ActiveChain(id string) []string {
 			active = append(active, member)
 			continue
 		}
-		for _, cn := range c.Connections {
-			if cn.ID == member && !cn.Disabled && !c.FeedDisabled(cn.Subscription) {
+		for i := range c.Connections {
+			cn := &c.Connections[i]
+			if cn.ID == member && !c.connectionInactive(cn) {
 				active = append(active, member)
 				break
 			}

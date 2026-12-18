@@ -68,7 +68,7 @@ const SubscriptionTagPrefix = "subscription-"
 // FailoverSelectorTag returns the fallback selector tag for cn, or the empty
 // string when cn has no selector.
 func (c *Config) FailoverSelectorTag(cn *Connection) string {
-	if cn.Fallback == "" && !cn.Disabled && !c.FeedDisabled(cn.Subscription) {
+	if cn.Fallback == "" && !c.connectionInactive(cn) {
 		return ""
 	}
 	return FailoverTagPrefix + cn.ID

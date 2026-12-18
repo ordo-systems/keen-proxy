@@ -812,7 +812,7 @@ func (c *Config) ValidateDraftAgainst(current func() *Config) error {
 func (c *Config) draftRejectedLinkPolicy(current func() *Config) func(*Connection) bool {
 	var saved *Config
 	return func(cn *Connection) bool {
-		if !c.draftConnectionInactive(cn) {
+		if !c.connectionInactive(cn) {
 			return false
 		}
 		if current != nil {
@@ -824,16 +824,11 @@ func (c *Config) draftRejectedLinkPolicy(current func() *Config) func(*Connectio
 	}
 }
 
-// draftConnectionInactive gates draft-only rules on both connection and feed state.
-func (c *Config) draftConnectionInactive(cn *Connection) bool {
-	return cn.Disabled || c.FeedDisabled(cn.Subscription)
-}
-
 // validateDraftWireGuard checks engine usability only for active peers.
 func (c *Config) validateDraftWireGuard(add func(string, ...any)) {
 	for i := range c.Connections {
 		cn := &c.Connections[i]
-		if cn.Type != ConnWireGuard || cn.WireGuard == nil || c.draftConnectionInactive(cn) {
+		if cn.Type != ConnWireGuard || cn.WireGuard == nil || c.connectionInactive(cn) {
 			continue
 		}
 		for _, problem := range WireGuardProblems(cn.WireGuard) {

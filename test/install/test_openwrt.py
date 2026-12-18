@@ -1685,7 +1685,7 @@ esac''')
         wrong_uid = 1 if os.geteuid() != 1 else 2
         for name in ('group-writable directory', 'other-writable directory',
                      'group-writable lock', 'other-writable lock',
-                     'lock directory', 'lock symlink', 'wrong owner'):
+                     'lock directory', 'lock symlink', 'wrong owner', 'malformed mode'):
             with self.subTest(name=name):
                 self.setUp()
                 self.hide_stat()
@@ -1723,14 +1723,16 @@ esac''')
                     updates.mkdir(mode=0o700)
                     lock.write_text('')
                     lock.chmod(0o600)
-                    if os.geteuid() == 0:
+                    if name == 'wrong owner' and os.geteuid() == 0:
                         os.chown(lock, wrong_uid, 0)
                     else:
+                        uid, permissions = ((wrong_uid, '-rw-------') if name == 'wrong owner'
+                                            else (os.geteuid(), '-wr-------'))
                         self.command('ls', f'''
 last=
 for arg in "$@"; do last=$arg; done
 case "$last" in
-    */updates/job.lock) printf '%s\\n' "-rw------- 1 {wrong_uid} 0 0 Jan 1 00:00 $last" ;;
+    */updates/job.lock) printf '%s\\n' "{permissions} 1 {uid} 0 0 Jan 1 00:00 $last" ;;
     *) exec {shlex.quote(shutil.which('ls'))} "$@" ;;
 esac
 ''')

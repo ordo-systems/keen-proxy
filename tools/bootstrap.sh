@@ -248,8 +248,7 @@ updater_lock_ls_path_safe() {
             return (length(mode) == 10 ||
                     (length(mode) == 11 && substr(mode, 11, 1) ~ /^[.+@]$/)) &&
                 substr(mode, 1, 1) == type &&
-                substr(mode, 2, 9) ~ /^[-rwxstST]+$/ &&
-                substr(mode, 6, 1) != "w" && substr(mode, 9, 1) != "w"
+                substr(mode, 2, 9) ~ /^[r-][w-][xsS-][r-]-[xsS-][r-]-[xtT-]$/
         }
         NR == 1 && NF >= 9 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ &&
             $4 ~ /^[0-9]+$/ && $3 == uid && safe_mode($1) { ok = 1 }

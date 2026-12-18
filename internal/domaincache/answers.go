@@ -92,23 +92,17 @@ func RouteAddresses(name string, m *dns.Msg, receivedAt, now time.Time) (address
 		return nil, false, false // the reply TTL check rejects cyclic A answers
 	}
 	for _, rr := range m.Answer {
-		a, ok := rr.(*dns.A)
-		if !ok || a.Hdr.Class != dns.ClassINET || Normalize(a.Hdr.Name) != owner {
+		ip, life := answerIPv4(rr, owner, chain)
+		if !ip.IsValid() {
 			continue
 		}
-		v4 := a.A.To4()
-		if v4 == nil {
-			continue
-		}
-		ip := netip.AddrFrom4([4]byte(v4))
 		if !slices.Contains(addresses, ip) {
 			if len(addresses) == maxAddresses {
 				return nil, false, true
 			}
 			addresses = append(addresses, ip)
 		}
-		life := min(a.Hdr.Ttl, chain)
-		cacheable = cacheable || life != 0 && receivedAt.Add(time.Duration(life)*time.Second).After(now)
+		cacheable = cacheable || life != 0 && receivedAt.Add(life).After(now)
 	}
 	return addresses, cacheable, false
 }
@@ -126,10 +120,14 @@ func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.T
 	fresh := make([]Address, 0, maxAddresses)
 	for _, rr := range m.Answer {
 		ip, life := answerIPv4(rr, current, chain)
-		if ip == "" || seen[ip] {
+		if !ip.IsValid() || life == 0 {
 			continue
 		}
-		seen[ip] = true
+		text := ip.String()
+		if seen[text] {
+			continue
+		}
+		seen[text] = true
 		expires := receivedAt.Add(life)
 		if len(fresh) >= maxAddresses {
 			r.Limited = r.Limited || expires.After(now)
@@ -139,7 +137,7 @@ func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.T
 		if !expires.After(now) {
 			continue
 		}
-		address := Address{IP: ip, ExpiresAt: expires}
+		address := Address{IP: text, ExpiresAt: expires}
 		if source == "observed" {
 			address.observedUntil = expires
 		}
@@ -150,21 +148,18 @@ func answerRecord(name string, m *dns.Msg, source string, receivedAt, now time.T
 	return r
 }
 
-// answerIPv4 accepts only positive-TTL IPv4 records at the terminal owner.
-func answerIPv4(rr dns.RR, owner string, chain uint32) (string, time.Duration) {
+// answerIPv4 extracts the terminal owner's IPv4 record and lifetime. Invalid
+// input yields the zero address; a valid IPv4 keeps a zero lifetime.
+func answerIPv4(rr dns.RR, owner string, chain uint32) (netip.Addr, time.Duration) {
 	a, ok := rr.(*dns.A)
 	if !ok || a.Hdr.Class != dns.ClassINET || Normalize(a.Hdr.Name) != owner {
-		return "", 0
+		return netip.Addr{}, 0
 	}
-	ttl := min(a.Hdr.Ttl, chain)
-	if ttl == 0 {
-		return "", 0
+	v4 := a.A.To4()
+	if v4 == nil {
+		return netip.Addr{}, 0
 	}
-	ip := a.A.To4()
-	if ip == nil {
-		return "", 0
-	}
-	return ip.String(), time.Duration(ttl) * time.Second
+	return netip.AddrFrom4([4]byte(v4)), time.Duration(min(a.Hdr.Ttl, chain)) * time.Second
 }
 
 // recordAnswerTiming keeps the earliest expiry and renewal from eligible

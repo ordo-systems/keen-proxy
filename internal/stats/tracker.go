@@ -145,15 +145,17 @@ func normalizeHost(raw string) string {
 	if raw == "" || len(raw) > maxHostLen+1 {
 		return InvalidHost
 	}
-	if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
-		addr, err := netip.ParseAddr(raw[1 : len(raw)-1])
-		if err == nil && addr.Is6() && addr.Zone() == "" {
+	// An IP literal starts with an ASCII digit (IPv4) or contains ':' (IPv6,
+	// mapped, or bracketed). Bracketed IPv4 has neither and stays out; a
+	// numeric-leading DNS name enters the parse, fails, and falls through.
+	if (raw[0] >= '0' && raw[0] <= '9') || strings.Contains(raw, ":") {
+		literal := raw
+		if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+			literal = raw[1 : len(raw)-1]
+		}
+		if addr, err := netip.ParseAddr(literal); err == nil && addr.Zone() == "" {
 			return addr.Unmap().String()
 		}
-		return InvalidHost
-	}
-	if addr, err := netip.ParseAddr(raw); err == nil && addr.Zone() == "" {
-		return addr.Unmap().String()
 	}
 	s := strings.TrimSuffix(raw, ".")
 	if !isValidDNSName(s) {

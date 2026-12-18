@@ -248,6 +248,16 @@ func TestHostOfNormalizesAndBoundsObservedHosts(t *testing.T) {
 			want: "localhost",
 		},
 		{
+			name: "numeric leading domain",
+			meta: adapter.InboundContext{Domain: "123.Example.COM"},
+			want: "123.example.com",
+		},
+		{
+			name: "numeric leading single label host",
+			meta: adapter.InboundContext{Domain: "3Com"},
+			want: "3com",
+		},
+		{
 			name: "max 253 byte domain",
 			meta: adapter.InboundContext{Domain: maxValidName},
 			want: maxValidName,
@@ -283,9 +293,54 @@ func TestHostOfNormalizesAndBoundsObservedHosts(t *testing.T) {
 			want: "198.51.100.7",
 		},
 		{
+			name: "ipv6 starting with hex letter",
+			meta: adapter.InboundContext{Domain: "FE80::1"},
+			want: "fe80::1",
+		},
+		{
+			name: "ipv6 compressed prefix",
+			meta: adapter.InboundContext{Domain: "::1"},
+			want: "::1",
+		},
+		{
 			name: "bracketed ipv6 literal in domain",
 			meta: adapter.InboundContext{Domain: "[2001:DB8::1]"},
 			want: "2001:db8::1",
+		},
+		{
+			name: "bracketed ipv4 literal rejected",
+			meta: adapter.InboundContext{Domain: "[198.51.100.7]"},
+			want: InvalidHost,
+		},
+		{
+			name: "bracketed mapped ipv6 literal in domain",
+			meta: adapter.InboundContext{Domain: "[::ffff:198.51.100.7]"},
+			want: "198.51.100.7",
+		},
+		{
+			name: "bracketed ipv6 with zone rejected",
+			meta: adapter.InboundContext{Domain: "[fe80::1%eth0]"},
+			want: InvalidHost,
+		},
+		{
+			name: "bracketed domain rejected",
+			meta: adapter.InboundContext{Domain: "[example.com]"},
+			want: InvalidHost,
+		},
+		{
+			name: "unclosed bracketed ipv6 rejected",
+			meta: adapter.InboundContext{Domain: "[2001:db8::1"},
+			want: InvalidHost,
+		},
+		{
+			name: "unopened bracketed ipv6 rejected",
+			meta: adapter.InboundContext{Domain: "2001:db8::1]"},
+			want: InvalidHost,
+		},
+		{
+			name: "double bracketed ipv6 rejected",
+			meta: adapter.InboundContext{Domain: "[[2001:db8::1]]"},
+			want: InvalidHost,
 		},
 		{
 			name: "16 KiB single label host",
@@ -330,6 +385,16 @@ func TestHostOfNormalizesAndBoundsObservedHosts(t *testing.T) {
 		{
 			name: "all numeric non-ip",
 			meta: adapter.InboundContext{Domain: "999.999.999.999"},
+			want: InvalidHost,
+		},
+		{
+			name: "trailing dot numeric host rejected",
+			meta: adapter.InboundContext{Domain: "198.51.100.7."},
+			want: InvalidHost,
+		},
+		{
+			name: "trailing dot ipv6 host rejected",
+			meta: adapter.InboundContext{Domain: "2001:db8::1."},
 			want: InvalidHost,
 		},
 		{

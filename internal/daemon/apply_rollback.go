@@ -50,14 +50,14 @@ func (d *Daemon) recoverProtectedApplyFailureLocked(err error, rollback applyRol
 	var rollbackRestore *journal.RestoreDiagnostic
 	switch {
 	case activation:
-		d.log.Error("configuration failed to activate, interception remains inactive", "reason", details)
+		d.log.Error("configuration failed to activate, interception remains inactive", "reason", logLine(details))
 		d.restoreInactiveLocked(rollback.previous)
 		details += "; interception remains inactive"
 	case rollback.previous != nil:
-		d.log.Error("new configuration failed to apply, restoring previous configuration", "reason", details)
+		d.log.Error("new configuration failed to apply, restoring previous configuration", "reason", logLine(details))
 		if rbErr := d.tryApplyRollbackLocked(rollback); rbErr != nil {
 			reason := configFailureReason(rbErr)
-			d.log.Error("rollback also failed", "reason", reason)
+			d.log.Error("rollback also failed", "reason", logLine(reason))
 			details += "; rollback also failed: " + reason
 			rollbackRestore = journalRestoreFailure(rbErr)
 			if !errors.Is(rbErr, errInstallInterception) {

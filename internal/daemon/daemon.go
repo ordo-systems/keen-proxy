@@ -38,6 +38,13 @@ import (
 var errPolicyRouteAcquisition = errors.New("acquire TPROXY policy route")
 var errProtectionPreflight = errors.New("prepare runtime topology snapshot")
 
+// logLineBreaks collapses line breaks so one log attribute cannot forge
+// another record. The replacer is also a recognized sanitizer for log injection.
+var logLineBreaks = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ", "\u2028", " ", "\u2029", " ")
+
+// logLine returns a diagnostic value that stays on one line when logged.
+func logLine(s string) string { return logLineBreaks.Replace(s) }
+
 // Options supplies local paths, runtime dependencies, and watchdog settings.
 type Options struct {
 	ConfigPath    string
@@ -343,7 +350,7 @@ func (d *Daemon) Run(ctx context.Context) (runErr error) {
 	}()
 	if err != nil {
 		reason := configFailureReason(err)
-		d.log.Error("keenProxy stopped with an error", "reason", reason)
+		d.log.Error("keenProxy stopped with an error", "reason", logLine(reason))
 		d.audit("system", "Start keenProxy", "core", "error", reason)
 		return err
 	}

@@ -770,7 +770,7 @@ esac
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
         self.assertEqual((self.prefix / self.config).read_text(), 'user configuration\n')
-        self.assert_native_prerequisites_precede_preflight('install', '--noaction install ')
+        self.assert_native_prerequisites_precede_preflight('install', '--download-only install ')
 
     def test_native_prerequisites_stop_on_opkg_signature_diagnostic_with_zero_exit(self):
         self.native(clean=True)
@@ -1271,6 +1271,32 @@ esac
                 self.assertFalse(any(action.startswith(
                     ('install coreutils-stat', 'install kmod-', 'install iptables-',
                      'install ip6tables-')) for action in actions), actions)
+
+    def test_native_opkg_keeps_newer_installed_release(self):
+        for package, variant, extra in (('keenproxy', 'full', ()),
+                                        ('keenproxy-lite', 'lite', ('--lite',))):
+            with self.subTest(package=package):
+                self.setUp()
+                self.install_native_opkg('1.2.5', package)
+                self.publish(version='1.2.4', package=package)
+                (self.prefix / self.config).write_text('user configuration\n')
+                token, prefs, raw_only = self.write_retained()
+                paths = (self.installed, self.owner, self.record, self.binary,
+                         self.service, self.config, 'running')
+                watched = [self.prefix / path for path in paths] + [token, prefs, raw_only]
+                contents = {path: path.read_bytes() for path in watched}
+                before = len(self.action_lines())
+
+                result = self.upgrade('v1.2.4', 'v1.2.5', variant, *extra)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn('v1.2.5 is already newer than v1.2.4', result.stdout)
+                self.assertEqual({path: path.read_bytes() for path in watched}, contents)
+                self.assertFalse(any(action == 'update' or
+                                     action.startswith(('install ', '--noaction ', 'remove '))
+                                     for action in self.action_lines()[before:]))
+                self.assertFalse((self.prefix / self.fresh_barrier).exists())
+                self.assertFalse((self.prefix / 'service-actions').exists())
 
     def test_native_opkg_fresh_rejects_invalid_or_missing_feed_before_install(self):
         cases = (

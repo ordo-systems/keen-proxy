@@ -129,17 +129,17 @@ while [ "$#" -gt 0 ]; do
         -o|-O) destination=$2; shift ;;
         --proto|--proto-redir|--connect-timeout|--max-time|--retry|-T) shift ;;
         -fsSL|-q) ;;
-        https://github.com/ordo-systems/keen-proxy/releases/*) url=$1 ;;
+        https://github.com/ordo-systems/keen-proxy/releases/*|https://fixture.invalid/openwrt/*) url=$1 ;;
         *) echo "Unexpected transport option: $1" >&2; exit 2 ;;
     esac
     shift
 done
 base=https://github.com/ordo-systems/keen-proxy/releases
 case "$url" in
-    "$base"/download/v1.2.4/*|"$base"/latest/download/*) asset=${url##*/} ;;
+    "$base"/download/v1.2.4/*|"$base"/latest/download/*) asset=${url##*/}; file=$PACKAGE_E2E_FEED/$asset ;;
+    https://fixture.invalid/openwrt/*) asset=${url##*/}; file=/tmp/keenproxy-package-e2e/openwrt-fixture/feed/$asset ;;
     *) echo "Unexpected release URL: $url" >&2; exit 2 ;;
 esac
-file=$PACKAGE_E2E_FEED/$asset
 printf '%s %s\n' "${0##*/}" "$asset" >> /tmp/keenproxy-package-e2e/transport.log
 if [ "$destination" = - ]; then cat "$file"; else cp "$file" "$destination"; fi
 EOF
@@ -335,6 +335,14 @@ test -z "$(apk list --installed keenproxy)"
 apk --repositories-file /dev/null del "${prereqs[@]}"
 
 printf "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='24.10.5'\n" > /etc/openwrt_release
+# Replace the Debian aliases with the ordinary directories under OpenWrt's
+# writable /var. The native installer intentionally rejects those aliases.
+for state_dir in run lock; do
+    if [[ -L /var/$state_dir ]]; then
+        unlink "/var/$state_dir"
+        mkdir "/var/$state_dir"
+    fi
+done
 mkdir -p /etc/opkg/keys
 install -m 644 "$stock/keys/openwrt.pub" \
     "/etc/opkg/keys/$(usign -F -p "$stock/keys/openwrt.pub")"
@@ -345,7 +353,7 @@ lists_dir ext /usr/lib/opkg/lists
 arch all 1
 arch $arch 10
 option check_signature
-src/gz openwrt_fixture file://$stock/feed
+src/gz openwrt_fixture https://fixture.invalid/openwrt
 EOF
 opkg update
 opkg install "${prereqs[@]}"

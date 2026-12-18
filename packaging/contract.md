@@ -48,7 +48,7 @@ success after rejecting a feed signature. Do not proceed with an install
 or upgrade from that feed until verification succeeds. Check the actual
 installed version and activation after the package operation.
 
-For a clean package install or managed upgrade on OpenWrt 24.10, the
+For a clean package install, managed upgrade or raw migration on OpenWrt 24.10, the
 native path refreshes the registered canonical HTTPS Latest feed and
 requires the expected fresh signed KeenProxy index plus one unambiguous
 candidate with the expected name, version and architecture. Native
@@ -56,11 +56,20 @@ candidate with the expected name, version and architecture. Native
 unverified index, or ambiguous candidate detected before installation
 blocks package replacement and service changes. There is no raw or local
 IPK fallback. An ordinary refresh can update other feeds' caches but must
-not change their configuration. Automatic raw-to-package migration is
-excluded from this path.
+not change their configuration.
 
 No native `opkg` lock spans both the final candidate check and the install.
-Selection is not atomic across that gap. The post-install checks of the
+Selection is not atomic across that gap and cannot establish provenance
+before package hooks. Raw migration supports the standard official
+OpenWrt feeds plus signed KeenProxy; a detected competing candidate is
+refused before stopping raw, and third-party feeds offering the same name
+are unsupported. The installer can accept a newer same-variant candidate
+after verifying its tagged signed index against the canonical cache, the
+installed version and payload, and the retained configuration. On failure,
+the guarded recovery restores the previous raw files, settings and service
+state if possible, otherwise retaining recovery evidence.
+
+The post-install checks of the
 installed version and file bytes can detect a mismatch after `opkg` has
 already changed the installation. On a failed fresh install, the installer
 attempts package removal. If a managed upgrade changed the installation,

@@ -215,7 +215,7 @@ else
 fi
 regular "$manager" && [ -x "$manager" ] || fail "dependency error: missing package manager: $manager"
 native_opkg=0
-if [ "$platform" = openwrt ] && [ "$kind" = opkg ] && [ "$migrate" = 0 ]; then
+if [ "$platform" = openwrt ] && [ "$kind" = opkg ]; then
     native_opkg=1
 fi
 if [ "$platform" = openwrt ] && [ -n "$root" ]; then
@@ -672,6 +672,7 @@ validate_native_opkg_config() {
 # Independently verify the refreshed cached index, pinned signature, and the
 # stock opkg list candidate for the expected package/version/ABI.
 verify_native_opkg_candidate() {
+    native_index_dir=${1:-"$work"}
     validate_native_opkg_config require-feed
     cache_list="$native_cache_dir/keenproxy"
     cache_sig="$native_cache_dir/keenproxy.sig"
@@ -680,13 +681,13 @@ verify_native_opkg_candidate() {
         fail "integrity error: OpenWrt KeenProxy cached index or signature is missing: $cache_list"
     # Canonical Latest is never rewritten to a tag URL; it must serve the
     # requested version, so preserve the stale/different reason and state it.
-    cmp -s "$cache_list" "$work/Packages.gz" ||
+    cmp -s "$cache_list" "$native_index_dir/Packages.gz" ||
         fail "integrity error: OpenWrt KeenProxy cached index is stale or differs from the expected signed release index; signed Latest must match requested/expected version $tag"
-    gzip -dc "$cache_list" | cmp -s - "$work/Packages" ||
+    gzip -dc "$cache_list" | cmp -s - "$native_index_dir/Packages" ||
         fail 'integrity error: OpenWrt KeenProxy cached index bytes do not verify against the pinned signature'
-    cmp -s "$cache_sig" "$work/Packages.sig" ||
+    cmp -s "$cache_sig" "$native_index_dir/Packages.sig" ||
         fail "integrity error: OpenWrt KeenProxy cached signature differs from the expected signed release signature; signed Latest must match requested/expected version $tag"
-    usign -V -p "$key_dest" -x "$cache_sig" -m "$work/Packages" ||
+    usign -V -p "$key_dest" -x "$cache_sig" -m "$native_index_dir/Packages" ||
         fail 'integrity error: OpenWrt KeenProxy cached index signature verification failed'
     opkg_list_output=$(package_command list 2>/dev/null) ||
         fail 'dependency error: cannot list OpenWrt opkg packages; check configured feeds and retry'
@@ -1388,6 +1389,10 @@ if [ "$platform" = openwrt ]; then
 fi
 if [ "$updating" = 1 ]; then
     if [ "$active_version" = "$pkg_version" ]; then printf 'KeenProxy %s already installed.\n' "$tag"; exit 0; fi
+    if [ "$native_opkg" = 1 ] && tag_newer "$current_tag" "$tag"; then
+        printf 'KeenProxy %s is already newer than %s; leaving it installed.\n' "$current_tag" "$tag"
+        exit 0
+    fi
     tag_newer "$tag" "$current_tag" || fail 'package downgrade is not supported by this installer'
 fi
 
@@ -1464,6 +1469,8 @@ else
         verify_key_continuity "$key_dest" "$work/$keyname" 'OpenWrt opkg release key'
         printf '%s\n' "$feed_line" > "$work/feed"
     fi
+    stage_opkg_ipk() {
+    opkg_payload_dir=$1
     # The feed mixes Entware and OpenWrt records. Entware may register an ABI
     # that the feed does not ship, so rank only exact Entware index matches.
     selection=$(OPKG_ARCH_LIST="$arch_list" awk -v want="$package" -v ver="$pkg_version" -v arch="$arch" '
@@ -1520,7 +1527,7 @@ else
             if (selected == "" || tied || count[selected] != 1 || digest[selected] == "") exit 1
             if (arch == "") print selected, digest[selected], priority[selected]
             else print selected, digest[selected]
-        }' "$work/Packages") ||
+        }' "$opkg_payload_dir/Packages") ||
         fail "requested $package $pkg_version${arch:+ for $arch} is not unique in the signed index"
     if [ "$platform" = entware ]; then
         arch=$(printf '%s\n' "$selection" | awk '{print $1}')
@@ -1531,17 +1538,20 @@ else
         digest=${selection#* }
     fi
     filename="${package}_${pkg_version}_${arch}.ipk"
-    archive="$work/$filename"
+    archive="$opkg_payload_dir/$filename"
     fetch "$base/$filename" "$archive"
     verify_digest "$archive" "$digest"
     # The signed IPK is a compressed tar containing its compressed data tar.
-    tar -xzf "$archive" -C "$work/extracted" || fail 'cannot unpack verified IPK'
-    tar -xzf "$work/extracted/data.tar.gz" -C "$work/extracted" ||
+    tar -xzf "$archive" -C "$opkg_payload_dir/extracted" || fail 'cannot unpack verified IPK'
+    tar -xzf "$opkg_payload_dir/extracted/data.tar.gz" -C "$opkg_payload_dir/extracted" ||
         fail 'cannot extract verified IPK; check free storage'
-    rm -f "$work/extracted/data.tar.gz"
-    candidate_root="$work/extracted"
+    rm -f "$opkg_payload_dir/extracted/data.tar.gz"
+    candidate_root="$opkg_payload_dir/extracted"
     if [ "$platform" = entware ]; then candidate_root="$candidate_root/opt"; fi
+    }
+    stage_opkg_ipk "$work"
 fi
+validate_candidate_payload() {
 candidate="$candidate_root/$binary_path"
 candidate_service="$candidate_root/$service_path"
 candidate_record="$candidate_root/$share_path/release"
@@ -1552,6 +1562,8 @@ regular "$candidate" && [ -x "$candidate" ] &&
     [ "$(release_field variant "$candidate_record")" = "$variant" ] &&
     regular "$candidate_owner" && [ "$(cat "$candidate_owner")" = "$package" ] ||
     fail 'integrity error: verified archive does not contain the requested release payload'
+}
+validate_candidate_payload
 if [ -n "$key_dest" ] || [ -n "$feed_dest" ]; then
     for path in "$key_dest" "$feed_dest"; do
         [ -n "$path" ] || continue
@@ -1586,8 +1598,16 @@ if [ "$kind" = apk ]; then
     fi
 elif [ "$native_opkg" = 1 ]; then
     refresh_native_opkg_index
-    package_command --noaction install "$package" ||
-        fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies or repository state, then retry'
+    if [ "$migrate" = 1 ]; then
+        # A simulated install still checks file clashes against the raw
+        # installation. Verify the download while leaving those files in place.
+        mkdir "$work/opkg-preflight"
+        (cd "$work/opkg-preflight" && package_command --download-only install "$package") ||
+            fail 'dependency error: opkg preflight could not verify the package download'
+    else
+        package_command --noaction install "$package" ||
+            fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies or repository state, then retry'
+    fi
 elif [ "$platform" = entware ]; then
     entware_package_command --noaction -f "$private_conf" install "$archive" ||
         fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies or repository state, then retry'
@@ -1616,6 +1636,7 @@ if [ "$migrate" = 1 ]; then
     action_owned=1
     printf '%s\n' "$work" > "$action_lock/owner"
     validate_config
+    if [ "$native_opkg" = 1 ]; then verify_native_opkg_candidate; fi
     reserve_barrier "$migration"
     export KEENPROXY_PACKAGE_MIGRATION=1
     if [ "$platform" = openwrt ]; then
@@ -1672,7 +1693,7 @@ if [ "$updating" = 1 ]; then
         validate_config
     fi
 fi
-if [ "$native_opkg" = 1 ]; then
+if [ "$native_opkg" = 1 ] && [ "$migrate" = 0 ]; then
     verify_native_opkg_candidate
 fi
 
@@ -1696,6 +1717,29 @@ else
         fail 'opkg installation failed; check the package-manager output and prerequisites before retrying'
 fi
 installed_version=$(db_version "$package") || fail 'dependency error: cannot verify installed package; retry when the package manager is available'
+if [ "$native_opkg" = 1 ] && [ "$migrate" = 1 ] && [ "$installed_version" != "$pkg_version" ]; then
+    newer_tag="v${installed_version%-1}"
+    [ "${newer_tag#v}-1" = "$installed_version" ] && valid_tag "$newer_tag" &&
+        tag_newer "$newer_tag" "$tag" ||
+        fail 'integrity error: opkg selected an unsupported or older release during migration'
+    # Stock opkg resolves again under its own lock. Verify the actual newer
+    # result against both the pinned signed tagged release and the canonical
+    # cache before starting it. This is not a pre-hook source guarantee.
+    tag=$newer_tag
+    pkg_version=$installed_version
+    base="$release_page/download/$tag"
+    newer_index="$work/installed-release"
+    mkdir -p "$newer_index/extracted"
+    fetch "$base/Packages.gz" "$newer_index/Packages.gz"
+    fetch "$base/Packages.sig" "$newer_index/Packages.sig"
+    gzip -dc "$newer_index/Packages.gz" > "$newer_index/Packages" ||
+        fail 'integrity error: invalid opkg index for the installed release'
+    usign -V -p "$work/$keyname" -x "$newer_index/Packages.sig" -m "$newer_index/Packages" ||
+        fail 'integrity error: OpenWrt index signature verification failed for the installed release'
+    verify_native_opkg_candidate "$newer_index"
+    stage_opkg_ipk "$newer_index"
+    validate_candidate_payload
+fi
 [ "$installed_version" = "$pkg_version" ] &&
     regular "$owner" && [ "$(cat "$owner")" = "$package" ] &&
     regular "$record" && [ "$(release_field current "$record")" = "$tag" ] &&
@@ -1706,6 +1750,7 @@ installed_version=$(db_version "$package") || fail 'dependency error: cannot ver
 if [ "$migrate" = 1 ]; then
     regular "$config" && cmp -s "$work/config.backup" "$config" || fail 'package changed the retained configuration'
     verify_retained || fail 'package changed retained settings, preferences, or the raw-only marker'
+    if [ "$native_opkg" = 1 ]; then validate_config; fi
     restore_autostart || fail 'could not preserve service autostart'
     if [ "$restart_old" = 1 ]; then
         new_started=1

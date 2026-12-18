@@ -295,7 +295,7 @@ case "$1" in
             exit 0
         fi
         exit 38 ;;
-    --noaction)
+    --noaction|--download-only)
         test "$2" = install
         case "$3" in
             /*) test -f "$3"; exit $? ;;

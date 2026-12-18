@@ -547,13 +547,13 @@ func clashStreamWebSocket(node *yaml.Node, trojan bool, sni, serverName string) 
 		}
 		delete(headers, "Host")
 	} else if o.EarlyData != 0 {
-		if o.DataHeader != "" && !httpguts.ValidHeaderFieldName(o.DataHeader) {
-			return nil, "", false
-		}
-		out["max_early_data"] = o.EarlyData
 		if o.DataHeader != "" {
+			if !httpguts.ValidHeaderFieldName(o.DataHeader) {
+				return nil, "", false
+			}
 			out["early_data_header_name"] = o.DataHeader
 		}
+		out["max_early_data"] = o.EarlyData
 	}
 	if len(headers) != 0 {
 		out["headers"] = headers

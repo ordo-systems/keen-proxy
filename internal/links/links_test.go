@@ -320,15 +320,47 @@ func TestREALITYKeyShareAndFragmentBooleans(t *testing.T) {
 	}
 }
 
-// VLESS REALITY imports ignore SpiderX paths; the security value matches the
-// parser's case-insensitive normalization.
-func TestVLESSREALITYIgnoresSpiderX(t *testing.T) {
-	for name, base := range map[string]string{
-		"reality": "vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?security=reality&pbk=PUBKEY&sid=ab&fp=chrome",
-		"REALITY": "vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?security=REALITY&pbk=PUBKEY&sid=ab&fp=chrome",
-	} {
+// VLESS and Trojan REALITY imports ignore SpiderX paths; the security value
+// matches the parser's case-insensitive normalization.
+func TestVLESSAndTrojanREALITYIgnoresSpiderX(t *testing.T) {
+	vlessWant := map[string]any{
+		"tls.server_name":        "www.example.com",
+		"tls.reality.public_key": "PUBKEY",
+		"tls.reality.short_id":   "ab",
+		"tls.utls.fingerprint":   "chrome",
+	}
+	trojanWant := map[string]any{
+		"password":               "pw",
+		"tls.server_name":        "www.example.com",
+		"tls.reality.public_key": "PUBKEY",
+		"tls.reality.short_id":   "cd",
+		"tls.reality.key_share":  "classical",
+		"tls.utls.fingerprint":   "chrome",
+	}
+	cases := map[string]struct {
+		base string
+		want map[string]any
+	}{
+		"vless": {
+			base: "vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?security=reality&pbk=PUBKEY&sid=ab&fp=chrome&sni=www.example.com",
+			want: vlessWant,
+		},
+		"vless uppercase": {
+			base: "vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?security=REALITY&pbk=PUBKEY&sid=ab&fp=chrome&sni=www.example.com",
+			want: vlessWant,
+		},
+		"trojan": {
+			base: "trojan://pw@203.0.113.1:443?security=reality&pbk=PUBKEY&sid=cd&sni=www.example.com&fp=chrome&key_share=classical",
+			want: trojanWant,
+		},
+		"trojan uppercase": {
+			base: "trojan://pw@203.0.113.1:443?security=REALITY&pbk=PUBKEY&sid=cd&sni=www.example.com&fp=chrome&key_share=classical",
+			want: trojanWant,
+		},
+	}
+	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			want, err := Parse(base)
+			reference, err := Parse(tc.base)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -339,12 +371,17 @@ func TestVLESSREALITYIgnoresSpiderX(t *testing.T) {
 				"encoded path":   "spx=%2Fcrawl%2Fpath%3Fed%3D2048",
 			} {
 				t.Run(spxName, func(t *testing.T) {
-					got, err := Parse(base + "&" + spx)
+					got, err := Parse(tc.base + "&" + spx)
 					if err != nil {
 						t.Fatalf("Parse with %s: %v", spx, err)
 					}
-					if !reflect.DeepEqual(got, want) {
-						t.Fatalf("outbound = %#v, expected %#v without spx", got, want)
+					if !reflect.DeepEqual(got, reference) {
+						t.Fatalf("outbound = %#v, expected %#v without spx", got, reference)
+					}
+					for path, want := range tc.want {
+						if !reflect.DeepEqual(get(got, path), want) {
+							t.Errorf("%s = %#v, expected %#v", path, get(got, path), want)
+						}
 					}
 				})
 			}
@@ -360,8 +397,12 @@ func TestREALITYRejectsUnrepresentableOptions(t *testing.T) {
 		"vless://u@h:443?security=tls&record_fragment=maybe":                               "boolean",
 		"vless://u@h:443?security=reality&pbk=PUBKEY&pqv=abc":                              "pqv",
 		"vless://u@h:443?security=reality&pbk=PUBKEY&spx=/a&spx=/b":                        "conflicting",
+		"trojan://pw@h:443?security=reality&pbk=PUBKEY&spx=/a&spx=/b":                      "conflicting",
 		"vless://u@h:443?security=tls&spx=/crawl":                                          "spiderX",
-		"trojan://pw@h:443?security=reality&pbk=PUBKEY&spx=/crawl":                         "spiderX",
+		"trojan://pw@h:443?security=tls&spx=/crawl":                                        "spiderX",
+		"trojan://pw@h:443?spx=/crawl":                                                     "spiderX",
+		"hysteria2://pw@h:443?spx=/crawl":                                                  "spiderX",
+		"hysteria2://pw@h:443?security=reality&pbk=PUBKEY&spx=/crawl":                      "spiderX",
 		"vless://u@h:443?fm=1-3":                                                           "fm",
 		"vless://u@h:443?fragment=true":                                                    "security",
 		"vless://u@h:443?security=tls&allowInsecure=1&insecure=0":                          "conflicting",
@@ -373,6 +414,31 @@ func TestREALITYRejectsUnrepresentableOptions(t *testing.T) {
 		_, err := Parse(link)
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: error %v, expected %q", link, err, want)
+		}
+	}
+}
+
+// Outside REALITY, TLS validation keeps accepting an empty spx and slash paths,
+// including when Trojan enables TLS by default.
+func TestNonREALITYTLSAcceptsEmptyAndSlashSpiderX(t *testing.T) {
+	for name, base := range map[string]string{
+		"vless tls":          "vless://11111111-2222-3333-4444-555555555555@203.0.113.1:443?security=tls&sni=www.example.com&fp=chrome",
+		"trojan tls":         "trojan://pw@203.0.113.1:443?security=tls&sni=www.example.com&fp=chrome",
+		"trojan default tls": "trojan://pw@203.0.113.1:443?sni=www.example.com&fp=chrome",
+	} {
+		want, err := Parse(base)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		for _, spx := range []string{"spx=", "spx=/", "spx=%2F"} {
+			got, err := Parse(base + "&" + spx)
+			if err != nil {
+				t.Errorf("%s with %s: %v", name, spx, err)
+				continue
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Errorf("%s with %s: %#v, expected %#v", name, spx, got, want)
+			}
 		}
 	}
 }

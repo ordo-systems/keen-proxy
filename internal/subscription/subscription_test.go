@@ -48,21 +48,36 @@ func TestParseSkipsTUICSecurityNone(t *testing.T) {
 }
 
 func TestParseLinksIgnoresSpiderX(t *testing.T) {
-	const bad = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&pqv=abc&spx=%2Fcrawl#BadPqv\n" +
-		"vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&fm=1-3&spx=%2Fcrawl#BadFm"
-	for name, link := range map[string]string{
-		"encoded slash":  "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&sid=ab&spx=%2F#Encoded",
-		"arbitrary path": "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&sid=ab&spx=%2Fcrawl%2Fpath#Arbitrary",
+	const vless = "vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&sid=ab&sni=v.example&fp=chrome&spx=%2F#VLESS"
+	const trojan = "trojan://pw@example.com:443?security=reality&pbk=PUBKEY&sid=cd&sni=t.example&fp=chrome&spx=%2Fcrawl%2Fpath#Trojan"
+	bad := strings.Join([]string{
+		"vless://11111111-2222-3333-4444-555555555555@example.com:443?security=reality&pbk=PUBKEY&fm=1-3&spx=%2Fcrawl#BadFm",
+		"trojan://pw@example.com:443?security=reality&pbk=PUBKEY&pqv=abc&spx=%2Fcrawl#BadPqv",
+		"trojan://pw@example.com:443?security=tls&spx=%2Fcrawl#BadTrojanTLS",
+	}, "\n")
+	servers, err := Parse([]byte(bad + "\n" + vless + "\n" + trojan))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(servers) != 2 || servers[0].Link != vless || servers[1].Link != trojan {
+		t.Fatalf("Parse = %+v; want the VLESS and Trojan SpiderX links retained in order", servers)
+	}
+	for i, want := range []struct{ name, sni, sid string }{
+		{"VLESS", "v.example", "ab"},
+		{"Trojan", "t.example", "cd"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			servers, err := Parse([]byte(bad + "\n" + link))
-			if err != nil || len(servers) != 1 || servers[0].Link != link {
-				t.Fatalf("Parse = %+v, %v; want only the SpiderX link retained", servers, err)
-			}
-			if _, err := servers[0].ParseOutbound(); err != nil {
-				t.Fatalf("ParseOutbound: %v", err)
-			}
-		})
+		if servers[i].Name != want.name {
+			t.Errorf("server %d name = %q, want %q", i, servers[i].Name, want.name)
+		}
+		o, err := servers[i].ParseOutbound()
+		if err != nil {
+			t.Fatalf("%s: ParseOutbound: %v", want.name, err)
+		}
+		tls, _ := o["tls"].(map[string]any)
+		reality, _ := tls["reality"].(map[string]any)
+		if tls == nil || reality == nil || tls["server_name"] != want.sni || reality["public_key"] != "PUBKEY" || reality["short_id"] != want.sid {
+			t.Errorf("%s outbound changed other parameters: %#v", want.name, o)
+		}
 	}
 }
 

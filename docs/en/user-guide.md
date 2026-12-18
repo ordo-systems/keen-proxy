@@ -141,9 +141,9 @@ In a single-line connection link, the display name after `#` may contain spaces 
 
 VLESS links retain their `encryption` setting. REALITY's hybrid key exchange and VLESS encryption are separate mechanisms; use settings that match your server.
 
-KeenProxy ignores `spx` in VLESS REALITY links imported manually or through a subscription. This does not implement Xray's SpiderX behavior. Xray's `pqv` signatures remain unsupported.
+KeenProxy ignores `spx` in VLESS and Trojan links that use REALITY, whether imported manually or through a subscription. This does not implement Xray's SpiderX behavior. Xray's `pqv` signatures remain unsupported.
 
-For other links that use the same TLS query validation, such as VLESS TLS and Trojan REALITY, an empty `spx` or `/` (including `%2F`) is not by itself a reason to reject the link; any other value is rejected. Even for VLESS REALITY, a link is rejected if it repeats `spx` with different decoded values. Link-list subscriptions skip rejected entries and keep other valid links. If no supported links remain, the subscription import fails.
+For other links that use the same TLS query validation, such as VLESS TLS and Trojan TLS, an empty `spx` or `/` (including `%2F`) is not by itself a reason to reject the link; any other value is rejected. Repeated `spx` parameters with different decoded values cause the link to be rejected even for VLESS or Trojan with REALITY. Link-list subscriptions skip rejected entries and keep other valid links. If no supported links remain, the subscription import fails.
 
 Supported link parameters include:
 

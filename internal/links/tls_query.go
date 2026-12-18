@@ -48,8 +48,8 @@ func rejectUnrepresentableTLS(q url.Values, allowSpiderX bool) error {
 	if fm := strings.TrimSpace(q.Get("fm")); fm != "" {
 		return fmt.Errorf("xray fragment spec fm is not supported; use fragment or record_fragment")
 	}
-	// VLESS REALITY imports ignore spx; other links keep rejecting custom paths
-	// because sing-box has no matching client option.
+	// VLESS and Trojan REALITY imports ignore spx; other callers of this TLS
+	// validation reject custom paths because sing-box has no matching option.
 	if spx := q.Get("spx"); spx != "" && spx != "/" && !allowSpiderX {
 		return fmt.Errorf("reality spiderX (spx) is not supported")
 	}

@@ -109,11 +109,11 @@ func splitList(v string) []string {
 }
 
 // tlsOptions maps Xray-style security, sni, fp, alpn, allowInsecure/insecure,
-// and REALITY pbk/sid/key_share plus sing-box fragment flags. Only VLESS
-// REALITY links ignore spx.
-func tlsOptions(q url.Values, defaultSNI string, forceTLS, isVLESS bool) (map[string]any, error) {
+// and REALITY pbk/sid/key_share plus sing-box fragment flags. Only VLESS and
+// Trojan REALITY links ignore spx.
+func tlsOptions(q url.Values, defaultSNI string, forceTLS, isVLESSOrTrojan bool) (map[string]any, error) {
 	security := strings.ToLower(q.Get("security"))
-	if err := rejectUnrepresentableTLS(q, isVLESS && security == "reality"); err != nil {
+	if err := rejectUnrepresentableTLS(q, isVLESSOrTrojan && security == "reality"); err != nil {
 		return nil, err
 	}
 	if security == "" && forceTLS {
@@ -265,7 +265,7 @@ func transport(q url.Values) (map[string]any, error) {
 // withTLSAndTransport mutates an outbound with supported TLS and transport options.
 // Unsupported transport settings return an error rather than being dropped.
 func withTLSAndTransport(o Outbound, q url.Values, host string, forceTLS bool) error {
-	t, err := tlsOptions(q, host, forceTLS, o["type"] == "vless")
+	t, err := tlsOptions(q, host, forceTLS, o["type"] == "vless" || o["type"] == "trojan")
 	if err != nil {
 		return err
 	}

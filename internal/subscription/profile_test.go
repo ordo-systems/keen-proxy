@@ -195,6 +195,27 @@ func TestParseJSONRejectsTruncatedDocument(t *testing.T) {
 	}
 }
 
+func TestParseJSONMissingEmptyAndTrailingErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"missing outbounds", `{}`, "subscription JSON has no outbounds array"},
+		{"empty array", `[]`, "subscription JSON contains no supported proxy outbounds"},
+		{"empty outbounds", `{"outbounds":[]}`, "subscription JSON contains no supported proxy outbounds"},
+		{"empty array trailing", `[] x`, "subscription JSON contains no supported proxy outbounds"},
+		{"missing trailing valid", `{} []`, "subscription JSON has trailing data"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := Parse([]byte(tc.body)); err == nil || err.Error() != tc.want {
+				t.Fatalf("Parse(%q) error = %v, want %q", tc.body, err, tc.want)
+			}
+		})
+	}
+	if _, err := Parse([]byte(`{} x`)); err == nil || !strings.HasPrefix(err.Error(), "subscription JSON:") {
+		t.Fatalf("Parse({} x) error = %v, want subscription JSON: prefix", err)
+	}
+}
+
 func TestParseJSONRejectsMalformedEndpoints(t *testing.T) {
 	for _, entry := range []string{
 		`{"type":"vless","server":"","server_port":443}`,
@@ -295,8 +316,8 @@ func TestParseJSONCapsServers(t *testing.T) {
 	}
 	b.WriteString(`]}`)
 	servers, err := Parse([]byte(b.String()))
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || len(servers) != 1 {
+		t.Fatalf("identical entries must deduplicate to one: %d, %v", len(servers), err)
 	}
 	// Identical entries deduplicate to one; vary the port to count the cap.
 	b.Reset()
@@ -305,17 +326,21 @@ func TestParseJSONCapsServers(t *testing.T) {
 		if i > 0 {
 			b.WriteByte(',')
 		}
-		b.WriteString(`{"type":"trojan","server":"a.example","server_port":`)
+		b.WriteString(`{"type":"trojan","tag":"N`)
+		b.WriteString(strconv.Itoa(i))
+		b.WriteString(`","server":"a.example","server_port":`)
 		b.WriteString(strconv.Itoa(1000 + i))
 		b.WriteString(`,"password":"pw"}`)
 	}
-	b.WriteString(`]}`)
-	servers, err = Parse([]byte(b.String()))
-	if err != nil {
-		t.Fatal(err)
+	prefix := b.String()
+	servers, err = Parse([]byte(prefix + `,{"ignored":{"nested":[1,2]}}]}`))
+	if err != nil || len(servers) != MaxServers || servers[0].Name != "N0" ||
+		servers[MaxServers-1].Name != "N"+strconv.Itoa(MaxServers-1) {
+		t.Fatalf("server cap must keep the first %d entries in order: %d, %v", MaxServers, len(servers), err)
 	}
-	if len(servers) != MaxServers {
-		t.Fatalf("server cap not applied during parse: %d", len(servers))
+	if servers, err := Parse([]byte(prefix + `,{"tail":{"nested":[1,2}}]}`)); err == nil ||
+		len(servers) != 0 || !strings.HasPrefix(err.Error(), "subscription JSON:") {
+		t.Fatalf("malformed nested tail after cap: %d profiles, %v", len(servers), err)
 	}
 }
 

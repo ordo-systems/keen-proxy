@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { register } from 'node:module'
 import { beforeEach, test } from 'node:test'
 import 'naive-ui'
-import { effectScope } from 'vue'
+import { computed, effectScope } from 'vue'
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
 import { importConnections, suggestedConnectionName } from '../src/connectionDraft.ts'
@@ -76,6 +76,68 @@ beforeEach(() => {
   store.state.status = null
   store.state.statusError = ''
   store.state.devices = []
+})
+
+test('router timezone refresh updates existing chart clock labels without changing their instants', async (t) => {
+  const originalTZ = process.env.TZ
+  t.after(() => {
+    if (originalTZ === undefined) delete process.env.TZ
+    else process.env.TZ = originalTZ
+  })
+  process.env.TZ = 'America/Los_Angeles'
+  const { hhmm } = await import('../src/format.ts')
+  const instant = Date.parse('2026-12-18T19:00:00+11:00')
+  const label = computed(() => hhmm(instant))
+  const response = status('2026-12-18T08:00:00Z')
+  const browserClock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(instant)
+  let routerZone: Pick<Status, 'router_timezone' | 'router_utc_offset_minutes'> = {}
+  t.mock.method(api, 'status', async () => ({ ...response, ...routerZone }))
+
+  await store.refreshStatus()
+  assert.equal(browserClock, '00:00')
+  assert.equal(label.value, browserClock)
+  routerZone = { router_utc_offset_minutes: 600 }
+  await store.refreshStatus()
+  assert.equal(label.value, '18:00')
+  routerZone = { router_timezone: 'Invalid/Zone', router_utc_offset_minutes: 0 }
+  await store.refreshStatus()
+  assert.equal(label.value, '08:00')
+  routerZone = { router_timezone: 'Invalid/Zone', router_utc_offset_minutes: 1440 }
+  await store.refreshStatus()
+  assert.equal(label.value, browserClock)
+  routerZone = { router_timezone: 'Invalid/Zone' }
+  await store.refreshStatus()
+  assert.equal(label.value, browserClock)
+  routerZone = {}
+  await store.refreshStatus()
+  assert.equal(label.value, browserClock)
+})
+
+test('router timezone uses historical daylight saving and preserves localized event formats', async (t) => {
+  const { routerTimestamp } = await import('../src/routerTimestamp.ts')
+  const { hhmm } = await import('../src/format.ts')
+  const winter = '2026-01-18T08:13:52Z'
+  const summer = '2026-07-18T08:13:52Z'
+  const journalOptions = { hour: '2-digit', minute: '2-digit', second: '2-digit' } as const
+  let routerZone: Pick<Status, 'router_timezone' | 'router_utc_offset_minutes'> = { router_timezone: 'Australia/Sydney', router_utc_offset_minutes: 600 }
+  t.mock.method(api, 'status', async () => ({ ...status(winter), ...routerZone }))
+
+  await store.refreshStatus()
+  assert.equal(hhmm(Date.parse(winter)), '19:13')
+  assert.equal(hhmm(Date.parse(summer)), '18:13')
+  assert.equal(routerTimestamp(winter, 'time', 'ru', journalOptions), '19:13:52')
+  assert.equal(routerTimestamp(winter, 'datetime', 'ru'), new Date('2026-01-18T19:13:52Z').toLocaleString('ru', { timeZone: 'UTC' }))
+
+  routerZone = { router_timezone: 'Australia/Sydney' }
+  await store.refreshStatus()
+  assert.equal(hhmm(Date.parse(winter)), '19:13')
+  assert.equal(hhmm(Date.parse(summer)), '18:13')
+
+  routerZone = { router_timezone: 'Invalid/Zone', router_utc_offset_minutes: -210 }
+  await store.refreshStatus()
+  const expiry = Date.parse('2026-01-18T02:00:00Z')
+  assert.equal(routerTimestamp(expiry, 'date', 'en-GB'), '17/01/2026')
+  assert.equal(hhmm(expiry), '22:30')
 })
 
 test('browser demo reviews multiple screens locally and clears them on Apply', async (t) => {

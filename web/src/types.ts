@@ -346,6 +346,9 @@ export interface FailoverInfo {
 export interface Status {
   build?: BuildIdentity
   started: string
+  // IANA zone for historical DST-aware display; fall back to minutes east of UTC.
+  router_timezone?: string
+  router_utc_offset_minutes?: number
   mode: string
   sources: number
   connections: number

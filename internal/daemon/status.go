@@ -32,16 +32,22 @@ func (d *Daemon) Config() *model.Config {
 
 // Status summarizes daemon, engine, interception, and connection health for the API.
 type Status struct {
-	Started       time.Time `json:"started"`
-	Mode          string    `json:"mode"`
-	Sources       int       `json:"sources"`
-	Connections   int       `json:"connections"`
-	Groups        int       `json:"groups"`
-	Entries       int       `json:"entries"`
-	Clients       int       `json:"clients"`
-	OnlineDevices int       `json:"online_devices"`
-	DNS           string    `json:"dns"`
-	Firewall      bool      `json:"firewall"`
+	Started time.Time `json:"started"`
+	// RouterTimezone is the router's configured IANA identity timezone when
+	// known. It preserves historical DST rules for display.
+	RouterTimezone string `json:"router_timezone,omitempty"`
+	// RouterUTCOffsetMinutes is the current offset east of UTC when only a
+	// fixed or POSIX timezone setting is available.
+	RouterUTCOffsetMinutes *int   `json:"router_utc_offset_minutes,omitempty"`
+	Mode                   string `json:"mode"`
+	Sources                int    `json:"sources"`
+	Connections            int    `json:"connections"`
+	Groups                 int    `json:"groups"`
+	Entries                int    `json:"entries"`
+	Clients                int    `json:"clients"`
+	OnlineDevices          int    `json:"online_devices"`
+	DNS                    string `json:"dns"`
+	Firewall               bool   `json:"firewall"`
 	// OpenWrtScope is active when the scope firewall and both listeners are
 	// ready, guarded when only the fenced plan with ordinary rules is healthy,
 	// and unavailable for any other configured state. An empty value means the
@@ -72,9 +78,13 @@ type Status struct {
 
 // Status snapshots runtime health under d.mu and checks active firewall entry jumps.
 func (d *Daemon) Status(ctx context.Context) Status {
+	routerTime := d.routerTimeSettings(time.Now())
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	st := Status{Started: d.started, Restored: d.restored, OnlineDevices: len(d.neighbors.Unique)}
+	st := Status{
+		Started: d.started, Restored: d.restored, OnlineDevices: len(d.neighbors.Unique),
+		RouterTimezone: routerTime.Timezone, RouterUTCOffsetMinutes: routerTime.UTCOffsetMinutes,
+	}
 	if d.cfg == nil {
 		return st
 	}

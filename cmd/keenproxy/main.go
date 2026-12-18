@@ -58,7 +58,11 @@ func main() {
 
 	flag.Parse()
 
-	if (*checkNFT || *verifyNFT) && ((*checkNFT && *verifyNFT) || *startupProtocol || *key || *showURL || *dryRun || *uiDemo || *autoloadUpdateGuard) {
+	accessRequested := *key || *showURL
+	nftRequested := *checkNFT || *verifyNFT
+	otherMode := *startupProtocol || accessRequested || *dryRun || *uiDemo
+
+	if nftRequested && ((*checkNFT && *verifyNFT) || otherMode || *autoloadUpdateGuard) {
 		fmt.Fprintln(os.Stderr, "-check-nft and -verify-nft cannot be combined with other operation modes")
 		os.Exit(1)
 	}
@@ -67,7 +71,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if *autoloadUpdateGuard && (*startupProtocol || *key || *showURL || *dryRun || *uiDemo) {
+	if *autoloadUpdateGuard && otherMode {
 		fmt.Fprintln(os.Stderr, "-autoload-update-guard cannot be combined with other operation modes")
 		os.Exit(1)
 	}
@@ -80,7 +84,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	if *key || *showURL {
+	if accessRequested {
 		if err := discloseAccess(os.Stdout, *configPath, *key); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -95,7 +99,7 @@ func main() {
 		}
 		return
 	}
-	if *checkNFT || *verifyNFT {
+	if nftRequested {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := inspectNFT(ctx, *configPath, *arpPath, *ruleSetDir, *verifyNFT, netfilter.ReadConfigTopology); err != nil {

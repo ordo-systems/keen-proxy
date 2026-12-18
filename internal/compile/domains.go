@@ -34,6 +34,22 @@ func IsDNSRuleSetFilename(name string) bool {
 	return isDigestRuleSetFilename(name, dnsTagPrefix, dnsDigestSize)
 }
 
+// activeDomainRoots yields normalized active domain roots in entry order,
+// including duplicates, and skips invalid or non-domain entries.
+func activeDomainRoots(g *model.Group) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for raw := range g.ActiveEntries() {
+			e, err := model.ParseEntry(raw)
+			if err != nil || e.Kind != model.EntryDomain {
+				continue
+			}
+			if !yield(e.Domain) {
+				return
+			}
+		}
+	}
+}
+
 // DomainNames returns sorted, unique domain roots from ordinary enabled routing groups.
 func DomainNames(c *model.Config) []string {
 	seen := map[string]bool{}
@@ -42,11 +58,10 @@ func DomainNames(c *model.Config) []string {
 		if !hasDNSFallback(g) {
 			continue
 		}
-		for raw := range g.ActiveEntries() {
-			e, err := model.ParseEntry(raw)
-			if err == nil && e.Kind == model.EntryDomain && !seen[e.Domain] {
-				seen[e.Domain] = true
-				out = append(out, e.Domain)
+		for root := range activeDomainRoots(g) {
+			if !seen[root] {
+				seen[root] = true
+				out = append(out, root)
 			}
 		}
 	}
@@ -91,18 +106,14 @@ func NewDNSFallbackMatcher(c *model.Config) *DNSFallbackMatcher {
 			continue
 		}
 		var group []string
-		for raw := range g.ActiveEntries() {
-			e, err := model.ParseEntry(raw)
-			if err != nil || e.Kind != model.EntryDomain {
-				continue
-			}
+		for root := range activeDomainRoots(g) {
 			if group == nil {
 				group = []string{DomainTag(*g)}
 			}
-			if tags := m.roots[e.Domain]; len(tags) == 0 {
-				m.roots[e.Domain] = group
+			if tags := m.roots[root]; len(tags) == 0 {
+				m.roots[root] = group
 			} else if !slices.Contains(tags, group[0]) {
-				m.roots[e.Domain] = append(tags, group[0])
+				m.roots[root] = append(tags, group[0])
 			}
 		}
 	}
@@ -172,11 +183,8 @@ func populateDNSRuleSetCIDRs(groups []*model.Group, records map[string][]string,
 	}
 	roots := map[string][]int{}
 	for i, g := range groups {
-		for raw := range g.ActiveEntries() {
-			e, err := model.ParseEntry(raw)
-			if err == nil && e.Kind == model.EntryDomain {
-				roots[e.Domain] = append(roots[e.Domain], i)
-			}
+		for root := range activeDomainRoots(g) {
+			roots[root] = append(roots[root], i)
 		}
 	}
 	if len(roots) == 0 {

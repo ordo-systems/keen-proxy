@@ -120,7 +120,7 @@ func conflictingClientSources(clients []policy) []string {
 	first := make(map[netip.Prefix]model.DirectSource, len(clients))
 	var conflicts []string
 	for _, p := range clients {
-		if p.mode != model.ModeSplit && p.mode != model.ModeFull {
+		if !interceptsSource(p.mode) {
 			continue
 		}
 		if previous, ok := first[p.source]; !ok {

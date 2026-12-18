@@ -592,7 +592,7 @@ func connectionOutbounds(c *model.Config, conns connOut, chains []FailoverChain,
 func appendDisabledConnectionAliases(out []obj, c *model.Config, tags map[string]string) []obj {
 	for i := range c.Connections {
 		cn := &c.Connections[i]
-		if cn.Disabled || c.FeedDisabled(cn.Subscription) {
+		if inactiveConnection(c, cn) {
 			out = append(out, obj{"type": "selector", "tag": cn.ID, "outbounds": []string{tags[cn.ID]}})
 		}
 	}

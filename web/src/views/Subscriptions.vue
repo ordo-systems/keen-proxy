@@ -10,6 +10,7 @@ import { ApiError } from '../apiError'
 import { store } from '../store'
 import { protocolOf, serverOf } from '../conn'
 import { bytes, ago } from '../format'
+import { routerTimestamp } from '../routerTimestamp'
 import { healthState } from '../health'
 import { addBackup, moveBackup, removeBackup, selectMember, setMode as updateMode } from '../subscriptionOrder'
 import type { Connection, Subscription, SubscriptionMode, SubscriptionPreview } from '../types'
@@ -234,7 +235,7 @@ function checkedText(iso?: string): string {
 function clockText(iso?: string): string {
   if (!iso || iso.startsWith('0001')) return ''
   const ms = Date.parse(iso)
-  return Number.isFinite(ms) ? new Date(ms).toLocaleTimeString() : ''
+  return Number.isFinite(ms) ? routerTimestamp(ms, 'time') : ''
 }
 function serverHealth(id: string) {
   return status.value?.health?.[id]
@@ -258,7 +259,7 @@ function userinfoText(s: Subscription): string {
   const used = (u.upload ?? 0) + (u.download ?? 0)
   const parts: string[] = []
   if (u.total && u.total > 0) parts.push(t('subs.traffic', { used: bytes(used), total: bytes(u.total) }))
-  if (u.expire && u.expire > 0) parts.push(t('subs.expires', { date: new Date(u.expire * 1000).toLocaleDateString() }))
+  if (u.expire && u.expire > 0) parts.push(t('subs.expires', { date: routerTimestamp(u.expire * 1000, 'date') }))
   return parts.join(' · ')
 }
 </script>

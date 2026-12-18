@@ -5,6 +5,7 @@ import { NAlert, NButton, NCard, NCheckbox, NInput, NSelect, NSwitch, NTag, useM
 import { ArrowDown, ArrowUp, Download, MapPin, Search, Trash2 } from '@lucide/vue'
 import { api } from '../api'
 import { store } from '../store'
+import { routerTimestamp } from '../routerTimestamp'
 import { countryName, flag } from '../countries'
 import { MAX_GEO_DATABASES, customGeo, geoDownloadConnections, geoName, isCategoryDB, isGeoDownloadConnection, move } from '../geoip'
 import type { Connection, GeoBuiltin, GeoDatabaseInfo, GeoLookup, GeoStatus } from '../types'
@@ -60,7 +61,7 @@ function builtin(id: string) {
   return builtins.value.find((b) => b.id === id)
 }
 function when(s?: string) {
-  return s ? new Date(s).toLocaleString() : ''
+  return s ? routerTimestamp(s, 'datetime') : ''
 }
 function updates(b: GeoBuiltin) {
   const keys: Record<string, string> = { daily: 'daily', weekly: 'weekly', monthly: 'monthly', '6h': 'sixHours' }

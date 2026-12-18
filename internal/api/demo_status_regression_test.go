@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
 	"reflect"
 	"testing"
 	"testing/synctest"
@@ -12,12 +14,29 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/subscription"
 )
 
+func TestDemoStatusRegressionRouterTimezoneJSON(t *testing.T) {
+	s := &Server{D: &Demo{cfg: &model.Config{}}, Token: "test-token"}
+	w := do(t, s.Handler(), http.MethodGet, "/api/status", "", s.Token, lan)
+	var got struct {
+		RouterTimezone         string `json:"router_timezone"`
+		RouterUTCOffsetMinutes *int   `json:"router_utc_offset_minutes"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusOK || got.RouterTimezone != "UTC" || got.RouterUTCOffsetMinutes == nil || *got.RouterUTCOffsetMinutes != 0 {
+		t.Fatalf("demo status router timezone = %+v (HTTP %d)", got, w.Code)
+	}
+}
+
 func TestDemoStatusRegressionEmptyAndCategories(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel() // Synthetic status is available even when the caller disconnects.
+	zero := 0
 	d := &Demo{cfg: &model.Config{}}
 	want := daemon.Status{
 		OnlineDevices: 3, Firewall: true,
+		RouterTimezone: "UTC", RouterUTCOffsetMinutes: &zero,
 		GeoIP:         daemon.GeoInfo{Error: "no country databases are available"},
 		ConnCountries: map[string]string{},
 		Health:        map[string]daemon.ConnHealth{},
@@ -76,8 +95,10 @@ func TestDemoStatusRegressionSnapshot(t *testing.T) {
 		assertStatus := func(got daemon.Status, now time.Time) {
 			t.Helper()
 			checked := now.Add(-4 * time.Second)
+			zero := 0
 			want := daemon.Status{
 				Started: started, Mode: "tproxy", Connections: 8, Groups: 3, Entries: 3,
+				RouterTimezone: "UTC", RouterUTCOffsetMinutes: &zero,
 				Clients: 2, OnlineDevices: 5, DNS: "192.0.2.1:53", Firewall: true,
 				GeoIP: daemon.GeoInfo{
 					Loaded: true, Built: time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).Format(time.DateOnly),

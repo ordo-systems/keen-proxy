@@ -32,6 +32,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/lists"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/routertime"
 	"github.com/ordo-systems/keen-proxy/internal/stats"
 )
 
@@ -98,6 +99,10 @@ type Daemon struct {
 	readTopology      func(*model.Config) (netfilter.Topology, error)
 	readNDMS          func(context.Context) (ndmsSnapshot, string)
 	readDirectSources func() ([]DirectSourceAddress, error)
+	// routerTime resolves the configured router timezone for status without
+	// holding d.mu, so a timezone change applies without restarting. Nil on
+	// hand-built daemons omits timezone metadata.
+	routerTime func(time.Time) routertime.Settings
 	// startupTopology is the single snapshot consumed by the first activation.
 	startupTopology *netfilter.Topology
 	// Set only around startup activation while mu is held, even if Apply ran first.
@@ -278,6 +283,8 @@ func New(opt Options) *Daemon {
 		return readRouterLabels(ctx, labelClient, ndmsURL)
 	}
 	d.readDirectSources = DirectSourceAddresses
+	routerSources := routertime.DefaultSources()
+	d.routerTime = func(now time.Time) routertime.Settings { return routertime.Resolve(routerSources, now) }
 	d.memoryBaseline = baseline
 	d.memoryDefault = memoryDefault
 	d.memoryActive = baseline

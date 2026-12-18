@@ -106,10 +106,12 @@ func (d *Demo) FirewallStatus(context.Context) daemon.FirewallStatus {
 func (d *Demo) Status(context.Context) daemon.Status {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	offset := 0
 	st := daemon.Status{
 		Started: d.started, Mode: string(d.cfg.Intercept.Mode), Connections: len(d.cfg.Connections),
 		Groups: len(d.cfg.Groups), Clients: len(d.cfg.Clients), OnlineDevices: len(d.cfg.Clients) + 3,
 		DNS: d.cfg.DNS.Listen, Firewall: true,
+		RouterTimezone: "UTC", RouterUTCOffsetMinutes: &offset,
 	}
 	for _, g := range d.cfg.Groups {
 		st.Entries += len(g.Entries)

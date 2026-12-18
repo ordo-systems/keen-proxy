@@ -12,6 +12,12 @@ import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts
 import type { Config, Connection } from '../src/types.ts'
 import { isRemoteQUICCancel } from '../src/journal.ts'
 
+test('demo status exposes its synthetic router timezone', async () => {
+  const status = await api.status()
+  assert.equal(status.router_timezone, 'UTC')
+  assert.equal(status.router_utc_offset_minutes, 0)
+})
+
 test('demo validates and applies Direct sources for each family without changing routing policy', async () => {
   const saved = await api.config()
   const draft = structuredClone(saved)

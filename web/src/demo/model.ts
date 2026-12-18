@@ -645,6 +645,7 @@ function status(saved: Config, started: string, fetched: ReadonlySet<string>): O
   }))
   return {
     started, mode: saved.intercept.mode, sources: 2, connections: saved.connections?.length ?? 0,
+    router_timezone: 'UTC', router_utc_offset_minutes: 0,
     groups: saved.groups?.length ?? 0, entries: (saved.groups ?? []).reduce((n, g) => n + g.entries.length, 0),
     clients: saved.clients?.length ?? 0, dns: saved.dns.listen, firewall: true, restored: 0,
     geoip: geoSummary(saved, started, fetched), conn_countries: { fi: 'FI', nl: 'NL', de: 'DE' },

@@ -71,4 +71,13 @@ func TestFailoverSelectorTagCollision(t *testing.T) {
 			}
 		})
 	}
+	t.Run("empty id", func(t *testing.T) {
+		assertPolicyValidation(t, func(c *Config) {
+			c.Connections = []Connection{
+				{ID: "", Type: ConnSingBox, Outbound: map[string]any{"type": "direct"}, Disabled: true},
+				{ID: "failover-", Type: ConnSingBox, Outbound: map[string]any{"type": "direct"}},
+			}
+		}, `connections[0]: empty id
+  connections[0] "": failover selector tag "failover-" collides with a connection id`)
+	})
 }

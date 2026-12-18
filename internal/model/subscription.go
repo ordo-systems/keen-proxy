@@ -217,7 +217,7 @@ func (c *Config) validateSubscriptionMembers(add func(string, ...any), subs map[
 // validateSubscriptionSelectorTags guards the compiler's generated engine tags.
 func (c *Config) validateSubscriptionSelectorTags(add func(string, ...any)) {
 	for i, s := range c.Subscriptions {
-		generated := "subscription-" + s.ID
+		generated := SubscriptionTagPrefix + s.ID
 		for _, cn := range c.Connections {
 			if cn.ID == generated {
 				add("subscriptions[%d] %q: selector tag %q collides with a connection id", i, s.ID, generated)

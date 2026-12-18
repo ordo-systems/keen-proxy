@@ -59,6 +59,21 @@ func (cn *Connection) RouterCarrierInterface() string {
 	return name
 }
 
+// FailoverTagPrefix plus a connection ID names its fallback selector.
+const FailoverTagPrefix = "failover-"
+
+// SubscriptionTagPrefix plus a subscription ID names its selector.
+const SubscriptionTagPrefix = "subscription-"
+
+// FailoverSelectorTag returns the fallback selector tag for cn, or the empty
+// string when cn has no selector.
+func (c *Config) FailoverSelectorTag(cn *Connection) string {
+	if cn.Fallback == "" && !cn.Disabled && !c.FeedDisabled(cn.Subscription) {
+		return ""
+	}
+	return FailoverTagPrefix + cn.ID
+}
+
 // Chain returns a connection and its fallbacks in priority order, or just the
 // connection if none are configured. Validate rejects cyclic chains.
 func (c *Config) Chain(id string) []string {

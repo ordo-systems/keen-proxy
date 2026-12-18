@@ -217,10 +217,23 @@ func TestSubscriptionMemberTargetsRejected(t *testing.T) {
 }
 
 func TestSubscriptionSelectorTagCollision(t *testing.T) {
-	c := subscriptionConfig()
-	c.Connections = append(c.Connections, Connection{ID: "subscription-feed", Type: ConnLink, Link: "trojan://pw@c.example:443#C"})
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "collides") {
-		t.Errorf("generated selector tag collision accepted: %v", err)
+	for _, tc := range []struct {
+		name, feedID, tag string
+	}{
+		{"named feed", "feed", "subscription-feed"},
+		{"empty id", "", "subscription-"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := subscriptionConfig()
+			if tc.feedID == "" {
+				c.Subscriptions = []Subscription{{URL: "https://feed.example/sub", Mode: SubscriptionAuto}}
+				c.Connections = nil
+			}
+			c.Connections = append(c.Connections, Connection{ID: tc.tag, Type: ConnLink, Link: "trojan://pw@c.example:443#C"})
+			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), `selector tag "`+tc.tag+`" collides`) {
+				t.Errorf("generated selector tag collision accepted: %v", err)
+			}
+		})
 	}
 }
 

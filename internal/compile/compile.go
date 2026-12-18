@@ -378,19 +378,21 @@ type FailoverChain struct {
 	BoundDirect []BoundDirectSelector // policy selectors with the same failover state
 }
 
-// FailoverTagPrefix plus a connection ID names its fallback selector.
-const FailoverTagPrefix = "failover-"
+// FailoverTagPrefix is the model-owned fallback selector prefix.
+const FailoverTagPrefix = model.FailoverTagPrefix
 
 // failover maps route targets to selectors while preserving connection IDs on
 // actual outbounds so statistics and journals identify the selected connection.
 func failover(c *model.Config) ([]FailoverChain, map[string]string) {
 	var chains []FailoverChain
 	tags := map[string]string{}
-	for _, cn := range c.Connections {
-		if cn.Fallback == "" && !cn.Disabled && !c.FeedDisabled(cn.Subscription) {
+	for i := range c.Connections {
+		cn := &c.Connections[i]
+		tag := c.FailoverSelectorTag(cn)
+		if tag == "" {
 			continue
 		}
-		fc := FailoverChain{ID: cn.ID, Tag: FailoverTagPrefix + cn.ID, Chain: c.ActiveChain(cn.ID)}
+		fc := FailoverChain{ID: cn.ID, Tag: tag, Chain: c.ActiveChain(cn.ID)}
 		chains = append(chains, fc)
 		tags[cn.ID] = fc.Tag
 	}
@@ -425,15 +427,15 @@ func (sc SubscriptionChain) DefaultMember() string {
 	return sc.Members[0]
 }
 
-// SubscriptionTagPrefix plus a subscription ID names its selector.
-const SubscriptionTagPrefix = "subscription-"
+// SubscriptionTagPrefix is the model-owned subscription selector prefix.
+const SubscriptionTagPrefix = model.SubscriptionTagPrefix
 
 // subscriptions maps subscription targets to selectors over their enabled
 // members. A disabled or empty subscription blocks instead of leaking direct.
 func subscriptions(c *model.Config, tags map[string]string) []SubscriptionChain {
 	var chains []SubscriptionChain
 	for _, s := range c.Subscriptions {
-		sc := SubscriptionChain{ID: s.ID, Tag: SubscriptionTagPrefix + s.ID, Mode: s.Mode, Selected: s.Selected}
+		sc := SubscriptionChain{ID: s.ID, Tag: model.SubscriptionTagPrefix + s.ID, Mode: s.Mode, Selected: s.Selected}
 		if !s.Disabled && !s.SelectionRequired {
 			sc.Members = c.ActiveSubscriptionMembers(s.ID)
 			if s.Mode == model.SubscriptionManual && !slices.Contains(sc.Members, s.Selected) {

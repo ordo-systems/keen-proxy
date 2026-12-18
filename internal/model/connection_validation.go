@@ -22,10 +22,8 @@ func (c *Config) validateConnections(allowRejectedLink func(*Connection) bool, a
 		routerCarrier := cn.Detour != "" && carrier.RouterCarrierInterface() != ""
 		validateConnection(cn, detourTargets[cn.ID], routerCarrier, allowRejectedLink, add)
 		where := fmt.Sprintf("connections[%d] %q", i, cn.ID)
-		if cn.Fallback != "" || cn.Disabled || c.FeedDisabled(cn.Subscription) {
-			if tag := "failover-" + cn.ID; conns[tag] != nil {
-				add("%s: failover selector tag %q collides with a connection id", where, tag)
-			}
+		if tag := c.FailoverSelectorTag(cn); tag != "" && conns[tag] != nil {
+			add("%s: failover selector tag %q collides with a connection id", where, tag)
 		}
 		validateDetourReference(where, cn, carrier, routerCarrier, add)
 		c.validateFallbackReference(where, cn, conns, add)

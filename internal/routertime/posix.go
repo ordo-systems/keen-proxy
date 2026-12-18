@@ -13,80 +13,95 @@ const (
 )
 
 // posixMinutes evaluates a POSIX TZ string at now and returns signed minutes
-// east of UTC. Unsupported or malformed strings fail closed.
-func posixMinutes(spec string, now time.Time) (int, bool) {
+// east of UTC plus normalized recurring DST rules when the string defines
+// daylight saving. Unsupported or malformed strings fail closed.
+func posixMinutes(spec string, now time.Time) (int, *DST, bool) {
 	spec = strings.TrimSpace(spec)
 	if len(spec) == 0 || len(spec) > maxTZSpecLength || !printableASCII(spec) {
-		return 0, false
+		return 0, nil, false
 	}
 	p := posixParser{spec: spec}
 	stdName, ok := p.name()
 	if !ok {
-		return 0, false
+		return 0, nil, false
 	}
 	stdWest, present, ok := p.offset()
 	if !ok {
-		return 0, false
+		return 0, nil, false
 	}
 	if !present {
 		// Bare UTC/GMT appears in configuration even though POSIX requires an
 		// offset; both mean zero.
 		if p.i == len(spec) && (stdName == "UTC" || stdName == "GMT") {
-			return 0, true
+			return 0, nil, true
 		}
-		return 0, false
+		return 0, nil, false
 	}
 	stdEast := -stdWest
 	stdMinutes, ok := eastMinutes(stdEast)
 	if !ok {
-		return 0, false
+		return 0, nil, false
 	}
 	if p.i == len(spec) {
-		return stdMinutes, true
+		return stdMinutes, nil, true
 	}
 	if _, ok := p.name(); !ok {
-		return 0, false
+		return 0, nil, false
 	}
 	dstEast := stdEast + secondsPerHour
 	if p.i < len(spec) && spec[p.i] != ',' {
 		dstWest, present, ok := p.offset()
 		if !ok || !present {
-			return 0, false
+			return 0, nil, false
 		}
 		dstEast = -dstWest
 	}
 	start, end := defaultUSRules[0], defaultUSRules[1]
 	if p.i < len(spec) {
 		if spec[p.i] != ',' {
-			return 0, false
+			return 0, nil, false
 		}
 		p.i++
 		start, ok = p.rule()
 		if !ok || !p.literal(',') {
-			return 0, false
+			return 0, nil, false
 		}
 		end, ok = p.rule()
 		if !ok || p.i != len(spec) {
-			return 0, false
+			return 0, nil, false
 		}
 	}
 	dstMinutes, ok := eastMinutes(dstEast)
 	if !ok {
-		return 0, false
+		return 0, nil, false
 	}
+	dst := &DST{
+		StandardMinutes: stdMinutes,
+		DaylightMinutes: dstMinutes,
+		Start:           start.normalized(),
+		End:             end.normalized(),
+	}
+	if dstActive(now, start, end, stdEast, dstEast) {
+		return dstMinutes, dst, true
+	}
+	return stdMinutes, dst, true
+}
+
+// dstActive finds the latest transition at or before now among adjacent years.
+// Zero-based day 365 can normalize into the following year, so evaluating only
+// the current calendar year misclassifies instants near a year boundary.
+func dstActive(now time.Time, start, end posixRule, stdEast, dstEast int) bool {
 	year := now.UTC().Add(time.Duration(stdEast) * time.Second).Year()
-	startAt := start.instant(year, stdEast)
-	endAt := end.instant(year, dstEast)
-	inDST := false
-	if startAt.Before(endAt) {
-		inDST = !now.Before(startAt) && now.Before(endAt)
-	} else {
-		inDST = !now.Before(startAt) || now.Before(endAt)
+	var lastStart, lastEnd time.Time
+	for y := year - 2; y <= year+1; y++ {
+		if at := start.instant(y, stdEast); !at.After(now) && at.After(lastStart) {
+			lastStart = at
+		}
+		if at := end.instant(y, dstEast); !at.After(now) && at.After(lastEnd) {
+			lastEnd = at
+		}
 	}
-	if inDST {
-		return dstMinutes, true
-	}
-	return stdMinutes, true
+	return lastStart.After(lastEnd)
 }
 
 // eastMinutes converts an east-of-UTC offset to the API's minute field. The
@@ -310,6 +325,18 @@ type posixRule struct {
 	month, week, weekday int
 	day                  int
 	seconds              int
+}
+
+// normalized exports the rule with every contract field present.
+func (r posixRule) normalized() DSTRule {
+	return DSTRule{
+		Kind:    string([]byte{r.kind}),
+		Day:     r.day,
+		Month:   r.month,
+		Week:    r.week,
+		Weekday: r.weekday,
+		Seconds: r.seconds,
+	}
 }
 
 var defaultUSRules = [2]posixRule{

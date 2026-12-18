@@ -3,6 +3,7 @@ import { register } from 'node:module'
 import { beforeEach, test } from 'node:test'
 import 'naive-ui'
 import { computed, effectScope } from 'vue'
+import cetStatus from '../../test/timezone/cet-status.json' with { type: 'json' }
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
 import { resetClientOverride } from '../src/clientRouting.ts'
 import { importConnections, suggestedConnectionName } from '../src/connectionDraft.ts'
@@ -14,7 +15,7 @@ import { addBackup, moveBackup, selectMember, setMode } from '../src/subscriptio
 import { interfaceRoleRequest, revokeLANConfirmation, setInterfaceRole, stageLANConfirmation } from '../src/interfaceRoles.ts'
 import { discoveredLANs, setDiscoveredLANMode } from '../src/lanDiscovery.ts'
 import { useOpenWrtScopeDiscovery } from '../src/useOpenWrtScopeDiscovery.ts'
-import type { Client, Config, Device, RouterInterface, Session, Status } from '../src/types.ts'
+import type { Client, Config, Device, RouterDST, RouterInterface, Session, Status } from '../src/types.ts'
 
 register('./local-ts-resolver.mjs', import.meta.url)
 // The store's startup imports need both the resolver and the document in place.
@@ -138,6 +139,90 @@ test('router timezone uses historical daylight saving and preserves localized ev
   const expiry = Date.parse('2026-01-18T02:00:00Z')
   assert.equal(routerTimestamp(expiry, 'date', 'en-GB'), '17/01/2026')
   assert.equal(hhmm(expiry), '22:30')
+})
+
+test('router timezone uses POSIX rules for events on both sides of the same DST transition', async (t) => {
+  const { routerTimestamp } = await import('../src/routerTimestamp.ts')
+  const response = { ...status('2026-03-29T01:00:00Z'), ...cetStatus }
+  let routerTimezone = 'Invalid/Zone'
+  t.mock.method(api, 'status', async () => ({ ...response, router_timezone: routerTimezone }))
+  const clock = (iso: string) => routerTimestamp(iso, 'time', 'en-GB')
+
+  await store.refreshStatus()
+  assert.equal(clock('2026-03-29T00:59:59Z'), '01:59:59')
+  assert.equal(clock('2026-03-29T01:00:00Z'), '03:00:00')
+  assert.equal(clock('2026-10-25T00:59:59Z'), '02:59:59')
+  assert.equal(clock('2026-10-25T01:00:00Z'), '02:00:00')
+
+  routerTimezone = 'UTC'
+  await store.refreshStatus()
+  assert.equal(clock('2026-03-29T01:00:00Z'), '01:00:00')
+})
+
+test('router timezone handles southern POSIX seasons, leap days, and year-crossing rules', async (t) => {
+  const { routerTimestamp } = await import('../src/routerTimestamp.ts')
+  let routerDST: RouterDST = {
+    standard_minutes: 600, daylight_minutes: 660,
+    start: { kind: 'J', day: 274, month: 0, week: 0, weekday: 0, seconds: 7200 },
+    end: { kind: 'N', day: 0, month: 0, week: 0, weekday: 0, seconds: -3600 },
+  }
+  t.mock.method(api, 'status', async () => ({ ...status('2028-10-01T00:00:00Z'), router_dst: routerDST }))
+  const clock = (iso: string) => routerTimestamp(iso, 'time', 'en-GB')
+
+  await store.refreshStatus()
+  // J274 skips Feb 29, and the October 1 transition is on September 30 in UTC.
+  assert.equal(clock('2028-09-30T15:59:59Z'), '01:59:59')
+  assert.equal(clock('2028-09-30T16:00:00Z'), '03:00:00')
+  assert.equal(clock('2028-12-01T00:00:00Z'), '11:00:00')
+  // The next year's N0 transition is at 23:00 on December 31 in pre-transition local time.
+  assert.equal(clock('2028-12-31T11:59:59Z'), '22:59:59')
+  assert.equal(clock('2028-12-31T12:00:00Z'), '22:00:00')
+
+  routerDST = { ...routerDST, end: { ...routerDST.end, day: 59, seconds: 0 } }
+  await store.refreshStatus()
+  // N59 includes Feb 29, and the previous October's daylight offset is still in effect before it.
+  assert.equal(clock('2028-02-28T12:59:59Z'), '23:59:59')
+  assert.equal(clock('2028-02-28T13:00:00Z'), '23:00:00')
+})
+
+test('router timezone rejects malformed POSIX rules and keeps the configured fallback', async (t) => {
+  const { routerTimestamp } = await import('../src/routerTimestamp.ts')
+  const iso = '2026-03-29T00:59:59Z'
+  const response = {
+    ...status(iso),
+    router_dst: {
+      standard_minutes: 60, daylight_minutes: 120,
+      start: { kind: 'M', day: 0, month: 3, week: 5, weekday: 7, seconds: 7200 },
+      end: { kind: 'M', day: 0, month: 10, week: 5, weekday: 0, seconds: 10800 },
+    },
+  }
+  let offset: number | undefined = 600
+  t.mock.method(api, 'status', async () => ({ ...response, router_utc_offset_minutes: offset }))
+
+  await store.refreshStatus()
+  assert.equal(routerTimestamp(iso, 'time', 'en-GB'), '10:59:59')
+  offset = undefined
+  await store.refreshStatus()
+  assert.equal(routerTimestamp(iso, 'time', 'en-GB'), new Date(iso).toLocaleTimeString('en-GB'))
+})
+
+test('router timezone prefers standard time at simultaneous POSIX transitions', async (t) => {
+  const { routerTimestamp } = await import('../src/routerTimestamp.ts')
+  let routerDST: RouterDST = {
+    standard_minutes: 0, daylight_minutes: 60,
+    start: { kind: 'N', day: 0, month: 0, week: 0, weekday: 0, seconds: 7200 },
+    end: { kind: 'N', day: 0, month: 0, week: 0, weekday: 0, seconds: 10800 },
+  }
+  const instant = '2026-01-01T02:00:00Z'
+  t.mock.method(api, 'status', async () => ({ ...status(instant), router_dst: routerDST }))
+
+  await store.refreshStatus()
+  assert.equal(routerTimestamp(instant, 'time', 'en-GB'), '02:00:00')
+
+  // Day 365 of non-leap 2025 coincides with day 0 of 2026.
+  routerDST = { ...routerDST, start: { ...routerDST.start, day: 365 } }
+  await store.refreshStatus()
+  assert.equal(routerTimestamp(instant, 'time', 'en-GB'), '02:00:00')
 })
 
 test('browser demo reviews multiple screens locally and clears them on Apply', async (t) => {

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/routertime"
 	"github.com/ordo-systems/keen-proxy/internal/stats"
 )
 
@@ -36,6 +37,9 @@ type Status struct {
 	// RouterTimezone is the router's configured IANA identity timezone when
 	// known. It preserves historical DST rules for display.
 	RouterTimezone string `json:"router_timezone,omitempty"`
+	// RouterDST contains normalized recurring POSIX DST rules when available,
+	// preserving historical transitions for displays without an IANA name.
+	RouterDST *routertime.DST `json:"router_dst,omitempty"`
 	// RouterUTCOffsetMinutes is the current offset east of UTC when only a
 	// fixed or POSIX timezone setting is available.
 	RouterUTCOffsetMinutes *int   `json:"router_utc_offset_minutes,omitempty"`
@@ -83,7 +87,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	defer d.mu.Unlock()
 	st := Status{
 		Started: d.started, Restored: d.restored, OnlineDevices: len(d.neighbors.Unique),
-		RouterTimezone: routerTime.Timezone, RouterUTCOffsetMinutes: routerTime.UTCOffsetMinutes,
+		RouterTimezone: routerTime.Timezone, RouterDST: routerTime.DST, RouterUTCOffsetMinutes: routerTime.UTCOffsetMinutes,
 	}
 	if d.cfg == nil {
 		return st

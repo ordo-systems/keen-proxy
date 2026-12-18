@@ -1,6 +1,9 @@
 package routertime
 
 import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -86,6 +89,54 @@ func requireNamedWithOffset(t *testing.T, got Settings, want string, minutes int
 	}
 }
 
+// minimalTZif builds a bounded synthetic TZif v2 file whose binary transitions
+// cover the current era and whose footer text can differ from the actual zone.
+func minimalTZif(offsetSeconds int32, abbreviation, footer string) []byte {
+	const transitionCount, typeCount = 2, 1
+	var buf bytes.Buffer
+	write := func(value any) {
+		if err := binary.Write(&buf, binary.BigEndian, value); err != nil {
+			panic(err)
+		}
+	}
+	writeHeader := func() {
+		buf.WriteString("TZif")
+		buf.WriteByte('2')
+		buf.Write(make([]byte, 15))
+		for _, count := range []uint32{0, 0, 0, transitionCount, typeCount, uint32(len(abbreviation) + 1)} {
+			write(count)
+		}
+	}
+	transitions := []int64{
+		time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC).Unix(),
+		time.Date(2035, time.January, 1, 0, 0, 0, 0, time.UTC).Unix(),
+	}
+	writeHeader()
+	for _, at := range transitions {
+		write(int32(at))
+	}
+	buf.Write([]byte{0, 0})
+	write(offsetSeconds)
+	buf.Write([]byte{0, 0})
+	buf.WriteString(abbreviation)
+	buf.WriteByte(0)
+	writeHeader()
+	for _, at := range transitions {
+		write(at)
+	}
+	buf.Write([]byte{0, 0})
+	write(offsetSeconds)
+	buf.Write([]byte{0, 0})
+	buf.WriteString(abbreviation)
+	buf.WriteByte(0)
+	if footer != "" {
+		buf.WriteByte('\n')
+		buf.WriteString(footer)
+		buf.WriteByte('\n')
+	}
+	return buf.Bytes()
+}
+
 func TestResolveNamedZoneFromOpenWRTConfig(t *testing.T) {
 	at := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
 	cases := []struct {
@@ -141,8 +192,12 @@ func TestResolveOpenWRTNamedAndNumericFallbackTogether(t *testing.T) {
 	stubLoadLocation(t, noZoneDatabase)
 	f := newTestFixtures(t)
 	writeSource(t, f.openWRT(), "package system\nconfig system\n\toption zonename 'Europe/Berlin'\n\toption timezone 'CET-1CEST,M3.5.0,M10.5.0/3'\n")
-	requireNamedWithOffset(t, f.resolve(winter), "Europe/Berlin", 60)
+	winterSettings := f.resolve(winter)
+	requireNamedWithOffset(t, winterSettings, "Europe/Berlin", 60)
 	requireNamedWithOffset(t, f.resolve(summer), "Europe/Berlin", 120)
+	if winterSettings.DST == nil {
+		t.Fatal("named zone with configured POSIX timezone lost DST rules")
+	}
 
 	// Canonical syntax is handed to the browser to validate. A configured
 	// numeric fallback is sent alongside it so an unknown name still renders.
@@ -184,6 +239,21 @@ func TestResolveNamedZoneNumericFallbackFromZoneDatabase(t *testing.T) {
 		writeSource(t, f.openWRT(), "package system\nconfig system\n\toption zonename 'Europe/Berlin'\n\toption timezone 'CST-8'\n")
 		requireNamedWithOffset(t, f.resolve(at), "Europe/Berlin", 60)
 	})
+	t.Run("authoritative zone omits conflicting configured POSIX DST", func(t *testing.T) {
+		stubLoadLocation(t, func(name string) (*time.Location, error) {
+			if name != "Europe/Berlin" {
+				return nil, os.ErrNotExist
+			}
+			return time.FixedZone("Europe/Berlin", 3600), nil
+		})
+		f := newTestFixtures(t)
+		writeSource(t, f.openWRT(), "package system\nconfig system\n\toption zonename 'Europe/Berlin'\n\toption timezone 'EST5EDT,M3.2.0,M11.1.0'\n")
+		got := f.resolve(at)
+		requireNamedWithOffset(t, got, "Europe/Berlin", 60)
+		if got.DST != nil {
+			t.Fatalf("conflicting configured DST attached to authoritative zone: %+v", got.DST)
+		}
+	})
 	t.Run("generic timezone file derives numeric fallback", func(t *testing.T) {
 		stubLoadLocation(t, func(name string) (*time.Location, error) {
 			if name != "Australia/Sydney" {
@@ -194,6 +264,25 @@ func TestResolveNamedZoneNumericFallbackFromZoneDatabase(t *testing.T) {
 		f := newTestFixtures(t)
 		writeSource(t, f.timezone(), "Australia/Sydney\n")
 		requireNamedWithOffset(t, f.resolve(at), "Australia/Sydney", 600)
+	})
+	t.Run("single-segment IANA alias resolves through local database", func(t *testing.T) {
+		stubLoadLocation(t, func(name string) (*time.Location, error) {
+			if name != "Cuba" {
+				return nil, os.ErrNotExist
+			}
+			return time.FixedZone("CST", -5*3600), nil
+		})
+		f := newTestFixtures(t)
+		writeSource(t, f.openWRT(), "package system\nconfig system\n\toption zonename 'Cuba'\n")
+		requireNamedWithOffset(t, f.resolve(at), "Cuba", -300)
+	})
+	t.Run("Local is never accepted as a zone", func(t *testing.T) {
+		stubLoadLocation(t, func(string) (*time.Location, error) {
+			return time.Local, nil
+		})
+		f := newTestFixtures(t)
+		writeSource(t, f.openWRT(), "package system\nconfig system\n\toption zonename 'Local'\n\toption timezone 'MSK-3'\n")
+		requireOffset(t, f.resolve(at), 180)
 	})
 }
 
@@ -256,7 +345,7 @@ func TestResolveKeeneticAndEntwareTZFiles(t *testing.T) {
 		{name: "quoted positive offset with zero minutes", files: map[string]string{"var": "<+06>-6\n"}, want: 360},
 		{name: "opt etc TZ", files: map[string]string{"opt": "UCT-8\n"}, want: 480},
 		{name: "negative offset", files: map[string]string{"var": "EST5\n"}, want: -300},
-		{name: "TZif footer last line", files: map[string]string{"var": "TZif2\x00\x01binary\nVLAT-10\n"}, want: 600},
+		{name: "text last line", files: map[string]string{"var": "comment\nVLAT-10\n"}, want: 600},
 		{name: "UTC abbreviation", files: map[string]string{"var": "UTC\n"}, want: 0},
 		{name: "GMT0", files: map[string]string{"var": "GMT0\n"}, want: 0},
 	}
@@ -367,11 +456,11 @@ func TestResolveNamedZoneFromSymlinkAndTimezoneFile(t *testing.T) {
 		writeSource(t, f.timezone(), "America/New_York\n")
 		requireNamedWithOffset(t, f.resolve(at), "UTC", 0)
 	})
-	t.Run("zoneinfo link footer supplies matching fallback", func(t *testing.T) {
+	t.Run("zoneinfo link text POSIX supplies matching fallback", func(t *testing.T) {
 		stubLoadLocation(t, noZoneDatabase)
 		f := newTestFixtures(t)
 		target := filepath.Join(t.TempDir(), "share/zoneinfo/Europe/Berlin")
-		writeSource(t, target, "TZif2\x00\x01\x02binary\nCET-1CEST,M3.5.0,M10.5.0/3\n")
+		writeSource(t, target, "CET-1CEST,M3.5.0,M10.5.0/3\n")
 		symlinkSource(t, target, f.localtime())
 		requireNamedWithOffset(t, f.resolve(at), "Europe/Berlin", 60)
 	})
@@ -419,20 +508,64 @@ func TestResolvePOSIXRuleTransitions(t *testing.T) {
 	writeSource(t, f.openWRT(), "package system\nconfig system\n\toption timezone 'CET-1CEST,M3.5.0,M10.5.0/3'\n")
 	// The spring rule M3.5.0 defaults to 02:00 local standard time, which is
 	// 01:00 UTC while the standard offset is +1 (last Sunday of March).
-	requireOffset(t, f.resolve(time.Date(2026, time.March, 29, 0, 59, 59, 0, time.UTC)), 60)
-	requireOffset(t, f.resolve(time.Date(2026, time.March, 29, 1, 0, 0, 0, time.UTC)), 120)
+	before := f.resolve(time.Date(2026, time.March, 29, 0, 59, 59, 0, time.UTC))
+	requireOffset(t, before, 60)
+	after := f.resolve(time.Date(2026, time.March, 29, 1, 0, 0, 0, time.UTC))
+	requireOffset(t, after, 120)
+	if before.DST == nil || after.DST == nil || *before.DST != *after.DST {
+		t.Fatalf("CET DST rules changed across transition: before=%+v after=%+v", before.DST, after.DST)
+	}
 	// The autumn transition is 03:00 DST wall time: 2026-10-25T01:00Z.
 	requireOffset(t, f.resolve(time.Date(2026, time.October, 25, 0, 59, 59, 0, time.UTC)), 120)
 	requireOffset(t, f.resolve(time.Date(2026, time.October, 25, 1, 0, 0, 0, time.UTC)), 60)
 }
 
-func TestResolvePOSIXZeroBasedDay365NormalizesInNonLeapYear(t *testing.T) {
+func TestResolvePOSIXYearBoundaryAndZeroBasedRules(t *testing.T) {
 	f := newTestFixtures(t)
-	// Zero-based day 365 is valid syntax. In 2026 (non-leap) it normalizes to
-	// January 1, 2027, so the southern-style DST window has not started at
-	// the end of 2026 and the standard +1 offset still applies.
-	writeSource(t, f.openWRT(), "package system\nconfig system\n\toption timezone 'CET-1CEST,365,0'\n")
-	requireOffset(t, f.resolve(time.Date(2026, time.December, 31, 12, 0, 0, 0, time.UTC)), 60)
+	writeSource(t, f.openWRT(), "package system\nconfig system\n\toption timezone 'STD0DST,365/2,90/2'\n")
+	before := f.resolve(time.Date(2027, time.January, 1, 0, 30, 0, 0, time.UTC))
+	requireOffset(t, before, 0)
+	if before.DST == nil {
+		t.Fatal("year-boundary POSIX DST rules were not returned")
+	}
+	want := DST{
+		StandardMinutes: 0, DaylightMinutes: 60,
+		Start: DSTRule{Kind: "N", Day: 365, Seconds: 7200},
+		End:   DSTRule{Kind: "N", Day: 90, Seconds: 7200},
+	}
+	if *before.DST != want {
+		t.Fatalf("DST rules = %+v, want %+v", *before.DST, want)
+	}
+	raw, err := json.Marshal(before.DST)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{
+		`"start":{"kind":"N","day":365,"month":0,"week":0,"weekday":0,"seconds":7200}`,
+		`"end":{"kind":"N","day":90,"month":0,"week":0,"weekday":0,"seconds":7200}`,
+	} {
+		if !strings.Contains(string(raw), field) {
+			t.Fatalf("DST JSON = %s, missing %s", raw, field)
+		}
+	}
+	requireOffset(t, f.resolve(time.Date(2027, time.January, 1, 2, 0, 0, 0, time.UTC)), 60)
+	requireOffset(t, f.resolve(time.Date(2027, time.January, 1, 3, 0, 0, 0, time.UTC)), 60)
+}
+
+func TestResolvePOSIXEqualTransitionTimesChooseStandard(t *testing.T) {
+	f := newTestFixtures(t)
+	writeSource(t, f.openWRT(), "package system\nconfig system\n\toption timezone 'STD0DST,0/2,0/3'\n")
+	for _, instant := range []time.Time{
+		time.Date(2026, time.January, 1, 2, 0, 0, 0, time.UTC),
+		time.Date(2026, time.January, 1, 3, 0, 0, 0, time.UTC),
+		time.Date(2026, time.July, 1, 0, 0, 0, 0, time.UTC),
+	} {
+		got := f.resolve(instant)
+		requireOffset(t, got, 0)
+		if got.DST == nil {
+			t.Fatalf("tie at %v did not return POSIX DST rules", instant)
+		}
+	}
 }
 
 func TestResolveUnknownAndMalformedOmitMetadata(t *testing.T) {
@@ -483,11 +616,53 @@ func TestResolveUnknownAndMalformedOmitMetadata(t *testing.T) {
 	})
 }
 
-func TestResolveTZifLocalTimeFooter(t *testing.T) {
-	f := newTestFixtures(t)
-	body := "TZif2\x00\x01\x02binary\nCET-1CEST,M3.5.0,M10.5.0/3\n"
-	writeSource(t, f.localtime(), body)
-	requireOffset(t, f.resolve(time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)), 120)
+func TestResolveTZifBinaryUsesActualDataNotFooter(t *testing.T) {
+	at := time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)
+	// Actual binary offset is +60 minutes; footer EST5 would produce -300.
+	data := string(minimalTZif(3600, "TST", "EST5"))
+	t.Run("router TZ file", func(t *testing.T) {
+		f := newTestFixtures(t)
+		writeSource(t, f.varTZ, data)
+		got := f.resolve(at)
+		requireOffset(t, got, 60)
+		if got.DST != nil {
+			t.Fatalf("TZif binary exposed footer DST rules: %+v", got.DST)
+		}
+	})
+	t.Run("generic localtime", func(t *testing.T) {
+		f := newTestFixtures(t)
+		writeSource(t, f.localtime(), data)
+		got := f.resolve(at)
+		requireOffset(t, got, 60)
+		if got.DST != nil {
+			t.Fatalf("TZif localtime exposed footer DST rules: %+v", got.DST)
+		}
+	})
+	t.Run("named symlink fallback", func(t *testing.T) {
+		stubLoadLocation(t, noZoneDatabase)
+		f := newTestFixtures(t)
+		target := filepath.Join(t.TempDir(), "share/zoneinfo/Europe/Berlin")
+		writeSource(t, target, data)
+		symlinkSource(t, target, f.varTZ)
+		got := f.resolve(at)
+		if got.Timezone != "Europe/Berlin" || got.UTCOffsetMinutes == nil || *got.UTCOffsetMinutes != 60 || got.DST != nil {
+			t.Fatalf("named TZif settings = %+v, want Europe/Berlin with actual binary offset 60", got)
+		}
+	})
+	t.Run("malformed TZif ignored", func(t *testing.T) {
+		f := newTestFixtures(t)
+		writeSource(t, f.varTZ, "TZif2\x00\x01binary\nCET-1CEST,M3.5.0,M10.5.0/3\n")
+		if got := f.resolve(at); got.Timezone != "" || got.UTCOffsetMinutes != nil || got.DST != nil {
+			t.Fatalf("malformed TZif produced %+v, want omitted settings", got)
+		}
+	})
+	t.Run("unsupported TZif version with printable footer ignored", func(t *testing.T) {
+		f := newTestFixtures(t)
+		writeSource(t, f.varTZ, "TZif9\nCET-1CEST,M3.5.0,M10.5.0/3\n")
+		if got := f.resolve(at); got.Timezone != "" || got.UTCOffsetMinutes != nil || got.DST != nil {
+			t.Fatalf("unsupported TZif version produced %+v, want omitted settings", got)
+		}
+	})
 }
 
 func TestResolveRefreshesWhenSourceChanges(t *testing.T) {

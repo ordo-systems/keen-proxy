@@ -343,11 +343,30 @@ export interface FailoverInfo {
   error?: string
 }
 
+// POSIX transition date and signed seconds relative to local midnight before the switch.
+export interface RouterDSTRule {
+  kind: 'M' | 'J' | 'N'
+  day: number
+  month: number
+  week: number
+  weekday: number
+  seconds: number
+}
+
+// Recurring DST rules for routers without an IANA zone; offsets are minutes east of UTC.
+export interface RouterDST {
+  standard_minutes: number
+  daylight_minutes: number
+  start: RouterDSTRule
+  end: RouterDSTRule
+}
+
 export interface Status {
   build?: BuildIdentity
   started: string
-  // IANA zone for historical DST-aware display; fall back to minutes east of UTC.
+  // Prefer IANA, then recurring POSIX rules, then the current offset in minutes east of UTC.
   router_timezone?: string
+  router_dst?: RouterDST
   router_utc_offset_minutes?: number
   mode: string
   sources: number

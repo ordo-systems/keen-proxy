@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -93,6 +94,41 @@ func TestDaemonConstructorInstallsRouterTimeResolver(t *testing.T) {
 	}
 }
 
+func TestStatusCETSummerMatchesSharedTimezoneFixture(t *testing.T) {
+	fixture, err := os.ReadFile(filepath.Join("..", "..", "test", "timezone", "cet-status.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want map[string]any
+	if err := json.Unmarshal(fixture, &want); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	src := routerTimeSourcesForTest(root)
+	writeRouterTimeFixture(t, src.OpenWRTConfig, "package system\nconfig system\n\toption timezone 'CET-1CEST,M3.5.0,M10.5.0/3'\n")
+	summer := time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)
+	d := &Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
+		return routertime.Resolve(src, summer)
+	}}
+	raw, err := json.Marshal(d.Status(t.Context()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var statusFields map[string]any
+	if err := json.Unmarshal(raw, &statusFields); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]any{}
+	for _, key := range []string{"router_timezone", "router_dst", "router_utc_offset_minutes"} {
+		if value, ok := statusFields[key]; ok {
+			got[key] = value
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("serialized daemon.Status timezone fields = %#v, want shared fixture %#v", got, want)
+	}
+}
+
 func TestStatusRouterTimezoneJSONFields(t *testing.T) {
 	offset := 600
 	raw, err := json.Marshal(Status{RouterTimezone: "Australia/Sydney", RouterUTCOffsetMinutes: &offset})
@@ -107,7 +143,8 @@ func TestStatusRouterTimezoneJSONFields(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(raw), "router_timezone") || strings.Contains(string(raw), "router_utc_offset_minutes") {
+	if strings.Contains(string(raw), "router_timezone") || strings.Contains(string(raw), "router_utc_offset_minutes") ||
+		strings.Contains(string(raw), "router_dst") {
 		t.Fatalf("unknown timezone must be omitted: %s", raw)
 	}
 }

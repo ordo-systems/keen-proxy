@@ -6,6 +6,7 @@
 package routertime
 
 import (
+	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,11 +24,33 @@ const (
 )
 
 // Settings is the router timezone advertised through the API status.
-// Timezone is a named IANA zone; UTCOffsetMinutes is used only as a fallback
-// when no named zone is available and is signed minutes east of UTC.
+// Timezone is a named IANA zone; UTCOffsetMinutes is signed minutes east of
+// UTC when derivable; DST carries normalized recurring POSIX DST rules when
+// the configured POSIX string defines daylight saving.
 type Settings struct {
 	Timezone         string
 	UTCOffsetMinutes *int
+	DST              *DST
+}
+
+// DST is the normalized recurring daylight-saving contract for the status API.
+type DST struct {
+	StandardMinutes int     `json:"standard_minutes"`
+	DaylightMinutes int     `json:"daylight_minutes"`
+	Start           DSTRule `json:"start"`
+	End             DSTRule `json:"end"`
+}
+
+// DSTRule describes one POSIX transition rule. Every field is always present
+// in JSON; day is used for J/N rules, month/week/weekday for M rules, and
+// seconds is the signed local pre-transition wall-clock offset from midnight.
+type DSTRule struct {
+	Kind    string `json:"kind"`
+	Day     int    `json:"day"`
+	Month   int    `json:"month"`
+	Week    int    `json:"week"`
+	Weekday int    `json:"weekday"`
+	Seconds int    `json:"seconds"`
 }
 
 // Sources lists local files inspected for router timezone configuration.
@@ -70,42 +93,42 @@ func Resolve(src Sources, now time.Time) Settings {
 		}
 	}
 	// Generic host metadata is lower authority than explicit router settings.
-	// Prefer its named forms before a binary TZif footer fallback.
+	// Prefer its named forms before a binary TZif or POSIX fallback.
 	if zone := zoneFromLink(src.Localtime); zone != "" {
-		return namedSettings(zone, zoneFileString(src.Localtime), now)
+		source, haveSource := readTZSource(src.Localtime)
+		return namedSettings(zone, source, haveSource, now)
 	}
 	if zone := readTimezoneFile(src.TimezoneFile); zone != "" {
-		return namedSettings(zone, "", now)
+		return namedSettings(zone, tzFile{}, false, now)
 	}
-	if minutes, ok := posixMinutes(zoneFileString(src.Localtime), now); ok {
-		return Settings{UTCOffsetMinutes: &minutes}
+	if source, ok := readTZSource(src.Localtime); ok {
+		if settings, ok := tzSettings(source, now); ok {
+			return settings
+		}
 	}
 	return Settings{}
 }
 
-// resolveOpenWRT combines the OpenWrt named zone with a numeric fallback when
-// both are valid, so browsers without the named zone still get the configured
-// offset.
+// resolveOpenWRT combines the OpenWrt named zone with a numeric fallback and
+// normalized DST rules from its configured POSIX timezone when valid.
 func resolveOpenWRT(uci openWRTSettings, now time.Time) (Settings, bool) {
 	zone := validZoneName(normalizeZoneName(uci.zoneName))
 	if zone != "" {
-		return namedSettings(zone, uci.timezone, now), true
+		return namedSettings(zone, tzFile{posix: uci.timezone}, true, now), true
 	}
-	if minutes, ok := posixMinutes(uci.timezone, now); ok {
-		return Settings{UTCOffsetMinutes: &minutes}, true
-	}
-	return Settings{}, false
+	return posixSettings(uci.timezone, now)
 }
 
 // resolveTZSource resolves one explicit TZ setting source: a zoneinfo symlink
-// supplies a named zone, otherwise the file's POSIX string supplies the
-// current offset. An invalid source falls through to the next authority.
+// supplies a named zone, otherwise the file's TZif data or POSIX string
+// supplies the current settings. An invalid source falls through.
 func resolveTZSource(path string, now time.Time) (Settings, bool) {
 	if zone := zoneFromLink(path); zone != "" {
-		return namedSettings(zone, zoneFileString(path), now), true
+		source, haveSource := readTZSource(path)
+		return namedSettings(zone, source, haveSource, now), true
 	}
-	if minutes, ok := posixMinutes(zoneFileString(path), now); ok {
-		return Settings{UTCOffsetMinutes: &minutes}, true
+	if source, ok := readTZSource(path); ok {
+		return tzSettings(source, now)
 	}
 	return Settings{}, false
 }
@@ -115,22 +138,47 @@ func resolveTZSource(path string, now time.Time) (Settings, bool) {
 var loadLocation = time.LoadLocation
 
 // namedSettings returns a named zone with a numeric fallback when one can be
-// derived locally for that same zone: first from the local Go zone database,
-// otherwise from the source's configured POSIX string. Unrelated sources are
-// never consulted for this fallback.
-func namedSettings(zone, configuredPOSIX string, now time.Time) Settings {
+// derived locally for that same zone: first from the source's actual TZif
+// data or the local Go zone database, otherwise from the source's configured
+// POSIX string. Configured POSIX DST rules are attached only when no
+// authoritative local zone won, so conflicting rules cannot override it.
+func namedSettings(zone string, source tzFile, haveSource bool, now time.Time) Settings {
 	settings := Settings{Timezone: zone}
-	if location, err := loadLocation(zone); err == nil && location != nil {
-		_, seconds := now.In(location).Zone()
-		if minutes, ok := eastMinutes(seconds); ok {
+	if haveSource && source.location != nil {
+		if minutes, ok := locationOffset(source.location, now); ok {
 			settings.UTCOffsetMinutes = &minutes
 			return settings
 		}
 	}
-	if minutes, ok := posixMinutes(configuredPOSIX, now); ok {
-		settings.UTCOffsetMinutes = &minutes
+	if location, err := loadLocation(zone); err == nil && location != nil {
+		if minutes, ok := locationOffset(location, now); ok {
+			settings.UTCOffsetMinutes = &minutes
+			return settings
+		}
+	}
+	if haveSource && source.posix != "" {
+		if minutes, dst, ok := posixMinutes(source.posix, now); ok {
+			settings.UTCOffsetMinutes = &minutes
+			settings.DST = dst
+		}
 	}
 	return settings
+}
+
+func locationOffset(location *time.Location, now time.Time) (int, bool) {
+	if location == nil {
+		return 0, false
+	}
+	_, seconds := now.In(location).Zone()
+	return eastMinutes(seconds)
+}
+
+func posixSettings(spec string, now time.Time) (Settings, bool) {
+	minutes, dst, ok := posixMinutes(spec, now)
+	if !ok {
+		return Settings{}, false
+	}
+	return Settings{UTCOffsetMinutes: &minutes, DST: dst}, true
 }
 
 type openWRTSettings struct {
@@ -219,17 +267,24 @@ var ianaAreaNames = map[string]bool{
 	"Mexico": true, "Pacific": true, "SystemV": true, "US": true,
 }
 
-// validZoneName accepts only bounded canonical Area/Zone syntax or the UTC/GMT
-// abbreviations. Bare arbitrary names and process pseudo zones are rejected.
-// The browser validates the named zone against its own database; a numeric
-// fallback accompanies OpenWrt names when its timezone option is valid.
+// validZoneName accepts bounded canonical Area/Zone syntax or a safe IANA
+// single-segment alias when the local zone database resolves it. Bare arbitrary
+// names, process pseudo zones, and Local are rejected. The browser validates
+// canonical names against its own database; numeric/DST fallback accompanies
+// OpenWrt names when its timezone option is valid.
 func validZoneName(name string) string {
-	if len(name) == 0 || len(name) > maxZoneNameBytes {
+	if len(name) == 0 || len(name) > maxZoneNameBytes || strings.EqualFold(name, "Local") {
 		return ""
 	}
 	parts := strings.Split(name, "/")
 	if len(parts) == 1 {
+		if !validZonePart(name) {
+			return ""
+		}
 		if name == "UTC" || name == "GMT" {
+			return name
+		}
+		if location, err := loadLocation(name); err == nil && location != nil {
 			return name
 		}
 		return ""
@@ -238,18 +293,25 @@ func validZoneName(name string) string {
 		return ""
 	}
 	for _, part := range parts {
-		if part == "" || part == "." || part == ".." {
+		if !validZonePart(part) {
 			return ""
-		}
-		for i := 0; i < len(part); i++ {
-			switch c := part[i]; {
-			case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-', c == '+':
-			default:
-				return ""
-			}
 		}
 	}
 	return name
+}
+
+func validZonePart(part string) bool {
+	if part == "" || part == "." || part == ".." {
+		return false
+	}
+	for i := 0; i < len(part); i++ {
+		switch c := part[i]; {
+		case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-', c == '+':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // zoneFromLink follows a short symlink chain and extracts an IANA zone when a
@@ -304,14 +366,83 @@ func readTimezoneFile(path string) string {
 	return validZoneName(normalizeZoneName(line))
 }
 
-// zoneFileString returns the last non-empty line from a TZ configuration or
-// TZif file. TZif v2/v3 files end with a POSIX TZ string, and Keenetic stores
-// its POSIX setting as a single line.
-func zoneFileString(path string) string {
+// tzFile is a readable timezone source: actual TZif binary data loaded into a
+// bounded Location, or a POSIX TZ string from a text file.
+type tzFile struct {
+	location *time.Location
+	posix    string
+}
+
+// readTZSource reads a bounded source file. TZif data is parsed from the
+// actual binary by time.LoadLocationFromTZData rather than its footer text.
+func readTZSource(path string) (tzFile, bool) {
 	data, ok := readSmall(path, maxTZBytes)
 	if !ok {
-		return ""
+		return tzFile{}, false
 	}
+	if len(data) >= 4 && string(data[:4]) == "TZif" {
+		if !validTZifHeader(data) {
+			return tzFile{}, false
+		}
+		location, err := time.LoadLocationFromTZData("router", data)
+		if err != nil {
+			return tzFile{}, false
+		}
+		return tzFile{location: location}, true
+	}
+	return tzFile{posix: lastTZLine(data)}, true
+}
+
+// validTZifHeader bounds header counts by the file size before handing data
+// to the standard parser, avoiding oversized allocations for corrupt files.
+// Unsupported versions are rejected so a magic TZif header never falls through
+// to text parsing.
+func validTZifHeader(data []byte) bool {
+	if len(data) < 44 || string(data[:4]) != "TZif" {
+		return false
+	}
+	version := data[4]
+	if version != 0 && version != '2' && version != '3' {
+		return false
+	}
+	limit := uint32(len(data))
+	var counts [6]uint32
+	for i := range counts {
+		value := binary.BigEndian.Uint32(data[20+i*4 : 24+i*4])
+		if value > limit {
+			return false
+		}
+		counts[i] = value
+	}
+	if version == 0 {
+		return true
+	}
+	second := int64(44) + int64(counts[3])*4 + int64(counts[3]) + int64(counts[4])*6 +
+		int64(counts[5]) + int64(counts[2])*8 + int64(counts[1]) + int64(counts[0])
+	if second+44 > int64(len(data)) {
+		return false
+	}
+	for i := 0; i < 6; i++ {
+		if binary.BigEndian.Uint32(data[int(second)+20+i*4:int(second)+24+i*4]) > limit {
+			return false
+		}
+	}
+	return true
+}
+
+func tzSettings(source tzFile, now time.Time) (Settings, bool) {
+	if source.location != nil {
+		minutes, ok := locationOffset(source.location, now)
+		if !ok {
+			return Settings{}, false
+		}
+		return Settings{UTCOffsetMinutes: &minutes}, true
+	}
+	return posixSettings(source.posix, now)
+}
+
+// lastTZLine returns the last non-empty printable line from a text TZ file.
+func lastTZLine(data []byte) string {
 	lines := strings.Split(string(data), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(strings.TrimSuffix(lines[i], "\r"))

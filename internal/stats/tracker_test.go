@@ -235,11 +235,22 @@ func TestRetireDropsIdleHistoryOnly(t *testing.T) {
 	a, b := net.Pipe()
 	defer b.Close()
 	c := tr.RoutedConnection(context.Background(), a, meta, nil, fakeOut{tag: "rotated"})
+	p := tr.RoutedPacketConnection(context.Background(), testPacketStream{}, meta, nil, fakeOut{tag: "rotated"})
 	tr.sample(time.Now())
 	if tr.Retire("rotated") {
 		t.Error("a tag with live flows must not retire")
 	}
 	c.Close()
+	if tr.Idle() {
+		t.Error("tracker idle while the packet flow is still active")
+	}
+	if tr.Retire("rotated") {
+		t.Error("a tag with a live packet flow must not retire")
+	}
+	p.Close()
+	if !tr.Idle() {
+		t.Error("tracker still active after the packet flow closed")
+	}
 	if !tr.Retire("rotated") {
 		t.Error("idle retired tag must be dropped")
 	}

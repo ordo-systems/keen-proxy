@@ -119,14 +119,13 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 		return err
 	})
 
-	const api = "127.0.0.1:38086"
 	const token = "platform-ech-fixture-token"
 	configPath, tokenPath := filepath.Join(dir, "config.yaml"), filepath.Join(dir, "token")
 	cfg := model.Config{
-		API:         model.API{Listen: api, TokenFile: tokenPath},
+		API:         model.API{Listen: platformAPIListen, TokenFile: tokenPath},
 		LAN:         model.LAN{Interface: "kp-lan", WAN: "kp-wan"},
-		DNS:         model.DNS{Listen: "0.0.0.0:35354", Upstreams: []string{"udp://" + platformECHService + ":53"}},
-		Intercept:   model.Intercept{Mode: model.InterceptRedirect, TCPPort: 37901},
+		DNS:         model.DNS{Listen: platformDNSListen, Upstreams: []string{"udp://" + platformECHService + ":53"}},
+		Intercept:   model.Intercept{Mode: model.InterceptRedirect, TCPPort: platformRedirectPort},
 		Connections: []model.Connection{{ID: "selected", Type: model.ConnSingBox, Outbound: map[string]any{"type": "direct"}}},
 		Groups:      []model.Group{{Name: "ECH route", Target: "selected", Entries: []string{"routed.test"}}},
 		Networks:    []model.Network{{Name: "LAN client", CIDR: "192.0.2.2/32", Mode: model.ModeSplit}},
@@ -158,7 +157,7 @@ func TestPlatformNativeECHRouting(t *testing.T) {
 	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{}}
 	t.Cleanup(client.CloseIdleConnections)
 	apiRequest := func(method, path string, body io.Reader, result any) error {
-		req, err := http.NewRequestWithContext(ctx, method, "http://"+api+"/api/"+path, body)
+		req, err := http.NewRequestWithContext(ctx, method, "http://"+platformAPIListen+"/api/"+path, body)
 		if err != nil {
 			return err
 		}

@@ -40,7 +40,7 @@ func (s *Server) retryTProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Minute)
 	defer cancel()
-	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
+	ctx = withPanelActor(ctx, r)
 	if err := d.RetrySavedTProxy(ctx); err != nil {
 		if errors.Is(err, daemon.ErrStartupNotBlocked) {
 			writeError(w, http.StatusConflict, err.Error())

@@ -133,7 +133,7 @@ func refreshNativeSRS(d nativeSRSDaemon, w http.ResponseWriter, r *http.Request)
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
-	ctx = daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
+	ctx = withPanelActor(ctx, r)
 	if err := d.RefreshNativeSRS(ctx, r.PathValue("id")); err != nil && !errors.Is(err, daemon.ErrConfigNotSaved) {
 		writeNativeSRSError(w, err, "could not refresh native SRS rule set")
 		return

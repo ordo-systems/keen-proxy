@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 )
 
@@ -25,6 +27,10 @@ func clientIP(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+func withPanelActor(ctx context.Context, r *http.Request) context.Context {
+	return daemon.WithActor(ctx, daemon.Actor{Who: "user", From: clientIP(r)})
 }
 
 func (s *Server) auditLogin(r *http.Request, result, details string) {

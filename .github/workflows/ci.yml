@@ -68,6 +68,15 @@ jobs:
             echo 'Tagged source predates package distribution.'
             exit 0
           fi
+          # Only resumed tags predating the pinned installer may omit its digest.
+          if [[ -z "$SOURCE_REF" ]] || grep -Eq '^package_(default|installer_sha256)=' tools/bootstrap.sh; then
+            digest=$(sha256sum tools/package-install.sh)
+            if [[ "$(grep '^package_installer_sha256=' tools/bootstrap.sh)" != "package_installer_sha256=${digest%% *}" ]]; then
+              echo 'Update package_installer_sha256 in tools/bootstrap.sh after reviewing tools/package-install.sh.' >&2
+              exit 1
+            fi
+            bash test/packages/lifecycle-transaction.sh
+          fi
           python3 -B -m unittest discover -s test/package-install -v
           docker build --file test/packages/Dockerfile --tag keenproxy-package-fixture:local .
           docker run --pull=never --rm --network none \

@@ -18,8 +18,8 @@ func TestPackageMarkerStateRegression(t *testing.T) {
 		blocked     error
 	}{
 		{name: "no_markers"},
-		{name: "full_owner_at_limit", owner: "keenproxy" + strings.Repeat(" ", 23), managed: true, blocked: ErrPackageManaged},
-		{name: "lite_owner_with_whitespace", owner: " \tkeenproxy-lite\n", managed: true, blocked: ErrPackageManaged},
+		{name: "full_owner_at_limit", owner: "keenproxy" + strings.Repeat(" ", 23), managed: true},
+		{name: "lite_owner_with_whitespace", owner: " \tkeenproxy-lite\n", managed: true},
 		{name: "unknown_owner", owner: "keenproxy-other", blocked: ErrUnavailable},
 		{name: "owner_over_limit", owner: "keenproxy" + strings.Repeat(" ", 24), blocked: ErrUnavailable},
 		{name: "owner_directory", ownerMode: os.ModeDir, blocked: ErrUnavailable},

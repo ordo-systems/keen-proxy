@@ -16,7 +16,9 @@ Connect over SSH and make sure you are in the router's Entware shell as `root`, 
 opkg update && opkg install curl ca-bundle ca-certificates
 ```
 
-Run the official installer. The command downloads the script from `main` and runs it on the router. The script selects the latest published stable release by default and checks the downloaded release files before installing them.
+Check the [installation mode and rollout status](https://ordo-systems.github.io/keen-proxy/getting-started/#install-and-update-ownership). For signed packages, run `opkg update && opkg install openssl-util` from the trusted Entware feed. If compatible `iptables` and `iptables-restore` are missing, run `opkg install iptables` and check [firewall requirements](https://ordo-systems.github.io/keen-proxy/getting-started/#package-feeds). The temporary raw default does not need `openssl-util` for package verification or save an opt-out; explicit `--raw` saves the opt-out.
+
+Run the bootstrap from `main`. It selects the latest published stable release by default.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | /opt/bin/sh
@@ -24,7 +26,7 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 ## Check that the service started
 
-On a clean install the script creates starter settings at `/opt/etc/keenproxy/config.yaml` and starts KeenProxy. At the end, it prints the panel address if it can determine one. The address and the sign-in token are separate: the installer does not print the token. To check the service from the same shell, run:
+On a clean install the script creates starter settings at `/opt/etc/keenproxy/config.yaml` and starts KeenProxy. Run `keenproxy --url` to look up the panel address. To check the service from the same shell, run:
 
 ```sh
 /opt/etc/init.d/S99keenproxy status

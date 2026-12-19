@@ -292,19 +292,23 @@ export interface Session {
 export interface UpdatePreferences {
   enabled: boolean
   time: string
+  // Absent means migration is enabled; false persists an explicit raw-only choice.
+  migrate_to_package?: boolean
 }
 
 export interface UpdateSelection {
   rollback: boolean
   target: string
-  migrate_to_package?: true
+  migrate_to_package?: boolean
 }
 
 export interface UpdateStatus {
   available: boolean
   package_managed?: boolean
   package_migration_available?: boolean
+  package_migration_unsupported?: boolean
   package_transaction_pending?: boolean
+  migration_preference_error?: boolean
   demo?: boolean
   current?: string
   previous?: string

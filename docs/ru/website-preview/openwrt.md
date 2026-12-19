@@ -23,7 +23,7 @@ command -v opkg || command -v apk
 
 ## Запустите нативную установку
 
-Вставьте команду в оболочку OpenWrt под `root`. Переменная `KEENPROXY_PLATFORM=openwrt` явно выбирает нативную установку.
+Проверьте [способ установки и этап перехода на пакеты](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#install-and-update-ownership), затем вставьте команду в оболочку OpenWrt под `root`. Переменная `KEENPROXY_PLATFORM=openwrt` выбирает нативный OpenWrt, а не Entware. Явная установка с `--raw` сохраняет отказ от перехода на пакет.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | KEENPROXY_PLATFORM=openwrt /bin/sh
@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/
 
 По умолчанию для перехвата используется iptables. Если включаете [нативный перехват nftables](https://ordo-systems.github.io/keen-proxy/ru/getting-started/#openwrt-firewall-backend), не удаляйте утилиты iptables: они нужны для защищённых обновлений.
 
-Установщик выводит адрес панели, если может его определить. В той же оболочке проверьте службу:
+В той же оболочке проверьте службу:
 
 ```sh
 /etc/init.d/keenproxy status

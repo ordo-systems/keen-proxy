@@ -6,6 +6,8 @@ workflow_root=$PWD
 cd "$1"
 mode=${2:-}
 release_packages=${RELEASE_PACKAGES:-false}
+release_package_source=${RELEASE_PACKAGE_SOURCE-}
+release_package_digest=${RELEASE_PACKAGE_DIGEST-}
 [[ "$RELEASE_ID" =~ ^[0-9]+$ ]]
 [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
 [[ "$RELEASE_REVISION" =~ ^[0-9a-f]{40}$ ]]
@@ -15,6 +17,8 @@ release_packages=${RELEASE_PACKAGES:-false}
 [[ "$RELEASE_SBOM" == true || "$RELEASE_SBOM" == false ]]
 [[ "$RELEASE_RECOVERY" == true || "$RELEASE_RECOVERY" == false ]]
 [[ "$release_packages" == true || "$release_packages" == false ]]
+[[ -z "$release_package_source" || "$release_package_source" == true || "$release_package_source" == false ]]
+[[ -z "$release_package_digest" || "$release_package_digest" =~ ^[0-9a-f]{64}$ ]]
 endpoint="repos/$GH_REPO/releases/$RELEASE_ID"
 
 fail() { echo "Release $RELEASE_TAG: $*" >&2; exit 1; }
@@ -166,6 +170,85 @@ else
 fi
 [[ "$(head -n 2 BUILD_INFO.txt)" == "$(printf 'Version: %s\nCommit: %s' "$RELEASE_TAG" "$RELEASE_REVISION")" ]] ||
     fail 'build identity does not match the release'
+
+bootstrap_package_marker() {
+    local file=$1 lines
+    [[ -e "$file" || -L "$file" ]] || { echo missing; return 0; }
+    [[ -f "$file" && ! -L "$file" ]] ||
+        fail "bootstrap capability path is not a regular file: $file"
+    lines=$(awk '
+        /^[[:space:]]*package_default=/ {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            print line
+        }
+    ' "$file")
+    if [[ -z "$lines" ]]; then
+        echo missing
+    elif [[ "$lines" == 'package_default=0' || "$lines" == 'package_default=1' ]]; then
+        echo "${lines#package_default=}"
+    else
+        fail "bootstrap has an invalid or duplicate package_default marker: $file"
+    fi
+}
+
+# New package-supporting drafts must have consistent source/bootstrap capability
+# flags and publish a complete signed payload whose exact public key bytes match
+# the reviewed pins in the tagged installer. Historical repairs keep their
+# original published-release rules.
+enforce_package_release() {
+    [[ "$RELEASE_RECOVERY" == false ]] || return 0
+    local retained_marker tagged_marker
+    retained_marker=$(bootstrap_package_marker bootstrap.sh)
+    tagged_marker=$(bootstrap_package_marker "$workflow_root/release-source/tools/bootstrap.sh")
+    [[ "$retained_marker" == "$tagged_marker" ]] ||
+        fail "inconsistent bootstrap package capability markers (retained=$retained_marker tagged=$tagged_marker)"
+    if [[ "$retained_marker" != missing ]]; then
+        local tagged_bootstrap=$workflow_root/release-source/tools/bootstrap.sh
+        [[ -d "$workflow_root/release-source" && ! -L "$workflow_root/release-source" ]] ||
+            fail 'tagged source checkout is missing'
+        [[ -f bootstrap.sh && ! -L bootstrap.sh ]] ||
+            fail 'bootstrap.sh is missing from the retained payload'
+        cmp -s bootstrap.sh "$tagged_bootstrap" ||
+            fail 'retained bootstrap.sh differs from the tagged source'
+    fi
+    if [[ "$release_package_source" != true ]]; then
+        [[ "$retained_marker" == missing ]] ||
+            fail 'new package-supporting release has a missing or false package-source flag'
+        return 0
+    fi
+    [[ "$retained_marker" != missing ]] ||
+        fail 'new package-supporting release is missing a bootstrap package_default capability marker'
+    [[ "$release_packages" == true ]] ||
+        fail 'new package-supporting release requires the complete signed package payload'
+    local tagged=$workflow_root/release-source/tools/package-install.sh
+    [[ -d "$workflow_root/release-source" && ! -L "$workflow_root/release-source" ]] ||
+        fail 'tagged source checkout is missing'
+    [[ -f "$tagged" && ! -L "$tagged" ]] ||
+        fail 'tagged tools/package-install.sh is missing for trusted package key pins'
+    (
+        cd "$workflow_root/release-source"
+        [[ "$(git rev-parse HEAD)" == "$RELEASE_REVISION" ]] ||
+            fail 'promotion preflight checkout does not match the built commit'
+    )
+    [[ -f package-install.sh && ! -L package-install.sh ]] ||
+        fail 'package-install.sh is missing from the retained payload'
+    cmp -s "$tagged" package-install.sh ||
+        fail 'retained package-install.sh differs from the tagged source'
+    python3 -I "$workflow_root/packaging-ci/package-keys.py" \
+        verify-keys "$tagged" keenproxy.pub keenproxy.pem
+    [[ "$release_package_digest" =~ ^[0-9a-f]{64}$ ]] ||
+        fail 'new package-supporting release requires a verified package artifact digest'
+    local actual_package_digest
+    actual_package_digest=$(python3 -I "$workflow_root/packaging-ci/package-integrity.py" \
+        digest "$RELEASE_TAG" "$workflow_root/packaging/architectures.txt" "$PWD" --staged) ||
+        fail 'cannot compute the retained package artifact digest'
+    [[ "$actual_package_digest" == "$release_package_digest" ]] ||
+        fail 'retained package artifact does not match the verified signing digest'
+}
+
+enforce_package_release
 assets+=(SHA256SUMS)
 # Local payload checks only; used before attesting, without any GitHub calls.
 if [[ "$mode" == --preflight ]]; then exit 0; fi
@@ -231,4 +314,15 @@ if [[ "$RELEASE_RECOVERY" == false ]]; then
     latest=$(select_make_latest)
     gh api --method PATCH "$endpoint" -F draft=false -f "make_latest=$latest" \
         --jq '.html_url'
+    # A newly marked package release is already public after the single PATCH.
+    # Verify the actual public latest/download endpoints fail closed here; this
+    # cannot prevent or undo publication and must not retry or replace assets.
+    if [[ "$latest" == true && "$release_packages" == true ]]; then
+        if ! python3 -I "$workflow_root/packaging-ci/package-integrity.py" \
+            verify-latest "$RELEASE_TAG" "$workflow_root/packaging/architectures.txt" "$PWD"; then
+            printf 'Release %s post-publication public Latest check failed after publication; the release is already public. Block the bootstrap-default switch; do not retry or replace assets.\n' \
+                "$RELEASE_TAG" >&2
+            exit 1
+        fi
+    fi
 fi

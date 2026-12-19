@@ -13,6 +13,9 @@ else:
     assert args[args.index('--proto-redir') + 1] == '=https'
     url = next(arg for arg in args if arg.startswith('https://'))
     name = url.rsplit('/', 1)[-1]
+    if os.environ.get('CURL_FAIL_EXIT') and (
+            not os.environ.get('CURL_FAIL_ASSET') or name == os.environ['CURL_FAIL_ASSET']):
+        sys.exit(int(os.environ['CURL_FAIL_EXIT']))
     github = 'https://github.com/ordo-systems/keen-proxy/releases'
     assert url.startswith(f'{github}/download/v')
     assert url.count('/') == f'{github}/download/vX.Y.Z/{name}'.count('/')

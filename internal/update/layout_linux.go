@@ -6,12 +6,10 @@ import (
 	"bufio"
 	"io"
 	"log/slog"
-	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 )
 
 // NewManaged enables updates only for a root-owned managed installation.
@@ -60,22 +58,6 @@ func releaseArch(goarch string) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-func newManager(metadata, dir, prefix, shell, arch, platform string, log *slog.Logger) *Manager {
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		log.Warn("could not prepare update state", "err", err)
-		return nil
-	}
-	m := &Manager{
-		metadata: metadata, dir: dir, arch: arch, platform: platform, log: log,
-		prefix: prefix, shell: shell,
-		client: &http.Client{Timeout: 10 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}},
-	}
-	m.start = m.launch
-	return m
 }
 
 func managedPaths(prefix, exe, config string) bool {
@@ -161,6 +143,101 @@ func (m *Manager) openWrtPackageSigningAsset() string {
 	return ""
 }
 
+// packageMigrationUnsupported reports a deterministic platform incompatibility
+// with signed packages. Unknown, malformed or unsafe runtime state returns
+// false so callers preserve fail-closed migration behavior.
+func (m *Manager) packageMigrationUnsupported() bool {
+	if m == nil {
+		return false
+	}
+	switch m.platform {
+	case "entware":
+		return m.arch == "386"
+	case "openwrt":
+		if m.prefix == "" {
+			return false
+		}
+		version, ok := openWrtReleaseVersion(filepath.Join(m.prefix, "etc/openwrt_release"))
+		if !ok {
+			return false
+		}
+		return !openWrtVersionInSeries(version, "24.10") && !openWrtVersionInSeries(version, "25.12")
+	default:
+		return false
+	}
+}
+
+// openWrtReleaseVersion reads one regular identity file with a single quoted,
+// numeric DISTRIB_RELEASE. Anything less reliable stays unknown.
+func openWrtReleaseVersion(path string) (string, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > 1<<16 {
+		return "", false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return "", false
+	}
+	var version string
+	var seenIdentity, seenRelease bool
+	scan := bufio.NewScanner(io.LimitReader(f, 1<<16))
+	for scan.Scan() {
+		line := scan.Text()
+		switch {
+		case strings.HasPrefix(line, "DISTRIB_ID="):
+			valid := line == "DISTRIB_ID='OpenWrt'" || line == `DISTRIB_ID="OpenWrt"`
+			if seenIdentity || !valid {
+				return "", false
+			}
+			seenIdentity = true
+		case strings.HasPrefix(line, "DISTRIB_RELEASE="):
+			if seenRelease {
+				return "", false
+			}
+			raw := strings.TrimPrefix(line, "DISTRIB_RELEASE=")
+			if len(raw) < 2 || (raw[0] != '\'' && raw[0] != '"') || raw[len(raw)-1] != raw[0] {
+				return "", false
+			}
+			value := raw[1 : len(raw)-1]
+			if !validOpenWrtReleaseVersion(value) {
+				return "", false
+			}
+			version, seenRelease = value, true
+		}
+	}
+	if scan.Err() != nil || !seenIdentity || !seenRelease {
+		return "", false
+	}
+	return version, true
+}
+
+func validOpenWrtReleaseVersion(value string) bool {
+	parts := strings.Split(value, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	for _, part := range parts {
+		if part == "" {
+			return false
+		}
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func openWrtVersionInSeries(version, series string) bool {
+	return version == series || strings.HasPrefix(version, series+".")
+}
+
 // The /sbin fallback must not resolve through a linked executable or directory.
 func hasOpenWrtAPK(root string) bool {
 	if regularFile(filepath.Join(root, "usr/bin/apk"), true) {
@@ -185,7 +262,7 @@ func openWrtFirmware(path, series string) bool {
 			return false
 		}
 		version = version[1 : len(version)-1]
-		return version == series || strings.HasPrefix(version, series+".")
+		return openWrtVersionInSeries(version, series)
 	})
 }
 

@@ -1555,7 +1555,7 @@ elif [ "$kind" = apk ]; then
     fi
     verify_key_continuity "$key_dest" "$work/$keyname" 'OpenWrt APK release key'
 fi
-if [ "$platform" != entware ]; then mkdir "$work/extracted"; fi
+mkdir "$work/extracted"
 if [ "$kind" = apk ]; then
     archive="$work/$package-$pkg_version-$arch.apk"
     mkdir "$work/keys"
@@ -1574,7 +1574,7 @@ if [ "$kind" = apk ]; then
     printf '%s/latest/download/packages-%s.adb\n' "$release_page" "$arch" > "$work/feed"
 else
     required gzip
-    if [ "$platform" = openwrt ]; then required tar; fi
+    required tar
     fetch "$base/Packages.gz" "$work/Packages.gz"
     gzip -dc "$work/Packages.gz" > "$work/Packages" || fail 'integrity error: invalid opkg index'
     if [ "$platform" = entware ]; then
@@ -1596,22 +1596,21 @@ else
         printf '%s\n' "$feed_line" > "$work/feed"
     fi
     select_signed_opkg_candidate "$work"
-    if [ "$platform" = openwrt ]; then
-        stage_opkg_ipk() {
-            opkg_payload_dir=$1
-            filename="${package}_${pkg_version}_${verified_arch}.ipk"
-            archive="$opkg_payload_dir/$filename"
-            fetch "$base/$filename" "$archive"
-            verify_digest "$archive" "$verified_digest"
-            # The signed IPK is a compressed tar containing its compressed data tar.
-            tar -xzf "$archive" -C "$opkg_payload_dir/extracted" || fail 'cannot unpack verified IPK'
-            tar -xzf "$opkg_payload_dir/extracted/data.tar.gz" -C "$opkg_payload_dir/extracted" ||
-                fail 'cannot extract verified IPK; check free storage'
-            rm -f "$opkg_payload_dir/extracted/data.tar.gz"
-            candidate_root="$opkg_payload_dir/extracted"
-        }
-        stage_opkg_ipk "$work"
-    fi
+    stage_opkg_ipk() {
+        opkg_payload_dir=$1
+        filename="${package}_${pkg_version}_${verified_arch}.ipk"
+        archive="$opkg_payload_dir/$filename"
+        fetch "$base/$filename" "$archive"
+        verify_digest "$archive" "$verified_digest"
+        # The signed IPK is a compressed tar containing its compressed data tar.
+        tar -xzf "$archive" -C "$opkg_payload_dir/extracted" || fail 'cannot unpack verified IPK'
+        tar -xzf "$opkg_payload_dir/extracted/data.tar.gz" -C "$opkg_payload_dir/extracted" ||
+            fail 'cannot extract verified IPK; check free storage'
+        rm -f "$opkg_payload_dir/extracted/data.tar.gz"
+        candidate_root="$opkg_payload_dir/extracted"
+        if [ "$platform" = entware ]; then candidate_root="$candidate_root/opt"; fi
+    }
+    stage_opkg_ipk "$work"
 fi
 validate_candidate_payload() {
 candidate="$candidate_root/$binary_path"
@@ -1625,7 +1624,7 @@ regular "$candidate" && [ -x "$candidate" ] &&
     regular "$candidate_owner" && [ "$(cat "$candidate_owner")" = "$package" ] ||
     fail 'integrity error: verified archive does not contain the requested release payload'
 }
-if [ "$platform" != entware ]; then validate_candidate_payload; fi
+validate_candidate_payload
 if [ -n "$key_dest" ] || [ -n "$feed_dest" ]; then
     for path in "$key_dest" "$feed_dest"; do
         [ -n "$path" ] || continue
@@ -1671,13 +1670,11 @@ elif [ "$stock_opkg" = 1 ]; then
 fi
 
 validate_config() {
-    validate_binary=$binary
-    [ -z "$candidate" ] || validate_binary=$candidate
-    planned_firewall=$(config_plan "$validate_binary" "$config") ||
+    planned_firewall=$(config_plan "$candidate" "$config") ||
         fail 'the requested package rejected the retained configuration'
     if [ "$planned_firewall" = nftables ]; then
         [ "$platform" = openwrt ] || fail 'native nftables requires OpenWrt firewall4'
-        "$validate_binary" -check-nft -config "$config" >/dev/null 2>&1 ||
+        "$candidate" -check-nft -config "$config" >/dev/null 2>&1 ||
             fail 'candidate nftables preflight failed; run the candidate with -check-nft -config <settings path> for details'
     fi
 }
@@ -1782,8 +1779,7 @@ if [ "$stock_opkg" = 1 ] && [ "$migrate" = 1 ] && [ "$installed_version" != "$pk
     pkg_version=$installed_version
     base="$release_page/download/$tag"
     newer_index="$work/installed-release"
-    mkdir -p "$newer_index"
-    if [ "$platform" = openwrt ]; then mkdir -p "$newer_index/extracted"; fi
+    mkdir -p "$newer_index/extracted"
     fetch "$base/Packages.gz" "$newer_index/Packages.gz"
     gzip -dc "$newer_index/Packages.gz" > "$newer_index/Packages" ||
         fail 'integrity error: invalid opkg index for the installed release'
@@ -1797,28 +1793,16 @@ if [ "$stock_opkg" = 1 ] && [ "$migrate" = 1 ] && [ "$installed_version" != "$pk
             fail 'integrity error: OpenWrt index signature verification failed for the installed release'
     fi
     verify_stock_opkg_candidate "$newer_index"
-    if [ "$platform" = openwrt ]; then
-        stage_opkg_ipk "$newer_index"
-        validate_candidate_payload
-    fi
+    stage_opkg_ipk "$newer_index"
+    validate_candidate_payload
 fi
-if [ "$platform" = entware ]; then
-    [ "$installed_version" = "$pkg_version" ] &&
-        regular "$owner" && [ "$(cat "$owner")" = "$package" ] &&
-        regular "$record" && [ "$(release_field current "$record")" = "$tag" ] &&
-        [ "$(release_field variant "$record")" = "$variant" ] &&
-        regular "$binary" && [ -x "$binary" ] &&
-        regular "$service" && [ -x "$service" ] && grep -Fxq "$marker" "$service" ||
-        fail 'requested package was not activated; inspect the package-manager output'
-else
-    [ "$installed_version" = "$pkg_version" ] &&
-        regular "$owner" && [ "$(cat "$owner")" = "$package" ] &&
-        regular "$record" && [ "$(release_field current "$record")" = "$tag" ] &&
-        [ "$(release_field variant "$record")" = "$variant" ] &&
-        regular "$binary" && [ -x "$binary" ] && cmp -s "$candidate" "$binary" &&
-        regular "$service" && [ -x "$service" ] && cmp -s "$candidate_service" "$service" ||
-        fail 'requested package was not activated; inspect the package-manager output'
-fi
+[ "$installed_version" = "$pkg_version" ] &&
+    regular "$owner" && [ "$(cat "$owner")" = "$package" ] &&
+    regular "$record" && [ "$(release_field current "$record")" = "$tag" ] &&
+    [ "$(release_field variant "$record")" = "$variant" ] &&
+    regular "$binary" && [ -x "$binary" ] && cmp -s "$candidate" "$binary" &&
+    regular "$service" && [ -x "$service" ] && cmp -s "$candidate_service" "$service" ||
+    fail 'requested package was not activated; inspect the package-manager output'
 if [ "$migrate" = 1 ]; then
     regular "$config" && cmp -s "$work/config.backup" "$config" || fail 'package changed the retained configuration'
     verify_retained || fail 'package changed retained settings, preferences, or the raw-only marker'
@@ -1832,15 +1816,14 @@ if [ "$migrate" = 1 ]; then
     fi
 fi
 if [ "$updating" = 1 ]; then
-    if [ "$platform" = entware ] || [ "$was_running" = 1 ]; then validate_config; fi
     if [ "$was_running" = 1 ]; then
+        validate_config
         service_action check && routing_ready "$planned_firewall" || fail 'package update did not restore routing'
     else
         if service_action check; then fail 'package update started a stopped service'; fi
     fi
     check_lifecycle_guard
 elif [ "$migrate" = 0 ]; then
-    if [ "$platform" = entware ]; then validate_config; fi
     service_action check || fail 'new package service did not start'
 fi
 # Activation is committed even if the remaining forwarding guard cannot be removed.

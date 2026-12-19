@@ -6,7 +6,7 @@ umask 077
 
 # Rollout switch and pinned installer digest. Ready to change only through a reviewed release step.
 package_default=0
-package_installer_sha256=b1c58f76a2b85690f3317d18e85c03d84daf087f9932f0f1fee91867c281ed21
+package_installer_sha256=830947bc8c21c6506fb04bf1be00f04ac4cf943ecfcb9afcbb99ae4ed4d9b76b
 
 # Consume these markers before a restarted service can inherit them.
 bootstrap_retry=${KEENPROXY_BOOTSTRAP_RETRY:-0}

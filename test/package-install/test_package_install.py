@@ -1776,18 +1776,15 @@ exec /usr/bin/grep "$@"
         self.old_release()
         self.write(self.binary, '#!/bin/sh\n[ "$1" != -dry-run ]\n', executable=True)
         self.publish()
-        old_binary = (self.prefix / self.binary).read_bytes()
+        self.manager_env['FAIL_PACKAGE_INSTALL'] = '1'
         failed = self.migrate()
         self.assertNotEqual(failed.returncode, 0)
-        self.assertIn('rejected the retained configuration', failed.stderr)
-        self.assertFalse((self.prefix / 'service-actions').exists())
-        self.assertEqual((self.prefix / self.binary).read_bytes(), old_binary)
+        self.assertIn('rollback incomplete', failed.stderr)
+        self.assertTrue((self.prefix / 'running').exists(), 'old service was not restarted')
         self.assertEqual((self.prefix / 'running').read_text(), 'original\n')
         self.assertFalse((self.prefix / self.installed).exists())
-        self.assertFalse((self.prefix / 'forwarding-guard').exists())
-        self.assertFalse((self.prefix / self.migration).exists())
-        self.assertFalse(self.entware_feed_path().exists())
-        self.assertFalse(self.entware_key_path().exists())
+        self.assertTrue((self.prefix / 'forwarding-guard').exists())
+        self.assertTrue((self.prefix / self.migration).is_file())
 
     def test_fresh_install_requires_platform_iptables_restore(self):
         self.publish()
@@ -1909,7 +1906,7 @@ exec /usr/bin/grep "$@"
         self.assertTrue((self.prefix / 'forwarding-guard').exists())
         self.assertTrue((self.prefix / self.migration).is_file())
 
-    def test_native_nft_plan_is_rejected_on_entware_after_install_with_rollback(self):
+    def test_native_nft_plan_is_rejected_on_entware_before_stopping(self):
         self.old_release()
         self.publish(nftables=True)
         old_binary = (self.prefix / self.binary).read_bytes()
@@ -1924,8 +1921,10 @@ exec /usr/bin/grep "$@"
         self.assertEqual((self.prefix / self.service).read_bytes(), old_service)
         self.assertEqual((self.prefix / self.record).read_bytes(), old_record)
         self.assertFalse((self.prefix / 'nft-actions').exists())
-        self.assertEqual((self.prefix / 'service-actions').read_text().splitlines(),
-                         ['stop original', 'start original'])
+        self.assertFalse((self.prefix / 'service-actions').exists())
+        actions = self.action_lines()
+        self.assertNotIn('install keenproxy', actions)
+        self.assertFalse(any('.ipk' in action for action in actions))
         self.assertFalse((self.prefix / self.installed).exists())
         self.assertFalse((self.prefix / self.owner).exists())
         self.assertFalse((self.prefix / 'forwarding-guard').exists())
@@ -1948,8 +1947,10 @@ exec /usr/bin/grep "$@"
         self.assertEqual((self.prefix / self.service).read_bytes(), old_service)
         self.assertEqual((self.prefix / self.record).read_bytes(), old_record)
         self.assertEqual((self.prefix / self.config).read_text(), 'user configuration\n')
-        self.assertEqual((self.prefix / 'service-actions').read_text().splitlines(),
-                         ['stop original', 'start original'])
+        self.assertFalse((self.prefix / 'service-actions').exists())
+        actions = self.action_lines()
+        self.assertNotIn('install keenproxy', actions)
+        self.assertFalse(any('.ipk' in action for action in actions))
         self.assertTrue((self.prefix / self.record).exists())
         self.assertFalse((self.prefix / self.installed).exists())
         self.assertFalse((self.prefix / self.owner).exists())
@@ -3482,41 +3483,83 @@ esac
             self.assertIn(f'recovery directory: {work}', failed.stderr)
             self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.5-2\n')
 
-    def test_entware_post_install_config_rejection_rolls_back_fresh_and_retains_update_recovery(self):
-        with self.subTest(mode='fresh'):
-            self.publish(rejects_config=True)
-            failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn('rejected the retained configuration', failed.stderr)
-            self.assertNotIn('rollback incomplete', failed.stderr)
-            self.assertNotIn('installed via', failed.stdout)
-            actions = self.action_lines()
-            self.assertIn('install keenproxy', actions)
-            self.assertIn('remove keenproxy', actions)
-            for path in (self.installed, self.binary, self.service, self.owner,
-                         self.record, self.config, 'running', self.fresh_barrier,
-                         'var/lock/keenproxy-install.lock'):
-                self.assertFalse((self.prefix / path).exists(), path)
-            self.assertFalse((self.prefix / 'forwarding-guard').exists())
-            self.assertFalse(self.entware_feed_path().exists())
-            self.assertFalse(self.entware_key_path().exists())
-        with self.subTest(mode='update'):
-            self.setUp()
-            self.install_entware('1.2.4')
-            (self.prefix / self.config).write_text('user configuration\n')
-            self.publish(version='1.2.5', rejects_config=True)
-            failed = self.upgrade('v1.2.5', 'v1.2.4')
-            self.assertNotEqual(failed.returncode, 0)
-            self.assertIn('rejected the retained configuration', failed.stderr)
-            self.assertIn('rollback incomplete', failed.stderr)
-            self.assertNotIn('installed via', failed.stdout)
-            marker = self.prefix / self.fresh_barrier
-            self.assertTrue(marker.is_file())
-            work = self.retained_work(failed, marker)
-            self.assertTrue((work / 'installer.pid').is_file())
-            self.assertIn(f'recovery directory: {work}', failed.stderr)
-            self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.5-1\n')
-            self.assertEqual((self.prefix / self.config).read_text(), 'user configuration\n')
+    def test_entware_upgrade_config_rejection_refuses_before_install(self):
+        self.install_entware('1.2.4')
+        (self.prefix / self.config).write_text('user configuration\n')
+        old_binary = (self.prefix / self.binary).read_bytes()
+        old_service = (self.prefix / self.service).read_bytes()
+        old_record = (self.prefix / self.record).read_bytes()
+        prior_actions = len(self.action_lines())
+        self.publish(version='1.2.5', rejects_config=True)
+        failed = self.upgrade('v1.2.5', 'v1.2.4')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('rejected the retained configuration', failed.stderr)
+        self.assertNotIn('rollback incomplete', failed.stderr)
+        self.assertNotIn('installed via', failed.stdout)
+        actions = self.action_lines()[prior_actions:]
+        self.assertNotIn('install keenproxy', actions)
+        self.assertFalse(any('.ipk' in action for action in actions))
+        self.assertEqual((self.prefix / self.installed).read_text(), 'keenproxy 1.2.4-1\n')
+        self.assertEqual((self.prefix / self.binary).read_bytes(), old_binary)
+        self.assertEqual((self.prefix / self.service).read_bytes(), old_service)
+        self.assertEqual((self.prefix / self.record).read_bytes(), old_record)
+        self.assertEqual((self.prefix / self.config).read_text(), 'user configuration\n')
+        self.assertEqual((self.prefix / 'running').read_text(), 'package\n')
+        self.assertFalse((self.prefix / self.fresh_barrier).exists())
+        self.assertFalse((self.prefix / 'var/lock/keenproxy-install.lock').exists())
+        self.assertFalse((self.prefix / 'forwarding-guard').exists())
+
+    def test_entware_rejects_ipk_digest_mismatch_before_opkg_update_or_install(self):
+        self.publish()
+        ipk = self.fixtures / f'keenproxy_1.2.4-1_{self.arch}.ipk'
+        ipk.write_bytes(ipk.read_bytes() + b'tampered')
+        self.assert_no_ipk_preflight('SHA-256 mismatch')
+
+    def test_entware_post_install_payload_byte_mismatch_rolls_back_fresh_and_retains_managed_recovery(self):
+        for target in ('candidate', 'controller'):
+            with self.subTest(mode='fresh', target=target):
+                self.setUp()
+                self.publish()
+                tampered = self.fixtures / target
+                tampered.write_bytes(tampered.read_bytes() + b'\n# tampered\n')
+                failed = self.run_script(INSTALLER, '--version', 'v1.2.4')
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn('requested package was not activated', failed.stderr)
+                self.assertNotIn('rollback incomplete', failed.stderr)
+                self.assertNotIn('installed via', failed.stdout)
+                actions = self.action_lines()
+                self.assertIn('install keenproxy', actions)
+                self.assertIn('remove keenproxy', actions)
+                self.assertFalse(any('.ipk' in action for action in actions))
+                for path in (self.installed, self.binary, self.service, self.owner,
+                             self.record, self.config, 'running', self.fresh_barrier,
+                             'var/lock/keenproxy-install.lock'):
+                    self.assertFalse((self.prefix / path).exists(), path)
+                self.assertFalse((self.prefix / 'forwarding-guard').exists())
+                self.assertFalse(self.entware_feed_path().exists())
+                self.assertFalse(self.entware_key_path().exists())
+            with self.subTest(mode='upgrade', target=target):
+                self.setUp()
+                self.install_entware('1.2.4')
+                (self.prefix / self.config).write_text('user configuration\n')
+                prior_actions = len(self.action_lines())
+                self.publish(version='1.2.5')
+                tampered = self.fixtures / target
+                tampered.write_bytes(tampered.read_bytes() + b'\n# tampered\n')
+                failed = self.upgrade('v1.2.5', 'v1.2.4')
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn('requested package was not activated', failed.stderr)
+                self.assertIn('rollback incomplete', failed.stderr)
+                self.assertNotIn('installed via', failed.stdout)
+                actions = self.action_lines()[prior_actions:]
+                self.assertIn('install keenproxy', actions)
+                self.assertFalse(any('.ipk' in action for action in actions))
+                marker = self.prefix / self.fresh_barrier
+                self.assertTrue(marker.is_file())
+                work = self.retained_work(failed, marker)
+                self.assertTrue((work / 'installer.pid').is_file())
+                self.assertIn(f'recovery directory: {work}', failed.stderr)
+                self.assertEqual((self.prefix / self.config).read_text(), 'user configuration\n')
 
     def test_stock_opkg_rejects_force_checksum_option_before_update_and_publication(self):
         cases = (
@@ -3779,7 +3822,9 @@ esac
                              (newer / 'keenproxy.pem').read_bytes())
             self.assertFalse((self.prefix / self.migration).exists())
             self.assertFalse((self.prefix / 'forwarding-guard').exists())
-        for case in ('stale-cache', 'bad-newer-signature'):
+            self.assertFalse(any('.ipk' in action for action in self.action_lines()))
+        for case in ('stale-cache', 'bad-newer-signature', 'bad-newer-ipk-digest',
+                     'newer-payload-mismatch'):
             with self.subTest(case=case):
                 self.setUp()
                 self.old_release()
@@ -3787,6 +3832,12 @@ esac
                 newer = self.newer_fixture_copy('1.2.5')
                 if case == 'bad-newer-signature':
                     (newer / 'Packages.rsa').write_text('bad signature\n')
+                elif case == 'bad-newer-ipk-digest':
+                    newer_ipk = newer / f'keenproxy_1.2.5-1_{self.arch}.ipk'
+                    newer_ipk.write_bytes(newer_ipk.read_bytes() + b'tampered')
+                elif case == 'newer-payload-mismatch':
+                    newer_bin = newer / 'candidate'
+                    newer_bin.write_bytes(newer_bin.read_bytes() + b'\n# tampered\n')
                 old_binary = (self.prefix / self.binary).read_bytes()
                 old_service = (self.prefix / self.service).read_bytes()
                 old_record = (self.prefix / self.record).read_bytes()
@@ -3799,9 +3850,13 @@ esac
                 if case == 'stale-cache':
                     self.assertIn('Entware KeenProxy cached index is stale or differs',
                                   failed.stderr)
-                else:
+                elif case == 'bad-newer-signature':
                     self.assertIn('Entware index signature verification failed for the '
                                   'installed release', failed.stderr)
+                elif case == 'bad-newer-ipk-digest':
+                    self.assertIn('SHA-256 mismatch', failed.stderr)
+                else:
+                    self.assertIn('requested package was not activated', failed.stderr)
                 self.assertNotIn('rollback incomplete', failed.stderr)
                 self.assertNotIn('installed via', failed.stdout)
                 self.assertEqual((self.prefix / self.binary).read_bytes(), old_binary)

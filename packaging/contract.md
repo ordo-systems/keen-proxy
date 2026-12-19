@@ -152,9 +152,18 @@ failed preflight check blocks installation and, during migration, blocks
 stopping the raw service. The final recheck also blocks installation if
 the cache or candidate no longer passes verification.
 
+As on OpenWrt 24.10, the installer separately downloads the tagged IPK
+over HTTPS, verifies its SHA-256 against the signed index, extracts it
+under `extracted/opt/` in the transaction work directory, and checks the
+candidate binary, service script, release record and package-owner marker.
+For raw migration and upgrades of a running managed service, it uses the
+staged binary to validate the retained configuration before proceeding.
+Migration validates the configuration before stopping the raw service and
+again after stopping it, before moving the old files.
+
 The installer invokes stock `opkg` by package name with the normal global
 configuration. It does not use a private `-f` configuration, an empty
-temporary `lists_dir`, or a local IPK as the install source. Migration
+temporary `lists_dir`, or the staged IPK as the install source. Migration
 uses the stock `opkg` dry run described above, not a download-only
 preflight. Other feeds' configuration stays unchanged, though
 `opkg update` may refresh their caches. There is no
@@ -163,28 +172,29 @@ downgrading.
 
 No `opkg` lock spans both the final check and installation. `opkg` resolves
 again under its own lock, so the verified selection is not pinned atomically.
-The installed version and activation checks can detect a mismatch after
-package hooks may already have run. On failed fresh install, the installer
-attempts package removal. If a managed upgrade changed the installation,
-it retains recovery evidence rather than overwriting package-owned files.
-During migration, it can accept a newer compatible candidate from the same
-feed only after checking the newer tagged signed index against the actual
-cache and candidate, the installed version, variant and activation metadata,
-and the retained configuration. Unlike OpenWrt 24.10, Entware does not
-compare installed payload bytes with a staged IPK. On migration failure,
+After installation, the installer checks the installed version, package-owner
+marker and release record, and compares the installed binary and service script
+byte for byte with the staged payload. A mismatch can be detected after package
+hooks have already run. On failed fresh install, the installer attempts package
+removal. If a managed upgrade changed the installation, it retains recovery
+evidence rather than overwriting package-owned files. During migration, it can
+accept a newer compatible candidate from the same feed only after checking the
+newer tagged signed index against the actual cache and candidate, staging and
+validating the newer IPK for the same installed-file checks, and validating the
+retained configuration with the newer candidate binary. On migration failure,
 guarded recovery attempts to restore the raw files, settings and service.
 Verify installed and running versions and test interception; see
 [updates and recovery](../docs/en/getting-started.md#updates-and-recovery).
 
-The installer requires HTTPS on every redirect for metadata and indexes it
-fetches with `curl`. Stock `opkg` and its configured downloader fetch the
-package; `opkg` checks the payload against the checksum in the selected
-index. Do not disable certificate checks or fall back to HTTP. The
-stock downloader is not guaranteed to reject HTTPS-to-HTTP redirects;
+The installer requires HTTPS on every redirect for the metadata, indexes and
+staged IPKs it fetches with `curl`. Stock `opkg` and its configured downloader
+fetch the package independently for installation; `opkg` checks it against the
+checksum in the selected index. Do not disable certificate checks or fall
+back to HTTP. The stock downloader is not guaranteed to reject HTTPS-to-HTTP redirects;
 see the [Entware TLS findings](../docs/en/getting-started.md#entware-native-updates).
 
 Manual refresh and upgrade use the same registered feed but do not run the
-installer's pinned RSA cache check. Use that path only with a published
+installer's pinned RSA cache check or staged-file comparison. Use that path only with a published
 compatible feed and verified downloader TLS. Run `opkg update`, then
 upgrade only the installed `keenproxy` or `keenproxy-lite` package.
 

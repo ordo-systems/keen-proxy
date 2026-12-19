@@ -30,7 +30,7 @@ func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
 	d := New(options)
 	fetch := func(d *Daemon, sendHWID bool) {
 		t.Helper()
-		if _, _, err := d.FetchSubscription(t.Context(), feed.URL, sendHWID, subscription.AllowLocalLiteral); err != nil {
+		if _, _, err := d.FetchSubscription(t.Context(), feed.URL, sendHWID, "", subscription.AllowLocalLiteral); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -66,7 +66,7 @@ func TestSubscriptionHWIDSurvivesRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	received = "not contacted"
-	if _, _, err := New(options).FetchSubscription(t.Context(), feed.URL, true, subscription.AllowLocalLiteral); err == nil ||
+	if _, _, err := New(options).FetchSubscription(t.Context(), feed.URL, true, "", subscription.AllowLocalLiteral); err == nil ||
 		err.Error() != "installation secret file must contain exactly 32 bytes" || received != "not contacted" {
 		t.Fatalf("malformed secret did not produce a safe size error without fetching: %v", err)
 	}

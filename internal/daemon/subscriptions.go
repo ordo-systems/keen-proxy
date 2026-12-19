@@ -223,11 +223,11 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 	fetchCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	st.cancelFetch = cancel
-	url, sendHWID := sub.URL, sub.SendHWID
+	url, sendHWID, userAgent := sub.URL, sub.SendHWID, sub.UserAgent
 	lan := d.cfg.LAN.IngressInterfaces()
 	d.mu.Unlock()
 
-	body, userinfo, err := d.fetchSubscriptionWithLAN(fetchCtx, url, sendHWID, subscription.AllowLocalLiteral, lan)
+	body, userinfo, err := d.fetchSubscriptionWithLAN(fetchCtx, url, sendHWID, userAgent, subscription.AllowLocalLiteral, lan)
 	var servers []subscription.Server
 	if err == nil {
 		servers, err = subscription.Parse(body)
@@ -528,7 +528,7 @@ func (d *Daemon) syncSubscriptionSourcesLocked(prev, next *model.Config) {
 	}
 	for id, st := range d.subs {
 		old, s := prev.SubscriptionByID(id), next.SubscriptionByID(id)
-		if old == nil || s == nil || old.URL != s.URL || old.Disabled != s.Disabled || old.SendHWID != s.SendHWID {
+		if old == nil || s == nil || old.URL != s.URL || old.Disabled != s.Disabled || old.SendHWID != s.SendHWID || old.UserAgent != s.UserAgent {
 			if st.cancelFetch != nil {
 				st.cancelFetch()
 			}
@@ -597,7 +597,7 @@ func (d *Daemon) trackRemovedConnectionsLocked(prev, next *model.Config) {
 	}
 }
 
-func (d *Daemon) fetchSubscriptionWithLAN(ctx context.Context, url string, sendHWID bool, policy subscription.DestinationPolicy, lan []string) ([]byte, *subscription.Userinfo, error) {
+func (d *Daemon) fetchSubscriptionWithLAN(ctx context.Context, url string, sendHWID bool, userAgent string, policy subscription.DestinationPolicy, lan []string) ([]byte, *subscription.Userinfo, error) {
 	var secret string
 	if sendHWID {
 		var err error
@@ -606,5 +606,5 @@ func (d *Daemon) fetchSubscriptionWithLAN(ctx context.Context, url string, sendH
 			return nil, nil, err
 		}
 	}
-	return subscription.FetchWithLAN(ctx, url, secret, policy, lan)
+	return subscription.FetchWithLAN(ctx, url, secret, userAgent, policy, lan)
 }

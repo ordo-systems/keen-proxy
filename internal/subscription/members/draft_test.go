@@ -8,6 +8,42 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
+func TestSubscriptionUserAgentChangePreservesDraftMembersAndSelection(t *testing.T) {
+	const url = "https://provider.example/sub"
+	prev := &model.Config{
+		Subscriptions: []model.Subscription{{
+			ID: "feed", URL: url, Mode: model.SubscriptionManual, Selected: "primary",
+			ManualBackups: []string{"backup"}, RefreshInterval: 600,
+		}},
+		Connections: []model.Connection{
+			{ID: "primary", Subscription: "feed", Disabled: true},
+			{ID: "backup", Subscription: "feed"},
+			{ID: "standalone", Link: "trojan://pw@standalone.example:443#S"},
+		},
+	}
+	next := prev.Clone()
+	next.Subscriptions[0].UserAgent = "ProviderClient/1.2"
+	want := next.Clone()
+	PrepareDraft(prev, next)
+	if !reflect.DeepEqual(next, want) {
+		t.Fatalf("User-Agent-only edit changed the draft:\ngot  %+v\nwant %+v", next, want)
+	}
+
+	// A URL change still replaces the source, while the connection list keeps
+	// only unrelated entries.
+	next.Subscriptions[0].URL = "https://other.example/sub"
+	PrepareDraft(prev, next)
+	if got := next.SubscriptionMembers("feed"); len(got) != 0 {
+		t.Fatalf("URL change retained old members: %v", got)
+	}
+	if len(next.Connections) != 1 || next.Connections[0].ID != "standalone" {
+		t.Fatalf("URL change retained unrelated connections incorrectly: %+v", next.Connections)
+	}
+	if sub := next.Subscriptions[0]; sub.Selected != "" || !sub.SelectionRequired || sub.ManualBackups != nil || sub.UserAgent != "ProviderClient/1.2" {
+		t.Fatalf("URL change prepared subscription = %+v", sub)
+	}
+}
+
 func TestSubscriptionChangePreparation(t *testing.T) {
 	const oldURL, newURL = "https://old.invalid/feed", "https://new.invalid/feed"
 	t.Run("no previous configuration", func(t *testing.T) {

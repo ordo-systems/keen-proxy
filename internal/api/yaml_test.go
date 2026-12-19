@@ -491,6 +491,42 @@ func TestSupportExportRemovesURLSecrets(t *testing.T) {
 	}
 }
 
+func TestSupportExportClearsSubscriptionUserAgent(t *testing.T) {
+	s, d := newServer()
+	const identity = "ProviderClient/private-identity-9.9"
+	d.cfg.Subscriptions = []model.Subscription{{
+		ID: "feed", Name: "Feed", URL: "https://feed.example/list?token=private-token",
+		Mode: model.SubscriptionAuto, UserAgent: identity,
+	}}
+	h := s.Handler()
+	full := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
+	if full.Code != http.StatusOK || !strings.Contains(full.Body.String(), identity) {
+		t.Fatalf("full backup lost subscription User-Agent: %d %s", full.Code, full.Body)
+	}
+	redacted := do(t, h, "GET", "/api/config/yaml?redacted=1", "", "secret", lan)
+	if redacted.Code != http.StatusOK {
+		t.Fatalf("redacted export: %d %s", redacted.Code, redacted.Body)
+	}
+	body := redacted.Body.String()
+	for _, private := range []string{identity, "user_agent", "private-token"} {
+		if strings.Contains(body, private) {
+			t.Fatalf("redacted export contains %q: %s", private, body)
+		}
+	}
+	support := readYAMLExportConfig(t, strings.TrimPrefix(body, yamlSupport))
+	if len(support.Subscriptions) != 1 || support.Subscriptions[0].UserAgent != "" || support.Subscriptions[0].URL != "REDACTED" {
+		t.Fatalf("redacted subscription = %+v", support.Subscriptions)
+	}
+	live := d.Config().Subscriptions
+	if len(live) != 1 || live[0].UserAgent != identity || live[0].URL != d.cfg.Subscriptions[0].URL {
+		t.Fatalf("redacted export mutated the active subscription: %+v", live)
+	}
+	after := do(t, h, "GET", "/api/config/yaml", "", "secret", lan)
+	if after.Code != http.StatusOK || !strings.Contains(after.Body.String(), identity) {
+		t.Fatalf("redacted export changed the full backup: %d %s", after.Code, after.Body)
+	}
+}
+
 func TestInterceptionBypassYAMLBackupAndRedaction(t *testing.T) {
 	s, d := newServer()
 	h := s.Handler()

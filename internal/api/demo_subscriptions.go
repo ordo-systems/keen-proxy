@@ -13,11 +13,11 @@ import (
 )
 
 // FetchSubscription preserves ordinary previews but the demo has no installation identity.
-func (d *Demo) FetchSubscription(ctx context.Context, url string, sendHWID bool, policy subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error) {
+func (d *Demo) FetchSubscription(ctx context.Context, url string, sendHWID bool, userAgent string, policy subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error) {
 	if sendHWID {
 		return nil, nil, fmt.Errorf("subscription HWID requires the router backend")
 	}
-	return subscription.Fetch(ctx, url, "", policy)
+	return subscription.FetchWithUserAgent(ctx, url, "", userAgent, policy)
 }
 
 // RefreshSubscription simulates a feed refresh without network access.

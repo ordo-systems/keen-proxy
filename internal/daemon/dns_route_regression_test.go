@@ -81,7 +81,7 @@ func TestDNSRouteMatchesRegression(t *testing.T) {
 			{"unchanged", nil, nil, true},
 			{"metadata not part of equality", nil, func(c *model.Config) {
 				s := &c.Subscriptions[0]
-				s.Name, s.SendHWID, s.AutoUpdate, s.RefreshInterval = "Renamed", true, true, 600
+				s.Name, s.SendHWID, s.UserAgent, s.AutoUpdate, s.RefreshInterval = "Renamed", true, "ProviderClient/1.2", true, 600
 			}, true},
 			{"disabled", nil, func(c *model.Config) { c.Subscriptions[0].Disabled = true }, false},
 			{"URL", nil, func(c *model.Config) { c.Subscriptions[0].URL = "https://other.invalid/list" }, false},

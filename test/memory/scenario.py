@@ -457,7 +457,13 @@ class Fixture:
                     ["ip", "rule", "show"],
                     ["ss", "-tunap"],
                     ["cat", "/proc/net/udp"],
-                    ["cat", "/proc/net/udp6"])
+                    ["cat", "/proc/net/udp6"],
+                    # Cumulative per-namespace TCP counters survive the client
+                    # stop. They separate kernel drops under TCP memory
+                    # pressure and retransmission timeouts from window stalls.
+                    ["cat", "/proc/net/netstat"],
+                    ["cat", "/proc/net/snmp"],
+                    ["cat", "/proc/net/sockstat"])
         for namespace in (self.router, self.client, self.wan):
             rows = []
             for args in commands:

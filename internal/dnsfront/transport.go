@@ -269,7 +269,8 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 		// selector switch before http2's readLoop evicted it). Go's HTTP/2
 		// transport marks the failed ClientConn closed before RoundTrip returns,
 		// so the retry dials a fresh connection.
-		if canRetryReusedDoH(ctx, err, reused.Load(), gotResponse.Load()) {
+		if s.lifetime.Err() == nil && (attempt == nil || !s.udpQueryCanceled(ctx)) &&
+			canRetryReusedDoH(ctx, err, reused.Load(), gotResponse.Load()) {
 			firstErr := err
 			retryReq, reqErr := buildReq(ctx)
 			if reqErr != nil {
@@ -421,7 +422,8 @@ func isClosedReusedDoHError(err error) bool {
 	case "http2: client connection force closed via ClientConn.Close",
 		"http2: client connection lost",
 		"http2: client conn is closed",
-		"http: server closed idle connection":
+		"http: server closed idle connection",
+		"tls: protocol is shutdown":
 		return true
 	}
 	return false

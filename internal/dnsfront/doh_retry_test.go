@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,8 @@ type staleWriteConn struct {
 	net.Conn
 	failWrite   atomic.Bool
 	writeErr    error
+	onWrite     func()
+	onWriteOnce sync.Once
 	writeErrors atomic.Int32
 	closed      atomic.Bool
 }
@@ -32,6 +35,9 @@ type staleWriteConn struct {
 func (c *staleWriteConn) Write(p []byte) (int, error) {
 	if c.failWrite.Load() {
 		c.writeErrors.Add(1)
+		if c.onWrite != nil {
+			c.onWriteOnce.Do(c.onWrite)
+		}
 		if c.writeErr != nil {
 			return 0, c.writeErr
 		}
@@ -108,6 +114,12 @@ func TestExchangeDoHRetriesStalePooledHTTP2Conn(t *testing.T) {
 			// Closing the real TCP socket during Write reproduces the exact
 			// OS closed-socket error observed on selector switch.
 			name: "closed_socket_write",
+		},
+		{
+			// Concurrent tls.Conn.Close during http2 teardown causes writers
+			// on the reused connection to observe crypto/tls's errShutdown.
+			name:     "tls_protocol_shutdown",
+			writeErr: errors.New("tls: protocol is shutdown"),
 		},
 	}
 	for _, tc := range cases {
@@ -599,5 +611,128 @@ func TestExchangeDoHRetryErrorClassificationAndContext(t *testing.T) {
 		if dials.Load() != 2 {
 			t.Fatalf("dials = %d, want 2", dials.Load())
 		}
+	})
+}
+
+func TestExchangeDoHRetiredLifecycleSkipsStaleRetry(t *testing.T) {
+	t.Run("close_idle_blocks_retry", func(t *testing.T) {
+		srv, u := startHTTP2DoHUpstream(t, func(w http.ResponseWriter, _ *http.Request, q *dns.Msg) {
+			writeDoHReply(t, w, q, "192.0.2.81")
+		})
+
+		var dials atomic.Int32
+		var firstConn atomic.Pointer[staleWriteConn]
+		s := New(Config{
+			Upstreams:        []model.Upstream{u},
+			Bootstrap:        map[string]string{u.Host: "127.0.0.1"},
+			RequireBootstrap: true,
+			TLSRoots:         srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
+			Timeout:          time.Second,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				raw, err := (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+				if err != nil {
+					return nil, err
+				}
+				if dials.Add(1) == 1 {
+					wrapped := &staleWriteConn{
+						Conn:     raw,
+						writeErr: &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed},
+					}
+					firstConn.Store(wrapped)
+					return wrapped, nil
+				}
+				return raw, nil
+			},
+		})
+		defer s.CloseIdle()
+
+		if _, err := s.exchangeTransport(context.Background(), u, new(dns.Msg).SetQuestion("warm.example.", dns.TypeA), false, false); err != nil {
+			t.Fatalf("warm exchange failed: %v", err)
+		}
+		conn1 := firstConn.Load()
+		conn1.onWrite = s.CloseIdle
+		conn1.failWrite.Store(true)
+
+		// Pass an uncanceled caller context so only s.lifetime cancellation is observable.
+		_, err := s.exchangeTransport(context.Background(), u, new(dns.Msg).SetQuestion("retired-server.example.", dns.TypeA), false, false)
+		if err == nil {
+			t.Fatal("expected error after server CloseIdle during stale write")
+		}
+		if conn1.writeErrors.Load() == 0 {
+			t.Fatal("expected stale connection to fail on write")
+		}
+		if dials.Load() != 1 {
+			t.Fatalf("dials = %d, want 1 (CloseIdle must suppress stale retry)", dials.Load())
+		}
+	})
+
+	t.Run("udp_fallback_admission_suspend_blocks_retry", func(t *testing.T) {
+		var traffic fallbackTraffic
+		tunnelSrv, _ := startHTTP2DoHUpstream(t, func(w http.ResponseWriter, _ *http.Request, q *dns.Msg) {
+			traffic.record("tunnel")
+			writeDoHReply(t, w, q, "192.0.2.82")
+		})
+		directSrv, u := startHTTP2DoHUpstream(t, func(w http.ResponseWriter, _ *http.Request, q *dns.Msg) {
+			traffic.record("direct")
+			writeDoHReply(t, w, q, "192.0.2.83")
+		})
+		udpUpstream := startUDPTCPUpstream(t, func(network string, q *dns.Msg) *dns.Msg {
+			traffic.record(network)
+			return makeAReply(q, "192.0.2.84")
+		})
+
+		gate := &Admission{}
+		gate.Resume()
+		var tunnelDials atomic.Int32
+		var firstConn atomic.Pointer[staleWriteConn]
+		s := New(Config{
+			Admission:        gate,
+			Upstreams:        []model.Upstream{u},
+			Bootstrap:        map[string]string{u.Host: "127.0.0.1"},
+			RequireBootstrap: true,
+			TLSRoots:         directSrv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
+			Timeout:          time.Second,
+			Route:            "connection:fixture",
+			DirectFallback:   true,
+			UDPFallback:      netip.AddrPortFrom(netip.MustParseAddr(udpUpstream.Host), udpUpstream.Port),
+			OnUDPFallback:    func() { traffic.record("attempt") },
+			OnRoute:          func(route string) { traffic.record("route:" + route) },
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				raw, err := (&net.Dialer{}).DialContext(ctx, network, tunnelSrv.Listener.Addr().String())
+				if err != nil {
+					return nil, err
+				}
+				if tunnelDials.Add(1) == 1 {
+					wrapped := &staleWriteConn{
+						Conn:     raw,
+						writeErr: &net.OpError{Op: "write", Net: "tcp", Err: net.ErrClosed},
+					}
+					firstConn.Store(wrapped)
+					return wrapped, nil
+				}
+				return raw, nil
+			},
+		})
+		defer s.CloseIdle()
+
+		resp := s.Resolve(context.Background(), fallbackQuestion("warm"))
+		checkFallbackIP(t, resp, "192.0.2.82")
+		traffic.check(t, "tunnel", "route:connection:fixture")
+
+		conn1 := firstConn.Load()
+		conn1.onWrite = gate.Suspend
+		conn1.failWrite.Store(true)
+
+		resp = s.Resolve(context.Background(), fallbackQuestion("suspended"))
+		if resp.Rcode != dns.RcodeServerFailure {
+			t.Fatalf("rcode = %s, want SERVFAIL", dns.RcodeToString[resp.Rcode])
+		}
+		if conn1.writeErrors.Load() == 0 {
+			t.Fatal("expected stale tunnel connection to fail on write")
+		}
+		if tunnelDials.Load() != 1 {
+			t.Fatalf("tunnelDials = %d, want 1 (admission suspension must suppress stale retry)", tunnelDials.Load())
+		}
+		traffic.check(t)
 	})
 }

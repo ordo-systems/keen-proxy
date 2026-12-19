@@ -1,8 +1,8 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import {
-  NAlert, NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputGroup, NInputNumber, NModal,
+  NAlert, NButton, NCard, NCheckbox, NForm, NFormItem, NInput, NInputNumber, NModal,
   NRadioButton, NRadioGroup, NSwitch, NTag, useDialog, useMessage,
 } from 'naive-ui'
 import { api } from '../api'
@@ -13,6 +13,7 @@ import { bytes, ago } from '../format'
 import { routerTimestamp } from '../routerTimestamp'
 import { healthState } from '../health'
 import { addBackup, moveBackup, removeBackup, selectMember, setMode as updateMode } from '../subscriptionOrder'
+import { parseSubscriptionUserAgent, subscriptionUserAgentMaxBytes, subscriptionUserAgentPasteText } from '../subscriptionUserAgent'
 import type { Connection, Subscription, SubscriptionMode, SubscriptionPreview } from '../types'
 
 const { t } = useI18n()
@@ -26,10 +27,27 @@ const busy = ref<Record<string, boolean>>({})
 const showForm = ref(false)
 const isNew = ref(false)
 let editRevision: string | undefined
-const form = ref({ id: '', name: '', url: '', send_hwid: false, mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, manual_backups: undefined as string[] | undefined, auto_update: true, minutes: 10 })
+const form = ref({ id: '', name: '', url: '', user_agent: '', send_hwid: false, mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, manual_backups: undefined as string[] | undefined, auto_update: true, minutes: 10 })
+const userAgent = computed(() => parseSubscriptionUserAgent(form.value.user_agent))
+const userAgentPasteRejected = ref(false)
+const userAgentError = computed(() => {
+  if (userAgentPasteRejected.value) return t('subs.userAgentPasteRejected')
+  if (userAgent.value.error === 'length') return t('subs.userAgentTooLong', { max: subscriptionUserAgentMaxBytes })
+  if (userAgent.value.error === 'controls') return t('subs.userAgentInvalid')
+  return ''
+})
 const preview = ref<SubscriptionPreview | null>(null)
 const previewBusy = ref(false)
 const previewError = ref('')
+let previewRevision = 0
+
+// Results belong to the exact request settings and dialog session that started them.
+watch(() => [showForm.value, form.value.url, form.value.user_agent, form.value.send_hwid], () => {
+  previewRevision++
+  previewBusy.value = false
+  preview.value = null
+  previewError.value = ''
+}, { flush: 'sync' })
 
 function newId(): string {
   return 'sub-' + Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, '0')).join('')
@@ -44,18 +62,34 @@ function validURL(raw: string): boolean {
 }
 function openAdd() {
   isNew.value = true
-  form.value = { id: newId(), name: '', url: '', send_hwid: false, mode: 'auto', selected: undefined, manual_backups: undefined, auto_update: true, minutes: 10 }
-  preview.value = null
-  previewError.value = ''
+  userAgentPasteRejected.value = false
+  form.value = { id: newId(), name: '', url: '', user_agent: '', send_hwid: false, mode: 'auto', selected: undefined, manual_backups: undefined, auto_update: true, minutes: 10 }
   showForm.value = true
 }
 function openEdit(s: Subscription) {
   isNew.value = false
+  userAgentPasteRejected.value = false
   editRevision = cfg.value.revision
-  form.value = { id: s.id, name: s.name, url: s.url, send_hwid: s.send_hwid ?? false, mode: s.mode, selected: s.selected, manual_backups: s.manual_backups, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
-  preview.value = null
-  previewError.value = ''
+  form.value = { id: s.id, name: s.name, url: s.url, user_agent: s.user_agent ?? '', send_hwid: s.send_hwid ?? false, mode: s.mode, selected: s.selected, manual_backups: s.manual_backups, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
   showForm.value = true
+}
+function setUserAgent(value: string) {
+  userAgentPasteRejected.value = false
+  form.value.user_agent = value
+}
+// Only override the default paste when the single-line input would remove or accept forbidden characters.
+function pasteUserAgent(event: ClipboardEvent) {
+  const input = event.target
+  if (!(input instanceof HTMLInputElement) || !event.clipboardData) return
+  const text = event.clipboardData.getData('text/plain')
+  const line = subscriptionUserAgentPasteText(text)
+  userAgentPasteRejected.value = line === null
+  if (line === text) return
+  event.preventDefault()
+  if (!line) return
+  const start = input.selectionStart ?? input.value.length
+  input.setRangeText(line, start, input.selectionEnd ?? start, 'end')
+  setUserAgent(input.value)
 }
 // The dialog reuses the card's mode transition: switching to manual picks an
 // enabled server, switching to auto clears the selection, so Apply is never
@@ -64,13 +98,9 @@ function setFormMode(mode: SubscriptionMode) {
   const s = subs.value.find((x) => x.id === form.value.id)
   updateMode(form.value, mode, s ? members(s) : [])
 }
-function setSendHWID(checked: boolean) {
-  form.value.send_hwid = checked
-  preview.value = null
-  previewError.value = ''
-}
 async function runPreview() {
-  if (previewBusy.value) return
+  const override = userAgent.value.value
+  if (previewBusy.value || override === null) return
   if (!validURL(form.value.url)) {
     previewError.value = t('subs.urlInvalid')
     return
@@ -78,15 +108,19 @@ async function runPreview() {
   previewBusy.value = true
   previewError.value = ''
   preview.value = null
+  const revision = previewRevision
   try {
-    preview.value = await api.subscriptionPreview(form.value.url, form.value.send_hwid)
+    const result = await api.subscriptionPreview(form.value.url, form.value.send_hwid, override)
+    if (revision === previewRevision) preview.value = result
   } catch (e) {
-    previewError.value = (e as Error).message
+    if (revision === previewRevision) previewError.value = (e as Error).message
   } finally {
-    previewBusy.value = false
+    if (revision === previewRevision) previewBusy.value = false
   }
 }
 function saveForm() {
+  const override = userAgent.value.value
+  if (override === null) return
   const f = form.value
   if (!isNew.value && (editRevision !== cfg.value.revision || !subs.value.some(s => s.id === f.id))) {
     message.error(t('subs.staleEdit'))
@@ -106,6 +140,7 @@ function saveForm() {
   const existing = subs.value.find((s) => s.id === f.id)
   const patch = {
     name, url: f.url.trim(), mode: f.mode,
+    user_agent: override || undefined,
     send_hwid: f.send_hwid || undefined,
     selected: f.mode === 'manual' ? f.selected : undefined,
     manual_backups: f.mode === 'manual' && f.selected && existing?.url === f.url.trim() ? f.manual_backups : undefined,
@@ -368,19 +403,30 @@ function userinfoText(s: Subscription): string {
     </div>
   </NCard>
 
-  <NModal v-model:show="showForm" preset="card" :title="isNew ? t('subs.add') : t('subs.edit')" style="max-width: 560px; width: calc(100vw - 32px)">
+  <NModal v-model:show="showForm" preset="card" :title="isNew ? t('subs.add') : t('subs.edit')"
+    :aria-label="isNew ? t('subs.add') : t('subs.edit')" style="max-width: 560px; width: calc(100vw - 32px)">
     <NForm label-placement="top" :show-feedback="false">
-      <NFormItem :label="t('subs.name')">
-        <NInput v-model:value="form.name" placeholder="My VPN" />
+      <NFormItem :label="t('subs.name')" :label-props="{ for: 'subscription-name' }">
+        <NInput v-model:value="form.name" :input-props="{ id: 'subscription-name' }" placeholder="My VPN" />
       </NFormItem>
-      <NFormItem :label="t('subs.url')">
-        <NInputGroup>
-          <NInput v-model:value="form.url" placeholder="https://provider.example/sub/…" />
-          <NButton :loading="previewBusy" @click="runPreview">{{ t('subs.preview') }}</NButton>
-        </NInputGroup>
+      <NFormItem :label="t('subs.url')" :label-props="{ for: 'subscription-url' }">
+        <NInput v-model:value="form.url" :input-props="{ id: 'subscription-url' }" placeholder="https://provider.example/sub/…" />
+      </NFormItem>
+      <NFormItem :label="t('subs.userAgent')" :label-props="{ for: 'subscription-user-agent' }"
+        :validation-status="userAgent.error ? 'error' : undefined">
+        <div class="user-agent" @paste="pasteUserAgent">
+          <NInput :value="form.user_agent" @update:value="setUserAgent" placeholder="" clearable
+            :input-props="{ id: 'subscription-user-agent', spellcheck: false, autocomplete: 'off',
+              'aria-invalid': !!userAgent.error, 'aria-describedby': userAgentError ? 'subscription-user-agent-error' : 'subscription-user-agent-hint' }" />
+          <p v-if="userAgentError" id="subscription-user-agent-error" class="hint bad" role="alert">{{ userAgentError }}</p>
+          <p v-else id="subscription-user-agent-hint" class="muted hint">{{ t('subs.userAgentHint') }}</p>
+        </div>
       </NFormItem>
       <NFormItem>
-        <NCheckbox :checked="form.send_hwid" :disabled="previewBusy" @update:checked="setSendHWID">{{ t('subs.sendHWID') }}</NCheckbox>
+        <div class="row download-options">
+          <NCheckbox v-model:checked="form.send_hwid">{{ t('subs.sendHWID') }}</NCheckbox>
+          <NButton :loading="previewBusy" :disabled="!!userAgent.error" @click="runPreview">{{ t('subs.preview') }}</NButton>
+        </div>
       </NFormItem>
       <NAlert v-if="previewError" type="error" style="margin-bottom: 12px">{{ previewError }}</NAlert>
       <div v-if="preview" class="preview-box">
@@ -411,7 +457,7 @@ function userinfoText(s: Subscription): string {
     <template #footer>
       <div class="row end">
         <NButton @click="showForm = false">{{ t('common.cancel') }}</NButton>
-        <NButton type="primary" @click="saveForm">{{ t('common.save') }}</NButton>
+        <NButton type="primary" :disabled="!!userAgent.error" @click="saveForm">{{ t('common.save') }}</NButton>
       </div>
     </template>
   </NModal>
@@ -437,6 +483,8 @@ tr.off td { opacity: 0.55; }
 .form label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .row.end { justify-content: flex-end; }
+.user-agent, .download-options { width: 100%; }
+.download-options { justify-content: space-between; }
 .hint { font-size: 12px; margin: 6px 0 0; }
 .preview-box { margin-bottom: 12px; font-size: 13px; }
 .preview-list { margin: 4px 0 0; padding-left: 18px; max-height: 140px; overflow-y: auto; font-size: 12px; }

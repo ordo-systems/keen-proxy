@@ -310,6 +310,28 @@ test('browser demo reviews multiple screens locally and clears them on Apply', a
   assert.equal(store.dirty.value, false)
 })
 
+test('review reports per-feed User-Agent override and reset without exposing values', async () => {
+  const { t } = await import('../src/i18n.ts')
+  const saved = config()
+  saved.subscriptions = [
+    { id: 'one', name: 'Primary feed', url: 'https://one.example/feed', mode: 'auto', auto_update: true },
+    { id: 'two', name: 'Secondary feed', url: 'https://two.example/feed', mode: 'auto', auto_update: true },
+  ]
+  store.setDraft(saved)
+  store.state.saved = JSON.stringify(store.state.config)
+  const first = store.state.config!.subscriptions![0]!
+  const rows = () => store.review.value.find(s => s.section === 'subscriptions')?.rows
+  first.user_agent = 'ProviderApp/1.0'
+  assert.deepEqual(rows(), [{ change: 'changed', name: 'Primary feed', details: [
+    `User-Agent: ${t('review.userAgentDefault')} → ${t('review.userAgentCustom')}`,
+  ] }])
+  store.state.saved = JSON.stringify(store.state.config)
+  first.user_agent = 'ProviderApp/2.0'
+  assert.deepEqual(rows()![0]!.details, [`User-Agent: ${t('review.userAgentChanged')}`])
+  delete first.user_agent
+  assert.deepEqual(rows()![0]!.details, [`User-Agent: ${t('review.userAgentCustom')} → ${t('review.userAgentDefault')}`])
+})
+
 test('UDP DNS opt-in blocks blank Apply and never restores the old address on policy changes', async (t) => {
   const { changeDNSFailure, editDNSResolver, setDNSUDPOptIn } = await import('../src/dnsSettings.ts')
   const draft = config()

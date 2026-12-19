@@ -231,7 +231,7 @@ export const api = {
     return rows
   },
   parseLink: async (link: string) => parseLink(link),
-  subscriptionPreview: async (_url: string, _sendHWID: boolean): Promise<SubscriptionPreview> => { throw new Error('Subscription preview requires the router backend.') },
+  subscriptionPreview: async (_url: string, _sendHWID: boolean, _userAgent?: string): Promise<SubscriptionPreview> => { throw new Error('Subscription preview requires the router backend.') },
   subscriptionRefresh: async (_id: string, _force = false) => ({ ok: true }),
   // The demo never stages feed updates, so there is nothing to force-apply.
   subscriptionApply: async (_id: string, _configRevision: string, _pendingRevision: string): Promise<{ ok: boolean }> => { throw new Error('No pending subscription update.') },
@@ -274,7 +274,10 @@ export const api = {
     for (const db of config.geoip.databases) if (db.url) db.url = 'REDACTED'
     if (config.failover) config.failover.url = 'REDACTED'
     for (const source of config.filters?.sources ?? []) source.url = 'REDACTED'
-    for (const sub of config.subscriptions ?? []) sub.url = 'REDACTED'
+    for (const sub of config.subscriptions ?? []) {
+      sub.url = 'REDACTED'
+      delete sub.user_agent
+    }
     for (const group of config.groups ?? []) {
       delete group.disabled_entries
       delete group.native_rule_sets

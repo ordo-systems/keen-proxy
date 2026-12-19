@@ -172,6 +172,32 @@ async function readConfigExport(redacted = false) {
   }
 }
 
+test('demo keeps a User-Agent per subscription, omits reset values, and hides overrides in support exports', async (t) => {
+  const before = await api.config()
+  t.after(() => api.saveConfig(before))
+  const draft = structuredClone(before)
+  draft.subscriptions![0]!.user_agent = '  ProviderApp/1.0  '
+  draft.subscriptions!.push(
+    { id: 'two', name: 'Two', url: 'https://two.example/feed', mode: 'auto', auto_update: true, user_agent: '   ' },
+  )
+  const saved = await api.saveConfig(draft)
+  assert.equal(saved.subscriptions![0]!.user_agent, 'ProviderApp/1.0')
+  assert.equal(Object.hasOwn(saved.subscriptions![1]!, 'user_agent'), false)
+  assert.equal((await readConfigExport()).subscriptions[0].user_agent, 'ProviderApp/1.0')
+  assert.equal(Object.hasOwn((await readConfigExport(true)).subscriptions[0], 'user_agent'), false)
+  draft.subscriptions[0]!.user_agent = 'App\r\nInjected'
+  await assert.rejects(api.saveConfig(draft), /user_agent.*control characters/)
+  assert.deepEqual((await api.config()).subscriptions, saved.subscriptions)
+  const maxBytes = '\u00e9'.repeat(256)
+  draft.subscriptions[0]!.user_agent = ` ${maxBytes} `
+  assert.equal((await api.saveConfig(draft)).subscriptions![0]!.user_agent, maxBytes)
+  draft.subscriptions[0]!.user_agent = `${maxBytes}a`
+  await assert.rejects(api.saveConfig(draft), /user_agent.*512 bytes/)
+  assert.equal((await api.config()).subscriptions![0]!.user_agent, maxBytes)
+  delete draft.subscriptions[0]!.user_agent
+  assert.equal(Object.hasOwn((await api.saveConfig(draft)).subscriptions![0]!, 'user_agent'), false)
+})
+
 test('demo API drives the UI without HTTP or EventSource operations', async () => {
   const original = globalThis.fetch
   globalThis.fetch = async () => { throw new Error('Unexpected network request') }

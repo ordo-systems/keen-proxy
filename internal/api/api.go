@@ -46,8 +46,8 @@ type Daemon interface {
 	RefreshDomains(context.Context, []string, bool) (daemon.DomainStatus, error)
 	Config() *model.Config
 	Apply(ctx context.Context, cfg *model.Config) error
-	// FetchSubscription downloads a feed under the preview's destination policy.
-	FetchSubscription(context.Context, string, bool, subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error)
+	// FetchSubscription downloads a feed under the preview's User-Agent and destination policy.
+	FetchSubscription(context.Context, string, bool, string, subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error)
 	// RefreshSubscription downloads one feed now; a changed list waits for an
 	// idle window unless applied through the revision-checked override.
 	RefreshSubscription(ctx context.Context, id string) error
@@ -567,8 +567,9 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		URL      string `json:"url"`
-		SendHWID bool   `json:"send_hwid"`
+		URL       string `json:"url"`
+		SendHWID  bool   `json:"send_hwid"`
+		UserAgent string `json:"user_agent"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8<<10)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request")
@@ -581,8 +582,13 @@ func (s *Server) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "token authentication is required to send the installation ID in a preview")
 		return
 	}
+	userAgent, err := model.NormalizeSubscriptionUserAgent(req.UserAgent)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	}
 	url := strings.TrimSpace(req.URL)
-	body, userinfo, err := s.D.FetchSubscription(r.Context(), url, req.SendHWID, policy)
+	body, userinfo, err := s.D.FetchSubscription(r.Context(), url, req.SendHWID, userAgent, policy)
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return

@@ -482,7 +482,7 @@ func TestFeedEgressGuardAppliesToPublicAndRedirectHops(t *testing.T) {
 			}
 			client := newFeedClientWithDialer(u, AllowLocalLiteral, guardedDialer)
 			defer client.CloseIdleConnections()
-			_, _, err = fetchWithClient(t.Context(), rawURL, u, "", client)
+			_, _, err = fetchWithClient(t.Context(), rawURL, u, "", "", client)
 			if !errors.Is(err, errFeedDestination) {
 				t.Fatalf("got %v, want errFeedDestination", err)
 			}
@@ -522,7 +522,7 @@ func TestFeedEgressGuardAppliesToPublicAndRedirectHops(t *testing.T) {
 			uOK, _ := url.Parse(okURL)
 			clientOK := newFeedClientWithDialer(uOK, AllowLocalLiteral, guardedDialer)
 			defer clientOK.CloseIdleConnections()
-			body, _, err := fetchWithClient(t.Context(), okURL, uOK, "", clientOK)
+			body, _, err := fetchWithClient(t.Context(), okURL, uOK, "", "", clientOK)
 			if err != nil || len(body) == 0 {
 				t.Fatalf("local literal origin failed: body=%d err=%v", len(body), err)
 			}
@@ -534,7 +534,7 @@ func TestFeedEgressGuardAppliesToPublicAndRedirectHops(t *testing.T) {
 			uRedir, _ := url.Parse(redirURL)
 			clientRedir := newFeedClientWithDialer(uRedir, AllowLocalLiteral, guardedDialer)
 			defer clientRedir.CloseIdleConnections()
-			_, _, err = fetchWithClient(t.Context(), redirURL, uRedir, "", clientRedir)
+			_, _, err = fetchWithClient(t.Context(), redirURL, uRedir, "", "", clientRedir)
 			if !errors.Is(err, errFeedDestination) {
 				t.Fatalf("redirect got %v, want errFeedDestination", err)
 			}

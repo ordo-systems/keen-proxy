@@ -39,7 +39,7 @@ geoip:
 geosite_url: https://geo.example/site
 failover: {url: 'https://health.example/probe', interval: 17}
 filters: {sources: [{id: filter, url: 'https://filter.example/list', enabled: true}]}
-subscriptions: [{id: feed, url: 'https://feed.example/list'}]
+subscriptions: [{id: feed, url: 'https://feed.example/list', user_agent: ProviderClient/1.2}]
 connections:
   - {id: tunnel, type: wireguard, link: placeholder-link, wireguard: {private_key: placeholder-wg, address: [192.0.2.20/32]}}
   - {id: raw-outbound, type: singbox, outbound: {server: outbound.example}}

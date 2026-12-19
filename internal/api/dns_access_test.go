@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -249,7 +250,7 @@ dns:
 	d.cfg.Connections = []model.Connection{{ID: "edge", Type: model.ConnLink, Link: "socks5://203.0.113.4:1080"}}
 	d.cfg.DNS.Route, d.cfg.DNS.Connection, d.cfg.DNS.Failure = "connection", "edge", "direct"
 	d.cfg.DNS.Upstreams = []string{"https://192.0.2.53/dns-query"}
-	s.D = NewDemo(d.cfg)
+	s.D = demo.New(d.cfg)
 	h := s.Handler()
 
 	assertEndpoint := func(w *httptest.ResponseRecorder, want string) {

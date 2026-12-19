@@ -22,6 +22,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/devices"
 	"github.com/ordo-systems/keen-proxy/internal/engine"
 	"github.com/ordo-systems/keen-proxy/internal/fw4watch"
@@ -143,7 +144,7 @@ func main() {
 	}
 	journals.SetLogLevel(cfg.System.LogLevel)
 	if *uiDemo {
-		if err := serveAPI(ctx, cfg.API, api.NewDemo(cfg), nil, log, nil); err != nil {
+		if err := serveAPI(ctx, cfg.API, demo.New(cfg), nil, log, nil); err != nil {
 			log.Error("web interface", "err", err)
 			os.Exit(1)
 		}

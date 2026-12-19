@@ -11,7 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/ndms"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/wanroles"
 )
@@ -474,7 +476,7 @@ func TestRouterInterfacesProduction(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &got); w.Code != http.StatusOK || err != nil || got == nil {
 		t.Fatalf("unexpected kernel inventory: %d %s (%v)", w.Code, w.Body, err)
 	}
-	_, ndmErr := os.Stat("/var/run/ndm.core.socket")
+	ndmReady := ndms.PlatformReady()
 	expected := os.Getenv("KEENPROXY_TEST_ROUTER_INTERFACE")
 	seen := make(map[string]routerInterface, len(got))
 	for _, link := range got {
@@ -482,7 +484,7 @@ func TestRouterInterfacesProduction(t *testing.T) {
 			t.Fatalf("unselectable or duplicate kernel interface exposed: %+v", link)
 		}
 		seen[link.Name] = link
-		if os.IsNotExist(ndmErr) && link.Label != "" {
+		if !ndmReady && link.Label != "" {
 			t.Fatalf("unexpected firmware description without NDM: %+v", link)
 		}
 	}
@@ -610,7 +612,7 @@ func TestRouterInterfaceLANConfirmationCandidates(t *testing.T) {
 
 func TestLANConfirmationConfigRoundTrip(t *testing.T) {
 	s, d := newServer()
-	s.D = NewDemo(d.cfg)
+	s.D = demo.New(d.cfg)
 	h := s.Handler()
 	const fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	for _, step := range []struct {
@@ -642,7 +644,7 @@ func TestLANConfirmationConfigRoundTrip(t *testing.T) {
 
 func TestRouterInterfacesAPI(t *testing.T) {
 	s, d := newServer()
-	s.D = NewDemo(d.cfg)
+	s.D = demo.New(d.cfg)
 	for _, req := range []struct {
 		token, remote string
 		status        int
@@ -689,7 +691,7 @@ func TestRouterInterfacesAPIMissingAndManualWAN(t *testing.T) {
 	s, d := newServer()
 	d.cfg.LAN.AdditionalInterfaces = []string{"missing-guest"}
 	d.cfg.LAN.AdditionalWANs = []string{"wg0", "missing-isp"}
-	s.D = NewDemo(d.cfg)
+	s.D = demo.New(d.cfg)
 	w := do(t, s.Handler(), "GET", "/api/interfaces", "", "secret", lan)
 	var rows []routerInterface
 	if err := json.Unmarshal(w.Body.Bytes(), &rows); w.Code != http.StatusOK || err != nil {
@@ -731,7 +733,7 @@ func TestRouterInterfaceProfileValidateAndApply(t *testing.T) {
 
 func TestDNSRouterInterfaceValidation(t *testing.T) {
 	s, d := newServer()
-	s.D = NewDemo(d.cfg)
+	s.D = demo.New(d.cfg)
 	for _, tc := range []struct {
 		name string
 		out  map[string]any

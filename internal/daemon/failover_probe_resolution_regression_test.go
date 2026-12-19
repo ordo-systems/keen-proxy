@@ -244,7 +244,7 @@ func assertProbeResolutionCause(t *testing.T, err error, host, cause string) {
 		return
 	}
 	var dnsErr *probeDNSError
-	if !errors.As(err, &dnsErr) || dnsErr.host != host || dnsErr.cause == nil || dnsErr.cause.Error() != cause {
+	if !errors.As(err, &dnsErr) || dnsErr.Host != host || dnsErr.Cause == nil || dnsErr.Cause.Error() != cause {
 		t.Errorf("resolution error = %v; want a DNS failure for %s caused by %q", err, host, cause)
 	}
 }

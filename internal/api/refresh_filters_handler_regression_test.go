@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/filterlist"
 )
 
@@ -34,7 +35,7 @@ func TestRefreshFiltersHandlerContract(t *testing.T) {
 	const path = "/api/filters/refresh"
 	t.Run("demo", func(t *testing.T) {
 		w := httptest.NewRecorder()
-		(&Server{D: &Demo{}}).refreshFilters(w, httptest.NewRequest(http.MethodPost, path, nil))
+		(&Server{D: &demo.Demo{}}).refreshFilters(w, httptest.NewRequest(http.MethodPost, path, nil))
 		var got struct {
 			Demo    bool   `json:"demo"`
 			Message string `json:"message"`

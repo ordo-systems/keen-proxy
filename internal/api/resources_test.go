@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/resourceexchange"
 )
@@ -208,7 +209,7 @@ func TestResourceExchangePreviewAndExportDoNotApply(t *testing.T) {
 
 func TestResourceExchangeDemoSRSRoundTrip(t *testing.T) {
 	s, fake := newServer()
-	s.D = &Demo{cfg: fake.cfg}
+	s.D = demo.New(fake.cfg)
 	h := s.Handler()
 	input := `{"version":2,"rules":[{"domain_suffix":["example.org"],"ip_cidr":["192.0.2.0/25","192.0.2.128/25","2001:db8::/32"]}]}`
 	source := resourceResponse[resourceexchange.Preview](t, h, resourceRequest(resourcePreviewPath+"?format=sing-box-json", "application/octet-stream", strings.NewReader(input), s.Token), http.StatusOK)

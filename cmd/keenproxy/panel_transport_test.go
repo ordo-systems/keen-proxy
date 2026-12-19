@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/api"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -36,7 +36,7 @@ func TestPanelTransport(t *testing.T) {
 			var serveErr error
 			go func() {
 				defer close(stopped)
-				serveErr = serveAPI(ctx, cfg.API, api.NewDemo(cfg), nil, log, func(context.Context) { close(listening) })
+				serveErr = serveAPI(ctx, cfg.API, demo.New(cfg), nil, log, func(context.Context) { close(listening) })
 			}()
 			t.Cleanup(func() {
 				cancel()
@@ -113,7 +113,7 @@ func TestPanelTLSRejectsInvalidKeyPair(t *testing.T) {
 	var logs strings.Builder
 	log := slog.New(slog.NewTextHandler(&logs, nil))
 	ready := false
-	err := serveAPI(ctx, cfg.API, api.NewDemo(cfg), nil, log, func(context.Context) {
+	err := serveAPI(ctx, cfg.API, demo.New(cfg), nil, log, func(context.Context) {
 		ready = true
 		cancel()
 	})

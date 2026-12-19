@@ -2,11 +2,10 @@ package daemon
 
 import (
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/failover"
 )
 
 // observeCommittedProbeFailureLocked seeds recovery for the DNS exit selected
@@ -30,13 +29,14 @@ type dnsRecovery struct {
 }
 
 func (r *dnsRecovery) observeFailure(active string, now time.Time) {
-	if r.active != active {
-		*r = dnsRecovery{active: active, since: now}
-	}
+	fr := failover.DNSRecovery{Active: r.active, Since: r.since}
+	fr.ObserveFailure(active, now)
+	r.active, r.since = fr.Active, fr.Since
 }
 
-func dnsRecoveryVPN(cfg *model.Config, id string) bool {
-	return id != model.TargetDirect && id != model.TargetBlock && connectionEnabled(cfg, id)
+func (r *dnsRecovery) ready(now time.Time, downAfter time.Duration) bool {
+	fr := failover.DNSRecovery{Active: r.active, Since: r.since}
+	return fr.Ready(now, downAfter)
 }
 
 // dnsRecoveryChainLocked puts the active DNS exit first, followed by eligible
@@ -51,16 +51,13 @@ func (d *Daemon) dnsRecoveryChainLocked() (compile.FailoverChain, []string) {
 // dnsRecoveryForConnectionLocked tries the regular chain first. A regular
 // backup can recover only via members below it in the configured order.
 func (d *Daemon) dnsRecoveryForConnectionLocked(target string) (compile.FailoverChain, []string) {
+	eligible := func(id string) bool { return failover.DNSRecoveryVPN(d.cfg, id) }
 	for _, fc := range d.chains {
-		if fc.ID != target || len(fc.Chain) < 2 {
+		if fc.ID != target {
 			continue
 		}
-		active := d.active[fc.ID]
-		if active == "" {
-			active = fc.Chain[0]
-		}
-		if i := index(fc.Chain, active); i >= 0 && dnsRecoveryVPN(d.cfg, active) {
-			return fc, fc.Chain[i:]
+		if chain := failover.RegularDNSRecoveryChain(fc.Chain, d.active[fc.ID], eligible); len(chain) > 0 {
+			return fc, chain
 		}
 	}
 	return d.manualDNSRecoveryChainLocked(target)
@@ -69,20 +66,14 @@ func (d *Daemon) dnsRecoveryForConnectionLocked(target string) (compile.Failover
 // manualDNSRecoveryChainLocked allows a failed backup to recover via a higher
 // priority member without changing the configured manual order.
 func (d *Daemon) manualDNSRecoveryChainLocked(target string) (compile.FailoverChain, []string) {
+	eligible := func(id string) bool { return failover.DNSRecoveryVPN(d.cfg, id) }
 	for _, sc := range d.subChains {
 		if sc.ID != target || len(sc.ManualOrder) < 2 {
 			continue
 		}
-		active := d.active[sc.ID]
-		i := index(sc.ManualOrder, active)
-		if i < 0 || !dnsRecoveryVPN(d.cfg, active) {
+		order := failover.ManualDNSRecoveryOrder(sc.ManualOrder, d.active[sc.ID], eligible)
+		if len(order) == 0 {
 			break
-		}
-		order := sc.ManualOrder
-		if i > 0 {
-			order = slices.Clone(order)
-			copy(order[1:i+1], order[:i])
-			order[0] = active
 		}
 		return compile.FailoverChain{ID: sc.ID, Tag: sc.Tag, Chain: order}, order
 	}
@@ -92,30 +83,27 @@ func (d *Daemon) manualDNSRecoveryChainLocked(target string) (compile.FailoverCh
 func (d *Daemon) switchDNSRecoveryLocked(results map[string]probeResult, now time.Time) {
 	d.reconcileFailoverLocked()
 	fc, chain := d.dnsRecoveryChainLocked()
-	if len(chain) < 2 || results[chain[0]].recovery != recoveryFailed {
+	cur, next, ok := failover.PickDNSRecoveryTarget(
+		chain,
+		func(id string) failover.RecoveryEvidence { return results[id].recovery },
+		func(id string) bool { return failover.DNSRecoveryVPN(d.cfg, id) },
+	)
+	if !ok {
+		// No backup confirmed reachability: the old address could simply be dead.
 		d.dnsRecovery = dnsRecovery{}
 		return
 	}
-	cur := chain[0]
-	for _, next := range chain[1:] {
-		if !dnsRecoveryVPN(d.cfg, next) || results[next].recovery != recoveryReached {
-			continue
-		}
-		d.dnsRecovery.observeFailure(cur, now)
-		if now.Sub(d.dnsRecovery.since) < time.Duration(d.cfg.Failover.DownAfter)*time.Second {
-			return
-		}
-		if !d.switchFailoverSelectorsLocked(fc, cur, next) {
-			return
-		}
-		d.active[fc.ID] = next
-		d.allDown[fc.ID] = false
-		d.dnsRecovery = dnsRecovery{}
-		d.log.Warn("protected DNS is unavailable, switching to reachable fallback", "connection", fc.ID, "from", cur, "to", next)
-		d.audit("watchdog", "Switch to fallback", fc.ID, "warn",
-			fmt.Sprintf("Protected DNS unavailable via %s; traffic via %s", d.connName(cur), d.connName(next)))
+	d.dnsRecovery.observeFailure(cur, now)
+	if !d.dnsRecovery.ready(now, time.Duration(d.cfg.Failover.DownAfter)*time.Second) {
 		return
 	}
-	// No backup confirmed reachability: the old address could simply be dead.
+	if !d.switchFailoverSelectorsLocked(fc, cur, next) {
+		return
+	}
+	d.active[fc.ID] = next
+	d.allDown[fc.ID] = false
 	d.dnsRecovery = dnsRecovery{}
+	d.log.Warn("protected DNS is unavailable, switching to reachable fallback", "connection", fc.ID, "from", cur, "to", next)
+	d.audit("watchdog", "Switch to fallback", fc.ID, "warn",
+		fmt.Sprintf("Protected DNS unavailable via %s; traffic via %s", d.connName(cur), d.connName(next)))
 }

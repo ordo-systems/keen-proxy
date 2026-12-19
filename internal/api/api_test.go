@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/journal"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/stats"
@@ -293,13 +294,13 @@ func TestDemoRefusesTokenlessPanelAccessChange(t *testing.T) {
 	cfg := &model.Config{}
 	cfg.Defaults()
 	cfg.API.NoTokenFrom = []string{"192.168.7.0/24"}
-	demo := NewDemo(cfg)
-	s := &Server{D: demo, Token: "secret", UI: fstest.MapFS{"index.html": {Data: []byte("<div id=app>")}}}
+	d := demo.New(cfg)
+	s := &Server{D: d, Token: "secret", UI: fstest.MapFS{"index.html": {Data: []byte("<div id=app>")}}}
 	body := `{"api":{"listen":"0.0.0.0:8086","token_file":"/etc/hostname","no_token_from":["192.168.7.0/24"]}}`
 	if w := do(t, s.Handler(), http.MethodPut, "/api/config", body, "", lan); w.Code != http.StatusForbidden {
 		t.Fatalf("tokenless demo PUT changing panel access: %d %s", w.Code, w.Body)
 	}
-	if got := demo.Config().API.TokenFile; got != "/opt/etc/keenproxy/token" {
+	if got := d.Config().API.TokenFile; got != "/opt/etc/keenproxy/token" {
 		t.Fatalf("demo token file changed to %q", got)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
+	"github.com/ordo-systems/keen-proxy/internal/failover"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -77,31 +78,16 @@ func (d *Daemon) commitProbeResultsLocked(results map[string]probeResult, probeR
 // connectionProbeEligible reports whether a configured connection can be
 // probed and have probe results committed.
 func connectionProbeEligible(cfg *model.Config, cn *model.Connection) bool {
-	return !cn.Disabled && !cfg.FeedDisabled(cn.Subscription)
+	return failover.ConnectionProbeEligible(cfg, cn)
 }
 
 // probeMembers includes standalone profiles so UI health does not depend on failover.
 func probeMembers(cfg *model.Config) []string {
-	ids := make([]string, 0, len(cfg.Connections))
-	for i := range cfg.Connections {
-		cn := &cfg.Connections[i]
-		if connectionProbeEligible(cfg, cn) {
-			ids = append(ids, cn.ID)
-		}
-	}
-	return ids
+	return failover.ProbeMembers(cfg)
 }
 
 func connectionEnabled(cfg *model.Config, id string) bool {
-	if cfg != nil {
-		for i := range cfg.Connections {
-			cn := &cfg.Connections[i]
-			if cn.ID == id {
-				return connectionProbeEligible(cfg, cn)
-			}
-		}
-	}
-	return false
+	return failover.ConnectionEnabled(cfg, id)
 }
 
 func errText(err error) string {
@@ -145,11 +131,11 @@ func (d *Daemon) switchLocked(now time.Time) {
 // reportFailoverSwitchLocked reports a committed transition using the original
 // chain priority and the corresponding confirmed health duration.
 func (d *Daemon) reportFailoverSwitchLocked(fc compile.FailoverChain, cur, next string, now time.Time) {
-	if index(fc.Chain, next) > index(fc.Chain, cur) {
+	if slices.Index(fc.Chain, next) > slices.Index(fc.Chain, cur) {
 		h := d.health[cur]
 		d.log.Warn("connection is unavailable, switching to fallback", "connection", fc.ID, "from", cur, "to", next, "err", h.err)
 		d.audit("watchdog", "Switch to fallback", fc.ID, "warn",
-			fmt.Sprintf("«%s» unavailable for %s (%s) — traffic via «%s»", d.connName(cur), roundDur(now.Sub(h.since)), h.err, d.connName(next)))
+			fmt.Sprintf("«%s» unavailable for %s (%s) — traffic via «%s»", d.connName(cur), failover.FormatDuration(now.Sub(h.since)), h.err, d.connName(next)))
 		return
 	}
 	d.log.Info("connection is available again, switching back", "connection", fc.ID, "from", cur, "to", next)
@@ -158,7 +144,7 @@ func (d *Daemon) reportFailoverSwitchLocked(fc compile.FailoverChain, cur, next 
 		action = "Return to higher priority"
 	}
 	d.audit("watchdog", action, fc.ID, "ok",
-		fmt.Sprintf("«%s» available again for %s — traffic via it instead of «%s»", d.connName(next), roundDur(now.Sub(d.health[next].since)), d.connName(cur)))
+		fmt.Sprintf("«%s» available again for %s — traffic via it instead of «%s»", d.connName(next), failover.FormatDuration(now.Sub(d.health[next].since)), d.connName(cur)))
 }
 
 var errFailoverRollback = errors.New("cannot restore selector")
@@ -258,7 +244,7 @@ func (d *Daemon) reselectBeforeAdmission(sel func(group, tag string) bool) error
 			continue
 		}
 		cur := d.active[fc.ID]
-		if index(fc.Chain, cur) < 0 {
+		if slices.Index(fc.Chain, cur) < 0 {
 			cur = fc.Chain[0]
 		}
 		if err := selectFailover(sel, fc, fc.Chain[0], cur); err != nil {
@@ -322,14 +308,7 @@ func (d *Daemon) restoreFailoverSelectionLocked(sel func(group, tag string) bool
 // subscriptionRestoreMember keeps an allowed backup without evaluating probes
 // from a potentially different target. The next probe cycle owns switching.
 func subscriptionRestoreMember(sc compile.SubscriptionChain, cur string) string {
-	if sc.Mode == model.SubscriptionManual {
-		if !slices.Contains(sc.ManualOrder, cur) {
-			return sc.DefaultMember()
-		}
-	} else if !slices.Contains(sc.Members, cur) {
-		return sc.Members[0]
-	}
-	return cur
+	return failover.RestoreSubscriptionMember(sc.Mode, sc.ManualOrder, sc.Members, sc.DefaultMember(), cur)
 }
 
 // pruneProbeHealthLocked discards history for removed and disabled exits.
@@ -346,22 +325,6 @@ func (d *Daemon) pruneProbeHealthLocked() {
 			delete(d.health, id)
 		}
 	}
-}
-
-func index(chain []string, id string) int {
-	for i, m := range chain {
-		if m == id {
-			return i
-		}
-	}
-	return -1
-}
-
-func roundDur(d time.Duration) string {
-	if d < time.Minute {
-		return fmt.Sprintf("%d s", int(d.Seconds()))
-	}
-	return fmt.Sprintf("%d min %d s", int(d.Minutes()), int(d.Seconds())%60)
 }
 
 func (d *Daemon) connName(id string) string {
@@ -388,23 +351,10 @@ func (d *Daemon) chainNames(chain []string) string {
 }
 
 // FailoverInfo exposes fallback chain selection to the UI.
-type FailoverInfo struct {
-	Active string   `json:"active"` // logical selection, not necessarily used by every selector when Error is set
-	Chain  []string `json:"chain"`
-	Error  string   `json:"error,omitempty"`
-}
+type FailoverInfo = failover.Info
 
 // ConnHealth exposes the latest HTTP reachability probe through a connection.
-type ConnHealth struct {
-	OK           bool      `json:"ok"`
-	Unknown      bool      `json:"unknown,omitempty"`
-	Checked      time.Time `json:"checked"`
-	Since        time.Time `json:"since"` // start of the current health state
-	Latency      int64     `json:"latency_ms"`
-	Error        string    `json:"error,omitempty"`
-	ProbeError   string    `json:"probe_error,omitempty"`
-	ProbeChecked time.Time `json:"probe_checked,omitempty"`
-}
+type ConnHealth = failover.ConnHealth
 
 // failoverInfoLocked snapshots chain choices and connection health while d.mu is held.
 func (d *Daemon) failoverInfoLocked() (map[string]FailoverInfo, map[string]ConnHealth) {
@@ -423,17 +373,10 @@ func (d *Daemon) failoverInfoLocked() (map[string]FailoverInfo, map[string]ConnH
 			hs[id] = ConnHealth{Error: "connection is disabled"}
 			continue
 		}
-		h := d.health[id]
-		if h != nil && (h.known || h.unknown) {
-			hs[id] = ConnHealth{
-				OK:           h.ok,
-				Unknown:      h.unknown,
-				Checked:      h.checked,
-				Since:        h.since,
-				Latency:      h.latency.Milliseconds(),
-				Error:        h.err,
-				ProbeError:   h.probeErr,
-				ProbeChecked: h.probeChecked,
+		if h := d.health[id]; h != nil {
+			fh := h.toFailover()
+			if fh.HasSample() {
+				hs[id] = fh.Snapshot()
 			}
 		}
 	}

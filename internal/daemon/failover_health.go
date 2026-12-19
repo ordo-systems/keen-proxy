@@ -1,96 +1,85 @@
 package daemon
 
 import (
-	"slices"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/failover"
 )
 
 // health tracks probe results and consecutive status duration for one connection.
+// Its fields remain unexported in package daemon to preserve existing callers
+// while all state transition and hysteresis rules delegate to internal/failover.
 type health struct {
-	ok      bool
-	known   bool
-	unknown bool      // latest probe was inconclusive (for example, probe DNS failed)
-	since   time.Time // start of the current uninterrupted confirmed success or failure period
-	checked time.Time
-	latency time.Duration
-	err     string
-	// probeErr records the latest inconclusive probe diagnostic separately from
-	// the last confirmed health result.
+	ok           bool
+	known        bool
+	unknown      bool      // latest probe was inconclusive (for example, probe DNS failed)
+	since        time.Time // start of the current uninterrupted confirmed success or failure period
+	checked      time.Time
+	latency      time.Duration
+	err          string
 	probeErr     string
 	probeChecked time.Time
 }
 
-// record updates the latest confirmed result, restarting the duration on status
-// changes or after an inconclusive period so unknown time never satisfies
-// failover hysteresis.
+func (h *health) toFailover() failover.Health {
+	return failover.Health{
+		OK:           h.ok,
+		Known:        h.known,
+		Unknown:      h.unknown,
+		Since:        h.since,
+		Checked:      h.checked,
+		Latency:      h.latency,
+		Err:          h.err,
+		ProbeErr:     h.probeErr,
+		ProbeChecked: h.probeChecked,
+	}
+}
+
+func (h *health) fromFailover(fh failover.Health) {
+	h.ok = fh.OK
+	h.known = fh.Known
+	h.unknown = fh.Unknown
+	h.since = fh.Since
+	h.checked = fh.Checked
+	h.latency = fh.Latency
+	h.err = fh.Err
+	h.probeErr = fh.ProbeErr
+	h.probeChecked = fh.ProbeChecked
+}
+
 func (h *health) record(ok bool, latency time.Duration, err string, now time.Time) {
-	if !h.known || h.unknown || h.ok != ok {
-		h.since = now
-	}
-	h.known, h.ok, h.unknown, h.checked, h.latency, h.err = true, ok, false, now, latency, err
-	h.probeErr, h.probeChecked = "", time.Time{}
+	fh := h.toFailover()
+	fh.Record(ok, latency, err, now)
+	h.fromFailover(fh)
 }
 
-// recordUnknown marks the latest probe cycle as inconclusive without altering
-// the last confirmed health result.
 func (h *health) recordUnknown(err string, now time.Time) {
-	h.unknown = true
-	h.probeErr = err
-	h.probeChecked = now
+	fh := h.toFailover()
+	fh.RecordUnknown(err, now)
+	h.fromFailover(fh)
 }
 
-// healthy reports a confirmed responsive connection.
 func (h *health) healthy() bool {
-	return h != nil && h.known && !h.unknown && h.ok
+	if h == nil {
+		return false
+	}
+	fh := h.toFailover()
+	return fh.Healthy()
 }
 
-// down reports sustained confirmed failure for downAfter; untested and unknown
-// connections remain usable.
 func (h *health) down(now time.Time, downAfter time.Duration) bool {
-	return h != nil && h.known && !h.unknown && !h.ok && now.Sub(h.since) >= downAfter
+	if h == nil {
+		return false
+	}
+	fh := h.toFailover()
+	return fh.Down(now, downAfter)
 }
 
-// pick applies failover hysteresis. A usable active member yields to a higher
-// priority only after upAfter of confirmed success. Once active has failed for
-// downAfter, choose the first currently responsive member; keep active if none
-// respond.
 func pick(chain []string, cur string, hs map[string]*health, now time.Time, downAfter, upAfter time.Duration) string {
-	if len(chain) == 0 {
-		return model.TargetBlock
-	}
-	ci := 0
-	for i, m := range slices.Backward(chain) {
-		if m == cur {
-			ci = i
-			break
+	return failover.PickWith(chain, cur, func(id string) failover.Health {
+		if h := hs[id]; h != nil {
+			return h.toFailover()
 		}
-	}
-	cur = chain[ci]
-	if cur != model.TargetDirect && hs[cur].down(now, downAfter) {
-		return pickResponsiveFallback(chain, cur, hs)
-	}
-	return pickRecoveredFallback(chain[:ci], cur, hs, now, upAfter)
-}
-
-// pickRecoveredFallback considers only members above the usable active member.
-func pickRecoveredFallback(higher []string, cur string, hs map[string]*health, now time.Time, upAfter time.Duration) string {
-	for _, m := range higher {
-		if h := hs[m]; m == model.TargetDirect || (h.healthy() && now.Sub(h.since) >= upAfter) {
-			return m
-		}
-	}
-	return cur
-}
-
-// pickResponsiveFallback searches the whole chain once active is confirmed
-// down. The failed active member cannot qualify as responsive.
-func pickResponsiveFallback(chain []string, cur string, hs map[string]*health) string {
-	for _, m := range chain {
-		if m == model.TargetDirect || hs[m].healthy() {
-			return m
-		}
-	}
-	return cur
+		return failover.Health{}
+	}, now, downAfter, upAfter)
 }

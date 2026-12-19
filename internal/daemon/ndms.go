@@ -5,13 +5,11 @@ import (
 	"slices"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/ndms"
 )
 
 // NDMSPolicy identifies one router-owned policy by its opaque ID.
-type NDMSPolicy struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
-}
+type NDMSPolicy = ndms.Policy
 
 // NDMSPolicyStatus exposes discovery and reconciliation without host records or raw RCI errors.
 type NDMSPolicyStatus struct {

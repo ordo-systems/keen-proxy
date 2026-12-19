@@ -1,26 +1,21 @@
 package api
 
 import (
-	"bufio"
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"io"
 	"maps"
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
 	"os/exec"
 	"slices"
 	"strings"
-	"time"
-	"unicode"
 
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/ndms"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/wanroles"
 )
@@ -44,9 +39,11 @@ type routerInterface struct {
 	LegacyIngressException     bool     `json:"legacy_ingress_exception,omitempty"`     // installed through legacy compatibility
 }
 
+func demoDNSVPN(device string) bool { return device == "wg0" }
+
 func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if _, demo := s.D.(*Demo); demo {
+	if isDemo(s.D) {
 		rows := []routerInterface{
 			{Name: "br0", Label: "LAN", Up: true, Kind: "bridge", Role: "lan", IPv4Subnets: []string{"192.168.7.0/24"}},
 			{Name: "br-guest", Label: "Guest", Up: true, Kind: "bridge", Role: "lan", IPv4Subnets: []string{"192.168.50.0/24"}},
@@ -208,7 +205,7 @@ func interfaceIngress(row routerInterface, selected bool, applied netfilter.Ingr
 
 // validateDNSRouterVPN substitutes topology only for the offline demo.
 func (s *Server) validateDNSRouterVPN(cfg *model.Config) error {
-	if _, demo := s.D.(*Demo); demo {
+	if isDemo(s.D) {
 		return daemon.ValidateDNSRouterVPN(cfg, demoDNSVPN)
 	}
 	return daemon.ValidateDNSRouterVPN(cfg, nil)
@@ -217,62 +214,21 @@ func (s *Server) validateDNSRouterVPN(cfg *model.Config) error {
 // readNDMInterfaces never runs a shell or consults PATH. Other firmware and
 // unavailable NDM both leave the kernel inventory usable.
 func readNDMInterfaces(ctx context.Context, links []net.Interface) (map[netip.Addr]ndmInterface, wanroles.View) {
-	if info, err := os.Stat("/var/run/ndm.core.socket"); err != nil || info.Mode()&os.ModeSocket == 0 {
+	if !ndms.PlatformReady() {
 		return nil, wanroles.View{}
 	}
 	return ndmInterfacesFromCLI(ctx, links, exec.CommandContext)
 }
 
-const (
-	ndmShowInterfaces      = "show interface"
-	ndmShowWireGuardServer = "show wireguard-server"
-)
-
 func ndmInterfacesFromCLI(ctx context.Context, links []net.Interface, commandContext func(context.Context, string, ...string) *exec.Cmd) (map[netip.Addr]ndmInterface, wanroles.View) {
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, ndms.CLIBudget)
 	defer cancel()
-	raw := readNDM(ctx, ndmShowInterfaces, commandContext)
-	ndm := ndmInterfaces(raw)
-	for _, entry := range ndm {
-		if entry.record > 0 && entry.wireguard {
-			markNDMWireGuardServer(ndm, readNDM(ctx, ndmShowWireGuardServer, commandContext))
-			break
-		}
-	}
-	return ndm, wanroles.FromInventory(ctx, links, raw)
+	parsed, raw := ndms.ReadInterfacesFromCLI(ctx, commandContext)
+	return fromNDMSInterfaces(parsed), wanroles.FromInventory(ctx, links, raw)
 }
 
-func readNDM(ctx context.Context, command string, commandContext func(context.Context, string, ...string) *exec.Cmd) []byte {
-	if ctx.Err() != nil || command != ndmShowInterfaces && command != ndmShowWireGuardServer {
-		return nil
-	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	cmd := commandContext(ctx, "/bin/ndmc", "-c", command)
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil
-	}
-	// CLI status errors are possible on either stream regardless of exit code.
-	cmd.Stderr = cmd.Stdout
-	defer stdout.Close()
-	// Closing our read end on cancellation also handles inherited stdout.
-	stop := context.AfterFunc(ctx, func() { _ = stdout.Close() })
-	defer stop()
-	if cmd.Start() != nil {
-		return nil
-	}
-	const maxOutput = 1 << 20
-	raw, readErr := io.ReadAll(io.LimitReader(stdout, maxOutput+1))
-	if readErr != nil || len(raw) > maxOutput {
-		cancel()
-	}
-	if err := cmd.Wait(); err != nil || ctx.Err() != nil || readErr != nil || len(raw) > maxOutput {
-		return nil
-	}
-	return raw
-}
-
+// ndmInterface adapts ndms.Interface to the package-internal field layout used
+// by interface inventory classification and its regression tests.
 type ndmInterface struct {
 	record        int
 	id            string
@@ -284,206 +240,28 @@ type ndmInterface struct {
 	assignedAddrs []netip.Addr // includes any shared addresses omitted from positive matches
 }
 
-// ndmInterfaces reads top-level fields, not nested peer or link records.
-// Keenetic interface IDs are not Linux device names. Duplicate addresses on
-// the NDM side cannot identify a link, even if only one record has a label.
-func ndmInterfaces(raw []byte) map[netip.Addr]ndmInterface {
-	return parseNDMInterfaces(raw, false)
+func fromNDMSInterface(entry ndms.Interface) ndmInterface {
+	return ndmInterface{
+		record:        entry.Record,
+		id:            entry.ID,
+		systemName:    entry.SystemName,
+		label:         entry.Label,
+		wireguard:     entry.WireGuard,
+		defaultGW:     entry.DefaultGW,
+		vpnServer:     entry.VPNServer,
+		assignedAddrs: entry.AssignedAddrs,
+	}
 }
 
-const (
-	ndmOutsideRecord = -2
-	ndmAwaitingID    = -1
-)
-
-// ndmInterfaceParser keeps the current record separate from the address matches
-// already emitted. The colon position of the first id field sets the alignment.
-type ndmInterfaceParser struct {
-	records     map[netip.Addr]ndmInterface
-	idUses      map[string]int
-	info        ndmInterface
-	addresses   []netip.Addr
-	column      int
-	single      bool
-	inWireGuard bool
-}
-
-func parseNDMInterfaces(raw []byte, single bool) map[netip.Addr]ndmInterface {
-	if len(raw) == 0 {
+func fromNDMSInterfaces(src map[netip.Addr]ndms.Interface) map[netip.Addr]ndmInterface {
+	if src == nil {
 		return nil
 	}
-	p := ndmInterfaceParser{records: make(map[netip.Addr]ndmInterface), column: ndmOutsideRecord, single: single}
-	if single {
-		// The dedicated server command can return a single unheaded record.
-		p.info.record, p.column = 1, ndmAwaitingID
-	} else {
-		p.idUses = make(map[string]int)
+	dst := make(map[netip.Addr]ndmInterface, len(src))
+	for addr, entry := range src {
+		dst[addr] = fromNDMSInterface(entry)
 	}
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
-	for scanner.Scan() {
-		line := scanner.Text()
-		if ndmCLIError(line) || !p.readLine(line) {
-			return nil
-		}
-	}
-	if scanner.Err() != nil {
-		return nil
-	}
-	p.flush()
-	for addr, entry := range p.records {
-		if p.idUses[entry.id] > 1 {
-			entry.id = ""
-			p.records[addr] = entry
-		}
-	}
-	return p.records
-}
-
-// readLine returns false when the dedicated server reply cannot be a single record.
-func (p *ndmInterfaceParser) readLine(line string) bool {
-	if strings.HasPrefix(line, "Interface, name = ") {
-		return p.startRecord()
-	}
-	i := strings.IndexByte(line, ':')
-	if i < 0 {
-		return true
-	}
-	key := strings.TrimSpace(line[:i])
-	value := line[i+1:]
-	switch {
-	case p.column == ndmAwaitingID:
-		p.readID(key, value, i)
-	case i == p.column:
-		return p.readField(key, strings.TrimSpace(value))
-	case p.inWireGuard && i > p.column && key == "server-owned" && strings.TrimSpace(value) == "":
-		p.info.vpnServer = true
-	}
-	return true
-}
-
-func (p *ndmInterfaceParser) startRecord() bool {
-	if p.single {
-		return p.column == ndmAwaitingID
-	}
-	p.flush()
-	p.column = ndmAwaitingID
-	return true
-}
-
-func (p *ndmInterfaceParser) readID(key, value string, column int) {
-	p.column = ndmOutsideRecord
-	if key != "id" {
-		return
-	}
-	p.column = column
-	p.info.id = strings.TrimSpace(value)
-	// Count IDs at the header, even if the record never yields an address.
-	if !p.single && p.info.id != "" {
-		p.idUses[p.info.id]++
-	}
-}
-
-func (p *ndmInterfaceParser) readField(key, value string) bool {
-	p.inWireGuard = p.single && key == "wireguard" && value == ""
-	switch key {
-	case "id":
-		return p.discardRecord()
-	case "address":
-		p.readAddress(value)
-	case "system-name":
-		p.info.systemName = ndmSystemName(p.info.systemName, value)
-	case "description":
-		p.info.label = ndmInterfaceLabel(value)
-	case "type":
-		p.info.wireguard = strings.EqualFold(value, "Wireguard")
-	case "defaultgw":
-		p.info.defaultGW = value == "yes"
-	}
-	return true
-}
-
-// A second aligned id is a bad boundary, not a continuation of this record.
-func (p *ndmInterfaceParser) discardRecord() bool {
-	if p.single {
-		return false
-	}
-	p.addresses = p.addresses[:0]
-	p.column = ndmOutsideRecord
-	return true
-}
-
-func (p *ndmInterfaceParser) readAddress(value string) {
-	address, err := netip.ParseAddr(value)
-	if err != nil {
-		prefix, _ := netip.ParsePrefix(value)
-		address = prefix.Addr()
-	}
-	if address.Is4() && !address.IsUnspecified() && !address.IsLoopback() && !slices.Contains(p.addresses, address) {
-		p.addresses = append(p.addresses, address)
-	}
-}
-
-func ndmSystemName(previous, value string) string {
-	if previous != "" && previous != value {
-		return " " // Conflicting names must not match a kernel link.
-	}
-	return value
-}
-
-func ndmInterfaceLabel(value string) string {
-	if len(value) > 253 || strings.IndexFunc(value, unicode.IsControl) >= 0 {
-		return ""
-	}
-	return value
-}
-
-func (p *ndmInterfaceParser) flush() {
-	if !p.single && p.info.wireguard && len(p.addresses) > 1 {
-		p.info.assignedAddrs = slices.Clone(p.addresses)
-	}
-	for _, address := range p.addresses {
-		if previous, duplicate := p.records[address]; duplicate {
-			// A shared address cannot identify a link, but it can still
-			// provide conservative evidence of an uplink or VPN.
-			p.records[address] = ndmInterface{
-				record:    -1,
-				wireguard: previous.wireguard || p.info.wireguard,
-				defaultGW: previous.defaultGW || p.info.defaultGW,
-			}
-		} else {
-			p.records[address] = p.info
-		}
-	}
-	p.addresses = p.addresses[:0]
-	p.info = ndmInterface{record: p.info.record + 1}
-}
-
-// The KeeneticOS 5.0 CLI guide §2.2 shows a Configurator error[code]: message
-// status outside the data fields. A complete-looking record can precede it.
-func ndmCLIError(line string) bool {
-	line = strings.TrimSpace(line)
-	origin, rest, found := strings.Cut(line, " ")
-	return found && !strings.HasSuffix(origin, ":") && strings.HasPrefix(strings.TrimLeft(rest, " \t"), "error[") ||
-		strings.HasPrefix(line, "Error:") || strings.HasPrefix(line, "Command not found:") ||
-		strings.HasPrefix(line, "Core::Configurator: not found:")
-}
-
-// The KeeneticOS 5.0 KN-3610 CLI guide §3.173.128 and 5.1 KN-3013 guide §3.154.112
-// show a WireGuard server ID and local address. The reported peer endpoints
-// are transport addresses, not VPN client addresses. No client IP is inferred.
-func markNDMWireGuardServer(ndm map[netip.Addr]ndmInterface, raw []byte) {
-	server := parseNDMInterfaces(raw, true)
-	if len(server) != 1 {
-		return
-	}
-	for addr, entry := range server {
-		info := ndm[addr]
-		if !entry.wireguard || !entry.vpnServer || !info.wireguard || info.record <= 0 || entry.id == "" || entry.id != info.id {
-			return
-		}
-		info.vpnServer = true
-		ndm[addr] = info
-	}
+	return dst
 }
 
 type kernelInterface struct {

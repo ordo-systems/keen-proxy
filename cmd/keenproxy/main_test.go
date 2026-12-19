@@ -17,9 +17,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/api"
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/configstore"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 )
@@ -55,7 +55,7 @@ func TestStartupStateRequiresAnActiveDaemonOrAPIBindWhenParked(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			called := false
-			err := serveAPI(ctx, cfg.API, api.NewDemo(cfg), nil, log, func(apiCtx context.Context) {
+			err := serveAPI(ctx, cfg.API, demo.New(cfg), nil, log, func(apiCtx context.Context) {
 				called = true
 				listening <- apiCtx
 				if tc.mode == "" {
@@ -133,7 +133,7 @@ func TestNewAPITokenIsNotLogged(t *testing.T) {
 	log := slog.New(slog.NewTextHandler(&logs, nil))
 	// Token creation runs before bind. A held port exercises that branch
 	// without starting an HTTP server.
-	if err := serveAPI(t.Context(), cfg.API, api.NewDemo(cfg), nil, log, nil); err == nil {
+	if err := serveAPI(t.Context(), cfg.API, demo.New(cfg), nil, log, nil); err == nil {
 		t.Fatal("occupied API listener unexpectedly started")
 	}
 	raw, err := os.ReadFile(cfg.API.TokenFile)

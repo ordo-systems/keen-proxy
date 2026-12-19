@@ -13,6 +13,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/compile"
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -110,10 +111,10 @@ func TestTLSRequiredLinkDraftValidationAndImport(t *testing.T) {
 func TestDemoDraftValidationAndApplyRejectZeroDNSPort(t *testing.T) {
 	s, fake := newServer()
 	fake.cfg.DNS.Upstreams = []string{"1.1.1.1", "udp://9.9.9.9:53"}
-	demo := NewDemo(fake.cfg)
-	s.D = demo
+	d := demo.New(fake.cfg)
+	s.D = d
 	h := s.Handler()
-	draft := demo.Config()
+	draft := d.Config()
 	draft.DNS.Upstreams[1] = "udp://9.9.9.9:0"
 	raw, err := json.Marshal(draft)
 	if err != nil {

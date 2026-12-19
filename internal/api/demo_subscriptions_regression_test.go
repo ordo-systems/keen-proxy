@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/model"
 )
 
@@ -62,8 +63,7 @@ func TestDemoSubscriptionsStatus(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Status needs no background demo journal.
-			s := &Server{D: &Demo{cfg: &tc.cfg, started: time.Now()}, Token: "test-token"}
+			s := &Server{D: demo.New(&tc.cfg), Token: "test-token"}
 			w := do(t, s.Handler(), http.MethodGet, "/api/status", "", s.Token, lan)
 			if w.Code != http.StatusOK {
 				t.Fatalf("GET /api/status: %d %s", w.Code, w.Body)

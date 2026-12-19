@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/routertime"
 	"github.com/ordo-systems/keen-proxy/internal/stats"
 )
@@ -84,9 +85,40 @@ type Status struct {
 	DirectSources []DirectSourceStatus `json:"direct_sources,omitempty"`
 }
 
-// Status snapshots runtime health under d.mu and checks active firewall entry jumps.
+type statusFirewallProbe struct {
+	fw               *netfilter.Firewall
+	plan             netfilter.Plan
+	checkNativeRoute bool
+	nativeRoute      netfilter.TProxyRoute
+	checkRoute       func(netfilter.TProxyRoute) (bool, error)
+	scopeWhenHealthy string
+}
+
+// Status snapshots runtime health under d.mu and checks active firewall entry
+// jumps outside the daemon lock.
 func (d *Daemon) Status(ctx context.Context) Status {
 	routerTime := d.routerTimeSettings(time.Now())
+	st, probe, checkFirewall := d.statusSnapshot(routerTime)
+	if !checkFirewall {
+		return st
+	}
+	healthy := probe.fw.Healthy(ctx, probe.plan)
+	if healthy && probe.checkNativeRoute {
+		if probe.checkRoute == nil {
+			healthy = false
+		} else {
+			ready, err := probe.checkRoute(probe.nativeRoute)
+			healthy = err == nil && ready
+		}
+	}
+	st.Firewall = healthy
+	if healthy {
+		st.OpenWrtScope = probe.scopeWhenHealthy
+	}
+	return st
+}
+
+func (d *Daemon) statusSnapshot(routerTime routertime.Settings) (Status, statusFirewallProbe, bool) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	st := Status{
@@ -95,7 +127,7 @@ func (d *Daemon) Status(ctx context.Context) Status {
 		RouterOffsetIntervals: routerTime.OffsetIntervals,
 	}
 	if d.cfg == nil {
-		return st
+		return st, statusFirewallProbe{}, false
 	}
 	if len(d.cfg.LAN.AdditionalInterfaces) != 0 {
 		for mac := range d.neighbors.Multiple {
@@ -115,14 +147,13 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	if d.dns != nil {
 		st.DNS = d.dns.Addr()
 	}
-	st.Firewall = d.firewallPlanReadyLocked() && d.opt.Firewall.Healthy(ctx, d.plan) && d.nativeRouteHealthyLocked()
 	// A pending rollback keeps the previous snapshot even if d.cfg was briefly
 	// replaced while preparing a rejected draft.
 	scopeCfg := d.cfg
 	if d.rollbackPending != nil {
 		scopeCfg = d.rollbackPending
 	}
-	st.OpenWrtScope = d.openWrtScopeStateLocked(scopeCfg, st.Firewall)
+	st.OpenWrtScope = d.openWrtScopeStateLocked(scopeCfg, false)
 	st.DirectSources = d.directSourceStatus(scopeCfg)
 	st.SavePending = d.unsaved != nil
 	st.SaveDurabilityUncertain = d.saveDurabilityUncertain
@@ -132,7 +163,21 @@ func (d *Daemon) Status(ctx context.Context) Status {
 	st.ConnCountries = d.geo.conns
 	st.Failover, st.Health = d.failoverInfoLocked()
 	st.Subscriptions = d.subscriptionInfoLocked()
-	return st
+
+	if !d.firewallPlanReadyLocked() || d.opt.Firewall == nil || d.opt.Firewall.Run == nil {
+		return st, statusFirewallProbe{}, false
+	}
+	probe := statusFirewallProbe{
+		fw:               d.opt.Firewall,
+		plan:             d.plan,
+		scopeWhenHealthy: d.openWrtScopeStateLocked(scopeCfg, true),
+	}
+	if isNativeNFT(d.plan) && d.plan.Mode == model.InterceptTProxy {
+		probe.checkNativeRoute = true
+		probe.nativeRoute = netfilter.TProxyRoute{Mark: d.cfg.Intercept.FWMark, Table: d.cfg.Intercept.RouteTable}
+		probe.checkRoute = d.checkTProxyRoute
+	}
+	return st, probe, true
 }
 
 // Stats returns connection traffic history and summaries.

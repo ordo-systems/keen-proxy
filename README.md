@@ -164,7 +164,7 @@ Native OpenWrt bootstrap uninstall requires executable `/usr/sbin/nft` to check 
 
 **Already running a raw installation?** With the supporting updater, the next eligible update can migrate it to a package, including on an already-enabled schedule without anyone opening the panel. `v1.1.1` cannot save the opt-out; its ordinary update stays raw and the new policy applies from the following update. See [how to keep it raw or re-enable migration](docs/en/getting-started.md#migrate-to-packages). Remove package installations with the [targeted package-manager command](docs/en/getting-started.md#uninstall), not the raw uninstaller.
 
-On Entware, [direct `opkg` updates](docs/en/getting-started.md#entware-native-updates) require a published compatible feed and verified downloader TLS. Upgrade only the installed KeenProxy package. Bootstrap and panel updates, including scheduled updates, still verify the signed index with the pinned RSA key and install the verified local IPK.
+On Entware, [direct `opkg` updates](docs/en/getting-started.md#entware-native-updates) require a published compatible feed and verified downloader TLS. Upgrade only the installed KeenProxy package. [Bootstrap and panel updates](docs/en/getting-started.md#entware), including scheduled updates, verify the cached index with the pinned RSA key and check the candidate before invoking stock `opkg` by package name. This check does not pin selection atomically.
 
 To remove an Entware installation managed by the bootstrap:
 

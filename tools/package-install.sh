@@ -180,6 +180,7 @@ guard4="$root/$firewall_path/iptables"
 guard6="$root/$firewall_path/ip6tables"
 
 kind=opkg
+if [ "$platform" = openwrt ]; then opkg_label=OpenWrt; else opkg_label=Entware; fi
 keyname=keenproxy.pem
 release_page=https://github.com/ordo-systems/keen-proxy/releases
 feed_url="$release_page/latest/download"
@@ -214,9 +215,9 @@ else
     esac
 fi
 regular "$manager" && [ -x "$manager" ] || fail "dependency error: missing package manager: $manager"
-native_opkg=0
-if [ "$platform" = openwrt ] && [ "$kind" = opkg ]; then
-    native_opkg=1
+stock_opkg=0
+if [ "$kind" = opkg ]; then
+    stock_opkg=1
 fi
 if [ "$platform" = openwrt ] && [ -n "$root" ]; then
     safe_path "${manager#"$root"/}" || fail 'unsafe native package manager path'
@@ -233,19 +234,13 @@ fi
 package_command() (
     # The waiting installer owns the legacy-compatible lock directories.
     # Close stdin so a nested script cannot read the rest of a pipe install.
-    if [ "$native_opkg" = 1 ]; then unset OPKG_CONF_DIR; fi
+    if [ "$stock_opkg" = 1 ]; then
+        unset OPKG_CONF_DIR
+        unset OFFLINE_ROOT
+    fi
     if [ "$kind" = apk ] && [ -n "$root" ]; then set -- --root "$root" "$@"; fi
     if [ "$kind" = opkg ] && [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
         if regular "$root/etc/opkg.conf"; then set -- -f "$root/etc/opkg.conf" "$@"; fi
-        set -- -o "$root" "$@"
-    fi
-    exec "$manager" "$@" </dev/null
-)
-# Entware local IPK simulation/install must not see cached remote feed entries.
-# Keep the non-native offline root, but skip only package_command's automatic
-# config file so exactly one private -f is passed.
-entware_package_command() (
-    if [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
         set -- -o "$root" "$@"
     fi
     exec "$manager" "$@" </dev/null
@@ -480,96 +475,20 @@ verify_key_continuity() {
     fi
 }
 
-# Build an isolated opkg config for the verified local IPK. It lists no feeds,
-# keeps the live database at dest root /, and gives Entware an empty private
-# lists directory so cached remote candidates cannot replace the local archive.
-# Preserve every registered ABI declaration so status serialization keeps
-# unrelated installed packages whose architecture is not the selected IPK ABI.
-prepare_entware_opkg() {
-    private_conf="$work/private-opkg.conf"
-    private_lists="$work/opkg-lists"
-    case "$private_lists" in
-        /*) ;;
-        *) fail 'dependency error: isolated opkg path must be absolute' ;;
-    esac
-    case "$private_lists" in
-        *[!A-Za-z0-9._/-]*) fail 'dependency error: unsafe isolated opkg path' ;;
-    esac
-    case "$arch" in
-        ''|*[!A-Za-z0-9_.-]*) fail 'dependency error: invalid package architecture' ;;
-    esac
-    case "$arch_priority" in
-        ''|*[!0-9]*) fail 'dependency error: invalid opkg architecture priority' ;;
-    esac
-    arch_declarations=$(printf '%s\n' "$arch_list" | awk -v selected="$arch" -v selected_priority="$arch_priority" '
-        BEGIN { count = 0; bad = 0 }
-        {
-            line = $0
-            sub(/^[[:space:]]+/, "", line)
-            sub(/[[:space:]]+$/, "", line)
-            if (line == "" || line ~ /^#/) next
-            n = split(line, fields, /[[:space:]]+/)
-            if (fields[1] != "arch") next
-            if (n != 3 || fields[2] !~ /^[A-Za-z0-9_.-]+$/ ||
-                fields[3] !~ /^[0-9]+$/) {
-                if (fields[2] == "all") { bad = 1; exit }
-                next
-            }
-            name = fields[2]
-            if (name in priority) {
-                if (priority[name] != fields[3]) { bad = 1; exit }
-                next
-            }
-            count++
-            order[count] = name
-            priority[name] = fields[3]
-        }
-        END {
-            if (bad) exit 1
-            if (!(selected in priority) ||
-                priority[selected]+0 != selected_priority+0) exit 1
-            if ("all" in priority) print "arch all " priority["all"]
-            else print "arch all 100"
-            for (i = 1; i <= count; i++) {
-                name = order[i]
-                if (name != "all") print "arch " name " " priority[name]
-            }
-        }') || fail 'dependency error: invalid opkg architecture declaration'
-    mkdir "$private_lists" || fail 'dependency error: cannot create isolated opkg lists directory'
-    chmod 700 "$private_lists" || fail 'dependency error: cannot protect isolated opkg lists directory'
-    lists_value=$private_lists
-    if [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
-        # Offline-root opkg prefixes lists_dir with the offline root. Express the
-        # private lists path inside that root so it resolves to the same $work.
-        case "$work" in
-            "$root"/?*) work_relative=${work#"$root"/} ;;
-            *) fail 'dependency error: isolated opkg work path is outside the offline root' ;;
-        esac
-        case "$work_relative" in
-            ''|*[!A-Za-z0-9._/-]*) fail 'dependency error: unsafe isolated opkg work path' ;;
-        esac
-        lists_value="/$work_relative/opkg-lists"
-        [ "$root$lists_value" = "$private_lists" ] ||
-            fail 'dependency error: isolated opkg lists path does not resolve under the offline root'
-    fi
-    (
-        umask 077
-        {
-            printf 'dest root /\n'
-            printf 'dest ram /opt/tmp\n'
-            printf 'lists_dir ext %s\n' "$lists_value"
-            printf 'option tmp_dir /opt/tmp\n'
-            printf '%s\n' "$arch_declarations"
-        } > "$private_conf"
-    ) || fail 'dependency error: cannot write isolated opkg configuration'
-    chmod 600 "$private_conf" || fail 'dependency error: cannot protect isolated opkg configuration'
-}
-
-# Prove the OpenWrt 24.10 cache path from one narrow supported lists_dir line.
-resolve_native_opkg_cache() {
+# Resolve the stock opkg cache path from one narrow supported lists_dir line.
+# Live installations use the absolute path directly; offline roots map it under
+# the root because package_command passes -o/-f to stock opkg.
+resolve_opkg_cache() {
     opkg_conf="$root/etc/opkg.conf"
-    safe_path etc/opkg.conf && regular "$opkg_conf" ||
-        fail 'dependency error: invalid OpenWrt /etc/opkg.conf'
+    if [ "$platform" = openwrt ]; then
+        safe_path etc/opkg.conf && regular "$opkg_conf" ||
+            fail 'dependency error: invalid OpenWrt /etc/opkg.conf'
+        lists_message='dependency error: unsupported OpenWrt opkg lists_dir configuration; expected one absolute "lists_dir ext PATH" in /etc/opkg.conf'
+    else
+        safe_path etc/opkg.conf && safe_path etc/opkg && regular "$opkg_conf" ||
+            fail "dependency error: invalid Entware opkg configuration file: $opkg_conf"
+        lists_message='dependency error: unsupported Entware opkg lists_dir configuration; expected one absolute "lists_dir ext PATH" in /opt/etc/opkg.conf'
+    fi
     opkg_lists_dir=$(awk '
         /^[[:space:]]*#/ { next }
         /^[[:space:]]*$/ { next }
@@ -584,50 +503,77 @@ resolve_native_opkg_cache() {
         END {
             if (bad || count != 1 || value == "") exit 1
             print value
-        }' "$opkg_conf") ||
-        fail 'dependency error: unsupported OpenWrt opkg lists_dir configuration; expected one absolute "lists_dir ext PATH" in /etc/opkg.conf'
-    case "$root" in
-        '') native_cache_dir=$opkg_lists_dir ;;
-        *) native_cache_dir="$root$opkg_lists_dir" ;;
-    esac
+        }' "$opkg_conf") || fail "$lists_message"
+    if [ -z "$root" ] || { [ "$platform" = entware ] && [ "$root" = /opt ]; }; then
+        native_cache_dir=$opkg_lists_dir
+    else
+        native_cache_dir="$root$opkg_lists_dir"
+    fi
     case "$native_cache_dir" in
         /*) ;;
-        *) fail 'dependency error: invalid OpenWrt opkg cache path' ;;
+        *) fail "dependency error: invalid $opkg_label opkg cache path" ;;
     esac
+    if [ "$platform" = entware ] && [ "$root" = /opt ]; then
+        case "$native_cache_dir" in
+            "$root"/?*) ;;
+            *) fail 'dependency error: invalid Entware opkg cache path' ;;
+        esac
+    fi
     cache_relative=${native_cache_dir#"$root"}
     while [ "${cache_relative#/}" != "$cache_relative" ]; do cache_relative=${cache_relative#/}; done
-    [ -n "$cache_relative" ] || fail 'dependency error: invalid OpenWrt opkg cache path'
-    safe_native_root_path "$cache_relative" ||
-        fail "dependency error: unsafe OpenWrt opkg cache path: $native_cache_dir"
+    [ -n "$cache_relative" ] || fail "dependency error: invalid $opkg_label opkg cache path"
+    if [ "$platform" = openwrt ]; then
+        safe_native_root_path "$cache_relative" ||
+            fail "dependency error: unsafe OpenWrt opkg cache path: $native_cache_dir"
+    else
+        safe_path "$cache_relative" ||
+            fail "dependency error: unsafe Entware opkg cache path: $native_cache_dir"
+    fi
 }
 
-# Bind the effective native opkg config before any update: preserve the main
-# signature policy, reject extra signature/lists overrides, and require one
-# canonical KeenProxy src/gz definition (absent only before registration).
-validate_native_opkg_config() {
+# Bind the effective stock opkg config before any update: reject extra lists_dir
+# overrides, scan every config for KeenProxy sources/aliases, require one
+# canonical line only in keenproxy.conf, and preserve the OpenWrt signature
+# policy checks. Entware keeps stock opkg's normal feed configuration.
+validate_opkg_config() {
     mode=${1:-allow-missing}
     case "$mode" in
         allow-missing) require_feed=0 ;;
         require-feed) require_feed=1 ;;
-        *) fail 'dependency error: invalid native opkg config validation mode' ;;
+        *) fail 'dependency error: invalid opkg config validation mode' ;;
     esac
-    resolve_native_opkg_cache
-    safe_native_root_path var/lock && safe_native_root_path var/run/keenproxy ||
-        fail 'unsafe installer or service state path'
+    resolve_opkg_cache
+    if [ "$platform" = openwrt ]; then
+        safe_native_root_path var/lock && safe_native_root_path var/run/keenproxy ||
+            fail 'unsafe installer or service state path'
+    elif [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
+        safe_path var/lock && safe_path var/run/keenproxy ||
+            fail 'unsafe installer or service state path'
+    fi
     feed_conf="$root/etc/opkg/keenproxy.conf"
-    if exists "$feed_conf"; then
-        regular "$feed_conf" ||
-            fail "dependency error: unsupported OpenWrt opkg configuration file: $feed_conf"
-        printf '%s\n' "$feed_line" | cmp -s - "$feed_conf" ||
-            fail "integrity error: existing file differs from canonical OpenWrt opkg feed definition; require single canonical $feed_line exactly in $feed_conf"
+    if [ "$platform" = openwrt ]; then
+        if exists "$feed_conf"; then
+            regular "$feed_conf" ||
+                fail "dependency error: unsupported OpenWrt opkg configuration file: $feed_conf"
+            printf '%s\n' "$feed_line" | cmp -s - "$feed_conf" ||
+                fail "integrity error: existing file differs from canonical OpenWrt opkg feed definition; require single canonical $feed_line exactly in $feed_conf"
+        fi
+    else
+        if exists "$feed_conf"; then
+            regular "$feed_conf" ||
+                fail "dependency error: unsupported Entware opkg configuration file: $feed_conf"
+            printf '%s\n' "$feed_line" | cmp -s - "$feed_conf" ||
+                fail "integrity error: existing file differs from canonical Entware opkg feed definition; require single canonical $feed_line exactly in $feed_conf"
+        fi
     fi
     set -- "$opkg_conf"
     for conf in "$root"/etc/opkg/*.conf; do
         [ -e "$conf" ] || [ -L "$conf" ] || continue
-        regular "$conf" || fail "dependency error: unsupported OpenWrt opkg configuration file: $conf"
+        regular "$conf" || fail "dependency error: unsupported $opkg_label opkg configuration file: $conf"
         set -- "$@" "$conf"
     done
-    native_config_result=$(awk -v main="$opkg_conf" -v feed="$feed_conf"         -v canonical="$feed_url" -v require="$require_feed" '
+    if [ "$platform" = openwrt ]; then check_sig=1; else check_sig=0; fi
+    native_config_result=$(awk -v main="$opkg_conf" -v feed="$feed_conf" -v canonical="$feed_url" -v require="$require_feed" -v check_sig="$check_sig" '
         /^[[:space:]]*#/ { next }
         /^[[:space:]]*$/ { next }
         FILENAME != main && $1 == "lists_dir" {
@@ -635,6 +581,9 @@ validate_native_opkg_config() {
         }
         $1 == "option" {
             name=$2
+            if ((name == "force_checksum" || name == "offline_root" ||
+                 name == "no_check_certificate") && forbidden == "")
+                forbidden = name " " FILENAME ":" FNR
             if (FILENAME == main) {
                 if (name == "check_signature") {
                     if (NF == 2) sig_ok++
@@ -662,8 +611,9 @@ validate_native_opkg_config() {
             }
         }
         END {
+            if (forbidden != "") { print "forbidden_option " forbidden; exit 0 }
             if (extra_lists != "") { print "extra_lists " extra_lists; exit 0 }
-            if (sig_bad || extra_sig != "" || sig_ok != 1) {
+            if (check_sig && (sig_bad || extra_sig != "" || sig_ok != 1)) {
                 detail = extra_sig != "" ? extra_sig : main
                 print "signature " detail; exit 0
             }
@@ -671,43 +621,160 @@ validate_native_opkg_config() {
             if (total == 0) { print (require ? "source_missing" : "ok"); exit 0 }
             if (total == 1 && good == 1) { print "ok"; exit 0 }
             print "source_bad " feed; exit 0
-        }' "$@") || fail 'dependency error: cannot inspect OpenWrt opkg configuration'
+        }' "$@") || fail "dependency error: cannot inspect $opkg_label opkg configuration"
     case "$native_config_result" in
         ok) ;;
         source_missing)
-            fail "integrity error: missing canonical KeenProxy opkg source definition in $feed_conf; refusing to refresh feeds" ;;
+            if [ "$platform" = openwrt ]; then
+                fail "integrity error: missing canonical KeenProxy opkg source definition in $feed_conf; refusing to refresh feeds"
+            else
+                fail "integrity error: missing canonical KeenProxy Entware opkg source definition in $feed_conf; refusing to refresh feeds"
+            fi ;;
         extra_lists\ *)
-            fail "dependency error: unsupported OpenWrt opkg lists_dir in ${native_config_result#extra_lists }; configure it only in /etc/opkg.conf" ;;
+            if [ "$platform" = openwrt ]; then
+                fail "dependency error: unsupported OpenWrt opkg lists_dir in ${native_config_result#extra_lists }; configure it only in /etc/opkg.conf"
+            else
+                fail "dependency error: unsupported Entware opkg lists_dir in ${native_config_result#extra_lists }; configure it only in /opt/etc/opkg.conf"
+            fi ;;
+        forbidden_option\ *)
+            forbidden_state=${native_config_result#forbidden_option }
+            forbidden_name=${forbidden_state%% *}
+            forbidden_location=${forbidden_state#* }
+            case "$forbidden_name" in
+                force_checksum) forbidden_reason='refusing to bypass package checksum/size enforcement' ;;
+                offline_root) forbidden_reason='refusing to redirect package paths' ;;
+                no_check_certificate) forbidden_reason='refusing to disable TLS certificate checks' ;;
+                *) forbidden_reason='unsupported option' ;;
+            esac
+            fail "integrity error: unsupported $opkg_label opkg option $forbidden_name at $forbidden_location; $forbidden_reason" ;;
         signature\ *)
             fail "integrity error: OpenWrt opkg signature policy must be enabled once in /etc/opkg.conf without alternate signature or verify_program overrides (${native_config_result#signature })" ;;
         source_bad\ *)
-            fail "integrity error: existing file differs or duplicate KeenProxy opkg source definition; require single canonical $feed_line (${native_config_result#source_bad })" ;;
-        *) fail 'dependency error: unexpected OpenWrt opkg configuration state' ;;
+            if [ "$platform" = openwrt ]; then
+                fail "integrity error: existing file differs or duplicate KeenProxy opkg source definition; require single canonical $feed_line (${native_config_result#source_bad })"
+            else
+                fail "integrity error: existing file differs or duplicate KeenProxy Entware opkg source definition; require single canonical $feed_line (${native_config_result#source_bad })"
+            fi ;;
+        *) fail "dependency error: unexpected $opkg_label opkg configuration state" ;;
+    esac
+}
+
+# Parse one signed Packages index with the registered architecture declarations
+# and require exactly one matching package/version/architecture candidate.
+# Every stanza's required fields, filename, and SHA-256 format are validated.
+select_signed_opkg_candidate() {
+    candidate_index_dir=$1
+    candidate_selection=$(OPKG_ARCH_LIST="$arch_list" OPKG_ALLOWED_ARCHES="$allowed_opkg_arches" awk -v want="$package" -v ver="$pkg_version" '
+        BEGIN {
+            n = split(ENVIRON["OPKG_ALLOWED_ARCHES"], allowed_rows, " ")
+            for (i = 1; i <= n; i++) allowed[allowed_rows[i]] = 1
+            n = split(ENVIRON["OPKG_ARCH_LIST"], rows, "\n")
+            for (i = 1; i <= n; i++) {
+                fields = split(rows[i], reg, /[[:space:]]+/)
+                if (fields == 3 && reg[1] == "arch" && reg[2] != "all" && reg[2] != "noarch")
+                    registered[reg[2]] = 1
+            }
+            RS = ""
+            FS = "\n"
+        }
+        {
+            delete entry
+            required = 0
+            bad = 0
+            for (i = 1; i <= NF; i++) {
+                line = $i
+                if (line ~ /^(Package|Version|Architecture|Filename|SHA256sum):/) {
+                    colon = index(line, ":")
+                    key = substr(line, 1, colon - 1)
+                    value = substr(line, colon + 1)
+                    if (value !~ /^ [^[:space:]]+$/ || (key in entry)) { bad = 1; break }
+                    entry[key] = substr(value, 2)
+                    required++
+                }
+            }
+            if (bad || required != 5) { invalid = 1; exit }
+            name = entry["Package"]
+            version = entry["Version"]
+            cpu = entry["Architecture"]
+            filename = entry["Filename"]
+            digest = entry["SHA256sum"]
+            if (name !~ /^[a-z0-9][a-z0-9+.-]*$/ ||
+                version !~ /^[0-9]+\.[0-9]+\.[0-9]+-1$/ ||
+                cpu !~ /^[A-Za-z0-9_.-]+$/ ||
+                filename != name "_" version "_" cpu ".ipk" ||
+                digest !~ /^[0-9a-f]+$/ || length(digest) != 64) { invalid = 1; exit }
+            if (name == want && version == ver) {
+                if ((cpu in registered) && (cpu in allowed)) {
+                    count++
+                    if (count == 1) { selected_cpu = cpu; selected_digest = digest }
+                } else if ((cpu in registered) && !(cpu in allowed)) {
+                    wrong_platform++
+                    if (wrong_cpu == "") wrong_cpu = cpu
+                }
+            }
+        }
+        END {
+            if (invalid) { print "malformed"; exit }
+            if (count > 1) { print "ambiguous " count; exit }
+            if (count == 1) { print "ok " selected_cpu " " selected_digest; exit }
+            if (wrong_platform > 0) { print "unsupported_arch " wrong_cpu; exit }
+            print "missing"; exit
+        }' "$candidate_index_dir/Packages") ||
+        fail "dependency error: could not parse signed $opkg_label opkg index"
+    case "$candidate_selection" in
+        malformed)
+            fail 'integrity error: malformed entry in the signed index; refusing the KeenProxy feed' ;;
+        missing)
+            fail "dependency error: expected $opkg_label package $package $pkg_version is missing from the signed index" ;;
+        ambiguous\ *)
+            fail "integrity error: ambiguous $opkg_label opkg candidates for $package; duplicate or competing entries in the signed index" ;;
+        unsupported_arch\ *)
+            fail "integrity error: $opkg_label package $package $pkg_version architecture ${candidate_selection#unsupported_arch } is not a shipped $opkg_label architecture; refusing the KeenProxy feed" ;;
+        ok\ *)
+            verified_arch=$(printf '%s\n' "$candidate_selection" | awk '{print $2}')
+            verified_digest=$(printf '%s\n' "$candidate_selection" | awk '{print $3}')
+            ;;
+        *) fail 'dependency error: unexpected signed opkg candidate state' ;;
     esac
 }
 
 # Independently verify the refreshed cached index, pinned signature, and the
 # stock opkg list candidate for the expected package/version/ABI.
-verify_native_opkg_candidate() {
-    native_index_dir=${1:-"$work"}
-    validate_native_opkg_config require-feed
+verify_stock_opkg_candidate() {
+    candidate_index_dir=${1:-"$work"}
+    validate_opkg_config require-feed
     cache_list="$native_cache_dir/keenproxy"
-    cache_sig="$native_cache_dir/keenproxy.sig"
-    [ -f "$cache_list" ] && [ ! -L "$cache_list" ] &&
-        [ -f "$cache_sig" ] && [ ! -L "$cache_sig" ] ||
-        fail "integrity error: OpenWrt KeenProxy cached index or signature is missing: $cache_list"
-    # Canonical Latest is never rewritten to a tag URL; it must serve the
-    # requested version, so preserve the stale/different reason and state it.
-    cmp -s "$cache_list" "$native_index_dir/Packages.gz" ||
-        fail "integrity error: OpenWrt KeenProxy cached index is stale or differs from the expected signed release index; signed Latest must match requested/expected version $tag"
-    gzip -dc "$cache_list" | cmp -s - "$native_index_dir/Packages" ||
-        fail 'integrity error: OpenWrt KeenProxy cached index bytes do not verify against the pinned signature'
-    cmp -s "$cache_sig" "$native_index_dir/Packages.sig" ||
-        fail "integrity error: OpenWrt KeenProxy cached signature differs from the expected signed release signature; signed Latest must match requested/expected version $tag"
-    usign -V -p "$key_dest" -x "$cache_sig" -m "$native_index_dir/Packages" ||
-        fail 'integrity error: OpenWrt KeenProxy cached index signature verification failed'
+    if [ "$platform" = openwrt ]; then
+        cache_sig="$native_cache_dir/keenproxy.sig"
+        [ -f "$cache_list" ] && [ ! -L "$cache_list" ] &&
+            [ -f "$cache_sig" ] && [ ! -L "$cache_sig" ] ||
+            fail "integrity error: OpenWrt KeenProxy cached index or signature is missing: $cache_list"
+        # Canonical Latest is never rewritten to a tag URL; it must serve the
+        # requested version, so preserve the stale/different reason and state it.
+        cmp -s "$cache_list" "$candidate_index_dir/Packages.gz" ||
+            fail "integrity error: OpenWrt KeenProxy cached index is stale or differs from the expected signed release index; signed Latest must match requested/expected version $tag"
+        gzip -dc "$cache_list" | cmp -s - "$candidate_index_dir/Packages" ||
+            fail 'integrity error: OpenWrt KeenProxy cached index bytes do not verify against the pinned signature'
+        cmp -s "$cache_sig" "$candidate_index_dir/Packages.sig" ||
+            fail "integrity error: OpenWrt KeenProxy cached signature differs from the expected signed release signature; signed Latest must match requested/expected version $tag"
+        usign -V -p "$key_dest" -x "$cache_sig" -m "$candidate_index_dir/Packages" ||
+            fail 'integrity error: OpenWrt KeenProxy cached index signature verification failed'
+    else
+        regular "$cache_list" ||
+            fail "integrity error: Entware KeenProxy cached index is missing: $cache_list"
+        cached_index="$candidate_index_dir/cached.Packages"
+        gzip -dc "$cache_list" > "$cached_index" ||
+            fail "integrity error: Entware KeenProxy cached index is not a valid gzip index: $cache_list"
+        cmp -s "$cached_index" "$candidate_index_dir/Packages" ||
+            fail "integrity error: Entware KeenProxy cached index is stale or differs from the expected signed release index; signed Latest must match requested/expected version $tag"
+        regular "$candidate_index_dir/Packages.rsa" ||
+            fail 'integrity error: Entware KeenProxy cached index signature is missing'
+        openssl dgst -sha256 -verify "$work/$keyname" -signature "$candidate_index_dir/Packages.rsa" "$cached_index" ||
+            fail 'integrity error: Entware KeenProxy cached index signature verification failed'
+    fi
+    select_signed_opkg_candidate "$candidate_index_dir"
     opkg_list_output=$(package_command list 2>/dev/null) ||
-        fail 'dependency error: cannot list OpenWrt opkg packages; check configured feeds and retry'
+        fail "dependency error: cannot list $opkg_label opkg packages; check configured feeds and retry"
     candidate_state=$(printf '%s\n' "$opkg_list_output" | awk -v name="$package" -v version="$pkg_version" '
         $1 == name {
             if (NF < 4 || $2 != "-" || $4 != "-") { bad=1; exit }
@@ -720,36 +787,36 @@ verify_native_opkg_candidate() {
             if (count > 1) { print "ambiguous"; exit 0 }
             if (actual != version) { print "wrong " actual; exit 0 }
             print "ok"
-        }') || fail 'dependency error: could not parse OpenWrt opkg list output'
+        }') || fail "dependency error: could not parse $opkg_label opkg list output"
     case "$candidate_state" in
         ok) ;;
         missing)
-            fail "dependency error: expected OpenWrt package $package $pkg_version is missing from the refreshed feed" ;;
+            fail "dependency error: expected $opkg_label package $package $pkg_version is missing from the refreshed feed" ;;
         ambiguous)
-            fail "integrity error: ambiguous OpenWrt opkg candidates for $package; duplicate or competing cached feed entries found" ;;
+            fail "integrity error: ambiguous $opkg_label opkg candidates for $package; duplicate or competing cached feed entries found" ;;
         wrong\ *)
-            fail "integrity error: refreshed OpenWrt opkg candidate version does not match expected $package $pkg_version (got ${candidate_state#wrong })" ;;
-        *) fail 'dependency error: unexpected OpenWrt opkg candidate state' ;;
+            fail "integrity error: refreshed $opkg_label opkg candidate version does not match expected $package $pkg_version (got ${candidate_state#wrong })" ;;
+        *) fail "dependency error: unexpected $opkg_label opkg candidate state" ;;
     esac
 }
 
-# Refresh all configured feeds with plain opkg update, reject signature
+# Refresh all configured feeds with plain stock opkg update, reject signature
 # diagnostics even with exit 0, then verify the KeenProxy cache and candidate.
 # Separate opkg invocations cannot pin bytes atomically; callers recheck before install.
-refresh_native_opkg_index() {
-    validate_native_opkg_config require-feed
+refresh_stock_opkg_index() {
+    validate_opkg_config require-feed
     update_status=0
     update_output=$(package_command update 2>&1) || update_status=$?
     if [ "$update_status" != 0 ]; then
         [ -z "$update_output" ] || printf '%s\n' "$update_output" >&2
-        fail "dependency error: OpenWrt opkg update failed (exit $update_status); check configured feeds and retry"
+        fail "dependency error: $opkg_label opkg update failed (exit $update_status); check configured feeds and retry"
     fi
     case "$update_output" in
         *'Signature check failed'*|*'Remove wrong Signature file'*|*'Failed to decode signature'*)
             [ -z "$update_output" ] || printf '%s\n' "$update_output" >&2
-            fail 'integrity error: OpenWrt opkg update reported a signature verification failure; refusing the KeenProxy feed' ;;
+            fail "integrity error: $opkg_label opkg update reported a signature verification failure; refusing the KeenProxy feed" ;;
     esac
-    verify_native_opkg_candidate
+    verify_stock_opkg_candidate
 }
 
 service_action() (
@@ -1234,6 +1301,8 @@ finish() {
 }
 
 work=
+candidate=
+candidate_service=
 installer_owned=0
 action_owned=0
 transaction_barrier=
@@ -1258,18 +1327,30 @@ feed_added=0
 trap finish EXIT
 trap 'exit 1' HUP INT TERM
 
-if [ "$native_opkg" = 1 ]; then
+if [ "$stock_opkg" = 1 ]; then
     if [ -n "${OPKG_CONF_DIR:-}" ]; then
-        fail 'integrity error: OPKG_CONF_DIR is not supported for native OpenWrt opkg operations; unset it and retry'
+        if [ "$platform" = openwrt ]; then
+            fail 'integrity error: OPKG_CONF_DIR is not supported for native OpenWrt opkg operations; unset it and retry'
+        else
+            fail 'integrity error: OPKG_CONF_DIR is not supported for Entware opkg operations; unset it and retry'
+        fi
+    fi
+    if [ -n "${OFFLINE_ROOT:-}" ]; then
+        if [ "$platform" = openwrt ]; then
+            fail 'integrity error: OFFLINE_ROOT is not supported for native OpenWrt opkg operations; unset it and retry'
+        else
+            fail 'integrity error: OFFLINE_ROOT is not supported for Entware opkg operations; unset it and retry'
+        fi
     fi
     unset OPKG_CONF_DIR
-    validate_native_opkg_config allow-missing
+    unset OFFLINE_ROOT
+    validate_opkg_config allow-missing
 fi
 
 # Match the bootstrap's legacy mkdir barrier. Its flock-based implementation
 # also requires creating the path, so neither installer can enter twice.
 if [ -n "$root" ] && [ "$platform:$root" != entware:/opt ]; then
-    if [ "$native_opkg" = 1 ]; then
+    if [ "$platform" = openwrt ] && [ "$stock_opkg" = 1 ]; then
         safe_native_root_path var/lock && safe_native_root_path var/run/keenproxy ||
             fail 'unsafe installer or service state path'
     else
@@ -1381,6 +1462,9 @@ base="$release_page/download/$tag"
 pkg_version="${tag#v}-1"
 arch=
 arch_list=
+allowed_opkg_arches=
+verified_arch=
+verified_digest=
 if [ "$kind" = apk ]; then
     # --print-arch can report the compiled-in machine architecture, not
     # OpenWrt's configured package ABI (e.g. aarch64 vs aarch64_generic).
@@ -1392,7 +1476,32 @@ if [ "$kind" = apk ]; then
     fi
     pkg_version="${tag#v}-r1"
 else
+    if [ "$platform" = entware ]; then
+        allowed_opkg_arches='x64-3.2 armv5-3.2 armv7-3.2 aarch64-3.10 mipsel-3.4 mips-3.4'
+    else
+        allowed_opkg_arches='x86_64 i386_pentium4 arm_arm1176jzf-s_vfp arm_arm926ej-s arm_cortex-a15_neon-vfpv4 arm_cortex-a5_vfpv4 arm_cortex-a7 arm_cortex-a7_neon-vfpv4 arm_cortex-a7_vfpv4 arm_cortex-a8_vfpv3 arm_cortex-a9 arm_cortex-a9_neon arm_cortex-a9_vfpv3-d16 arm_fa526 arm_xscale aarch64_cortex-a53 aarch64_cortex-a72 aarch64_cortex-a76 aarch64_generic mipsel_24kc mipsel_24kc_24kf mipsel_74kc mipsel_mips32 mips_24kc mips_mips32 mips_4kec'
+    fi
     arch_list=$(package_command print-architecture) || fail 'dependency error: cannot determine opkg architecture; check opkg print-architecture and retry'
+    arch_list=$(printf '%s\n' "$arch_list" | awk '
+        {
+            line=$0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "" || line ~ /^#/) next
+            n = split(line, fields, /[[:space:]]+/)
+            if (n != 3 || fields[1] != "arch" || fields[2] !~ /^[A-Za-z0-9_.-]+$/ ||
+                fields[3] !~ /^[0-9]+$/) exit 1
+            if (fields[2] in seen) {
+                if (seen[fields[2]] != fields[3]) exit 1
+                next
+            }
+            seen[fields[2]]=fields[3]
+            order[++count]=fields[2]
+        }
+        END {
+            if (count == 0) exit 1
+            for (i=1; i<=count; i++) printf "arch %s %s\n", order[i], seen[order[i]]
+        }') || fail 'dependency error: invalid opkg architecture declaration'
     if [ "$platform" = openwrt ]; then
         arch=$(printf '%s\n' "$arch_list" | awk '
             $1 == "arch" && NF == 3 && $2 != "all" && $2 != "noarch" && $3 ~ /^[0-9]+$/ {
@@ -1406,7 +1515,7 @@ if [ "$platform" = openwrt ]; then
 fi
 if [ "$updating" = 1 ]; then
     if [ "$active_version" = "$pkg_version" ]; then printf 'KeenProxy %s already installed.\n' "$tag"; exit 0; fi
-    if [ "$native_opkg" = 1 ] && tag_newer "$current_tag" "$tag"; then
+    if [ "$stock_opkg" = 1 ] && tag_newer "$current_tag" "$tag"; then
         printf 'KeenProxy %s is already newer than %s; leaving it installed.\n' "$current_tag" "$tag"
         exit 0
     fi
@@ -1446,7 +1555,7 @@ elif [ "$kind" = apk ]; then
     fi
     verify_key_continuity "$key_dest" "$work/$keyname" 'OpenWrt APK release key'
 fi
-mkdir "$work/extracted"
+if [ "$platform" != entware ]; then mkdir "$work/extracted"; fi
 if [ "$kind" = apk ]; then
     archive="$work/$package-$pkg_version-$arch.apk"
     mkdir "$work/keys"
@@ -1465,7 +1574,7 @@ if [ "$kind" = apk ]; then
     printf '%s/latest/download/packages-%s.adb\n' "$release_page" "$arch" > "$work/feed"
 else
     required gzip
-    required tar
+    if [ "$platform" = openwrt ]; then required tar; fi
     fetch "$base/Packages.gz" "$work/Packages.gz"
     gzip -dc "$work/Packages.gz" > "$work/Packages" || fail 'integrity error: invalid opkg index'
     if [ "$platform" = entware ]; then
@@ -1486,87 +1595,23 @@ else
         verify_key_continuity "$key_dest" "$work/$keyname" 'OpenWrt opkg release key'
         printf '%s\n' "$feed_line" > "$work/feed"
     fi
-    stage_opkg_ipk() {
-    opkg_payload_dir=$1
-    # The feed mixes Entware and OpenWrt records. Entware may register an ABI
-    # that the feed does not ship, so rank only exact Entware index matches.
-    selection=$(OPKG_ARCH_LIST="$arch_list" awk -v want="$package" -v ver="$pkg_version" -v arch="$arch" '
-        BEGIN {
-            if (arch != "") {
-                priority[arch] = 0
-            } else {
-                # Entware rows from packaging/architectures.txt.
-                n = split("x64-3.2 armv5-3.2 armv7-3.2 aarch64-3.10 mipsel-3.4 mips-3.4", abis)
-                for (i=1; i<=n; i++) supported[abis[i]] = 1
-                n = split(ENVIRON["OPKG_ARCH_LIST"], rows, "\n")
-                for (i=1; i<=n; i++) {
-                    fields = split(rows[i], reg)
-                    if (reg[1] != "arch" || !(reg[2] in supported)) continue
-                    if (fields != 3 || reg[3] !~ /^[0-9]+$/) { invalid=1; exit }
-                    cpu = reg[2]
-                    p = reg[3]+0
-                    if ((cpu in priority) && priority[cpu] != p) conflict[cpu] = 1
-                    priority[cpu] = p
-                }
-            }
-            RS=""; FS="\n"
+    select_signed_opkg_candidate "$work"
+    if [ "$platform" = openwrt ]; then
+        stage_opkg_ipk() {
+            opkg_payload_dir=$1
+            filename="${package}_${pkg_version}_${verified_arch}.ipk"
+            archive="$opkg_payload_dir/$filename"
+            fetch "$base/$filename" "$archive"
+            verify_digest "$archive" "$verified_digest"
+            # The signed IPK is a compressed tar containing its compressed data tar.
+            tar -xzf "$archive" -C "$opkg_payload_dir/extracted" || fail 'cannot unpack verified IPK'
+            tar -xzf "$opkg_payload_dir/extracted/data.tar.gz" -C "$opkg_payload_dir/extracted" ||
+                fail 'cannot extract verified IPK; check free storage'
+            rm -f "$opkg_payload_dir/extracted/data.tar.gz"
+            candidate_root="$opkg_payload_dir/extracted"
         }
-        {
-            for (key in entry) delete entry[key]
-            fields=0
-            for (i=1; i<=NF; i++) {
-                if ($i !~ /^(Package|Version|Architecture|Filename|SHA256sum):/) continue
-                colon=index($i, ":")
-                key=substr($i, 1, colon-1)
-                if (arch == "" && ((key in entry) || $i !~ /^[^:]+: [^[:space:]]+$/)) { invalid=1; exit }
-                if (substr($i, colon+1, 1) != " ") continue
-                entry[key]=substr($i, colon+2)
-                fields++
-            }
-            name=entry["Package"]; version=entry["Version"]; cpu=entry["Architecture"]
-            # A malformed Entware stanza cannot be classified as unrelated.
-            if (arch == "" && (fields != 5 || name !~ /^[a-z0-9][a-z0-9+.-]*$/ ||
-                version !~ /^[0-9]+\.[0-9]+\.[0-9]+-1$/ || cpu !~ /^[a-zA-Z0-9_.-]+$/)) {
-                invalid=1; exit
-            }
-            if (name == want && version == ver && (cpu in priority)) {
-                count[cpu]++
-                if (fields == 5 && entry["Filename"] == want "_" ver "_" cpu ".ipk") digest[cpu]=entry["SHA256sum"]
-            }
-        } END {
-            if (invalid) exit 1
-            for (cpu in count) {
-                if (cpu in conflict) exit 1
-                if (selected == "" || priority[cpu] > priority[selected]) {
-                    selected=cpu; tied=0
-                } else if (priority[cpu] == priority[selected]) tied=1
-            }
-            if (selected == "" || tied || count[selected] != 1 || digest[selected] == "") exit 1
-            if (arch == "") print selected, digest[selected], priority[selected]
-            else print selected, digest[selected]
-        }' "$opkg_payload_dir/Packages") ||
-        fail "requested $package $pkg_version${arch:+ for $arch} is not unique in the signed index"
-    if [ "$platform" = entware ]; then
-        arch=$(printf '%s\n' "$selection" | awk '{print $1}')
-        digest=$(printf '%s\n' "$selection" | awk '{print $2}')
-        arch_priority=$(printf '%s\n' "$selection" | awk '{print $3}')
-    else
-        arch=${selection%% *}
-        digest=${selection#* }
+        stage_opkg_ipk "$work"
     fi
-    filename="${package}_${pkg_version}_${arch}.ipk"
-    archive="$opkg_payload_dir/$filename"
-    fetch "$base/$filename" "$archive"
-    verify_digest "$archive" "$digest"
-    # The signed IPK is a compressed tar containing its compressed data tar.
-    tar -xzf "$archive" -C "$opkg_payload_dir/extracted" || fail 'cannot unpack verified IPK'
-    tar -xzf "$opkg_payload_dir/extracted/data.tar.gz" -C "$opkg_payload_dir/extracted" ||
-        fail 'cannot extract verified IPK; check free storage'
-    rm -f "$opkg_payload_dir/extracted/data.tar.gz"
-    candidate_root="$opkg_payload_dir/extracted"
-    if [ "$platform" = entware ]; then candidate_root="$candidate_root/opt"; fi
-    }
-    stage_opkg_ipk "$work"
 fi
 validate_candidate_payload() {
 candidate="$candidate_root/$binary_path"
@@ -1580,7 +1625,7 @@ regular "$candidate" && [ -x "$candidate" ] &&
     regular "$candidate_owner" && [ "$(cat "$candidate_owner")" = "$package" ] ||
     fail 'integrity error: verified archive does not contain the requested release payload'
 }
-validate_candidate_payload
+if [ "$platform" != entware ]; then validate_candidate_payload; fi
 if [ -n "$key_dest" ] || [ -n "$feed_dest" ]; then
     for path in "$key_dest" "$feed_dest"; do
         [ -n "$path" ] || continue
@@ -1594,10 +1639,6 @@ if [ "$platform" = openwrt ]; then
     else
         ensure_openwrt_prerequisites provision
     fi
-fi
-private_conf=
-if [ "$platform" = entware ]; then
-    prepare_entware_opkg
 fi
 if [ -n "$key_dest" ]; then
     publish_file "$work/$keyname" "$key_dest"
@@ -1613,32 +1654,30 @@ if [ "$kind" = apk ]; then
         package_command add --simulate "$archive" ||
             fail 'APK preflight could not resolve the package; check missing dependencies or conflicts and retry'
     fi
-elif [ "$native_opkg" = 1 ]; then
-    refresh_native_opkg_index
+elif [ "$stock_opkg" = 1 ]; then
+    refresh_stock_opkg_index
     if [ "$migrate" = 1 ]; then
-        # A simulated install still checks file clashes against the raw
-        # installation. Verify the download while leaving those files in place.
+        # A dry-run checks file clashes against the raw installation.
+        # --noaction prevents package scripts and status writes;
+        # --force-overwrite lets the existing raw files bypass clash detection.
         mkdir "$work/opkg-preflight"
-        (cd "$work/opkg-preflight" && package_command --download-only install "$package") ||
-            fail 'dependency error: opkg preflight could not verify the package download'
+        (cd "$work/opkg-preflight" &&
+            package_command --noaction --force-overwrite install "$package") ||
+            fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies or repository state, then retry'
     else
         package_command --noaction install "$package" ||
             fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies or repository state, then retry'
     fi
-elif [ "$platform" = entware ]; then
-    entware_package_command --noaction -f "$private_conf" install "$archive" ||
-        fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies or repository state, then retry'
-else
-    package_command --noaction install "$archive" ||
-        fail 'dependency error: opkg preflight could not resolve the package; check missing dependencies and repository state, then retry'
 fi
 
 validate_config() {
-    planned_firewall=$(config_plan "$candidate" "$config") ||
+    validate_binary=$binary
+    [ -z "$candidate" ] || validate_binary=$candidate
+    planned_firewall=$(config_plan "$validate_binary" "$config") ||
         fail 'the requested package rejected the retained configuration'
     if [ "$planned_firewall" = nftables ]; then
         [ "$platform" = openwrt ] || fail 'native nftables requires OpenWrt firewall4'
-        "$candidate" -check-nft -config "$config" >/dev/null 2>&1 ||
+        "$validate_binary" -check-nft -config "$config" >/dev/null 2>&1 ||
             fail 'candidate nftables preflight failed; run the candidate with -check-nft -config <settings path> for details'
     fi
 }
@@ -1653,7 +1692,7 @@ if [ "$migrate" = 1 ]; then
     action_owned=1
     printf '%s\n' "$work" > "$action_lock/owner"
     validate_config
-    if [ "$native_opkg" = 1 ]; then verify_native_opkg_candidate; fi
+    if [ "$stock_opkg" = 1 ]; then verify_stock_opkg_candidate; fi
     reserve_barrier "$migration"
     export KEENPROXY_PACKAGE_MIGRATION=1
     if [ "$platform" = openwrt ]; then
@@ -1710,8 +1749,11 @@ if [ "$updating" = 1 ]; then
         validate_config
     fi
 fi
-if [ "$native_opkg" = 1 ] && [ "$migrate" = 0 ]; then
-    verify_native_opkg_candidate
+# Stock opkg resolves again under its own lock. Recheck after any service
+# stop/raw file move and immediately before install_attempted so cache or
+# candidate changes abort before package installation.
+if [ "$stock_opkg" = 1 ]; then
+    verify_stock_opkg_candidate
 fi
 
 install_attempted=1
@@ -1723,18 +1765,12 @@ if [ "$kind" = apk ]; then
         package_command add "$archive" ||
             fail 'APK installation failed; check the package-manager output and prerequisites before retrying'
     fi
-elif [ "$native_opkg" = 1 ]; then
+elif [ "$stock_opkg" = 1 ]; then
     package_command install "$package" ||
-        fail 'opkg installation failed; check the package-manager output and prerequisites before retrying'
-elif [ "$platform" = entware ]; then
-    entware_package_command -f "$private_conf" install "$archive" ||
-        fail 'opkg installation failed; check the package-manager output and prerequisites before retrying'
-else
-    package_command install "$archive" ||
         fail 'opkg installation failed; check the package-manager output and prerequisites before retrying'
 fi
 installed_version=$(db_version "$package") || fail 'dependency error: cannot verify installed package; retry when the package manager is available'
-if [ "$native_opkg" = 1 ] && [ "$migrate" = 1 ] && [ "$installed_version" != "$pkg_version" ]; then
+if [ "$stock_opkg" = 1 ] && [ "$migrate" = 1 ] && [ "$installed_version" != "$pkg_version" ]; then
     newer_tag="v${installed_version%-1}"
     [ "${newer_tag#v}-1" = "$installed_version" ] && valid_tag "$newer_tag" &&
         tag_newer "$newer_tag" "$tag" ||
@@ -1746,28 +1782,47 @@ if [ "$native_opkg" = 1 ] && [ "$migrate" = 1 ] && [ "$installed_version" != "$p
     pkg_version=$installed_version
     base="$release_page/download/$tag"
     newer_index="$work/installed-release"
-    mkdir -p "$newer_index/extracted"
+    mkdir -p "$newer_index"
+    if [ "$platform" = openwrt ]; then mkdir -p "$newer_index/extracted"; fi
     fetch "$base/Packages.gz" "$newer_index/Packages.gz"
-    fetch "$base/Packages.sig" "$newer_index/Packages.sig"
     gzip -dc "$newer_index/Packages.gz" > "$newer_index/Packages" ||
         fail 'integrity error: invalid opkg index for the installed release'
-    usign -V -p "$work/$keyname" -x "$newer_index/Packages.sig" -m "$newer_index/Packages" ||
-        fail 'integrity error: OpenWrt index signature verification failed for the installed release'
-    verify_native_opkg_candidate "$newer_index"
-    stage_opkg_ipk "$newer_index"
-    validate_candidate_payload
+    if [ "$platform" = entware ]; then
+        fetch "$base/Packages.rsa" "$newer_index/Packages.rsa"
+        openssl dgst -sha256 -verify "$work/$keyname" -signature "$newer_index/Packages.rsa" "$newer_index/Packages" ||
+            fail 'integrity error: Entware index signature verification failed for the installed release'
+    else
+        fetch "$base/Packages.sig" "$newer_index/Packages.sig"
+        usign -V -p "$work/$keyname" -x "$newer_index/Packages.sig" -m "$newer_index/Packages" ||
+            fail 'integrity error: OpenWrt index signature verification failed for the installed release'
+    fi
+    verify_stock_opkg_candidate "$newer_index"
+    if [ "$platform" = openwrt ]; then
+        stage_opkg_ipk "$newer_index"
+        validate_candidate_payload
+    fi
 fi
-[ "$installed_version" = "$pkg_version" ] &&
-    regular "$owner" && [ "$(cat "$owner")" = "$package" ] &&
-    regular "$record" && [ "$(release_field current "$record")" = "$tag" ] &&
-    [ "$(release_field variant "$record")" = "$variant" ] &&
-    regular "$binary" && [ -x "$binary" ] && cmp -s "$candidate" "$binary" &&
-    regular "$service" && [ -x "$service" ] && cmp -s "$candidate_service" "$service" ||
-    fail 'requested package was not activated; inspect the package-manager output'
+if [ "$platform" = entware ]; then
+    [ "$installed_version" = "$pkg_version" ] &&
+        regular "$owner" && [ "$(cat "$owner")" = "$package" ] &&
+        regular "$record" && [ "$(release_field current "$record")" = "$tag" ] &&
+        [ "$(release_field variant "$record")" = "$variant" ] &&
+        regular "$binary" && [ -x "$binary" ] &&
+        regular "$service" && [ -x "$service" ] && grep -Fxq "$marker" "$service" ||
+        fail 'requested package was not activated; inspect the package-manager output'
+else
+    [ "$installed_version" = "$pkg_version" ] &&
+        regular "$owner" && [ "$(cat "$owner")" = "$package" ] &&
+        regular "$record" && [ "$(release_field current "$record")" = "$tag" ] &&
+        [ "$(release_field variant "$record")" = "$variant" ] &&
+        regular "$binary" && [ -x "$binary" ] && cmp -s "$candidate" "$binary" &&
+        regular "$service" && [ -x "$service" ] && cmp -s "$candidate_service" "$service" ||
+        fail 'requested package was not activated; inspect the package-manager output'
+fi
 if [ "$migrate" = 1 ]; then
     regular "$config" && cmp -s "$work/config.backup" "$config" || fail 'package changed the retained configuration'
     verify_retained || fail 'package changed retained settings, preferences, or the raw-only marker'
-    if [ "$native_opkg" = 1 ]; then validate_config; fi
+    if [ "$stock_opkg" = 1 ]; then validate_config; fi
     restore_autostart || fail 'could not preserve service autostart'
     if [ "$restart_old" = 1 ]; then
         new_started=1
@@ -1777,14 +1832,15 @@ if [ "$migrate" = 1 ]; then
     fi
 fi
 if [ "$updating" = 1 ]; then
+    if [ "$platform" = entware ] || [ "$was_running" = 1 ]; then validate_config; fi
     if [ "$was_running" = 1 ]; then
-        validate_config
         service_action check && routing_ready "$planned_firewall" || fail 'package update did not restore routing'
     else
         if service_action check; then fail 'package update started a stopped service'; fi
     fi
     check_lifecycle_guard
 elif [ "$migrate" = 0 ]; then
+    if [ "$platform" = entware ]; then validate_config; fi
     service_action check || fail 'new package service did not start'
 fi
 # Activation is committed even if the remaining forwarding guard cannot be removed.

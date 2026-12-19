@@ -5,14 +5,57 @@ opkg_lists_relative() {
     test -n "$lists" || return 1
     printf '%s\n' "${lists#/}"
 }
+registered_architectures() {
+    if [ -n "${OPKG_ARCHITECTURES:-}" ]; then
+        printf '%s\n' "$OPKG_ARCHITECTURES"
+    else
+        configured=$(awk '$1 == "arch" && NF == 3 {print}' etc/opkg.conf 2>/dev/null || :)
+        if [ -n "$configured" ]; then
+            printf '%s\n' "$configured"
+        else
+            printf 'arch all 100\narch %s 160\n' "$PACKAGE_ARCH"
+        fi
+    fi
+}
+active_arch_names() {
+    registered_architectures | awk '
+        {
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            sub(/[[:space:]]+$/, "", line)
+            if (line == "" || line ~ /^#/) next
+            n = split(line, fields, /[[:space:]]+/)
+            if (fields[1] == "arch" && fields[2] != "") print fields[2]
+        }' | awk '!seen[$0]++' | tr '\n' ' '
+}
+configured_sources() {
+    set -- etc/opkg.conf
+    for conf in etc/opkg/*.conf; do
+        [ -f "$conf" ] || continue
+        set -- "$@" "$conf"
+    done
+    awk '
+        /^[[:space:]]*#/ { next }
+        /^[[:space:]]*$/ { next }
+        $1 == "src" || $1 == "src/gz" {
+            if (NF >= 3 && $2 != "") print $2
+        }' "$@" 2>/dev/null | awk '!seen[$0]++'
+}
 list_cached_packages() {
     cache=$(opkg_lists_relative) || return 1
     [ -d "$cache" ] || return 0
-    for file in "$cache"/*; do
+    arches=$(active_arch_names)
+    sources=$(configured_sources) || return 1
+    for source in $sources; do
+        file="$cache/$source"
         [ -f "$file" ] || continue
-        case "$file" in *.sig) continue ;; esac
-        gzip -dc "$file" 2>/dev/null | awk -v arch="${PACKAGE_ARCH:-}" '
-            BEGIN { RS = ""; FS = "\n" }
+        gzip -dc "$file" 2>/dev/null | awk -v arches="$arches" '
+            BEGIN {
+                RS = ""
+                FS = "\n"
+                n = split(arches, a, " ")
+                for (i = 1; i <= n; i++) allowed[a[i]] = 1
+            }
             {
                 pkg = ver = architecture = desc = ""
                 for (i = 1; i <= NF; i++) {
@@ -23,122 +66,28 @@ list_cached_packages() {
                 }
                 if (desc == "") desc = "fixture package"
                 if (pkg != "" && ver != "" &&
-                    (architecture == arch || architecture == "all" || architecture == "noarch"))
+                    ((architecture in allowed) || architecture == "all" || architecture == "noarch"))
                     print pkg " - " ver " - " desc
             }'
     done
 }
-verify_entware_isolation() {
-    mode=$1
-    offline_root=$2
-    private_conf=$3
-    archive_path=$4
-    case "$private_conf" in
-        "$KEENPROXY_PREFIX/share/keenproxy/keenproxy-package."*/private-opkg.conf) ;;
-        *) return 1 ;;
-    esac
-    work=${private_conf%/private-opkg.conf}
-    [ "$private_conf" = "$work/private-opkg.conf" ]
-    [ -d "$work" ] && [ ! -L "$work" ]
-    [ -f "$private_conf" ] && [ ! -L "$private_conf" ]
-    [ "$(ls -ld "$private_conf" | cut -c1-10)" = "-rw-------" ]
-    lists=$work/opkg-lists
-    [ -d "$lists" ] && [ ! -L "$lists" ]
-    [ "$(ls -ld "$lists" | cut -c1-10)" = "drwx------" ]
-    [ -z "$(ls -A "$lists")" ]
-    [ "$(wc -l < "$private_conf" | tr -d '[:space:]')" -ge 6 ]
-    [ "$(sed -n '1p' "$private_conf")" = 'dest root /' ]
-    [ "$(sed -n '2p' "$private_conf")" = 'dest ram /opt/tmp' ]
-    if [ "$KEENPROXY_PREFIX" = /opt ]; then
-        [ -z "$offline_root" ]
-        [ "$(sed -n '3p' "$private_conf")" = "lists_dir ext $lists" ]
-    else
-        [ "$offline_root" = "$KEENPROXY_PREFIX" ]
-        [ "$(sed -n '3p' "$private_conf")" = "lists_dir ext /${lists#"$KEENPROXY_PREFIX"/}" ]
-    fi
-    [ "$(sed -n '4p' "$private_conf")" = 'option tmp_dir /opt/tmp' ]
-    printf '%s\n' "$(sed -n '5p' "$private_conf")" | grep -Eq '^arch all [0-9]+$'
-    case "$archive_path" in "$work"/*) ;; *) return 1 ;; esac
-    archive_arch=${archive_path##*/}
-    archive_arch=${archive_arch%.ipk}
-    archive_arch=${archive_arch##*_}
-    printf '%s\n' "$(sed -n '6,$p' "$private_conf")" | awk -v selected="$archive_arch" '
-        BEGIN { count = 0; bad = 0 }
-        {
-            if ($0 !~ /^arch [A-Za-z0-9_.-]+ [0-9]+$/) { bad = 1; exit }
-            if ($2 == "all" || ($2 in seen)) { bad = 1; exit }
-            seen[$2] = 1
-            if ($2 == selected) count++
-        }
-        END { if (bad || selected == "" || count != 1) exit 1 }'
-    case " x64-3.2 armv5-3.2 armv7-3.2 aarch64-3.10 mipsel-3.4 mips-3.4 " in
-        *" $archive_arch "*) ;;
-        *) return 1 ;;
-    esac
-    [ -f "$archive_path" ] && [ ! -L "$archive_path" ]
-    if grep -Eq '^[[:space:]]*(src|src/gz|option[[:space:]]+check_signature)' "$private_conf"; then
-        return 1
-    fi
-    if [ -n "${ISOLATION_EVIDENCE:-}" ]; then
-        printf '%s %s %s %s\n' "$mode" "${offline_root:-none}" "$private_conf" "$archive_path" >> "$ISOLATION_EVIDENCE"
-    fi
-}
-if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
-    test "$1 $2 $3 $4" = "-o $KEENPROXY_PREFIX -f $KEENPROXY_PREFIX/etc/opkg.conf"
-fi
 offline_root=
-entware_isolated=0
-if [ "$KEENPROXY_PLATFORM" = entware ]; then
-    if [ "$1" = -o ]; then
-        test "$KEENPROXY_PREFIX" != /opt
-        test "$#" -ge 3
-        test "$2" = "$KEENPROXY_PREFIX"
-        offline_root=$2
-        shift 2
-    fi
-    case "$1" in
-        --noaction)
-            test "$#" = 5
-            test "$2" = -f
-            test "$4" = install
-            if [ "$KEENPROXY_PREFIX" != /opt ]; then
-                test -n "$offline_root"
-            fi
-            verify_entware_isolation preflight "$offline_root" "$3" "$5"
-            archive_path=$5
-            if [ "${FAIL_ISOLATED_PREFLIGHT:-}" = 1 ]; then exit 45; fi
-            set -- --noaction install "$archive_path"
-            entware_isolated=1
-            ;;
-        -f)
-            case "$2" in
-                */private-opkg.conf)
-                    test "$#" = 4
-                    test "$3" = install
-                    if [ "$KEENPROXY_PREFIX" != /opt ]; then
-                        test -n "$offline_root"
-                    fi
-                    verify_entware_isolation install "$offline_root" "$2" "$4"
-                    archive_path=$4
-                    if [ "${FAIL_ISOLATED_INSTALL_CHECK:-}" = 1 ]; then exit 46; fi
-                    set -- install "$archive_path"
-                    entware_isolated=1
-                    ;;
-            esac
-            ;;
-    esac
-    if [ "$entware_isolated" = 0 ]; then
-        for arg do
-            case "$arg" in
-                install|--noaction|*.ipk)
-                    # Local Entware operations must use the isolated form.
-                    exit 62 ;;
-            esac
-        done
-    fi
+if [ "$1" = -o ]; then
+    test "$#" -ge 5
+    test "$KEENPROXY_PREFIX" != /opt
+    test "$2" = "$KEENPROXY_PREFIX"
+    offline_root=$2
+    shift 2
+    test "$1" = -f
+    test "$2" = "$KEENPROXY_PREFIX/etc/opkg.conf"
+    shift 2
 fi
-if [ "$1" = -o ]; then shift 2; fi
-if [ "$1" = -f ]; then shift 2; fi
+if [ "$1" = -o ] || [ "$1" = -f ]; then exit 61; fi
+if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
+    test -n "$offline_root"
+elif [ "$KEENPROXY_PREFIX" != /opt ]; then
+    test -n "$offline_root"
+fi
 printf '%s\n' "$*" >> manager-actions
 subcommand=$1
 if [ -n "${OPKG_ROOT_EVIDENCE:-}" ]; then
@@ -232,9 +181,7 @@ install_package_payload() {
 }
 case "$1" in
     print-architecture)
-        if [ -n "${OPKG_ARCHITECTURES:-}" ]; then printf '%s\n' "$OPKG_ARCHITECTURES"
-        else printf 'arch all 100\narch %s 160\n' "$PACKAGE_ARCH"
-        fi ;;
+        registered_architectures ;;
     status)
         if [ "$#" = 1 ]; then
             while IFS= read -r provider; do
@@ -253,9 +200,16 @@ case "$1" in
         ;;
     info)
         if [ -f "$FIXTURES/opkg-info-$2" ]; then cat "$FIXTURES/opkg-info-$2"; fi ;;
-    update|list-installed)
-        if [ "$1" = list-installed ] || [ "$KEENPROXY_PLATFORM" != openwrt ] ||
-            [ ! -e etc/opkg/keenproxy.conf ]; then
+    list-installed)
+        if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
+            exec sh "$FIXTURES/prereqs.stub" opkg "$@"
+        fi
+        if [ -f "$DB_PATH" ]; then
+            read -r name version < "$DB_PATH"
+            [ "$name" != "${2:-}" ] || printf '%s - %s\n' "$name" "$version"
+        fi ;;
+    update)
+        if [ "$KEENPROXY_PLATFORM" = openwrt ] && [ ! -e etc/opkg/keenproxy.conf ]; then
             exec sh "$FIXTURES/prereqs.stub" opkg "$@"
         fi
         cache=$(opkg_lists_relative) || exit 87
@@ -279,87 +233,107 @@ case "$1" in
         fi
         if [ "${OPKG_UPDATE_NO_WRITE:-}" != 1 ]; then
             index_source=${OPKG_UPDATE_INDEX_SOURCE:-$FIXTURES/Packages.gz}
-            sig_source=${OPKG_UPDATE_SIG_SOURCE:-$FIXTURES/Packages.sig}
             if [ -e "$index_source" ]; then cp "$index_source" "$cache/keenproxy"; else rm -f "$cache/keenproxy"; fi
-            if [ -e "$sig_source" ]; then cp "$sig_source" "$cache/keenproxy.sig"; else rm -f "$cache/keenproxy.sig"; fi
+            if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
+                sig_source=${OPKG_UPDATE_SIG_SOURCE:-$FIXTURES/Packages.sig}
+                if [ -e "$sig_source" ]; then cp "$sig_source" "$cache/keenproxy.sig"; else rm -f "$cache/keenproxy.sig"; fi
+            else
+                rm -f "$cache/keenproxy.sig"
+            fi
         fi
         if [ "${OPKG_DUPLICATE_FEED:-0}" = 1 ]; then
-            [ ! -e "$cache/keenproxy" ] || cp "$cache/keenproxy" "$cache/dup"
-            [ ! -e "$cache/keenproxy.sig" ] || cp "$cache/keenproxy.sig" "$cache/dup.sig"
+            [ ! -e "$cache/keenproxy" ] || cp "$cache/keenproxy" "$cache/competitor"
+            [ ! -e "$cache/keenproxy.sig" ] || cp "$cache/keenproxy.sig" "$cache/competitor.sig"
         fi
         [ -z "${OPKG_UPDATE_DIAGNOSTIC:-}" ] || printf '%s\n' "$OPKG_UPDATE_DIAGNOSTIC" >&2
         exit 0 ;;
     list)
-        if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
-            [ "${OPKG_LIST_FAIL:-0}" != 1 ] || exit 87
-            if [ -n "${OPKG_LIST_OVERRIDE:-}" ]; then
-                printf '%s\n' "$OPKG_LIST_OVERRIDE"
-                exit 0
-            fi
-            if [ "${OPKG_LIST_EMPTY:-0}" = 1 ]; then
-                list_cached_packages >/dev/null || exit 1
-                exit 0
-            fi
-            list_cached_packages || exit 1
-            [ -z "${OPKG_LIST_EXTRA:-}" ] || printf '%s\n' "$OPKG_LIST_EXTRA"
+        [ "${OPKG_LIST_FAIL:-0}" != 1 ] || exit 87
+        if [ -n "${OPKG_LIST_OVERRIDE:-}" ]; then
+            printf '%s\n' "$OPKG_LIST_OVERRIDE"
             exit 0
         fi
-        exit 38 ;;
-    --noaction|--download-only)
-        test "$2" = install
-        case "$3" in
-            /*) test -f "$3"; exit $? ;;
-        esac
-        if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
-            case "$3" in keenproxy|keenproxy-lite) ;; *) exit 1 ;; esac
-            list_output=$(list_cached_packages) || exit 1
-            printf '%s\n' "$list_output" | grep -q "^$3 - " || exit 1
-            if [ -n "${OPKG_PREFLIGHT_SABOTAGE:-}" ]; then
-                cache=$(opkg_lists_relative) || exit 87
-                case "$OPKG_PREFLIGHT_SABOTAGE" in
-                    duplicate) cp "$cache/keenproxy" "$cache/dup" ;;
-                    stale) printf 'stale cached index\n' > "$cache/keenproxy" ;;
-                    missing-sig) rm -f "$cache/keenproxy.sig" ;;
-                    *) exit 87 ;;
-                esac
-            fi
-            [ "${FAIL_NATIVE_PREFLIGHT:-}" != 1 ] || exit 45
-            [ "${NATIVE_PREFLIGHT_CORRUPT:-}" != 1 ] || exit 255
+        if [ "${OPKG_LIST_EMPTY:-0}" = 1 ]; then
+            list_cached_packages >/dev/null || exit 1
             exit 0
         fi
-        exit 1 ;;
-    compare-versions) test "$3" = '>>' && test "$2" != "$4" ;;
-    install)
-        if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
-            case "$2" in
-                /*) ;;
-                keenproxy|keenproxy-lite)
-                    list_output=$(list_cached_packages) || exit 1
-                    fixture_version=$(cat "$FIXTURES/fixture-version")
-                    fixture_package=$(cat "$FIXTURES/fixture-package")
-                    test "$2" = "$fixture_package"
-                    version="${fixture_version}-1"
-                    printf '%s\n' "$list_output" | grep -q "^$2 - $version - " || exit 39
-                    if [ "${OPKG_INSTALL_WRONG_VERSION:-0}" = 1 ]; then
-                        version="${fixture_version}-2"
-                    fi
-                    install_package_payload "$2" "$version"
-                    exit 0 ;;
-                *) exec sh "$FIXTURES/prereqs.stub" opkg "$@" ;;
+        list_cached_packages || exit 1
+        [ -z "${OPKG_LIST_EXTRA:-}" ] || printf '%s\n' "$OPKG_LIST_EXTRA"
+        exit 0 ;;
+    --noaction|--force-overwrite)
+        preflight_noaction=0
+        preflight_install=0
+        while [ "$#" -gt 0 ]; do
+            case "$1" in
+                --noaction) preflight_noaction=1; shift ;;
+                --force-overwrite) shift ;;
+                install) preflight_install=1; shift; break ;;
+                *) exit 56 ;;
+            esac
+        done
+        test "$preflight_install" = 1
+        test "$preflight_noaction" = 1
+        test "$#" = 1
+        preflight_package=$1
+        case "$preflight_package" in keenproxy|keenproxy-lite) ;; *) exit 1 ;; esac
+        list_output=$(list_cached_packages) || exit 1
+        fixture_version=$(cat "$FIXTURES/fixture-version")
+        fixture_package=$(cat "$FIXTURES/fixture-package")
+        test "$preflight_package" = "$fixture_package"
+        version="${fixture_version}-1"
+        printf '%s\n' "$list_output" | grep -q "^$preflight_package - $version - " || exit 1
+        if [ -n "${OPKG_PREFLIGHT_SABOTAGE:-}" ]; then
+            cache=$(opkg_lists_relative) || exit 87
+            case "$OPKG_PREFLIGHT_SABOTAGE" in
+                duplicate) cp "$cache/keenproxy" "$cache/competitor" ;;
+                stale) printf 'stale cached index\n' | gzip > "$cache/keenproxy" ;;
+                missing-sig) rm -f "$cache/keenproxy.sig" ;;
+                missing) rm -f "$cache/keenproxy" ;;
+                *) exit 87 ;;
             esac
         fi
-        path=$2
-        case "$path" in
-            /*) ;;
-            *) exec sh "$FIXTURES/prereqs.stub" opkg "$@" ;;
-        esac
-        [ -f "$path" ]
-        name=${path##*/}
-        version=${name#*_}
-        version=${version%%_*}
-        name=${name%%_*}
-        install_package_payload "$name" "$version"
-        ;;
+        [ "${FAIL_NATIVE_PREFLIGHT:-}" != 1 ] || exit 45
+        [ "${NATIVE_PREFLIGHT_CORRUPT:-}" != 1 ] || exit 255
+        exit 0 ;;
+    compare-versions) test "$3" = '>>' && test "$2" != "$4" ;;
+    install)
+        case "$2" in
+            keenproxy|keenproxy-lite)
+                list_output=$(list_cached_packages) || exit 1
+                fixture_version=$(cat "$FIXTURES/fixture-version")
+                fixture_package=$(cat "$FIXTURES/fixture-package")
+                test "$2" = "$fixture_package"
+                version="${fixture_version}-1"
+                printf '%s\n' "$list_output" | grep -q "^$2 - $version - " || exit 39
+                if [ "${OPKG_INSTALL_WRONG_VERSION:-0}" = 1 ]; then
+                    version="${fixture_version}-2"
+                fi
+                if [ -n "${OPKG_INSTALL_VERSION:-}" ]; then
+                    version=$OPKG_INSTALL_VERSION
+                fi
+                if [ -n "${OPKG_NEWER_FIXTURES:-}" ]; then
+                    cp -R "$OPKG_NEWER_FIXTURES"/. "$FIXTURES"/
+                fi
+                if [ -n "${OPKG_NEWER_CACHE_MODE:-}" ]; then
+                    cache=$(opkg_lists_relative) || exit 87
+                    case "$OPKG_NEWER_CACHE_MODE" in
+                        newer)
+                            cp "$FIXTURES/Packages.gz" "$cache/keenproxy"
+                            if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
+                                cp "$FIXTURES/Packages.sig" "$cache/keenproxy.sig"
+                            fi ;;
+                        keep) ;;
+                        *) exit 87 ;;
+                    esac
+                fi
+                install_package_payload "$2" "$version"
+                exit 0 ;;
+            *)
+                if [ "$KEENPROXY_PLATFORM" = openwrt ]; then
+                    exec sh "$FIXTURES/prereqs.stub" opkg "$@"
+                fi
+                exit 56 ;;
+        esac ;;
     remove)
         verify_transaction
         test "$(cut -d' ' -f1 "$DB_PATH")" = "$2"

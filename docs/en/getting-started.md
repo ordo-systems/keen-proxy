@@ -180,7 +180,7 @@ Releases that include `keenproxy.spdx.json` also ship an SPDX software bill of m
 
 ## Installation and update ownership { #install-and-update-ownership }
 
-On the package path the bootstrap downloads the installer from `main` and checks its SHA-256 against the pin in the trusted bootstrap before executing it. The package target is independent of the installer's own version; [OpenWrt 24.10](#openwrt-2410-package-path) requires the requested tag to match signed Latest. The panel updater uses its embedded installer. Use `--raw` for a deliberate binary-and-service installation outside the package manager. In particular, `v1.1.1` does not include signed packages and is not a package install or migration target. Packaging support in source does not mean the signed feed is published.
+On the package path the bootstrap downloads the installer from `main` and checks its SHA-256 against the pin in the trusted bootstrap before executing it. The package target is independent of the installer's own version; [Entware](#entware) and [OpenWrt 24.10](#openwrt-2410-package-path) require the requested tag to match signed Latest at preflight. The panel updater uses its embedded installer. Use `--raw` for a deliberate binary-and-service installation outside the package manager. In particular, `v1.1.1` does not include signed packages and is not a package install or migration target. Packaging support in source does not mean the signed feed is published.
 
 In stage 1 (`package_default=0`), a fresh installation defaults to raw without saving an opt-out. In stage 2 (`package_default=1`), a fresh installation defaults to a signed package; maintainers switch to that stage only after verifying the first signed Latest release. Pass `--raw` explicitly if you want to stay raw after rollout.
 
@@ -196,9 +196,11 @@ IPv4 interception with `iptables` needs NAT with `REDIRECT`; UDP TPROXY also nee
 
 ### Entware
 
-Before installing or migrating, install `openssl-util` from a trusted Entware repository and make sure `curl`, CA certificates, and compatible `iptables` and `iptables-restore` are available. Use the trusted bootstrap for a command-line package install or update. Add `--version vX.Y.Z` to select a published release instead of the latest stable release, or `--lite` to select lite on a fresh installation. Package updates keep the installed variant and do not downgrade.
+Before installing or migrating, install `openssl-util` from a trusted Entware repository for `Packages.rsa` verification, and make sure `curl`, CA certificates, and compatible `iptables` and `iptables-restore` are available. Use the trusted bootstrap for a command-line package install or update. `--version vX.Y.Z` sets the expected tag at preflight; it does not select a different feed or pin the package. Use `--lite` to select lite on a fresh installation. Package updates keep the installed variant and leave newer installed versions in place.
 
-Bootstrap and panel updates, including scheduled updates, verify the pinned `keenproxy.pem`, the RSA signature of the uncompressed index, and the exact IPK's SHA-256 from the signed index before passing the local IPK to `opkg`. If verification fails, the update stops; it does not switch to the native feed path.
+For install, upgrade or migration, the bootstrap and panel (including scheduled updates) check `keenproxy.pem` against `SHA256SUMS`, the built-in pin and any existing trusted copy. They verify the expected tag's `Packages.gz` with `Packages.rsa`, publish the key to `/opt/share/keenproxy/keenproxy.pem` and register the canonical feed shown below. After a normal `opkg update`, they verify the RSA signature of the actual cached KeenProxy index after decompression and require it to match the expected index. There must be one unambiguous candidate with the expected name and version and a registered architecture shipped for Entware, with no competing cached feed candidate. During migration, these checks run before stopping the raw service and again after moving the raw files. If either check fails, package installation does not start. Other feeds' configuration is unchanged, though their caches may be refreshed.
+
+The installer then invokes stock `opkg` by package name with the normal global configuration. There is no local-IPK or raw fallback. No `opkg` lock spans both the final candidate check and installation. `opkg` resolves again under its own lock, so the candidate can change in that gap. A mismatch in installed version or activation can be detected after package hooks may already have run. On failed fresh install, the installer attempts package removal. If a managed upgrade changed the installation, it retains recovery evidence rather than overwriting package-owned files. Verify the installed and running versions and test interception from a client. See [updates and recovery](#updates-and-recovery) before retrying.
 
 #### Update directly with Entware `opkg` { #entware-native-updates }
 
@@ -206,9 +208,9 @@ Install `wget-ssl` and `ca-certificates` from a trusted Entware source (see [Ent
 
 Use this path only after the public Latest feed has been verified: the public indexes and all Entware IPKs for both variants must match the SHA-256 digests of the verified CI release payload, and the actual redirect chains must stay on HTTPS. Maintainers check the public URLs after publication; an HTTP hop, mismatch or incomplete check blocks the bootstrap-default switch, not publication itself. The check does not guarantee future responses. In lab tests, stock `opkg` with Entware `wget-ssl` followed a 302 from a controlled HTTPS server and downloaded the index over HTTP in all six supported Entware ABI userspaces. These tests did not use physical routers or observe a GitHub downgrade.
 
-Do not disable certificate checks in `opkg` or `wget` settings or fall back to HTTP. Bootstrap and panel package downloads, including scheduled updates, use the installer's `curl` with HTTPS required on every hop, in addition to the pinned RSA and IPK SHA-256 checks. A successful `curl` download does not verify the `opkg` path.
+Do not disable certificate checks in `opkg` or `wget` settings or fall back to HTTP. For bootstrap and panel operations, the installer's `curl` requires HTTPS on every redirect for the metadata and indexes it fetches. Stock `opkg` refreshes its own cache and downloads the package with its configured downloader. The same redirect caveat applies to that downloader in both update paths; a successful `curl` download does not verify the `opkg` path.
 
-The direct feed entry in `/opt/etc/opkg/keenproxy.conf` is:
+The canonical feed entry in `/opt/etc/opkg/keenproxy.conf` is:
 
 ```text
 src/gz keenproxy https://github.com/ordo-systems/keen-proxy/releases/latest/download
@@ -216,7 +218,7 @@ src/gz keenproxy https://github.com/ordo-systems/keen-proxy/releases/latest/down
 
 For an existing package installation with this feed registered, run `opkg update`. Check that the KeenProxy feed refreshed without download, certificate or verification errors; a zero exit status alone is not enough. Then run `opkg upgrade keenproxy` or `opkg upgrade keenproxy-lite`, matching the installed package. The panel or bootstrap is not needed to refresh this feed. Do not run a blanket `opkg upgrade`. Verify the installed and running versions and test interception from a client.
 
-The direct CLI path relies on HTTPS to authenticate the server and protect the transfer. The package checksum comes from the same feed; stock Entware `opkg` does not independently verify the RSA-signed index. Use the bootstrap or panel path if you require the pinned RSA check or if downloader/TLS support has not been verified.
+The direct CLI path relies on HTTPS to authenticate the server and protect the transfer. Stock Entware `opkg` checks the package against the checksum in the selected index but does not independently verify its RSA signature. Use the bootstrap or panel path for the additional pinned RSA cache check; it does not replace verifying downloader TLS.
 
 ### Native OpenWrt
 
@@ -250,15 +252,17 @@ After installing or upgrading, use `opkg status` or `apk list --installed` with 
 
 ### Migrate a raw installation { #migrate-to-packages }
 
+On Entware, migration uses the [stock by-name package path](#entware). If `opkg` selects a newer compatible candidate from the same KeenProxy feed after preflight, the installer accepts it only after checking the actual cache and candidate against the newer tag's signed index and verifying the installed version, variant, activation metadata and retained configuration. There is no comparison with a locally staged IPK. On failure, the installer attempts to restore the previous raw files, settings and service state. If migration activates the forwarding guard, it protects recovery as well.
+
 On OpenWrt 24.10, migration uses the [native by-name package path](#openwrt-2410-package-path) with the standard official OpenWrt feeds and the signed KeenProxy feed. Third-party feeds offering the same package name are unsupported. Shared `opkg` does not bind selection to the checked source before running package hooks; a conflict introduced after preflight may only be detected afterward. Migration may briefly stop the service. If the KeenProxy feed advances after preflight, migration can accept a newer release only after checking its signed index, installed version and variant, payload and compatibility with the retained configuration. If migration fails, the installer attempts to restore the previous raw files, settings and service state.
 
 **If automatic updates are already enabled, the next eligible update can migrate a raw installation without anyone opening the panel.** Migration is enabled by default in the updater that supports this policy; the policy does not enable automatic updates. The `v1.1.1` updater cannot save this preference. Its ordinary update to a supporting release stays raw; the new default applies to the *following* update. If you need to make the decision before any scheduled update, turn off automatic updates on the older panel first.
 
 Signed packages are not published for Entware on `386` or for native OpenWrt releases other than 24.10 and 25.12. On those installations, manual and scheduled updates stay on the standalone binary path, the reported migration choice remains standalone, and the updater does not write a `raw-only` marker. An explicit request to migrate is rejected.
 
-1. Keep SSH access from the LAN and [back up your settings](#updates-and-recovery). Leave space for the separately staged package payload as well as the existing installation. Install the required tools first, including trusted `openssl-util` on Entware.
+1. Keep SSH access from the LAN and [back up your settings](#updates-and-recovery). Leave room for raw backups and temporary package downloads, and on native OpenWrt for the separately staged payload. Install the required tools first, including trusted `openssl-util` on Entware.
 2. In **Settings → Updates**, clear the migration checkbox to keep the installation raw. You can do this before an update is offered. After an explicit `--raw` install it is already unchecked, and both manual and scheduled updates stay raw. The choice survives a restart and later updates; check it again to re-enable migration. The manual update confirmation shows the saved choice and lets you change it before installing. The command-line bootstrap also respects the saved opt-out.
-3. Migration retains the installed build variant, settings and token. It requires compatible signed assets and does not silently retry as raw if verification or installation fails. After the service reconnects, verify the running version and test interception from a client. See [package-feed trust](threat-model.md#package-feed-trust) before relying on a new signing key.
+3. Migration retains the installed build variant, settings and token. It requires compatible signed assets and does not silently retry as raw if verification or installation fails. After the service reconnects, verify the installed and running versions and test interception from a client. See [package-feed trust](threat-model.md#package-feed-trust) before relying on a new signing key.
 
 ## Update from the panel { #update-from-the-panel }
 

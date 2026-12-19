@@ -39,24 +39,37 @@ independent confirmation. See the [two-stage rollout](../RELEASING.md#signed-pac
 The CLI bootstrap pins the exact bytes of `main/tools/package-install.sh`
 with `package_installer_sha256`; update the pin when the installer changes.
 The target tag specifies the expected package release, not installer code.
-For OpenWrt 24.10 native opkg it must match the canonical signed Latest
-feed; it cannot select a different tag. Panel and scheduled updates run
-the embedded installer.
+For Entware and OpenWrt 24.10, it must match the canonical signed Latest
+feed at preflight; it does not pin `opkg` selection. Panel and scheduled
+updates run the embedded installer.
 
-For native OpenWrt opkg, diagnostics matter: `opkg update` can return
-success after rejecting a feed signature. Do not proceed with an install
-or upgrade from that feed until verification succeeds. Check the actual
+On both stock `opkg` paths, the installer rejects `option force_checksum`,
+`option no_check_certificate`, `option offline_root`, and a nonempty
+`OFFLINE_ROOT` environment variable before refreshing feeds or installing.
+The candidate's architecture must be registered with `opkg` and be one of
+the architectures shipped for the target platform. Migration runs
+`opkg --noaction --force-overwrite install` by package name for preflight:
+it tolerates clashes with existing raw files without configuring unrelated
+unpacked packages. The installer checks the cached index and candidate
+before stopping a running raw service, then rechecks them after moving
+the raw files, immediately before the real `opkg install`.
+
+For native OpenWrt opkg, keep the pinned usign key and native signature
+checking enabled. Diagnostics matter: `opkg update` can return success
+after rejecting a feed signature. Do not proceed with an install or
+upgrade from that feed until verification succeeds. Check the actual
 installed version and activation after the package operation.
 
 For a clean package install, managed upgrade or raw migration on OpenWrt 24.10, the
 native path refreshes the registered canonical HTTPS Latest feed and
 requires the expected fresh signed KeenProxy index plus one unambiguous
-candidate with the expected name, version and architecture. Native
-`opkg` preflight and installation run by package name. A changed Latest,
-unverified index, or ambiguous candidate detected before installation
-blocks package replacement and service changes. There is no raw or local
-IPK fallback. An ordinary refresh can update other feeds' caches but must
-not change their configuration.
+candidate with the expected name, version and a registered architecture
+shipped for OpenWrt. Native `opkg` preflight and installation run by package
+name. A changed Latest, unverified index, or ambiguous candidate detected
+in preflight blocks the migration before stopping the raw service; a
+failure at the final recheck blocks package installation. There is no
+raw or local IPK fallback. An ordinary refresh can update other feeds'
+caches but must not change their configuration.
 
 No native `opkg` lock spans both the final candidate check and the install.
 Selection is not atomic across that gap and cannot establish provenance
@@ -97,7 +110,7 @@ for a fixed release. Public keys are exported separately under `OUTPUT_DIR/keys/
 
 | Platform | Repository URL relative to the feed root | Package version for `vX.Y.Z` |
 | --- | --- | --- |
-| Entware | tagged feed root for verified local IPKs; moving feed root for direct `opkg` with verified HTTPS | `X.Y.Z-1` |
+| Entware | moving feed root (`src/gz`, stock `opkg` by name); tagged root for installer verification | `X.Y.Z-1` |
 | OpenWrt 24.10 | feed root (opkg `src/gz`) | `X.Y.Z-1` |
 | OpenWrt 25.12 | `/packages-ARCH.adb` (APK repository) | `X.Y.Z-r1` |
 
@@ -115,36 +128,65 @@ signature checking enabled, OpenWrt host helpers, and keys in the host's
 `/etc/opkg/keys`. `opkg update` could still exit with status 0 on verification
 failure. The flat feed additionally publishes `Packages.rsa`, a detached RSA/SHA-256 signature
 of the **uncompressed** index, signed with the same RSA key as APK.
-Verify it with the independently trusted public key before using the index.
-Verify the selected IPK against its record in the signed index, then pass the
-local IPK to opkg:
+Verify it with the independently trusted public key before using the index:
 
 ```sh
 gzip -dc Packages.gz > Packages
 openssl dgst -sha256 -verify keenproxy.pem -signature Packages.rsa Packages
 ```
 
-On Entware, `package-install.sh` uses an invocation-private opkg configuration
-with no feeds and an empty private `lists_dir`, while preserving every valid
-registered `opkg print-architecture` declaration and priority. This prevents
-cached remote candidates from replacing the verified local IPK and keeps
-unrelated installed packages of other registered ABIs in the package database
-during serialization. The install still updates the live package database;
-it does not rewrite the global opkg configuration.
+**Entware package selection.** The canonical feed is
+`src/gz keenproxy https://github.com/ordo-systems/keen-proxy/releases/latest/download`
+in `/opt/etc/opkg/keenproxy.conf`; the pinned RSA key is
+`/opt/share/keenproxy/keenproxy.pem`. For a signed install, managed upgrade
+or migration, the bootstrap and panel (including scheduled updates) check
+the downloaded key against `SHA256SUMS`, the built-in pin and any existing
+trusted copy. They fetch the expected tag's `Packages.gz` and `Packages.rsa`,
+verify the uncompressed index with `openssl`, publish the key and canonical
+feed, then run plain `opkg update`. The installer verifies that the actual
+KeenProxy cache decompresses to the expected index and verifies its
+RSA/SHA-256 signature with the pinned key. It requires one unambiguous
+candidate with the expected name, version and a registered architecture
+shipped for Entware, and rejects competing cached feed candidates. A
+failed preflight check blocks installation and, during migration, blocks
+stopping the raw service. The final recheck also blocks installation if
+the cache or candidate no longer passes verification.
 
-Bootstrap and panel updates (manual and scheduled) pin the RSA key and
-require both a valid signed index and the exact IPK SHA-256. A failure on
-this path does not fall back to direct `opkg` downloads.
+The installer invokes stock `opkg` by package name with the normal global
+configuration. It does not use a private `-f` configuration, an empty
+temporary `lists_dir`, or a local IPK as the install source. Migration
+uses the stock `opkg` dry run described above, not a download-only
+preflight. Other feeds' configuration stays unchanged, though
+`opkg update` may refresh their caches. There is no
+local-IPK or raw fallback. A newer installed package is kept without
+downgrading.
 
-The direct Entware feed is `src/gz keenproxy https://github.com/ordo-systems/keen-proxy/releases/latest/download`
-in `/opt/etc/opkg/keenproxy.conf`. Use it only with a published compatible
-feed and verified HTTPS certificate validation in the downloader used by
-`opkg`, including redirects for the index and payload. It uses no mirror,
-wrapper, sync process, proxy, global policy changes, or HTTP fallback.
-Use `opkg update` and then upgrade only `keenproxy` or `keenproxy-lite`,
-matching ownership. Bootstrap and panel refresh are not required. The
-stock CLI gets the package checksum from the same HTTPS feed; it does not
-give the independent pinned RSA guarantee of the installer path.
+No `opkg` lock spans both the final check and installation. `opkg` resolves
+again under its own lock, so the verified selection is not pinned atomically.
+The installed version and activation checks can detect a mismatch after
+package hooks may already have run. On failed fresh install, the installer
+attempts package removal. If a managed upgrade changed the installation,
+it retains recovery evidence rather than overwriting package-owned files.
+During migration, it can accept a newer compatible candidate from the same
+feed only after checking the newer tagged signed index against the actual
+cache and candidate, the installed version, variant and activation metadata,
+and the retained configuration. Unlike OpenWrt 24.10, Entware does not
+compare installed payload bytes with a staged IPK. On migration failure,
+guarded recovery attempts to restore the raw files, settings and service.
+Verify installed and running versions and test interception; see
+[updates and recovery](../docs/en/getting-started.md#updates-and-recovery).
+
+The installer requires HTTPS on every redirect for metadata and indexes it
+fetches with `curl`. Stock `opkg` and its configured downloader fetch the
+package; `opkg` checks the payload against the checksum in the selected
+index. Do not disable certificate checks or fall back to HTTP. The
+stock downloader is not guaranteed to reject HTTPS-to-HTTP redirects;
+see the [Entware TLS findings](../docs/en/getting-started.md#entware-native-updates).
+
+Manual refresh and upgrade use the same registered feed but do not run the
+installer's pinned RSA cache check. Use that path only with a published
+compatible feed and verified downloader TLS. Run `opkg update`, then
+upgrade only the installed `keenproxy` or `keenproxy-lite` package.
 
 For [router checks before release](../RELEASING.md#router-checks-before-starting-the-release-workflow),
 use a separately prepared Linux candidate and isolated test trust. The
@@ -179,15 +221,17 @@ compatible provider. OpenWrt 25.12 APKs declare the plain virtual
 dependencies `iptables` and `ip6tables`.
 
 On native OpenWrt, `package-install.sh` installs missing prerequisites
-before attempting local package installation. It selects nft tools when
+before attempting package installation. It selects nft tools when
 needed and rejects an incomplete legacy or mixed backend rather than
 switching it. The dependencies support ownership and mode checks, IPv4
 NAT with `REDIRECT`, and the IPv4 and conditional IPv6 forwarding guards.
 TPROXY support is separate; these dependencies do not make an
 incompatible kernel usable.
 Keep the firmware's standard feeds available and matched to its kernel.
-Entware IPK metadata does not declare these dependencies; provide
-compatible firewall tools and kernel support separately on Entware.
+Entware IPK metadata does not declare these dependencies. Before signed
+installation or migration, provide `curl`, CA certificates, `openssl-util`
+for `Packages.rsa` verification, compatible `iptables` and `iptables-restore`,
+and kernel support separately on Entware.
 
 ## Installed files and lifecycle
 

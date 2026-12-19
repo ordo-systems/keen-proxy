@@ -46,7 +46,7 @@ verify_entware_isolation() {
     [ -d "$lists" ] && [ ! -L "$lists" ]
     [ "$(ls -ld "$lists" | cut -c1-10)" = "drwx------" ]
     [ -z "$(ls -A "$lists")" ]
-    [ "$(wc -l < "$private_conf" | tr -d '[:space:]')" = 6 ]
+    [ "$(wc -l < "$private_conf" | tr -d '[:space:]')" -ge 6 ]
     [ "$(sed -n '1p' "$private_conf")" = 'dest root /' ]
     [ "$(sed -n '2p' "$private_conf")" = 'dest ram /opt/tmp' ]
     if [ "$KEENPROXY_PREFIX" = /opt ]; then
@@ -58,13 +58,23 @@ verify_entware_isolation() {
     fi
     [ "$(sed -n '4p' "$private_conf")" = 'option tmp_dir /opt/tmp' ]
     printf '%s\n' "$(sed -n '5p' "$private_conf")" | grep -Eq '^arch all [0-9]+$'
-    printf '%s\n' "$(sed -n '6p' "$private_conf")" | grep -Eq '^arch [a-zA-Z0-9_.-]+ [0-9]+$'
-    selected=$(sed -n '6p' "$private_conf" | awk '{print $2}')
+    case "$archive_path" in "$work"/*) ;; *) return 1 ;; esac
+    archive_arch=${archive_path##*/}
+    archive_arch=${archive_arch%.ipk}
+    archive_arch=${archive_arch##*_}
+    printf '%s\n' "$(sed -n '6,$p' "$private_conf")" | awk -v selected="$archive_arch" '
+        BEGIN { count = 0; bad = 0 }
+        {
+            if ($0 !~ /^arch [A-Za-z0-9_.-]+ [0-9]+$/) { bad = 1; exit }
+            if ($2 == "all" || ($2 in seen)) { bad = 1; exit }
+            seen[$2] = 1
+            if ($2 == selected) count++
+        }
+        END { if (bad || selected == "" || count != 1) exit 1 }'
     case " x64-3.2 armv5-3.2 armv7-3.2 aarch64-3.10 mipsel-3.4 mips-3.4 " in
-        *" $selected "*) ;;
+        *" $archive_arch "*) ;;
         *) return 1 ;;
     esac
-    case "$archive_path" in "$work"/*) ;; *) return 1 ;; esac
     [ -f "$archive_path" ] && [ ! -L "$archive_path" ]
     if grep -Eq '^[[:space:]]*(src|src/gz|option[[:space:]]+check_signature)' "$private_conf"; then
         return 1

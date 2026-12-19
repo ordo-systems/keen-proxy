@@ -2992,6 +2992,7 @@ exec /bin/rm "$@"
             '  arch all 115   \n'
             '\tarch aarch64-3.10\t175 \n'
             'arch x64-3.2 160\n'
+            'arch aarch64-3.10_kn 200\n'
             'src/gz evil https://example.invalid/feed\n'
             'option check_signature\n')
         barrier = self.prefix / self.fresh_barrier
@@ -3013,7 +3014,9 @@ exec /bin/rm "$@"
             f'lists_dir ext /{lists.relative_to(self.prefix)}\n'
             'option tmp_dir /opt/tmp\n'
             'arch all 115\n'
-            'arch aarch64-3.10 175\n'))
+            'arch aarch64-3.10 175\n'
+            'arch x64-3.2 160\n'
+            'arch aarch64-3.10_kn 200\n'))
         self.assertNotIn('src/gz', conf.read_text())
         self.assertNotIn('check_signature', conf.read_text())
         evidence = self.assert_isolation_evidence('keenproxy_1.2.4-1_aarch64-3.10.ipk')
@@ -3156,7 +3159,11 @@ exec /bin/rm "$@"
                  'invalid opkg architecture declaration'),
                 ('selected priority injection',
                  'arch all 100\narch aarch64-3.10 160;touch',
-                 'not unique in the signed index')):
+                 'not unique in the signed index'),
+                ('conflicting unrelated priorities',
+                 'arch all 100\narch aarch64-3.10 160\n'
+                 'arch aarch64-3.10_kn 200\narch aarch64-3.10_kn 201',
+                 'invalid opkg architecture declaration')):
             with self.subTest(case=label):
                 self.setUp()
                 self.publish()

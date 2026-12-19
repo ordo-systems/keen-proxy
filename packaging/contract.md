@@ -124,6 +124,14 @@ gzip -dc Packages.gz > Packages
 openssl dgst -sha256 -verify keenproxy.pem -signature Packages.rsa Packages
 ```
 
+On Entware, `package-install.sh` uses an invocation-private opkg configuration
+with no feeds and an empty private `lists_dir`, while preserving every valid
+registered `opkg print-architecture` declaration and priority. This prevents
+cached remote candidates from replacing the verified local IPK and keeps
+unrelated installed packages of other registered ABIs in the package database
+during serialization. The install still updates the live package database;
+it does not rewrite the global opkg configuration.
+
 Bootstrap and panel updates (manual and scheduled) pin the RSA key and
 require both a valid signed index and the exact IPK SHA-256. A failure on
 this path does not fall back to direct `opkg` downloads.

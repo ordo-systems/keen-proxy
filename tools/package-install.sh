@@ -483,6 +483,8 @@ verify_key_continuity() {
 # Build an isolated opkg config for the verified local IPK. It lists no feeds,
 # keeps the live database at dest root /, and gives Entware an empty private
 # lists directory so cached remote candidates cannot replace the local archive.
+# Preserve every registered ABI declaration so status serialization keeps
+# unrelated installed packages whose architecture is not the selected IPK ABI.
 prepare_entware_opkg() {
     private_conf="$work/private-opkg.conf"
     private_lists="$work/opkg-lists"
@@ -499,23 +501,39 @@ prepare_entware_opkg() {
     case "$arch_priority" in
         ''|*[!0-9]*) fail 'dependency error: invalid opkg architecture priority' ;;
     esac
-    all_priority=$(printf '%s\n' "$arch_list" | awk '
-        BEGIN { found = 0; value = ""; bad = 0 }
+    arch_declarations=$(printf '%s\n' "$arch_list" | awk -v selected="$arch" -v selected_priority="$arch_priority" '
+        BEGIN { count = 0; bad = 0 }
         {
             line = $0
             sub(/^[[:space:]]+/, "", line)
             sub(/[[:space:]]+$/, "", line)
-            if (line !~ /^arch[[:space:]]+all([[:space:]]|$)/) next
+            if (line == "" || line ~ /^#/) next
             n = split(line, fields, /[[:space:]]+/)
-            if (n != 3 || fields[1] != "arch" || fields[2] != "all" ||
-                fields[3] !~ /^[0-9]+$/) { bad = 1; exit }
-            if (found && value != fields[3]) { bad = 1; exit }
-            value = fields[3]; found = 1
+            if (fields[1] != "arch") next
+            if (n != 3 || fields[2] !~ /^[A-Za-z0-9_.-]+$/ ||
+                fields[3] !~ /^[0-9]+$/) {
+                if (fields[2] == "all") { bad = 1; exit }
+                next
+            }
+            name = fields[2]
+            if (name in priority) {
+                if (priority[name] != fields[3]) { bad = 1; exit }
+                next
+            }
+            count++
+            order[count] = name
+            priority[name] = fields[3]
         }
         END {
             if (bad) exit 1
-            if (!found) value = "100"
-            print value
+            if (!(selected in priority) ||
+                priority[selected]+0 != selected_priority+0) exit 1
+            if ("all" in priority) print "arch all " priority["all"]
+            else print "arch all 100"
+            for (i = 1; i <= count; i++) {
+                name = order[i]
+                if (name != "all") print "arch " name " " priority[name]
+            }
         }') || fail 'dependency error: invalid opkg architecture declaration'
     mkdir "$private_lists" || fail 'dependency error: cannot create isolated opkg lists directory'
     chmod 700 "$private_lists" || fail 'dependency error: cannot protect isolated opkg lists directory'
@@ -541,8 +559,7 @@ prepare_entware_opkg() {
             printf 'dest ram /opt/tmp\n'
             printf 'lists_dir ext %s\n' "$lists_value"
             printf 'option tmp_dir /opt/tmp\n'
-            printf 'arch all %s\n' "$all_priority"
-            printf 'arch %s %s\n' "$arch" "$arch_priority"
+            printf '%s\n' "$arch_declarations"
         } > "$private_conf"
     ) || fail 'dependency error: cannot write isolated opkg configuration'
     chmod 600 "$private_conf" || fail 'dependency error: cannot protect isolated opkg configuration'

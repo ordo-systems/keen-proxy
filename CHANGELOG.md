@@ -22,7 +22,7 @@
 
 ### Features
 
-* add Entware package prerequisites check and install action in Diagnostics ([#287](https://github.com/ordo-systems/keen-proxy/issues/287)) ([1488283](https://github.com/ordo-systems/keen-proxy/commit/91ed795d30bb32f01a8010e0d4e44ff1612fcb49))
+* add Entware package prerequisites check and install action in Diagnostics ([#287](https://github.com/ordo-systems/keen-proxy/issues/287)) ([1488283](https://github.com/ordo-systems/keen-proxy/commit/1488283deda5eda207142be28fb319ff94bfb59e))
 * add opt-in native nftables interception for OpenWrt firewall4 ([#250](https://github.com/ordo-systems/keen-proxy/issues/250)) ([506608d](https://github.com/ordo-systems/keen-proxy/commit/506608d4912deda11a799cf26fe0f37cf327dc06)), closes [#229](https://github.com/ordo-systems/keen-proxy/issues/229)
 * add signed package installation, updates, and guarded migration ([#286](https://github.com/ordo-systems/keen-proxy/issues/286)) ([1a196d5](https://github.com/ordo-systems/keen-proxy/commit/1a196d5bdafa7c9e8efd4131196ca41a66637387))
 * allow a custom User-Agent per subscription ([#284](https://github.com/ordo-systems/keen-proxy/issues/284)) ([f7b78b9](https://github.com/ordo-systems/keen-proxy/commit/f7b78b95f685762e68a5ce27399efbd7430cfe79))

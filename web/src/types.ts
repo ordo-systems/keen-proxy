@@ -624,6 +624,21 @@ export interface KernelModuleDiagnostics {
   token_required: boolean
 }
 
+export interface EntwarePackageStatus {
+  name: string
+  installed: boolean
+}
+export interface EntwarePackageDiagnostics {
+  applicable: boolean
+  ready: boolean
+  can_install: boolean
+  opkg_available: boolean
+  config_unreadable?: boolean
+  packages: EntwarePackageStatus[]
+  config_issues: string[]
+  token_required: boolean
+}
+
 // Country database entry: a built-in referenced by ID, or a custom HTTPS URL or local MMDB.
 // List order is lookup priority; the first enabled database that knows an address wins.
 // kind 'category' marks a custom database of labels used by group categories.

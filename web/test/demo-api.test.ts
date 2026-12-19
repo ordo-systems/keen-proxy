@@ -188,6 +188,12 @@ test('demo keeps a User-Agent per subscription, omits reset values, and hides ov
   draft.subscriptions[0]!.user_agent = 'App\r\nInjected'
   await assert.rejects(api.saveConfig(draft), /user_agent.*control characters/)
   assert.deepEqual((await api.config()).subscriptions, saved.subscriptions)
+  const maxBytes = '\u00e9'.repeat(256)
+  draft.subscriptions[0]!.user_agent = ` ${maxBytes} `
+  assert.equal((await api.saveConfig(draft)).subscriptions![0]!.user_agent, maxBytes)
+  draft.subscriptions[0]!.user_agent = `${maxBytes}a`
+  await assert.rejects(api.saveConfig(draft), /user_agent.*512 bytes/)
+  assert.equal((await api.config()).subscriptions![0]!.user_agent, maxBytes)
   delete draft.subscriptions[0]!.user_agent
   assert.equal(Object.hasOwn((await api.saveConfig(draft)).subscriptions![0]!, 'user_agent'), false)
 })

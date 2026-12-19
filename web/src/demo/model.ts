@@ -11,7 +11,7 @@ import { inNet, isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
 import { validInterfaceName, validWANName } from '../interfaceRoles.ts'
 import { directSourceIP, directSourceKeys } from '../directSources.ts'
 import { validGeoSiteCatalogURL } from '../nativeRuleSets.ts'
-import { normalizeSubscriptionUserAgent } from '../subscriptionUserAgent.ts'
+import { normalizeSubscriptionUserAgent, parseSubscriptionUserAgent, subscriptionUserAgentMaxBytes } from '../subscriptionUserAgent.ts'
 import { logLevels, maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DirectSourceAddress, type DirectSourceSettings, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
 export const demoDirectSources: readonly DirectSourceAddress[] = [
@@ -283,8 +283,10 @@ function validate(config: Config) {
   const subIds = (config.subscriptions ?? []).map(s => s.id)
   if (new Set(subIds).size !== subIds.length || subIds.some(id => !id || ids.includes(id))) throw new Error('Subscription IDs must be unique and distinct from connections')
   for (const [index, sub] of config.subscriptions?.entries() ?? []) {
-    if (normalizeSubscriptionUserAgent(sub.user_agent ?? '') === null) {
-      throw new Error(`subscriptions[${index}].user_agent: User-Agent cannot contain control characters`)
+    const { error } = parseSubscriptionUserAgent(sub.user_agent ?? '')
+    if (error) {
+      const reason = error === 'length' ? `User-Agent cannot exceed ${subscriptionUserAgentMaxBytes} bytes` : 'User-Agent cannot contain control characters'
+      throw new Error(`subscriptions[${index}].user_agent: ${reason}`)
     }
   }
   const targets = new Set([...ids, ...subIds, 'direct', 'block'])

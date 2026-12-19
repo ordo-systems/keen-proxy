@@ -13,7 +13,7 @@ import { bytes, ago } from '../format'
 import { routerTimestamp } from '../routerTimestamp'
 import { healthState } from '../health'
 import { addBackup, moveBackup, removeBackup, selectMember, setMode as updateMode } from '../subscriptionOrder'
-import { normalizeSubscriptionUserAgent } from '../subscriptionUserAgent'
+import { parseSubscriptionUserAgent, subscriptionUserAgentMaxBytes, subscriptionUserAgentPasteText } from '../subscriptionUserAgent'
 import type { Connection, Subscription, SubscriptionMode, SubscriptionPreview } from '../types'
 
 const { t } = useI18n()
@@ -28,7 +28,14 @@ const showForm = ref(false)
 const isNew = ref(false)
 let editRevision: string | undefined
 const form = ref({ id: '', name: '', url: '', user_agent: '', send_hwid: false, mode: 'auto' as SubscriptionMode, selected: undefined as string | undefined, manual_backups: undefined as string[] | undefined, auto_update: true, minutes: 10 })
-const userAgent = computed(() => normalizeSubscriptionUserAgent(form.value.user_agent))
+const userAgent = computed(() => parseSubscriptionUserAgent(form.value.user_agent))
+const userAgentPasteRejected = ref(false)
+const userAgentError = computed(() => {
+  if (userAgentPasteRejected.value) return t('subs.userAgentPasteRejected')
+  if (userAgent.value.error === 'length') return t('subs.userAgentTooLong', { max: subscriptionUserAgentMaxBytes })
+  if (userAgent.value.error === 'controls') return t('subs.userAgentInvalid')
+  return ''
+})
 const preview = ref<SubscriptionPreview | null>(null)
 const previewBusy = ref(false)
 const previewError = ref('')
@@ -55,14 +62,34 @@ function validURL(raw: string): boolean {
 }
 function openAdd() {
   isNew.value = true
+  userAgentPasteRejected.value = false
   form.value = { id: newId(), name: '', url: '', user_agent: '', send_hwid: false, mode: 'auto', selected: undefined, manual_backups: undefined, auto_update: true, minutes: 10 }
   showForm.value = true
 }
 function openEdit(s: Subscription) {
   isNew.value = false
+  userAgentPasteRejected.value = false
   editRevision = cfg.value.revision
   form.value = { id: s.id, name: s.name, url: s.url, user_agent: s.user_agent ?? '', send_hwid: s.send_hwid ?? false, mode: s.mode, selected: s.selected, manual_backups: s.manual_backups, auto_update: s.auto_update, minutes: Math.max(1, Math.round((s.refresh_interval || 600) / 60)) }
   showForm.value = true
+}
+function setUserAgent(value: string) {
+  userAgentPasteRejected.value = false
+  form.value.user_agent = value
+}
+// Only override the default paste when the single-line input would remove or accept forbidden characters.
+function pasteUserAgent(event: ClipboardEvent) {
+  const input = event.target
+  if (!(input instanceof HTMLInputElement) || !event.clipboardData) return
+  const text = event.clipboardData.getData('text/plain')
+  const line = subscriptionUserAgentPasteText(text)
+  userAgentPasteRejected.value = line === null
+  if (line === text) return
+  event.preventDefault()
+  if (!line) return
+  const start = input.selectionStart ?? input.value.length
+  input.setRangeText(line, start, input.selectionEnd ?? start, 'end')
+  setUserAgent(input.value)
 }
 // The dialog reuses the card's mode transition: switching to manual picks an
 // enabled server, switching to auto clears the selection, so Apply is never
@@ -72,7 +99,7 @@ function setFormMode(mode: SubscriptionMode) {
   updateMode(form.value, mode, s ? members(s) : [])
 }
 async function runPreview() {
-  const override = userAgent.value
+  const override = userAgent.value.value
   if (previewBusy.value || override === null) return
   if (!validURL(form.value.url)) {
     previewError.value = t('subs.urlInvalid')
@@ -92,7 +119,7 @@ async function runPreview() {
   }
 }
 function saveForm() {
-  const override = userAgent.value
+  const override = userAgent.value.value
   if (override === null) return
   const f = form.value
   if (!isNew.value && (editRevision !== cfg.value.revision || !subs.value.some(s => s.id === f.id))) {
@@ -386,19 +413,19 @@ function userinfoText(s: Subscription): string {
         <NInput v-model:value="form.url" :input-props="{ id: 'subscription-url' }" placeholder="https://provider.example/sub/…" />
       </NFormItem>
       <NFormItem :label="t('subs.userAgent')" :label-props="{ for: 'subscription-user-agent' }"
-        :validation-status="userAgent === null ? 'error' : undefined">
-        <div class="user-agent">
-          <NInput v-model:value="form.user_agent" type="textarea" placeholder="" :autosize="{ minRows: 1, maxRows: 3 }" clearable
+        :validation-status="userAgent.error ? 'error' : undefined">
+        <div class="user-agent" @paste="pasteUserAgent">
+          <NInput :value="form.user_agent" @update:value="setUserAgent" placeholder="" clearable
             :input-props="{ id: 'subscription-user-agent', spellcheck: false, autocomplete: 'off',
-              'aria-invalid': userAgent === null, 'aria-describedby': userAgent === null ? 'subscription-user-agent-error' : 'subscription-user-agent-hint' }" />
-          <p v-if="userAgent === null" id="subscription-user-agent-error" class="hint bad" role="alert">{{ t('subs.userAgentInvalid') }}</p>
+              'aria-invalid': !!userAgent.error, 'aria-describedby': userAgentError ? 'subscription-user-agent-error' : 'subscription-user-agent-hint' }" />
+          <p v-if="userAgentError" id="subscription-user-agent-error" class="hint bad" role="alert">{{ userAgentError }}</p>
           <p v-else id="subscription-user-agent-hint" class="muted hint">{{ t('subs.userAgentHint') }}</p>
         </div>
       </NFormItem>
       <NFormItem>
         <div class="row download-options">
           <NCheckbox v-model:checked="form.send_hwid">{{ t('subs.sendHWID') }}</NCheckbox>
-          <NButton :loading="previewBusy" :disabled="userAgent === null" @click="runPreview">{{ t('subs.preview') }}</NButton>
+          <NButton :loading="previewBusy" :disabled="!!userAgent.error" @click="runPreview">{{ t('subs.preview') }}</NButton>
         </div>
       </NFormItem>
       <NAlert v-if="previewError" type="error" style="margin-bottom: 12px">{{ previewError }}</NAlert>
@@ -430,7 +457,7 @@ function userinfoText(s: Subscription): string {
     <template #footer>
       <div class="row end">
         <NButton @click="showForm = false">{{ t('common.cancel') }}</NButton>
-        <NButton type="primary" :disabled="userAgent === null" @click="saveForm">{{ t('common.save') }}</NButton>
+        <NButton type="primary" :disabled="!!userAgent.error" @click="saveForm">{{ t('common.save') }}</NButton>
       </div>
     </template>
   </NModal>

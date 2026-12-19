@@ -40,6 +40,42 @@ func TestNormalizeSubscriptionUserAgent(t *testing.T) {
 	}
 }
 
+func TestNormalizeSubscriptionUserAgentLengthLimit(t *testing.T) {
+	const limit = 512
+	ascii := strings.Repeat("a", limit)
+	multibyte := strings.Repeat("\u0416", limit/2) // Cyrillic Zhe, 2 UTF-8 bytes each.
+	for _, tc := range []struct{ name, raw, want string }{
+		{"ascii at limit", ascii, ascii},
+		{"trimmed at limit", "  " + ascii + "  ", ascii},
+		{"multibyte at limit", multibyte, multibyte},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeSubscriptionUserAgent(tc.raw)
+			if err != nil || got != tc.want {
+				t.Fatalf("NormalizeSubscriptionUserAgent(%s) = %q, %v; want %q, nil", tc.name, got, err, tc.want)
+			}
+		})
+	}
+	for _, tc := range []struct{ name, raw, wantErr string }{
+		{"ascii over limit", strings.Repeat("Z", limit+1), "512 bytes"},
+		{"trimmed over limit", "  " + strings.Repeat("Y", limit+1) + "  ", "512 bytes"},
+		{"multibyte over limit", strings.Repeat("\u4e2d", 171), "512 bytes"}, // 171 runes, 513 bytes.
+		{"control before length", strings.Repeat("Z", limit+1) + "\n", "control characters"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := NormalizeSubscriptionUserAgent(tc.raw)
+			if err == nil || got != "" || !strings.Contains(err.Error(), "user_agent") ||
+				!strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("NormalizeSubscriptionUserAgent(%s) = %d bytes, %v; want user_agent %q error", tc.name, len(got), err, tc.wantErr)
+			}
+			if strings.Contains(err.Error(), "ZZZZ") || strings.Contains(err.Error(), "YYYY") ||
+				strings.Contains(err.Error(), "\u4e2d") {
+				t.Fatalf("validation error echoed the submitted value: %v", err)
+			}
+		})
+	}
+}
+
 func TestSubscriptionUserAgentDefaultsValidationAndRoundTrip(t *testing.T) {
 	legacy, err := Parse([]byte("subscriptions:\n  - id: feed\n    url: \"https://feed.example/sub\"\n    mode: auto\n"))
 	if err != nil {
@@ -101,5 +137,12 @@ func TestSubscriptionUserAgentDefaultsValidationAndRoundTrip(t *testing.T) {
 		if err := invalid.Validate(); err == nil || !strings.Contains(err.Error(), "user_agent") {
 			t.Errorf("Validate accepted control User-Agent %q: %v", bad, err)
 		}
+	}
+	overlong := "  " + strings.Repeat("P", 513) + "  "
+	invalid := subscriptionConfig()
+	invalid.Subscriptions[0].UserAgent = overlong
+	if err := invalid.Validate(); err == nil || !strings.Contains(err.Error(), "user_agent") ||
+		!strings.Contains(err.Error(), "512 bytes") || strings.Contains(err.Error(), "PPPP") {
+		t.Errorf("Validate overlong User-Agent: %v", err)
 	}
 }

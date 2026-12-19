@@ -629,6 +629,8 @@ const en: Messages = {
     userAgent: 'User-Agent (optional)',
     userAgentHint: 'Sent only when downloading this subscription. Leave blank to use KeenProxy.',
     userAgentInvalid: 'Use one line without tabs or other control characters.',
+    userAgentPasteRejected: 'Nothing was pasted. Copy one line without tabs or other control characters.',
+    userAgentTooLong: 'Shorten the User-Agent to {max} bytes or fewer. Some characters use more than one byte.',
     mode: 'Server selection',
     auto: 'Automatic · best ping',
     manual: 'Manual',

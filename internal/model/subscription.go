@@ -102,17 +102,26 @@ func (c *Config) ActiveSubscriptionMembers(id string) []string {
 	return out
 }
 
+// maxSubscriptionUserAgentBytes caps the saved User-Agent so an oversized
+// header cannot fail every refresh with a generic fetch error.
+const maxSubscriptionUserAgentBytes = 512
+
 // NormalizeSubscriptionUserAgent validates a configured HTTP User-Agent value
 // and trims surrounding ASCII spaces. Empty means the client default. ASCII
 // controls, including tabs and DEL, are rejected before trimming so header
-// injection or line breaks cannot hide at the ends of the value.
+// injection or line breaks cannot hide at the ends of the value. After
+// trimming, values longer than 512 UTF-8 bytes are rejected.
 func NormalizeSubscriptionUserAgent(raw string) (string, error) {
 	for i := 0; i < len(raw); i++ {
 		if raw[i] < 0x20 || raw[i] == 0x7f {
 			return "", errors.New("user_agent cannot contain ASCII control characters")
 		}
 	}
-	return strings.Trim(raw, " "), nil
+	ua := strings.Trim(raw, " ")
+	if len(ua) > maxSubscriptionUserAgentBytes {
+		return "", fmt.Errorf("user_agent cannot exceed %d bytes", maxSubscriptionUserAgentBytes)
+	}
+	return ua, nil
 }
 
 func (c *Config) defaultsSubscriptions() {

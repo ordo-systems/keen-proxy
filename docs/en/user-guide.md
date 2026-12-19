@@ -190,7 +190,7 @@ Open **Connections → Subscriptions → Add subscription** to add a provider fe
 
 If your provider specifies a User-Agent, enter it in the optional **User-Agent** field before choosing **Preview**. After **Save** and **Apply**, KeenProxy uses it for this feed's first download and for manual and scheduled refreshes. To restore the default `KeenProxy` value, clear the field, then choose **Save** and **Apply**. Do not enter tokens or passwords here: the value is sent as an HTTP header.
 
-In JSON or YAML configuration, use the optional `user_agent` string. Leading and trailing ASCII spaces are trimmed. ASCII control characters, including tabs and line breaks, are rejected.
+In JSON or YAML configuration, use the optional `user_agent` string. Leading and trailing ASCII spaces are trimmed. The resulting value must be at most 512 bytes, not 512 characters. ASCII control characters, including tabs and line breaks, are rejected.
 
 Supported feeds include plain or base64-encoded link lists, sing-box JSON outbounds, and plain or base64-encoded Clash/Mihomo YAML. YAML imports supported standalone servers from the root `proxies:` list only, not rules, groups or proxy providers. Profiles that require another proxy, local settings or unsupported options are skipped. A Clash/Mihomo YAML document may be up to 1 MiB after decoding; very dense documents can hit the complexity limit earlier. Profiles cannot use YAML aliases or merge keys.
 

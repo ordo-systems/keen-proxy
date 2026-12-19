@@ -240,6 +240,26 @@ func TestSubscriptionPreviewUserAgent(t *testing.T) {
 	expectHeader(t, preview(t, "secret", `{"url":"`+feed.URL+`","user_agent":"  ProviderClient/1.2  "}`), "ProviderClient/1.2")
 	expectHeader(t, preview(t, "secret", `{"url":"`+feed.URL+`","user_agent":""}`), "KeenProxy")
 	expectHeader(t, preview(t, "secret", `{"url":"`+feed.URL+`","user_agent":"   "}`), "KeenProxy")
+	limitUserAgent := strings.Repeat("A", 512)
+	expectHeader(t, preview(t, "secret", `{"url":"`+feed.URL+`","user_agent":"  `+limitUserAgent+`  "}`), limitUserAgent)
+
+	t.Run("over limit", func(t *testing.T) {
+		overlong := "  " + strings.Repeat("B", 513) + "  "
+		body, err := json.Marshal(map[string]any{"url": feed.URL, "user_agent": overlong})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := preview(t, "secret", string(body))
+		if w.Code != http.StatusUnprocessableEntity || !strings.Contains(w.Body.String(), "user_agent") ||
+			!strings.Contains(w.Body.String(), "512") || strings.Contains(w.Body.String(), "BBBBBB") {
+			t.Fatalf("overlong User-Agent preview = %d %s", w.Code, w.Body)
+		}
+		select {
+		case got := <-requests:
+			t.Fatalf("overlong User-Agent contacted the feed: %+v", got)
+		default:
+		}
+	})
 
 	for i, userAgent := range []string{
 		"Provider\tClient", "Provider\r\nX-Injected: yes", "Provider\nClient", "Provider\rClient",
@@ -361,6 +381,46 @@ func TestSubscriptionUserAgentConfigContract(t *testing.T) {
 	badYAML := importYAML(t, "schema_version: 1\nsubscriptions:\n  - id: feed\n    name: Feed\n    url: 'https://provider.example/sub'\n    mode: auto\n    user_agent: \"ProviderClient\tX\"\n")
 	if badYAML.Code != http.StatusBadRequest || !strings.Contains(badYAML.Body.String(), "user_agent") {
 		t.Fatalf("invalid YAML user_agent import: %d %s", badYAML.Code, badYAML.Body)
+	}
+
+	limitUserAgent := strings.Repeat("A", 512)
+	limitYAML := "schema_version: 1\nsubscriptions:\n  - id: feed\n    name: Feed\n    url: 'https://provider.example/sub'\n    mode: auto\n    user_agent: '  " + limitUserAgent + "  '\n"
+	limitPreview := importYAML(t, limitYAML)
+	var limitDraft model.Config
+	if limitPreview.Code != http.StatusOK || json.Unmarshal(limitPreview.Body.Bytes(), &limitDraft) != nil ||
+		len(limitDraft.Subscriptions) != 1 || limitDraft.Subscriptions[0].UserAgent != limitUserAgent {
+		t.Fatalf("512-byte YAML user_agent preview: %d %s", limitPreview.Code, limitPreview.Body)
+	}
+	overlongYAML := "schema_version: 1\nsubscriptions:\n  - id: feed\n    name: Feed\n    url: 'https://provider.example/sub'\n    mode: auto\n    user_agent: '  " + strings.Repeat("B", 513) + "  '\n"
+	rejectedYAML := importYAML(t, overlongYAML)
+	if rejectedYAML.Code != http.StatusBadRequest || !strings.Contains(rejectedYAML.Body.String(), "user_agent") ||
+		!strings.Contains(rejectedYAML.Body.String(), "512") || strings.Contains(rejectedYAML.Body.String(), "BBBBBB") {
+		t.Fatalf("overlong YAML user_agent import: %d %s", rejectedYAML.Code, rejectedYAML.Body)
+	}
+
+	limitBody, err := json.Marshal(map[string]any{"subscriptions": []map[string]any{{
+		"id": "feed", "name": "Feed", "url": "https://provider.example/sub",
+		"mode": "auto", "auto_update": false, "user_agent": "  " + limitUserAgent + "  ",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appliedLimit := do(t, h, http.MethodPut, "/api/config", string(limitBody), "secret", lan)
+	if appliedLimit.Code != http.StatusOK || d.cfg.Subscriptions[0].UserAgent != limitUserAgent {
+		t.Fatalf("512-byte user_agent Apply: %d %s (applied %q)", appliedLimit.Code, appliedLimit.Body, d.cfg.Subscriptions[0].UserAgent)
+	}
+	overlongBody, err := json.Marshal(map[string]any{"subscriptions": []map[string]any{{
+		"id": "feed", "name": "Feed", "url": "https://provider.example/sub",
+		"mode": "auto", "auto_update": false, "user_agent": "  " + strings.Repeat("B", 513) + "  ",
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejectedOverlong := do(t, h, http.MethodPut, "/api/config", string(overlongBody), "secret", lan)
+	if rejectedOverlong.Code != http.StatusUnprocessableEntity || !strings.Contains(rejectedOverlong.Body.String(), "user_agent") ||
+		!strings.Contains(rejectedOverlong.Body.String(), "512") || strings.Contains(rejectedOverlong.Body.String(), "BBBBBB") ||
+		d.cfg.Subscriptions[0].UserAgent != limitUserAgent {
+		t.Fatalf("overlong user_agent Apply: %d %s (applied %q)", rejectedOverlong.Code, rejectedOverlong.Body, d.cfg.Subscriptions[0].UserAgent)
 	}
 }
 

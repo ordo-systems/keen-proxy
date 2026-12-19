@@ -1,5 +1,40 @@
 # Changelog
 
+## [1.2.0](https://github.com/ordo-systems/keen-proxy/compare/v1.1.1...v1.2.0) (2026-12-19)
+
+
+### Features
+
+* add opt-in native nftables interception for OpenWrt firewall4 ([#250](https://github.com/ordo-systems/keen-proxy/issues/250)) ([506608d](https://github.com/ordo-systems/keen-proxy/commit/506608d4912deda11a799cf26fe0f37cf327dc06)), closes [#229](https://github.com/ordo-systems/keen-proxy/issues/229)
+* allow a custom User-Agent per subscription ([#284](https://github.com/ordo-systems/keen-proxy/issues/284)) ([f7b78b9](https://github.com/ordo-systems/keen-proxy/commit/f7b78b95f685762e68a5ce27399efbd7430cfe79))
+* allow native routing for selected IPv4 source and destination pairs ([#258](https://github.com/ordo-systems/keen-proxy/issues/258)) ([a634fdb](https://github.com/ordo-systems/keen-proxy/commit/a634fdb4c94b818d29a951c869262b46f3ecc129)), closes [#239](https://github.com/ordo-systems/keen-proxy/issues/239)
+* build signed Entware and OpenWrt packages and offer opt-in migration ([#249](https://github.com/ordo-systems/keen-proxy/issues/249)) ([bfa7f7d](https://github.com/ordo-systems/keen-proxy/commit/bfa7f7d7ac5d36c056ba366449c7d71a801e8aaf))
+* control journal file writes by log level ([#259](https://github.com/ordo-systems/keen-proxy/issues/259)) ([1992a52](https://github.com/ordo-systems/keen-proxy/commit/1992a52f2b8a71ab7c0fb92e5f9e5f5b9a7a9673))
+* **dns:** offer an optional UDP resolver after encrypted DNS fails ([#270](https://github.com/ordo-systems/keen-proxy/issues/270)) ([e5e4c52](https://github.com/ordo-systems/keen-proxy/commit/e5e4c523888455f7377c723b34a3c3811a1b62ce))
+* **journal:** show the client IP for intercepted dial failures ([#263](https://github.com/ordo-systems/keen-proxy/issues/263)) ([32c8f25](https://github.com/ordo-systems/keen-proxy/commit/32c8f252b01a23f472a0d80b68196b5a6a3e6c1a)), closes [#260](https://github.com/ordo-systems/keen-proxy/issues/260)
+* pin an installed preset to a specific subscription server ([#261](https://github.com/ordo-systems/keen-proxy/issues/261)) ([f0b8380](https://github.com/ordo-systems/keen-proxy/commit/f0b8380d638dfa04d82f8743cb29b72600d9ea3e))
+* protect multiple WAN interfaces and report applied LAN interception ([#271](https://github.com/ordo-systems/keen-proxy/issues/271)) ([0d5cfba](https://github.com/ordo-systems/keen-proxy/commit/0d5cfba556ef66383dadee88ee6d32e96c7fa228)), closes [#264](https://github.com/ordo-systems/keen-proxy/issues/264)
+* **routing:** bind Direct source addresses per network and client ([#251](https://github.com/ordo-systems/keen-proxy/issues/251)) ([ab16f0f](https://github.com/ordo-systems/keen-proxy/commit/ab16f0ff30a77e603afb8248da5c3e56865ab6ec))
+* show client names in logs and sort devices within each network ([#256](https://github.com/ordo-systems/keen-proxy/issues/256)) ([7829590](https://github.com/ordo-systems/keen-proxy/commit/7829590205f35ef2791a2213f0d6804427ee820f))
+* **subscriptions:** set an ordered backup list for manual server selection ([#262](https://github.com/ordo-systems/keen-proxy/issues/262)) ([dfa519e](https://github.com/ordo-systems/keen-proxy/commit/dfa519ec5a6630efd126e02967e1183919d8286d))
+* **web:** review pending configuration changes before Apply ([#257](https://github.com/ordo-systems/keen-proxy/issues/257)) ([3bfa4e8](https://github.com/ordo-systems/keen-proxy/commit/3bfa4e87a5b64085ce409b3adb6f36f27477dba3))
+
+
+### Bug Fixes
+
+* display panel timestamps in the router time zone ([#281](https://github.com/ordo-systems/keen-proxy/issues/281)) ([b22aaa7](https://github.com/ordo-systems/keen-proxy/commit/b22aaa7f1ce56786c79861fb934a4ee13e289ba3)), closes [#277](https://github.com/ordo-systems/keen-proxy/issues/277)
+* **engine:** pin gVisor with the TCP receive-window acceptance fix ([#285](https://github.com/ordo-systems/keen-proxy/issues/285)) ([461f50f](https://github.com/ordo-systems/keen-proxy/commit/461f50fa91453cb21246c425d49f3cfb20390125)), closes [#240](https://github.com/ordo-systems/keen-proxy/issues/240)
+* honor firmware module startup preferences in REDIRECT ([#280](https://github.com/ordo-systems/keen-proxy/issues/280)) ([17fd579](https://github.com/ordo-systems/keen-proxy/commit/17fd57968f6a8f78f178b684ea46492c11d86962)), closes [#274](https://github.com/ordo-systems/keen-proxy/issues/274)
+* ignore invalid country codes in connection tabs ([eae5a44](https://github.com/ordo-systems/keen-proxy/commit/eae5a4410bae930b667b3641e0d8bfb1e25a33fd))
+* ignore SpiderX paths in VLESS and Trojan REALITY imports ([#278](https://github.com/ordo-systems/keen-proxy/issues/278)) ([1f9b10a](https://github.com/ordo-systems/keen-proxy/commit/1f9b10acaed0c81ea1eaceddd85e6d0d003b68df)), closes [#272](https://github.com/ordo-systems/keen-proxy/issues/272)
+* keep connection cards responsive when country codes are invalid ([#236](https://github.com/ordo-systems/keen-proxy/issues/236)) ([eae5a44](https://github.com/ordo-systems/keen-proxy/commit/eae5a4410bae930b667b3641e0d8bfb1e25a33fd))
+* **netfilter:** separate TCP redirects sharing a client source port ([#238](https://github.com/ordo-systems/keen-proxy/issues/238)) ([a8d680b](https://github.com/ordo-systems/keen-proxy/commit/a8d680b5cc05c19eaecdf1ed9ea853723faa67d6))
+* **routing:** exclude learned device addresses immediately on Apply ([#269](https://github.com/ordo-systems/keen-proxy/issues/269)) ([5bb49cf](https://github.com/ordo-systems/keen-proxy/commit/5bb49cf91aab37c41a743948a92dec1f7e4e6c47))
+* **web:** constrain group dialog cards to their intended widths ([f358ce5](https://github.com/ordo-systems/keen-proxy/commit/f358ce5d426bcdb768500666f45a99ccaabd8ef6))
+* **web:** keep group dialogs within their intended widths ([#252](https://github.com/ordo-systems/keen-proxy/issues/252)) ([f358ce5](https://github.com/ordo-systems/keen-proxy/commit/f358ce5d426bcdb768500666f45a99ccaabd8ef6))
+* **web:** localize the Social preset category and check catalog labels ([a224f6a](https://github.com/ordo-systems/keen-proxy/commit/a224f6a8ef49e7a2b081a5fa33c32eb781c66cf7))
+* **web:** show the Social preset category in English and Russian ([#253](https://github.com/ordo-systems/keen-proxy/issues/253)) ([a224f6a](https://github.com/ordo-systems/keen-proxy/commit/a224f6a8ef49e7a2b081a5fa33c32eb781c66cf7))
+
 ## [1.1.1](https://github.com/ordo-systems/keen-proxy/compare/v1.1.0...v1.1.1) (2026-12-12)
 
 

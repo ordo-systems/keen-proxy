@@ -569,6 +569,13 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 				t.Fatal(err)
 			}
 			writeTreeFile(t, m.metadata, "current v0.4.0\nvariant "+tc.variant+"\n", 0644)
+			if tc.platform == "openwrt" {
+				firmware := "24.10.5"
+				if tc.managerPath != "bin/opkg" {
+					firmware = "25.12.0"
+				}
+				writeTreeFile(t, filepath.Join(root, "etc/openwrt_release"), "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='"+firmware+"'\n", 0644)
+			}
 			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrTarget) {
 				t.Fatalf("migration accepted an unchecked target: %v", err)
 			}
@@ -588,7 +595,7 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 			}
 			assertUnavailable := func() {
 				t.Helper()
-				if got := m.Status(); got.Latest != "v0.5.0" || got.PackageMigrationAvailable {
+				if got := m.Status(); got.Latest != "v0.5.0" || got.PackageMigrationAvailable || got.PackageMigrationUnsupported {
 					t.Fatalf("unsupported package handoff should not disable bootstrap updates or offer migration: %+v", got)
 				}
 				if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrMigrationUnavailable) {
@@ -607,14 +614,6 @@ printf '%s\n' "$KEENPROXY_PLATFORM" "$@" > "$KEENPROXY_PREFIX/migration-argument
 			checkRelease("package-install.sh", tc.signingAsset)
 			assertUnavailable() // No local package manager.
 			writeTreeFile(t, filepath.Join(root, tc.managerPath), "", 0755)
-			if tc.platform == "openwrt" {
-				assertUnavailable() // Native OpenWrt 23.05 cannot migrate.
-				firmware := "24.10.5"
-				if tc.managerPath != "bin/opkg" {
-					firmware = "25.12.0"
-				}
-				writeTreeFile(t, filepath.Join(root, "etc/openwrt_release"), "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='"+firmware+"'\n", 0644)
-			}
 			wrongKey := "keenproxy.pub"
 			if tc.signingAsset == wrongKey {
 				wrongKey = "keenproxy.pem"

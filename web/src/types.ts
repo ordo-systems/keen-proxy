@@ -304,6 +304,7 @@ export interface UpdateStatus {
   available: boolean
   package_managed?: boolean
   package_migration_available?: boolean
+  package_migration_unsupported?: boolean
   package_transaction_pending?: boolean
   migration_preference_error?: boolean
   demo?: boolean

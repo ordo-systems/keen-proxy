@@ -84,13 +84,14 @@ export function createDemoUpdates({ packageAvailable = true, checkFails = false 
     const clock = new Date(now).toISOString()
     advance(now, clock)
     const latest = checkedAt && !checkFails && current !== planned ? planned : undefined
+    const statusPrefs = managed ? { enabled: prefs.enabled, time: prefs.time } : { ...prefs }
     return {
       available: !migrating, demo: true, current, previous: managed || migrating ? undefined : previous,
       package_managed: managed,
       package_transaction_pending: migrating,
       package_migration_available: packageAvailable && !managed && !!latest && job?.state !== 'running',
       latest, checked_at: checkedAt, check_failed: !!checkedAt && checkFails,
-      prefs: { ...prefs }, job: job && { ...job }, router_time: clock,
+      prefs: statusPrefs, job: job && { ...job }, router_time: clock,
     }
   }
 

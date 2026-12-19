@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { api, ApiError, setUnauthorizedHandler } from '../src/api.ts'
-import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, releaseSelection, saveMigrationChoice } from '../src/updateConfirmation.ts'
+import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, migrationUnsupported, releaseSelection, saveMigrationChoice } from '../src/updateConfirmation.ts'
 import { updateActionAvailable, updateJobMessage, updatePanelMode, updatesAvailable } from '../src/updatePanel.ts'
 import en from '../src/locales/en.ts'
 import ru from '../src/locales/ru.ts'
@@ -138,6 +138,28 @@ test('only an eligible, checked release can offer migration', () => {
   assert.equal(canMigrateToPackage(status, { ...target, rollback: true }), false)
   assert.equal(releaseSelection({ ...status, package_migration_available: false }, target, true), undefined, 'no silent fallback to a raw install')
   assert.deepEqual(releaseSelection({ ...status, package_migration_available: false }, target, false), { ...target, migrate_to_package: false })
+})
+
+test('a platform without package support stays raw and never asks to check again', async () => {
+  const target = { rollback: false, target: 'v0.4.0' }
+  const status: UpdateStatus = {
+    available: true,
+    latest: target.target,
+    checked_at: '2026-07-26T14:00:00Z',
+    package_migration_available: false,
+    package_migration_unsupported: true,
+    prefs: { enabled: false, time: '03:00', migrate_to_package: false },
+  }
+  assert.equal(migrationUnsupported(status), true)
+  assert.equal(migrationUnsupported({ ...status, package_migration_unsupported: undefined }), false,
+    'an older daemon without the capability flag keeps the existing behavior')
+  assert.equal(canMigrateToPackage(status, target), false)
+  assert.equal(canMigrateToPackage({ ...status, package_migration_available: true }, target), false)
+  assert.equal(releaseSelection(status, target, true), undefined)
+  assert.deepEqual(releaseSelection(status, target, false), { ...target, migrate_to_package: false })
+  assert.equal(await saveMigrationChoice({ expected: false, selected: true }, status, async () => {
+    assert.fail('must not save package migration on an unsupported platform')
+  }), false)
 })
 
 test('managed updates share the release target, without migration or rollback', () => {

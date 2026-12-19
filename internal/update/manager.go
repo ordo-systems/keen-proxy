@@ -37,7 +37,8 @@ var (
 
 // Preferences schedules optional daily installation in the router's local time.
 // MigrateToPackage is an API-only field: nil preserves the saved choice, while
-// status reads always expose the value derived from the raw-only disk marker.
+// raw status reads expose the effective choice from the raw-only marker and
+// deterministic platform support. Managed status omits it.
 type Preferences struct {
 	Enabled          bool   `json:"enabled"`
 	Time             string `json:"time"`
@@ -64,19 +65,20 @@ type Job struct {
 
 // Status exposes release information and progress without leaking installer logs.
 type Status struct {
-	Available                 bool        `json:"available"`
-	PackageManaged            bool        `json:"package_managed,omitempty"`
-	PackageMigrationAvailable bool        `json:"package_migration_available,omitempty"`
-	PackageTransactionPending bool        `json:"package_transaction_pending,omitempty"`
-	MigrationPreferenceError  bool        `json:"migration_preference_error,omitempty"`
-	Current                   string      `json:"current,omitempty"`
-	Previous                  string      `json:"previous,omitempty"`
-	Latest                    string      `json:"latest,omitempty"`
-	CheckedAt                 *time.Time  `json:"checked_at,omitempty"`
-	CheckFailed               bool        `json:"check_failed,omitempty"`
-	Preferences               Preferences `json:"prefs"`
-	Job                       *Job        `json:"job,omitempty"`
-	RouterTime                string      `json:"router_time,omitempty"`
+	Available                   bool        `json:"available"`
+	PackageManaged              bool        `json:"package_managed,omitempty"`
+	PackageMigrationAvailable   bool        `json:"package_migration_available,omitempty"`
+	PackageMigrationUnsupported bool        `json:"package_migration_unsupported,omitempty"`
+	PackageTransactionPending   bool        `json:"package_transaction_pending,omitempty"`
+	MigrationPreferenceError    bool        `json:"migration_preference_error,omitempty"`
+	Current                     string      `json:"current,omitempty"`
+	Previous                    string      `json:"previous,omitempty"`
+	Latest                      string      `json:"latest,omitempty"`
+	CheckedAt                   *time.Time  `json:"checked_at,omitempty"`
+	CheckFailed                 bool        `json:"check_failed,omitempty"`
+	Preferences                 Preferences `json:"prefs"`
+	Job                         *Job        `json:"job,omitempty"`
+	RouterTime                  string      `json:"router_time,omitempty"`
 }
 
 // Manager coordinates release checks and owns the updater's separate preferences.
@@ -416,6 +418,7 @@ func (m *Manager) Status() Status {
 	}
 	current := m.installed()
 	s.PackageManaged, s.PackageTransactionPending, s.Current = managed, transactionPending, current.Current
+	s.PackageMigrationUnsupported = !managed && m.packageMigrationUnsupported()
 	if blocked != nil {
 		s.Job = m.job()
 		return s
@@ -424,7 +427,10 @@ func (m *Manager) Status() Status {
 		return s
 	}
 	s.Available = true
-	migration := preferenceBool(!rawOnly)
+	var migration *bool
+	if !managed {
+		migration = preferenceBool(!rawOnly && !s.PackageMigrationUnsupported)
+	}
 	if prefs, err := m.settings(); err == nil {
 		prefs.Preferences.MigrateToPackage = migration
 		s.Preferences = prefs.Preferences
@@ -685,7 +691,7 @@ func (m *Manager) installChecked(target string, rollback bool, migrate *bool) er
 	if expected.tag == "" || expected.tag != target {
 		return ErrTarget
 	}
-	preferMigration := !rawOnly
+	preferMigration := !rawOnly && !m.packageMigrationUnsupported()
 	explicitChoice := false
 	if migrate != nil {
 		preferMigration = *migrate
@@ -706,7 +712,7 @@ func (m *Manager) installChecked(target string, rollback bool, migrate *bool) er
 // A release's public assets signal potential feed availability. The installer
 // must still verify the signed feed and find the exact package before handoff.
 func (m *Manager) canMigrate() bool {
-	return m.latest.offersPackage(m.packageSigningAsset())
+	return !m.packageMigrationUnsupported() && m.latest.offersPackage(m.packageSigningAsset())
 }
 
 // Package installations only offer checked releases with compatible signed
@@ -804,7 +810,8 @@ func (m *Manager) scheduled(ctx context.Context, now func() time.Time) bool {
 }
 
 // startScheduled launches the selected ownership path. Raw installs migrate
-// only when the saved preference enables it, without falling back to raw.
+// only when the saved preference enables it on a package-capable platform,
+// without falling back to raw when eligible assets are missing.
 func (m *Manager) startScheduled(current installState, target string, managed, rawOnly bool) error {
 	if managed {
 		expected := releaseIdentity{tag: m.candidate(current, true), variant: current.Variant}
@@ -817,7 +824,7 @@ func (m *Manager) startScheduled(current installState, target string, managed, r
 	if expected.tag == "" || expected.tag != target {
 		return ErrTarget
 	}
-	if !rawOnly {
+	if !rawOnly && !m.packageMigrationUnsupported() {
 		if !m.canMigrate() {
 			return ErrMigrationUnavailable
 		}

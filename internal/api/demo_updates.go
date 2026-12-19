@@ -167,13 +167,17 @@ func (u *demoUpdates) statusLocked(now time.Time) update.Status {
 	if !u.checkedAt.IsZero() && u.current != u.planned {
 		latest = u.planned
 	}
+	prefs := copyDemoPreferences(u.prefs)
+	if u.managed {
+		prefs.MigrateToPackage = nil
+	}
 	status := update.Status{
 		Available:                 !u.migrating,
 		PackageManaged:            u.managed,
 		PackageTransactionPending: u.migrating,
 		PackageMigrationAvailable: !u.managed && latest != "" && (u.job == nil || u.job.State != "running"),
 		Current:                   u.current,
-		Preferences:               copyDemoPreferences(u.prefs),
+		Preferences:               prefs,
 		RouterTime:                now.Format(time.RFC3339),
 	}
 	if !u.checkedAt.IsZero() {

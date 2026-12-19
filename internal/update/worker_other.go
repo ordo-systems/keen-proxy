@@ -7,8 +7,9 @@ import "log/slog"
 // NewManaged reports no managed updater outside Linux.
 func NewManaged(string, *slog.Logger) *Manager { return nil }
 
-func (*Manager) job() *Job                   { return nil }
-func (*Manager) packageSigningAsset() string { return "" }
+func (*Manager) job() *Job                         { return nil }
+func (*Manager) packageSigningAsset() string       { return "" }
+func (*Manager) packageMigrationUnsupported() bool { return false }
 func (*Manager) launch(installState, releaseIdentity) error {
 	return ErrUnavailable
 }

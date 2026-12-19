@@ -175,9 +175,10 @@ func TestPackageDefaultRealManagerHTTPDispatch(t *testing.T) {
 	h := s.Handler()
 
 	var status struct {
-		Available      bool `json:"available"`
-		PackageManaged bool `json:"package_managed"`
-		Demo           bool `json:"demo"`
+		Available      bool            `json:"available"`
+		PackageManaged bool            `json:"package_managed"`
+		Demo           bool            `json:"demo"`
+		Preferences    json.RawMessage `json:"prefs"`
 	}
 	w := do(t, h, "GET", "/api/updates", "", "secret", lan)
 	if w.Code != 200 {
@@ -188,6 +189,9 @@ func TestPackageDefaultRealManagerHTTPDispatch(t *testing.T) {
 	}
 	if !status.Available || !status.PackageManaged || status.Demo {
 		t.Fatalf("GET real manager status = %+v", status)
+	}
+	if strings.Contains(string(status.Preferences), "migrate_to_package") {
+		t.Fatalf("managed status advertised inapplicable migration preference: %s", status.Preferences)
 	}
 
 	for _, tc := range []struct {
@@ -232,6 +236,28 @@ func TestPackageDefaultRealManagerHTTPDispatch(t *testing.T) {
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("managed fixture created raw-only marker: %v", err)
 	}
+	// GET preferences round-trip through PUT because the inapplicable migration field is omitted.
+	w = do(t, h, "GET", "/api/updates", "", "secret", lan)
+	if w.Code != 200 {
+		t.Fatalf("GET managed preferences: %d %s", w.Code, w.Body)
+	}
+	var roundTrip struct {
+		Preferences json.RawMessage `json:"prefs"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &roundTrip); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(roundTrip.Preferences), "migrate_to_package") ||
+		!strings.Contains(string(roundTrip.Preferences), `"enabled":true`) ||
+		!strings.Contains(string(roundTrip.Preferences), `"time":"04:30"`) {
+		t.Fatalf("managed GET preferences = %s", roundTrip.Preferences)
+	}
+	if w := do(t, h, "PUT", "/api/updates/preferences", string(roundTrip.Preferences), "secret", lan); w.Code != 200 {
+		t.Fatalf("managed GET preferences round-trip: %d %s", w.Code, w.Body)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("managed round-trip created raw-only marker: %v", err)
+	}
 	for _, tc := range []struct {
 		name, body string
 	}{
@@ -261,8 +287,8 @@ func TestPackageDefaultRealManagerHTTPDispatch(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !got.Preferences.Enabled || got.Preferences.Time != "04:30" ||
-				got.Preferences.MigrateToPackage == nil || !*got.Preferences.MigrateToPackage {
-				t.Fatalf("rejected migration preference changed schedule or marker status: %+v", got.Preferences)
+				got.Preferences.MigrateToPackage != nil {
+				t.Fatalf("rejected migration preference changed schedule or exposed managed migration status: %+v", got.Preferences)
 			}
 		})
 	}
@@ -414,8 +440,7 @@ func TestPackageDefaultDemoScheduleAndGuardsHTTP(t *testing.T) {
 		if !managed.PackageManaged || !managed.Available || managed.PackageTransactionPending ||
 			managed.Current != initial.Current || managed.Previous != "" || managed.Latest != "" ||
 			managed.PackageMigrationAvailable || !managed.Preferences.Enabled ||
-			managed.Preferences.Time != "04:02" ||
-			managed.Preferences.MigrateToPackage == nil || !*managed.Preferences.MigrateToPackage {
+			managed.Preferences.Time != "04:02" || managed.Preferences.MigrateToPackage != nil {
 			t.Fatalf("scheduled migration completion = %+v", managed)
 		}
 	})
@@ -811,8 +836,7 @@ func TestPackageDefaultDemoUpdatesHTTP(t *testing.T) {
 		`{"target":"v1.2.2","rollback":true}`, "secret", lan); w.Code != 409 {
 		t.Fatalf("demo package-managed rollback: %d %s", w.Code, w.Body)
 	}
-	if got := save(t, `{"enabled":false,"time":"04:00"}`); got.Preferences.MigrateToPackage == nil ||
-		!*got.Preferences.MigrateToPackage {
-		t.Fatalf("demo package-managed schedule save failed: %+v", got)
+	if got := save(t, `{"enabled":false,"time":"04:00"}`); got.Preferences.MigrateToPackage != nil {
+		t.Fatalf("demo package-managed schedule save exposed migration preference: %+v", got)
 	}
 }

@@ -1094,6 +1094,7 @@ const en: Messages = {
     confirmMigrationOn: 'This update switches KeenProxy to a package-managed installation and keeps your configuration. Manual and scheduled updates will still work, but version rollback won’t be available.',
     confirmMigrationOff: 'This update keeps KeenProxy as a standalone installation. It will stay standalone on future updates until you turn this option back on.',
     packageUnavailable: 'A compatible package is not available for this release. Check again later, or uncheck this option to stay on a standalone installation.',
+    packageMigrationUnsupported: 'Package migration is not supported on this installation. Manual and scheduled updates keep KeenProxy as a standalone installation.',
     packageRecoveryTitle: 'Package installation needs recovery',
     packageRecoveryFailed: 'Could not install {version}.',
     packageRecoveryHint: 'Traffic forwarding may still be blocked. Connect to the router over SSH from your local network and follow the recovery guide. Keep the transaction marker and staged files.',

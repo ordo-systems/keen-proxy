@@ -6,6 +6,11 @@ export function migrationPreferred(prefs: UpdatePreferences) {
   return prefs.migrate_to_package !== false
 }
 
+// Older daemons omit this capability flag and keep the existing behavior.
+export function migrationUnsupported(status: UpdateStatus | undefined) {
+  return status?.package_migration_unsupported === true
+}
+
 export interface MigrationChoice {
   // The value last reviewed by the user, or the value this action successfully saved.
   expected: boolean
@@ -18,8 +23,8 @@ export async function saveMigrationChoice(
   status: UpdateStatus,
   save: (prefs: UpdatePreferences) => Promise<UpdateStatus>,
 ): Promise<boolean> {
-  if (updatePanelMode(status) !== 'installer' || status.job?.state === 'running' ||
-      migrationPreferred(status.prefs) !== choice.expected) return false
+  if (updatePanelMode(status) !== 'installer' || migrationUnsupported(status) ||
+      status.job?.state === 'running' || migrationPreferred(status.prefs) !== choice.expected) return false
   if (choice.selected === choice.expected) return true
 
   const next = await save({ ...status.prefs, migrate_to_package: choice.selected })
@@ -43,8 +48,9 @@ export async function installWithMigrationPreference(
 
 // The daemon's eligibility flag covers the platform and the installed build variant.
 export function canMigrateToPackage(status: UpdateStatus | undefined, selection: UpdateSelection) {
-  return !!status && updatePanelMode(status) === 'installer' && status.job?.state !== 'running' && !selection.rollback &&
-    !!status.checked_at && !status.check_failed && status.latest === selection.target &&
+  return !!status && !migrationUnsupported(status) && updatePanelMode(status) === 'installer' &&
+    status.job?.state !== 'running' && !selection.rollback && !!status.checked_at &&
+    !status.check_failed && status.latest === selection.target &&
     status.package_migration_available === true
 }
 

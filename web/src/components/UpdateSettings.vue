@@ -8,7 +8,7 @@ import { ApiError } from '../apiError'
 import { formatBuild } from '../buildIdentity'
 import { store } from '../store'
 import type { UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
-import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, releaseSelection, saveMigrationChoice } from '../updateConfirmation'
+import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, migrationUnsupported, releaseSelection, saveMigrationChoice } from '../updateConfirmation'
 import type { MigrationChoice } from '../updateConfirmation'
 import { updateActionAvailable, updateJobMessage, updatePanelMode, updatesAvailable } from '../updatePanel'
 
@@ -30,6 +30,7 @@ const enabled = ref(false)
 const time = ref<string | null>(null)
 const savedSchedule = ref<UpdatePreferences>()
 const savedMigration = computed(() => !!status.value && migrationPreferred(status.value.prefs))
+const packageMigrationUnsupported = computed(() => migrationUnsupported(status.value))
 const busy = ref<Action['kind']>()
 const error = ref('')
 const readFailed = ref(false)
@@ -207,7 +208,7 @@ function confirmRelease(target: string, rollback: boolean) {
   releaseMigration.value = savedMigration.value
   release.value = {
     target, rollback, managed: !!status.value?.package_managed, current: status.value?.current,
-    savedMigration: raw.value && !rollback ? savedMigration.value : undefined,
+    savedMigration: raw.value && !rollback && !packageMigrationUnsupported.value ? savedMigration.value : undefined,
   }
 }
 
@@ -313,14 +314,19 @@ function reloadPanel() {
       </NAlert>
 
       <div v-if="raw" class="update-schedule">
-        <NCheckbox
-          :checked="savedMigration"
-          :disabled="locked"
-          aria-describedby="saved-package-migration-note"
-          @update:checked="changeMigration"
-        >{{ t('updates.migrateToPackage') }}</NCheckbox>
-        <p id="saved-package-migration-note" class="muted">{{ t('updates.migrateToPackageHint') }}</p>
-        <span v-if="busy === 'migration'" class="muted" role="status">{{ t('updates.savingMigration') }}</span>
+        <template v-if="packageMigrationUnsupported">
+          <p class="muted">{{ t('updates.packageMigrationUnsupported') }}</p>
+        </template>
+        <template v-else>
+          <NCheckbox
+            :checked="savedMigration"
+            :disabled="locked"
+            aria-describedby="saved-package-migration-note"
+            @update:checked="changeMigration"
+          >{{ t('updates.migrateToPackage') }}</NCheckbox>
+          <p id="saved-package-migration-note" class="muted">{{ t('updates.migrateToPackageHint') }}</p>
+          <span v-if="busy === 'migration'" class="muted" role="status">{{ t('updates.savingMigration') }}</span>
+        </template>
       </div>
       <div v-if="supported" class="update-schedule">
         <NSpace align="center">

@@ -1127,6 +1127,7 @@ test('a scheduled demo update uses the historical migration default without a ma
   assert.equal(managed.package_managed, true)
   assert.equal(managed.prefs.enabled, true)
   assert.equal(managed.prefs.time, '02:01')
+  assert.equal(managed.prefs.migrate_to_package, undefined, 'managed status omits inapplicable migration preference')
 })
 
 test('demo rejects unchecked, failed and ineligible package migration without falling back', (t) => {

@@ -39,7 +39,7 @@ func TestUpdateStatusVisibilityRegression(t *testing.T) {
 		writeStatusVisibilityFile(t, m, "package-owner", "keenproxy\n")
 		assertStatusVisibility(t, m.Status(), Status{
 			Available: true, PackageManaged: true, Current: "v2.5.0",
-			CheckedAt: &checked, Preferences: available.Preferences, Job: job,
+			CheckedAt: &checked, Preferences: Preferences{Enabled: true, Time: "06:20"}, Job: job,
 		})
 	})
 	t.Run("pending_transaction_without_metadata_keeps_job", func(t *testing.T) {

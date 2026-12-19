@@ -5,10 +5,10 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/ordo-systems/keen-proxy/internal/compile"
-	"github.com/ordo-systems/keen-proxy/internal/configstore"
-	"github.com/ordo-systems/keen-proxy/internal/model"
-	"github.com/ordo-systems/keen-proxy/internal/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
 // inspectNFT is used by service tooling before stopping the previous instance

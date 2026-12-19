@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/journal"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestDemoRouteIncludesDestinationPort(t *testing.T) {

@@ -11,12 +11,12 @@ import tempfile
 import unittest
 
 CHECKER = Path(__file__).resolve().parents[2] / 'tools/update-presets.py'
-PIN = 'internal/catalog/presets.version'
+PIN = 'internal/domain/catalog/presets.version'
 LICENSE = 'LICENSES/presets/fixture.txt'
 ARCHIVE = 'keenproxy-preset-notices.tar.gz'
 PUBLISHED = {
     PIN: b'v0.10.0\n',
-    'internal/catalog/presets.json': b'[{"id":"fixture"}]\n',
+    'internal/domain/catalog/presets.json': b'[{"id":"fixture"}]\n',
     'PRESET_SOURCES.md': b'# Fixture sources\n',
     LICENSE: b'Fixture license\n',
 }
@@ -24,7 +24,7 @@ PUBLISHED = {
 
 class PresetFreshnessTest(unittest.TestCase):
     def check(self, local_changes=None, unverified_asset=None):
-        catalog = PUBLISHED['internal/catalog/presets.json']
+        catalog = PUBLISHED['internal/domain/catalog/presets.json']
         archive = io.BytesIO()
         with tarfile.open(fileobj=archive, mode='w:gz') as tar:
             license_info = tarfile.TarInfo('LICENSES/fixture.txt')
@@ -112,7 +112,7 @@ done
         self.assertIn('v2.0.0 is newer than latest stable v0.10.0', result.stderr)
 
     def test_rejects_changed_vendored_files(self):
-        for name in ('internal/catalog/presets.json', 'PRESET_SOURCES.md', LICENSE):
+        for name in ('internal/domain/catalog/presets.json', 'PRESET_SOURCES.md', LICENSE):
             with self.subTest(name=name):
                 result = self.check({name: b'wrong\n'})
                 self.assertNotEqual(result.returncode, 0)

@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // configPutDaemon implements only the in-memory operations used by these requests.

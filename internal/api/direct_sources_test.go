@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestDirectSourcesAPI(t *testing.T) {

@@ -8,10 +8,10 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/compile"
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/domaincache"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // demoResolve produces documentation-range addresses and errors for .invalid names.

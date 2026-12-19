@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 const ndmWireGuardInterfacesFixture = `Interface, name = Wireguard6

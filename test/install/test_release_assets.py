@@ -1147,7 +1147,7 @@ class ReleaseAssetsTest(unittest.TestCase):
                     (root / name).write_text('fixture notice\n')
                 if with_sources:
                     (root / 'PRESET_SOURCES.md').write_text('preset sources\n')
-                    pin = root / 'internal/catalog/presets.version'
+                    pin = root / 'internal/domain/catalog/presets.version'
                     pin.parent.mkdir(parents=True)
                     pin.write_bytes(b'v0.2.1\n')
                 for name in ('install.sh', 'S99keenproxy'):
@@ -1201,8 +1201,8 @@ make() { printf 'fixture protocol tags\n'; }
                     expected_notices = {'LICENSE', 'THIRD_PARTY_NOTICES.md', 'LICENSES'}
                     if with_sources:
                         expected_notices.add('PRESET_SOURCES.md')
-                        expected_notices.add('internal/catalog/presets.version')
-                        self.assertEqual(notices.extractfile('internal/catalog/presets.version').read(), b'v0.2.1\n')
+                        expected_notices.add('internal/domain/catalog/presets.version')
+                        self.assertEqual(notices.extractfile('internal/domain/catalog/presets.version').read(), b'v0.2.1\n')
                     self.assertEqual(set(notices.getnames()), expected_notices)
                 checksums = {}
                 for line in (dist / 'SHA256SUMS').read_text().splitlines():
@@ -1262,11 +1262,11 @@ assert (root / 'remote/SHA256SUMS').is_file()
 if os.environ['TAG_MOVED_ON_CATALOG'] == 'true':
     (root / 'tag-moved').touch()
 assert sys.argv[1:] == ['--check']
-pin = Path('internal/catalog/presets.version').read_text().strip()
+pin = Path('internal/domain/catalog/presets.version').read_text().strip()
 if pin != os.environ['TEST_CATALOG_LATEST']:
     sys.exit('stale tagged catalog')
 ''')
-        catalog = self.root / 'release-source/internal/catalog'
+        catalog = self.root / 'release-source/internal/domain/catalog'
         catalog.mkdir(parents=True)
         (catalog / 'presets.version').write_text('v0.5.0\n')
         (self.root / 'packaging-ci').mkdir()

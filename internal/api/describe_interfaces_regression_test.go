@@ -6,9 +6,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/model"
-	"github.com/ordo-systems/keen-proxy/internal/netfilter"
-	"github.com/ordo-systems/keen-proxy/internal/wanroles"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
 )
 
 func TestDescribeInterfacesRegression(t *testing.T) {

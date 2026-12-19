@@ -8,8 +8,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/catalog"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/catalog"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestPresetPreviewAppendAndReplace(t *testing.T) {

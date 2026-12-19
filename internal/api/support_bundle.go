@@ -5,7 +5,7 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/support"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/support"
 )
 
 // supportBundle streams sanitized records through a bounded set of ZIP members.

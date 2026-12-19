@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/demo"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // dnsAccessProbe counts the requests that would be allowed to issue a DNS probe.

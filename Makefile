@@ -1,5 +1,5 @@
 # Shared protocol tags. Full adds QUIC; lite must not, so HTTP/3 fails closed.
-# See internal/engine/registry_lite.go for the curated registry.
+# See internal/runtime/engine/registry_lite.go for the curated registry.
 PROTO_TAGS := with_utls,with_wireguard,with_awg,with_gvisor,with_xhttp,with_trusttunnel
 TAGS ?= with_quic,$(PROTO_TAGS)
 LDFLAGS := -s -w -buildid=
@@ -36,16 +36,16 @@ check-secrets:
 
 # Verify the pinned catalog and attribution without network access.
 check-presets:
-	shasum -a 256 --check internal/catalog/presets.sha256
+	shasum -a 256 --check internal/domain/catalog/presets.sha256
 
 test: check-language test-install memory-regression-unit test-secrets check-presets
 	$(GO) test -tags $(TAGS) ./internal/... ./cmd/...
-	$(GO) test -tags keenproxy_lite,$(PROTO_TAGS) ./internal/engine/ ./internal/links/
+	$(GO) test -tags keenproxy_lite,$(PROTO_TAGS) ./internal/runtime/engine/ ./internal/protocols/links/
 
 # The race detector needs cgo and a C toolchain on Linux, whatever CGO_ENABLED says.
 test-race:
 	CGO_ENABLED=1 $(GO) test -race -tags $(TAGS) ./internal/... ./cmd/...
-	CGO_ENABLED=1 $(GO) test -race -tags keenproxy_lite,$(PROTO_TAGS) ./internal/engine/ ./internal/links/
+	CGO_ENABLED=1 $(GO) test -race -tags keenproxy_lite,$(PROTO_TAGS) ./internal/runtime/engine/ ./internal/protocols/links/
 
 # Known vulnerabilities in reachable Go code, the pinned toolchain's standard
 # library, and production frontend packages. Needs network access.
@@ -61,7 +61,7 @@ coverage:
 
 vet:
 	$(GO) vet -tags $(TAGS) ./...
-	$(GO) vet -tags keenproxy_lite,$(PROTO_TAGS) ./internal/engine/ ./internal/links/
+	$(GO) vet -tags keenproxy_lite,$(PROTO_TAGS) ./internal/runtime/engine/ ./internal/protocols/links/
 
 # Share the actual full-build tags and compiler with both memory fixtures.
 memory-build-settings:
@@ -108,7 +108,7 @@ build-router build-router-ci: web
 	CGO_ENABLED=0 GOOS=linux GOARCH=mips GOMIPS=softfloat $(GO) build -tags $(TAGS),ui -trimpath -ldflags "$(LDFLAGS)" -o dist/keenproxy-linux-mipsbe ./cmd/keenproxy
 
 # Use the reduced protocol registry for memory-constrained routers.
-# See internal/engine/registry_lite.go for supported protocols.
+# See internal/runtime/engine/registry_lite.go for supported protocols.
 LITE_TAGS := keenproxy_lite,$(PROTO_TAGS),ui
 build-router-lite: memory-regression memory-stress
 build-router-lite build-router-lite-ci: web
@@ -149,9 +149,9 @@ integration-netns-binary:
 integration: integration-netns-binary integration-adguard
 	CGO_ENABLED=0 GOOS=linux $(GO) build -tags $(TAGS) -o dist/sbserver-test ./test/netns/sbserver
 	CGO_ENABLED=0 GOOS=linux $(GO) build -o dist/mkgeo-test ./test/netns/mkgeo
-	CGO_ENABLED=0 GOOS=linux $(GO) test -c -tags $(TAGS),keenproxy_netns -o dist/keenproxy-daemon-test ./internal/daemon
-	CGO_ENABLED=0 GOOS=linux $(GO) test -c -tags $(TAGS),keenproxy_netns -o dist/keenproxy-engine-test ./internal/engine
-	CGO_ENABLED=0 GOOS=linux $(GO) test -c -tags $(TAGS),keenproxy_netns -o dist/keenproxy-subscription-test ./internal/subscription
+	CGO_ENABLED=0 GOOS=linux $(GO) test -c -tags $(TAGS),keenproxy_netns -o dist/keenproxy-daemon-test ./internal/runtime/daemon
+	CGO_ENABLED=0 GOOS=linux $(GO) test -c -tags $(TAGS),keenproxy_netns -o dist/keenproxy-engine-test ./internal/runtime/engine
+	CGO_ENABLED=0 GOOS=linux $(GO) test -c -tags $(TAGS),keenproxy_netns -o dist/keenproxy-subscription-test ./internal/protocols/subscription
 	docker run --rm --privileged -v $(CURDIR)/dist/keenproxy-test:/work/keenproxy:ro \
 		-v $(CURDIR)/dist/sbserver-test:/work/sbserver:ro \
 		-v $(CURDIR)/dist/keenproxy-daemon-test:/work/keenproxy-daemon-test:ro \

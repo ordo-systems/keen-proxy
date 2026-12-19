@@ -1,9 +1,9 @@
 package api
 
 import (
-	"github.com/ordo-systems/keen-proxy/internal/journal"
-	"github.com/ordo-systems/keen-proxy/internal/model"
-	"github.com/ordo-systems/keen-proxy/internal/support"
+	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/support"
 )
 
 func archiveAliases() support.Alias {

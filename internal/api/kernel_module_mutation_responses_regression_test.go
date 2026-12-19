@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/netfilter"
-	"github.com/ordo-systems/keen-proxy/internal/update"
+	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 // kernelModuleResponseFake supplies only in-memory mutation results and diagnostics.

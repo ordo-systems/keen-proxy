@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/update"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 func TestUpdatePermissions(t *testing.T) {

@@ -3,8 +3,8 @@ package demo
 import (
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/journal"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestDemoJournalsSurviveMalformedFirewallFixture(t *testing.T) {

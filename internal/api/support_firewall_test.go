@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/journal"
+	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 )
 
 func TestSupportBundleFirewallDiagnostics(t *testing.T) {

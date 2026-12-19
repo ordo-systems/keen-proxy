@@ -8,7 +8,7 @@ import (
 	"mime"
 	"net/http"
 
-	"github.com/ordo-systems/keen-proxy/internal/update"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 var browserOrigin = http.NewCrossOriginProtection()

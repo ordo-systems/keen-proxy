@@ -11,7 +11,7 @@ import (
 	"testing"
 	"testing/iotest"
 
-	"github.com/ordo-systems/keen-proxy/internal/resourceexchange"
+	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
 )
 
 func TestReadResourceEntryRegression(t *testing.T) {

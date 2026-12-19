@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/update"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 const demoInstallDelay = 3 * time.Second

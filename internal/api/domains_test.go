@@ -2,7 +2,7 @@ package api
 
 import (
 	"context"
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"net/http"
 	"testing"
 )

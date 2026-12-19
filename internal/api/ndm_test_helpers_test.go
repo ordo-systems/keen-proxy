@@ -5,7 +5,7 @@ import (
 	"net/netip"
 	"os/exec"
 
-	"github.com/ordo-systems/keen-proxy/internal/ndms"
+	"github.com/ordo-systems/keen-proxy/internal/platform/ndms"
 )
 
 const (

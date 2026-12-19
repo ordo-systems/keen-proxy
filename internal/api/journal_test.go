@@ -19,7 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/journal"
+	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 )
 
 func TestClientNameOnlyInLivePanel(t *testing.T) {

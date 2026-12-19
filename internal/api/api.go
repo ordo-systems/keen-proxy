@@ -29,15 +29,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/journal"
-	"github.com/ordo-systems/keen-proxy/internal/links"
-	"github.com/ordo-systems/keen-proxy/internal/model"
-	"github.com/ordo-systems/keen-proxy/internal/resourceexchange"
-	"github.com/ordo-systems/keen-proxy/internal/stats"
-	"github.com/ordo-systems/keen-proxy/internal/subscription"
-	"github.com/ordo-systems/keen-proxy/internal/trusttunnel"
-	"github.com/ordo-systems/keen-proxy/internal/update"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/ordo-systems/keen-proxy/internal/protocols/links"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
+	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
+	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
+	"github.com/ordo-systems/keen-proxy/internal/protocols/trusttunnel"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 // Daemon defines the daemon capabilities used by the API and its test doubles.

@@ -14,7 +14,7 @@ export function isRemoteQUICCancel(entry: JournalEntry): boolean {
     /^connection: connection (upload|download) closed: stream [0-9]+ canceled by remote with error code 0(?![\s\S])/.test(entry.message ?? '')
 }
 
-// Mirror singleLine in internal/journal: control characters and Unicode line
+// Mirror singleLine in internal/domain/journal: control characters and Unicode line
 // separators become U+FFFD in delivered messages.
 function singleLineJournalText(text: string): string {
   return text.replace(/[\p{Cc}\u2028\u2029]/gu, '\uFFFD')
@@ -28,7 +28,7 @@ export function lowerJournalText(text: string): string {
   return lowered
 }
 
-// Match the searchable fields in internal/journal.Entry.text, not display metadata.
+// Match the searchable fields in internal/domain/journal.Entry.text, not display metadata.
 // Like Query.match, a fragment with a line break also matches the single-line message.
 export function matchesJournalText(entry: JournalEntry, search: string): boolean {
   return !search || lowerJournalText([

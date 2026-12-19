@@ -83,7 +83,7 @@ done
     awk '$2 == "bootstrap.sh"' SHA256SUMS | shasum -a 256 -c -
 )
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$@" build -tags "$tags" -o "$work/keenproxy" ./cmd/keenproxy
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$@" test -c -tags "$tags" -o "$work/keenproxy-detour-test" ./internal/engine
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$@" test -c -tags "$tags" -o "$work/keenproxy-detour-test" ./internal/runtime/engine
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$@" build -o "$work/udp-probe" ./test/netns/udp-probe
 docker import --platform linux/arm64 --change "LABEL keenproxy.openwrt.owner=$owner" "$work/$rootfs" "$image" >/dev/null
 docker run --rm --init --privileged --name "$owner" --label "keenproxy.openwrt.owner=$owner" \

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 // geoDaemon manages country databases of the applied configuration.

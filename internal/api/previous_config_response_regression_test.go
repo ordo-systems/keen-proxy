@@ -8,8 +8,8 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/configstore"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 type previousConfigResponseDaemon struct {

@@ -3,8 +3,8 @@ package api
 import (
 	"net/http"
 
-	"github.com/ordo-systems/keen-proxy/internal/amnezia"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/protocols/amnezia"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // amneziaImport only decodes a standalone export into draft candidates. It does

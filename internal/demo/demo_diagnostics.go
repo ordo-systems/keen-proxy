@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 // DiagnosticChecks returns labeled synthetic results without making network requests.

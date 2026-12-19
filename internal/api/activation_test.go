@@ -9,9 +9,9 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/demo"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestDemoDisabledConnectionIsUnavailable(t *testing.T) {

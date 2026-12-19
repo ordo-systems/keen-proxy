@@ -12,10 +12,10 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
-	"github.com/ordo-systems/keen-proxy/internal/model"
-	"github.com/ordo-systems/keen-proxy/internal/ndms"
-	"github.com/ordo-systems/keen-proxy/internal/netfilter"
-	"github.com/ordo-systems/keen-proxy/internal/wanroles"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/ndms"
+	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
 )
 
 func TestRouterInterfaceInventory(t *testing.T) {

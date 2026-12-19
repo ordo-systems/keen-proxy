@@ -43,9 +43,9 @@ jobs:
           base: main
           branch: chore/update-preset-catalog
           add-paths: |
-            internal/catalog/presets.json
-            internal/catalog/presets.sha256
-            internal/catalog/presets.version
+            internal/domain/catalog/presets.json
+            internal/domain/catalog/presets.sha256
+            internal/domain/catalog/presets.version
             PRESET_SOURCES.md
             LICENSES/presets/
           commit-message: 'chore(presets): update catalog to ${{ steps.catalog.outputs.version }}'

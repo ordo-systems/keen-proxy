@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/journal"
+	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 )
 
 // Both demo runtimes consume this synthetic fixture, including its raw details.

@@ -1,4 +1,4 @@
-import dnsProfiles from '../../../internal/catalog/dns.json' with { type: 'json' }
+import dnsProfiles from '../../../internal/domain/catalog/dns.json' with { type: 'json' }
 import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
 import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit, simulatedSubscription } from '../activation.ts'
@@ -39,7 +39,7 @@ export const catalog: Catalog = {
   ],
   dns: dnsProfiles,
   filters: [{ id: 'sample-ads', name: 'Example advertising list', category: 'Other', url: 'https://lists.example.com/ads.txt', enabled: true, auto_update: false, source: 'Synthetic demo data', license: 'GPL-3.0-only' }],
-  // Public metadata of the router's built-in sources (internal/geoip/sources.go); the demo downloads nothing.
+  // Public metadata of the router's built-in sources (internal/domain/geoip/sources.go); the demo downloads nothing.
   geoip: [
     { id: 'dbip', name: 'DB-IP IP to Country Lite', kind: 'country', homepage: 'https://db-ip.com/db/download/ip-to-country-lite', license: 'CC BY 4.0', attribution: 'IP Geolocation by DB-IP', attribution_url: 'https://db-ip.com/', updates: 'monthly', enabled: true, origin: 'download.db-ip.com' },
     { id: 'ip-location-db', name: 'ip-location-db user-country', kind: 'country', homepage: 'https://github.com/sapics/ip-location-db', license: 'PDDL 1.0', updates: 'daily', enabled: false, origin: 'GitHub release sapics/ip-location-db · user-country.mmdb' },

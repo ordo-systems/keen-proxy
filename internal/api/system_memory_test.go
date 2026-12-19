@@ -9,7 +9,7 @@ import (
 	"testing/fstest"
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // These tests observe process-wide state and must not run in parallel.

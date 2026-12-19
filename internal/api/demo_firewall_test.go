@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
-	"github.com/ordo-systems/keen-proxy/internal/journal"
+	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 )
 
 func TestDemoFirewallAudit(t *testing.T) {

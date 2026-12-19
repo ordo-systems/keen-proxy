@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/demo"
-	"github.com/ordo-systems/keen-proxy/internal/model"
-	"github.com/ordo-systems/keen-proxy/internal/update"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 type packageDefaultRoundTripFunc func(*http.Request) (*http.Response, error)

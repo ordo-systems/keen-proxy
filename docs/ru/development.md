@@ -42,7 +42,7 @@ python3 -m http.server 8097 --directory site
 
 ## Каталог пресетов
 
-Управляйте пресетами в [keenproxy-presets](https://github.com/ordo-systems/keenproxy-presets). KeenProxy встраивает полный каталог `internal/catalog/presets.json`, версия и хеши закреплены в соседних `presets.version` и `presets.sha256`. Сборка и роутер не скачивают его. `make check-presets` проверяет локальные файлы без сети.
+Управляйте пресетами в [keenproxy-presets](https://github.com/ordo-systems/keenproxy-presets). KeenProxy встраивает полный каталог `internal/domain/catalog/presets.json`, версия и хеши закреплены в соседних `presets.version` и `presets.sha256`. Сборка и роутер не скачивают его. `make check-presets` проверяет локальные файлы без сети.
 
 `POST /api/presets/preview` объединяет `domains` и `prefixes` из каталога в черновике и использует ту же ревизию содержимого, что и автообновление пресета. Прежнее логическое поле запроса `include_prefixes` по-прежнему принимается: ни одно его значение не меняет состав и не сохраняется.
 

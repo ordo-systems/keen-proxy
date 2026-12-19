@@ -1,56 +1,76 @@
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { NAlert, NButton, NCard, NCheckbox, NInput, NModal, NSpace, NSwitch, NTimePicker, useDialog } from 'naive-ui'
+import { NAlert, NButton, NCard, NCheckbox, NInput, NModal, NSpace, NSwitch, NTimePicker } from 'naive-ui'
 import { Download } from '@lucide/vue'
 import { api } from '../api'
 import { ApiError } from '../apiError'
 import { formatBuild } from '../buildIdentity'
 import { store } from '../store'
 import type { UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
-import { canMigrateToPackage, prepareReleaseConfirmation } from '../updateConfirmation'
-import { updatePanelMode } from '../updatePanel'
+import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, migrationUnsupported, releaseSelection, saveMigrationChoice } from '../updateConfirmation'
+import type { MigrationChoice } from '../updateConfirmation'
+import { updateActionAvailable, updateJobMessage, updatePanelMode, updatesAvailable } from '../updatePanel'
 
-type Mutation = { kind: 'schedule'; prefs: UpdatePreferences } | { kind: 'install'; selection: UpdateSelection }
+type Release = { target: string; rollback: boolean; managed: boolean; current?: string; savedMigration?: boolean }
+type Mutation = { kind: 'schedule'; prefs: UpdatePreferences }
+  | { kind: 'install'; release: Release; choice?: MigrationChoice }
+  | { kind: 'migration'; choice: MigrationChoice }
 type Action = Mutation | { kind: 'check' }
 
 const { t, locale } = useI18n()
-const dialog = useDialog()
 const status = ref<UpdateStatus>()
 const mode = computed(() => status.value && updatePanelMode(status.value))
+const supported = computed(() => !!status.value && updatesAvailable(status.value))
+const raw = computed(() => mode.value === 'installer')
 const docsRoot = import.meta.env.MODE === 'demo' ? '../' : 'https://ordo-systems.github.io/keen-proxy/'
 const recoveryUrl = computed(() => `${docsRoot}${locale.value === 'ru' ? 'ru/' : ''}getting-started/#updates-and-recovery`)
 const build = computed(() => store.state.status?.build)
 const enabled = ref(false)
 const time = ref<string | null>(null)
+const savedSchedule = ref<UpdatePreferences>()
+const savedMigration = computed(() => !!status.value && migrationPreferred(status.value.prefs))
+const packageMigrationUnsupported = computed(() => migrationUnsupported(status.value))
 const busy = ref<Action['kind']>()
 const error = ref('')
 const readFailed = ref(false)
 const olderPanel = ref(false)
 const tokenAction = ref<Mutation>()
 const token = ref('')
+const release = ref<Release>()
+const releaseMigration = ref(false)
 const routerClock = computed(() => status.value?.router_time?.slice(11, 16))
 const routingDraft = computed(() => store.dirty.value || store.state.applying)
 const scheduleDraft = computed(() => {
-  const prefs = status.value?.prefs
-  return mode.value === 'installer' && prefs !== undefined && (prefs.enabled !== enabled.value || prefs.time !== time.value)
+  const prefs = savedSchedule.value
+  return prefs !== undefined && (prefs.enabled !== enabled.value || prefs.time !== time.value)
 })
 const running = computed(() => status.value?.job?.state === 'running')
+const jobMessage = computed(() => status.value && updateJobMessage(status.value))
 const locked = computed(() => busy.value !== undefined || running.value)
+const releaseMigrationChoice = computed(() => release.value?.savedMigration !== undefined)
+const releaseMigrationUnavailable = computed(() => {
+  const candidate = release.value
+  return !!candidate && releaseMigrationChoice.value && releaseMigration.value &&
+    !!confirmedSelection(candidate, false) && !canMigrateToPackage(status.value, candidate)
+})
+const releaseReady = computed(() => !!release.value && !!confirmedSelection(release.value, releaseMigration.value))
 
 let timer: ReturnType<typeof setInterval> | undefined
 let refreshing = false
 let refreshEpoch = 0
 
-// Keep the draft when a poll returns a newer installer snapshot.
+// Pending responses may omit saved preferences. Keep edits through polling and recovery.
 function accept(next: UpdateStatus, syncSchedule = false) {
-  const installer = updatePanelMode(next) === 'installer'
-  if (!scheduleDraft.value || syncSchedule || !installer) {
-    enabled.value = next.prefs.enabled
-    time.value = next.prefs.time
+  if (updatesAvailable(next)) {
+    if (!scheduleDraft.value || syncSchedule) {
+      enabled.value = next.prefs.enabled
+      time.value = next.prefs.time
+    }
+    savedSchedule.value = next.prefs
   }
   status.value = next
-  if (!installer) closeToken()
+  if (mode.value === 'migration-preference-error') release.value = undefined
 }
 
 async function refresh() {
@@ -63,10 +83,14 @@ async function refresh() {
     readFailed.value = false
     olderPanel.value = false
     accept(next)
+    if (tokenAction.value && !updateActionAvailable(next)) stateChanged()
   } catch (err) {
     if (epoch !== refreshEpoch) return
     // A successful rollback may restart a version with no update endpoint.
-    if (err instanceof ApiError && err.status === 404) olderPanel.value = true
+    if (err instanceof ApiError && err.status === 404) {
+      olderPanel.value = true
+      if (tokenAction.value) stateChanged()
+    }
     else if (!status.value) readFailed.value = true
   } finally {
     refreshing = false
@@ -88,19 +112,58 @@ function closeToken() {
   token.value = ''
 }
 
-function canInstall(selection: UpdateSelection) {
-  const current = status.value
-  const target = selection.rollback ? current?.previous : current?.latest
-  return !!current && mode.value === 'installer' && !routingDraft.value && !running.value &&
-    target === selection.target && (!selection.migrate_to_package || canMigrateToPackage(current, selection))
+function sameInstallation(candidate: Release) {
+  return !!status.value && supported.value && status.value.current === candidate.current &&
+    !!status.value.package_managed === candidate.managed
 }
 
-function submit(action: Action) {
-  switch (action.kind) {
-    case 'check': return api.checkUpdates()
-    case 'schedule': return api.saveUpdatePreferences(action.prefs)
-    case 'install': return api.installUpdate(action.selection)
+function confirmedSelection(candidate: Release, migrate: boolean, expected = candidate.savedMigration): UpdateSelection | undefined {
+  if (sameInstallation(candidate) && !routingDraft.value && (expected === undefined || savedMigration.value === expected)) {
+    return releaseSelection(status.value, candidate, migrate)
   }
+}
+
+function stateChanged() {
+  closeToken()
+  error.value = mode.value === 'migration-preference-error' ? '' : t('updates.stateChanged')
+}
+
+async function saveMigrationPreferences(prefs: UpdatePreferences) {
+  const next = await api.saveUpdatePreferences(prefs)
+  accept(next)
+  return next
+}
+
+async function submit(action: Action) {
+  const current = status.value
+  if (!current || !updateActionAvailable(current) || olderPanel.value) return stateChanged()
+  switch (action.kind) {
+    case 'check':
+      accept(await api.checkUpdates())
+      break
+    case 'schedule':
+      accept(await api.saveUpdatePreferences(action.prefs), true)
+      break
+    case 'migration': {
+      if (!await saveMigrationChoice(action.choice, current, saveMigrationPreferences)) return stateChanged()
+      break
+    }
+    case 'install': {
+      const { release, choice } = action
+      const migrate = choice?.selected ?? false
+      const selection = confirmedSelection(release, migrate, choice?.expected)
+      if (!selection) return stateChanged()
+      const installed = await installWithMigrationPreference(selection, choice, current, saveMigrationPreferences,
+        async request => {
+          // A schedule can start or a routing draft can change while the choice is saving.
+          if (!confirmedSelection(release, migrate, choice?.expected)) return stateChanged()
+          accept(await api.installUpdate(request))
+        })
+      if (!installed) return stateChanged()
+      break
+    }
+  }
+  closeToken()
 }
 
 function handleError(err: unknown, action: Action, signIn: boolean) {
@@ -129,14 +192,11 @@ async function run(action: Action, signIn = false) {
       token.value = ''
       await api.login(credential)
     }
-    if (mode.value !== 'installer' ||
-        (action.kind === 'install' && !canInstall(action.selection))) {
-      closeToken()
-      error.value = t('updates.stateChanged')
-      return
+    if (action.kind === 'migration' || action.kind === 'install' || signIn) {
+      // Re-read before a write that depends on ownership, the release, or saved preferences.
+      accept(await api.updates())
     }
-    accept(await submit(action), action.kind === 'schedule')
-    closeToken()
+    await submit(action)
   } catch (err) {
     handleError(err, action, signIn)
   } finally {
@@ -145,25 +205,24 @@ async function run(action: Action, signIn = false) {
 }
 
 function confirmRelease(target: string, rollback: boolean) {
-  const confirmation = prepareReleaseConfirmation(status.value, { rollback, target },
-    selection => { void run({ kind: 'install', selection }) })
-  const confirmText = t(status.value?.demo ? 'updates.demoConfirm' : 'updates.confirm', { version: target })
-  dialog.warning({
-    title: t(rollback ? 'updates.rollback' : 'updates.install'),
-    content: confirmation.migrationAvailable ? () => h(NSpace, { vertical: true }, { default: () => [
-      h('span', confirmText),
-      h('div', [
-        h(NCheckbox, {
-          'aria-describedby': 'package-migration-note',
-          'onUpdate:checked': confirmation.setMigration,
-        }, { default: () => t('updates.migrateToPackage') }),
-        h('div', { id: 'package-migration-note', class: 'muted' }, t('updates.migrateToPackageHint')),
-      ]),
-    ] }) : confirmText,
-    positiveText: t(rollback ? 'updates.rollback' : 'updates.install'),
-    negativeText: t('common.cancel'),
-    onPositiveClick: confirmation.confirm,
-  })
+  releaseMigration.value = savedMigration.value
+  release.value = {
+    target, rollback, managed: !!status.value?.package_managed, current: status.value?.current,
+    savedMigration: raw.value && !rollback && !packageMigrationUnsupported.value ? savedMigration.value : undefined,
+  }
+}
+
+function installRelease() {
+  if (!release.value || locked.value || !releaseReady.value) return
+  const expected = release.value.savedMigration
+  const choice = expected === undefined ? undefined : { expected, selected: releaseMigration.value }
+  const action: Mutation = { kind: 'install', release: release.value, choice }
+  release.value = undefined
+  void run(action)
+}
+
+function changeMigration(selected: boolean) {
+  void run({ kind: 'migration', choice: { expected: savedMigration.value, selected } })
 }
 
 function saveSchedule() {
@@ -183,7 +242,7 @@ function reloadPanel() {
   <NCard size="small">
     <template #header><span class="update-heading"><Download :size="16" /> {{ t('updates.title') }}</span></template>
     <NAlert v-if="status?.demo" type="info">{{ t('updates.demoHint') }}</NAlert>
-    <dl v-if="build || status?.available || status?.package_managed" class="release-versions">
+    <dl v-if="build || status?.current || supported || status?.package_managed" class="release-versions">
       <div v-if="build">
         <dt>{{ t('build.running') }}</dt>
         <dd><strong>{{ build.version ?? t('ui.unknown') }}</strong></dd>
@@ -192,15 +251,19 @@ function reloadPanel() {
         <dt>{{ t('build.label') }}</dt>
         <dd><code>{{ formatBuild(build) }}</code></dd>
       </div>
-      <div v-if="(status?.available || status?.package_managed) && (!build || (status.current && status.current !== build.version))">
+      <div v-if="status?.current && status.current !== build?.version">
         <dt>{{ t('updates.current') }}</dt>
         <dd><strong>{{ status.current ?? t('ui.unknown') }}</strong></dd>
       </div>
-      <div v-if="!status?.package_managed && status?.previous">
+      <div v-if="supported || status?.package_managed">
+        <dt>{{ t('updates.installation') }}</dt>
+        <dd>{{ t(status?.package_managed ? 'updates.packageInstallation' : 'updates.rawInstallation') }}</dd>
+      </div>
+      <div v-if="raw && status?.previous">
         <dt>{{ t('updates.previous') }}</dt>
         <dd>{{ status.previous }}</dd>
       </div>
-      <div v-if="!status?.package_managed && status?.latest">
+      <div v-if="supported && status?.latest && !status.check_failed">
         <dt>{{ t('build.available') }}</dt>
         <dd class="available-release"><strong>{{ status.latest }}</strong></dd>
       </div>
@@ -210,15 +273,22 @@ function reloadPanel() {
       <div>{{ t('updates.packageRecoveryHint') }}</div>
       <a :href="recoveryUrl" target="_blank" rel="noreferrer">{{ t('updates.packageRecoveryGuide') }}</a>
     </NAlert>
-    <NAlert v-if="olderPanel" type="info">
+    <NAlert
+      v-else-if="mode === 'migration-preference-error'"
+      type="error"
+      role="alert"
+      :title="t('updates.migrationPreferenceErrorTitle')"
+    >
+      {{ t('updates.migrationPreferenceErrorHint') }}
+    </NAlert>
+    <NAlert v-else-if="olderPanel" type="info">
       {{ t('updates.olderPanel') }}
       <div><NButton text size="small" :disabled="routingDraft || scheduleDraft" @click="reloadPanel">{{ t('updates.reload') }}</NButton></div>
     </NAlert>
     <p v-else-if="!status" class="muted">{{ t(readFailed ? 'updates.readFailed' : 'updates.loading') }}</p>
-    <div v-else-if="mode !== 'recovery'" :class="{ 'update-body': mode !== 'unavailable' }">
+    <div v-else :class="{ 'update-body': mode !== 'unavailable' }">
       <p v-if="mode === 'unavailable'" class="muted">{{ t('updates.unavailable') }}</p>
-      <NAlert v-if="mode === 'package-managed'" type="info">{{ t('updates.packageManagedHint') }}</NAlert>
-      <template v-if="mode === 'installer'">
+      <template v-if="supported">
         <span v-if="status.checked_at && !status.check_failed && !status.latest" class="muted">{{ t('updates.upToDate') }}</span>
         <NAlert v-if="status.check_failed" type="warning">{{ t('updates.checkFailed') }}</NAlert>
 
@@ -226,10 +296,10 @@ function reloadPanel() {
           <NButton size="small" :disabled="locked" :loading="busy === 'check'" @click="run({ kind: 'check' })">
             {{ t('updates.check') }}
           </NButton>
-          <NButton v-if="status.latest" type="primary" size="small" :disabled="locked || routingDraft" @click="confirmRelease(status.latest, false)">
+          <NButton v-if="status.latest && !status.check_failed" type="primary" size="small" :disabled="locked || routingDraft" @click="confirmRelease(status.latest, false)">
             {{ t('updates.install') }}
           </NButton>
-          <NButton v-if="status.previous" size="small" :disabled="locked || routingDraft" @click="confirmRelease(status.previous, true)">
+          <NButton v-if="raw && status.previous" size="small" :disabled="locked || routingDraft" @click="confirmRelease(status.previous, true)">
             {{ t('updates.rollback') }}
           </NButton>
         </NSpace>
@@ -237,13 +307,28 @@ function reloadPanel() {
       </template>
 
       <NAlert v-if="status.job && (mode !== 'unavailable' || status.job.state === 'failed')" :type="status.job.state === 'failed' ? 'error' : status.job.state === 'success' ? 'success' : 'info'">
-        {{ t(status.demo && status.job.state === 'running' ? 'updates.demoRunning' : `updates.job.${status.job.state}`, { version: status.job.target }) }}
+        {{ jobMessage ? t(jobMessage.key, jobMessage.params) : '' }}
         <div v-if="status.job.state === 'success' && !status.demo">
           <NButton text size="small" :disabled="routingDraft || scheduleDraft" @click="reloadPanel">{{ t('updates.reload') }}</NButton>
         </div>
       </NAlert>
 
-      <div v-if="mode === 'installer'" class="update-schedule">
+      <div v-if="raw" class="update-schedule">
+        <template v-if="packageMigrationUnsupported">
+          <p class="muted">{{ t('updates.packageMigrationUnsupported') }}</p>
+        </template>
+        <template v-else>
+          <NCheckbox
+            :checked="savedMigration"
+            :disabled="locked"
+            aria-describedby="saved-package-migration-note"
+            @update:checked="changeMigration"
+          >{{ t('updates.migrateToPackage') }}</NCheckbox>
+          <p id="saved-package-migration-note" class="muted">{{ t('updates.migrateToPackageHint') }}</p>
+          <span v-if="busy === 'migration'" class="muted" role="status">{{ t('updates.savingMigration') }}</span>
+        </template>
+      </div>
+      <div v-if="supported" class="update-schedule">
         <NSpace align="center">
           <NSwitch v-model:value="enabled" :disabled="locked" :aria-label="t('updates.auto')" />
           <strong>{{ t('updates.auto') }}</strong>
@@ -257,8 +342,37 @@ function reloadPanel() {
         </NSpace>
         <span v-if="routerClock" class="muted">{{ t(status.demo ? 'updates.demoClock' : 'updates.routerTime', { time: routerClock }) }}</span>
       </div>
-      <NAlert v-if="mode !== 'unavailable' && error && !tokenAction" type="error">{{ error }}</NAlert>
     </div>
+    <NAlert v-if="error && !tokenAction" type="error" role="alert" class="update-error">{{ error }}</NAlert>
+    <NModal
+      :show="release !== undefined"
+      preset="card"
+      :title="t(release?.rollback ? 'updates.rollback' : 'updates.install')"
+      style="width: min(460px, 94vw)"
+      @update:show="value => { if (!value) release = undefined }"
+    >
+      <form v-if="release" class="update-body" @submit.prevent="installRelease">
+        <p>{{ t(status?.demo ? 'updates.demoConfirm' : 'updates.confirm', { version: release.target }) }}</p>
+        <template v-if="releaseMigrationChoice">
+          <NCheckbox v-model:checked="releaseMigration" aria-describedby="confirm-package-migration-note">
+            {{ t('updates.migrateToPackage') }}
+          </NCheckbox>
+          <p id="confirm-package-migration-note" class="muted">
+            {{ t(releaseMigration ? 'updates.confirmMigrationOn' : 'updates.confirmMigrationOff') }}
+          </p>
+        </template>
+        <NAlert v-if="releaseMigrationUnavailable" type="warning">{{ t('updates.packageUnavailable') }}</NAlert>
+        <NAlert v-else-if="!releaseReady" type="warning">
+          {{ t(routingDraft ? 'updates.unsavedRouting' : 'updates.stateChanged') }}
+        </NAlert>
+        <NSpace justify="end">
+          <NButton @click="release = undefined">{{ t('common.cancel') }}</NButton>
+          <NButton type="primary" attr-type="submit" :disabled="locked || !releaseReady">
+            {{ t(release.rollback ? 'updates.rollback' : 'updates.install') }}
+          </NButton>
+        </NSpace>
+      </form>
+    </NModal>
     <NModal
       :show="tokenAction !== undefined"
       preset="card"
@@ -327,5 +441,11 @@ function reloadPanel() {
 .update-schedule {
   border-top: 1px solid var(--line);
   padding-top: 12px;
+}
+.update-schedule > :deep(.n-checkbox) {
+  justify-self: start;
+}
+.update-error {
+  margin-top: 12px;
 }
 </style>

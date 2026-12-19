@@ -13,7 +13,7 @@
 
 Selective traffic routing and connection failover for Keenetic and Netcraze routers running Entware, and for OpenWrt. KeenProxy embeds [sing-box-lx](https://github.com/Leadaxe/sing-box-lx) and provides a Vue web panel.
 
-KeenProxy lets you choose which devices, domains, IP ranges, and countries use a tunnel, connect directly, or are blocked. The web panel shows router load and can install, schedule, or roll back releases on bootstrap-managed Entware and native OpenWrt installations. Router compatibility and protocol support depend on the firmware, kernel modules, and build tags. The project is experimental.
+KeenProxy lets you choose which devices, domains, IP ranges, and countries use a tunnel, connect directly, or are blocked. The web panel shows router load and can install or schedule updates on supported Entware and native OpenWrt installations. Rollback is available only for raw installations. Router compatibility and protocol support depend on the firmware, kernel modules, and build tags. The project is experimental.
 
 KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze and OpenWrt. Leave memory headroom for firmware and other services; this is not a guarantee that every workload fits. OpenWrt builds target x86-64, 32-bit x86 with SSE2, ARM32, ARM64, little-endian MIPS, and big-endian MIPS. [Router requirements](https://ordo-systems.github.io/keen-proxy/getting-started/#experimental-openwrt-support)
 
@@ -38,7 +38,7 @@ KeenProxy requires **at least 256 MiB of total router RAM** on Keenetic/Netcraze
 - YAML configuration, a shared draft/Apply workflow, import/export, and a previous-configuration backup.
 - Dark/light themes, responsive navigation, connection wizards, file import, and bulk group route changes.
 - Routing, audit, and system journals; connection statistics; and separate HTTP, verified HTTPS, and bounded transfer diagnostics. The panel can export a [diagnostic ZIP](docs/en/troubleshooting.md#download-the-diagnostic-zip).
-- [Panel updates](docs/en/getting-started.md#update-from-the-panel) for bootstrap installations, with optional scheduling and rollback. [Package installations](docs/en/getting-started.md#package-feeds) use their platform's package workflow instead.
+- [Panel updates](docs/en/getting-started.md#update-from-the-panel) with optional scheduling for raw and package installations. See [migration settings](docs/en/getting-started.md#migrate-to-packages) before updating a raw installation.
 
 ## How routing works
 
@@ -116,40 +116,55 @@ The managed installation paths are:
 
 OpenWrt `/var` is normally volatile; configuration and update preferences use persistent paths. The native starter configuration selects `br-lan`; change it if your LAN bridge has another name. Existing configuration is never rewritten to select a different bridge.
 
-On a prepared Entware router, install `curl` and a CA bundle if needed. Run these commands from the Entware root shell. [Router preparation guide](docs/en/getting-started.md#prepare-the-router)
+On a [prepared Entware router](docs/en/getting-started.md#prepare-the-router), install `curl` and CA certificates from your trusted Entware feed if needed. Run these commands from the Entware root shell:
 
 ```sh
 opkg update && opkg install curl ca-bundle ca-certificates
+```
+
+For the signed package path, install `openssl-util` from the trusted Entware feed. If compatible `iptables` and `iptables-restore` are missing, install Entware's `iptables` package. Check [firewall prerequisites](docs/en/getting-started.md#package-feeds) before proceeding. The transitional raw default and explicit `--raw` do not require `openssl-util` for package verification.
+
+```sh
+opkg update && opkg install openssl-util
+```
+
+If the compatible firewall tools are missing, run `opkg install iptables`.
+
+Then run the bootstrap:
+
+```sh
 curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | /opt/bin/sh
 ```
 
-The bootstrap defaults to GitHub's latest published stable release, selects the matching full/lite asset for one of the six release architectures, and verifies release files against `SHA256SUMS`. On Entware it installs missing `iptables` tools and registers and starts `/opt/etc/init.d/S99keenproxy`. TrustTunnel runs inside the embedded engine; no separate client is downloaded or supervised. The first start enables LAN DNS interception even with an empty routing policy. Stop any competing interceptor first.
+The bootstrap defaults to GitHub's latest published stable release. After the [signed-feed rollout](docs/en/getting-started.md#install-and-update-ownership), fresh installs default to signed packages. The transitional raw default does not save an opt-out, and `v1.1.1` has no signed packages. Pass `--raw` explicitly to stay outside package management and save the opt-out. The first start enables LAN DNS interception even with an empty routing policy. Stop any competing interceptor first.
 
-After successful installation or command-line update, the bootstrap prints the panel URL when available. Run `keenproxy --url` to display it again and `keenproxy --key` to print the current login token from the configured token file. These commands do not start the service or generate a token; use `--config /path/to/config.yaml` for a non-default configuration. Keep token output private. See [panel access](docs/en/user-guide.md#access-the-panel).
+Run `keenproxy --url` to look up the panel URL and `keenproxy --key` to print the current login token from the configured token file. These commands do not start the service or generate a token; use `--config /path/to/config.yaml` for a non-default configuration. Keep token output private. See [panel access](docs/en/user-guide.md#access-the-panel).
 
-For a bootstrap installation, run the same command again to update. Existing configuration and tokens are preserved. Select a specific published release with `--version` or choose the smaller build with `--lite`:
+Select a published release with `--version` and choose the smaller build on a fresh install with `--lite`. For a known raw target, explicitly select `--raw`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | /opt/bin/sh -s -- --version vX.Y.Z --lite
+curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | /opt/bin/sh -s -- --raw --version vX.Y.Z --lite
 ```
 
 Replace `vX.Y.Z` with a real release tag. The release must contain the binary, `install.sh`, `S99keenproxy`, and `SHA256SUMS`. If assets are still publishing, retry when they are available. Check or stop the service with `/opt/etc/init.d/S99keenproxy status` or `/opt/etc/init.d/S99keenproxy stop`.
 
-For **native OpenWrt without Entware**, install `curl` and CA certificates if they are missing, then run the bootstrap with `/bin/sh`; see the [native installation guide](docs/en/getting-started.md#native-openwrt-installation). It installs `/usr/bin/keenproxy`, enables `/etc/init.d/keenproxy` under procd, and supports panel updates on all six release architectures. On install or update, a missing `flock` is installed from the configured feeds before downloading the release. With the default `iptables` backend, the bootstrap checks IPv4 REDIRECT support and installs missing compatible firewall packages before taking the service lock or stopping a running service. It preserves an existing iptables backend, does not change firewall4 configuration, and does not modify Entware. Rollback and uninstall leave installed packages in place.
+For **native OpenWrt without Entware**, see the [native installation guide](docs/en/getting-started.md#native-openwrt-installation) for prerequisites, then run the bootstrap with `/bin/sh`. Native installations use `/usr/bin/keenproxy` and `/etc/init.d/keenproxy` under procd.
 
 On firewall4-based OpenWrt, [native nftables interception](docs/en/getting-started.md#openwrt-firewall-backend) is opt-in. Keep the iptables tools for protected updates even when using the native backend.
 
-Native releases must also contain the checksummed `keenproxy.openwrt` service asset. A release predating that asset cannot be installed or selected as a native rollback target.
+Raw native releases must contain the checksummed `keenproxy.openwrt` service asset. A release predating that asset cannot be installed or selected as a raw native rollback target.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ordo-systems/keen-proxy/main/tools/bootstrap.sh | KEENPROXY_PLATFORM=openwrt /bin/sh
 ```
 
-Use `keenproxy --key -config /etc/keenproxy/config.yaml` and `keenproxy --url -config /etc/keenproxy/config.yaml` for native configuration; the standalone CLI's default configuration path remains the Entware path. Service commands are `/etc/init.d/keenproxy status`, `start`, `stop`, and `restart`. To uninstall, rerun the native command with `/bin/sh -s -- --uninstall`; settings, tokens, and updater preferences are retained. Existing managed Entware installations on OpenWrt are not automatically migrated.
+Use `keenproxy --key -config /etc/keenproxy/config.yaml` and `keenproxy --url -config /etc/keenproxy/config.yaml` for native configuration; the standalone CLI's default configuration path remains the Entware path. Service commands are `/etc/init.d/keenproxy status`, `start`, `stop`, and `restart`. For a raw installation only, uninstall by rerunning the native command with `/bin/sh -s -- --uninstall`.
 
 Native OpenWrt bootstrap uninstall requires executable `/usr/sbin/nft` to check for a leftover table, even with the `iptables` backend.
 
-If a signed feed is available for your platform and architecture, see [package setup and migration](docs/en/getting-started.md#package-feeds). Migration is an explicit choice in a manual update, never a scheduled action. Do not use the bootstrap to update or remove a package-managed installation.
+**Already running a raw installation?** With the supporting updater, the next eligible update can migrate it to a package, including on an already-enabled schedule without anyone opening the panel. `v1.1.1` cannot save the opt-out; its ordinary update stays raw and the new policy applies from the following update. See [how to keep it raw or re-enable migration](docs/en/getting-started.md#migrate-to-packages). Remove package installations with the [targeted package-manager command](docs/en/getting-started.md#uninstall), not the raw uninstaller.
+
+On Entware, [direct `opkg` updates](docs/en/getting-started.md#entware-native-updates) require a published compatible feed and verified downloader TLS. Upgrade only the installed KeenProxy package. [Bootstrap and panel updates](docs/en/getting-started.md#entware), including scheduled updates, verify the cached index with the pinned RSA key and check the candidate before invoking stock `opkg` by package name. This check does not pin selection atomically.
 
 To remove an Entware installation managed by the bootstrap:
 

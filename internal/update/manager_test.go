@@ -52,16 +52,34 @@ func fixtureManager(t *testing.T) *Manager {
 	return &Manager{metadata: metadata, dir: dir, log: slog.Default(), arch: "arm64"}
 }
 
+func writeRawOptOutFixture(t *testing.T, m *Manager) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(filepath.Dir(m.metadata), "raw-only"), []byte("1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func samePreferenceValues(got, want Preferences) bool {
+	if got.Enabled != want.Enabled || got.Time != want.Time {
+		return false
+	}
+	if got.MigrateToPackage == nil || want.MigrateToPackage == nil {
+		return got.MigrateToPackage == nil && want.MigrateToPackage == nil
+	}
+	return *got.MigrateToPackage == *want.MigrateToPackage
+}
+
 func TestPackageOwnershipBlocksReleaseOperations(t *testing.T) {
 	for _, tc := range []struct {
 		name, marker, contents string
 		managed                bool
+		blocked                error
 	}{
-		{"full", "package-owner", "keenproxy\n", true},
-		{"lite", "package-owner", "keenproxy-lite\n", true},
-		{"unknown owner", "package-owner", "unexpected\n", false},
-		{"handoff in progress", "migration-in-progress", "", false},
-		{"fresh install in progress", "package-install-in-progress", "", false},
+		{"full", "package-owner", "keenproxy\n", true, nil},
+		{"lite", "package-owner", "keenproxy-lite\n", true, nil},
+		{"unknown owner", "package-owner", "unexpected\n", false, ErrUnavailable},
+		{"handoff in progress", "migration-in-progress", "", false, ErrBusy},
+		{"fresh install in progress", "package-install-in-progress", "", false, ErrBusy},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := fixtureManager(t)
@@ -75,11 +93,14 @@ func TestPackageOwnershipBlocksReleaseOperations(t *testing.T) {
 			}
 			m.checked = time.Time{}
 			m.client = &http.Client{Transport: releaseTransport(func(*http.Request) (*http.Response, error) {
-				t.Fatal("package ownership did not suppress release checks")
+				if tc.blocked == nil {
+					return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}
+				t.Fatal("blocked ownership opened a release check")
 				return nil, nil
 			})}
 			m.start = func(installState, releaseIdentity) error {
-				t.Fatal("package ownership did not suppress the bootstrap worker")
+				t.Fatal("ownership accepted a raw bootstrap worker")
 				return nil
 			}
 			now := time.Date(2026, 11, 7, 4, 30, 0, 0, time.Local)
@@ -91,38 +112,58 @@ func TestPackageOwnershipBlocksReleaseOperations(t *testing.T) {
 				t.Fatal(err)
 			}
 			m.Check(context.Background(), true)
-			if got := m.Status(); got.Available || got.Previous != "" || got.Latest != "" ||
-				got.Preferences.Enabled || got.Current != "v0.4.0" {
-				t.Fatalf("release operations still offered: %+v", got)
+			got := m.Status()
+			if tc.blocked != nil {
+				if got.Available || got.Previous != "" || got.Latest != "" ||
+					got.Preferences.Enabled || got.Current != "v0.4.0" {
+					t.Fatalf("blocked ownership still offered updates: %+v", got)
+				}
+				if err := m.SetPreferences(Preferences{Time: "08:00"}); !errors.Is(err, tc.blocked) {
+					t.Fatalf("schedule change = %v, want %v", err, tc.blocked)
+				}
+				for _, rollback := range []bool{false, true} {
+					target := "v0.5.0"
+					if rollback {
+						target = "v0.3.0"
+					}
+					if err := m.Start(target, rollback); !errors.Is(err, tc.blocked) {
+						t.Fatalf("blocked release %s = %v, want %v", target, err, tc.blocked)
+					}
+				}
+				if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, tc.blocked) {
+					t.Fatalf("blocked migration = %v, want %v", err, tc.blocked)
+				}
+				if m.scheduled(context.Background(), func() time.Time { return now }) {
+					t.Fatal("scheduler requested a retry despite the marker")
+				}
+				if saved, err := m.settings(); err != nil || !samePreferenceValues(saved.Preferences, prefs) || saved.AttemptDate != "" {
+					t.Fatalf("blocked operations modified scheduling state: %+v, %v", saved, err)
+				}
+				return
 			}
-			status, err := json.Marshal(m.Status())
+			if !got.Available || !got.PackageManaged || got.Previous != "" || got.Latest != "" ||
+				got.PackageMigrationAvailable || got.Current != "v0.4.0" {
+				t.Fatalf("package-owned status is wrong: %+v", got)
+			}
+			status, err := json.Marshal(got)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if bytes.Contains(status, []byte(`"package_managed":true`)) != tc.managed ||
+			if !bytes.Contains(status, []byte(`"package_managed":true`)) ||
 				bytes.Contains(status, []byte(`"package_migration_available"`)) {
 				t.Fatalf("incorrect package ownership status: %s", status)
 			}
-			if err := m.SetPreferences(Preferences{Time: "08:00"}); err == nil {
-				t.Fatal("accepted a schedule change despite the marker")
+			if err := m.SetPreferences(Preferences{Enabled: true, Time: "08:00"}); err != nil {
+				t.Fatalf("schedule change on package-managed install failed: %v", err)
 			}
-			for _, rollback := range []bool{false, true} {
-				target := "v0.5.0"
-				if rollback {
-					target = "v0.3.0"
-				}
-				if err := m.Start(target, rollback); err == nil {
-					t.Fatalf("accepted release %s despite the marker", target)
-				}
+			if err := m.Start("v0.3.0", true); !errors.Is(err, ErrTarget) {
+				t.Fatalf("package-managed rollback = %v, want ErrTarget", err)
 			}
-			if err := m.MigrateToPackage("v0.5.0"); err == nil {
-				t.Fatal("accepted migration despite the marker")
+			if err := m.Start("v0.5.0", false); !errors.Is(err, ErrTarget) {
+				t.Fatalf("package update without compatible assets = %v, want ErrTarget", err)
 			}
-			if m.scheduled(context.Background(), func() time.Time { return now }) {
-				t.Fatal("scheduler requested a retry despite the marker")
-			}
-			if saved, err := m.settings(); err != nil || saved.Preferences != prefs || saved.AttemptDate != "" {
-				t.Fatalf("blocked operations modified scheduling state: %+v, %v", saved, err)
+			if err := m.MigrateToPackage("v0.5.0"); !errors.Is(err, ErrMigrationUnavailable) {
+				t.Fatalf("package-managed migration = %v, want ErrMigrationUnavailable", err)
 			}
 		})
 	}
@@ -178,6 +219,7 @@ func TestLargeReleaseEnumeratesMigrationAssets(t *testing.T) {
 
 func TestScheduledInstallRefreshesReleaseAndPersistsAttempt(t *testing.T) {
 	m := fixtureManager(t)
+	writeRawOptOutFixture(t, m)
 	now := time.Date(2026, 11, 7, 4, 30, 0, 0, time.Local)
 	var checks, starts int
 	m.client = &http.Client{Transport: releaseTransport(func(r *http.Request) (*http.Response, error) {
@@ -221,6 +263,7 @@ func TestScheduledInstallRefreshesReleaseAndPersistsAttempt(t *testing.T) {
 
 func TestScheduledInstallDoesNotStartAfterMinute(t *testing.T) {
 	m := fixtureManager(t)
+	writeRawOptOutFixture(t, m)
 	now := time.Date(2026, 11, 7, 4, 30, 55, 0, time.Local)
 	if err := m.SetPreferences(Preferences{Enabled: true, Time: "04:30"}); err != nil {
 		t.Fatal(err)
@@ -244,6 +287,7 @@ func TestScheduledInstallDoesNotStartAfterMinute(t *testing.T) {
 
 func TestScheduledInstallWarnsWhenBusyRecoveryFails(t *testing.T) {
 	m := fixtureManager(t)
+	writeRawOptOutFixture(t, m)
 	var logs bytes.Buffer
 	m.log = slog.New(slog.NewTextHandler(&logs, nil))
 	now := time.Date(2026, 11, 7, 4, 30, 0, 0, time.Local)
@@ -291,8 +335,9 @@ func TestRollbackDisablesAutoInstallOnlyWhenAccepted(t *testing.T) {
 	if err := m.Start("v0.3.0", true); !errors.Is(err, ErrBusy) {
 		t.Fatalf("expected busy: %v", err)
 	}
-	if m.Status().Preferences != prefs {
-		t.Fatal("failed launch changed preferences")
+	wantPrefs := Preferences{Enabled: true, Time: "04:30", MigrateToPackage: preferenceBool(true)}
+	if got := m.Status().Preferences; !samePreferenceValues(got, wantPrefs) {
+		t.Fatalf("failed launch changed preferences: %+v", got)
 	}
 	m.start = func(current installState, target releaseIdentity) error {
 		if current.Current != "v0.4.0" || target != (releaseIdentity{tag: "v0.3.0", variant: "full"}) {
@@ -327,6 +372,7 @@ func TestSchedulerStopsWhenServiceStops(t *testing.T) {
 func TestSchedulerRetriesBusyAfterStartupCheckCrossesMinute(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := fixtureManager(t)
+		writeRawOptOutFixture(t, m)
 		time.Sleep(55 * time.Second)
 		dueAt := time.Now().Truncate(time.Minute).Add(time.Minute)
 		if err := m.SetPreferences(Preferences{Enabled: true, Time: dueAt.Format("15:04")}); err != nil {
@@ -506,7 +552,9 @@ func TestNativeRollbackNotAdvertisedWithoutProcdAsset(t *testing.T) {
 				if err := m.Start(previousTag, true); !errors.Is(err, ErrTarget) {
 					t.Fatalf("native rollback was not rejected: %v", err)
 				}
-				if s := m.Status(); s.Previous != "" || s.Preferences != prefs || starts != 0 {
+				wantPrefs := prefs
+				wantPrefs.MigrateToPackage = preferenceBool(true)
+				if s := m.Status(); s.Previous != "" || !samePreferenceValues(s.Preferences, wantPrefs) || starts != 0 {
 					t.Fatalf("unavailable rollback advertised or changed state: %+v, starts=%d", s, starts)
 				}
 			}
@@ -631,8 +679,9 @@ func TestPreferencesRecoveryFromEmptyCorruptOrInvalidContent(t *testing.T) {
 			}
 
 			// Repeated status/scheduler reads return safe defaults and emit one bounded warning.
+			wantDefault := Preferences{Enabled: false, Time: defaultTime, MigrateToPackage: preferenceBool(true)}
 			for range 2 {
-				if got := m.Status().Preferences; got != (Preferences{Enabled: false, Time: defaultTime}) {
+				if got := m.Status().Preferences; !samePreferenceValues(got, wantDefault) {
 					t.Fatalf("Status().Preferences = %+v, want disabled default", got)
 				}
 			}
@@ -649,7 +698,8 @@ func TestPreferencesRecoveryFromEmptyCorruptOrInvalidContent(t *testing.T) {
 			if err := m.SetPreferences(want); err != nil {
 				t.Fatalf("SetPreferences failed on corrupt file: %v", err)
 			}
-			if got := m.Status().Preferences; got != want {
+			want.MigrateToPackage = preferenceBool(true)
+			if got := m.Status().Preferences; !samePreferenceValues(got, want) {
 				t.Fatalf("Status().Preferences after repair = %+v, want %+v", got, want)
 			}
 
@@ -671,7 +721,7 @@ func TestPreferencesRecoveryFromEmptyCorruptOrInvalidContent(t *testing.T) {
 			if starts != 1 {
 				t.Fatalf("rollback starts = %d, want 1", starts)
 			}
-			if got := m.Status().Preferences; got != (Preferences{Enabled: false, Time: defaultTime}) {
+			if got := m.Status().Preferences; !samePreferenceValues(got, wantDefault) {
 				t.Fatalf("Status().Preferences after rollback = %+v, want disabled default", got)
 			}
 			if count := strings.Count(logs.String(), "level=WARN"); count != 2 {
@@ -805,8 +855,10 @@ func TestWritePrivateSyncsFileAndDirAndPropagatesErrors(t *testing.T) {
 		if string(afterBytes) != string(beforeBytes) {
 			t.Fatalf("existing file changed on sync failure: got %q, want %q", afterBytes, beforeBytes)
 		}
-		if got := m.Status().Preferences; got != initial {
-			t.Fatalf("Status().Preferences = %+v, want %+v", got, initial)
+		want := initial
+		want.MigrateToPackage = preferenceBool(true)
+		if got := m.Status().Preferences; !samePreferenceValues(got, want) {
+			t.Fatalf("Status().Preferences = %+v, want %+v", got, want)
 		}
 		assertNoTempFiles(t, m.dir)
 	})

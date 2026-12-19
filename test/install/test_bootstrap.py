@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -65,6 +66,7 @@ printf '%s\\n' "$url" >> "$REQUESTS"
 case "$url" in
     */releases/latest) cat "$FIXTURES/latest"; exit ;;
     */main/version.txt) path=version.txt ;;
+    */main/tools/package-install.sh) path=main/tools/package-install.sh ;;
     */releases/download/*) path=${url#*/releases/download/} ;;
     *) exit 22 ;;
 esac
@@ -136,6 +138,13 @@ esac''')
             for p in sorted(folder.iterdir()) if p.name != 'SHA256SUMS'))
 
     def install(self, *args):
+        # Existing installer fixtures cover the raw transaction explicitly.
+        # Legacy worker/panel argv must keep its real shape without a synthetic
+        # --raw flag, so omitted --lite still selects the Full target there.
+        legacy = any(arg in ('--expect-current', '--expect-variant', '--no-pkg-install',
+                             '--require-guard', '--without-trusttunnel') for arg in args)
+        if self.bootstrap_script.resolve() == (ROOT / 'tools/bootstrap.sh').resolve() and not legacy:
+            args = ('--raw', *args)
         return self.bootstrap(*args)
 
     def bootstrap(self, *args, shell='sh'):
@@ -143,6 +152,43 @@ esac''')
             return subprocess.run([shell, '-s', '--', *args],
                                   stdin=script, env=self.env, capture_output=True,
                                   text=True, timeout=20)
+
+    def private_bootstrap(self, package_default, installer_sha=None, name=None):
+        script = (ROOT / 'tools/bootstrap.sh').read_text()
+        script, count = re.subn(r'(?m)^package_default=[01]$',
+                                f'package_default={package_default}', script)
+        self.assertEqual(count, 1)
+        if installer_sha is not None:
+            script, count = re.subn(r'(?m)^package_installer_sha256=\S+$',
+                                    f'package_installer_sha256={installer_sha}', script)
+            self.assertEqual(count, 1)
+        path = self.root / (name or f'bootstrap-{package_default}.sh')
+        path.write_text(script)
+        return path
+
+    def package_installer(self, body='echo fixture-installer "$*" >> "$KEENPROXY_PREFIX/installer-calls"'):
+        path = self.mirror / 'main/tools/package-install.sh'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('#!/bin/sh\n' + body + '\n')
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def add_package_assets(self, tag, *, files=None):
+        folder = self.mirror / tag
+        defaults = {
+            'keenproxy.pem': b'fixture pem key\n',
+            'keenproxy.pub': b'fixture usign key\n',
+            'Packages.gz': b'fixture package index\n',
+            'Packages.rsa': b'fixture rsa signature\n',
+            'Packages.sig': b'fixture usign signature\n',
+        }
+        if files is not None:
+            defaults.update(files)
+        for name, content in defaults.items():
+            path = folder / name
+            if not path.exists():
+                path.write_bytes(content)
+        self.write_checksums(folder)
+        return folder
 
     def install_without_system_flock(self, *args, packaged, busybox=False):
         flock = shutil.which('flock', path=self.env['PATH'])
@@ -229,16 +275,27 @@ os.execv(sys.argv[1], sys.argv[1:])
 ' "$REAL_FLOCK" "$@"
 ''')
 
+        def attempt_output(proc, timeout=None):
+            if timeout is not None:
+                proc.wait(timeout=timeout)
+            return (proc.fixture_stdout.read_text(),
+                    proc.fixture_stderr.read_text())
+
         @contextmanager
         def attempt(label):
             ready = self.root / label
-            with self.bootstrap_script.open('rb') as script:
-                proc = subprocess.Popen(
-                    ['sh', '-s', '--', *args], env=dict(
-                        self.env, START_GATE=str(gate), START_READY=str(ready),
-                        LOCK_HOLDER_PID_FILE=str(ready.with_suffix('.pid'))),
-                    stdin=script, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                    start_new_session=True)
+            stdout_path = self.root / f'{label}.stdout'
+            stderr_path = self.root / f'{label}.stderr'
+            with open(stdout_path, 'wb') as out, open(stderr_path, 'wb') as err:
+                with self.bootstrap_script.open('rb') as script:
+                    proc = subprocess.Popen(
+                        ['sh', '-s', '--', *args], env=dict(
+                            self.env, START_GATE=str(gate), START_READY=str(ready),
+                            LOCK_HOLDER_PID_FILE=str(ready.with_suffix('.pid'))),
+                        stdin=script, stdout=out, stderr=err,
+                        start_new_session=True)
+            proc.fixture_stdout = stdout_path
+            proc.fixture_stderr = stderr_path
             try:
                 yield proc, ready
             finally:
@@ -246,7 +303,7 @@ os.execv(sys.argv[1], sys.argv[1:])
                     os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                proc.communicate(timeout=5)
+                proc.wait(timeout=5)
 
         def wait_until(condition):
             deadline = time.monotonic() + 5
@@ -316,10 +373,10 @@ exit 6''')
             wait_until(lambda: any(ready.exists() and other.poll() is not None
                                    for (_, ready), (other, _) in ((a, b), (b, a))))
             (winner, ready), (loser, _) = (a, b) if a[1].exists() else (b, a)
-            self.assertNotEqual(loser.returncode, 0)
-            self.assertIn('installer lock is in use', loser.communicate()[1])
+            self.assertNotEqual(loser.wait(timeout=5), 0)
+            self.assertIn('installer lock is in use', attempt_output(loser)[1])
             os.write(gate_fd, b'continue\n')
-            stdout, stderr = winner.communicate(timeout=5)
+            stdout, stderr = attempt_output(winner, timeout=5)
             self.assert_panel_access(subprocess.CompletedProcess(winner.args, winner.returncode, stdout, stderr))
             os.kill(int(ready.with_suffix('.daemon').read_text()), 0)
             self.assert_panel_access(self.install(*args))  # The detached process is still alive.
@@ -485,6 +542,7 @@ class BootstrapTest(BootstrapFixture):
         self.assert_panel_access(self.install())
         self.release('v1.2.4')
         self.executable(self.prefix / 'bin/opkg', '''
+case "$*" in *' status keenproxy'|*' status keenproxy-lite') exit 0 ;; esac
 printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
 case "$*" in
     update) exit 0 ;;
@@ -502,6 +560,7 @@ esac''')
         for name in ('iptables', 'iptables-restore'):
             (self.prefix / 'sbin' / name).unlink()
         self.executable(self.prefix / 'bin/opkg', '''
+case "$*" in *' status keenproxy'|*' status keenproxy-lite') exit 0 ;; esac
 printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
 case "$*" in
     update) exit 0 ;;
@@ -523,6 +582,7 @@ esac''')
         self.assert_panel_access(self.install())
         self.release('v1.2.4')
         self.executable(self.prefix / 'bin/opkg', '''
+case "$*" in *' status keenproxy'|*' status keenproxy-lite') exit 0 ;; esac
 printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
 exit 0''')
         result = self.install_without_system_flock(
@@ -543,6 +603,7 @@ exit 0''')
         (self.prefix / 'sbin/iptables').unlink()
         self.release('v1.2.4')
         self.executable(self.prefix / 'bin/opkg', '''
+case "$*" in *' status keenproxy'|*' status keenproxy-lite') exit 0 ;; esac
 printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
 exit 0''')
         result = self.install(
@@ -562,6 +623,7 @@ exit 0''')
         self.assert_panel_access(self.install())
         self.release('v1.2.4')
         self.executable(self.prefix / 'bin/opkg', '''
+case "$*" in *' status keenproxy'|*' status keenproxy-lite') exit 0 ;; esac
 printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
 exit 1''')
         result = self.install(
@@ -581,6 +643,7 @@ exit 1''')
         self.assert_panel_access(self.install())
         (self.prefix / 'sbin/iptables').unlink()
         self.executable(self.prefix / 'bin/opkg', '''
+case "$*" in *' status keenproxy'|*' status keenproxy-lite') exit 0 ;; esac
 printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
 exit 0''')
         folder = self.release('v1.2.4', dry_run='''
@@ -608,6 +671,7 @@ exit 1
         first = self.release('v1.2.3', stop='touch "$KEENPROXY_PREFIX/service-stopped"; rm -f "$state"')
         self.assert_panel_access(self.install())
         self.executable(self.prefix / 'bin/opkg', '''
+case "$*" in *' status keenproxy'|*' status keenproxy-lite') exit 0 ;; esac
 printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/package-calls"
 exit 0''')
         folder = self.release('v0.10.2').parent
@@ -664,7 +728,7 @@ printf '%s\\n' "$*" >> "$KEENPROXY_PREFIX/fallback"
 
     def test_unsupported_architecture_delegates_to_release_bootstrap(self):
         folder = self.release('v0.10.2').parent
-        (folder / 'bootstrap.sh').write_text('test "$*" = "--version v0.10.2"\n')
+        (folder / 'bootstrap.sh').write_text('test "$*" = "--version v0.10.2 --raw"\n')
         self.write_checksums(folder)
         self.env['CPU'] = 'unsupported'
         # An inherited asset name must not act as a cleanup path.
@@ -756,7 +820,9 @@ esac''')
         self.executable(client, 'exit 0')
         before = self.requests.read_bytes()
         self.command('curl', 'echo attempted >> "$REQUESTS"; exit 6')
-        self.executable(self.prefix / 'bin/opkg', 'touch "$KEENPROXY_PREFIX/unexpected-opkg"; exit 1')
+        self.executable(self.prefix / 'bin/opkg', '''
+case "$*" in *' status keenproxy'|*' status keenproxy-lite') exit 0 ;; esac
+touch "$KEENPROXY_PREFIX/unexpected-opkg"; exit 1''')
         lock = self.prefix / 'var/lock/keenproxy-install.lock'
         action_lock = self.prefix / 'var/run/keenproxy/action.lock'
         installer_target = '.keenproxy-install-v1/keenproxy-install.lock'

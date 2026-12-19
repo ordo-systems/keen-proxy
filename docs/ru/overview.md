@@ -11,7 +11,7 @@ KeenProxy — экспериментальное приложение для м�
 - **Освоить интерфейс:** пройдите [руководство со скриншотами](user-guide.md).
 - **Разобраться в правилах:** прочитайте [о маршрутизации и DNS](routing.md).
 - **Собрать данные о сбое:** скачайте [диагностический ZIP с журналами](troubleshooting.md#download-the-diagnostic-zip) из панели роутера.
-- **Управлять версиями:** прочитайте [как обновлять и откатывать установки через bootstrap из панели](getting-started.md#update-from-the-panel) или [как пользоваться подписанными пакетами](getting-started.md#package-feeds).
+- **Управлять версиями:** прочитайте об [обновлении и расписании в панели](getting-started.md#update-from-the-panel), [переходе на пакет](getting-started.md#migrate-to-packages) и [подписанных репозиториях](getting-started.md#package-feeds).
 
 ## Основная идея
 

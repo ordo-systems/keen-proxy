@@ -11,7 +11,7 @@ KeenProxy is an experimental routing application for Keenetic and Netcraze route
 - **Learn the workflow:** follow the [illustrated user guide](user-guide.md).
 - **Understand policy:** read [Routing and DNS](routing.md).
 - **Collect evidence:** use [Diagnostics and journal export](troubleshooting.md#download-the-diagnostic-zip) when reporting a router issue.
-- **Manage releases:** see [bootstrap updates and rollback from the panel](getting-started.md#update-from-the-panel) or [signed package feeds](getting-started.md#package-feeds).
+- **Manage releases:** see [panel updates and scheduling](getting-started.md#update-from-the-panel), [raw-to-package migration](getting-started.md#migrate-to-packages), and [signed package feeds](getting-started.md#package-feeds).
 
 ## The core idea
 

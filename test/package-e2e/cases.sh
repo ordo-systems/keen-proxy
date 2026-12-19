@@ -110,6 +110,13 @@ KEENPROXY_USIGN_SECRET_KEY="$work/usign.key" KEENPROXY_USIGN_PUBLIC_KEY="$work/u
 cp packages/keys/* release/
 cp packages/feed/* release/
 (cd release; sha256sum keenproxy.pem keenproxy.pub *.apk *.adb *.ipk Packages.* >> SHA256SUMS)
+# Pin the private installer copy to the exact disposable public key bytes.
+pub_sha256=$(sha256sum release/keenproxy.pub | awk '{print $1}')
+pem_sha256=$(sha256sum release/keenproxy.pem | awk '{print $1}')
+sed -E \
+    -e "s/^trusted_pub_sha256=.*/trusted_pub_sha256=$pub_sha256/" \
+    -e "s/^trusted_pem_sha256=.*/trusted_pem_sha256=$pem_sha256/" \
+    /src/tools/package-install.sh > "$work/package-install.sh"
 
 # OpenWrt's apk build uses wget for repository downloads. Do not stub apk:
 # both transports hand the original bytes to the real resolver/verifier.
@@ -122,17 +129,17 @@ while [ "$#" -gt 0 ]; do
         -o|-O) destination=$2; shift ;;
         --proto|--proto-redir|--connect-timeout|--max-time|--retry|-T) shift ;;
         -fsSL|-q) ;;
-        https://github.com/ordo-systems/keen-proxy/releases/*) url=$1 ;;
+        https://github.com/ordo-systems/keen-proxy/releases/*|https://fixture.invalid/openwrt/*) url=$1 ;;
         *) echo "Unexpected transport option: $1" >&2; exit 2 ;;
     esac
     shift
 done
 base=https://github.com/ordo-systems/keen-proxy/releases
 case "$url" in
-    "$base"/download/v1.2.4/*|"$base"/latest/download/*) asset=${url##*/} ;;
+    "$base"/download/v1.2.4/*|"$base"/latest/download/*) asset=${url##*/}; file=$PACKAGE_E2E_FEED/$asset ;;
+    https://fixture.invalid/openwrt/*) asset=${url##*/}; file=/tmp/keenproxy-package-e2e/openwrt-fixture/feed/$asset ;;
     *) echo "Unexpected release URL: $url" >&2; exit 2 ;;
 esac
-file=$PACKAGE_E2E_FEED/$asset
 printf '%s %s\n' "${0##*/}" "$asset" >> /tmp/keenproxy-package-e2e/transport.log
 if [ "$destination" = - ]; then cat "$file"; else cp "$file" "$destination"; fi
 EOF
@@ -162,10 +169,14 @@ barrier=barrier-$family
 case "$*" in
     '--version') printf '%s v1.8.9 (nf_tables)\n' "$family" ;;
     '-t nat -S'|'-w -t nat -S') echo '-P PREROUTING ACCEPT' ;;
-    '-w -t filter -C FORWARD '*) test -f "$barrier" ;;
+    '-w -t filter -C FORWARD '*)
+        if [ -f "$barrier" ]; then exit 0; fi
+        printf '%s: Bad rule (does a matching rule exist in that chain?).\n' "$family" >&2
+        exit 1 ;;
     '-w -t filter -I FORWARD '*) test -f running; touch "$barrier"; echo "barrier-up:$family" >> actions ;;
     '-w -t filter -D FORWARD '*) test -f running; rm "$barrier"; echo "barrier-down:$family" >> actions ;;
     '-w -t filter -S FORWARD')
+        echo '-P FORWARD ACCEPT'
         if [ -f "$barrier" ]; then
             echo '-A FORWARD -m comment --comment keenproxy-release-guard -j DROP'
         fi ;;
@@ -200,7 +211,7 @@ printf "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='25.12.0'\n" > /etc/openwrt_releas
 apk --repositories-file /dev/null add --initdb
 apk add "${prereqs[@]}"
 
-installer() { sh -s -- --version "$tag" "$@" < /src/tools/package-install.sh; }
+installer() { sh -s -- --version "$tag" "$@" < "$work/package-install.sh"; }
 migrate() { installer --migrate --expect-current v1.2.3 --expect-variant full; }
 old_release() {
     mkdir -p "$share" /etc/keenproxy
@@ -324,6 +335,14 @@ test -z "$(apk list --installed keenproxy)"
 apk --repositories-file /dev/null del "${prereqs[@]}"
 
 printf "DISTRIB_ID='OpenWrt'\nDISTRIB_RELEASE='24.10.5'\n" > /etc/openwrt_release
+# Replace the Debian aliases with the ordinary directories under OpenWrt's
+# writable /var. The native installer intentionally rejects those aliases.
+for state_dir in run lock; do
+    if [[ -L /var/$state_dir ]]; then
+        unlink "/var/$state_dir"
+        mkdir "/var/$state_dir"
+    fi
+done
 mkdir -p /etc/opkg/keys
 install -m 644 "$stock/keys/openwrt.pub" \
     "/etc/opkg/keys/$(usign -F -p "$stock/keys/openwrt.pub")"
@@ -334,7 +353,7 @@ lists_dir ext /usr/lib/opkg/lists
 arch all 1
 arch $arch 10
 option check_signature
-src/gz openwrt_fixture file://$stock/feed
+src/gz openwrt_fixture https://fixture.invalid/openwrt
 EOF
 opkg update
 opkg install "${prereqs[@]}"

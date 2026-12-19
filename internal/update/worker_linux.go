@@ -31,24 +31,77 @@ printf '%s %s\n' "$result" "$target" > "$tmp" && mv -f "$tmp" "$job"
 `
 
 func (m *Manager) launch(current installState, target releaseIdentity) error {
-	return m.startWorker(current, target, tools.Bootstrap, false)
+	return m.startWorkerMode(current, target, tools.Bootstrap, workerRaw)
 }
 
+func (m *Manager) launchMigration(current installState, target releaseIdentity) error {
+	return m.startWorkerMode(current, target, tools.PackageInstall, workerMigratePreferred)
+}
+
+func (m *Manager) launchMigrationOverride(current installState, target releaseIdentity) error {
+	return m.startWorkerMode(current, target, tools.PackageInstall, workerMigrateExplicit)
+}
+
+func (m *Manager) launchUpgrade(current installState, target releaseIdentity) error {
+	return m.startWorkerMode(current, target, tools.PackageInstall, workerUpgrade)
+}
+
+// launchPackage is retained for the existing explicit migration path.
 func (m *Manager) launchPackage(current installState, target releaseIdentity) error {
-	return m.startWorker(current, target, tools.PackageInstall, true)
+	return m.launchMigrationOverride(current, target)
 }
 
 func (m *Manager) startWorker(current installState, target releaseIdentity, installer []byte, migrate bool) error {
+	mode := workerRaw
+	if migrate {
+		mode = workerMigratePreferred
+	}
+	return m.startWorkerMode(current, target, installer, mode)
+}
+
+func (m *Manager) startWorkerMode(current installState, target releaseIdentity, installer []byte, mode workerMode) error {
 	lock, err := m.lock(unix.LOCK_EX)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if _, _, blocked := m.packageState(); blocked != nil {
+	managed, _, blocked := m.packageState()
+	if blocked != nil {
 		return blocked
 	}
-	if migrate && (!m.canMigrate() || m.installed() != current) {
-		return ErrMigrationUnavailable
+	rawOnly, err := m.rawOnlyState()
+	if err != nil {
+		return err
+	}
+	switch mode {
+	case workerRaw:
+		if managed {
+			return ErrPackageManaged
+		}
+	case workerMigratePreferred:
+		if managed || rawOnly || !m.canMigrate() || m.installed() != current {
+			return ErrMigrationUnavailable
+		}
+		if target.variant != current.Variant || target.tag != m.candidate(current, false) {
+			return ErrTarget
+		}
+	case workerMigrateExplicit:
+		if managed || !m.canMigrate() || m.installed() != current {
+			return ErrMigrationUnavailable
+		}
+		if target.variant != current.Variant || target.tag != m.candidate(current, false) {
+			return ErrTarget
+		}
+	case workerUpgrade:
+		if !managed {
+			return ErrUnavailable
+		}
+		if target.variant != current.Variant || m.installed() != current ||
+			target.tag != m.candidate(current, true) {
+			return ErrTarget
+		}
+	default:
+		return ErrUnavailable
 	}
 	f, err := installerInput(m.dir, installer)
 	if err != nil {
@@ -61,11 +114,14 @@ func (m *Manager) startWorker(current installState, target releaseIdentity, inst
 	}
 	defer log.Close()
 	args := []string{"-c", worker, "keenproxy-update", m.shell, filepath.Join(m.dir, "job"), target.tag}
-	if migrate {
+	switch mode {
+	case workerMigratePreferred, workerMigrateExplicit:
 		args = append(args, "--migrate")
+	case workerUpgrade:
+		args = append(args, "--upgrade")
 	}
 	args = append(args, "--version", target.tag, "--expect-current", current.Current, "--expect-variant", current.Variant)
-	if !migrate {
+	if mode == workerRaw {
 		args = append(args, "--no-pkg-install")
 	}
 	if target.variant == "lite" {

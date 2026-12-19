@@ -49,10 +49,24 @@ fetch_release() {
     done
 }
 
+fetch_bootstrap() {
+    tag=$1
+    manifest_sha=$2
+    release="$work/releases/$tag"
+    mkdir -p "$release"
+    base="https://github.com/ordo-systems/keen-proxy/releases/download/$tag"
+    download "$base/SHA256SUMS" "$release/SHA256SUMS"
+    (cd "$release" && printf '%s  SHA256SUMS\n' "$manifest_sha" | shasum -a 256 -c -)
+    download "$base/bootstrap.sh" "$release/bootstrap.sh"
+    (cd "$release" && awk '$2 == "bootstrap.sh"' SHA256SUMS | shasum -a 256 -c -)
+}
+
 if [ "$arch" = arm64 ]; then
     # Pin the SHA256SUMS digests published by the GitHub release asset API.
     fetch_release v0.9.2 272fb8393c1b2c332bbf8ba719ac81d338bb79a8679666dafa39c2ac3d733506
     fetch_release v0.14.4 762699fe294bce0cf301964b7caf6c4f1fd6de775f380e3eba8f217e076f7f59 bootstrap.sh
+    # The v1.1.1 bootstrap is the old panel updater's embedded installer.
+    fetch_bootstrap v1.1.1 eded5a1a174d0fad8a6d866e05bde0e1fc8cdaec235447cb07544a97ab2ce1b4
 fi
 
 CGO_ENABLED=0 GOOS=linux GOARCH=$goarch "$@" build -tags "$tags" -o "$work/keenproxy" ./cmd/keenproxy

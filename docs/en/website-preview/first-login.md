@@ -4,7 +4,7 @@ The panel is the web interface for your KeenProxy installation, separate from th
 
 ## Find the address and token
 
-Use the panel URL, or web address, printed at the end of installation. If you no longer have it, run the matching command in the router's shell. Do not guess the host, scheme or port from a screenshot.
+To find the panel URL, run the matching command in the router's shell. Do not guess the host, scheme or port from a screenshot.
 
 **Keenetic or Netcraze (Entware):**
 

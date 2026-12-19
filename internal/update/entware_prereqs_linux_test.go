@@ -484,3 +484,274 @@ wait
 	}
 	_ = lock.Close()
 }
+
+func withOpkgTimeouts(t *testing.T, updateTimeout, installTimeout, termGrace time.Duration) {
+	t.Helper()
+	prevUpdate, prevInstall, prevGrace := opkgUpdateTimeout, opkgInstallTimeout, opkgTermGrace
+	opkgUpdateTimeout = updateTimeout
+	opkgInstallTimeout = installTimeout
+	opkgTermGrace = termGrace
+	t.Cleanup(func() {
+		opkgUpdateTimeout = prevUpdate
+		opkgInstallTimeout = prevInstall
+		opkgTermGrace = prevGrace
+	})
+}
+
+func assertProcNotLive(t *testing.T, pidFile string) {
+	t.Helper()
+	rawPID, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read child pid file %s: %v", pidFile, err)
+	}
+	pid := strings.TrimSpace(string(rawPID))
+	if !isASCIIUnsigned(pid) {
+		t.Fatalf("invalid child pid %q", pid)
+	}
+	stat, err := os.ReadFile("/proc/" + pid + "/stat")
+	if errors.Is(err, os.ErrNotExist) {
+		return
+	}
+	if err != nil {
+		t.Fatalf("read /proc/%s/stat: %v", pid, err)
+	}
+	idx := bytes.LastIndexByte(stat, ')')
+	if idx >= 0 && idx+1 < len(stat) {
+		fields := strings.Fields(string(stat[idx+1:]))
+		if len(fields) >= 1 && (fields[0] == "Z" || fields[0] == "X") {
+			return
+		}
+	}
+	t.Fatalf("child pid %s remained live after timeout cleanup: %s", pid, strings.TrimSpace(string(stat)))
+}
+
+func TestStatLineLiveInPGRP(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		line string
+		pgrp string
+		want bool
+	}{
+		{name: "live member with spaces and parens in comm", line: "42 (wget (ssl) helper) S 1 100 100 0\n", pgrp: "100", want: true},
+		{name: "zombie member ignored", line: "100 (opkg) Z 1 100 100 0\n", pgrp: "100", want: false},
+		{name: "dead member ignored", line: "42 (sleep) X 1 100 100 0\n", pgrp: "100", want: false},
+		{name: "different pgrp ignored", line: "42 (sleep) S 1 200 200 0\n", pgrp: "100", want: false},
+		{name: "malformed line ignored", line: "42 no-parens S 1 100\n", pgrp: "100", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := statLineLiveInPGRP([]byte(tc.line), tc.pgrp); got != tc.want {
+				t.Fatalf("statLineLiveInPGRP(%q, %q) = %v, want %v", tc.line, tc.pgrp, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestEntwarePrereqsInstallSeparateTimeoutBudgets(t *testing.T) {
+	t.Run("install gets its own larger budget independent of update duration", func(t *testing.T) {
+		withOpkgTimeouts(t, 1400*time.Millisecond, 3500*time.Millisecond, 200*time.Millisecond)
+		m, prefix := newEntwarePrereqManager(t, "entware", "arm64")
+		writeCleanOpkgConf(t, prefix)
+		writePrereqFile(t, filepath.Join(prefix, "bin/curl"), "#!/bin/sh\nexit 0\n", 0755)
+		writePrereqFile(t, filepath.Join(prefix, "bin/wget"), "#!/bin/sh\necho +https\n", 0755)
+		writePrereqFile(t, filepath.Join(prefix, "etc/ssl/certs/ca-certificates.crt"), "CERT\n", 0644)
+
+		// Update sleeps 1s (< 1.4s) and install sleeps 2s (> 1.4s update timeout,
+		// < 3.5s install timeout), proving install receives both a fresh and
+		// strictly larger timeout budget.
+		script := `#!/bin/sh
+if [ "$1" = "update" ]; then
+  sleep 1
+  exit 0
+fi
+if [ "$1" = "install" ]; then
+  sleep 2
+  printf '#!/bin/sh\nexit 0\n' > "` + filepath.Join(prefix, "bin/openssl") + `"
+  chmod 755 "` + filepath.Join(prefix, "bin/openssl") + `"
+  exit 0
+fi
+exit 1
+`
+		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), script, 0755)
+
+		status, err := m.InstallEntwarePrereqs(context.Background())
+		if err != nil {
+			t.Fatalf("install failed despite independent larger budget: %v", err)
+		}
+		if !status.Ready || status.CanInstall {
+			t.Fatalf("expected ready after install, got %+v", status)
+		}
+	})
+
+	t.Run("install timeout is classified and releases lock", func(t *testing.T) {
+		withOpkgTimeouts(t, 2*time.Second, 250*time.Millisecond, 200*time.Millisecond)
+		m, prefix := newEntwarePrereqManager(t, "entware", "arm64")
+		writeCleanOpkgConf(t, prefix)
+
+		script := `#!/bin/sh
+if [ "$1" = "update" ]; then
+  exit 0
+fi
+sleep 30 &
+wait
+`
+		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), script, 0755)
+
+		start := time.Now()
+		_, err := m.InstallEntwarePrereqs(context.Background())
+		elapsed := time.Since(start)
+		if err == nil || err.Error() != "opkg install timed out" {
+			t.Fatalf("got err=%v, want 'opkg install timed out'", err)
+		}
+		if elapsed > 1200*time.Millisecond {
+			t.Fatalf("install timeout did not promptly terminate under install budget: elapsed=%v", elapsed)
+		}
+		lock, lockErr := m.lock(unix.LOCK_EX)
+		if lockErr != nil {
+			t.Fatalf("job.lock remained held after install timeout: %v", lockErr)
+		}
+		_ = lock.Close()
+	})
+}
+
+func TestEntwarePrereqsTimeoutSendsSIGTERMFirstAndEscalatesToSIGKILL(t *testing.T) {
+	t.Run("SIGTERM delivered before SIGKILL allows graceful cleanup", func(t *testing.T) {
+		withOpkgTimeouts(t, 300*time.Millisecond, 2*time.Second, 2*time.Second)
+		m, prefix := newEntwarePrereqManager(t, "entware", "arm64")
+		writeCleanOpkgConf(t, prefix)
+
+		marker := filepath.Join(prefix, "term-received")
+		script := `#!/bin/sh
+trap 'printf term > "` + marker + `"; exit 0' TERM
+sleep 30 &
+wait
+`
+		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), script, 0755)
+
+		start := time.Now()
+		_, err := m.InstallEntwarePrereqs(context.Background())
+		elapsed := time.Since(start)
+		if err == nil || err.Error() != "opkg update timed out" {
+			t.Fatalf("got err=%v, want 'opkg update timed out'", err)
+		}
+		raw, readErr := os.ReadFile(marker)
+		if readErr != nil || string(raw) != "term" {
+			t.Fatalf("expected SIGTERM trap to write marker before SIGKILL; read=%q err=%v", string(raw), readErr)
+		}
+		if elapsed >= 1800*time.Millisecond {
+			t.Fatalf("expected graceful SIGTERM exit before grace expired, elapsed=%v", elapsed)
+		}
+		lock, lockErr := m.lock(unix.LOCK_EX)
+		if lockErr != nil {
+			t.Fatalf("job.lock remained held after SIGTERM timeout: %v", lockErr)
+		}
+		_ = lock.Close()
+	})
+
+	t.Run("stubborn process group ignoring SIGTERM is killed after grace", func(t *testing.T) {
+		withOpkgTimeouts(t, 300*time.Millisecond, 2*time.Second, 250*time.Millisecond)
+		m, prefix := newEntwarePrereqManager(t, "entware", "arm64")
+		writeCleanOpkgConf(t, prefix)
+
+		childPIDFile := filepath.Join(prefix, "stubborn-child.pid")
+		script := `#!/bin/sh
+trap '' TERM
+(trap '' TERM; exec sleep 30) &
+printf '%s\n' "$!" > "` + childPIDFile + `"
+wait
+`
+		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), script, 0755)
+
+		start := time.Now()
+		_, err := m.InstallEntwarePrereqs(context.Background())
+		elapsed := time.Since(start)
+		if err == nil || err.Error() != "opkg update timed out" {
+			t.Fatalf("got err=%v, want 'opkg update timed out'", err)
+		}
+		if elapsed < 500*time.Millisecond {
+			t.Fatalf("killed before timeout+grace elapsed: elapsed=%v", elapsed)
+		}
+		if elapsed > 2500*time.Millisecond {
+			t.Fatalf("SIGKILL escalation did not promptly reap stubborn process group: elapsed=%v", elapsed)
+		}
+		assertProcNotLive(t, childPIDFile)
+		lock, lockErr := m.lock(unix.LOCK_EX)
+		if lockErr != nil {
+			t.Fatalf("job.lock remained held after SIGKILL escalation: %v", lockErr)
+		}
+		_ = lock.Close()
+	})
+
+	t.Run("cooperative leader exiting on SIGTERM still escalates SIGKILL to detached child", func(t *testing.T) {
+		withOpkgTimeouts(t, 300*time.Millisecond, 2*time.Second, 250*time.Millisecond)
+		m, prefix := newEntwarePrereqManager(t, "entware", "arm64")
+		writeCleanOpkgConf(t, prefix)
+
+		childPIDFile := filepath.Join(prefix, "detached-child.pid")
+		// Leader exits cleanly on SIGTERM while a child ignores SIGTERM and
+		// closes stdout/stderr; cleanup must not stop early and must kill the
+		// child before returning and releasing job.lock.
+		script := `#!/bin/sh
+trap 'exit 0' TERM
+(trap '' TERM; exec sleep 30 </dev/null >/dev/null 2>&1) &
+printf '%s\n' "$!" > "` + childPIDFile + `"
+sleep 30 &
+wait
+`
+		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), script, 0755)
+
+		start := time.Now()
+		_, err := m.InstallEntwarePrereqs(context.Background())
+		elapsed := time.Since(start)
+		if err == nil || err.Error() != "opkg update timed out" {
+			t.Fatalf("got err=%v, want 'opkg update timed out'", err)
+		}
+		if elapsed < 500*time.Millisecond {
+			t.Fatalf("returned before grace+SIGKILL for surviving detached child: elapsed=%v", elapsed)
+		}
+		if elapsed > 2500*time.Millisecond {
+			t.Fatalf("SIGKILL escalation did not promptly kill detached child: elapsed=%v", elapsed)
+		}
+		assertProcNotLive(t, childPIDFile)
+		lock, lockErr := m.lock(unix.LOCK_EX)
+		if lockErr != nil {
+			t.Fatalf("job.lock remained held after detached child cleanup: %v", lockErr)
+		}
+		_ = lock.Close()
+	})
+
+	t.Run("leader exiting before deadline still enforces timeout and SIGKILL on pipe-holding child", func(t *testing.T) {
+		withOpkgTimeouts(t, 300*time.Millisecond, 2*time.Second, 250*time.Millisecond)
+		m, prefix := newEntwarePrereqManager(t, "entware", "arm64")
+		writeCleanOpkgConf(t, prefix)
+
+		childPIDFile := filepath.Join(prefix, "pipe-child.pid")
+		// Leader exits 0 immediately while a child ignores SIGTERM and holds
+		// stdout/stderr open; the phase timeout must still fire, escalate to
+		// SIGKILL, and kill the child before returning and releasing job.lock.
+		script := `#!/bin/sh
+(trap '' TERM; exec sleep 30) &
+printf '%s\n' "$!" > "` + childPIDFile + `"
+exit 0
+`
+		writePrereqFile(t, filepath.Join(prefix, "bin/opkg"), script, 0755)
+
+		start := time.Now()
+		_, err := m.InstallEntwarePrereqs(context.Background())
+		elapsed := time.Since(start)
+		if err == nil || err.Error() != "opkg update timed out" {
+			t.Fatalf("got err=%v, want 'opkg update timed out'", err)
+		}
+		if elapsed < 500*time.Millisecond {
+			t.Fatalf("returned before phase timeout+grace elapsed: elapsed=%v", elapsed)
+		}
+		if elapsed > 2500*time.Millisecond {
+			t.Fatalf("SIGKILL escalation did not promptly kill pipe-holding child: elapsed=%v", elapsed)
+		}
+		assertProcNotLive(t, childPIDFile)
+		lock, lockErr := m.lock(unix.LOCK_EX)
+		if lockErr != nil {
+			t.Fatalf("job.lock remained held after pipe-holding child cleanup: %v", lockErr)
+		}
+		_ = lock.Close()
+	})
+}

@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +27,15 @@ const (
 	opkgScanMaxLineBytes  = 4 * 1024
 	opkgScanTailOverlap   = 64
 	opkgSubprocessWaitCap = 5 * time.Second
+	opkgGroupPollInterval = 25 * time.Millisecond
+)
+
+// Per-phase opkg timeouts and graceful shutdown window. Kept as package vars so
+// unit tests can exercise timeout and signal escalation paths deterministically.
+var (
+	opkgUpdateTimeout  = 2 * time.Minute
+	opkgInstallTimeout = 5 * time.Minute
+	opkgTermGrace      = 10 * time.Second
 )
 
 type limitedBuffer struct {
@@ -193,7 +203,9 @@ func (m *Manager) InstallEntwarePrereqs(ctx context.Context) (EntwarePrereqs, er
 		"LC_ALL=C",
 	}
 
-	updateScan, err := runOpkgCommand(ctx, opkg, env, "update")
+	updateCtx, cancelUpdate := context.WithTimeout(ctx, opkgUpdateTimeout)
+	defer cancelUpdate()
+	updateScan, err := runOpkgCommand(updateCtx, opkg, env, "update")
 	if updateScan.sigFailed {
 		if m.log != nil {
 			m.log.Warn("entware prerequisite opkg update failed", "reason", "signature_check_failed", "packages", missing)
@@ -201,16 +213,18 @@ func (m *Manager) InstallEntwarePrereqs(ctx context.Context) (EntwarePrereqs, er
 		return m.EntwarePrereqs(ctx), errors.New("opkg update reported a signature verification failure")
 	}
 	if err != nil {
-		reason, msg := classifyOpkgFailure("update", ctx, err, updateScan)
+		reason, msg := classifyOpkgFailure("update", updateCtx, err, updateScan)
 		if m.log != nil {
 			m.log.Warn("entware prerequisite opkg update failed", "reason", reason, "packages", missing)
 		}
 		return m.EntwarePrereqs(ctx), errors.New(msg)
 	}
 
+	installCtx, cancelInstall := context.WithTimeout(ctx, opkgInstallTimeout)
+	defer cancelInstall()
 	installArgs := append([]string{"install"}, missing...)
-	if installScan, err := runOpkgCommand(ctx, opkg, env, installArgs...); err != nil {
-		reason, msg := classifyOpkgFailure("install", ctx, err, installScan)
+	if installScan, err := runOpkgCommand(installCtx, opkg, env, installArgs...); err != nil {
+		reason, msg := classifyOpkgFailure("install", installCtx, err, installScan)
 		if m.log != nil {
 			m.log.Warn("entware prerequisite opkg install failed", "reason", reason, "packages", missing)
 		}
@@ -345,17 +359,195 @@ func scanOpkgConfigFile(path string, found map[string]struct{}) bool {
 	return true
 }
 
+func waitLeaderNoReap(pid int) error {
+	var info unix.Siginfo
+	for {
+		err := unix.Waitid(unix.P_PID, pid, &info, unix.WEXITED|unix.WNOWAIT, nil)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err
+	}
+}
+
+// pgidHasLiveMembers reports whether /proc shows any non-zombie process still
+// in process group pgid. If /proc cannot be read, it fails closed (returns
+// true) so timeout cleanup waits the grace window and escalates to SIGKILL.
+func pgidHasLiveMembers(pgid int) bool {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return true
+	}
+	target := strconv.Itoa(pgid)
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isASCIIUnsigned(name) {
+			continue
+		}
+		raw, err := os.ReadFile("/proc/" + name + "/stat")
+		if err != nil {
+			continue
+		}
+		if statLineLiveInPGRP(raw, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIUnsigned(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func statLineLiveInPGRP(raw []byte, targetPGRP string) bool {
+	idx := bytes.LastIndexByte(raw, ')')
+	if idx < 0 || idx+1 >= len(raw) {
+		return false
+	}
+	fields := strings.Fields(string(raw[idx+1:]))
+	// After "(comm)", /proc/<pid>/stat fields are: state (0), ppid (1), pgrp (2).
+	if len(fields) < 3 {
+		return false
+	}
+	if fields[0] == "Z" || fields[0] == "X" {
+		return false
+	}
+	return fields[2] == targetPGRP
+}
+
+func waitOpkgGroup(pgid int, leaderDone, ioDone <-chan struct{}, leaderExited, ioClosed *bool, timeout time.Duration) bool {
+	groupDone := func() bool {
+		return *leaderExited && *ioClosed && !pgidHasLiveMembers(pgid)
+	}
+	if groupDone() {
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	poll := time.NewTicker(opkgGroupPollInterval)
+	defer poll.Stop()
+
+	for !groupDone() {
+		var leaderCh <-chan struct{}
+		if !*leaderExited {
+			leaderCh = leaderDone
+		}
+		var ioCh <-chan struct{}
+		if !*ioClosed {
+			ioCh = ioDone
+		}
+		select {
+		case <-leaderCh:
+			*leaderExited = true
+		case <-ioCh:
+			*ioClosed = true
+		case <-poll.C:
+		case <-timer.C:
+			return groupDone()
+		}
+	}
+	return true
+}
+
 func runOpkgCommand(ctx context.Context, opkg string, env []string, args ...string) (*opkgOutputScanner, error) {
-	cmd := exec.CommandContext(ctx, opkg, args...)
+	scan := &opkgOutputScanner{}
+	if err := ctx.Err(); err != nil {
+		return scan, err
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		return scan, err
+	}
+
+	cmd := exec.Command(opkg, args...)
 	cmd.Env = env
 	cmd.Stdin = nil
-	configureProcessGroup(cmd)
-	scan := &opkgOutputScanner{}
-	cmd.Stdout = scan
-	cmd.Stderr = scan
-	err := cmd.Run()
+	cmd.Stdout = w
+	cmd.Stderr = w
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		_ = w.Close()
+		_ = r.Close()
+		return scan, err
+	}
+	// Close the parent's write end so ioDone observes EOF once the process group
+	// closes stdout/stderr.
+	_ = w.Close()
+
+	pgid := cmd.Process.Pid
+
+	ioDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(scan, r)
+		close(ioDone)
+	}()
+
+	leaderDone := make(chan struct{})
+	go func() {
+		_ = waitLeaderNoReap(pgid)
+		close(leaderDone)
+	}()
+
+	// Wait for both leader exit and stdout/stderr EOF unless ctx expires first.
+	// Delay cmd.Wait() until cleanup finishes so the unreaped leader keeps pgid
+	// pinned in the kernel and prevents signaling a reused process group.
+	leaderExited := false
+	ioClosed := false
+	timedOut := false
+	for !leaderExited || !ioClosed {
+		var leaderCh <-chan struct{}
+		if !leaderExited {
+			leaderCh = leaderDone
+		}
+		var ioCh <-chan struct{}
+		if !ioClosed {
+			ioCh = ioDone
+		}
+		select {
+		case <-leaderCh:
+			leaderExited = true
+		case <-ioCh:
+			ioClosed = true
+		case <-ctx.Done():
+			timedOut = true
+		}
+		if timedOut {
+			break
+		}
+	}
+
+	if timedOut {
+		// Send SIGTERM first so opkg can finish its active write or release its
+		// lock, then wait up to opkgTermGrace for the whole group (not just the
+		// leader or pipes) to exit before escalating to SIGKILL.
+		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		if !waitOpkgGroup(pgid, leaderDone, ioDone, &leaderExited, &ioClosed, opkgTermGrace) {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+			_ = waitOpkgGroup(pgid, leaderDone, ioDone, &leaderExited, &ioClosed, opkgSubprocessWaitCap)
+		}
+		if !leaderExited {
+			_ = syscall.Kill(pgid, syscall.SIGKILL)
+			<-leaderDone
+		}
+	}
+
+	waitErr := cmd.Wait()
+	_ = r.Close()
+	<-ioDone
 	scan.Flush()
-	return scan, err
+	if timedOut && waitErr == nil {
+		return scan, ctx.Err()
+	}
+	return scan, waitErr
 }
 
 func classifyOpkgFailure(action string, ctx context.Context, err error, scan *opkgOutputScanner) (reason, msg string) {

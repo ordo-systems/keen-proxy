@@ -145,7 +145,7 @@ const en: Messages = {
     installUnverified: 'Installation finished, but some required packages are still missing or unverified.',
     installDenied: 'Package installation was denied. Check the panel address and token.',
     installConflict: 'Packages cannot be installed right now. Check the diagnostics or wait for any update to finish.',
-    installFailed: 'Could not install Entware packages.',
+    installFailed: 'Could not install Entware packages. Run opkg update over SSH to check for feed errors (or opkg install <package> over SSH for full output).',
     errorDetail: 'Technical details',
     purposes: {
       'openssl-util': 'Verifies signed package index (Packages.rsa).',

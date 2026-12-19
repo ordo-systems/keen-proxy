@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/update"
 )
@@ -38,9 +37,9 @@ func (s *Server) installEntwarePackages(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusConflict, update.ErrEntwarePrereqsUnavailable.Error())
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 120*time.Second)
-	defer cancel()
-	status, err := s.Updates.InstallEntwarePrereqs(ctx)
+	// Detach from request cancellation so a browser disconnect cannot interrupt
+	// opkg mid-unpack; InstallEntwarePrereqs enforces per-phase opkg timeouts.
+	status, err := s.Updates.InstallEntwarePrereqs(context.WithoutCancel(r.Context()))
 	if err != nil {
 		switch {
 		case errors.Is(err, update.ErrBusy):

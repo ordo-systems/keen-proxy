@@ -28,6 +28,7 @@ import type { DiagnosticReport, FeatureStatus } from '../types'
 import ConnectionHealth from '../components/ConnectionHealth.vue'
 import ConnectionChecks from '../components/ConnectionChecks.vue'
 import KernelModulesPanel from '../components/KernelModulesPanel.vue'
+import EntwarePackagesPanel from '../components/EntwarePackagesPanel.vue'
 const { t, locale } = useI18n(),
   route = useRoute()
 const cfg = computed(() => store.state.config!)
@@ -286,6 +287,7 @@ async function downloadBundle() {
       </NAlert>
     </section>
     <KernelModulesPanel v-if="features && !demo" />
+    <EntwarePackagesPanel v-if="features && !demo" />
     <div class="split-view">
       <section>
         <div class="section-head">

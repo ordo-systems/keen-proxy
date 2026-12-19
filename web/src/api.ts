@@ -1,6 +1,6 @@
 import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Config, GeoLookup, GeoStatus, Device, DomainStatus, Session, HostStat, JournalKind, JournalPage, JournalStream, LinkPreview, NdmsPolicyStatus, StatsSnapshot, Status, SubscriptionPreview } from './types'
 import type { TProxyReadiness, UpdatePreferences, UpdateSelection, UpdateStatus } from './types'
-import type { DirectSourceAddress, KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
+import type { DirectSourceAddress, EntwarePackageDiagnostics, KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
 import type { NativeRuleSetStatus } from './types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from './resourceExchange'
 import { ApiError } from './apiError.ts'
@@ -72,6 +72,9 @@ export const api = {
    'POST',`/api/diagnostics/kernel-modules/${feature}/load`,undefined,{ oneShotToken }),
  setKernelModuleAutoload:(feature:KernelFeature, enabled:boolean, oneShotToken?:string)=>request<KernelModuleDiagnostics>(
    'PUT',`/api/diagnostics/kernel-modules/${feature}/autoload`,{enabled},{ oneShotToken }),
+ entwarePackages:()=>request<EntwarePackageDiagnostics>('GET','/api/diagnostics/entware-packages'),
+ installEntwarePackages:(oneShotToken?:string)=>request<EntwarePackageDiagnostics>(
+   'POST','/api/diagnostics/entware-packages/install',undefined,{ oneShotToken }),
  tproxyReadiness:()=>request<TProxyReadiness>('GET','/api/diagnostics/tproxy'),
  retryTProxy: async (): Promise<void> => { await send('POST', '/api/diagnostics/tproxy/retry') },
  catalog:()=>request<Catalog>('GET','/api/catalog'),

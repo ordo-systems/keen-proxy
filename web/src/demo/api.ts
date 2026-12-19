@@ -6,7 +6,7 @@ import { ndmsProfileParticipates, ndmsRoutingProfiles } from '../ndmsPolicy.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
 import { createDemoUpdates, demoRevision } from './updates.ts'
 import type { Config, Connection, Device, JournalKind, JournalStream, LinkPreview, NdmsPolicyStatus, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
-import type { FeatureStatus, KernelFeature, KernelModuleDiagnostics, RouterInterface } from '../types'
+import type { EntwarePackageDiagnostics, FeatureStatus, KernelFeature, KernelModuleDiagnostics, RouterInterface } from '../types'
 import type { NativeRuleSetStatus } from '../types'
 import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from '../resourceExchange'
 
@@ -119,6 +119,18 @@ export const api = {
   },
   setKernelModuleAutoload: async (_feature: KernelFeature, _enabled: boolean, _oneShotToken?: string): Promise<KernelModuleDiagnostics> => {
     throw new Error('Firmware module startup settings are available on the router only')
+  },
+  entwarePackages: async (): Promise<EntwarePackageDiagnostics> => ({
+    applicable: false,
+    ready: false,
+    can_install: false,
+    opkg_available: false,
+    packages: [],
+    config_issues: [],
+    token_required: true,
+  }),
+  installEntwarePackages: async (_oneShotToken?: string): Promise<EntwarePackageDiagnostics> => {
+    throw new Error('Entware package installation is available on the router only')
   },
   tproxyReadiness: async (): Promise<TProxyReadiness> => ({ state: 'ready' }),
   retryTProxy: async (): Promise<void> => { throw new Error('TPROXY startup recovery is available on the router only') },

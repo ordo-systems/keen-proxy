@@ -5,8 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestDiagnosticEndpointAuthAndUnknownConnection(t *testing.T) {
@@ -38,7 +39,7 @@ func TestDiagnosticEndpointDemoSuccessAndUnavailableCapability(t *testing.T) {
 	if w := do(t, s.Handler(), "POST", "/api/diagnostics/check", `{"connection":"one"}`, "secret", lan); w.Code != 501 {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	s.D = &Demo{cfg: fake.cfg}
+	s.D = demo.New(fake.cfg)
 	w := do(t, s.Handler(), "POST", "/api/diagnostics/check", `{"connection":"one"}`, "secret", lan)
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body.String())

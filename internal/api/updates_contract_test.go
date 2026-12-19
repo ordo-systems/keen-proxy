@@ -14,8 +14,9 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/model"
-	"github.com/ordo-systems/keen-proxy/internal/update"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 type packageDefaultRoundTripFunc func(*http.Request) (*http.Response, error)
@@ -28,7 +29,7 @@ func newDemoHTTP() (*Server, *model.Config) {
 	cfg := &model.Config{}
 	cfg.Defaults()
 	ui := fstest.MapFS{"index.html": {Data: []byte("<div id=app>")}}
-	return &Server{D: NewDemo(cfg), Token: "secret", UI: ui}, cfg
+	return &Server{D: demo.New(cfg), Token: "secret", UI: ui}, cfg
 }
 
 func TestPackageDefaultUpdatePreferencesHTTP(t *testing.T) {
@@ -302,11 +303,8 @@ func TestPackageDefaultDemoScheduleAndGuardsHTTP(t *testing.T) {
 	newClockedDemoHTTP := func(t *testing.T, start time.Time) (*Server, *time.Time) {
 		t.Helper()
 		s, _ := newDemoHTTP()
-		updates := s.D.(*Demo).demoUpdates()
 		clock := start
-		updates.mu.Lock()
-		updates.now = func() time.Time { return clock }
-		updates.mu.Unlock()
+		s.D.(*demo.Demo).SetUpdateClock(func() time.Time { return clock })
 		return s, &clock
 	}
 	type prefsJSON struct {
@@ -688,13 +686,8 @@ func TestPackageDefaultDemoUpdatesHTTP(t *testing.T) {
 	releaseVersion = "v1.2.3"
 	t.Cleanup(func() { releaseVersion = oldVersion })
 	s, _ := newDemoHTTP()
-	demo := s.D.(*Demo)
-	updates := demo.demoUpdates()
 	clock := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
-	updates.mu.Lock()
-	updates.now = func() time.Time { return clock }
-	updates.checkedAt = clock
-	updates.mu.Unlock()
+	s.D.(*demo.Demo).SetUpdateClock(func() time.Time { return clock })
 	h := s.Handler()
 
 	type prefsJSON struct {

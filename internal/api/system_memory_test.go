@@ -8,7 +8,8 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // These tests observe process-wide state and must not run in parallel.
@@ -24,7 +25,7 @@ func TestDemoMemoryLimitPreservedWithoutRuntimeChange(t *testing.T) {
 	before := debug.SetMemoryLimit(-1)
 	cfg := &model.Config{}
 	cfg.Defaults()
-	d := NewDemo(cfg)
+	d := demo.New(cfg)
 	next := d.Config()
 	next.System.MemoryLimitMiB = new(model.MemoryLimitMiB(400))
 	if err := d.Apply(context.Background(), next); err != nil {
@@ -56,7 +57,7 @@ func TestConfigRoutePreservesMemoryLimit(t *testing.T) {
 	cfg := &model.Config{}
 	cfg.Defaults()
 	ui := fstest.MapFS{"index.html": {Data: []byte("<div id=app>")}}
-	s := &Server{D: NewDemo(cfg), Token: "secret", UI: ui}
+	s := &Server{D: demo.New(cfg), Token: "secret", UI: ui}
 	h := s.Handler()
 
 	body := `{"system":{"memory_limit_mib":400}}`

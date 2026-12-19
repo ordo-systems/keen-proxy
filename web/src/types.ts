@@ -1,4 +1,4 @@
-// Wire types mirror the backend JSON models in internal/model.
+// Wire types mirror the backend JSON models in internal/domain/model.
 
 // Routing policy; an empty value inherits the enclosing/default policy.
 export type Mode = '' | 'split' | 'full' | 'off'

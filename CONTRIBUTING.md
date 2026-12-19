@@ -22,13 +22,13 @@ The main code boundaries are:
 
 | Area | Responsibility |
 | --- | --- |
-| `internal/model` | Configuration shape, defaults, parsing, and validation |
-| `internal/compile` | Deterministic sing-box/rule-set/firewall-plan generation |
-| `internal/daemon` | Runtime lifecycle, applying changes, recovery, and health |
-| `internal/netfilter` | Owned iptables chains and nftables tables; policy-routing lifecycle |
-| `internal/dnsfront`, `domaincache`, `filterlist` | DNS transport, bounded observations, and DNS-only filtering |
-| `internal/engine`, `links`, `trusttunnel` | Embedded engine and protocol/client adaptation |
-| `internal/api`, `journal`, `stats` | Authenticated management, journals, and telemetry |
+| `internal/domain/model` | Configuration shape, defaults, parsing, and validation |
+| `internal/runtime/compile` | Deterministic sing-box/rule-set/firewall-plan generation |
+| `internal/runtime/daemon` | Runtime lifecycle, applying changes, recovery, and health |
+| `internal/platform/netfilter` | Owned iptables chains and nftables tables; policy-routing lifecycle |
+| `internal/runtime/dnsfront`, `internal/domain/domaincache`, `internal/domain/filterlist` | DNS transport, bounded observations, and DNS-only filtering |
+| `internal/runtime/engine`, `internal/protocols/links`, `internal/protocols/trusttunnel` | Embedded engine and protocol/client adaptation |
+| `internal/api`, `internal/domain/journal`, `internal/domain/stats` | Authenticated management, journals, and telemetry |
 | `web/src` | Typed API client, shared draft state, and Vue interface |
 
 ## Make the smallest verifiable change

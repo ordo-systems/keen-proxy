@@ -12,8 +12,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/resourceexchange"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
 )
 
 // Native rule sets are optional since the demo has no filesystem or remote fetch.

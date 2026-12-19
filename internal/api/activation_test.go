@@ -7,16 +7,16 @@ import (
 	"net/http"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestDemoDisabledConnectionIsUnavailable(t *testing.T) {
 	cfg := &model.Config{Connections: []model.Connection{{ID: "off", Type: model.ConnTrustTunnel, Disabled: true, Fallback: "reserve"}, {ID: "reserve", Type: model.ConnLink, Link: "socks5://203.0.113.2:1080"}}}
-	d := &Demo{cfg: cfg, started: time.Now()}
+	d := demo.New(cfg)
 	st := d.Status(context.Background())
 	if st.Health["off"].OK || st.Health["off"].Error != "connection is disabled" || st.Failover["off"].Active != "reserve" {
 		t.Fatalf("dishonest demo status: %+v", st)
@@ -29,8 +29,9 @@ func TestDemoDisabledConnectionIsUnavailable(t *testing.T) {
 			t.Fatal("disabled profile has traffic")
 		}
 	}
-	cfg.Connections[1].Disabled = true
-	if st = d.Status(context.Background()); st.Failover["off"].Active != model.TargetBlock {
+	allOff := cfg.Clone()
+	allOff.Connections[1].Disabled = true
+	if st = demo.New(allOff).Status(context.Background()); st.Failover["off"].Active != model.TargetBlock {
 		t.Fatalf("all-off demo = %+v", st.Failover)
 	}
 }
@@ -40,13 +41,14 @@ func TestDemoDNSDisabledPolicy(t *testing.T) {
 	cfg.Defaults()
 	cfg.DNS.Route, cfg.DNS.Connection, cfg.DNS.Failure = "connection", "off", "strict"
 	cfg.DNS.Upstreams = []string{"https://1.1.1.1/dns-query"}
-	d := &Demo{cfg: cfg}
+	d := demo.New(cfg)
 	check, err := d.CheckDNS(context.Background(), cfg)
 	if err != nil || !check.Demo || check.Route != "unavailable" || check.RCode != dns.RcodeServerFailure {
 		t.Fatalf("strict demo DNS: %+v %v", check, err)
 	}
-	cfg.DNS.Failure = "direct"
-	check, err = d.CheckDNS(context.Background(), cfg)
+	directCfg := cfg.Clone()
+	directCfg.DNS.Failure = "direct"
+	check, err = d.CheckDNS(context.Background(), directCfg)
 	if err != nil || check.Route != "direct-fallback" || check.Error == "" {
 		t.Fatalf("direct demo DNS: %+v %v", check, err)
 	}
@@ -68,7 +70,7 @@ Endpoint = 192.0.2.7:51820
 	cfg.Defaults()
 	cfg.DNS.Route, cfg.DNS.Connection, cfg.DNS.Failure = "connection", "vless", "strict"
 	cfg.DNS.Upstreams = []string{"https://1.1.1.1/dns-query"}
-	d := &Demo{cfg: cfg, started: time.Now()}
+	d := demo.New(cfg)
 	ctx := context.Background()
 	check, err := d.CheckDNS(ctx, cfg)
 	if err != nil || check.Route != "unavailable" || check.RCode != dns.RcodeServerFailure {
@@ -82,8 +84,10 @@ Endpoint = 192.0.2.7:51820
 			t.Fatal("demo generated traffic through an unavailable detour")
 		}
 	}
-	cfg.Connections[0].Fallback = "reserve"
-	check, err = d.CheckDNS(ctx, cfg)
+	withFallback := cfg.Clone()
+	withFallback.Connections[0].Fallback = "reserve"
+	d = demo.New(withFallback)
+	check, err = d.CheckDNS(ctx, withFallback)
 	if err != nil || check.RCode != dns.RcodeSuccess {
 		t.Fatalf("strict demo DNS through VLESS fallback: %+v %v", check, err)
 	}
@@ -99,7 +103,7 @@ func TestDNSCheckAcceptsAppliedRawProfile(t *testing.T) {
 		Outbound: map[string]any{"type": "socks", "server": "203.0.113.4", "server_port": 1080},
 	}}}
 	cfg.Defaults()
-	d := &Demo{cfg: cfg}
+	d := demo.New(cfg)
 	s := &Server{D: d, Token: "test-token"}
 	h := s.Handler()
 	draft := d.Config()
@@ -154,10 +158,10 @@ func TestSupportExportsKeepActivationMetadataPrivate(t *testing.T) {
 
 func TestEmptyHostsResponseIsArray(t *testing.T) {
 	s, _ := newServer()
-	s.D = &Demo{cfg: &model.Config{
+	s.D = demo.New(&model.Config{
 		Connections: []model.Connection{{ID: "off", Disabled: true}, {ID: "on"}},
 		Groups:      []model.Group{{Target: "on", Entries: []string{"example.com"}}},
-	}}
+	})
 	for _, path := range []string{"/api/stats/hosts?tag=off", "/api/stats/hosts?tag=on&q=missing.invalid"} {
 		t.Run(path, func(t *testing.T) {
 			w := do(t, s.Handler(), "GET", path, "", "secret", lan)

@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/netfilter"
-	"github.com/ordo-systems/keen-proxy/internal/update"
+	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 type kernelModuleDaemon interface {

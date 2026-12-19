@@ -7,8 +7,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"gopkg.in/yaml.v3"
 )
 
@@ -117,10 +118,10 @@ func TestNDMSMappedProfilesAPIRoundTrip(t *testing.T) {
 }
 
 func TestNDMSPolicyDemo(t *testing.T) {
-	cfg := &model.Config{NDMSPolicy: demoNDMSPolicyVPN}
+	cfg := &model.Config{NDMSPolicy: demo.NDMSPolicyVPN}
 	cfg.Defaults()
-	d := NewDemo(cfg)
-	if got := d.NDMSPolicy(); got.State != "ready" || !slices.Equal(got.Policies, []daemon.NDMSPolicy{{ID: demoNDMSPolicyVPN, Name: "With VPN"}, {ID: demoNDMSPolicyDirect, Name: "Without VPN"}}) {
+	d := demo.New(cfg)
+	if got := d.NDMSPolicy(); got.State != "ready" || !slices.Equal(got.Policies, []daemon.NDMSPolicy{{ID: demo.NDMSPolicyVPN, Name: "With VPN"}, {ID: demo.NDMSPolicyDirect, Name: "Without VPN"}}) {
 		t.Fatalf("demo catalog = %+v", got)
 	}
 	s := &Server{D: d, Token: "secret"}
@@ -138,7 +139,7 @@ func TestNDMSPolicyDemo(t *testing.T) {
 	}
 	assertDevices("ndms", model.ModeSplit)
 	draft := d.Config()
-	draft.NDMSPolicy = demoNDMSPolicyDirect
+	draft.NDMSPolicy = demo.NDMSPolicyDirect
 	if err := d.Apply(t.Context(), draft); err != nil {
 		t.Fatal(err)
 	}
@@ -180,14 +181,14 @@ func TestNDMSPolicyDemo(t *testing.T) {
 
 func TestNDMSDemoMappedProfiles(t *testing.T) {
 	cfg := &model.Config{
-		NDMSProfiles: []model.NDMSProfile{{ID: demoNDMSPolicyVPN}, {ID: demoNDMSPolicyDirect, AllGroups: true}},
+		NDMSProfiles: []model.NDMSProfile{{ID: demo.NDMSPolicyVPN}, {ID: demo.NDMSPolicyDirect, AllGroups: true}},
 		Groups: []model.Group{{
 			Name: "Scoped", Target: model.TargetDirect, Entries: []string{"example.org"},
-			Disabled: true, NDMSProfiles: []string{demoNDMSPolicyVPN},
+			Disabled: true, NDMSProfiles: []string{demo.NDMSPolicyVPN},
 		}},
 	}
 	cfg.Defaults()
-	d := NewDemo(cfg)
+	d := demo.New(cfg)
 	assertDevice := func(mac, source string, mode model.Mode) {
 		t.Helper()
 		devices := d.Devices()

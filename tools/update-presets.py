@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 
 REPO = 'ordo-systems/keenproxy-presets'
-CATALOG = Path('internal/catalog')
+CATALOG = Path('internal/domain/catalog')
 PIN = CATALOG / 'presets.version'
 LICENSES = Path('LICENSES/presets')
 ARCHIVE = 'keenproxy-preset-notices.tar.gz'

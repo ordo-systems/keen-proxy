@@ -42,7 +42,7 @@ The separate **Go coverage** workflow uploads the report to [Codecov](https://ap
 
 ## Preset catalog
 
-Manage presets in [keenproxy-presets](https://github.com/ordo-systems/keenproxy-presets). KeenProxy embeds the complete catalog at `internal/catalog/presets.json`, pinned by `presets.version` and `presets.sha256` alongside it. Builds and routers do not download it. `make check-presets` verifies the vendored files offline.
+Manage presets in [keenproxy-presets](https://github.com/ordo-systems/keenproxy-presets). KeenProxy embeds the complete catalog at `internal/domain/catalog/presets.json`, pinned by `presets.version` and `presets.sha256` alongside it. Builds and routers do not download it. `make check-presets` verifies the vendored files offline.
 
 `POST /api/presets/preview` merges the catalog's `domains` and `prefixes` into the draft using the same content revision as automatic preset updates. The legacy boolean request field `include_prefixes` is still accepted, but neither value changes the merge or is saved.
 

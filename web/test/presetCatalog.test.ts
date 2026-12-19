@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import presets from '../../internal/catalog/presets.json' with { type: 'json' }
+import presets from '../../internal/domain/catalog/presets.json' with { type: 'json' }
 import en from '../src/locales/en.ts'
 import ru from '../src/locales/ru.ts'
 import { catalogCounts, filterCatalog } from '../src/presetCatalog.ts'

@@ -5,8 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // diagnosticContextProbe observes the RPC boundary without opening network connections.
@@ -34,7 +35,7 @@ func TestDiagnosticRPCProvidesUsableBoundedContext(t *testing.T) {
 }
 
 func TestDemoDiagnosticResultsAreExplicitSyntheticSuccesses(t *testing.T) {
-	d := &Demo{cfg: &model.Config{Connections: []model.Connection{{ID: "one"}}}}
+	d := demo.New(&model.Config{Connections: []model.Connection{{ID: "one"}}})
 	report, err := d.DiagnosticChecks(context.Background(), "one")
 	if err != nil || !report.Demo || report.Connection != "one" || len(report.Results) != 3 {
 		t.Fatalf("invalid demo report: %+v, %v", report, err)

@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/update"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 func setupEntwareServer(t *testing.T) (*Server, string, *bytes.Buffer) {

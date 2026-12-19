@@ -360,7 +360,7 @@ const DETOUR_CARRIER = 'connection_detour_carrier'
 const DETOUR_CHAIN = 'connection_detour_chain'
 const DETOUR_CONFIG = 'connection_detour_config'
 
-// Keep the typed subset aligned with internal/model.validateDetourOutbound.
+// Keep the typed subset aligned with internal/domain/model.validateDetourOutbound.
 const detourOutboundFields = {
   type: true, server: true, server_port: true, uuid: true, flow: true, encryption: true,
   network: true, packet_encoding: true, multiplex: true, tls: true, transport: true,

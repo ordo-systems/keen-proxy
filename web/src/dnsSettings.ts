@@ -3,7 +3,7 @@ import { canonicalEntry } from './activation.ts'
 import { requestedLANs, requestedWANs } from './interfaceRoles.ts'
 import type { Config, Connection, DNSConfig, RouterInterface, Subscription } from './types'
 
-// Keep in sync with raw tunnel types accepted by internal/model/features.go.
+// Keep in sync with raw tunnel types accepted by internal/domain/model/features.go.
 const rawDNSTunnelTypes = [
   'wireguard', 'socks', 'http', 'shadowsocks', 'vmess', 'vless', 'trojan', 'tuic',
   'hysteria', 'hysteria2', 'ssh', 'naive', 'anytls',

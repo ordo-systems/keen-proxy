@@ -70,7 +70,7 @@ if [ "$arch" = arm64 ]; then
 fi
 
 CGO_ENABLED=0 GOOS=linux GOARCH=$goarch "$@" build -tags "$tags" -o "$work/keenproxy" ./cmd/keenproxy
-CGO_ENABLED=0 GOOS=linux GOARCH=$goarch "$@" test -c -tags "$tags" -o "$work/keenproxy-detour-test" ./internal/engine
+CGO_ENABLED=0 GOOS=linux GOARCH=$goarch "$@" test -c -tags "$tags" -o "$work/keenproxy-detour-test" ./internal/runtime/engine
 
 if [ "$arch" = amd64 ]; then
     docker run --rm --init --privileged --platform "$platform" \

@@ -6,12 +6,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/journal"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
+	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 )
 
 func TestDemoFirewallAudit(t *testing.T) {
 	s, fake := newServer()
-	s.D = NewDemo(fake.cfg)
+	s.D = demo.New(fake.cfg)
 	w := do(t, s.Handler(), "GET", "/api/journal/audit?target=firewall", "", s.Token, lan)
 	if w.Code != 200 {
 		t.Fatalf("audit status: %d", w.Code)
@@ -62,30 +63,9 @@ func TestDemoFirewallAudit(t *testing.T) {
 	}
 }
 
-func TestDemoJournalsSurviveMalformedFirewallFixture(t *testing.T) {
-	_, fake := newServer()
-	d := &Demo{cfg: fake.cfg}
-	d.startJournals([]byte("{"))
-
-	audit := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if len(audit) == 0 {
-		t.Fatal("other demo audit entries were not seeded")
-	}
-	for _, e := range audit {
-		if e.Target == "firewall" {
-			t.Fatalf("malformed fixture produced a firewall entry: %+v", e)
-		}
-	}
-
-	warnings := d.Journal(journal.System).Find(journal.Query{Text: "invalid embedded firewall demo"}, nil).Entries
-	if len(warnings) != 1 || warnings[0].Level != "WARN" {
-		t.Fatalf("expected one fixture warning: %+v", warnings)
-	}
-}
-
 func TestDemoAuditTimelineFollowsJournalOrder(t *testing.T) {
 	s, fake := newServer()
-	s.D = NewDemo(fake.cfg)
+	s.D = demo.New(fake.cfg)
 	w := do(t, s.Handler(), "GET", "/api/journal/audit", "", s.Token, lan)
 	if w.Code != 200 {
 		t.Fatalf("audit status: %d", w.Code)

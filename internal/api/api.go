@@ -29,15 +29,15 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/journal"
-	"github.com/ordo-systems/keen-proxy/internal/links"
-	"github.com/ordo-systems/keen-proxy/internal/model"
-	"github.com/ordo-systems/keen-proxy/internal/resourceexchange"
-	"github.com/ordo-systems/keen-proxy/internal/stats"
-	"github.com/ordo-systems/keen-proxy/internal/subscription"
-	"github.com/ordo-systems/keen-proxy/internal/trusttunnel"
-	"github.com/ordo-systems/keen-proxy/internal/update"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
+	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/ordo-systems/keen-proxy/internal/protocols/links"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
+	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
+	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
+	"github.com/ordo-systems/keen-proxy/internal/protocols/trusttunnel"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 // Daemon defines the daemon capabilities used by the API and its test doubles.
@@ -332,14 +332,22 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+// demoMode identifies synthetic offline daemons without depending on internal/demo.
+type demoMode interface {
+	IsDemo() bool
+}
+
+func isDemo(d Daemon) bool {
+	m, ok := d.(demoMode)
+	return ok && m.IsDemo()
+}
+
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	build := runningBuild
 	if s.Updates == nil {
-		if d, ok := s.D.(*Demo); ok {
-			version := d.demoUpdates().currentVersion()
-			build.Version, build.Variant, build.Arch = version, "lite", "arm64"
-			build.Revision, build.Dirty = demoRevision(version), false
+		if u, ok := s.D.(demoUpdater); ok {
+			build.Version, build.Variant, build.Arch, build.Revision, build.Dirty = u.DemoBuildIdentity(releaseVersion)
 		}
 	}
 	writeJSON(w, http.StatusOK, struct {

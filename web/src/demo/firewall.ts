@@ -1,4 +1,4 @@
-import samples from '../../../internal/api/demo_firewall.json' with { type: 'json' }
+import samples from '../../../internal/demo/demo_firewall.json' with { type: 'json' }
 import type { JournalEntry } from '../types'
 
 // Share synthetic evidence with the Go demo; each call owns its entry objects.

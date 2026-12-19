@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/api"
+	"github.com/ordo-systems/keen-proxy/internal/demo"
 )
 
 func startPanelWithLimit(t *testing.T, maxConnections int) (string, context.CancelFunc, <-chan error) {
@@ -27,7 +27,7 @@ func startPanelWithLimit(t *testing.T, maxConnections int) (string, context.Canc
 	listening := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- serveAPIWithLimit(ctx, cfg.API, api.NewDemo(cfg), nil, log, func(context.Context) {
+		done <- serveAPIWithLimit(ctx, cfg.API, demo.New(cfg), nil, log, func(context.Context) {
 			close(listening)
 		}, maxConnections)
 	}()

@@ -9,7 +9,7 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/resourceexchange"
+	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
 )
 
 // The export request includes JSON field and activation overhead beyond the

@@ -4,7 +4,7 @@ import { lanRequestProblem, requestedLANs, requestedWANs, validInterfaceName } f
 import type { Config, Connection, Group, RouterInterface } from './types.ts'
 export { primaryIngress } from './interfaceRoles.ts'
 
-// Mirrors internal/model/openwrt_scope.go for the panel's Apply guard.
+// Mirrors internal/domain/model/openwrt_scope.go for the panel's Apply guard.
 export type OpenWrtScopeField =
   | 'tproxy'
   | 'redirectRange'

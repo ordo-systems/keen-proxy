@@ -7,7 +7,7 @@ import (
 	"os"
 	"strings"
 
-	"github.com/ordo-systems/keen-proxy/internal/geoip/geoiptest"
+	"github.com/ordo-systems/keen-proxy/internal/domain/geoip/geoiptest"
 )
 
 // main maps CIDR=country arguments into the requested MMDB fixture.

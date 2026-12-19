@@ -553,6 +553,14 @@ func TestExchangeDoHRetryErrorClassificationAndContext(t *testing.T) {
 		if !isClosedReusedDoHError(goAwayErr) {
 			t.Fatalf("isClosedReusedDoHError(%q) = false, want true", goAwayErr)
 		}
+		for _, nonGraceful := range []string{
+			`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=ENHANCE_YOUR_CALM, debug=""`,
+			`http2: server sent GOAWAY and closed the connection; LastStreamID=1, ErrCode=PROTOCOL_ERROR, debug=", ErrCode=NO_ERROR"`,
+		} {
+			if isClosedReusedDoHError(errors.New(nonGraceful)) {
+				t.Fatalf("isClosedReusedDoHError(%q) = true, want false", nonGraceful)
+			}
+		}
 		tlsAlertErr := &net.OpError{Op: "remote error", Net: "tcp", Err: errors.New("tls: bad certificate")}
 		if isClosedReusedDoHError(tlsAlertErr) {
 			t.Fatalf("isClosedReusedDoHError(%q) = true, want false", tlsAlertErr)

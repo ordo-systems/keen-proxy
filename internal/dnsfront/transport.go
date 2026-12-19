@@ -415,8 +415,10 @@ func isClosedReusedDoHError(err error) bool {
 		return true
 	}
 	msg := err.Error()
-	if strings.HasPrefix(msg, "http2: server sent GOAWAY and closed the connection") {
-		return true
+	if strings.HasPrefix(msg, "http2: server sent GOAWAY and closed the connection;") {
+		if beforeDebug, _, ok := strings.Cut(msg, ", debug="); ok && strings.HasSuffix(beforeDebug, ", ErrCode=NO_ERROR") {
+			return true
+		}
 	}
 	switch msg {
 	case "http2: client connection force closed via ClientConn.Close",

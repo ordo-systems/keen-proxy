@@ -117,6 +117,8 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("GET /api/diagnostics/kernel-modules", s.auth(s.kernelModules))
 	mux.HandleFunc("POST /api/diagnostics/kernel-modules/{feature}/load", s.mutateKernelModule)
 	mux.HandleFunc("PUT /api/diagnostics/kernel-modules/{feature}/autoload", s.mutateKernelModule)
+	mux.Handle("GET /api/diagnostics/entware-packages", s.auth(s.entwarePackages))
+	mux.HandleFunc("POST /api/diagnostics/entware-packages/install", s.installEntwarePackages)
 	mux.Handle("GET /api/diagnostics/tproxy", s.auth(s.tproxyReadiness))
 	mux.Handle("POST /api/diagnostics/tproxy/retry", s.auth(s.retryTProxy))
 	mux.Handle("GET /api/catalog", s.auth(s.catalog))

@@ -15,9 +15,11 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/miekg/dns"
@@ -212,12 +214,34 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 			},
 		})
 	}
-	r, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(wire))
-	if err != nil || udpFallback && r.URL.Host != u.Addr() {
-		return nil, exchangeSetupError{errors.New("invalid DoH request URL")}
+	headers := http.Header{
+		"Content-Type": {"application/dns-message"},
+		"Accept":       {"application/dns-message"},
 	}
-	r.Header.Set("Content-Type", "application/dns-message")
-	r.Header.Set("Accept", "application/dns-message")
+	buildReq := func(reqCtx context.Context) (*http.Request, error) {
+		r, err := http.NewRequestWithContext(reqCtx, "POST", endpoint, bytes.NewReader(wire))
+		if err != nil || udpFallback && r.URL.Host != u.Addr() {
+			return nil, exchangeSetupError{errors.New("invalid DoH request URL")}
+		}
+		r.Header = headers.Clone()
+		return r, nil
+	}
+	var reused, gotResponse atomic.Bool
+	firstCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GetConn: func(string) {
+			reused.Store(false)
+		},
+		GotConn: func(info httptrace.GotConnInfo) {
+			reused.Store(info.Reused)
+		},
+		GotFirstResponseByte: func() {
+			gotResponse.Store(true)
+		},
+	})
+	r, err := buildReq(firstCtx)
+	if err != nil {
+		return nil, err
+	}
 	if target := s.cfg.ClientIPUpstream; target != nil && *target == u {
 		// Identity must not travel over a tunnel or an implicit fallback path.
 		addr, err := netip.ParseAddr(host)
@@ -227,7 +251,9 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 		}
 		if peer, _ := ctx.Value(clientKey{}).(string); peer != "" {
 			if addr, err := netip.ParseAddrPort(peer); err == nil {
-				r.Header.Set("X-Real-IP", addr.Addr().Unmap().WithZone("").String())
+				realIP := addr.Addr().Unmap().WithZone("").String()
+				headers.Set("X-Real-IP", realIP)
+				r.Header.Set("X-Real-IP", realIP)
 			}
 		}
 	}
@@ -237,6 +263,28 @@ func (s *Server) exchangeDoH(ctx context.Context, u model.Upstream, host string,
 		if cause := errors.Unwrap(err); cause != nil {
 			err = cause
 		}
+		// DoH POST queries are semantically idempotent (RFC 8484). Retry once
+		// within the same context budget when a reused pooled connection died
+		// before any response arrived (for example, an HTTP/2 socket closed by
+		// selector switch before http2's readLoop evicted it). Go's HTTP/2
+		// transport marks the failed ClientConn closed before RoundTrip returns,
+		// so the retry dials a fresh connection.
+		if canRetryReusedDoH(ctx, err, reused.Load(), gotResponse.Load()) {
+			firstErr := err
+			retryReq, reqErr := buildReq(ctx)
+			if reqErr != nil {
+				return nil, reqErr
+			}
+			res, err = client.Do(retryReq)
+			if err != nil {
+				if cause := errors.Unwrap(err); cause != nil {
+					err = cause
+				}
+				err = fmt.Errorf("DoH retry after stale pooled connection (%v) failed: %w", firstErr, err)
+			}
+		}
+	}
+	if err != nil {
 		if attempt != nil && !attempt.started.Load() {
 			return nil, exchangeSetupError{err}
 		}
@@ -328,6 +376,55 @@ func (s *Server) exchangeWire(ctx context.Context, u model.Upstream, req *dns.Ms
 		return exchange("tcp")
 	}
 	return resp, err
+}
+
+// canRetryReusedDoH reports whether a failed DoH POST on a reused pooled
+// connection may be retried once on a fresh connection within the same budget.
+// It allows closed/reset socket I/O errors and HTTP/2 connection-close/GOAWAY
+// failures before any response arrives, while excluding fresh connections,
+// started responses (including redirect errors), expired or canceled contexts,
+// TLS remote alerts, and HTTP/2 stream rejections.
+func canRetryReusedDoH(ctx context.Context, err error, reused, gotResponse bool) bool {
+	if !reused || gotResponse || ctx.Err() != nil {
+		return false
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || isExchangeTimeout(err) || isExchangeSetupError(err) {
+		return false
+	}
+	return isClosedReusedDoHError(err)
+}
+
+func isClosedReusedDoHError(err error) bool {
+	if errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ENOTCONN) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && (opErr.Op == "read" || opErr.Op == "write") && !opErr.Timeout() {
+		return true
+	}
+	msg := err.Error()
+	if strings.HasPrefix(msg, "http2: server sent GOAWAY and closed the connection") {
+		return true
+	}
+	switch msg {
+	case "http2: client connection force closed via ClientConn.Close",
+		"http2: client connection lost",
+		"http2: client conn is closed",
+		"http: server closed idle connection":
+		return true
+	}
+	return false
 }
 
 // validResponse binds a DNS response to the requested ID and single question.

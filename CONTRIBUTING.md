@@ -38,7 +38,7 @@ The main code boundaries are:
 - Keep runtime diagnostics and generated comments in English. Put Russian text in `docs/ru/` or Russian localization resources; preserve essential Unicode test values using escapes. `make check-language` enforces this boundary and runs as part of `make test`.
 - Preserve configuration compatibility, the shared draft/Apply workflow, and rollback behavior.
 - Update the Go model, compiler, API, frontend types, examples, and tests together when changing the schema.
-- Add a failing behavioral test before fixing a bug when practical. Use controlled clocks and injected network boundaries instead of real services.
+- Add a failing behavioral test before fixing a bug when practical. Use controlled clocks and injected network boundaries instead of real services, and follow the [Go test assertion conventions](docs/en/development.md#go-test-assertions).
 - Keep compiler directives, generated-file markers, and third-party notices intact.
 - Preserve meaningful Unicode and localized fixtures. Translate UI messages through the locale dictionaries.
 

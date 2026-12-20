@@ -26,6 +26,17 @@ python3 -m http.server 8097 --directory site
 
 Open `http://localhost:8097/` for English, `/ru/` for Russian and `/demo/` for the independent demo. The server serves static files only. `npm run build` still builds the normal router UI in `web/dist`; `build:demo` writes to `web/dist-demo`.
 
+## Go test assertions
+
+Project-owned Go tests use `github.com/stretchr/testify`:
+
+- Use `require` for prerequisites that must stop the current test or subtest (setup errors, nil/length guards before dereferencing or indexing).
+- Use `assert` for independent checks where continuing produces more useful failure output.
+- Keep fatal assertions (`require`) on the goroutine running the test or subtest. Inside spawned goroutines and `httptest.NewServer` / mock server handlers, use `assert` or report errors back to the test goroutine via channels.
+- Preserve semantic distinctions explicitly: use `Nil` vs `NotNil` + `Empty` / `Equal` when distinguishing `nil` from an empty slice or map, `Equal` vs `ElementsMatch` for ordered vs unordered slices, `ErrorIs` / `ErrorAs` / `Same` for error and pointer identity, and matching Go numeric or named types.
+- Pass contextual failure messages (`msgAndArgs`) when table cases, inputs, or loop indices aid diagnosis.
+- Manual `t.Error` / `b.Fatal` calls remain acceptable only where they provide clearer structured output or protect allocation-counted benchmark loops (for example, per-violation boundary loops in `internal/arch_test.go` and `internal/runtime/daemon/state_ownership_test.go`, and the hot loop in `internal/domain/filterlist/benchmark_test.go`).
+
 ## Go race detector
 
 Run `make test-race` to repeat the full-build and lite Go tests of `make test` with `-race`. The race detector requires cgo, so the target sets `CGO_ENABLED=1` and needs a C compiler on Linux. Race-instrumented tests run several times slower. The **Go race detector** CI job runs the same target on every pull request. In a release run it skips only a draft revision that is an ancestor of, or equal to, the last `main` commit before the target existed; a missing target on any later revision fails the job. It finds only races that the tests actually execute and does not cover router builds, which use `CGO_ENABLED=0`.

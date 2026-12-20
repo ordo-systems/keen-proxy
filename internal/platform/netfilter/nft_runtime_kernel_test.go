@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/vishvananda/netlink"
 )
 
@@ -179,10 +180,10 @@ add rule ip nat indirect goto KEENPROXY_TCP
 func testNFTSingleIngressTopology(t *testing.T) {
 	const name = "kp-ingress0"
 	cfg := &model.Config{LAN: model.LAN{Interface: name}}
-	snapshot := func(backend, reason string, eligible bool) Topology {
+	snapshot := func(backend, reason string, eligible bool) topology.Topology {
 		t.Helper()
 		cfg.Firewall.Backend = backend
-		top, err := ReadConfigTopology(cfg)
+		top, err := topology.ReadConfigTopology(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}

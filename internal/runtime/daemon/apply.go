@@ -13,13 +13,14 @@ import (
 	"strconv"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/catalog"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 // ErrStaleConfig reports a PUT whose base revision no longer matches the
@@ -269,34 +270,34 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 
 // prepareApplyTopologyLocked validates draft authority before any cleanup,
 // then establishes the topology and FakeIP capacity for the candidate.
-func (d *Daemon) prepareApplyTopologyLocked(ctx context.Context, cfg *model.Config, save bool, reject func(string)) (netfilter.Topology, error) {
-	var confirmedTopology *netfilter.Topology
+func (d *Daemon) prepareApplyTopologyLocked(ctx context.Context, cfg *model.Config, save bool, reject func(string)) (topology.Topology, error) {
+	var confirmedTopology *topology.Topology
 	if save {
 		var err error
 		confirmedTopology, err = d.prepareLANConfirmationsLocked(ctx, cfg)
 		if err != nil {
 			reject(configFailureReason(err))
-			return netfilter.Topology{}, err
+			return topology.Topology{}, err
 		}
 	}
 	if err := d.preflightApplyRuntimeLocked(ctx, cfg, reject); err != nil {
-		return netfilter.Topology{}, err
+		return topology.Topology{}, err
 	}
 	if err := d.applyAdmissionLocked(ctx); err != nil {
-		return netfilter.Topology{}, err
+		return topology.Topology{}, err
 	}
-	topology, err := d.prepareTopologyLocked(ctx, cfg, confirmedTopology)
+	topo, err := d.prepareTopologyLocked(ctx, cfg, confirmedTopology)
 	if err != nil {
 		reject(configFailureReason(err))
-		return netfilter.Topology{}, err
+		return topology.Topology{}, err
 	}
 	if names := cfg.FakeIPNames(); len(names) != 0 {
 		if err := d.eng.CheckExistingFakeIPCapacity(names); err != nil {
 			reject(configFailureReason(err))
-			return netfilter.Topology{}, err
+			return topology.Topology{}, err
 		}
 	}
-	return topology, nil
+	return topo, nil
 }
 
 // preflightApplyRuntimeLocked checks activation prerequisites in order, before

@@ -11,7 +11,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 )
 
 func TestKernelModuleAutoloadFollowsExplicitOptInInBothModes(t *testing.T) {
@@ -35,8 +35,8 @@ func TestKernelModuleAutoloadFollowsExplicitOptInInBothModes(t *testing.T) {
 				}
 				d := newMemoryDaemon(t, path, &recoveryFirewall{})
 				t.Cleanup(d.shutdown)
-				d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-					return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+				d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+					return kmods.TProxyReadiness{State: kmods.TProxyReady}
 				}
 				var calls []string
 				d.moduleAutoload = func(_ context.Context, feature string) (bool, error) {
@@ -86,11 +86,11 @@ func TestKernelModuleAutoloadFailureBehaviorByMode(t *testing.T) {
 		wantBlocked    bool
 		wantActivated  int
 	}{
-		{"redirect tproxy failure is optional", model.InterceptRedirect, []string{"tproxy"}, "tproxy", netfilter.TProxyUnknown, false, 1},
-		{"redirect guard failure is optional", model.InterceptRedirect, []string{"guard", "tproxy"}, "guard", netfilter.TProxyUnknown, false, 1},
-		{"tproxy guard failure is optional", model.InterceptTProxy, []string{"guard", "tproxy"}, "guard", netfilter.TProxyUnknown, false, 1},
-		{"tproxy failure blocks unresolved readiness", model.InterceptTProxy, []string{"guard", "tproxy"}, "tproxy", netfilter.TProxyUnknown, true, 0},
-		{"verified readiness supersedes tproxy failure", model.InterceptTProxy, []string{"guard", "tproxy"}, "tproxy", netfilter.TProxyReady, false, 1},
+		{"redirect tproxy failure is optional", model.InterceptRedirect, []string{"tproxy"}, "tproxy", kmods.TProxyUnknown, false, 1},
+		{"redirect guard failure is optional", model.InterceptRedirect, []string{"guard", "tproxy"}, "guard", kmods.TProxyUnknown, false, 1},
+		{"tproxy guard failure is optional", model.InterceptTProxy, []string{"guard", "tproxy"}, "guard", kmods.TProxyUnknown, false, 1},
+		{"tproxy failure blocks unresolved readiness", model.InterceptTProxy, []string{"guard", "tproxy"}, "tproxy", kmods.TProxyUnknown, true, 0},
+		{"verified readiness supersedes tproxy failure", model.InterceptTProxy, []string{"guard", "tproxy"}, "tproxy", kmods.TProxyReady, false, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			holdMemoryLimit(t)
@@ -113,9 +113,9 @@ func TestKernelModuleAutoloadFailureBehaviorByMode(t *testing.T) {
 				return true, nil
 			}
 			probes := 0
-			d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+			d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
 				probes++
-				return netfilter.TProxyReadiness{State: tc.readinessState}
+				return kmods.TProxyReadiness{State: tc.readinessState}
 			}
 			activated := 0
 			d.mu.Lock()
@@ -182,8 +182,8 @@ func TestKernelModuleAutoloadCancellationDuringGuardStopsNextModule(t *testing.T
 				d := newMemoryDaemon(t, path, &recoveryFirewall{})
 				t.Cleanup(d.shutdown)
 				d.log = slog.New(slog.NewTextHandler(&logs, nil))
-				d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-					return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+				d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+					return kmods.TProxyReadiness{State: kmods.TProxyReady}
 				}
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
@@ -260,9 +260,9 @@ func TestRedirectTProxyEnrollmentDoesNotClassifyActivationFailureAsRecoverable(t
 			d := newMemoryDaemon(t, path, &recoveryFirewall{})
 			t.Cleanup(d.shutdown)
 			d.moduleAutoload = func(context.Context, string) (bool, error) { return true, nil }
-			d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+			d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
 				t.Error("REDIRECT startup probed TPROXY readiness")
-				return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+				return kmods.TProxyReadiness{State: kmods.TProxyReady}
 			}
 			reportedBlocked := false
 			d.opt.OnStartupBlocked = func() { reportedBlocked = true }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 // deadlineRunner records the deadline of every firewall command context and
@@ -82,8 +83,8 @@ func TestStartupDetachPrecedesManagementOnly(t *testing.T) {
 		runner := &deadlineRunner{}
 		cfg := quietConfig(t)
 		d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
-		d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-			return netfilter.Topology{}, errors.New("route snapshot unavailable")
+		d.readTopology = func(*model.Config) (topology.Topology, error) {
+			return topology.Topology{}, errors.New("route snapshot unavailable")
 		}
 		return d, runner
 	}()

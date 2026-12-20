@@ -13,7 +13,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"golang.org/x/sys/unix"
 )
 
@@ -175,8 +175,8 @@ func TestManagedStartupRetriesDurabilityWithoutChangingPrevious(t *testing.T) {
 	d := newMemoryDaemon(t, path, &gateRunner{})
 	t.Cleanup(d.shutdown)
 	d.opt.InitialConfig = cfg
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyUnavailable}
 	}
 	confirm := d.confirmManagedConfig
 	d.confirmManagedConfig = func(string) (bool, error) {

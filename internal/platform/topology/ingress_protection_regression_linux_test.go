@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"maps"
@@ -42,7 +42,7 @@ func TestTopologyIngressProtectionReasonPrecedence(t *testing.T) {
 	}
 	check := func(t *testing.T, links []netlink.Link, routes []netlink.Route, wantReasons map[string]string, wantIngress []string) {
 		t.Helper()
-		got, err := topologyFromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, "")
+		got, err := FromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, "")
 		if err != nil {
 			t.Fatal(err)
 		}

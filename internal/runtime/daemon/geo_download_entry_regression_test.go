@@ -18,6 +18,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/geosrs"
 )
 
 func TestGeoDownloadEntryDialHost(t *testing.T) {
@@ -122,7 +123,7 @@ func TestGeoDownloadEntryDialHost(t *testing.T) {
 			defer accepted.Close()
 			defer peer.Close()
 			var dials []netip.Addr
-			conn, err := geoDialHost(ctx, resolver, host, func(addr netip.Addr) (net.Conn, error) {
+			conn, err := geosrs.DialHost(ctx, resolver, host, func(addr netip.Addr) (net.Conn, error) {
 				dials = append(dials, addr)
 				switch addr {
 				case tt.connect:

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
@@ -38,8 +39,8 @@ func assertRejectedRouteMigration(t *testing.T, from, to string) {
 	}
 	runner := &nativeLifecycleRunner{watchdogRunner: watchdogRunner{missing: true}, dnsPort: port}
 	d := newMemoryDaemon(t, path, runner)
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyReady}
 	}
 	d.runCtx = ctx
 	t.Cleanup(d.shutdown)

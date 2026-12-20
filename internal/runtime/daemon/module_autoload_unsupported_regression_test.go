@@ -8,7 +8,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 )
 
 func TestKernelModuleAutoloadUnsupportedRegression(t *testing.T) {
@@ -27,7 +27,7 @@ func TestKernelModuleAutoloadUnsupportedRegression(t *testing.T) {
 	d.log = slog.New(slog.NewTextHandler(&logs, nil))
 	d.moduleAutoload = func(_ context.Context, feature string) (bool, error) {
 		calls = append(calls, feature)
-		return false, netfilter.ErrModuleAutoloadUnsupported
+		return false, kmods.ErrModuleAutoloadUnsupported
 	}
 	d.mu.Lock()
 	enrolled, err := d.autoloadKernelModulesLocked(t.Context())

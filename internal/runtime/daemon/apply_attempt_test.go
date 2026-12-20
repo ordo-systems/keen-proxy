@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestApplyDeniedAccessSkipsDraftNormalization(t *testing.T) {
@@ -30,9 +30,9 @@ func TestApplyDeniedAccessSkipsDraftNormalization(t *testing.T) {
 	draft.Subscriptions[0].ManualBackups = []string{"next-backup"}
 	draft.API.Listen = "not-an-address"
 	reads := 0
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
 		reads++
-		return netfilter.Topology{}, errApplyEntryTopology
+		return topology.Topology{}, errApplyEntryTopology
 	}
 	if err := d.Apply(RestrictPanelAccess(applyEntryContext(t)), draft); !errors.Is(err, ErrPanelAccess) {
 		t.Fatalf("restricted Apply returned %v, want %v", err, ErrPanelAccess)
@@ -84,7 +84,7 @@ func TestApplyLateRecoveryFailureRestoresNeighborsAndInactiveState(t *testing.T)
 	d.neighbors = previousNeighbors
 	var topologyReads []string
 	readTopology := d.readTopology
-	d.readTopology = func(candidate *model.Config) (netfilter.Topology, error) {
+	d.readTopology = func(candidate *model.Config) (topology.Topology, error) {
 		topologyReads = append(topologyReads, candidate.LAN.Interface)
 		return readTopology(candidate)
 	}

@@ -24,10 +24,11 @@ import (
 	M "github.com/sagernet/sing/common/metadata"
 	"github.com/sagernet/sing/service"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 // watchdogRunner models a disappearing TCP jump at the command boundary.
@@ -437,12 +438,12 @@ func TestApplyFailedRollbackDetachesOnlyLiveRules(t *testing.T) {
 				draftFailure = syscall.EADDRINUSE
 			}
 			readTopology := d.readTopology
-			d.readTopology = func(read *model.Config) (netfilter.Topology, error) {
+			d.readTopology = func(read *model.Config) (topology.Topology, error) {
 				if read.DNS.Listen == cfg.DNS.Listen && len(read.DNS.BypassSources) == 0 {
 					// After confirmed cleanup, subsequent firewall commands could
 					// fail independently while the rollback topology is unavailable.
 					runner.denyDetach = tc.draftRestoreFails
-					return netfilter.Topology{}, errors.New("rollback route dump interrupted")
+					return topology.Topology{}, errors.New("rollback route dump interrupted")
 				}
 				return readTopology(read)
 			}

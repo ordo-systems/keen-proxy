@@ -5,9 +5,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 func known(value string, allowed ...string) string {
@@ -50,7 +50,7 @@ func Entry(kind journal.Kind, e journal.Entry, alias Alias) journal.Entry {
 		safe.Result = known(e.Result, "ok", "info", "warn", "error")
 		switch safe.Action {
 		case daemon.FirmwareModuleLoadAction, daemon.FirmwareModuleAutoloadAction:
-			if netfilter.FirmwareModuleName(e.Target) != "" {
+			if kmods.FirmwareModuleName(e.Target) != "" {
 				safe.Target = e.Target
 			}
 		default:

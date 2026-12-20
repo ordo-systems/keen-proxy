@@ -30,6 +30,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/ndmhook"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 	"github.com/ordo-systems/keen-proxy/web"
 
@@ -103,7 +104,7 @@ func main() {
 	if nftRequested {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if err := inspectNFT(ctx, *configPath, *arpPath, *ruleSetDir, *verifyNFT, netfilter.ReadConfigTopology); err != nil {
+		if err := inspectNFT(ctx, *configPath, *arpPath, *ruleSetDir, *verifyNFT, topology.ReadConfigTopology); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -342,7 +343,7 @@ func serveAPIWithLimit(ctx context.Context, cfg model.API, d api.Daemon, updates
 
 // printDryRun compiles the candidate without enabling interception or publishing files.
 func printDryRun(configPath, arpPath, ruleSetDir string, showSensitive bool) error {
-	out, err := dryRunOutput(configPath, arpPath, ruleSetDir, showSensitive, netfilter.ReadConfigTopology)
+	out, err := dryRunOutput(configPath, arpPath, ruleSetDir, showSensitive, topology.ReadConfigTopology)
 	if err != nil {
 		return err
 	}
@@ -391,7 +392,7 @@ func writeDryRun(w io.Writer, out compile.Output, ruleSetDir string, showSensiti
 // dryRunOutput validates saved configurations for the installer as well as the
 // CLI. Like startup, it preserves Direct bindings while a WAN address is absent.
 // Only Apply checks current assignment. Protected destinations remain required.
-func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, readTopology func(*model.Config) (netfilter.Topology, error)) (compile.Output, error) {
+func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, readTopology func(*model.Config) (topology.Topology, error)) (compile.Output, error) {
 	reject := func(err error, reason string) (compile.Output, error) {
 		if showSensitive {
 			return compile.Output{}, err
@@ -405,7 +406,7 @@ func dryRunOutput(configPath, arpPath, ruleSetDir string, showSensitive bool, re
 	return compileDryRun(cfg, configPath, arpPath, ruleSetDir, reject, readTopology)
 }
 
-func compileDryRun(cfg *model.Config, configPath, arpPath, ruleSetDir string, reject func(error, string) (compile.Output, error), readTopology func(*model.Config) (netfilter.Topology, error)) (compile.Output, error) {
+func compileDryRun(cfg *model.Config, configPath, arpPath, ruleSetDir string, reject func(error, string) (compile.Output, error), readTopology func(*model.Config) (topology.Topology, error)) (compile.Output, error) {
 	if err := daemon.ValidateDNSRouterVPN(cfg, nil); err != nil {
 		return reject(err, "validate outbound VPN interface for DNS failed")
 	}

@@ -14,6 +14,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestRuntimeIngressEligibilityTracksNumberedInterface(t *testing.T) {
@@ -39,8 +40,8 @@ func TestRuntimeIngressEligibilityTracksNumberedInterface(t *testing.T) {
 		t.Fatal(err)
 	}
 	eligible := []string{"br0"}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: eligible}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
@@ -112,8 +113,8 @@ func TestIngressChangeRefreshesDNSWithoutParticipatingSources(t *testing.T) {
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
 	eligible := []string{"br0"}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: eligible}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
@@ -151,9 +152,9 @@ func TestSingleIngressEligibilityChangesDNSAndDiscovery(t *testing.T) {
 	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	selection := netfilter.IngressSelection{Interfaces: []string{"br0"}}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: selection}, nil
+	selection := topology.IngressSelection{Interfaces: []string{"br0"}}
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: selection}, nil
 	}
 	if _, _, ok, _ := d.AppliedIngress(); ok {
 		t.Fatal("no ingress has been installed before Apply")
@@ -188,15 +189,15 @@ func TestSingleIngressEligibilityChangesDNSAndDiscovery(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(true)
-	selection = netfilter.IngressSelection{
+	selection = topology.IngressSelection{
 		Interfaces: []string{},
-		Skipped:    []netfilter.IngressSkip{{Interface: "br0", Reason: "provider default route"}},
+		Skipped:    []topology.IngressSkip{{Interface: "br0", Reason: "provider default route"}},
 	}
 	d.checkFirewallEvent(ctx, "netfilter_hook")
 	check(false)
-	selection = netfilter.IngressSelection{
+	selection = topology.IngressSelection{
 		Interfaces: []string{},
-		Skipped:    []netfilter.IngressSkip{{Interface: "br0", Reason: "interface missing"}},
+		Skipped:    []topology.IngressSkip{{Interface: "br0", Reason: "interface missing"}},
 	}
 	d.watch(ctx)
 	check(false)
@@ -205,8 +206,8 @@ func TestSingleIngressEligibilityChangesDNSAndDiscovery(t *testing.T) {
 	d = newMemoryDaemon(t, path, runner)
 	d.opt.ARPPath = arpPath
 	t.Cleanup(d.shutdown)
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: selection}, nil
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: selection}, nil
 	}
 	d.mu.Lock()
 	blocked, err := d.startLocked(ctx, d.applyLocked)
@@ -215,7 +216,7 @@ func TestSingleIngressEligibilityChangesDNSAndDiscovery(t *testing.T) {
 		t.Fatalf("restart with no eligible ingress: blocked=%t error=%v", blocked != nil, err)
 	}
 	check(false)
-	selection = netfilter.IngressSelection{Interfaces: []string{"br0"}}
+	selection = topology.IngressSelection{Interfaces: []string{"br0"}}
 	d.watch(ctx)
 	check(true)
 }
@@ -228,9 +229,9 @@ func TestAppliedIngressRefreshesLegacyExceptionWithoutReinstall(t *testing.T) {
 	runner := &watchdogRunner{}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
-	selection := netfilter.IngressSelection{Interfaces: []string{"br0"}, LegacyInterface: "br0"}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: selection}, nil
+	selection := topology.IngressSelection{Interfaces: []string{"br0"}, LegacyInterface: "br0"}
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: selection}, nil
 	}
 	check := func(want string) {
 		t.Helper()
@@ -267,10 +268,10 @@ func TestIneligibleIngressReasonIsLoggedOnce(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	var logs bytes.Buffer
 	d.log = slog.New(slog.NewTextHandler(&logs, nil))
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{
 			Interfaces: []string{"br0"},
-			Skipped:    []netfilter.IngressSkip{{Interface: "br1", Reason: "no IPv4 address"}},
+			Skipped:    []topology.IngressSkip{{Interface: "br1", Reason: "no IPv4 address"}},
 		}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
@@ -304,13 +305,13 @@ func TestStartupUsesOneTopologySnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := 0
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
 		reads++
 		if reads > 1 {
 			// A second snapshot would silently widen eligibility.
-			return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{"br0", "br1"}}}, nil
+			return topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{"br0", "br1"}}}, nil
 		}
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{"br0"}}}, nil
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{"br0"}}}, nil
 	}
 	d.mu.Lock()
 	blocked, err := d.startLocked(ctx, d.applyLocked)
@@ -344,8 +345,8 @@ func TestStartupTopologyErrorDoesNotUseConfiguredARP(t *testing.T) {
 	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{}, errors.New("route snapshot unavailable")
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{}, errors.New("route snapshot unavailable")
 	}
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
@@ -381,10 +382,10 @@ func TestTopologyChangeBuildsOnePlanWithARPAndProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	eligible, protected := []string{"br0"}, []netip.Prefix(nil)
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{
 			ProtectedPrefixes: protected,
-			Ingress:           netfilter.IngressSelection{Interfaces: eligible},
+			Ingress:           topology.IngressSelection{Interfaces: eligible},
 		}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
@@ -424,8 +425,8 @@ func TestTopologyUpdateFailureDetachesStaleInterception(t *testing.T) {
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
 	eligible := []string{"br0"}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: eligible}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
@@ -485,8 +486,8 @@ func TestTopologyRevertWaitsForDependentRepublish(t *testing.T) {
 		t.Fatal(err)
 	}
 	eligible := []string{"br0"}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: eligible}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
@@ -613,16 +614,16 @@ func TestApplyRejectsAmbiguousTopologyWithoutReplacingPlan(t *testing.T) {
 	runner := &watchdogRunner{}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{"br0", "br1"}}}, nil
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{"br0", "br1"}}}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
 	}
 	accepted, plan := d.cfg, d.plan.Render()
 
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{}, context.DeadlineExceeded
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{}, context.DeadlineExceeded
 	}
 	draft := d.Config()
 	draft.DNS.BypassSources = []string{"192.168.77.53"}
@@ -649,9 +650,9 @@ func TestApplyRollbackUsesFreshIngressEligibility(t *testing.T) {
 	if err := os.WriteFile(d.opt.ARPPath, []byte(arp), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	selection := netfilter.IngressSelection{Interfaces: []string{"br0"}}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: selection}, nil
+	selection := topology.IngressSelection{Interfaces: []string{"br0"}}
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: selection}, nil
 	}
 	if err := d.Apply(ctx, cfg); err != nil {
 		t.Fatal(err)
@@ -661,9 +662,9 @@ func TestApplyRollbackUsesFreshIngressEligibility(t *testing.T) {
 	runner.applyErr = errors.New("reject draft")
 	runner.applyErrAt = runner.applyCalls + 1
 	runner.onRestore = func(context.Context) {
-		selection = netfilter.IngressSelection{
+		selection = topology.IngressSelection{
 			Interfaces: []string{},
-			Skipped:    []netfilter.IngressSkip{{Interface: "br0", Reason: "provider default route"}},
+			Skipped:    []topology.IngressSkip{{Interface: "br0", Reason: "provider default route"}},
 		}
 	}
 	if err := d.Apply(ctx, draft); !errors.Is(err, runner.applyErr) {

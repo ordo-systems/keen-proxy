@@ -7,9 +7,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 // watch refreshes topology and neighbor addresses and restores missing interception rules.
@@ -39,17 +40,17 @@ func (d *Daemon) watch(ctx context.Context) {
 		}
 		return
 	}
-	topology, ok := d.refreshTopologyLocked(ctx)
+	topo, ok := d.refreshTopologyLocked(ctx)
 	if !ok {
 		return
 	}
-	d.refreshWatchdogNeighborsLocked(ctx, topology)
+	d.refreshWatchdogNeighborsLocked(ctx, topo)
 }
 
 // refreshWatchdogNeighborsLocked builds a candidate only when routing inputs
 // changed or an earlier compile needs retry. Otherwise repair the accepted plan.
-func (d *Daemon) refreshWatchdogNeighborsLocked(ctx context.Context, topology netfilter.Topology) {
-	n := d.readNeighbors(topology.Ingress.Interfaces, len(d.cfg.LAN.AdditionalInterfaces) != 0)
+func (d *Daemon) refreshWatchdogNeighborsLocked(ctx context.Context, topo topology.Topology) {
+	n := d.readNeighbors(topo.Ingress.Interfaces, len(d.cfg.LAN.AdditionalInterfaces) != 0)
 	uniqueChanged := !maps.Equal(n.Unique, d.neighbors.Unique)
 	routing, ndmsChanged := d.runtimeNDMSCandidateLocked(d.cfg)
 	if !ndmsChanged {
@@ -65,7 +66,7 @@ func (d *Daemon) refreshWatchdogNeighborsLocked(ctx context.Context, topology ne
 	}
 	previous := d.neighbors
 	d.neighbors = n
-	out, err := d.compileRuntimeConfigLocked(d.cfg, topology, routing, d.currentScopeGuard())
+	out, err := d.compileRuntimeConfigLocked(d.cfg, topo, routing, d.currentScopeGuard())
 	if err != nil {
 		d.neighbors = previous
 		d.rejectWatchdogNeighborCompileLocked(ctx, err)

@@ -5,14 +5,15 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 // commitProtectedInterceptionLocked changes the route and firewall only after
 // the candidate core and DNS dependencies are ready.
-func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *model.Config, topology netfilter.Topology, plan netfilter.Plan, timing startupTiming) error {
+func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *model.Config, topo topology.Topology, plan netfilter.Plan, timing startupTiming) error {
 	newRoute := netfilter.TProxyRoute{Mark: cfg.Intercept.FWMark, Table: cfg.Intercept.RouteTable}
 	wantRoute := cfg.Intercept.Mode == model.InterceptTProxy
 	oldNFT, newNFT := isNativeNFT(d.plan), isNativeNFT(plan)
@@ -25,8 +26,8 @@ func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *mod
 	}
 
 	d.plan = plan
-	d.topology = topology
-	d.scopeBoundIfIndex = topology.ScopeIfIndex
+	d.topology = topo
+	d.scopeBoundIfIndex = topo.ScopeIfIndex
 	d.rollbackPending = nil // The plan and dependencies are ready; firewall-only retries are safe.
 	d.rollbackIngress = nil
 	phase := timing.begin("firewall")

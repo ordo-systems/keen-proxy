@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
 const tproxyPath = "/api/diagnostics/tproxy"
@@ -40,7 +40,7 @@ func (s *tproxyDiagnosticStub) RetrySavedTProxy(context.Context) error {
 func TestTProxyDiagnosticAuthenticatedAndFresh(t *testing.T) {
 	s, fake := newServer()
 	probe := &tproxyDiagnosticStub{fakeDaemon: fake, result: daemon.TProxyDiagnostic{
-		TProxyReadiness: netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable, Reason: "module_not_loaded"},
+		TProxyReadiness: kmods.TProxyReadiness{State: kmods.TProxyUnavailable, Reason: "module_not_loaded"},
 		StartupBlocked:  true,
 	}}
 	s.D = probe
@@ -52,7 +52,7 @@ func TestTProxyDiagnosticAuthenticatedAndFresh(t *testing.T) {
 	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || strings.TrimSpace(w.Body.String()) != `{"state":"unavailable","reason":"module_not_loaded","startup_blocked":true}` {
 		t.Fatalf("unavailable diagnostic status=%d, headers=%v, body=%s", w.Code, w.Header(), w.Body)
 	}
-	probe.result.TProxyReadiness = netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+	probe.result.TProxyReadiness = kmods.TProxyReadiness{State: kmods.TProxyReady}
 	w = do(t, h, "GET", tproxyPath, "", "secret", lan)
 	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"state":"ready","startup_blocked":true}` || probe.calls != 2 {
 		t.Fatalf("retried diagnostic status=%d, calls=%d, body=%s", w.Code, probe.calls, w.Body)
@@ -76,7 +76,7 @@ func TestTProxyRetryUsesAuthenticatedSavedActivation(t *testing.T) {
 	const path = tproxyPath + "/retry"
 	s, fake := newServer()
 	recovery := &tproxyDiagnosticStub{fakeDaemon: fake, result: daemon.TProxyDiagnostic{
-		TProxyReadiness: netfilter.TProxyReadiness{State: netfilter.TProxyReady},
+		TProxyReadiness: kmods.TProxyReadiness{State: kmods.TProxyReady},
 		StartupBlocked:  true,
 	}}
 	s.D = recovery

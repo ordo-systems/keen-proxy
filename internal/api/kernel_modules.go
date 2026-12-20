@@ -6,20 +6,20 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
 type kernelModuleResponse struct {
-	netfilter.KernelModules
+	kmods.KernelModules
 	// TokenRequired indicates that the browser has no authenticated session cookie.
 	TokenRequired bool `json:"token_required"`
 }
 
 func (s *Server) kernelModules(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	unknown := netfilter.KernelModuleStatus{State: netfilter.ModuleUnknown}
-	status := netfilter.KernelModules{Guard: netfilter.GuardModuleStatus{KernelModuleStatus: unknown}, TProxy: unknown}
+	unknown := kmods.KernelModuleStatus{State: kmods.ModuleUnknown}
+	status := kmods.KernelModules{Guard: kmods.GuardModuleStatus{KernelModuleStatus: unknown}, TProxy: unknown}
 	if d, ok := s.kernelModulePort(); ok {
 		status = d.KernelModuleDiagnostics(r.Context())
 	}
@@ -38,13 +38,13 @@ func (s *Server) mutateKernelModule(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	feature := r.PathValue("feature")
-	if netfilter.FirmwareModuleName(feature) == "" {
+	if kmods.FirmwareModuleName(feature) == "" {
 		writeError(w, http.StatusNotFound, "unknown kernel feature")
 		return
 	}
 	d, ok := s.kernelModulePort()
 	if !ok {
-		writeError(w, http.StatusConflict, netfilter.ErrModuleNotLoadable.Error())
+		writeError(w, http.StatusConflict, kmods.ErrModuleNotLoadable.Error())
 		return
 	}
 	var change struct {
@@ -69,7 +69,7 @@ func (s *Server) mutateKernelModule(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(err, update.ErrBusy):
 			writeError(w, http.StatusConflict, "wait for the managed update to finish before changing firmware module settings")
-		case errors.Is(err, netfilter.ErrModuleNotLoadable):
+		case errors.Is(err, kmods.ErrModuleNotLoadable):
 			writeError(w, http.StatusConflict, err.Error())
 		default:
 			writeError(w, http.StatusUnprocessableEntity, err.Error())

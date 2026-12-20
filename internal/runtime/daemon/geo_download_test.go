@@ -24,11 +24,12 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
-	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/geosrs"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -422,7 +423,7 @@ func TestGeoDownloadBoundInterfaceRejectsUnboundAddresses(t *testing.T) {
 		t.Fatalf("loopback bypassed binding: %d requests", hits.Load())
 	}
 	for _, ip := range []string{"::ffff:127.0.0.1", "::1", "0.0.0.0", "::", "224.0.0.1", "ff02::1", "fe80::1%test"} {
-		if geoDialableIP(netip.MustParseAddr(ip), true) {
+		if geosrs.DialableIP(netip.MustParseAddr(ip), true) {
 			t.Errorf("bound interface accepted %s", ip)
 		}
 	}
@@ -641,7 +642,7 @@ func TestGeoDownloadCancelsDetachedHTTPDial(t *testing.T) {
 	lifetime, invalidate := context.WithCancel(ctx)
 	defer invalidate()
 	out := blockedGeoOutbound{started: make(chan struct{}), stopped: make(chan struct{})}
-	client, closeClient := newGeoClient(lifetime, t.Context(), out, false, dnsfront.Config{}, 0)
+	client, closeClient := geosrs.NewOutboundClient(lifetime, t.Context(), out, false, dnsfront.Config{}, 0)
 	defer closeClient()
 	done := make(chan error, 1)
 	go func() {
@@ -666,7 +667,7 @@ func TestGeoDownloadCancelsDetachedHTTPDial(t *testing.T) {
 }
 
 func TestGeoDownloadResolverUsesOnlyPinnedEncryptedUpstreams(t *testing.T) {
-	cfg := geoDNSConfig(model.DNS{
+	cfg := geosrs.DNSConfig(model.DNS{
 		Route: "connection", Connection: "other", Failure: model.TargetDirect,
 		Fallback: "127.0.0.1:53", ClientIPUpstream: "https://pinned.example/dns-query",
 		Upstreams: []string{

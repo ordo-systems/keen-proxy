@@ -6,8 +6,16 @@ import (
 	"fmt"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
+
+func firewallIPTables(fw *netfilter.Firewall) string {
+	if fw == nil {
+		return ""
+	}
+	return fw.IPTables
+}
 
 // ErrStartupNotBlocked means there is no saved startup activation to retry.
 var ErrStartupNotBlocked = errors.New("interception startup is not blocked")
@@ -16,7 +24,7 @@ var errRecoveryConfigStale = errors.New("saved configuration may have changed du
 
 // TProxyDiagnostic combines a fresh readiness probe with the startup state.
 type TProxyDiagnostic struct {
-	netfilter.TProxyReadiness
+	kmods.TProxyReadiness
 	StartupBlocked bool `json:"startup_blocked,omitempty"`
 }
 
@@ -34,15 +42,15 @@ const FirmwareModuleLoadAction = "Firmware module load"
 // LoadKernelModule serializes an explicit recovery action with Apply and shutdown.
 // The kernel's synchronous module initialization cannot be canceled.
 func (d *Daemon) LoadKernelModule(ctx context.Context, feature string) error {
-	if netfilter.FirmwareModuleName(feature) == "" {
-		return netfilter.ErrModuleNotLoadable
+	if kmods.FirmwareModuleName(feature) == "" {
+		return kmods.ErrModuleNotLoadable
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err := d.applyAdmissionLocked(ctx); err != nil {
 		return err
 	}
-	err := d.opt.Firewall.LoadKernelModule(ctx, feature)
+	err := kmods.Load(ctx, firewallIPTables(d.opt.Firewall), feature)
 	by, from := applyActor(ctx)
 	if err != nil {
 		d.audit(by, FirmwareModuleLoadAction, feature, "error", err.Error()+from)
@@ -77,11 +85,11 @@ func (d *Daemon) tproxyPreflight(ctx context.Context, cfg *model.Config, autoloa
 		return nil
 	}
 	readiness := d.tproxyProbe(ctx)
-	if readiness.State == netfilter.TProxyUnavailable {
+	if readiness.State == kmods.TProxyUnavailable {
 		// Reason is a fixed probe result, not command output or configuration.
 		return &configStageError{reason: fmt.Sprintf("TPROXY interception is unavailable (%s)", readiness.Reason)}
 	}
-	if autoloadErr != nil && readiness.State != netfilter.TProxyReady {
+	if autoloadErr != nil && readiness.State != kmods.TProxyReady {
 		return atConfigStage(fmt.Errorf("TPROXY module autoload failed: %w", autoloadErr), "TPROXY module autoload failed")
 	}
 	return nil

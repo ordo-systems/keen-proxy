@@ -7,38 +7,39 @@ import (
 	"net/netip"
 	"os"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"golang.org/x/sys/unix"
 )
 
 // compileLocked compiles configuration and writes local rule-sets while d.mu
 // is held. sing-box loads the files at startup and watches subsequent changes.
 func (d *Daemon) compileLocked(protected []netip.Prefix) (compile.Output, error) {
-	topology := d.topology
-	topology.ProtectedPrefixes = protected
-	out, err := d.compileRuntimeConfigLocked(d.cfg, topology, d.ndms.acceptedFor(d.cfg), d.currentScopeGuard())
+	topo := d.topology
+	topo.ProtectedPrefixes = protected
+	out, err := d.compileRuntimeConfigLocked(d.cfg, topo, d.ndms.acceptedFor(d.cfg), d.currentScopeGuard())
 	if err != nil {
 		return out, err
 	}
 	return out, d.publishCompiledLocked(out)
 }
 
-func (d *Daemon) compileConfigLocked(cfg *model.Config, topology netfilter.Topology, routing ndmsRouting) (compile.Output, error) {
-	return d.compileWithTopologyLocked(cfg, topology, routing, nil, compile.ScopeGuardNone)
+func (d *Daemon) compileConfigLocked(cfg *model.Config, topo topology.Topology, routing ndmsRouting) (compile.Output, error) {
+	return d.compileWithTopologyLocked(cfg, topo, routing, nil, compile.ScopeGuardNone)
 }
 
-func (d *Daemon) compileRuntimeConfigLocked(cfg *model.Config, topology netfilter.Topology, routing ndmsRouting, guard compile.ScopeGuard) (compile.Output, error) {
-	return d.compileWithTopologyLocked(cfg, topology, routing, d.installedScope.OpenWrtScope, guard)
+func (d *Daemon) compileRuntimeConfigLocked(cfg *model.Config, topo topology.Topology, routing ndmsRouting, guard compile.ScopeGuard) (compile.Output, error) {
+	return d.compileWithTopologyLocked(cfg, topo, routing, d.installedScope.OpenWrtScope, guard)
 }
 
-func (d *Daemon) compileWithTopologyLocked(cfg *model.Config, topology netfilter.Topology, routing ndmsRouting, acceptedScope *netfilter.OpenWrtScopePlan, guard compile.ScopeGuard) (compile.Output, error) {
+func (d *Daemon) compileWithTopologyLocked(cfg *model.Config, topo topology.Topology, routing ndmsRouting, acceptedScope *netfilter.OpenWrtScopePlan, guard compile.ScopeGuard) (compile.Output, error) {
 	return compile.Compile(compile.Input{
 		Config: cfg, Neighbors: d.neighbors, RuleSetDir: d.opt.RuleSetDir,
 		NativeRuleSetDir:  d.nativeSRSDir,
 		NDMSMembers:       routing.members,
-		ProtectedPrefixes: topology.ProtectedPrefixes, IngressInterfaces: topology.Ingress.Interfaces,
+		ProtectedPrefixes: topo.ProtectedPrefixes, IngressInterfaces: topo.Ingress.Interfaces,
 		AcceptedScope: acceptedScope, ScopeGuard: guard,
 	})
 }

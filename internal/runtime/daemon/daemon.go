@@ -29,8 +29,10 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/routertime"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
@@ -161,10 +163,16 @@ func New(opt Options) *Daemon {
 	d.acquireTProxyRoute = d.acquireRouteLease
 	d.checkTProxyRoute = netfilter.TProxyRoute.Ready
 	d.preflightTProxyRoute = d.inspectCandidateRoute
-	d.tproxyProbe = opt.Firewall.TProxyReadiness
-	d.moduleDiagnostics = opt.Firewall.KernelModuleDiagnostics
-	d.moduleAutoload = opt.Firewall.AutoloadKernelModule
-	d.readTopology = netfilter.ReadConfigTopology
+	d.tproxyProbe = func(ctx context.Context) kmods.TProxyReadiness {
+		return kmods.ProbeTProxyReadiness(ctx, firewallIPTables(d.opt.Firewall))
+	}
+	d.moduleDiagnostics = func(ctx context.Context) kmods.KernelModules {
+		return kmods.Diagnostics(ctx, firewallIPTables(d.opt.Firewall))
+	}
+	d.moduleAutoload = func(ctx context.Context, feature string) (bool, error) {
+		return kmods.Autoload(ctx, firewallIPTables(d.opt.Firewall), feature)
+	}
+	d.readTopology = topology.ReadConfigTopology
 	d.readNDMS = newNDMSReader()
 	labelClient := newNDMSClient()
 	d.readLabels = func(ctx context.Context) map[string]string {

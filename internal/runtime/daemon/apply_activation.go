@@ -9,22 +9,23 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 // applyProtectedLocked prepares dependencies before committing interception.
 // The caller holds d.mu, owns rollback, and decides when to resume DNS admission.
-func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, topology netfilter.Topology, routing ndmsRouting, preflight bool) error {
+func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, topo topology.Topology, routing ndmsRouting, preflight bool) error {
 	prev := d.cfg
 	var timing startupTiming
 	if d.startingInterception {
 		timing.log = d.log
 	}
 	phase := timing.begin("compile configuration")
-	out, err := d.compileConfigLocked(cfg, topology, routing)
+	out, err := d.compileConfigLocked(cfg, topo, routing)
 	timing.end("compile configuration", phase, err == nil)
 	if err != nil {
 		return atConfigStage(err, "compile configuration")
@@ -33,7 +34,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 		return err
 	}
 
-	rebindScope := d.scopeDeviceChanged(topology)
+	rebindScope := d.scopeDeviceChanged(topo)
 	var restoreMemory bool
 	defer func() {
 		if restoreMemory {
@@ -44,10 +45,10 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	if err != nil {
 		return err
 	}
-	if err := d.reconcileProtectedDNSLocked(cfg, topology.PrimaryIfIndex, out.Plan, rebindScope, restarted, timing); err != nil {
+	if err := d.reconcileProtectedDNSLocked(cfg, topo.PrimaryIfIndex, out.Plan, rebindScope, restarted, timing); err != nil {
 		return err
 	}
-	if err := d.commitProtectedInterceptionLocked(ctx, cfg, topology, out.Plan, timing); err != nil {
+	if err := d.commitProtectedInterceptionLocked(ctx, cfg, topo, out.Plan, timing); err != nil {
 		return err
 	}
 	if d.startupBlocked == nil {

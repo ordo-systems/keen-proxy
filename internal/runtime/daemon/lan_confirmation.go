@@ -7,7 +7,7 @@ import (
 	"slices"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 // cloneLAN keeps the mutable network policy private to each snapshot.
@@ -46,7 +46,7 @@ func newLANConfirmations(previous, next map[string]string) []string {
 
 // prepareLANConfirmationsLocked checks new authority before any cleanup. The
 // caller reuses the same topology to compile; retained evidence can stay dormant.
-func (d *Daemon) prepareLANConfirmationsLocked(ctx context.Context, cfg *model.Config) (*netfilter.Topology, error) {
+func (d *Daemon) prepareLANConfirmationsLocked(ctx context.Context, cfg *model.Config) (*topology.Topology, error) {
 	normalizeStrictIngress(cfg, d.cfg)
 	var before map[string]string
 	if d.cfg != nil {
@@ -56,15 +56,15 @@ func (d *Daemon) prepareLANConfirmationsLocked(ctx context.Context, cfg *model.C
 	if len(names) == 0 {
 		return nil, nil
 	}
-	topology, err := d.readApplyTopology(ctx, cfg)
+	topo, err := d.readApplyTopology(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 	for _, name := range names {
-		digest, ok := topology.LANConfirmationCandidates[name]
-		if !ok || digest != cfg.LAN.ConfirmedLANs[name] || !slices.Contains(topology.Ingress.Interfaces, name) {
+		digest, ok := topo.LANConfirmationCandidates[name]
+		if !ok || digest != cfg.LAN.ConfirmedLANs[name] || !slices.Contains(topo.Ingress.Interfaces, name) {
 			return nil, &configStageError{reason: fmt.Sprintf("lan.confirmed_lans: confirmation for %q is no longer current; reload interfaces and confirm again", name)}
 		}
 	}
-	return &topology, nil
+	return &topo, nil
 }

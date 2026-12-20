@@ -9,10 +9,10 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
-	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/geosrs"
 )
 
-const geoSiteCacheLifetime = 5 * time.Minute
+const geoSiteCacheLifetime = geosrs.GeoSiteCacheLifetime
 
 // geoSiteDownload is temporary; the SRS store owns all durable routing data.
 type geoSiteDownload struct {
@@ -92,38 +92,11 @@ func (d *Daemon) openGeoSite(ctx context.Context, url string) (*resourceexchange
 
 // downloadGeoSite owns the temporary file until it publishes a readable catalog.
 func (d *Daemon) downloadGeoSite(ctx context.Context, url string, lan []string) (*resourceexchange.GeoSite, error) {
-	// GeoSite can exceed the available RAM-backed /tmp on small routers.
-	dir := filepath.Dir(d.nativeSRSDir)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, NativeSRSDiagnostic("cannot allocate GeoSite download storage")
-	}
-	file, err := os.CreateTemp(dir, ".geosite-*")
-	if err != nil {
-		return nil, NativeSRSDiagnostic("cannot allocate GeoSite download storage")
-	}
-	ready := false
-	defer func() {
-		if !ready {
-			file.Close()
-		}
-	}()
-	// Linux keeps the open inode readable and reclaims it if the daemon exits.
-	if err := os.Remove(file.Name()); err != nil {
-		return nil, NativeSRSDiagnostic("cannot unlink temporary GeoSite download")
-	}
-	if err := subscription.DownloadGeoSite(ctx, url, resourceexchange.MaxGeoSiteBytes, lan, file); err != nil {
-		return nil, NativeSRSDiagnostic(err.Error())
-	}
-	info, err := file.Stat()
-	if err != nil {
-		return nil, NativeSRSDiagnostic("cannot inspect GeoSite download")
-	}
-	catalog, err := resourceexchange.ReadGeoSite(file, info.Size())
+	file, catalog, err := geosrs.DownloadGeoSite(ctx, filepath.Dir(d.nativeSRSDir), url, lan)
 	if err != nil {
 		return nil, NativeSRSDiagnostic(err.Error())
 	}
 	d.cacheGeoSite(geoSiteDownload{geoSiteSnapshot: geoSiteSnapshot{url: url}, file: file, catalog: catalog, expires: time.Now().Add(geoSiteCacheLifetime)})
-	ready = true
 	return catalog, nil
 }
 

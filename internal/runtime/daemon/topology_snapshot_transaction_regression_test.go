@@ -17,6 +17,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
@@ -134,10 +135,10 @@ func TestTopologyRefreshSnapshotAdmission(t *testing.T) {
 				}}
 				d.planPending = tt.firewallError
 			}
-			old := netfilter.Topology{PrimaryIfIndex: 41}
-			next := netfilter.Topology{PrimaryIfIndex: 42, Ingress: netfilter.IngressSelection{Interfaces: []string{"br-fixture"}}}
+			old := topology.Topology{PrimaryIfIndex: 41}
+			next := topology.Topology{PrimaryIfIndex: 42, Ingress: topology.IngressSelection{Interfaces: []string{"br-fixture"}}}
 			d.topology = old
-			d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+			d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
 				record("read")
 				if d.mu.TryLock() {
 					d.mu.Unlock()
@@ -145,7 +146,7 @@ func TestTopologyRefreshSnapshotAdmission(t *testing.T) {
 				}
 				if cfg != d.cfg || cfg == nil {
 					t.Error("refresh read did not use the installed configuration")
-					return netfilter.Topology{}, failure
+					return topology.Topology{}, failure
 				}
 				if tt.duringRead {
 					cancel()
@@ -159,7 +160,7 @@ func TestTopologyRefreshSnapshotAdmission(t *testing.T) {
 			d.mu.Lock()
 			got, ok := d.refreshTopologyLocked(ctx)
 			d.mu.Unlock()
-			want, accepted := netfilter.Topology{}, old
+			want, accepted := topology.Topology{}, old
 			if tt.ok {
 				want, accepted = next, next
 			}
@@ -226,13 +227,13 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 			if tt.fakeIP {
 				cfg.Groups = []model.Group{{Name: "fakeip", Target: model.TargetDirect, FakeIP: true, Entries: []string{"fixture.example"}}}
 			}
-			snapshot := func(source string, index int) netfilter.Topology {
+			snapshot := func(source string, index int) topology.Topology {
 				if tt.missing {
 					index = 0
 				}
-				topology := netfilter.Topology{PrimaryIfIndex: index, Ingress: netfilter.IngressSelection{
+				topology := topology.Topology{PrimaryIfIndex: index, Ingress: topology.IngressSelection{
 					Interfaces: []string{"br-fixture"},
-					Skipped:    []netfilter.IngressSkip{{Interface: "br-skipped", Reason: "fixture " + source}},
+					Skipped:    []topology.IngressSkip{{Interface: "br-skipped", Reason: "fixture " + source}},
 				}}
 				switch {
 				case tt.empty:
@@ -252,14 +253,14 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 			wantStartup := snapshot("startup", 17)
 			wantConfirmed := snapshot("confirmed", 23)
 			wantLive := snapshot("live", 29)
-			var supplied *netfilter.Topology
+			var supplied *topology.Topology
 			if tt.source != "" {
 				d.startupTopology = &startup
 			}
 			if tt.source == "confirmed" {
 				supplied = &confirmed
 			}
-			d.readTopology = func(got *model.Config) (netfilter.Topology, error) {
+			d.readTopology = func(got *model.Config) (topology.Topology, error) {
 				if got != &cfg {
 					t.Error("live discovery did not use the candidate configuration")
 				}
@@ -273,7 +274,7 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 			d.mu.Unlock()
 			for _, input := range []struct {
 				name      string
-				got, want netfilter.Topology
+				got, want topology.Topology
 			}{
 				{"confirmed", confirmed, wantConfirmed},
 				{"startup", startup, wantStartup},
@@ -292,7 +293,7 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 			}
 			switch {
 			case tt.cause != nil:
-				want = netfilter.Topology{}
+				want = topology.Topology{}
 				if !errors.Is(err, tt.cause) || tt.secondary != nil && !errors.Is(err, tt.secondary) ||
 					tt.detail != "" && !strings.Contains(err.Error(), tt.detail) {
 					t.Errorf("error = %v, want %v / %v / %q", err, tt.cause, tt.secondary, tt.detail)
@@ -302,7 +303,7 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 			case tt.normalize:
 				want.Ingress.Interfaces = []string{"br-fixture"}
 			}
-			var pending *netfilter.Topology
+			var pending *topology.Topology
 			if tt.wantStartup {
 				pending = &startup
 			}
@@ -356,13 +357,13 @@ func TestTopologyRebuildRestoresAcceptedNeighborsOnFailure(t *testing.T) {
 			}
 			acceptedIP, observedIP := netip.MustParseAddr("192.0.2.11"), netip.MustParseAddr("192.0.2.22")
 			d.neighbors.Unique = map[string]devices.ARPBinding{"02:00:00:00:00:11": {IP: acceptedIP, Interface: "br-fixture"}}
-			d.topology = netfilter.Topology{PrimaryIfIndex: 41, Ingress: netfilter.IngressSelection{Interfaces: []string{"br-fixture"}}}
+			d.topology = topology.Topology{PrimaryIfIndex: 41, Ingress: topology.IngressSelection{Interfaces: []string{"br-fixture"}}}
 			generation := d.eng.Generation()
 			d.mu.Lock()
 			got, ok := d.rebuildTopologyPlanLocked(t.Context(),
-				netfilter.Topology{PrimaryIfIndex: 42, Ingress: netfilter.IngressSelection{Interfaces: []string{"br-next"}}}, scopeRefresh{}, true, false)
+				topology.Topology{PrimaryIfIndex: 42, Ingress: topology.IngressSelection{Interfaces: []string{"br-next"}}}, scopeRefresh{}, true, false)
 			d.mu.Unlock()
-			if ok || !reflect.DeepEqual(got, netfilter.Topology{}) || d.eng.Generation() != generation {
+			if ok || !reflect.DeepEqual(got, topology.Topology{}) || d.eng.Generation() != generation {
 				t.Errorf("failed rebuild = %+v, %t; generation = %+v, want unchanged %+v", got, ok, d.eng.Generation(), generation)
 			}
 			if len(d.neighbors.Unique) != 1 || d.neighbors.Unique["02:00:00:00:00:11"].IP != acceptedIP ||

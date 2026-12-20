@@ -17,6 +17,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
@@ -60,13 +61,13 @@ func TestConfigurationRestoreFailurePreservesAcceptedState(t *testing.T) {
 			}
 			d.rollbackIngress = []string{rollbackInterface}
 			reads := 0
-			d.readTopology = func(candidate *model.Config) (netfilter.Topology, error) {
+			d.readTopology = func(candidate *model.Config) (topology.Topology, error) {
 				reads++
 				if candidate != cfg {
 					t.Error("discovery used the draft instead of the rollback configuration")
 				}
-				return netfilter.Topology{PrimaryIfIndex: 43, ScopeUnavailable: tt.scope,
-					Ingress: netfilter.IngressSelection{Interfaces: []string{"br-observed"}}}, tt.readErr
+				return topology.Topology{PrimaryIfIndex: 43, ScopeUnavailable: tt.scope,
+					Ingress: topology.IngressSelection{Interfaces: []string{"br-observed"}}}, tt.readErr
 			}
 			d.mu.Lock()
 			err := d.restoreConfigurationLocked(ctx, cfg, d.rollbackIngress, d.plan.Interfaces)
@@ -80,7 +81,7 @@ func TestConfigurationRestoreFailurePreservesAcceptedState(t *testing.T) {
 				t.Errorf("topology read count = %d, canceled=%t", got, tt.cancel)
 			}
 			wantPlan := netfilter.Plan{Mode: model.InterceptRedirect, Interfaces: []string{"br-draft"}}
-			wantTopology := netfilter.Topology{PrimaryIfIndex: 42, Ingress: netfilter.IngressSelection{
+			wantTopology := topology.Topology{PrimaryIfIndex: 42, Ingress: topology.IngressSelection{
 				Interfaces: []string{"br-draft"},
 			}}
 			if d.cfg.Revision != "draft" || d.live.Load() != cfg || d.rollbackPending != cfg ||
@@ -141,7 +142,7 @@ func configurationRestoreFixture(t *testing.T) (*Daemon, *model.Config) {
 		log: slog.New(slog.DiscardHandler),
 		interceptionRuntime: interceptionRuntime{
 			plan: netfilter.Plan{Mode: model.InterceptRedirect, Interfaces: []string{"br-draft"}},
-			topology: netfilter.Topology{PrimaryIfIndex: 42, Ingress: netfilter.IngressSelection{
+			topology: topology.Topology{PrimaryIfIndex: 42, Ingress: topology.IngressSelection{
 				Interfaces: []string{"br-draft"},
 			}},
 			planOn:           true,

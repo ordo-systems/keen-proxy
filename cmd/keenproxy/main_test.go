@@ -21,7 +21,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestStartupStateRequiresAnActiveDaemonOrAPIBindWhenParked(t *testing.T) {
@@ -158,8 +158,8 @@ func TestDryRunPropagatesProtectedPrefixes(t *testing.T) {
 		t.Fatal(err)
 	}
 	protected := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.7/32")}
-	out, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), false, func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{ProtectedPrefixes: protected}, nil
+	out, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), false, func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{ProtectedPrefixes: protected}, nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -218,8 +218,8 @@ func TestNFTVerifyRejectsZeroEligibleIngress(t *testing.T) {
 	// installed hooks could not admit LAN traffic.
 	t.Setenv("PATH", dir)
 	err := inspectNFT(t.Context(), path, filepath.Join(dir, "arp"), filepath.Join(dir, "rules"), true,
-		func(*model.Config) (netfilter.Topology, error) {
-			return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{}}}, nil
+		func(*model.Config) (topology.Topology, error) {
+			return topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{}}}, nil
 		})
 	if err == nil || !strings.Contains(err.Error(), "no eligible LAN ingress") {
 		t.Fatalf("verify with zero eligible interfaces: %v", err)
@@ -233,7 +233,7 @@ func TestNativeDryRunEmitsRawBatchToEOF(t *testing.T) {
 		t.Fatal(err)
 	}
 	out, err := dryRunOutput(path, filepath.Join(dir, "arp"), filepath.Join(dir, "rules"), false,
-		func(*model.Config) (netfilter.Topology, error) { return netfilter.Topology{}, nil })
+		func(*model.Config) (topology.Topology, error) { return topology.Topology{}, nil })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,8 +269,8 @@ groups:
 	}
 	dryRun := func() compile.Output {
 		t.Helper()
-		out, err := dryRunOutput(path, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), false, func(*model.Config) (netfilter.Topology, error) {
-			return netfilter.Topology{}, nil
+		out, err := dryRunOutput(path, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), false, func(*model.Config) (topology.Topology, error) {
+			return topology.Topology{}, nil
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -296,22 +296,22 @@ func TestDryRunReportsProtectedPrefixReadFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	readErr := errors.New("route feed unavailable")
-	_, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), true, func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{}, readErr
+	_, err := dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), true, func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{}, readErr
 	})
 	if !errors.Is(err, readErr) {
 		t.Fatalf("dry-run must propagate protected prefix read failures: %v", err)
 	}
 
-	_, err = dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), true, func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{ScopeUnavailable: "configured DNS address is not present"}, nil
+	_, err = dryRunOutput(configPath, filepath.Join(dir, "arp"), filepath.Join(dir, "rule-sets"), true, func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{ScopeUnavailable: "configured DNS address is not present"}, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "configured DNS address is not present") {
 		t.Fatalf("dry-run did not reject unavailable scope: %v", err)
 	}
 
-	_, err = dryRunOutput(configPath, "", dir, false, func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{ScopeCarrierConflict: true, ScopeUnavailable: "carrier tun-fixture is a WAN"}, nil
+	_, err = dryRunOutput(configPath, "", dir, false, func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{ScopeCarrierConflict: true, ScopeUnavailable: "carrier tun-fixture is a WAN"}, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "WAN") || strings.Contains(err.Error(), "tun-fixture") {
 		t.Fatalf("dry-run must explain the WAN conflict without naming the carrier: %v", err)
@@ -331,8 +331,8 @@ func TestDryRunRejectsUnverifiedRouterVPNForDNS(t *testing.T) {
 	if err := configstore.Save(path, cfg); err != nil {
 		t.Fatal(err)
 	}
-	_, err := dryRunOutput(path, "", dir, true, func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{}, nil
+	_, err := dryRunOutput(path, "", dir, true, func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{}, nil
 	})
 	if err == nil || !strings.Contains(err.Error(), "not a verified outbound VPN") {
 		t.Fatalf("dry-run accepted a non-VPN DNS interface: %v", err)
@@ -347,8 +347,8 @@ func TestDryRunPreservesUnassignedDirectSource(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	readTopology := func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{}, nil
+	readTopology := func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{}, nil
 	}
 	for _, sensitive := range []bool{false, true} {
 		out, err := dryRunOutput(path, "", dir, sensitive, readTopology)

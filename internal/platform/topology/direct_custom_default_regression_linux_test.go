@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"fmt"
@@ -35,7 +35,7 @@ func TestTopologyDirectCustomDefaultTableAndTOS(t *testing.T) {
 				Family: netlink.FAMILY_V4, Type: unix.RTN_UNICAST, Scope: netlink.SCOPE_LINK,
 				LinkIndex: 2, Table: tt.table, Tos: tt.tos,
 			}
-			got, err := topologyFromSnapshot(links, []netlink.Route{route}, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+			got, err := FromSnapshot(links, []netlink.Route{route}, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
 			if err != nil {
 				t.Fatal(err)
 			}

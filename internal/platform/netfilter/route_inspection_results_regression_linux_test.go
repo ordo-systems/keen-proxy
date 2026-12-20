@@ -33,7 +33,7 @@ func TestRouteInspectionProjectsOrderedRoutes(t *testing.T) {
 	duplicate.Dst = &net.IPNet{IP: net.IPv4zero.To4(), Mask: net.CIDRMask(0, 32)}
 	otherTable.Table = 102
 	f := &routingFixture{routes: []netlink.Route{first, owned, duplicate, last, otherTable}}
-	view := routeInspection{ops: f, retireRoute: &owned}
+	view := (&routeInspection{ops: f, retireRoute: &owned}).view()
 	for _, tt := range []struct {
 		name  string
 		table int
@@ -43,7 +43,7 @@ func TestRouteInspectionProjectsOrderedRoutes(t *testing.T) {
 		{"other_table", 102, []netlink.Route{otherTable}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := view.routes(tt.table)
+			got, err := view.Routes(tt.table)
 			if err != nil || !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("projected routes = %v, error %v; want %v", got, err, tt.want)
 			}

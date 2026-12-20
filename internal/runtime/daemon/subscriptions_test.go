@@ -18,12 +18,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
 	submembers "github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -1125,7 +1125,7 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	defer inbound.Close()
 	var flow net.Conn
 	readTopology := d.readTopology
-	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
 		if flow == nil {
 			meta := adapter.InboundContext{Destination: M.SocksaddrFrom(netip.MustParseAddr("198.51.100.7"), 443)}
 			flow = d.stats.RoutedConnection(ctx, inbound, meta, nil, tagOutbound{tag: member})

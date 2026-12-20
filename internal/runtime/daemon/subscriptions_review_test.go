@@ -13,11 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -575,8 +576,8 @@ func TestIdenticalFetchHonorsApplyBackoff(t *testing.T) {
 	cfg.Subscriptions[0].URL = feed.URL
 	cfg.Intercept.Mode = model.InterceptTProxy
 	d.cfg = cfg
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyUnavailable}
 	}
 	if err := d.RefreshSubscription(t.Context(), "feed"); err == nil {
 		t.Fatal("fixture should fail the activation preflight")

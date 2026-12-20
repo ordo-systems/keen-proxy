@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"net"
@@ -35,7 +35,7 @@ func TestTopologyBridgeIdentityRejectsNestedMembership(t *testing.T) {
 				a := link.Attrs()
 				a.HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, byte(a.Index)}
 			}
-			got, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
 			if err != nil {
 				t.Fatal(err)
 			}

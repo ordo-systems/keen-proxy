@@ -10,9 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 func TestTopologyFakeIPGuardFailureDetachesOnlyIneligibleIngress(t *testing.T) {
@@ -43,10 +44,10 @@ func TestTopologyFakeIPGuardFailureDetachesOnlyIneligibleIngress(t *testing.T) {
 			d.dns = listener
 			t.Cleanup(d.closeDNSLocked)
 			addr := listener.Addr()
-			d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-				return netfilter.Topology{
+			d.readTopology = func(*model.Config) (topology.Topology, error) {
+				return topology.Topology{
 					PrimaryIfIndex: tc.ifIndex,
-					Ingress:        netfilter.IngressSelection{Interfaces: tc.interfaces},
+					Ingress:        topology.IngressSelection{Interfaces: tc.interfaces},
 				}, nil
 			}
 
@@ -99,8 +100,8 @@ func TestTopologyBudgetRejectionDetachesRulesForRetiredIngress(t *testing.T) {
 	}
 	d.opt.ARPPath = oversizedIngressARP(t) // all the budget-expensive rows are on br0
 	eligible := []string{"br1"}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: eligible}}, nil
 	}
 	if err := d.Apply(t.Context(), cfg); err != nil {
 		t.Fatal(err)

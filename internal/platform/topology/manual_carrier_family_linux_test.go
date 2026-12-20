@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"testing"
@@ -22,7 +22,7 @@ func TestScopedDirectCarrierNeedsExplicitWANConflict(t *testing.T) {
 	lan := model.LAN{Interface: "br-work", WAN: "provider-port"}
 	read := func() Topology {
 		t.Helper()
-		got, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "provider-alt")
+		got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "provider-alt")
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
@@ -20,14 +21,14 @@ func TestKernelModuleAutoloadEnrollmentLeavesConfigUntouched(t *testing.T) {
 	writeAutoloadFixture(t, path, "saved configuration")
 	writeAutoloadFixture(t, path+".previous", "previous configuration")
 	d := newMemoryDaemon(t, path, nil)
-	status := netfilter.KernelModules{Guard: netfilter.GuardModuleStatus{KernelModuleStatus: netfilter.KernelModuleStatus{State: "registered", CanAutoload: true}}}
-	d.moduleDiagnostics = func(context.Context) netfilter.KernelModules { return status }
+	status := kmods.KernelModules{Guard: kmods.GuardModuleStatus{KernelModuleStatus: kmods.KernelModuleStatus{State: "registered", CanAutoload: true}}}
+	d.moduleDiagnostics = func(context.Context) kmods.KernelModules { return status }
 	d.moduleAutoload = func(context.Context, string) (bool, error) {
 		t.Fatal("changing the opt-in attempted to load a module")
 		return false, nil
 	}
 	for _, feature := range []string{"tproxy", "../guard"} {
-		if err := d.SetKernelModuleAutoload(ctx, feature, true); !errors.Is(err, netfilter.ErrModuleNotLoadable) {
+		if err := d.SetKernelModuleAutoload(ctx, feature, true); !errors.Is(err, kmods.ErrModuleNotLoadable) {
 			t.Fatalf("enable %q: %v", feature, err)
 		}
 	}
@@ -43,14 +44,14 @@ func TestKernelModuleAutoloadEnrollmentLeavesConfigUntouched(t *testing.T) {
 	if !got.Guard.Autoload || !got.Guard.CanAutoload || got.TProxy.Autoload || got.TProxy.CanAutoload {
 		t.Fatalf("unexpected enabled diagnostics: %+v", got)
 	}
-	status.Guard.KernelModuleStatus = netfilter.KernelModuleStatus{State: "not_found"}
+	status.Guard.KernelModuleStatus = kmods.KernelModuleStatus{State: "not_found"}
 	got = d.KernelModuleDiagnostics(ctx)
 	if !got.Guard.Autoload || got.Guard.CanAutoload || got.Guard.State != "not_found" {
 		t.Fatalf("missing firmware lost saved state or permitted enable: %+v", got)
 	}
-	d.moduleDiagnostics = func(context.Context) netfilter.KernelModules {
+	d.moduleDiagnostics = func(context.Context) kmods.KernelModules {
 		t.Fatal("disabling must not probe firmware")
-		return netfilter.KernelModules{}
+		return kmods.KernelModules{}
 	}
 	for range 2 {
 		if err := d.SetKernelModuleAutoload(ctx, "guard", false); err != nil {
@@ -97,11 +98,11 @@ func TestKernelModuleAutoloadRejectsUntrustedMarkers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if enrolled, verified, err := loadSavedKernelModule(t.Context(), path, "guard", nil); enrolled || verified || err == nil {
+			if enrolled, verified, err := kmods.LoadSaved(t.Context(), path, "guard", nil); enrolled || verified || err == nil {
 				t.Fatalf("unsafe marker: enrolled=%t verified=%t error=%v", enrolled, verified, err)
 			}
-			status := netfilter.KernelModuleStatus{State: "registered", CanAutoload: true}
-			decorateAutoload(path, "guard", &status)
+			status := kmods.KernelModuleStatus{State: "registered", CanAutoload: true}
+			kmods.DecorateAutoload(path, "guard", &status)
 			if status.Autoload || status.CanAutoload {
 				t.Fatalf("reported unsafe marker: %+v", status)
 			}
@@ -115,7 +116,7 @@ func TestAutoloadUpdateGuardIgnoresAbsentOptIn(t *testing.T) {
 	if err := AutoloadUpdateGuard(t.Context(), path, nil); err != nil {
 		t.Fatal(err)
 	}
-	if enrolled, verified, err := loadSavedKernelModule(t.Context(), path, "guard", nil); enrolled || verified || err != nil {
+	if enrolled, verified, err := kmods.LoadSaved(t.Context(), path, "guard", nil); enrolled || verified || err != nil {
 		t.Fatalf("absent marker: enrolled=%t verified=%t error=%v", enrolled, verified, err)
 	}
 }
@@ -145,9 +146,9 @@ func TestKernelModuleAutoloadRunsBeforeStartupPreflight(t *testing.T) {
 				}
 				return false, errors.New("firmware descriptor not found")
 			}
-			d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+			d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
 				calls = append(calls, "preflight")
-				return netfilter.TProxyReadiness{State: netfilter.TProxyUnknown}
+				return kmods.TProxyReadiness{State: kmods.TProxyUnknown}
 			}
 			activated := 0
 			d.mu.Lock()
@@ -187,8 +188,8 @@ func TestStartupRecoversIfEnrolledTProxyRulesAreRejected(t *testing.T) {
 	d := newMemoryDaemon(t, path, runner)
 	t.Cleanup(d.shutdown)
 	d.moduleAutoload = func(context.Context, string) (bool, error) { return true, nil }
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyUnknown}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyUnknown}
 	}
 	reported := false
 	d.opt.OnStartupBlocked = func() { reported = true }
@@ -219,8 +220,8 @@ func TestStartupKeepsManagementOnEnrolledTProxyRouteConflict(t *testing.T) {
 	d := newMemoryDaemon(t, path, runner)
 	t.Cleanup(d.shutdown)
 	d.moduleAutoload = func(context.Context, string) (bool, error) { return true, nil }
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyReady}
 	}
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), func(context.Context, *model.Config) error {

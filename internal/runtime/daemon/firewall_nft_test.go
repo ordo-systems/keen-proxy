@@ -17,7 +17,9 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 type nativeLifecycleRunner struct {
@@ -236,8 +238,8 @@ func TestNativeSingleIngressRecoversAfterInterfaceAppears(t *testing.T) {
 	d.runCtx = ctx
 	t.Cleanup(d.shutdown)
 	eligible := []string{}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: eligible}}, nil
 	}
 	d.mu.Lock()
 	blocked, err := d.startLocked(ctx, d.applyLocked)
@@ -275,15 +277,15 @@ func TestNativeFailedRollbackDetachesNewlyIneligibleIngress(t *testing.T) {
 			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 			d.opt.Firewall.IPTables = filepath.Join(t.TempDir(), "no-iptables")
 			t.Cleanup(d.shutdown)
-			selection := netfilter.IngressSelection{Interfaces: []string{"br-lan"}}
+			selection := topology.IngressSelection{Interfaces: []string{"br-lan"}}
 			if tc.detachFails {
 				selection.Interfaces = []string{}
 			}
-			d.readTopology = func(read *model.Config) (netfilter.Topology, error) {
+			d.readTopology = func(read *model.Config) (topology.Topology, error) {
 				if read.LAN.Interface == "br-draft" {
-					return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{}}}, nil
+					return topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{}}}, nil
 				}
-				return netfilter.Topology{Ingress: selection}, nil
+				return topology.Topology{Ingress: selection}, nil
 			}
 			if err := d.Apply(ctx, cfg); err != nil {
 				t.Fatal(err)
@@ -300,8 +302,8 @@ func TestNativeFailedRollbackDetachesNewlyIneligibleIngress(t *testing.T) {
 						runner.installed, runner.lastNFTBatch = true, input
 					}
 					if tc.provider {
-						selection = netfilter.IngressSelection{Interfaces: []string{},
-							Skipped: []netfilter.IngressSkip{{Interface: "br-lan", Reason: "provider default route"}}}
+						selection = topology.IngressSelection{Interfaces: []string{},
+							Skipped: []topology.IngressSkip{{Interface: "br-lan", Reason: "provider default route"}}}
 					}
 				case 4: // First detach after both the candidate and rollback failed.
 					if !tc.detachFails {
@@ -545,9 +547,9 @@ func TestNativeStartupUsesNftPreflightInsteadOfIptablesModules(t *testing.T) {
 	if err := os.WriteFile(path+".autoload-tproxy", nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
 		t.Error("native startup attempted iptables TPROXY probe")
-		return netfilter.TProxyReadiness{}
+		return kmods.TProxyReadiness{}
 	}
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)

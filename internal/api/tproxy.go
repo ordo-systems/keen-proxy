@@ -6,8 +6,8 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
 func (s *Server) tproxyReadiness(w http.ResponseWriter, r *http.Request) {
@@ -16,7 +16,7 @@ func (s *Server) tproxyReadiness(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, d.TProxyReadiness(r.Context()))
 		return
 	}
-	writeJSON(w, http.StatusOK, netfilter.TProxyReadiness{State: netfilter.TProxyUnknown, Reason: netfilter.TProxyProbeFailed})
+	writeJSON(w, http.StatusOK, kmods.TProxyReadiness{State: kmods.TProxyUnknown, Reason: kmods.TProxyProbeFailed})
 }
 
 func (s *Server) retryTProxy(w http.ResponseWriter, r *http.Request) {

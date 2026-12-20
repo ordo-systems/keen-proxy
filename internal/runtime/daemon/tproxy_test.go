@@ -19,6 +19,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
@@ -109,8 +110,8 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 			d.startupBlocked != nil && d.live.Load() != nil && d.dns == nil
 	}
 	d.opt.OnStartupActive = func() { t.Error("active startup callback fired during blocked startup or later apply") }
-	readiness := netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable, Reason: "target_not_registered"}
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness { return readiness }
+	readiness := kmods.TProxyReadiness{State: kmods.TProxyUnavailable, Reason: "target_not_registered"}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness { return readiness }
 	errC := make(chan error, 1)
 	stop := sync.OnceFunc(func() { stopDaemon(t, cancel, errC) })
 	t.Cleanup(stop)
@@ -190,8 +191,8 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	}
 	d.opt.RuleSetDir = path // An existing file cannot serve as the rule-set directory.
 	unavailable := readiness
-	for _, state := range []string{netfilter.TProxyReady, netfilter.TProxyUnknown} {
-		readiness = netfilter.TProxyReadiness{State: state}
+	for _, state := range []string{kmods.TProxyReady, kmods.TProxyUnknown} {
+		readiness = kmods.TProxyReadiness{State: state}
 		err := d.RetrySavedTProxy(ctx)
 		var pathErr *os.PathError
 		if !errors.As(err, &pathErr) || pathErr.Op != "mkdir" || pathErr.Path != path {
@@ -320,8 +321,8 @@ func TestBlockedStartupDoesNotSignalReadinessIfJumpsRemain(t *testing.T) {
 	cfg.Intercept.Mode = model.InterceptTProxy
 	runner := &recoveryFirewall{deleteErr: errors.New("iptables lock unavailable")}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyUnavailable}
 	}
 	d.opt.OnStartupBlocked = func() { t.Error("signaled management-only startup despite cleanup failure") }
 	if err := d.Run(t.Context()); !errors.Is(err, runner.deleteErr) {
@@ -338,14 +339,14 @@ func TestBlockedStartupRejectsRetryAndApplyOnShutdown(t *testing.T) {
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	blocked := make(chan struct{})
 	d.opt.OnStartupBlocked = func() { close(blocked) }
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
 		select {
 		case <-blocked:
 			// Simulate shutdown starting while an accepted retry is in preflight.
 			cancel()
-			return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+			return kmods.TProxyReadiness{State: kmods.TProxyReady}
 		default:
-			return netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable}
+			return kmods.TProxyReadiness{State: kmods.TProxyUnavailable}
 		}
 	}
 	errC := make(chan error, 1)

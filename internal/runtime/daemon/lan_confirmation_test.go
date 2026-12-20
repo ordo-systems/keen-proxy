@@ -11,7 +11,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestApplyPersistsStrictIngressTransitions(t *testing.T) {
@@ -58,11 +59,11 @@ func TestApplyPersistsStrictIngressTransitions(t *testing.T) {
 			if tc.edit != nil {
 				tc.edit(&draft.LAN)
 			}
-			d.readTopology = func(candidate *model.Config) (netfilter.Topology, error) {
+			d.readTopology = func(candidate *model.Config) (topology.Topology, error) {
 				if candidate.LAN.StrictIngress != tc.wantStrict {
 					t.Errorf("topology read got strict_ingress=%t, want %t", candidate.LAN.StrictIngress, tc.wantStrict)
 				}
-				return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: candidate.LAN.IngressInterfaces()}}, nil
+				return topology.Topology{Ingress: topology.IngressSelection{Interfaces: candidate.LAN.IngressInterfaces()}}, nil
 			}
 			if err := d.Apply(ctx, draft); err != nil {
 				t.Fatal(err)
@@ -93,14 +94,14 @@ func TestApplyNativeToLegacyDoesNotGrantImplicitLANConsent(t *testing.T) {
 	d := newMemoryDaemon(t, path, runner)
 	d.opt.Firewall.IPTables = filepath.Join(t.TempDir(), "no-iptables")
 	t.Cleanup(d.shutdown)
-	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
 		// Model a confirmable bridge: native and strict legacy both exclude
 		// it; only legacy single-ingress compatibility opens interception.
 		eligible := []string{}
 		if cfg.Firewall.EffectiveBackend() == model.FirewallBackendIPTables && !cfg.LAN.StrictIngress {
 			eligible = []string{"br-lan"}
 		}
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: eligible}}, nil
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: eligible}}, nil
 	}
 	d.mu.Lock()
 	blocked, err := d.startLocked(ctx, d.applyLocked)
@@ -152,11 +153,11 @@ func TestApplyRemovingScopeDoesNotGrantImplicitLANConsent(t *testing.T) {
 	t.Cleanup(d.shutdown)
 	// A management-only startup is sufficient: the selected scope still
 	// determines prior consent even when its DNS address is unavailable.
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyReady}
 	}
-	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
-		snapshot := netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{}}}
+	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
+		snapshot := topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{}}}
 		if cfg.OpenWrtScope != nil {
 			snapshot.ScopeUnavailable = "scoped DNS address not assigned"
 		} else if !cfg.LAN.StrictIngress {
@@ -198,8 +199,8 @@ func TestLANConfirmationTopologyFailurePreservesAppliedConfig(t *testing.T) {
 	draft := d.Config()
 	draft.LAN.ConfirmedLANs = map[string]string{"br-lan": strings.Repeat("a", 64)}
 	unavailable := errors.New("topology unavailable")
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{}, unavailable
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{}, unavailable
 	}
 	if err := d.Apply(ctx, draft); !errors.Is(err, unavailable) {
 		t.Fatalf("confirmation lost topology error: %v", err)
@@ -226,16 +227,16 @@ func TestApplyLANConfirmationAdmissionAndRuntimeVeto(t *testing.T) {
 	digest, obsolete := strings.Repeat("a", 64), strings.Repeat("b", 64)
 	topologyReads := 0
 	veto := false
-	readTopology := func(cfg *model.Config) (netfilter.Topology, error) {
+	readTopology := func(cfg *model.Config) (topology.Topology, error) {
 		topologyReads++
-		top := netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{}}}
+		top := topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{}}}
 		if !veto {
 			top.LANConfirmationCandidates = map[string]string{"br-lan": digest}
 			if cfg.LAN.ConfirmedLANs["br-lan"] == digest || !cfg.LAN.StrictIngress && len(cfg.LAN.ConfirmedLANs) == 0 {
 				top.Ingress.Interfaces = []string{"br-lan"}
 			}
 		} else {
-			top.Ingress.Skipped = []netfilter.IngressSkip{{Interface: "br-lan", Reason: "configured WAN interface"}}
+			top.Ingress.Skipped = []topology.IngressSkip{{Interface: "br-lan", Reason: "configured WAN interface"}}
 		}
 		return top, nil
 	}

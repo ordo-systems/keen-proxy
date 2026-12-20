@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
@@ -33,14 +33,14 @@ func (d *kernelModuleResponseFake) SetKernelModuleAutoload(_ context.Context, fe
 	return d.result
 }
 
-func (d *kernelModuleResponseFake) KernelModuleDiagnostics(context.Context) netfilter.KernelModules {
+func (d *kernelModuleResponseFake) KernelModuleDiagnostics(context.Context) kmods.KernelModules {
 	d.events = append(d.events, "diagnostics")
-	return netfilter.KernelModules{
-		Guard: netfilter.GuardModuleStatus{
-			KernelModuleStatus: netfilter.KernelModuleStatus{State: "registered", CanAutoload: true, FirmwarePresent: true},
-			GuardFamilies:      netfilter.GuardFamilies{IPv4: "registered", IPv6: "not_required"},
+	return kmods.KernelModules{
+		Guard: kmods.GuardModuleStatus{
+			KernelModuleStatus: kmods.KernelModuleStatus{State: "registered", CanAutoload: true, FirmwarePresent: true},
+			GuardFamilies:      kmods.GuardFamilies{IPv4: "registered", IPv6: "not_required"},
 		},
-		TProxy: netfilter.KernelModuleStatus{State: "registered", CanAutoload: true},
+		TProxy: kmods.KernelModuleStatus{State: "registered", CanAutoload: true},
 	}
 }
 
@@ -51,7 +51,7 @@ func TestKernelModuleMutationResponses(t *testing.T) {
 	const disabled = `{"enabled":false}`
 	const eligibility = "firmware module is not available to load"
 	const ready = `{"guard":{"state":"registered","can_autoload":true,"firmware_present":true,"ipv4":"registered","ipv6":"not_required"},"tproxy":{"state":"registered","can_autoload":true},"token_required":true}`
-	wrappedRefusal := fmt.Errorf("%w: synthetic refusal", netfilter.ErrModuleNotLoadable)
+	wrappedRefusal := fmt.Errorf("%w: synthetic refusal", kmods.ErrModuleNotLoadable)
 	cases := []struct {
 		name, method, path, body string
 		noToken, crossOrigin     bool

@@ -14,6 +14,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
@@ -136,8 +137,8 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			if tt.scope {
 				next.OpenWrtScope = &netfilter.OpenWrtScopePlan{Ingress: "scope-test"}
 			}
-			priorTopology := netfilter.Topology{PrimaryIfIndex: 2, ScopeIfIndex: 3}
-			nextTopology := netfilter.Topology{PrimaryIfIndex: 20, ScopeIfIndex: 30}
+			priorTopology := topology.Topology{PrimaryIfIndex: 2, ScopeIfIndex: 3}
+			nextTopology := topology.Topology{PrimaryIfIndex: 20, ScopeIfIndex: 30}
 			rollback := &model.Config{}
 			rollbackIngress := []string{"previous-lan"}
 			d := &Daemon{

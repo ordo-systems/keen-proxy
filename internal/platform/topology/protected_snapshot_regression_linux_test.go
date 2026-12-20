@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"net"
@@ -30,7 +30,7 @@ func TestTopologySnapshotReturnsPrefixError(t *testing.T) {
 		{Dst: dst, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 4, Priority: 10},
 	}
 
-	got, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, false, "")
+	got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, false, "")
 	if err == nil || !strings.Contains(err.Error(), "192.0.2.0/24") || !strings.Contains(err.Error(), "equal-metric") {
 		t.Fatalf("want the conflicting prefix error, got %v", err)
 	}
@@ -51,7 +51,7 @@ func TestTopologyLegacyRequiresKnownBridgeIdentity(t *testing.T) {
 	}
 	read := func() Topology {
 		t.Helper()
-		got, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+		got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -81,7 +81,7 @@ func TestProtectedPrefixesRestoresMoreSpecificLAN(t *testing.T) {
 		{Dst: testIPv4("192.0.2.128/25").IPNet, Table: unix.RT_TABLE_MAIN, Type: unix.RTN_UNICAST, LinkIndex: 3},
 	}
 	want := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25"), netip.MustParsePrefix("192.0.2.192/26")}
-	got, err := snapshotProtectedPrefixes(links, routes, lan)
+	got, err := SnapshotProtectedPrefixes(links, routes, lan)
 	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("protected prefixes = %v (%v), want %v", got, err, want)
 	}

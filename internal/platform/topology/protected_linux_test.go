@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"encoding/hex"
@@ -67,7 +67,7 @@ func TestProtectedIPv4Routes(t *testing.T) {
 		tosWAN,
 		policyOnly, local,
 	}
-	got, err := snapshotProtectedPrefixes(links, routes, lan)
+	got, err := SnapshotProtectedPrefixes(links, routes, lan)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,26 +88,13 @@ func TestProtectedIPv4Routes(t *testing.T) {
 	}
 	slices.Reverse(links)
 	slices.Reverse(routes)
-	reordered, err := snapshotProtectedPrefixes(links, routes, lan)
+	reordered, err := SnapshotProtectedPrefixes(links, routes, lan)
 	if err != nil || !slices.Equal(got, reordered) {
 		t.Fatalf("dump reordering changed protection: %v → %v (%v)", got, reordered, err)
 	}
-	if _, err := snapshotProtectedPrefixes(links, append(routes, netlink.Route{Type: unix.RTN_UNICAST, Table: 1090}), lan); err == nil {
+	if _, err := SnapshotProtectedPrefixes(links, append(routes, netlink.Route{Type: unix.RTN_UNICAST, Table: 1090}), lan); err == nil {
 		t.Fatal("accepted a route snapshot with unknown default-route egress")
 	}
-}
-
-func snapshotProtectedPrefixes(links []netlink.Link, routes []netlink.Route, lan model.LAN) ([]netip.Prefix, error) {
-	manual := manualUplinks(links, lan)
-	protectLinkFamilies(links, manual)
-	return protectedPrefixes(links, routes, lan, manual)
-}
-
-func snapshotIngress(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, lan model.LAN) IngressSelection {
-	manual := manualUplinks(links, lan)
-	protectLinkFamilies(links, manual)
-	protected, _, _ := ingressProtection(links, routes, manual, nil, 0)
-	return ingressSelection(links, addrs, nil, lan, protected, false)
 }
 
 func testLink(kind string, index int, name string, master int) netlink.Link {
@@ -160,7 +147,7 @@ func TestIngressSelectionSkipsUnnumberedAndProviderLinks(t *testing.T) {
 			"lan78", "lan76", "veth-w", "br-wan", "missing0", "eth3", "wanport", "br-isp", "lan79",
 		},
 	}
-	got := snapshotIngress(links, routes, addrs, lan)
+	got := SnapshotIngress(links, routes, addrs, lan)
 	if want := []string{"br0", "lan78", "lan79"}; !slices.Equal(got.Interfaces, want) {
 		t.Fatalf("eligible ingress = %v, want %v (skipped: %+v)", got.Interfaces, want, got.Skipped)
 	}
@@ -179,7 +166,7 @@ func TestIngressSelectionSkipsUnnumberedAndProviderLinks(t *testing.T) {
 	}
 	slices.Reverse(links)
 	slices.Reverse(routes)
-	if again := snapshotIngress(links, routes, addrs, lan); !slices.Equal(again.Interfaces, got.Interfaces) {
+	if again := SnapshotIngress(links, routes, addrs, lan); !slices.Equal(again.Interfaces, got.Interfaces) {
 		t.Fatalf("link dump ordering changed eligibility: %v", again.Interfaces)
 	}
 }
@@ -190,7 +177,7 @@ func TestIngressSelectionNeverFallsBackToPrimary(t *testing.T) {
 		testLink("veth", 3, "lan76", 0),
 	}
 	lan := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"lan76"}}
-	got := snapshotIngress(links, nil, nil, lan)
+	got := SnapshotIngress(links, nil, nil, lan)
 	if len(got.Interfaces) != 0 {
 		t.Fatalf("unnumbered ingress must stay empty, got %v", got.Interfaces)
 	}
@@ -211,7 +198,7 @@ func TestIngressSelectionRejectsIncompleteUplinkSnapshot(t *testing.T) {
 		{Type: unix.RTN_UNICAST, Table: 4242, LinkIndex: 98},
 		{Type: unix.RTN_UNICAST, Table: 4242, MultiPath: []*netlink.NexthopInfo{{LinkIndex: 3}, {}}},
 	} {
-		got := snapshotIngress(links, []netlink.Route{route}, addrs, lan)
+		got := SnapshotIngress(links, []netlink.Route{route}, addrs, lan)
 		if got.Interfaces == nil || len(got.Interfaces) != 0 || !strings.Contains(got.Reason("br0"), "4242") {
 			t.Fatalf("incomplete default-route evidence must install nothing, got %+v for route %v", got, route)
 		}
@@ -233,7 +220,7 @@ func TestIngressSelectionTreatsTOSDefaultRouteAsUplink(t *testing.T) {
 		5: {testIPv4("198.51.100.3/24")},
 	}
 	lan := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"veth-w", "br-wan", "wanport"}}
-	got := snapshotIngress(links, routes, addrs, lan)
+	got := SnapshotIngress(links, routes, addrs, lan)
 	if want := []string{"br0"}; !slices.Equal(got.Interfaces, want) {
 		t.Fatalf("TOS default-route uplink entered ingress %v (skipped: %+v)", got.Interfaces, got.Skipped)
 	}
@@ -255,7 +242,7 @@ func TestIngressSelectionExplainsSecondaryTableDefault(t *testing.T) {
 		3: {testIPv4("192.168.78.1/24")},
 	}
 	lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-secondary"}}
-	got := snapshotIngress(links, routes, addrs, lan)
+	got := SnapshotIngress(links, routes, addrs, lan)
 	if !slices.Equal(got.Interfaces, []string{"br-home"}) {
 		t.Fatalf("secondary default granted ingress: %+v", got)
 	}
@@ -295,7 +282,7 @@ func TestTopologyIssue264(t *testing.T) {
 	}
 	readWith := func(t *testing.T, lan model.LAN, roles wanroles.View, scope *model.OpenWrtScope, more ...netlink.Route) Topology {
 		t.Helper()
-		got, err := topologyFromSnapshot(links, slices.Concat(ordinary, more), addrs, nil, roles, lan, scope, true, true, "")
+		got, err := FromSnapshot(links, slices.Concat(ordinary, more), addrs, nil, roles, lan, scope, true, true, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -520,7 +507,7 @@ func TestLANConfirmationRetainsIndependentVetoes(t *testing.T) {
 	addresses := map[int][]netlink.Addr{2: {testIPv4("192.0.2.1/24")}}
 	topology := func(t *testing.T, links []netlink.Link, routes []netlink.Route, lan model.LAN, roles wanroles.View, scope *model.OpenWrtScope) Topology {
 		t.Helper()
-		got, err := topologyFromSnapshot(links, routes, addresses, nil, roles, lan, scope, true, true, "")
+		got, err := FromSnapshot(links, routes, addresses, nil, roles, lan, scope, true, true, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -605,7 +592,7 @@ func TestLANConfirmationBindsBridgeIdentity(t *testing.T) {
 	lan := model.LAN{Interface: "br0", StrictIngress: true}
 	read := func(t *testing.T, f fixture) Topology {
 		t.Helper()
-		got, err := topologyFromSnapshot(f.links, []netlink.Route{f.route}, f.addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+		got, err := FromSnapshot(f.links, []netlink.Route{f.route}, f.addrs, nil, wanroles.View{}, lan, nil, true, true, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -677,7 +664,7 @@ func TestTopologyWANRoleAndAliasIdentity(t *testing.T) {
 		Protected: map[string]string{"role-wan": "firmware provider role"},
 		Labels:    map[string]string{"br-home": "backup-alt"},
 	}
-	got, err := topologyFromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, "")
+	got, err := FromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, "")
 	if err != nil || !slices.Equal(got.Ingress.Interfaces, []string{"br-home"}) {
 		t.Fatalf("manual altname collision and detected provider protection: %+v (%v)", got, err)
 	}
@@ -692,7 +679,7 @@ func TestTopologyWANRoleAndAliasIdentity(t *testing.T) {
 	// Keeping the same display labels cannot keep a previous authorization or
 	// exclusion after the next structured role snapshot changes.
 	roles.Protected = map[string]string{"br-home": "firmware provider role"}
-	got, err = topologyFromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, "")
+	got, err = FromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, "")
 	if err != nil || !slices.Equal(got.Ingress.Interfaces, []string{"role-wan", "role-master"}) ||
 		got.ProtectedInterfaces["br-home"] == "" || got.ProtectedInterfaces["role-wan"] != "" {
 		t.Fatalf("fresh role snapshot did not replace previous evidence: %+v (%v)", got, err)
@@ -719,14 +706,14 @@ func TestTopologyFirmwareProtectionKeepsConnectedDestinations(t *testing.T) {
 		{}, {Protected: map[string]string{"br0": "conflicting Keenetic interface identity"}},
 		{Protected: map[string]string{"br0-port": "Keenetic policy egress"}},
 	} {
-		top, err := topologyFromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, "")
+		top, err := FromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, "")
 		if err != nil || !slices.Equal(top.Ingress.Interfaces, []string{"br2"}) ||
 			!slices.Equal(top.ProtectedPrefixes, want) {
 			t.Fatalf("firmware ingress evidence changed connected destination protection: %+v (%v)", top, err)
 		}
 	}
 	lan.AdditionalWANs = []string{"home-bridge"}
-	top, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
+	top, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
 	if err != nil || len(top.ProtectedPrefixes) != 0 || !slices.Equal(top.Ingress.Interfaces, []string{"br2"}) {
 		t.Fatalf("explicit WAN must still remove its connected prefix exception: %+v (%v)", top, err)
 	}
@@ -737,7 +724,7 @@ func TestTopologySinglePrimaryDisappearanceAndReturn(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		check := func(links []netlink.Link, addrs map[int][]netlink.Addr, wantIndex int, reason string) {
 			t.Helper()
-			got, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, nil, true, legacy, "")
+			got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, nil, true, legacy, "")
 			if err != nil || got.PrimaryIfIndex != wantIndex || got.Ingress.Interfaces == nil ||
 				slices.Contains(got.Ingress.Interfaces, "br0") != (wantIndex != 0) || got.Ingress.Reason("br0") != reason {
 				t.Fatalf("legacy=%v, want primary=%d reason=%q, got %+v (%v)", legacy, wantIndex, reason, got, err)
@@ -768,7 +755,7 @@ func TestIngressDefaultsProtectBackupsAndEveryNexthop(t *testing.T) {
 		{Type: unix.RTN_LOCAL, Table: 100, LinkIndex: 2}, // A TPROXY local default does not prove egress.
 	}
 	for range 2 {
-		got := snapshotIngress(links, routes, addrs, lan)
+		got := SnapshotIngress(links, routes, addrs, lan)
 		if !slices.Equal(got.Interfaces, []string{"br-home"}) || len(got.Skipped) != 5 {
 			t.Fatalf("an alternate default egress entered ingress: %+v", got)
 		}
@@ -814,7 +801,7 @@ func TestTopologyIPv6DefaultsProtectIngressOnly(t *testing.T) {
 				}
 				return tt.err6
 			}
-			routes, err := readTopologyRoutes(listRoutes, false)
+			routes, err := ReadTopologyRoutes(listRoutes, false)
 			if tt.err6 == unix.EIO {
 				if !errors.Is(err, tt.err6) {
 					t.Fatalf("unreadable IPv6 routes must not allow stale ingress: %v", err)
@@ -824,7 +811,7 @@ func TestTopologyIPv6DefaultsProtectIngressOnly(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
+			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
 			if err != nil || !slices.Equal(got.Ingress.Interfaces, tt.want) ||
 				!slices.Equal(got.ProtectedPrefixes, []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}) {
 				t.Fatalf("want IPv4 destination protection and ingress %v, got %+v (%v)", tt.want, got, err)
@@ -861,23 +848,23 @@ func TestProtectedPrefixesRejectsAmbiguousEqualMetricRoutes(t *testing.T) {
 		{name: "WAN then LAN", routes: []netlink.Route{route(4, 10), route(2, 10)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := snapshotProtectedPrefixes(links, tc.routes, lan)
+			_, err := SnapshotProtectedPrefixes(links, tc.routes, lan)
 			if err == nil || !strings.Contains(err.Error(), "203.0.113.0/24") || !strings.Contains(err.Error(), "equal-metric") {
 				t.Fatalf("ambiguous equal-metric routes must be rejected, got %v", err)
 			}
 		})
 	}
 	// A better unambiguous route decides the FIB even if a worse route mixes.
-	got, err := snapshotProtectedPrefixes(links, []netlink.Route{route(2, 10), route(4, 20)}, lan)
+	got, err := SnapshotProtectedPrefixes(links, []netlink.Route{route(2, 10), route(4, 20)}, lan)
 	if err != nil || !slices.Contains(got, netip.MustParsePrefix("203.0.113.0/24")) {
 		t.Fatalf("best LAN route must stay protected: %v, %v", got, err)
 	}
-	got, err = snapshotProtectedPrefixes(links, []netlink.Route{route(4, 10), route(2, 20)}, lan)
+	got, err = SnapshotProtectedPrefixes(links, []netlink.Route{route(4, 10), route(2, 20)}, lan)
 	if err != nil || slices.Contains(got, netip.MustParsePrefix("203.0.113.0/24")) {
 		t.Fatalf("best WAN route must stay unprotected: %v, %v", got, err)
 	}
 	// Equal best routes that agree are still unambiguous.
-	got, err = snapshotProtectedPrefixes(links, []netlink.Route{route(2, 10), route(2, 10)}, lan)
+	got, err = SnapshotProtectedPrefixes(links, []netlink.Route{route(2, 10), route(2, 10)}, lan)
 	if err != nil || !slices.Contains(got, netip.MustParsePrefix("203.0.113.0/24")) {
 		t.Fatalf("agreeing equal-metric routes must stay protected: %v, %v", got, err)
 	}
@@ -897,7 +884,7 @@ func TestProtectedPrefixesRejectsMixedMultipathNexthops(t *testing.T) {
 		MultiPath: []*netlink.NexthopInfo{{LinkIndex: 2}, {LinkIndex: 4}},
 	}
 	lan := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"lan78"}}
-	_, err = snapshotProtectedPrefixes(links, []netlink.Route{mixed}, lan)
+	_, err = SnapshotProtectedPrefixes(links, []netlink.Route{mixed}, lan)
 	if err == nil || !strings.Contains(err.Error(), "multipath") {
 		t.Fatalf("mixed multipath nexthops must be rejected, got %v", err)
 	}
@@ -905,7 +892,7 @@ func TestProtectedPrefixesRejectsMixedMultipathNexthops(t *testing.T) {
 	better := netlink.Route{Dst: dst, Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, Priority: 5, LinkIndex: 2}
 	mixed.Priority = 20
 	for i, routes := range [][]netlink.Route{{better, mixed}, {mixed, better}} {
-		got, err := snapshotProtectedPrefixes(links, routes, lan)
+		got, err := SnapshotProtectedPrefixes(links, routes, lan)
 		if err != nil || !slices.Contains(got, netip.MustParsePrefix("203.0.113.0/24")) {
 			t.Fatalf("dump order %d: worse mixed route must not poison a better single route: %v, %v", i, got, err)
 		}
@@ -921,13 +908,13 @@ func TestScopedDNSAddressLossKeepsOrdinaryIngress(t *testing.T) {
 		2: {testIPv4("192.168.6.1/24")},
 		3: {testIPv4("192.168.7.1/24"), dnsAddress},
 	}
-	start, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
+	start, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
 	if err != nil || start.ScopeIfIndex != 3 || start.ScopeUnavailable != "" {
 		t.Fatalf("scope address on its ingress should be ready: %+v (%v)", start, err)
 	}
 	addrs[3] = addrs[3][:1]
 	addrs[2] = append(addrs[2], dnsAddress) // The address on a different link cannot satisfy scope.
-	got, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
+	got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
 	if err != nil || got.ScopeIfIndex != 0 || !strings.Contains(got.ScopeUnavailable, "192.168.7.5") {
 		t.Fatalf("lost scoped IPv4 should block scoped sockets: %+v (%v)", got, err)
 	}
@@ -936,12 +923,12 @@ func TestScopedDNSAddressLossKeepsOrdinaryIngress(t *testing.T) {
 	}
 	addrs[3] = append(addrs[3], dnsAddress)
 	uplink := []netlink.Route{{Type: unix.RTN_UNICAST, LinkIndex: 3, Table: 4242}}
-	got, err = topologyFromSnapshot(links, uplink, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
+	got, err = FromSnapshot(links, uplink, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
 	if err != nil || got.ScopeIfIndex != 0 || !strings.Contains(got.ProtectedInterfaces["br-work"], "4242") ||
 		!slices.Equal(got.Ingress.Interfaces, []string{"br-home"}) {
 		t.Fatalf("valid scoped address authorized a secondary default route: %+v (%v)", got, err)
 	}
-	got, err = topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
+	got, err = FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
 	if err != nil || got.ScopeIfIndex != 3 || !slices.Equal(got.Ingress.Interfaces, []string{"br-home", "br-work"}) {
 		t.Fatalf("scope did not recover when the conflicting route left: %+v (%v)", got, err)
 	}
@@ -980,7 +967,7 @@ func TestScopedDirectCarrierConflictsWithManualWANAltName(t *testing.T) {
 			}
 			snapshot := func() Topology {
 				t.Helper()
-				top, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, cfg.LAN,
+				top, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, cfg.LAN,
 					cfg.OpenWrtScope, false, false, scopedDirectCarrier(cfg))
 				if err != nil || !slices.Equal(top.Ingress.Interfaces, []string{"br-work"}) {
 					t.Fatalf("scope carrier changed ordinary ingress: %+v (%v)", top, err)

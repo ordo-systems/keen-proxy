@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
 )
@@ -41,7 +41,7 @@ func TestClientIdentityAtEvent(t *testing.T) {
 	const a, b = "02:00:00:00:00:01", "02:00:00:00:00:02"
 	ip := netip.MustParseAddr("192.0.2.2")
 	now := time.Now()
-	d := &Daemon{journals: journal.NewSet(""), neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{a: {IP: ip}}}}
+	d := &Daemon{journals: journal.NewSet(""), deviceRuntime: deviceRuntime{neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{a: {IP: ip}}}}}
 	d.live.Store(&model.Config{Clients: []model.Client{{MAC: a, Name: "Applied"}}})
 	freshUntil := now.Add(time.Minute)
 	d.observedUntil = freshUntil

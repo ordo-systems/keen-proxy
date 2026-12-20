@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"cmp"
@@ -16,7 +16,9 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
 )
 
-func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error, roles wanroles.View, lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy bool, scopeCarrier string) (Topology, error) {
+// FromSnapshot computes a consistent Topology decision from a single netlink
+// snapshot of links, routes, addresses, and firmware WAN roles.
+func FromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, addrErr map[int]error, roles wanroles.View, lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy bool, scopeCarrier string) (Topology, error) {
 	manual := manualUplinks(links, lan)
 	carrierReason := manualCarrierConflict(links, manual, scopeCarrier)
 	protectLinkFamilies(links, manual)
@@ -26,7 +28,7 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 	if singleIngress {
 		// Single LANs protect only router-owned hosts for native DNAT, not
 		// adjacent destinations or the entire LAN subnet.
-		prefixes, err = localHostPrefixes(routes)
+		prefixes, err = LocalHostPrefixes(routes)
 	} else {
 		// Firmware role evidence can veto ingress, not remove destination
 		// exclusions for connected LANs.
@@ -63,7 +65,7 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 			legacyOnLink = false
 		}
 	}
-	ingress := ingressSelection(links, addrs, addrErr, lan, protected, legacy && singleIngress)
+	ingress := SelectIngress(links, addrs, addrErr, lan, protected, legacy && singleIngress)
 	if legacyOnLink && slices.Contains(ingress.Interfaces, lan.Interface) {
 		ingress.LegacyInterface = lan.Interface
 	}
@@ -83,6 +85,23 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 	}
 	setScopedTopology(&topology, links, addrs, scope, carrierReason)
 	return topology, nil
+}
+
+// SnapshotProtectedPrefixes computes protected IPv4 destination prefixes from a
+// netlink snapshot and LAN configuration.
+func SnapshotProtectedPrefixes(links []netlink.Link, routes []netlink.Route, lan model.LAN) ([]netip.Prefix, error) {
+	manual := manualUplinks(links, lan)
+	protectLinkFamilies(links, manual)
+	return protectedPrefixes(links, routes, lan, manual)
+}
+
+// SnapshotIngress resolves eligible ingress interfaces from a netlink snapshot
+// without firmware role hints or legacy exceptions.
+func SnapshotIngress(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, lan model.LAN) IngressSelection {
+	manual := manualUplinks(links, lan)
+	protectLinkFamilies(links, manual)
+	protected, _, _ := ingressProtection(links, routes, manual, nil, 0)
+	return SelectIngress(links, addrs, nil, lan, protected, false)
 }
 
 // Scope availability is separate from ordinary ingress and reports a carrier
@@ -113,7 +132,9 @@ func setScopedTopology(topology *Topology, links []netlink.Link, addrs map[int][
 	topology.ScopeUnavailable = fmt.Sprintf("scoped DNS listen address %s is not assigned to ingress %q", listen.Addr(), scope.Ingress)
 }
 
-func localHostPrefixes(routes []netlink.Route) ([]netip.Prefix, error) {
+// LocalHostPrefixes returns the canonical /32 IPv4 prefixes from RT_TABLE_LOCAL
+// local routes.
+func LocalHostPrefixes(routes []netlink.Route) ([]netip.Prefix, error) {
 	var local netipx.IPSetBuilder
 	for _, route := range routes {
 		if p := ipv4RoutePrefix(route); route.Table == unix.RT_TABLE_LOCAL && route.Type == unix.RTN_LOCAL && p.Bits() == 32 {
@@ -127,7 +148,9 @@ func localHostPrefixes(routes []netlink.Route) ([]netip.Prefix, error) {
 	return set.Prefixes(), nil
 }
 
-func isDefaultRoute(route netlink.Route) bool {
+// IsDefaultRoute reports whether route targets the default /0 destination in
+// IPv4 or IPv6.
+func IsDefaultRoute(route netlink.Route) bool {
 	if route.Dst == nil {
 		return true
 	}
@@ -135,7 +158,9 @@ func isDefaultRoute(route netlink.Route) bool {
 	return ones == 0 && (bits == 32 || bits == 128)
 }
 
-func isIPv4Default(route netlink.Route) bool {
+// IsIPv4Default reports whether route targets the IPv4 default 0.0.0.0/0
+// destination.
+func IsIPv4Default(route netlink.Route) bool {
 	if route.Family == netlink.FAMILY_V6 {
 		return false
 	}
@@ -154,8 +179,8 @@ func defaultEgress(routes []netlink.Route, forIngress bool) (map[int]int, error)
 	var incomplete int
 	bad := false
 	for _, route := range routes {
-		if route.Type != unix.RTN_UNICAST || !isDefaultRoute(route) ||
-			(!forIngress && (route.Tos != 0 || !isIPv4Default(route))) {
+		if route.Type != unix.RTN_UNICAST || !IsDefaultRoute(route) ||
+			(!forIngress && (route.Tos != 0 || !IsIPv4Default(route))) {
 			continue
 		}
 		add := func(index int) {
@@ -359,9 +384,9 @@ func protectedLinks(links []netlink.Link, routes []netlink.Route, lan model.LAN,
 	return protected, nil
 }
 
-// ingressSelection keeps configured order and omits interfaces that cannot
+// SelectIngress keeps configured order and omits interfaces that cannot
 // receive REDIRECT/TPROXY rules or would expose a provider link to them.
-func ingressSelection(links []netlink.Link, addrs map[int][]netlink.Addr, addrErr map[int]error, lan model.LAN, protected map[string]string, allowLoopback bool) IngressSelection {
+func SelectIngress(links []netlink.Link, addrs map[int][]netlink.Addr, addrErr map[int]error, lan model.LAN, protected map[string]string, allowLoopback bool) IngressSelection {
 	names := lan.IngressInterfaces()
 	// Keep the eligible names in the same buffer, in configured order.
 	out := IngressSelection{Interfaces: names[:0]}

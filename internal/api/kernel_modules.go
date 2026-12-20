@@ -10,12 +10,6 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
 
-type kernelModuleDaemon interface {
-	KernelModuleDiagnostics(context.Context) netfilter.KernelModules
-	LoadKernelModule(context.Context, string) error
-	SetKernelModuleAutoload(context.Context, string, bool) error
-}
-
 type kernelModuleResponse struct {
 	netfilter.KernelModules
 	// TokenRequired indicates that the browser has no authenticated session cookie.
@@ -26,7 +20,7 @@ func (s *Server) kernelModules(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	unknown := netfilter.KernelModuleStatus{State: netfilter.ModuleUnknown}
 	status := netfilter.KernelModules{Guard: netfilter.GuardModuleStatus{KernelModuleStatus: unknown}, TProxy: unknown}
-	if d, ok := s.D.(kernelModuleDaemon); ok {
+	if d, ok := s.kernelModulePort(); ok {
 		status = d.KernelModuleDiagnostics(r.Context())
 	}
 	writeJSON(w, http.StatusOK, kernelModuleResponse{status, !s.tokenCookieOK(r)})
@@ -48,7 +42,7 @@ func (s *Server) mutateKernelModule(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "unknown kernel feature")
 		return
 	}
-	d, ok := s.D.(kernelModuleDaemon)
+	d, ok := s.kernelModulePort()
 	if !ok {
 		writeError(w, http.StatusConflict, netfilter.ErrModuleNotLoadable.Error())
 		return

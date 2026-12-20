@@ -49,10 +49,10 @@ func TestFirewallStatusConfigPriority(t *testing.T) {
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	probe := &statusProbe{t: t, nft: map[string]string{list: "table inet fw4\n"}}
 	d := &Daemon{
-		opt:           Options{Firewall: &netfilter.Firewall{Run: probe}},
-		runCtx:        t.Context(),
-		revisionEpoch: "synthetic",
-		firewallRun:   firewallReconciliation{generation: 35, at: at, lastError: "timeout"},
+		opt:                 Options{Firewall: &netfilter.Firewall{Run: probe}},
+		runCtx:              t.Context(),
+		applyRuntime:        applyRuntime{revisionEpoch: "synthetic"},
+		interceptionRuntime: interceptionRuntime{firewallRun: firewallReconciliation{generation: 35, at: at, lastError: "timeout"}},
 	}
 	d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
 		probe.calls = append(probe.calls, "route")
@@ -141,10 +141,16 @@ func TestFirewallStatusRouteAndStatePrecedence(t *testing.T) {
 				cancel()
 			}
 			d := &Daemon{
-				opt: Options{Firewall: &netfilter.Firewall{Run: probe, IPTables: "iptables"}},
-				cfg: cfg, runCtx: runCtx, closed: tt.closed,
-				plan: netfilter.Plan{Mode: model.InterceptTProxy}, planOn: tt.planOn,
-				planPending: tt.pending, planDetachPending: tt.detaching,
+				opt:    Options{Firewall: &netfilter.Firewall{Run: probe, IPTables: "iptables"}},
+				cfg:    cfg,
+				runCtx: runCtx,
+				closed: tt.closed,
+				interceptionRuntime: interceptionRuntime{
+					plan:              netfilter.Plan{Mode: model.InterceptTProxy},
+					planOn:            tt.planOn,
+					planPending:       tt.pending,
+					planDetachPending: tt.detaching,
+				},
 			}
 			if tt.blocked {
 				d.startupBlocked = make(chan struct{})
@@ -224,9 +230,13 @@ func TestFirewallStatusNativeInspectionEvidence(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			probe := &statusProbe{t: t, nft: tt.replies}
 			d := &Daemon{
-				opt: Options{Firewall: &netfilter.Firewall{Run: probe}},
-				cfg: &model.Config{Firewall: model.Firewall{Backend: "nftables"}}, runCtx: t.Context(), planOn: tt.planOn,
-				plan: netfilter.Plan{Backend: tt.backend, Mode: tt.mode, Interfaces: []string{"br-lan"}, DNSPort: 1053, TCPPort: 19080},
+				opt:    Options{Firewall: &netfilter.Firewall{Run: probe}},
+				cfg:    &model.Config{Firewall: model.Firewall{Backend: "nftables"}},
+				runCtx: t.Context(),
+				interceptionRuntime: interceptionRuntime{
+					planOn: tt.planOn,
+					plan:   netfilter.Plan{Backend: tt.backend, Mode: tt.mode, Interfaces: []string{"br-lan"}, DNSPort: 1053, TCPPort: 19080},
+				},
 			}
 			got := d.FirewallStatus(t.Context())
 			if got.Backend != "nftables" || !got.ProcessRunning || got.State != tt.state ||

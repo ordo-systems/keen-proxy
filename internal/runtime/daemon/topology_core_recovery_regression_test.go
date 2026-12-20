@@ -11,10 +11,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 type topologyCoreFirewallFunc func(context.Context, string, string, ...string) error
@@ -66,10 +66,16 @@ func TestTopologyCoreRecoveryRegression(t *testing.T) {
 			// The draft bytes cannot pass JSON decoding. The fallback's
 			// missing group fails compilation before another core attempt.
 			d := &Daemon{
-				cfg:  &model.Config{OpenWrtScope: &model.OpenWrtScope{Group: "absent"}},
-				log:  slog.New(slog.NewTextHandler(&logs, nil)),
-				plan: netfilter.Plan{ScopeGuardOnly: tt.alreadyGuarded}, installedScope: accepted,
-				dns: ordinary, dnsScoped: scoped, dnsScopeResolver: resolver, scopeBoundIfIndex: tt.boundIndex,
+				cfg: &model.Config{OpenWrtScope: &model.OpenWrtScope{Group: "absent"}},
+				log: slog.New(slog.NewTextHandler(&logs, nil)),
+				interceptionRuntime: interceptionRuntime{
+					plan:              netfilter.Plan{ScopeGuardOnly: tt.alreadyGuarded},
+					installedScope:    accepted,
+					dns:               ordinary,
+					dnsScoped:         scoped,
+					dnsScopeResolver:  resolver,
+					scopeBoundIfIndex: tt.boundIndex,
+				},
 			}
 			generation := d.eng.Generation()
 			metadata := &routeMetadata{cfg: d.cfg}

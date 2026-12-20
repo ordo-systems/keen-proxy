@@ -108,7 +108,7 @@ func TestGeoLegacyAdoptionBoundaries(t *testing.T) {
 			}
 
 			var logs bytes.Buffer
-			d := &Daemon{geoStore: &geoip.Store{Dir: dir}, log: slog.New(slog.NewJSONHandler(&logs, nil))}
+			d := &Daemon{geoRuntime: geoRuntime{geoStore: &geoip.Store{Dir: dir}}, log: slog.New(slog.NewJSONHandler(&logs, nil))}
 			d.adoptLegacyGeo(&model.Config{GeoIP: model.GeoIP{Databases: dbs}})
 
 			files, err := os.ReadDir(dir)

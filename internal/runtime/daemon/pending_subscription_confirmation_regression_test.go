@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func TestPendingSubscriptionConfirmation(t *testing.T) {
@@ -34,14 +34,16 @@ func TestPendingSubscriptionConfirmation(t *testing.T) {
 		cfg.Defaults()
 		cfg.Revision = configToken
 		return &Daemon{
-			cfg:       cfg,
-			subChains: []compile.SubscriptionChain{{ID: "feed", Members: []string{"feed-m-one"}}},
-			subs: map[string]*subState{"feed": {pending: &pendingSubscriptionUpdate{
-				revision: pendingToken,
-				reason:   "periodic",
-				since:    time.Unix(200, 0),
-				servers:  []subscription.Server{{Name: "Member", Link: link}},
-			}}},
+			cfg: cfg,
+			subscriptionRuntime: subscriptionRuntime{
+				subChains: []compile.SubscriptionChain{{ID: "feed", Members: []string{"feed-m-one"}}},
+				subs: map[string]*subState{"feed": {pending: &pendingSubscriptionUpdate{
+					revision: pendingToken,
+					reason:   "periodic",
+					since:    time.Unix(200, 0),
+					servers:  []subscription.Server{{Name: "Member", Link: link}},
+				}}},
+			},
 		}
 	}
 

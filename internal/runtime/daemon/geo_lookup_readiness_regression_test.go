@@ -56,18 +56,23 @@ func TestGeoLookupOfflineRegression(t *testing.T) {
 		{ID: "off", File: offline},
 		{ID: "no-file", File: localMissing},
 	}}}
-	d := &Daemon{cfg: cfg, geo: geoState{
-		set: geoip.NewSet(
-			member("second", here, "DE"),
-			member("first", here, "FI"),
-			member("no-record", "198.51.100.0/24", "SE"),
-		),
-		cats: geoip.NewSet(
-			member("cat-a", here, "A-LABEL"),
-			member("cat-dup", here, "Z-LABEL"),
-			member("cat-z", here, "Z-LABEL"),
-		),
-	}}
+	d := &Daemon{
+		cfg: cfg,
+		geoRuntime: geoRuntime{
+			geo: geoState{
+				set: geoip.NewSet(
+					member("second", here, "DE"),
+					member("first", here, "FI"),
+					member("no-record", "198.51.100.0/24", "SE"),
+				),
+				cats: geoip.NewSet(
+					member("cat-a", here, "A-LABEL"),
+					member("cat-dup", here, "Z-LABEL"),
+					member("cat-z", here, "Z-LABEL"),
+				),
+			},
+		},
+	}
 	ip := netip.MustParseAddr("::ffff:192.0.2.12")
 	const normalized = "192.0.2.12"
 	empty := GeoLookup{IP: normalized, Results: []GeoLookupResult{}}
@@ -187,7 +192,7 @@ func TestGeoRecoveryReadinessRegression(t *testing.T) {
 		{"later category required", groups(country, category), nil, failedTree, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			d := &Daemon{geo: geoState{countryErr: tc.countryErr, categoryErr: tc.categoryErr}}
+			d := &Daemon{geoRuntime: geoRuntime{geo: geoState{countryErr: tc.countryErr, categoryErr: tc.categoryErr}}}
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			if got := d.geoRecoveryReadyLocked(tc.cfg); got != tc.want {

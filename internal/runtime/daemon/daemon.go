@@ -20,20 +20,20 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/catalog"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/ordo-systems/keen-proxy/internal/domain/filterlist"
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/lists"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/routertime"
-	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 var errPolicyRouteAcquisition = errors.New("acquire TPROXY policy route")
@@ -69,179 +69,42 @@ type Options struct {
 }
 
 // Daemon owns runtime components and coordinates serialized configuration changes.
+//
+// Lock ordering across embedded runtime states:
+//
+//	nativeSRSWork -> mu -> (featureMu | domainMu | domainUrgentMu)
+//
+// installationSecretMu is an independent leaf lock and is never acquired while
+// holding, nor does it acquire, mu or any other daemon lock.
 type Daemon struct {
-	domainGeneration  atomic.Pointer[domainGeneration]
-	filters           *filterlist.Manager
-	featureMu         sync.Mutex
-	dnsInfo           DNSInfo
-	dnsStatusEpoch    uint64 // fences resolver callbacks across listener replacement; protected by featureMu
-	dnsUDPAttempted   bool   // open plaintext fallback episode, protected by featureMu
-	domains           *domaincache.Cache
-	domainSlots       chan struct{}
-	domainWake        chan struct{}
-	domainUrgent      chan struct{}
-	domainUrgentMu    sync.Mutex
-	domainUrgentAt    time.Time     // earliest requested write deadline; zero means no deadline
-	domainPublished   atomic.Uint64 // cache revision last written to the rule files
-	domainMu          sync.Mutex
-	domainError       string
-	domainWritten     time.Time
-	domainFingerprint []byte
-	domainFirstQueued atomic.Bool // one first-answer wake until the next publication attempt
-	domainFallback    atomic.Pointer[compile.DNSFallbackMatcher]
-	fakeIP            atomic.Pointer[fakeIPState]
-	opt               Options
-	log               *slog.Logger
-	tproxyProbe       func(context.Context) netfilter.TProxyReadiness
-	moduleDiagnostics func(context.Context) netfilter.KernelModules
-	moduleAutoload    func(context.Context, string) (bool, error)
+	// Core runtime dependencies initialized in New. Fields are immutable after
+	// construction except opt.InitialConfig, which is cleared under mu during
+	// startup config loading.
+	opt      Options
+	log      *slog.Logger
+	journals journal.Set
+	stats    *stats.Tracker
 
-	readTopology      func(*model.Config) (netfilter.Topology, error)
-	readNDMS          func(context.Context) (ndmsSnapshot, string)
-	readDirectSources func() ([]DirectSourceAddress, error)
-	// routerTime resolves the configured router timezone for status without
-	// holding d.mu, so a timezone change applies without restarting. Nil on
-	// hand-built daemons omits timezone metadata.
-	routerTime func(time.Time) routertime.Settings
-	// startupTopology is the single snapshot consumed by the first activation.
-	startupTopology *netfilter.Topology
-	// Set only around startup activation while mu is held, even if Apply ran first.
-	startingInterception bool
-
-	// startupBlocked is protected by mu and closed on first successful activation.
-	startupBlocked                chan struct{}
-	startupFirewallCleanupPending bool // delay initial readiness until residual state is removed
-	startupNativeSRSRecovery      bool // the saved plan needs missing or damaged native SRS bytes
-	startupGeoRecovery            bool // the saved plan needs an invalid IP database replaced or disabled
-
-	mu     sync.Mutex // serializes apply and protects runtime state below, except atomic live
-	runCtx context.Context
-	closed bool
-	cfg    *model.Config
-	// Serialize native SRS downloads/validation separately from Apply.
-	nativeSRSWork       sync.Mutex
-	geoSite             geoSiteDownload            // Access serialized by nativeSRSWork.
-	geoSiteSequence     uint64                     // Increases on successful DAT indexing; protected by nativeSRSWork.
-	geoSiteLastApplied  geoSiteSnapshot            // Keeps newer evidence after eviction; protected by nativeSRSWork.
-	nativeSRSState      map[string]NativeSRSStatus // protected by mu
-	nativeSRSDir        string                     // stable for the configuration's lifetime, even during persistence retries
-	nativeSRSRuleCounts map[string]int             // validated rule counts keyed by digest, protected by mu
-	// Revisions for config snapshots and staged feed updates are unique across
-	// the daemon lifetime and must not repeat on restart.
-	revisionEpoch string
-	revisionSeq   uint64
-	// unsaved keeps an applied configuration whose YAML write failed, for
-	// persistence retries without another engine restart.
-	unsaved *model.Config
-	// A managed root is visible, but its directory sync did not confirm durability.
-	saveDurabilityUncertain bool
-	migrationPending        bool
-	confirmManagedConfig    func(string) (bool, error)
-	saveConfig              func(string, *model.Config) error // persistence transaction boundary for fault injection
-	// recoveryConfigStale marks a retained blocked-startup configuration that
-	// an ambiguous recovery save may have superseded on disk. Only an explicit
-	// Apply may re-establish the saved configuration.
-	recoveryConfigStale bool
-	// retiredTags lists removed connection IDs whose tracker history and
-	// rule-set files are dropped once their last flow closes.
-	retiredTags            map[string]bool
-	eng                    engine.Engine
-	dns                    *dnsfront.Server
-	dnsScoped              *dnsfront.Server
-	dnsScopeResolver       *dnsfront.Server
-	dnsPolicy              *model.Config // bound listener policy, not the last Apply attempt
-	dnsBoundIfIndex        int           // device incarnation of both ordinary FakeIP sockets
-	dnsAdmission           dnsfront.Admission
-	dnsResumeAfterFirewall bool // rollback restored the previous dependencies, but not its firewall
-	route                  netfilter.TProxyRoute
-	routeLease             *netfilter.TProxyRouteLease // ownership, only consulted while routeRelease is held
-	routeRelease           func() error                // non-nil while a TPROXY policy route is acquired
-	routeReleasePending    bool                        // a failed release may have removed only part of the lease
-	acquireTProxyRoute     func(netfilter.TProxyRoute) (func() error, error)
-	checkTProxyRoute       func(netfilter.TProxyRoute) (bool, error)
-	preflightTProxyRoute   func(netfilter.TProxyRoute) error
-
-	plan             netfilter.Plan
-	planOn           bool           // entry jumps may be installed (also after a partial install)
-	planPending      bool           // installation failed after the plan and its dependencies were prepared
-	ingressInstalled bool           // the current plan's firewall installation is known
-	installedScope   netfilter.Plan // last committed nft scope, independent of legacy plan rollback
-	scopeMayExist    bool           // includes startup orphans and transactions with uncertain completion
-	firewallRun      firewallReconciliation
-	// dependenciesPending marks rule-set files or engine state that may be
-	// partially updated. Jumps stay detached until a full republish succeeds.
-	dependenciesPending bool
-	// Quarantine survives firewall reloads and core swaps until a fresh plan commits.
-	boundClientFencePending bool
-	boundClientNDMS         ndmsSnapshot // last usable NDMS observation during quarantine
-	// topology is the accepted runtime snapshot used by later recompiles.
-	topology          netfilter.Topology
-	scopeBoundIfIndex int // device bound by the scoped TCP inlet, including when guarded
-	// ingressNotice deduplicates operator logs about skipped ingress.
-	ingressNotice string
-
-	planDetachPending bool // stale jumps not yet confirmed detached; never repair them
-
-	neighbors      devices.Neighbors
-	deviceNames    map[string]cachedDeviceName
-	readLabels     func(context.Context) map[string]string
-	routerLabels   map[string]string
-	labelsUntil    time.Time
-	journalClients atomic.Pointer[clientSnapshot]
-	observedOwners map[netip.Addr]string
-	observedUntil  time.Time
-	ndms           ndmsState
-	started        time.Time
-	restored       int // number of watchdog firewall restorations
-	stats          *stats.Tracker
-	geo            geoState
-
-	neighborUpdatePending bool // a rejected neighbor compile requires a fresh ARP read
-
-	// rollbackPending keeps the previous configuration until its plan dependencies are ready.
-	rollbackPending *model.Config
-	rollbackIngress []string // eligibility associated with the retained neighbor snapshot
-
-	// geoStore owns downloaded IP databases; geoWake triggers a check.
-	geoStore  *geoip.Store
-	geoWake   chan struct{}
-	geoUpdate *geoUpdate // active attempt and cancellation, protected by mu
-	// firewallWake coalesces external checks; the watchdog remains the sole consumer.
-	firewallWake chan string
-	// serverHosts maps connection IDs to server hosts from the latest compilation.
-	serverHosts map[string]string
-	journals    journal.Set
-	// live publishes the accepted configuration for lock-free runtime reads.
+	// mu serializes Apply, startup, and reconciliation, and protects the
+	// mu-owned fields below and across the embedded runtime states.
+	mu      sync.Mutex
+	runCtx  context.Context
+	closed  bool
+	started time.Time
+	cfg     *model.Config
+	// live publishes the accepted configuration for lock-free runtime reads (written under mu).
 	live atomic.Pointer[model.Config]
-	// Route metadata is staged under mu, then activated at core admission.
-	stagedRouteMetadata *routeMetadata
-	activeRouteMetadata atomic.Pointer[routeMetadata]
-	// coreRestarted records whether the latest applyLocked restarted the engine.
-	coreRestarted bool
-	// memoryBaseline is the process limit captured before configuration is applied.
-	memoryBaseline int64
-	// memoryDefault honors the startup limit, falling back to 768 MiB when unset.
-	memoryDefault int64
-	// memoryActive is the limit from the last successful activation.
-	memoryActive int64
-	// Fallback chains, selected members, and probe results from the latest
-	// compilation (see failover.go).
-	chains                []compile.FailoverChain
-	active                map[string]string
-	failoverErrors        map[string]error // failed rollbacks awaiting selector reconciliation
-	health                map[string]*health
-	allDown               map[string]bool
-	probeAddr             probeAddress // last protected answer for the current host and policy
-	probeTargetGeneration uint64       // advances on a committed probe URL or DNS trust change
-	dnsRecovery           dnsRecovery
-	// Subscription selectors and feed state (see subscriptions.go).
-	subChains []compile.SubscriptionChain
-	subs      map[string]*subState
-	subWake   chan struct{}
+	eng  engine.Engine
 
-	// Loaded once from private persistent storage on the first opted-in fetch.
-	installationSecretMu sync.Mutex
-	installationSecret   string
+	daemonHooks
+	domainRuntime
+	featureRuntime
+	applyRuntime
+	interceptionRuntime
+	deviceRuntime
+	geoRuntime
+	failoverRuntime
+	subscriptionRuntime
 }
 
 // New creates a daemon with default paths and in-memory journals when omitted.
@@ -259,11 +122,39 @@ func New(opt Options) *Daemon {
 		nativeSRSDir = filepath.Join(opt.RuleSetDir, "native")
 	}
 	d := &Daemon{
-		domains: domaincache.New(time.Now), domainSlots: make(chan struct{}, 4), domainWake: make(chan struct{}, 1), domainUrgent: make(chan struct{}, 1), opt: opt, log: opt.Log, stats: stats.NewTracker(), journals: opt.Journals,
-		active: map[string]string{}, health: map[string]*health{}, allDown: map[string]bool{},
-		subs: map[string]*subState{}, subWake: make(chan struct{}, 1),
-		revisionEpoch: rand.Text(),
-		nativeSRSDir:  nativeSRSDir,
+		opt:      opt,
+		log:      opt.Log,
+		stats:    stats.NewTracker(),
+		journals: opt.Journals,
+		domainRuntime: domainRuntime{
+			domains:      domaincache.New(time.Now),
+			domainSlots:  make(chan struct{}, 4),
+			domainWake:   make(chan struct{}, 1),
+			domainUrgent: make(chan struct{}, 1),
+		},
+		applyRuntime: applyRuntime{
+			revisionEpoch:  rand.Text(),
+			memoryBaseline: baseline,
+			memoryDefault:  memoryDefault,
+			memoryActive:   baseline,
+		},
+		interceptionRuntime: interceptionRuntime{
+			firewallWake: make(chan string, 1),
+		},
+		geoRuntime: geoRuntime{
+			nativeSRSDir: nativeSRSDir,
+			geoStore:     geoip.NewStore(filepath.Join(filepath.Dir(opt.RuleSetDir), "geoip")),
+			geoWake:      make(chan struct{}, 1),
+		},
+		failoverRuntime: failoverRuntime{
+			active:  map[string]string{},
+			health:  map[string]*health{},
+			allDown: map[string]bool{},
+		},
+		subscriptionRuntime: subscriptionRuntime{
+			subs:    map[string]*subState{},
+			subWake: make(chan struct{}, 1),
+		},
 	}
 	d.confirmManagedConfig = configstore.ConfirmManaged
 	d.saveConfig = configstore.Save
@@ -285,13 +176,7 @@ func New(opt Options) *Daemon {
 	d.readDirectSources = DirectSourceAddresses
 	routerSources := routertime.DefaultSources()
 	d.routerTime = func(now time.Time) routertime.Settings { return routertime.Resolve(routerSources, now) }
-	d.memoryBaseline = baseline
-	d.memoryDefault = memoryDefault
-	d.memoryActive = baseline
 	d.filters = filterlist.New(filepath.Join(filepath.Dir(opt.RuleSetDir), "filters"), nil)
-	d.geoStore = geoip.NewStore(filepath.Join(filepath.Dir(opt.RuleSetDir), "geoip"))
-	d.geoWake = make(chan struct{}, 1)
-	d.firewallWake = make(chan string, 1)
 	d.resetDomainGeneration()
 	d.stats.OnRoute = d.onRoute
 	d.eng.Tracker = d.stats

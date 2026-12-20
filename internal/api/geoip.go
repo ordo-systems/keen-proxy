@@ -10,13 +10,6 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
-// geoDaemon manages country databases of the applied configuration.
-type geoDaemon interface {
-	GeoDatabases() []daemon.GeoDatabaseInfo
-	UpdateGeo(ctx context.Context, id string) error
-	LookupGeo(ip netip.Addr, id string) (daemon.GeoLookup, error)
-}
-
 // geoResponse lists database states; Demo marks synthetic data without downloads.
 type geoResponse struct {
 	Demo      bool                     `json:"demo,omitempty"`
@@ -24,17 +17,9 @@ type geoResponse struct {
 	Error     string                   `json:"error,omitempty"`
 }
 
-func (s *Server) geoDaemon(w http.ResponseWriter) (geoDaemon, bool) {
-	d, ok := s.D.(geoDaemon)
-	if !ok {
-		writeError(w, 501, "IP databases are unavailable")
-	}
-	return d, ok
-}
-
 func (s *Server) geoDatabases(w http.ResponseWriter, r *http.Request) {
-	if d, ok := s.geoDaemon(w); ok {
-		writeJSON(w, 200, geoResponse{Demo: isDemo(s.D), Databases: d.GeoDatabases()})
+	if d, ok := s.geoPort(w); ok {
+		writeJSON(w, 200, geoResponse{Demo: s.isDemo(), Databases: d.GeoDatabases()})
 	}
 }
 
@@ -51,13 +36,13 @@ func (s *Server) updateGeo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, err.Error())
 		return
 	}
-	d, ok := s.geoDaemon(w)
+	d, ok := s.geoPort(w)
 	if !ok {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
-	res := geoResponse{Demo: isDemo(s.D)}
+	res := geoResponse{Demo: s.isDemo()}
 	if err := d.UpdateGeo(ctx, req.ID); err != nil {
 		res.Error = err.Error()
 	}
@@ -80,7 +65,7 @@ func (s *Server) lookupGeo(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "an IPv4 or IPv6 address is required")
 		return
 	}
-	d, ok := s.geoDaemon(w)
+	d, ok := s.geoPort(w)
 	if !ok {
 		return
 	}

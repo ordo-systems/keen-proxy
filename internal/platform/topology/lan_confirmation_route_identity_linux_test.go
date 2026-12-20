@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"net"
@@ -27,7 +27,7 @@ func TestLANConfirmationBindsEligibleRouteIdentity(t *testing.T) {
 	lan := model.LAN{Interface: name, StrictIngress: true}
 	read := func(t *testing.T, route netlink.Route) Topology {
 		t.Helper()
-		got, err := topologyFromSnapshot(links, []netlink.Route{route}, addrs, nil, wanroles.View{}, lan, nil, true, false, "")
+		got, err := FromSnapshot(links, []netlink.Route{route}, addrs, nil, wanroles.View{}, lan, nil, true, false, "")
 		if err != nil {
 			t.Fatal(err)
 		}

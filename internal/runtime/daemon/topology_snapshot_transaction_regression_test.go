@@ -14,10 +14,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 type topologyTransactionRunner struct {
@@ -39,10 +39,13 @@ func topologyTransactionFixture(t *testing.T, run, capture func(string) error) (
 	cfg := &model.Config{LAN: model.LAN{Interface: "br-fixture"}}
 	cfg.Defaults()
 	d := &Daemon{
-		cfg:    cfg,
-		log:    slog.New(slog.NewTextHandler(&logs, nil)),
-		plan:   netfilter.Plan{Interfaces: []string{"br-fixture"}},
-		planOn: true, ingressInstalled: true,
+		cfg: cfg,
+		log: slog.New(slog.NewTextHandler(&logs, nil)),
+		interceptionRuntime: interceptionRuntime{
+			plan:             netfilter.Plan{Interfaces: []string{"br-fixture"}},
+			planOn:           true,
+			ingressInstalled: true,
+		},
 	}
 	d.opt.Firewall = &netfilter.Firewall{IPTables: "iptables", Run: topologyTransactionRunner{
 		run: func(input, name string, args []string) error {

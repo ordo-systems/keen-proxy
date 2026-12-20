@@ -25,9 +25,11 @@ import (
 func newGeoDatabaseSweepTestDaemon(t *testing.T) *Daemon {
 	t.Helper()
 	return &Daemon{
-		geoStore: &geoip.Store{
-			Dir: t.TempDir(),
-			Now: func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) },
+		geoRuntime: geoRuntime{
+			geoStore: &geoip.Store{
+				Dir: t.TempDir(),
+				Now: func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) },
+			},
 		},
 		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		journals: journal.Set{journal.Audit: journal.New(journal.Options{})},
@@ -292,9 +294,9 @@ func geoLoopFixture(t *testing.T) (*Daemon, *bytes.Buffer) {
 		cfg: &model.Config{GeoIP: model.GeoIP{Databases: []model.GeoIPDatabase{
 			{ID: "fixture", Name: "Fixture", URL: "https://geo.example/db.mmdb", Enabled: true},
 		}}},
-		geoStore: geoip.NewStore(t.TempDir()),
-		log:      slog.New(slog.NewTextHandler(&logs, nil)),
-		journals: journal.NewSet(""),
+		geoRuntime: geoRuntime{geoStore: geoip.NewStore(t.TempDir())},
+		log:        slog.New(slog.NewTextHandler(&logs, nil)),
+		journals:   journal.NewSet(""),
 	}
 	return d, &logs
 }
@@ -340,12 +342,16 @@ func TestGeoActivationRetryRegression(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &model.Config{Groups: []model.Group{{Countries: []string{"FI"}}}}
 			d := &Daemon{
-				cfg:                cfg,
-				log:                slog.New(slog.DiscardHandler),
-				startupBlocked:     make(chan struct{}),
-				startupGeoRecovery: true,
-				geoStore:           &geoip.Store{Now: func() time.Time { return now }},
-				geo:                geoState{activationFailures: 1, activationNext: tt.deadline},
+				cfg: cfg,
+				log: slog.New(slog.DiscardHandler),
+				applyRuntime: applyRuntime{
+					startupBlocked:     make(chan struct{}),
+					startupGeoRecovery: true,
+				},
+				geoRuntime: geoRuntime{
+					geoStore: &geoip.Store{Now: func() time.Time { return now }},
+					geo:      geoState{activationFailures: 1, activationNext: tt.deadline},
+				},
 			}
 			// A canceled activation stops at Apply admission before any runtime operations.
 			ctx, cancel := context.WithCancel(t.Context())

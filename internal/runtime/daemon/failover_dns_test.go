@@ -20,10 +20,10 @@ import (
 	"github.com/miekg/dns"
 	"github.com/sagernet/sing-box/adapter"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 func TestFailoverUnknownPreservesActiveAndBlocksHysteresis(t *testing.T) {
@@ -86,9 +86,11 @@ func TestFailoverInfoExposesUnknownDiagnosticSeparately(t *testing.T) {
 		cfg: &model.Config{
 			Connections: []model.Connection{{ID: "vpn", Name: "VPN"}},
 		},
-		chains: []compile.FailoverChain{{ID: "vpn", Tag: "fc-vpn", Chain: []string{"vpn", model.TargetDirect}}},
-		active: map[string]string{"vpn": "vpn"},
-		health: map[string]*health{"vpn": {}},
+		failoverRuntime: failoverRuntime{
+			chains: []compile.FailoverChain{{ID: "vpn", Tag: "fc-vpn", Chain: []string{"vpn", model.TargetDirect}}},
+			active: map[string]string{"vpn": "vpn"},
+			health: map[string]*health{"vpn": {}},
+		},
 	}
 	d.health["vpn"].record(true, 25*time.Millisecond, "", t0)
 	d.health["vpn"].recordUnknown("probe address probe.example did not resolve: protected DNS returned SERVFAIL", t0.Add(10*time.Second))
@@ -137,11 +139,13 @@ func TestResolveProbeHostUsesProtectedDNSWithoutSystemFallback(t *testing.T) {
 
 	// 1. Healthy protected upstream resolves probe.example.
 	d := &Daemon{
-		dns: dnsfront.New(dnsfront.Config{
-			Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: pHost, Port: pPort}},
-			Fallback:  systemAddr,
-			Timeout:   time.Second,
-		}),
+		interceptionRuntime: interceptionRuntime{
+			dns: dnsfront.New(dnsfront.Config{
+				Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: pHost, Port: pPort}},
+				Fallback:  systemAddr,
+				Timeout:   time.Second,
+			}),
+		},
 	}
 	t.Cleanup(func() { d.dns.Close() })
 
@@ -160,11 +164,13 @@ func TestResolveProbeHostUsesProtectedDNSWithoutSystemFallback(t *testing.T) {
 	// return probeDNSError and must NOT consult the system fallback resolver.
 	deadPort := closedUDPPort(t)
 	dDead := &Daemon{
-		dns: dnsfront.New(dnsfront.Config{
-			Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: "127.0.0.1", Port: deadPort}},
-			Fallback:  systemAddr,
-			Timeout:   150 * time.Millisecond,
-		}),
+		interceptionRuntime: interceptionRuntime{
+			dns: dnsfront.New(dnsfront.Config{
+				Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: "127.0.0.1", Port: deadPort}},
+				Fallback:  systemAddr,
+				Timeout:   150 * time.Millisecond,
+			}),
+		},
 	}
 	t.Cleanup(func() { dDead.dns.Close() })
 
@@ -310,10 +316,12 @@ func TestResolveProbeHostAcceptsMixedCaseQuestion(t *testing.T) {
 	})
 	pHost, pPort := splitHostPort(t, dnsAddr)
 	d := &Daemon{
-		dns: dnsfront.New(dnsfront.Config{
-			Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: pHost, Port: pPort}},
-			Timeout:   time.Second,
-		}),
+		interceptionRuntime: interceptionRuntime{
+			dns: dnsfront.New(dnsfront.Config{
+				Upstreams: []model.Upstream{{Kind: model.UpstreamUDP, Host: pHost, Port: pPort}},
+				Timeout:   time.Second,
+			}),
+		},
 	}
 	t.Cleanup(func() { d.dns.Close() })
 

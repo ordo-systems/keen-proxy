@@ -10,17 +10,9 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
-type tproxyDiagnosticDaemon interface {
-	TProxyReadiness(context.Context) daemon.TProxyDiagnostic
-}
-
-type tproxyRecoveryDaemon interface {
-	RetrySavedTProxy(context.Context) error
-}
-
 func (s *Server) tproxyReadiness(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if d, ok := s.D.(tproxyDiagnosticDaemon); ok {
+	if d, ok := s.tproxyDiagnosticPort(); ok {
 		writeJSON(w, http.StatusOK, d.TProxyReadiness(r.Context()))
 		return
 	}
@@ -33,7 +25,7 @@ func (s *Server) retryTProxy(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "cross-origin TPROXY retry denied")
 		return
 	}
-	d, ok := s.D.(tproxyRecoveryDaemon)
+	d, ok := s.tproxyRecoveryPort()
 	if !ok {
 		writeError(w, http.StatusConflict, daemon.ErrStartupNotBlocked.Error())
 		return

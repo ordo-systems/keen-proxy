@@ -101,13 +101,16 @@ func TestProtectedFirewallPreparationRegression(t *testing.T) {
 			}
 			r := &protectedPreparationRunner{dryRunErr: tc.checkErr, detachErr: tc.detachErr, nativeInstalled: tc.reverse}
 			d := &Daemon{
-				cfg: previous, log: slog.New(slog.DiscardHandler),
-				opt:                 Options{Firewall: &netfilter.Firewall{Run: r, IPTables: "synthetic-iptables", Restore: "synthetic-restore"}},
-				plan:                netfilter.Plan{Backend: previous.Firewall.Backend, Interfaces: []string{"fixture-old"}},
-				planOn:              tc.reverse,
-				ingressInstalled:    tc.reverse,
-				planDetachPending:   tc.pending,
-				routeReleasePending: tc.blocked,
+				cfg: previous,
+				log: slog.New(slog.DiscardHandler),
+				opt: Options{Firewall: &netfilter.Firewall{Run: r, IPTables: "synthetic-iptables", Restore: "synthetic-restore"}},
+				interceptionRuntime: interceptionRuntime{
+					plan:                netfilter.Plan{Backend: previous.Firewall.Backend, Interfaces: []string{"fixture-old"}},
+					planOn:              tc.reverse,
+					ingressInstalled:    tc.reverse,
+					planDetachPending:   tc.pending,
+					routeReleasePending: tc.blocked,
+				},
 			}
 			if tc.blocked {
 				d.startupBlocked = make(chan struct{})

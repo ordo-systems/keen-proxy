@@ -12,9 +12,9 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestFailoverProbeResolutionAdmission(t *testing.T) {
@@ -57,7 +57,13 @@ func TestFailoverProbeResolutionAdmission(t *testing.T) {
 			if tc.replaced {
 				retained.resolver = new(dnsfront.Server)
 			}
-			d := &Daemon{dns: resolver, probeAddr: retained, probeTargetGeneration: generation}
+			d := &Daemon{
+				interceptionRuntime: interceptionRuntime{dns: resolver},
+				failoverRuntime: failoverRuntime{
+					probeAddr:             retained,
+					probeTargetGeneration: generation,
+				},
+			}
 			requestGeneration := uint64(generation)
 			if tc.stale {
 				requestGeneration--
@@ -119,7 +125,7 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(ctx)
 			defer cancel(nil)
 			cancelCause := errors.New("synthetic lookup canceled")
-			d := &Daemon{probeTargetGeneration: 7}
+			d := &Daemon{failoverRuntime: failoverRuntime{probeTargetGeneration: 7}}
 			arrived := make(chan time.Time, 1)
 			release := make(chan struct{})
 			d.dns = newProbeResolutionFixture(t, probeResolutionReply(t, name, resolvedIP, tc.ttl), func(string) {
@@ -350,10 +356,13 @@ func TestFailoverRecoveryProbeAdmission(t *testing.T) {
 					Connections: []model.Connection{{ID: "earlier"}, {ID: "active"}, {ID: "next"}, {ID: "last"},
 						{ID: "disabled", Disabled: true}},
 				},
-				dns: resolver, probeTargetGeneration: 9,
-				probeAddr: probeAddress{name: name, ip: ip, resolver: resolver, expires: time.Unix(1, 0)},
-				chains:    []compile.FailoverChain{{ID: "earlier", Tag: "fallback-earlier", Chain: slices.Clone(order)}},
-				active:    map[string]string{"earlier": "active"},
+				interceptionRuntime: interceptionRuntime{dns: resolver},
+				failoverRuntime: failoverRuntime{
+					probeTargetGeneration: 9,
+					probeAddr:             probeAddress{name: name, ip: ip, resolver: resolver, expires: time.Unix(1, 0)},
+					chains:                []compile.FailoverChain{{ID: "earlier", Tag: "fallback-earlier", Chain: slices.Clone(order)}},
+					active:                map[string]string{"earlier": "active"},
+				},
 			}
 			target := probeTarget{rawURL: "https://PrObE.invalid:8443/path", host: host, port: 8443,
 				generation: 9, addr: probeAddress{resolver: resolver}}

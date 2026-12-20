@@ -7,7 +7,6 @@ import (
 	"io"
 	"mime"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -15,15 +14,6 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
 )
-
-// Native rule sets are optional since the demo has no filesystem or remote fetch.
-type nativeSRSDaemon interface {
-	StageNativeSRS(context.Context, []byte) (string, error)
-	FetchNativeSRS(context.Context, string) (string, error)
-	NativeSRSStatuses() []daemon.NativeSRSStatus
-	RefreshNativeSRS(context.Context, string) error
-	OpenNativeSRS(string) (*os.File, error)
-}
 
 func (s *Server) nativeSRSManagement(h func(nativeSRSDaemon, http.ResponseWriter, *http.Request)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -43,7 +33,7 @@ func (s *Server) nativeSRSManagement(h func(nativeSRSDaemon, http.ResponseWriter
 		if r.Method == http.MethodPost && !requireSessionOrigin(w, r) {
 			return
 		}
-		d, ok := s.D.(nativeSRSDaemon)
+		d, ok := s.nativeSRSPort()
 		if !ok {
 			rejectResourceRequest(w, r, http.StatusNotImplemented, "native SRS rule sets are unavailable")
 			return
@@ -55,7 +45,7 @@ func (s *Server) nativeSRSManagement(h func(nativeSRSDaemon, http.ResponseWriter
 func (s *Server) nativeSRSStatuses(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	var statuses []daemon.NativeSRSStatus
-	if d, ok := s.D.(nativeSRSDaemon); ok {
+	if d, ok := s.nativeSRSPort(); ok {
 		statuses = d.NativeSRSStatuses()
 	}
 	if statuses == nil {

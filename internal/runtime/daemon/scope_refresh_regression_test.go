@@ -12,10 +12,10 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 type scopeRefreshRunnerFunc func(context.Context, string, string, ...string) error
@@ -123,12 +123,14 @@ func TestScopeRefreshTransitions(t *testing.T) {
 				TCPPort:         15000, ReplyMark: 12,
 			}
 			d := &Daemon{
-				cfg:               &model.Config{OpenWrtScope: &model.OpenWrtScope{Ingress: scope.Ingress}},
-				installedScope:    netfilter.Plan{OpenWrtScope: scope, FWMark: 1},
-				plan:              netfilter.Plan{ScopeGuardOnly: tt.guarded},
-				topology:          netfilter.Topology{ScopeIfIndex: tt.previous},
-				scopeBoundIfIndex: tt.bound,
-				log:               slog.New(slog.NewTextHandler(&logs, nil)),
+				cfg: &model.Config{OpenWrtScope: &model.OpenWrtScope{Ingress: scope.Ingress}},
+				interceptionRuntime: interceptionRuntime{
+					installedScope:    netfilter.Plan{OpenWrtScope: scope, FWMark: 1},
+					plan:              netfilter.Plan{ScopeGuardOnly: tt.guarded},
+					topology:          netfilter.Topology{ScopeIfIndex: tt.previous},
+					scopeBoundIfIndex: tt.bound,
+				},
+				log: slog.New(slog.NewTextHandler(&logs, nil)),
 			}
 			if tt.noConfig {
 				d.cfg.OpenWrtScope = nil

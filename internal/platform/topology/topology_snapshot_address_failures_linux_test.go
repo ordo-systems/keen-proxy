@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"errors"
@@ -23,7 +23,7 @@ func TestTopologySnapshotPrimaryAddressError(t *testing.T) {
 	addrErr := map[int]error{2: errors.New("synthetic IPv4 read failure")}
 	lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-work"}}
 
-	got, err := topologyFromSnapshot(links, nil, addrs, addrErr, wanroles.View{}, lan, nil, true, false, "")
+	got, err := FromSnapshot(links, nil, addrs, addrErr, wanroles.View{}, lan, nil, true, false, "")
 	wantSkipped := []IngressSkip{{Interface: "br-home", Reason: "IPv4 address unavailable: synthetic IPv4 read failure"}}
 	if err != nil || got.PrimaryIfIndex != 0 ||
 		!slices.Equal(got.Ingress.Interfaces, []string{"br-work"}) || !slices.Equal(got.Ingress.Skipped, wantSkipped) {
@@ -54,7 +54,7 @@ func TestTopologySnapshotCarrierConflictPrecedesMissingScopedAddress(t *testing.
 		{"both failures", "provider", true, `scoped direct carrier "provider" uses explicitly configured WAN link "provider"`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := topologyFromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, tt.carrier)
+			got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, tt.carrier)
 			if err != nil || got.ScopeIfIndex != 0 || got.ScopeCarrierConflict != tt.conflict ||
 				got.ScopeUnavailable != tt.reason || !slices.Equal(got.Ingress.Interfaces, []string{"br-home", "br-work"}) {
 				t.Fatalf("want unavailable scope (carrier conflict %t, reason %q) and unchanged ordinary ingress; got %+v (%v)",

@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
@@ -89,13 +89,17 @@ func TestApplyNeighborRefreshRegression(t *testing.T) {
 			}
 			ingress := []string{"fixture-lan"} // Secondary LAN is configured but currently ineligible.
 			d := &Daemon{
-				cfg: prev, neighbors: stale, plan: netfilter.Plan{Interfaces: ingress},
-				opt:                     Options{ARPPath: path, WatchInterval: time.Hour},
-				log:                     slog.New(slog.NewTextHandler(&log, nil)),
-				observedOwners:          map[netip.Addr]string{oldIP: mac},
-				observedUntil:           time.Now().Add(time.Hour),
-				neighborUpdatePending:   tc.pending,
-				boundClientFencePending: tc.fenced,
+				cfg: prev,
+				deviceRuntime: deviceRuntime{
+					neighbors:               stale,
+					observedOwners:          map[netip.Addr]string{oldIP: mac},
+					observedUntil:           time.Now().Add(time.Hour),
+					neighborUpdatePending:   tc.pending,
+					boundClientFencePending: tc.fenced,
+				},
+				interceptionRuntime: interceptionRuntime{plan: netfilter.Plan{Interfaces: ingress}},
+				opt:                 Options{ARPPath: path, WatchInterval: time.Hour},
+				log:                 slog.New(slog.NewTextHandler(&log, nil)),
 			}
 			d.journalClients.Store(&clientSnapshot{
 				observedUntil: d.observedUntil,

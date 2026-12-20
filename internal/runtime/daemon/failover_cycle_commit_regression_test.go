@@ -5,8 +5,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func TestFailoverCyclePublishesEligibleHealth(t *testing.T) {
@@ -19,8 +19,10 @@ func TestFailoverCyclePublishesEligibleHealth(t *testing.T) {
 		cfg: &model.Config{Connections: []model.Connection{
 			{ID: "previous"}, {ID: "new"}, {ID: "unprobed"}, {ID: "disabled", Disabled: true},
 		}},
-		health:      map[string]*health{"previous": old, "disabled": disabled},
-		dnsRecovery: dnsRecovery{active: "stale", since: since},
+		failoverRuntime: failoverRuntime{
+			health:      map[string]*health{"previous": old, "disabled": disabled},
+			dnsRecovery: dnsRecovery{active: "stale", since: since},
+		},
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -62,11 +64,13 @@ func commitRecoveryFixture(revision string, stale time.Time) *Daemon {
 			},
 			Subscriptions: []model.Subscription{{ID: "on"}, {ID: "off", Disabled: true}},
 		},
-		chains:      []compile.FailoverChain{{ID: "a", Tag: "fallback-a", Chain: []string{"a", "feed-on"}}},
-		active:      map[string]string{"a": "a"},
-		health:      map[string]*health{},
-		allDown:     map[string]bool{},
-		dnsRecovery: dnsRecovery{active: "stale", since: stale},
+		failoverRuntime: failoverRuntime{
+			chains:      []compile.FailoverChain{{ID: "a", Tag: "fallback-a", Chain: []string{"a", "feed-on"}}},
+			active:      map[string]string{"a": "a"},
+			health:      map[string]*health{},
+			allDown:     map[string]bool{},
+			dnsRecovery: dnsRecovery{active: "stale", since: stale},
+		},
 	}
 }
 

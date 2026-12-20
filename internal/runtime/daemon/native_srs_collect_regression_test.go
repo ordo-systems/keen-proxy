@@ -30,10 +30,12 @@ func TestNativeSRSCollectRetention(t *testing.T) {
 	mustNativeSRSCollectFixture(t, configstore.Save(path, cfg("a")))
 	mustNativeSRSCollectFixture(t, configstore.Save(path, cfg("b")))
 	d := &Daemon{
-		cfg:             cfg("c"),
-		unsaved:         cfg("d"),
-		rollbackPending: cfg("e"),
-		nativeSRSState:  map[string]NativeSRSStatus{"synthetic": {PendingDigest: digest("f")}},
+		cfg: cfg("c"),
+		applyRuntime: applyRuntime{
+			unsaved:         cfg("d"),
+			rollbackPending: cfg("e"),
+		},
+		geoRuntime: geoRuntime{nativeSRSState: map[string]NativeSRSStatus{"synthetic": {PendingDigest: digest("f")}}},
 	}
 	d.opt.ConfigPath = path
 	now := time.Now()
@@ -194,7 +196,7 @@ func TestNativeSRSCollectErrors(t *testing.T) {
 
 func TestNativeSRSStageReplacesWithinQuota(t *testing.T) {
 	dir := t.TempDir()
-	d := &Daemon{nativeSRSDir: dir}
+	d := &Daemon{geoRuntime: geoRuntime{nativeSRSDir: dir}}
 	data := nativeSRSFixture(t, "synthetic.example")
 	digest := fmt.Sprintf("%x", sha256.Sum256(data))
 	name := digest + ".srs"

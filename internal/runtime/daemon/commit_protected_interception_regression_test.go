@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 type protectedInterceptionCallerKey struct{}
@@ -140,10 +140,22 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			nextTopology := netfilter.Topology{PrimaryIfIndex: 20, ScopeIfIndex: 30}
 			rollback := &model.Config{}
 			rollbackIngress := []string{"previous-lan"}
-			d := &Daemon{cfg: cfg, plan: prior, topology: priorTopology, scopeBoundIfIndex: 3,
-				rollbackPending: rollback, rollbackIngress: rollbackIngress,
-				planOn: tt.oldMode != "", ingressInstalled: tt.oldMode != "",
-				startingInterception: tt.starting, scopeMayExist: tt.ownedScope}
+			d := &Daemon{
+				cfg: cfg,
+				interceptionRuntime: interceptionRuntime{
+					plan:              prior,
+					topology:          priorTopology,
+					scopeBoundIfIndex: 3,
+					planOn:            tt.oldMode != "",
+					ingressInstalled:  tt.oldMode != "",
+					scopeMayExist:     tt.ownedScope,
+				},
+				applyRuntime: applyRuntime{
+					rollbackPending:      rollback,
+					rollbackIngress:      rollbackIngress,
+					startingInterception: tt.starting,
+				},
+			}
 			if tt.blocked {
 				d.startupBlocked = make(chan struct{})
 			}

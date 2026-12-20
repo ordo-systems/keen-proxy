@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"net"
@@ -36,7 +36,7 @@ func TestTopologyLANDefaultRequiresStandaloneBridge(t *testing.T) {
 			link.Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 2}
 			link.Attrs().ParentIndex = tt.parent
 			links := []netlink.Link{link, testLink("bridge", 3, "br-master", 0), testLink("device", 4, "carrier", 0)}
-			got, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
 			if err != nil {
 				t.Fatal(err)
 			}

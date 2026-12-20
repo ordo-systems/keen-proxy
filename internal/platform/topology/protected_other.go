@@ -1,6 +1,6 @@
 //go:build !linux
 
-package netfilter
+package topology
 
 import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"

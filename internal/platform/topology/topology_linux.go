@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"context"
@@ -67,20 +67,21 @@ func readTopology(lan model.LAN, scope *model.OpenWrtScope, trackPrimary, legacy
 	}
 	roles := wanroles.Read(context.Background(), interfaces)
 	singleIngress := scope == nil && len(lan.AdditionalInterfaces) == 0
-	routes, err := readTopologyRoutes(h.RouteListFilteredIter, singleIngress)
+	routes, err := ReadTopologyRoutes(h.RouteListFilteredIter, singleIngress)
 	if err != nil {
 		return Topology{}, err
 	}
-	return topologyFromSnapshot(links, routes, addrs, nil, roles, lan, scope, trackPrimary, legacy, scopeCarrier)
+	return FromSnapshot(links, routes, addrs, nil, roles, lan, scope, trackPrimary, legacy, scopeCarrier)
 }
 
-// Keep IPv4 destination routes, but include unicast defaults in both families
-// as ingress exclusion signals. An unsupported IPv6 family has no such routes.
-func readTopologyRoutes(list func(int, *netlink.Route, uint64, func(netlink.Route) bool) error, singleIngress bool) ([]netlink.Route, error) {
+// ReadTopologyRoutes keeps IPv4 destination routes and includes unicast
+// defaults in both families as ingress exclusion signals. An unsupported IPv6
+// family has no such routes.
+func ReadTopologyRoutes(list func(int, *netlink.Route, uint64, func(netlink.Route) bool) error, singleIngress bool) ([]netlink.Route, error) {
 	filter := netlink.Route{Table: unix.RT_TABLE_UNSPEC}
 	var routes []netlink.Route
 	err := list(netlink.FAMILY_V4, &filter, netlink.RT_FILTER_TABLE, func(route netlink.Route) bool {
-		if route.Table == unix.RT_TABLE_LOCAL || !singleIngress && route.Table == unix.RT_TABLE_MAIN || isDefaultRoute(route) {
+		if route.Table == unix.RT_TABLE_LOCAL || !singleIngress && route.Table == unix.RT_TABLE_MAIN || IsDefaultRoute(route) {
 			routes = append(routes, route)
 		}
 		return true
@@ -89,7 +90,7 @@ func readTopologyRoutes(list func(int, *netlink.Route, uint64, func(netlink.Rout
 		return nil, err
 	}
 	err = list(netlink.FAMILY_V6, &filter, netlink.RT_FILTER_TABLE, func(route netlink.Route) bool {
-		if isDefaultRoute(route) {
+		if IsDefaultRoute(route) {
 			route.Family = netlink.FAMILY_V6
 			routes = append(routes, route)
 		}

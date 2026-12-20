@@ -145,12 +145,17 @@ func TestNDMSCandidateProjection(t *testing.T) {
 				NDMSProfiles: []model.NDMSProfile{{ID: "split"}, {ID: "off"}, {ID: "reserve"}},
 				Groups:       []model.Group{{Disabled: true, NDMSProfiles: []string{"split"}}},
 			}
-			d := &Daemon{cfg: cfg, ndms: ndmsState{
-				accepted: ndmsRouting{
-					profiles: maps.Clone(accepted.profiles), hosts: maps.Clone(accepted.hosts), members: maps.Clone(accepted.members),
+			d := &Daemon{
+				cfg: cfg,
+				deviceRuntime: deviceRuntime{
+					ndms: ndmsState{
+						accepted: ndmsRouting{
+							profiles: maps.Clone(accepted.profiles), hosts: maps.Clone(accepted.hosts), members: maps.Clone(accepted.members),
+						},
+						latest: ndmsSnapshot{policies: slices.Clone(catalog), hosts: maps.Clone(latestHosts)},
+					},
 				},
-				latest: ndmsSnapshot{policies: slices.Clone(catalog), hosts: maps.Clone(latestHosts)},
-			}}
+			}
 			tc.arrange(&d.ndms, cfg)
 			before := ndmsState{
 				reason: d.ndms.reason,

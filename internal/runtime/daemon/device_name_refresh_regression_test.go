@@ -38,11 +38,13 @@ func TestDeviceNameRefreshPublication(t *testing.T) {
 			parent, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			d := &Daemon{
-				neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{
-					stable: {IP: stableIP}, moved: {IP: movedIP},
-				}},
-				observedOwners: map[netip.Addr]string{stableIP: stable},
-				observedUntil:  now.Add(time.Hour),
+				deviceRuntime: deviceRuntime{
+					neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{
+						stable: {IP: stableIP}, moved: {IP: movedIP},
+					}},
+					observedOwners: map[netip.Addr]string{stableIP: stable},
+					observedUntil:  now.Add(time.Hour),
+				},
 			}
 			d.readLabels = func(ctx context.Context) map[string]string {
 				if _, bounded := ctx.Deadline(); bounded || ctx.Err() != nil {
@@ -98,7 +100,7 @@ func TestDeviceNameRefreshPublication(t *testing.T) {
 	t.Run("retains misses only until the original expiry", func(t *testing.T) {
 		now := time.Now()
 		d := &Daemon{
-			neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{stable: {IP: stableIP}}},
+			deviceRuntime: deviceRuntime{neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{stable: {IP: stableIP}}}},
 		}
 		for _, tc := range []struct {
 			name              string

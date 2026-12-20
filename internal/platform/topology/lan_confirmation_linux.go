@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"crypto/sha256"
@@ -22,13 +22,13 @@ func confirmableDefaultRoutes(links []netlink.Link, routes []netlink.Route, dire
 	count := make(map[int]int)
 	tables := make(map[int]int)
 	for _, route := range routes {
-		if !isDefaultRoute(route) || terminalDefault(route) {
+		if !IsDefaultRoute(route) || terminalDefault(route) {
 			continue
 		}
 		if route.LinkIndex > 0 {
 			count[route.LinkIndex]++
 		}
-		if isIPv4Default(route) {
+		if IsIPv4Default(route) {
 			tables[route.Table]++
 			if route.Scope == netlink.SCOPE_LINK && directCustomDefault(route) {
 				candidates[route.LinkIndex] = route
@@ -97,10 +97,10 @@ func legacyOnLinkDefaults(links []netlink.Link, routes []netlink.Route, bridge i
 	var onLink []table
 	hasIPv4 := false
 	for _, route := range routes {
-		if !isDefaultRoute(route) || terminalDefault(route) {
+		if !IsDefaultRoute(route) || terminalDefault(route) {
 			continue
 		}
-		key := table{route.Table, isIPv4Default(route)}
+		key := table{route.Table, IsIPv4Default(route)}
 		count[key]++
 		if route.LinkIndex != bridge {
 			if route.ILinkIndex == bridge || slices.ContainsFunc(route.MultiPath, func(hop *netlink.NexthopInfo) bool {
@@ -120,9 +120,11 @@ func legacyOnLinkDefaults(links []netlink.Link, routes []netlink.Route, bridge i
 	return hasIPv4 && !slices.ContainsFunc(onLink, func(key table) bool { return count[key] != 1 })
 }
 
-// LAN fingerprints deliberately omit transient flags and address lifetimes.
-// The version separates this identity contract from future schema changes.
-type lanLinkIdentity struct {
+// LinkIdentity captures the durable link attributes hashed into a LAN
+// confirmation fingerprint. It deliberately omits transient flags and address
+// lifetimes; the payload version separates this identity contract from future
+// schema changes.
+type LinkIdentity struct {
 	Name, Type, MAC       string
 	Index, Parent, Master int
 	AltNames, Addresses   []string
@@ -160,11 +162,11 @@ func lanConfirmationFingerprint(links []netlink.Link, bridge netlink.Link, route
 	if !ok {
 		return ""
 	}
-	slices.SortFunc(members, func(a, b lanLinkIdentity) int { return a.Index - b.Index })
+	slices.SortFunc(members, func(a, b LinkIdentity) int { return a.Index - b.Index })
 	payload, err := json.Marshal(struct {
 		Version                          int
-		Bridge                           lanLinkIdentity
-		Members                          []lanLinkIdentity
+		Bridge                           LinkIdentity
+		Members                          []LinkIdentity
 		Table, Priority, Protocol, Scope int
 		PreferredSource                  string
 	}{1, identity, members, route.Table, route.Priority, int(route.Protocol), int(route.Scope), route.Src.String()})
@@ -178,18 +180,18 @@ func lanConfirmationFingerprint(links []netlink.Link, bridge netlink.Link, route
 // knownBridgeIdentity shares the bridge/address safety prerequisites without
 // coupling the legacy route decision to an expert confirmation token.
 func knownBridgeIdentity(links []netlink.Link, bridge netlink.Link,
-	addrs map[int][]netlink.Addr, addrErr map[int]error) (lanLinkIdentity, []lanLinkIdentity, bool) {
-	identity, numbered := confirmationLinkIdentity(bridge, addrs, addrErr)
+	addrs map[int][]netlink.Addr, addrErr map[int]error) (LinkIdentity, []LinkIdentity, bool) {
+	identity, numbered := ConfirmationLinkIdentity(bridge, addrs, addrErr)
 	if identity.Index == 0 || !numbered {
-		return lanLinkIdentity{}, nil, false
+		return LinkIdentity{}, nil, false
 	}
-	members := make([]lanLinkIdentity, 0)
+	members := make([]LinkIdentity, 0)
 	memberIndexes := make(map[int]bool)
 	for _, link := range links {
 		if link.Attrs().MasterIndex == identity.Index {
-			member, _ := confirmationLinkIdentity(link, addrs, addrErr)
+			member, _ := ConfirmationLinkIdentity(link, addrs, addrErr)
 			if member.Index == 0 || member.Index == identity.Index || memberIndexes[member.Index] {
-				return lanLinkIdentity{}, nil, false
+				return LinkIdentity{}, nil, false
 			}
 			memberIndexes[member.Index] = true
 			members = append(members, member)
@@ -197,25 +199,27 @@ func knownBridgeIdentity(links []netlink.Link, bridge netlink.Link,
 	}
 	for _, link := range links {
 		if memberIndexes[link.Attrs().MasterIndex] {
-			return lanLinkIdentity{}, nil, false
+			return LinkIdentity{}, nil, false
 		}
 	}
 	return identity, members, true
 }
 
-func confirmationLinkIdentity(link netlink.Link, addrs map[int][]netlink.Addr, addrErr map[int]error) (lanLinkIdentity, bool) {
+// ConfirmationLinkIdentity extracts the normalized identity for one link and
+// reports whether it carries a global unicast IPv4 address.
+func ConfirmationLinkIdentity(link netlink.Link, addrs map[int][]netlink.Addr, addrErr map[int]error) (LinkIdentity, bool) {
 	a := link.Attrs()
 	mac := a.HardwareAddr
 	if a.Name == "" || a.Index <= 0 || a.Flags&net.FlagLoopback != 0 || addrErr[a.Index] != nil ||
 		len(mac) != 6 || mac[0]&1 != 0 || !slices.ContainsFunc(mac, func(b byte) bool { return b != 0 }) {
-		return lanLinkIdentity{}, false
+		return LinkIdentity{}, false
 	}
-	id := lanLinkIdentity{Name: a.Name, Type: link.Type(), MAC: mac.String(), Index: a.Index,
+	id := LinkIdentity{Name: a.Name, Type: link.Type(), MAC: mac.String(), Index: a.Index,
 		Master: a.MasterIndex, Parent: a.ParentIndex, AltNames: slices.Sorted(slices.Values(a.AltNames))}
 	numbered := false
 	for _, addr := range addrs[a.Index] {
 		if addr.IPNet == nil || addr.Peer != nil {
-			return lanLinkIdentity{}, false
+			return LinkIdentity{}, false
 		}
 		ip, ok := netip.AddrFromSlice(addr.IP)
 		ones, bits := addr.Mask.Size()
@@ -223,7 +227,7 @@ func confirmationLinkIdentity(link netlink.Link, addrs map[int][]netlink.Addr, a
 			ip = ip.Unmap()
 		}
 		if !ok || bits != ip.BitLen() {
-			return lanLinkIdentity{}, false
+			return LinkIdentity{}, false
 		}
 		id.Addresses = append(id.Addresses, fmt.Sprintf("%s@%d", netip.PrefixFrom(ip, ones), addr.Scope))
 		numbered = numbered || (ip.Is4() && ip.IsGlobalUnicast())

@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func TestProtectedCorePreparationFailuresRegression(t *testing.T) {
@@ -52,10 +52,19 @@ func TestProtectedCorePreparationFailuresRegression(t *testing.T) {
 				}
 			})
 			d := &Daemon{
-				cfg: previous, opt: Options{RuleSetDir: dir},
-				log: slog.New(slog.NewTextHandler(&logs, nil)), domains: domaincache.New(time.Now),
-				memoryDefault: limit, memoryActive: limit,
-				coreRestarted: true, planPending: true, dnsResumeAfterFirewall: true,
+				cfg:           previous,
+				opt:           Options{RuleSetDir: dir},
+				log:           slog.New(slog.NewTextHandler(&logs, nil)),
+				domainRuntime: domainRuntime{domains: domaincache.New(time.Now)},
+				applyRuntime: applyRuntime{
+					memoryDefault: limit,
+					memoryActive:  limit,
+					coreRestarted: true,
+				},
+				interceptionRuntime: interceptionRuntime{
+					planPending:            true,
+					dnsResumeAfterFirewall: true,
+				},
 			}
 			d.live.Store(previous)
 			oldMatcher := compile.NewDNSFallbackMatcher(previous)

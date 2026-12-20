@@ -46,7 +46,7 @@ func TestBoundMembershipRetirementFence(t *testing.T) {
 	active := &routeMetadata{boundClientMembers: map[string][]string{"old": {retained, moved}, "gone": {removed}}}
 
 	t.Run("no_retirement", func(t *testing.T) {
-		d := &Daemon{ndms: ndmsState{latest: latest}}
+		d := &Daemon{deviceRuntime: deviceRuntime{ndms: ndmsState{latest: latest}}}
 		run(t, d, map[string][]string{"old": {retained}})
 		check(t, d, false, ndmsSnapshot{})
 
@@ -56,7 +56,7 @@ func TestBoundMembershipRetirementFence(t *testing.T) {
 	})
 
 	t.Run("moved_and_removed", func(t *testing.T) {
-		d := &Daemon{ndms: ndmsState{latest: latest}}
+		d := &Daemon{deviceRuntime: deviceRuntime{ndms: ndmsState{latest: latest}}}
 		d.activeRouteMetadata.Store(active)
 		run(t, d, map[string][]string{"old": {retained}, "new": {moved, added}})
 		check(t, d, true, latest, moved, removed)
@@ -68,7 +68,12 @@ func TestBoundMembershipRetirementFence(t *testing.T) {
 	})
 
 	t.Run("failed_observation", func(t *testing.T) {
-		d := &Daemon{ndms: ndmsState{latest: latest, reason: ndmsRead}, boundClientNDMS: previous}
+		d := &Daemon{
+			deviceRuntime: deviceRuntime{
+				ndms:            ndmsState{latest: latest, reason: ndmsRead},
+				boundClientNDMS: previous,
+			},
+		}
 		d.activeRouteMetadata.Store(&routeMetadata{boundClientMembers: map[string][]string{"only": {removed}}})
 		run(t, d, nil)
 		check(t, d, true, previous, removed)

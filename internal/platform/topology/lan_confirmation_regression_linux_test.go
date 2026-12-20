@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"net"
@@ -44,7 +44,7 @@ func TestLANConfirmationCountsTableAndLinkDefaultsSeparately(t *testing.T) {
 				{Family: netlink.FAMILY_V4, Table: 700, Type: unix.RTN_UNICAST, LinkIndex: 2, Scope: netlink.SCOPE_LINK},
 				tt.other,
 			}
-			got, err := topologyFromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
+			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
 			if err != nil {
 				t.Fatal(err)
 			}

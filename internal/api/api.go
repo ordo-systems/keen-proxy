@@ -30,7 +30,6 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
-	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/links"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
@@ -39,34 +38,6 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/protocols/trusttunnel"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
 )
-
-// Daemon defines the daemon capabilities used by the API and its test doubles.
-type Daemon interface {
-	Domains() daemon.DomainStatus
-	RefreshDomains(context.Context, []string, bool) (daemon.DomainStatus, error)
-	Config() *model.Config
-	Apply(ctx context.Context, cfg *model.Config) error
-	// FetchSubscription downloads a feed under the preview's User-Agent and destination policy.
-	FetchSubscription(context.Context, string, bool, string, subscription.DestinationPolicy) ([]byte, *subscription.Userinfo, error)
-	// RefreshSubscription downloads one feed now; a changed list waits for an
-	// idle window unless applied through the revision-checked override.
-	RefreshSubscription(ctx context.Context, id string) error
-	// ApplyPendingSubscription applies the staged server list immediately
-	// without re-downloading the feed, only for the displayed config and list.
-	ApplyPendingSubscription(ctx context.Context, id, configRevision, pendingRevision string) error
-	Status(ctx context.Context) daemon.Status
-	FirewallStatus(ctx context.Context) daemon.FirewallStatus
-	DirectSources() ([]daemon.DirectSourceAddress, error)
-	Devices() []daemon.Device
-	NDMSPolicy() daemon.NDMSPolicyStatus
-	Stats(withSeries bool) stats.Snapshot
-	Hosts(tag, query string, limit int) ([]stats.Host, int)
-	Journal(kind journal.Kind) *journal.Journal
-	// Mask redacts configuration secrets from exported journal text.
-	Mask() func(string) string
-	// NoTokenFrom lists networks permitted to access the panel without a token.
-	NoTokenFrom() []netip.Prefix
-}
 
 // Server binds daemon operations, authentication policy, and embedded UI assets.
 type Server struct {
@@ -332,23 +303,11 @@ func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
-// demoMode identifies synthetic offline daemons without depending on internal/demo.
-type demoMode interface {
-	IsDemo() bool
-}
-
-func isDemo(d Daemon) bool {
-	m, ok := d.(demoMode)
-	return ok && m.IsDemo()
-}
-
 func (s *Server) status(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	build := runningBuild
-	if s.Updates == nil {
-		if u, ok := s.D.(demoUpdater); ok {
-			build.Version, build.Variant, build.Arch, build.Revision, build.Dirty = u.DemoBuildIdentity(releaseVersion)
-		}
+	if u, ok := s.demoUpdaterPort(); ok {
+		build.Version, build.Variant, build.Arch, build.Revision, build.Dirty = u.DemoBuildIdentity(releaseVersion)
 	}
 	writeJSON(w, http.StatusOK, struct {
 		daemon.Status

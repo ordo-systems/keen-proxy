@@ -6,21 +6,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 )
 
 const journalSnapshotMAC = "02:00:00:00:00:ab"
 
 func journalSnapshotFixture(ip netip.Addr, until time.Time) *Daemon {
 	return &Daemon{
-		neighbors:      devices.Neighbors{Unique: map[string]devices.ARPBinding{journalSnapshotMAC: {IP: ip}}},
-		observedOwners: map[netip.Addr]string{ip: journalSnapshotMAC},
-		observedUntil:  until,
-		routerLabels:   map[string]string{journalSnapshotMAC: "Router label"},
-		labelsUntil:    until,
-		deviceNames: map[string]cachedDeviceName{
-			journalSnapshotMAC: {name: devices.Name{Hostname: "local-name"}, ip: ip, expires: until},
+		deviceRuntime: deviceRuntime{
+			neighbors:      devices.Neighbors{Unique: map[string]devices.ARPBinding{journalSnapshotMAC: {IP: ip}}},
+			observedOwners: map[netip.Addr]string{ip: journalSnapshotMAC},
+			observedUntil:  until,
+			routerLabels:   map[string]string{journalSnapshotMAC: "Router label"},
+			labelsUntil:    until,
+			deviceNames: map[string]cachedDeviceName{
+				journalSnapshotMAC: {name: devices.Name{Hostname: "local-name"}, ip: ip, expires: until},
+			},
 		},
 	}
 }

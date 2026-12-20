@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 func TestTopologyFakeIPRecoveryRegression(t *testing.T) {
@@ -66,9 +66,15 @@ func TestTopologyFakeIPRecoveryRegression(t *testing.T) {
 				Groups: []model.Group{{Target: model.TargetDirect, FakeIP: true, Entries: []string{"fixture.test"}}},
 			}
 			d := &Daemon{
-				cfg: cfg, log: slog.New(slog.NewTextHandler(&logs, nil)),
-				plan: netfilter.Plan{FakeIP: !tc.disabled}, planOn: true, ingressInstalled: true,
-				dnsResumeAfterFirewall: tc.recovering, dnsBoundIfIndex: tc.oldIndex,
+				cfg: cfg,
+				log: slog.New(slog.NewTextHandler(&logs, nil)),
+				interceptionRuntime: interceptionRuntime{
+					plan:                   netfilter.Plan{FakeIP: !tc.disabled},
+					planOn:                 true,
+					ingressInstalled:       true,
+					dnsResumeAfterFirewall: tc.recovering,
+					dnsBoundIfIndex:        tc.oldIndex,
+				},
 			}
 			d.dnsAdmission.Resume()
 			var published *fakeIPState

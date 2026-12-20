@@ -177,12 +177,12 @@ func TestDaemonRunAdmissionAndCleanup(t *testing.T) {
 func newRejectedRunFixture() (*Daemon, *bytes.Buffer) {
 	logs := new(bytes.Buffer)
 	return &Daemon{
-		opt:            Options{ConfigPath: "."},
-		cfg:            &model.Config{},
-		log:            slog.New(slog.NewJSONHandler(logs, nil)),
-		journals:       journal.NewSet(""),
-		memoryBaseline: debug.SetMemoryLimit(-1),
-		readNDMS:       func(context.Context) (ndmsSnapshot, string) { return ndmsSnapshot{}, "" },
+		opt:          Options{ConfigPath: "."},
+		cfg:          &model.Config{},
+		log:          slog.New(slog.NewJSONHandler(logs, nil)),
+		journals:     journal.NewSet(""),
+		applyRuntime: applyRuntime{memoryBaseline: debug.SetMemoryLimit(-1)},
+		daemonHooks:  daemonHooks{readNDMS: func(context.Context) (ndmsSnapshot, string) { return ndmsSnapshot{}, "" }},
 	}, logs
 }
 

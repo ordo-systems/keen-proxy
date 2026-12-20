@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"net"
@@ -45,7 +45,7 @@ func TestProtectedPrefixesExplicitOrNonUplinkWiredBridge(t *testing.T) {
 			if tt.wantWired {
 				want = append(want, netip.MustParsePrefix("198.51.100.0/24"))
 			}
-			got, err := snapshotProtectedPrefixes(links, routes, lan)
+			got, err := SnapshotProtectedPrefixes(links, routes, lan)
 			if err != nil || !slices.Equal(got, want) {
 				t.Fatalf("protected prefixes = %v (%v), want %v", got, err, want)
 			}

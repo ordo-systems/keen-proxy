@@ -70,27 +70,13 @@ func validatePresetPreviewGroup(groups []model.Group, index int, id string) erro
 	return nil
 }
 
-// featureDaemon exposes optional DNS probes and runtime blocklist management.
-type featureDaemon interface {
-	DNSInfo() daemon.DNSInfo
-	FilterStatus() []filterlist.State
-	RefreshFilters(context.Context) error
-	CheckDNS(context.Context, *model.Config) (daemon.DNSCheck, error)
-}
-
-// scopeFeatureDaemon exposes a bounded, read-only OpenWrt capability probe.
-// Older daemons and the demo do not implement it, so the field stays absent.
-type scopeFeatureDaemon interface {
-	OpenWrtScopeCapability(context.Context) (available, retryable bool)
-}
-
 func (s *Server) features(w http.ResponseWriter, r *http.Request) {
-	if d, ok := s.D.(featureDaemon); ok {
+	if d, ok := s.featurePort(); ok {
 		out := map[string]any{"dns": d.DNSInfo(), "filters": d.FilterStatus()}
 		// Monitor polls DNS/filter status; only the network settings request
 		// needs the external platform probe.
 		if r.URL.Query().Get("openwrt_scope") == "1" {
-			if p, ok := s.D.(scopeFeatureDaemon); ok {
+			if p, ok := s.scopeFeaturePort(); ok {
 				available, retryable := p.OpenWrtScopeCapability(r.Context())
 				if available {
 					out["openwrt_scope_available"] = true
@@ -108,7 +94,7 @@ func (s *Server) features(w http.ResponseWriter, r *http.Request) {
 // refreshFilters bounds applied-source downloads to two minutes and returns updated states.
 // Demo implementations return a labeled response without network activity.
 func (s *Server) refreshFilters(w http.ResponseWriter, r *http.Request) {
-	d, ok := s.D.(featureDaemon)
+	d, ok := s.featurePort()
 	if !ok {
 		writeJSON(w, 200, map[string]any{"demo": true, "message": "Demo: list downloads are disabled"})
 		return
@@ -150,9 +136,7 @@ func (s *Server) checkDNS(w http.ResponseWriter, r *http.Request) {
 		writeDNSCheckError(w, err)
 		return
 	}
-	d, ok := s.D.(interface {
-		CheckDNS(context.Context, *model.Config) (daemon.DNSCheck, error)
-	})
+	d, ok := s.dnsCheckPort()
 	if !ok {
 		writeJSON(w, 200, daemon.DNSCheck{Demo: true, Route: "demo", Error: "Demo: network requests are disabled"})
 		return

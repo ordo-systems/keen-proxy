@@ -52,14 +52,16 @@ func TestFirewallInstallPublicationRegression(t *testing.T) {
 			previous := time.Unix(1, 0)
 			d := Daemon{
 				cfg: &model.Config{Intercept: model.Intercept{Mode: model.InterceptRedirect}},
-				plan: netfilter.Plan{Backend: model.FirewallBackendIPTables, Mode: model.InterceptRedirect,
-					Interfaces: []string{"br-lan"}, DNSPort: 1053, TCPPort: 19080, FakeIP: tt.fakeIP},
-				boundClientFencePending: tt.pendingFence,
-				firewallRun:             firewallReconciliation{generation: 2, at: previous, lastError: "prior_error"},
-				ingressInstalled:        true,
-				planOn:                  tt.applyError,
-				planPending:             true,
-				revisionEpoch:           "test",
+				interceptionRuntime: interceptionRuntime{
+					plan: netfilter.Plan{Backend: model.FirewallBackendIPTables, Mode: model.InterceptRedirect,
+						Interfaces: []string{"br-lan"}, DNSPort: 1053, TCPPort: 19080, FakeIP: tt.fakeIP},
+					firewallRun:      firewallReconciliation{generation: 2, at: previous, lastError: "prior_error"},
+					ingressInstalled: true,
+					planOn:           tt.applyError,
+					planPending:      true,
+				},
+				deviceRuntime: deviceRuntime{boundClientFencePending: tt.pendingFence},
+				applyRuntime:  applyRuntime{revisionEpoch: "test"},
 			}
 			if tt.native {
 				d.plan.Backend = model.FirewallBackendNFTables

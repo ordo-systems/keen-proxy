@@ -423,21 +423,21 @@ func TestManualBackupApply(t *testing.T) {
 			}
 			now := time.Now()
 			for i, id := range m {
-				d.health[id] = &health{}
-				d.health[id].record(i != 0, time.Millisecond, "", now.Add(-time.Hour))
+				d.failover.health[id] = &health{}
+				d.failover.health[id].record(i != 0, time.Millisecond, "", now.Add(-time.Hour))
 			}
 			d.switchSubscriptionsLocked(now)
 			check := func(want string) {
 				t.Helper()
 				got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed")
 				if got != want || d.Status(t.Context()).Subscriptions["feed"].Active != want {
-					t.Fatalf("selector %q, status %q, want %q", got, d.active["feed"], want)
+					t.Fatalf("selector %q, status %q, want %q", got, d.failover.activeLocked("feed"), want)
 				}
 			}
 			draft := d.Config()
 			if rollback {
 				check(m[1])
-				d.health[m[0]].record(true, time.Millisecond, "", now)
+				d.failover.healthLocked(m[0]).record(true, time.Millisecond, "", now)
 				draft.Subscriptions[0].Selected = m[2]
 				if disablePrimary {
 					for i := range draft.Connections {
@@ -468,7 +468,7 @@ func TestManualBackupApply(t *testing.T) {
 				}
 				check(m[2])
 				if disablePrimary {
-					if _, ok := d.health[m[0]]; ok {
+					if d.failover.healthLocked(m[0]) != nil {
 						t.Fatal("successful retry retained cached health for the disabled former primary")
 					}
 				}
@@ -529,8 +529,8 @@ func TestManualBackupOrder(t *testing.T) {
 	down := time.Duration(cfg.Failover.DownAfter) * time.Second
 	up := time.Duration(cfg.Failover.UpAfter) * time.Second
 	for i, id := range m {
-		d.health[id] = &health{}
-		d.health[id].record(i != 0, time.Duration(i)*time.Millisecond, "", now)
+		d.failover.health[id] = &health{}
+		d.failover.health[id].record(i != 0, time.Duration(i)*time.Millisecond, "", now)
 	}
 	check := func(at time.Time, want string) {
 		t.Helper()
@@ -542,9 +542,9 @@ func TestManualBackupOrder(t *testing.T) {
 	}
 	check(now, m[0])
 	check(now.Add(down), m[3])
-	d.health[m[3]].record(false, 0, "", now.Add(down))
+	d.failover.healthLocked(m[3]).record(false, 0, "", now.Add(down))
 	check(now.Add(2*down), m[2])
-	d.health[m[0]].record(true, time.Millisecond, "", now.Add(2*down))
+	d.failover.healthLocked(m[0]).record(true, time.Millisecond, "", now.Add(2*down))
 	d.reselectLocked()
 	check(now.Add(2*down), m[2])
 	check(now.Add(2*down+up), m[0])
@@ -562,9 +562,9 @@ func TestManualBackupOrder(t *testing.T) {
 	}
 	disable(m[3])
 	// Even a successful probe result must not make a disabled backup eligible.
-	d.health[m[3]] = &health{}
-	d.health[m[3]].record(true, time.Millisecond, "", now.Add(2*down+up))
-	d.health[m[0]].record(false, 0, "", now.Add(2*down+up))
+	d.failover.health[m[3]] = &health{}
+	d.failover.health[m[3]].record(true, time.Millisecond, "", now.Add(2*down+up))
+	d.failover.healthLocked(m[0]).record(false, 0, "", now.Add(2*down+up))
 	check(now.Add(3*down+up), m[2])
 	disable(m[0])
 	check(now.Add(3*down+up), model.TargetBlock)
@@ -598,8 +598,8 @@ func TestManualSelectionSwitchesBackToFirstMember(t *testing.T) {
 	if got := selectorNow(t, d, compile.SubscriptionTagPrefix+"feed"); got != first {
 		t.Errorf("B -> A without restart: engine still routes via %q, want %q", got, first)
 	}
-	if d.active["feed"] != first {
-		t.Errorf("status active = %q, want %q", d.active["feed"], first)
+	if d.failover.activeLocked("feed") != first {
+		t.Errorf("status active = %q, want %q", d.failover.activeLocked("feed"), first)
 	}
 }
 
@@ -995,14 +995,14 @@ func TestSubscriptionInUseAndDown(t *testing.T) {
 	if d.subscriptionDownLocked("feed", now) {
 		t.Error("unprobed members are not down")
 	}
-	d.health["feed-a"] = &health{}
-	d.health["feed-b"] = &health{}
-	d.health["feed-a"].record(false, 0, "timeout", now.Add(-2*time.Minute))
-	d.health["feed-b"].record(false, 0, "timeout", now.Add(-2*time.Minute))
+	d.failover.health["feed-a"] = &health{}
+	d.failover.health["feed-b"] = &health{}
+	d.failover.health["feed-a"].record(false, 0, "timeout", now.Add(-2*time.Minute))
+	d.failover.health["feed-b"].record(false, 0, "timeout", now.Add(-2*time.Minute))
 	if !d.subscriptionDownLocked("feed", now) {
 		t.Error("sustained failure of all members must report down")
 	}
-	d.health["feed-b"].record(true, 10*time.Millisecond, "", now)
+	d.failover.health["feed-b"].record(true, 10*time.Millisecond, "", now)
 	if d.subscriptionDownLocked("feed", now) {
 		t.Error("one responsive member means not down")
 	}
@@ -1089,8 +1089,8 @@ func TestLateFlowDefersSubscriptionWithoutPublishing(t *testing.T) {
 	// *Locked calls exactly as production callers do.
 	d.mu.Lock()
 	for _, id := range cfg.SubscriptionMembers("feed") {
-		d.health[id] = &health{}
-		d.health[id].record(false, 0, "timeout", time.Now().Add(-2*time.Minute))
+		d.failover.health[id] = &health{}
+		d.failover.health[id].record(false, 0, "timeout", time.Now().Add(-2*time.Minute))
 	}
 	down := d.subscriptionDownLocked("feed", time.Now())
 	d.mu.Unlock()

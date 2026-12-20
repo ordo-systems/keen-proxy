@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/miekg/dns"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestPolicyStrictAndExplicitDirectFallback(t *testing.T) {

@@ -6,9 +6,9 @@ import (
 	"testing"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 func TestRecordDNSBlockNormalizesHostInRoutesJournal(t *testing.T) {

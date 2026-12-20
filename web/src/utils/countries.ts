@@ -1,6 +1,4 @@
-// Country groups use Intl names in the current UI language.
-import { computed } from 'vue'
-import { locale } from '../i18n'
+// Country helpers using Intl region display names.
 
 // Flag emoji and country labels use two ASCII letters.
 export function isCountryCode(cc: unknown): cc is string {
@@ -14,29 +12,32 @@ export function flag(cc?: string): string {
   return String.fromCodePoint(0x1f1e6 + up.charCodeAt(0) - 65, 0x1f1e6 + up.charCodeAt(1) - 65)
 }
 
-const names = computed(() => {
+export function createRegionNames(lang: string): Intl.DisplayNames | null {
   try {
-    return new Intl.DisplayNames([locale.value], { type: 'region', fallback: 'none' })
+    return new Intl.DisplayNames([lang], { type: 'region', fallback: 'none' })
   } catch {
     return null
   }
-})
+}
 
 // Localize a country code, keeping the uppercase label when Intl has no name.
-export function countryName(cc: string): string {
+export function formatCountryName(cc: string, names: Intl.DisplayNames | null): string {
   const up = cc.toUpperCase()
-  return (isCountryCode(cc) ? names.value?.of(up) : undefined) ?? up
+  return (isCountryCode(cc) ? names?.of(up) : undefined) ?? up
 }
 
 // Enumerate two-letter region codes recognized by Intl.DisplayNames.
-export const countries = computed(() => {
+export function listCountries(
+  lang: string,
+  names: Intl.DisplayNames | null = createRegionNames(lang),
+): { code: string; name: string }[] {
   const out: { code: string; name: string }[] = []
   for (let a = 65; a <= 90; a++) {
     for (let b = 65; b <= 90; b++) {
       const code = String.fromCharCode(a, b)
-      const name = names.value?.of(code)
+      const name = names?.of(code)
       if (name && name !== code && !/^(EU|EZ|UN|ZZ|QO|XA|XB)$/.test(code)) out.push({ code, name })
     }
   }
-  return out.sort((x, y) => x.name.localeCompare(y.name, locale.value))
-})
+  return out.sort((x, y) => x.name.localeCompare(y.name, lang))
+}

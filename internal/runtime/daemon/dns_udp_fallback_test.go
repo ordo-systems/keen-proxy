@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 // Plain fallback rejects loopback; bind the fixture to one local unicast

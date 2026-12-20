@@ -33,7 +33,7 @@ func TestReselectWithRegression(t *testing.T) {
 					},
 					Subscriptions: []model.Subscription{{ID: "feed"}, {ID: "manual"}, {ID: "feed-off", Disabled: true}},
 				},
-				failoverRuntime: failoverRuntime{
+				failover: failoverRuntime{
 					chains: []compile.FailoverChain{
 						{ID: "a1", Tag: "one", Chain: []string{"a1", "a2"}},
 						{ID: "b1", Tag: "bound", Chain: []string{"b1", model.TargetDirect},
@@ -64,7 +64,7 @@ func TestReselectWithRegression(t *testing.T) {
 					},
 				},
 			}
-			originalHealth := maps.Clone(d.health)
+			originalHealth := maps.Clone(d.failover.health)
 			var calls [][2]string
 			d.mu.Lock()
 			defer d.mu.Unlock()
@@ -102,14 +102,14 @@ func TestReselectWithRegression(t *testing.T) {
 			if !slices.Equal(calls, wantCalls) {
 				t.Errorf("selector calls = %v, want %v", calls, wantCalls)
 			}
-			if !maps.Equal(d.active, wantActive) || !maps.Equal(d.allDown, wantDown) {
-				t.Errorf("active = %v, all-down = %v; want %v, %v", d.active, d.allDown, wantActive, wantDown)
+			if !maps.Equal(d.failover.active, wantActive) || !maps.Equal(d.failover.allDown, wantDown) {
+				t.Errorf("active = %v, all-down = %v; want %v, %v", d.failover.active, d.failover.allDown, wantActive, wantDown)
 			}
-			if !maps.Equal(d.health, wantHealth) || !firstProbe.known || !firstProbe.ok {
-				t.Errorf("probe state was lost or pruned at the wrong stage: %v, retained a1 = %+v", d.health, firstProbe)
+			if !maps.Equal(d.failover.health, wantHealth) || !firstProbe.known || !firstProbe.ok {
+				t.Errorf("probe state was lost or pruned at the wrong stage: %v, retained a1 = %+v", d.failover.health, firstProbe)
 			}
-			if !maps.Equal(d.failoverErrors, map[string]error{"b1": rollbackFault}) {
-				t.Errorf("unchanged generation lost its pending selector repair: %v", d.failoverErrors)
+			if !maps.Equal(d.failover.failoverErrors, map[string]error{"b1": rollbackFault}) {
+				t.Errorf("unchanged generation lost its pending selector repair: %v", d.failover.failoverErrors)
 			}
 		})
 	}
@@ -161,7 +161,7 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 					{ID: "m3", Subscription: "feed"}, {ID: "outside", Subscription: "feed"},
 					{ID: "p1", Subscription: "other-feed"}, {ID: "p2", Subscription: "other-feed"},
 				}},
-				failoverRuntime: failoverRuntime{
+				failover: failoverRuntime{
 					chains: []compile.FailoverChain{
 						{ID: "other", Tag: "other-chain", Chain: []string{"b", "c"}},
 						{ID: "a", Tag: "fallback-a", Chain: []string{"a", "b", "c", model.TargetDirect},
@@ -182,7 +182,7 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 				},
 				interceptionRuntime: interceptionRuntime{dependenciesPending: tc.pending},
 			}
-			d.active[tc.target] = tc.active
+			d.failover.setActiveLocked(tc.target, tc.active)
 			if tc.rollback {
 				d.rollbackPending = &model.Config{}
 			}
@@ -220,7 +220,7 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 			cfg: &model.Config{DNS: model.DNS{Route: "connection", Connection: "a"},
 				Connections: []model.Connection{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d", Disabled: true}}},
 			interceptionRuntime: interceptionRuntime{dns: resolver},
-			failoverRuntime: failoverRuntime{
+			failover: failoverRuntime{
 				probeTargetGeneration: 1,
 				probeAddr:             probeAddress{name: "probe.example.", ip: ip, resolver: resolver},
 				chains: []compile.FailoverChain{{
@@ -240,7 +240,7 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 		}()
 		<-ready
 		// Invalidate the cycle without replacing the resolver or retained address.
-		d.probeTargetGeneration = 2
+		d.failover.probeTargetGeneration = 2
 		d.mu.Unlock()
 		if !<-done {
 			t.Error("old probe was offered recovery using the current generation")

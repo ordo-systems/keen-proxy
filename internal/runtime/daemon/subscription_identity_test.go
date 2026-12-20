@@ -8,10 +8,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	submembers "github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 // Legacy builds persisted member IDs as subID-<16 hex digits of the unkeyed

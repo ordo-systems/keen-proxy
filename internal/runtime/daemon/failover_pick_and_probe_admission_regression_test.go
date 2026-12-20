@@ -47,7 +47,7 @@ func TestFailoverPickPriorityRegression(t *testing.T) {
 func TestFailoverProbeAdmissionRegression(t *testing.T) {
 	// No engine, resolver, or socket is started. An intentionally stale target
 	// distinguishes the connection-admission error from a DNS diagnostic.
-	d := &Daemon{failoverRuntime: failoverRuntime{probeTargetGeneration: 2}}
+	d := &Daemon{failover: failoverRuntime{probeTargetGeneration: 2}}
 	target := probeTarget{rawURL: "http://probe.invalid/", host: "probe.invalid", generation: 1}
 	d.live.Store(&model.Config{
 		Connections: []model.Connection{

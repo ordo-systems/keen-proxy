@@ -13,7 +13,7 @@ func TestFailoverReconciliationWithoutLiveCore(t *testing.T) {
 	// accept a repair. An unsuccessful retry must retain the fault and choice.
 	d := Daemon{
 		cfg: &model.Config{},
-		failoverRuntime: failoverRuntime{
+		failover: failoverRuntime{
 			chains: []compile.FailoverChain{{
 				ID: "primary", Tag: "shared", Chain: []string{"primary", "direct"},
 				BoundDirect: []compile.BoundDirectSelector{{Tag: "bound", Direct: "bound-direct"}},

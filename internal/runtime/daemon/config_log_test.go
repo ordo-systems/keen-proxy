@@ -13,10 +13,10 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 func TestFakeIPSavedRecoveryReportsFailedActivation(t *testing.T) {

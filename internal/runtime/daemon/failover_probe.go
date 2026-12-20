@@ -12,9 +12,9 @@ import (
 	"github.com/miekg/dns"
 	M "github.com/sagernet/sing/common/metadata"
 
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/failover"
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // probeResult carries one HTTP probe outcome back to serialized health updates.
@@ -116,8 +116,8 @@ func (d *Daemon) probeAllWithTimeouts(ctx context.Context, ids []string, rawURL 
 func (d *Daemon) recoveryProbeTarget(target probeTarget, ids []string) (probeTarget, []string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if target.generation != d.probeTargetGeneration || target.addr.resolver == nil || target.addr.resolver != d.dns ||
-		d.probeAddr.name != dns.CanonicalName(target.host) || !d.probeAddr.ip.IsValid() {
+	ip, ok := d.failover.recoveryProbeIPLocked(target.generation, target.host, target.addr.resolver, d.dns)
+	if !ok {
 		return target, nil
 	}
 	members := d.recoveryProbeMembersLocked(ids)
@@ -126,7 +126,7 @@ func (d *Daemon) recoveryProbeTarget(target probeTarget, ids []string) (probeTar
 	}
 	// The error path contributes the current resolver but no expiry. Do not
 	// renew the answer or turn this into an ordinary DNS cache hit.
-	target.addr.ip = d.probeAddr.ip
+	target.addr.ip = ip
 	target.recovery = true
 	return target, members
 }
@@ -144,14 +144,11 @@ func (d *Daemon) recoveryProbeMembersLocked(ids []string) []string {
 func (d *Daemon) resolveProbeHost(ctx context.Context, host string, targetGeneration uint64) (probeAddress, error) {
 	name := dns.CanonicalName(host)
 	d.mu.Lock()
-	if d.probeTargetGeneration != targetGeneration {
+	if !d.failover.prepareProbeHostLocked(targetGeneration, name) {
 		d.mu.Unlock()
 		return probeAddress{}, &probeDNSError{Host: host, Cause: errors.New("probe target changed")}
 	}
 	resolver := d.dns
-	if d.probeAddr.name != name {
-		d.probeAddr = probeAddress{}
-	}
 	d.mu.Unlock()
 	if resolver == nil {
 		return probeAddress{}, &probeDNSError{Host: host, Cause: errors.New("protected DNS is not running")}
@@ -168,23 +165,21 @@ func (d *Daemon) finishProbeHostLookup(host string, targetGeneration uint64, add
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	now := time.Now()
-	if d.probeTargetGeneration != targetGeneration {
+	if d.failover.probeGenerationLocked() != targetGeneration {
 		return probeAddress{}, &probeDNSError{Host: host, Cause: errors.New("probe target changed")}
 	}
 	if d.dns != addr.resolver {
 		return probeAddress{}, &probeDNSError{Host: host, Cause: errors.New("protected DNS resolver changed during lookup")}
 	}
 	if err != nil {
-		if cached := d.probeAddr; cached.name == addr.name && cached.resolver == addr.resolver {
-			if now.Before(cached.expires) {
-				return cached, nil
-			}
+		if cached, ok := d.failover.cachedProbeAddrLocked(addr.name, addr.resolver, now); ok {
+			return cached, nil
 		}
 		return probeAddress{resolver: addr.resolver}, &probeDNSError{Host: host, Cause: err}
 	}
 
 	// A new reply supersedes the last address even if only recovery can use it.
-	d.probeAddr = addr
+	d.failover.setProbeAddrLocked(addr)
 	if !addr.expires.IsZero() && !now.Before(addr.expires) {
 		return probeAddress{resolver: addr.resolver}, &probeDNSError{Host: host, Cause: errors.New("protected DNS answer expired")}
 	}
@@ -213,11 +208,10 @@ func (d *Daemon) resolveProbeTarget(ctx context.Context, rawURL string, generati
 		addr, err = d.resolveProbeHost(ctx, host, generation)
 	} else {
 		d.mu.Lock()
-		if d.probeTargetGeneration != generation {
+		if !d.failover.clearProbeAddrForGenerationLocked(generation) {
 			d.mu.Unlock()
 			return probeTarget{}, &probeDNSError{Host: host, Cause: errors.New("probe target changed")}
 		}
-		d.probeAddr = probeAddress{}
 		d.mu.Unlock()
 	}
 	return probeTarget{rawURL: rawURL, host: host, addr: addr, port: port, generation: generation}, err
@@ -235,7 +229,7 @@ func (d *Daemon) probe(ctx context.Context, id, rawURL string) (time.Duration, e
 		return 0, fmt.Errorf("connection is not running")
 	}
 	d.mu.Lock()
-	targetGeneration := d.probeTargetGeneration
+	targetGeneration := d.failover.probeGenerationLocked()
 	d.mu.Unlock()
 	target, err := d.resolveProbeTarget(ctx, rawURL, targetGeneration)
 	if err != nil {
@@ -262,7 +256,7 @@ func (d *Daemon) probeTarget(ctx context.Context, id string, target probeTarget)
 	// Fence replacement for all probes and expiry for ordinary answers, even
 	// if the outbound queued after the cycle resolved its target.
 	d.mu.Lock()
-	targetChanged := target.generation != d.probeTargetGeneration
+	targetChanged := target.generation != d.failover.probeGenerationLocked()
 	resolverChanged := target.addr.resolver != nil && target.addr.resolver != d.dns
 	expired := !target.addr.expires.IsZero() && !time.Now().Before(target.addr.expires)
 	d.mu.Unlock()

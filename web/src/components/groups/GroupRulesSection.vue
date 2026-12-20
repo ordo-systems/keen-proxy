@@ -16,18 +16,19 @@ import DomainEntries from '../DomainEntries.vue'
 import PresetServer from '../PresetServer.vue'
 import SelectorEntries from '../SelectorEntries.vue'
 import { selectableTargets, store, targetLabel } from '../../composables/store'
+import { ruleActive } from '../../composables/useActivation'
+import { countries } from '../../composables/useCountries'
 import {
   dropRemoved,
   geoIdentity,
   geoInactive,
   isGeo,
-  ruleActive,
   ruleTotal,
   setGroupEnabled,
   showGroupRuleCount,
 } from '../../domain/activation'
 import { groupAllowsTarget, groupKey, isUdpPortGroup, setGroupTarget } from '../../domain/groups'
-import { countries, flag } from '../../utils/countries'
+import { flag } from '../../utils/countries'
 import type { DomainStatus, Group } from '../../types'
 
 export type GroupRow = { g: Group; key: string }

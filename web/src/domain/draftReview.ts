@@ -1,11 +1,15 @@
-import { groupPriority } from './groups'
-import { t } from '../i18n'
+import { groupPriority } from './groups.ts'
 import type { Messages } from '../locales/ru'
-import { normalizeMAC } from '../utils/mac'
+import { normalizeMAC } from '../utils/mac.ts'
 import type { Config, Group } from '../types'
 
+export type DraftReviewTranslator = {
+  (key: string): string
+  (key: string, params: Record<string, number>): string
+}
+
 type Change = 'added' | 'changed' | 'removed'
-interface ReviewSection extends Record<Change, number> {
+export interface ReviewSection extends Record<Change, number> {
   section: Section
   rows: { change: Change; name: string; details: string[] }[]
 }
@@ -47,13 +51,13 @@ function label(value: unknown): string {
 
 // An old connection and its replacement subscription can share a name even
 // when each snapshot alone has unique names. Compare the labels users see.
-function routeLabels(saved: Config, draft: Config) {
+function routeLabels(saved: Config, draft: Config, translate: DraftReviewTranslator) {
   const owners = new Map<string, string | null>()
   function reserve(name: string, id: string) {
     owners.set(name, owners.has(name) && owners.get(name) !== id ? null : id)
   }
   function snapshot(config: Config) {
-    const names = new Map([['direct', t('target.direct')], ['block', t('target.block')]])
+    const names = new Map([['direct', translate('target.direct')], ['block', translate('target.block')]])
     for (const { id, name } of [...(config.connections ?? []), ...(config.subscriptions ?? [])]) {
       const text = label(name).trim().replace(/\s+/g, ' ')
       names.set(id, !text || text === '…' ? label(id) : text)
@@ -75,17 +79,17 @@ function routeLabels(saved: Config, draft: Config) {
   return { before, after }
 }
 
-function display(routes: Map<string, string>, field: string, value: unknown): string {
+function display(routes: Map<string, string>, field: string, value: unknown, translate: DraftReviewTranslator): string {
   if (value == null || value === '') return '—'
   if (field === 'confirmed_lans' && typeof value === 'object') {
     // Review the interfaces, not the opaque device evidence.
     const names = Object.keys(value)
-    return names.length > 4 ? t('review.items', { n: names.length }) : names.map(label).join(', ') || '—'
+    return names.length > 4 ? translate('review.items', { n: names.length }) : names.map(label).join(', ') || '—'
   }
-  if (typeof value === 'boolean') return t(value ? 'review.on' : 'review.off')
+  if (typeof value === 'boolean') return translate(value ? 'review.on' : 'review.off')
   if (typeof value === 'number') return String(value)
-  if (Array.isArray(value)) return value.length > 4 ? t('review.items', { n: value.length }) : value.map(label).join(', ') || '—'
-  if (field === 'mode' && (value === 'split' || value === 'full' || value === 'off')) return t(`mode.${value}`)
+  if (Array.isArray(value)) return value.length > 4 ? translate('review.items', { n: value.length }) : value.map(label).join(', ') || '—'
+  if (field === 'mode' && (value === 'split' || value === 'full' || value === 'off')) return translate(`mode.${value}`)
   if (typeof value === 'string' && ['target', 'connection', 'fallback', 'detour', 'subscription', 'selected', 'download_via'].includes(field)) {
     return routes.get(value) ?? label(value)
   }
@@ -138,10 +142,15 @@ export function matchGroups(saved: Group[], draft: Group[], renamedFrom: (group:
 
 // The view receives only display strings and counts. Neither config nor any
 // serialized comparison value is retained in the result.
-export function draftReview(saved: Config | null, draft: Config | null, renamedFrom: (group: Group) => string | undefined): ReviewSection[] {
+export function draftReview(
+  saved: Config | null,
+  draft: Config | null,
+  renamedFrom: (group: Group) => string | undefined,
+  translate: DraftReviewTranslator,
+): ReviewSection[] {
   if (!saved || !draft) return []
   const sections: ReviewSection[] = []
-  const routes = routeLabels(saved, draft)
+  const routes = routeLabels(saved, draft, translate)
 
   function compare(section: Section, before: object[], after: object[], key?: string) {
     const old = index(before, key)
@@ -163,8 +172,8 @@ export function draftReview(saved: Config | null, draft: Config | null, renamedF
           const wasCustom = !!from
           const isCustom = !!to
           if (wasCustom || isCustom) {
-            const text = wasCustom === isCustom ? t('review.userAgentChanged')
-              : `${t(wasCustom ? 'review.userAgentCustom' : 'review.userAgentDefault')} → ${t(isCustom ? 'review.userAgentCustom' : 'review.userAgentDefault')}`
+            const text = wasCustom === isCustom ? translate('review.userAgentChanged')
+              : `${translate(wasCustom ? 'review.userAgentCustom' : 'review.userAgentDefault')} → ${translate(isCustom ? 'review.userAgentCustom' : 'review.userAgentDefault')}`
             details.push(`User-Agent: ${text}`)
           }
           continue
@@ -174,9 +183,9 @@ export function draftReview(saved: Config | null, draft: Config | null, renamedF
           const wasEnabled = !!from
           const isEnabled = !!to
           if (wasEnabled || isEnabled) {
-            const text = wasEnabled === isEnabled ? t('review.endpointChanged')
-              : `${t(wasEnabled ? 'review.on' : 'review.off')} → ${t(isEnabled ? 'review.on' : 'review.off')}`
-            details.push(`${t('review.fields.udp_fallback')}: ${text}`)
+            const text = wasEnabled === isEnabled ? translate('review.endpointChanged')
+              : `${translate(wasEnabled ? 'review.on' : 'review.off')} → ${translate(isEnabled ? 'review.on' : 'review.off')}`
+            details.push(`${translate('review.fields.udp_fallback')}: ${text}`)
           }
           continue
         }
@@ -185,12 +194,12 @@ export function draftReview(saved: Config | null, draft: Config | null, renamedF
           hidden = true
           continue
         }
-        const left = display(routes.before, field, from)
-        const right = display(routes.after, field, to)
-        const text = left === right ? `${right} (${t('review.changed')})` : `${left} → ${right}`
-        details.push(`${t(`review.fields.${field}`)}: ${text}`)
+        const left = display(routes.before, field, from, translate)
+        const right = display(routes.after, field, to, translate)
+        const text = left === right ? `${right} (${translate('review.changed')})` : `${left} → ${right}`
+        details.push(`${translate(`review.fields.${field}`)}: ${text}`)
       }
-      if (hidden) details.push(t('review.hidden'))
+      if (hidden) details.push(translate('review.hidden'))
       if (!details.length && change === 'changed') continue
       const item = b ?? a!
       let name = section === 'groups' ? label(Reflect.get(item, 'name'))

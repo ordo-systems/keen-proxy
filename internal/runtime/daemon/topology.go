@@ -248,7 +248,7 @@ func (d *Daemon) rebuildTopologyPlanLocked(ctx context.Context, topo topology.To
 		d.quarantineStaleBoundSourcesLocked(out.BoundClientMembers)
 	}
 	d.fenceFakeIPRecoveryLocked()
-	previousChains := d.chains
+	previousChains := d.failover.chainsLocked()
 	if err := d.publishCompiledLocked(out); err != nil {
 		d.neighbors = previousNeighbors
 		d.dependenciesPending = true
@@ -263,7 +263,7 @@ func (d *Daemon) rebuildTopologyPlanLocked(ctx context.Context, topo topology.To
 		d.dependenciesPending = true
 		d.log.Error("restart sing-box after topology change", "err", err)
 		if out.InlineClientRules {
-			d.chains = previousChains
+			d.failover.setChainsLocked(previousChains)
 			if !topologyChanged {
 				d.repairQuarantinedInterceptionLocked(ctx, previousCore)
 				return topology.Topology{}, false

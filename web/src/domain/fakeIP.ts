@@ -1,4 +1,4 @@
-import { canonicalEntry, entryIdentity, groupDisabledEntryKeys } from './activation.ts'
+import { canonicalEntry, disabledEntryKeys, entryIdentity } from './activation.ts'
 import type { Config, Group } from '../types'
 
 // Only manual domain/address routes can opt in; IP entries in a mixed group do not participate.
@@ -16,7 +16,7 @@ export function inspectFakeIPGroup(group: Group, { intercept, lan, dns, openwrt_
   const names: string[] = []
   if (group.disabled) return { names }
   if (!acceptsFakeIP(group)) return { names, problem: 'group' }
-  const off = groupDisabledEntryKeys(group)
+  const off = disabledEntryKeys(group)
   for (const raw of group.entries ?? []) {
     const entry = canonicalEntry(raw)
     if (entry.type !== 'domain_suffix' || off.has(entryIdentity(entry))) continue

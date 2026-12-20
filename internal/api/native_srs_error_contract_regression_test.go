@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 func TestNativeSRSErrorContractRegression(t *testing.T) {

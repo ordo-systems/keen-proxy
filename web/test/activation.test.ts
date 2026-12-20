@@ -9,7 +9,6 @@ import {
   entryIdentity,
   entryOff,
   geoInactive,
-  groupDisabledEntryKeys,
   migrateFlag,
   reportedFailoverExit,
   retainPresetActivation,
@@ -21,6 +20,11 @@ import {
   simulatedRoute,
   withFlag,
 } from '../src/domain/activation.ts'
+import {
+  entryOff as reactiveEntryOff,
+  groupDisabledEntryKeys,
+  ruleActive as reactiveRuleActive,
+} from '../src/composables/useActivation.ts'
 import type { Config, Group } from '../src/types.ts'
 
 test('failover status with a rollback error cannot report a confirmed exit', () => {
@@ -57,21 +61,21 @@ test('bulk counts and row lookups share a reactive flag set without conflating n
     disabled_entries: [...values, '010.0.0.1'],
   })
   const initialFlags = groupDisabledEntryKeys(group)
-  assert.equal(ruleActive(group), 1)
-  assert.equal(entryOff(group, '*.010.0.0.1'), true)
-  assert.equal(entryOff(group, '10.0.0.1'), false)
+  assert.equal(reactiveRuleActive(group), 1)
+  assert.equal(reactiveEntryOff(group, '*.010.0.0.1'), true)
+  assert.equal(reactiveEntryOff(group, '10.0.0.1'), false)
   assert.equal(groupDisabledEntryKeys(group), initialFlags)
 
   group.disabled_entries!.push('10.0.0.1')
   assert.notEqual(groupDisabledEntryKeys(group), initialFlags)
-  assert.equal(ruleActive(group), 0)
-  assert.equal(entryOff(group, '10.0.0.1/32'), true)
+  assert.equal(reactiveRuleActive(group), 0)
+  assert.equal(reactiveEntryOff(group, '10.0.0.1/32'), true)
   group.disabled_entries = ['10.0.0.1']
-  assert.equal(ruleActive(group), 19_999)
+  assert.equal(reactiveRuleActive(group), 19_999)
   group.entries.pop()
-  assert.equal(ruleActive(group), 19_999)
+  assert.equal(reactiveRuleActive(group), 19_999)
   delete group.disabled_entries
-  assert.equal(entryOff(group, '10.0.0.1'), false)
+  assert.equal(reactiveEntryOff(group, '10.0.0.1'), false)
 })
 
 test('simulated routing keeps a numeric suffix distinct from the corresponding Internet address', () => {

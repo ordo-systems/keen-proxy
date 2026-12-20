@@ -10,9 +10,9 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/catalog"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/filterlist"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 func TestCatalogAndPresetPreview(t *testing.T) {

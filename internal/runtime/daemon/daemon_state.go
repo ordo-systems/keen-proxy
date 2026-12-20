@@ -231,9 +231,10 @@ type geoRuntime struct {
 }
 
 // failoverRuntime holds fallback chains, selected members, probe health state,
-// and DNS recovery state (see failover.go).
+// and DNS recovery state (see failover.go and failover_state.go).
 //
-// Lock ownership: all fields are protected by Daemon.mu.
+// Lock ownership: all fields are protected by Daemon.mu; callers outside
+// failover_state.go access this state through its *Locked methods.
 type failoverRuntime struct {
 	chains                []compile.FailoverChain
 	active                map[string]string

@@ -6,10 +6,10 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 // FetchSubscription preserves ordinary previews but the demo has no installation identity.

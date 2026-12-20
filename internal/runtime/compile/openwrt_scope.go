@@ -22,9 +22,9 @@ var ErrOpenWrtScopeTopology = errors.New("unsafe openwrt_scope topology")
 type ScopeGuard uint8
 
 const (
-	ScopeGuardNone ScopeGuard = iota
-	ScopeGuardKeepTCP // fence traffic without restarting a core with a dormant inlet
-	ScopeGuardDropTCP // keep the ordinary core, without the scoped inlet
+	ScopeGuardNone    ScopeGuard = iota
+	ScopeGuardKeepTCP            // fence traffic without restarting a core with a dormant inlet
+	ScopeGuardDropTCP            // keep the ordinary core, without the scoped inlet
 )
 
 // OpenWrtScopeOverlap finds the first overlap with an on-link or local prefix.

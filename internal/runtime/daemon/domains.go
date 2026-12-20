@@ -9,11 +9,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
-	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // DomainStatus reports cached DNS routes and file-write status, without certifying

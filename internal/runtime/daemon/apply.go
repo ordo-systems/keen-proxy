@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"net"
 	"reflect"
 	"runtime/debug"
@@ -176,8 +175,7 @@ func (d *Daemon) applyAdmissionLocked(ctx context.Context) error {
 // and health are captured after it.
 type applyAttemptState struct {
 	neighbors devices.Neighbors
-	active    map[string]string
-	health    map[string]*health
+	failover  failoverSelectionSnapshot
 	rollback  applyRollbackCheckpoint
 }
 
@@ -213,11 +211,11 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		return err
 	}
 	routing, _ := d.runtimeNDMSCandidateLocked(cfg)
-	attempt.active, attempt.health = d.active, d.health
+	attempt.failover = d.failover.snapshotSelectionsLocked()
 	d.stageApplySubscriptionSelectionsLocked(prev, cfg)
 	if err := d.applyProtectedLocked(ctx, cfg, topology, routing, true); err != nil {
 		// Restore the attempt's staged runtime state before recovery.
-		d.active, d.health = attempt.active, attempt.health
+		d.failover.restoreSelectionsLocked(attempt.failover)
 		// Keep the previous bindings unless the rollback topology changes their
 		// eligible interfaces. Never compile with neighbors from the draft.
 		d.neighbors = attempt.neighbors
@@ -386,14 +384,13 @@ func (d *Daemon) stageApplySubscriptionSelectionsLocked(prev, cfg *model.Config)
 	if prev == nil || (len(prev.Subscriptions) == 0 && len(cfg.Subscriptions) == 0) {
 		return
 	}
-	d.active = maps.Clone(d.active)
-	d.health = maps.Clone(d.health)
+	d.failover.cloneSelectionsLocked()
 	for _, sub := range cfg.Subscriptions {
 		if len(sub.ManualBackups) == 0 {
 			continue
 		}
 		if old := prev.SubscriptionByID(sub.ID); old == nil || old.Selected != sub.Selected {
-			delete(d.active, sub.ID)
+			d.failover.deleteActiveLocked(sub.ID)
 		}
 	}
 }

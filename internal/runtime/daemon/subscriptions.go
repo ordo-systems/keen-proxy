@@ -11,12 +11,12 @@ import (
 	"reflect"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"golang.org/x/sys/unix"
 )
 
@@ -195,8 +195,7 @@ func (d *Daemon) subscriptionDownLocked(id string, now time.Time) bool {
 	}
 	downAfter := time.Duration(d.cfg.Failover.DownAfter) * time.Second
 	for _, m := range members {
-		h := d.health[m]
-		if h == nil || !h.down(now, downAfter) {
+		if !d.failover.isDownLocked(m, now, downAfter) {
 			return false
 		}
 	}
@@ -497,7 +496,7 @@ func (d *Daemon) subscriptionInfoLocked() map[string]SubscriptionInfo {
 	}
 	out := map[string]SubscriptionInfo{}
 	for _, sc := range d.subChains {
-		info := SubscriptionInfo{Active: d.active[sc.ID], Members: sc.Members}
+		info := SubscriptionInfo{Active: d.failover.activeLocked(sc.ID), Members: sc.Members}
 		if info.Active == "" {
 			info.Active = sc.DefaultMember()
 		}

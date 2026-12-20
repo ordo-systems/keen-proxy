@@ -189,7 +189,7 @@ func TestPanelSessionRequestGuards(t *testing.T) {
 	cookie := loginPanelSession(t, h, routerOrigin)
 	for _, tc := range []struct {
 		name, path, requestOrigin, fetchSite, media, body string
-		want                                             int
+		want                                              int
 	}{
 		{"non-JSON login", "/api/login", routerOrigin, "", "text/plain", panelLoginJSON, http.StatusUnsupportedMediaType},
 		{"trailing login data", "/api/login", routerOrigin, "", "application/json", panelLoginJSON + ` null`, http.StatusBadRequest},

@@ -25,13 +25,12 @@ import GroupRulesSection, { type GroupRow, type GroupSectionId } from '../compon
 import UdpGroupModal from '../components/groups/UdpGroupModal.vue'
 import type { GeoSiteCatalog } from '../components/groups/useGeoSiteAction'
 import { selectableTargets, store, targets } from '../composables/store'
+import { groupDisabledEntryKeys, ruleActive } from '../composables/useActivation'
 import {
   canonicalEntry,
   entryIdentity,
   geoIdentity,
-  groupDisabledEntryKeys,
   isGeo,
-  ruleActive,
   ruleTotal,
 } from '../domain/activation'
 import { inspectFakeIPGroup } from '../domain/fakeIP'

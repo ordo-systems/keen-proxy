@@ -20,10 +20,10 @@ func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
 
 	t.Run("no_members_skip_target_resolution", func(t *testing.T) {
 		retained := probeAddress{name: "probe.invalid.", ip: netip.MustParseAddr("192.0.2.41")}
-		d := &Daemon{failoverRuntime: failoverRuntime{probeAddr: retained}}
+		d := &Daemon{failover: failoverRuntime{probeAddr: retained}}
 		got := d.probeAllWithTimeouts(t.Context(), nil, literalURL, 0, timeout, timeout)
-		if got == nil || len(got) != 0 || d.probeAddr != retained {
-			t.Fatalf("empty cycle: results=%v, retained=%+v; want a nonnil empty map and untouched address", got, d.probeAddr)
+		if got == nil || len(got) != 0 || d.failover.probeAddr != retained {
+			t.Fatalf("empty cycle: results=%v, retained=%+v; want a nonnil empty map and untouched address", got, d.failover.probeAddr)
 		}
 	})
 
@@ -70,7 +70,7 @@ func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
 			d := &Daemon{
 				cfg:                 cfg,
 				interceptionRuntime: interceptionRuntime{dns: dns},
-				failoverRuntime: failoverRuntime{
+				failover: failoverRuntime{
 					probeAddr: retained,
 					chains:    []compile.FailoverChain{{ID: "primary", Chain: []string{"primary", "backup"}}},
 				},
@@ -83,8 +83,8 @@ func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
 			}
 			input := slices.Clone(ids)
 			got := d.probeAllWithTimeouts(ctx, input, "http://probe.invalid/probe", 0, timeout, timeout)
-			if len(got) != len(ids) || !slices.Equal(input, ids) || d.probeAddr != retained {
-				t.Fatalf("results=%v, input=%v, retained=%+v; want all IDs and unchanged input/address", got, input, d.probeAddr)
+			if len(got) != len(ids) || !slices.Equal(input, ids) || d.failover.probeAddr != retained {
+				t.Fatalf("results=%v, input=%v, retained=%+v; want all IDs and unchanged input/address", got, input, d.failover.probeAddr)
 			}
 			for _, id := range ids {
 				r := got[id]

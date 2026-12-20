@@ -4,8 +4,8 @@ import (
 	"context"
 	"slices"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/diagnostics"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/diagnostics"
 )
 
 // DiagnosticResult reports one connectivity or transfer check with elapsed milliseconds.

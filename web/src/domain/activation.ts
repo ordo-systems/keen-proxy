@@ -1,7 +1,6 @@
 import type { Config, Connection, FailoverInfo, Group, Subscription } from '../types'
 import { connectionChain } from './connectionDraft.ts'
 import { groupPriority, isUdpPortGroup, pinnedMember } from './groups.ts'
-import { computed, isReactive, type ComputedRef } from 'vue'
 
 export type CanonicalEntry = { type: 'domain_suffix' | 'ip_cidr' | 'invalid'; value: string }
 
@@ -52,31 +51,14 @@ export function valueOff(
 }
 
 const noDisabledEntries: ReadonlySet<string> = new Set()
-type EntryActivation = { disabled: ComputedRef<ReadonlySet<string>>; active: ComputedRef<number> }
-const entryActivation = new WeakMap<Group, EntryActivation>()
 
 export function disabledEntryKeys(collection: { disabled_entries?: string[] }): ReadonlySet<string> {
   const flags = collection.disabled_entries
   return flags?.length ? new Set(flags.map(entryIdentity)) : noDisabledEntries
 }
 
-function reactiveEntryActivation(group: Group): EntryActivation | undefined {
-  if (!isReactive(group)) return
-  let cached = entryActivation.get(group)
-  if (!cached) {
-    const disabled = computed(() => disabledEntryKeys(group))
-    cached = { disabled, active: computed(() => countActiveEntries(group, disabled.value)) }
-    entryActivation.set(group, cached)
-  }
-  return cached
-}
-
-export function groupDisabledEntryKeys(group: Group): ReadonlySet<string> {
-  return reactiveEntryActivation(group)?.disabled.value ?? disabledEntryKeys(group)
-}
-
 export function entryOff(group: Group, entry: string | CanonicalEntry): boolean {
-  const off = groupDisabledEntryKeys(group)
+  const off = disabledEntryKeys(group)
   return off.size !== 0 && off.has(entryIdentity(entry))
 }
 
@@ -200,7 +182,7 @@ export function ruleActive(group: Group): number {
     const categories = (group.categories ?? []).filter((label) => !selectorOff(group, 'categories', label)).length
     return countries + categories
   }
-  return reactiveEntryActivation(group)?.active.value ?? countActiveEntries(group, disabledEntryKeys(group))
+  return countActiveEntries(group, disabledEntryKeys(group))
 }
 
 // An SRS-only group has no editable rule count to display.
@@ -208,7 +190,7 @@ export function showGroupRuleCount(group: Group): boolean {
   return !group.native_rule_sets?.length || ruleTotal(group) > 0
 }
 
-function countActiveEntries(group: Group, off: ReadonlySet<string>): number {
+export function countActiveEntries(group: Group, off: ReadonlySet<string> = disabledEntryKeys(group)): number {
   if (!off.size) return group.entries.length
   let count = 0
   for (const entry of group.entries) if (!off.has(entryIdentity(entry))) count++
@@ -293,7 +275,7 @@ function geoHit(group: Group, country: string, categories: string[]): boolean {
 function groupMatches(group: Group, host: string, country: string, categories: string[], address: string): boolean {
   if (group.disabled || isUdpPortGroup(group)) return false
   if (groupPriority(group) % 2 === 0) {
-    const off = groupDisabledEntryKeys(group)
+    const off = disabledEntryKeys(group)
     const name = canonicalEntry(host)
     const ip = canonicalEntry(address)
     return group.entries.some(entry => {

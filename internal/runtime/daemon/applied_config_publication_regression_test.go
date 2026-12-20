@@ -71,7 +71,7 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 					unsaved:             &model.Config{},
 					recoveryConfigStale: true,
 				},
-				failoverRuntime: failoverRuntime{
+				failover: failoverRuntime{
 					probeTargetGeneration: 7,
 					probeAddr:             probe,
 					dnsRecovery:           recovery,
@@ -147,17 +147,17 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 				t.Error("deferred persistence or journal level did not follow the committed config")
 			}
 			if tc.discardProbe {
-				if d.probeTargetGeneration != 8 || d.probeAddr != (probeAddress{}) || d.dnsRecovery != (dnsRecovery{}) {
+				if d.failover.probeGenerationLocked() != 8 || d.failover.probeAddr != (probeAddress{}) || d.failover.dnsRecovery != (dnsRecovery{}) {
 					t.Error("probe address or recovery evidence survived a change of authority")
 				}
-			} else if d.probeTargetGeneration != 7 || d.probeAddr != probe || d.dnsRecovery != recovery {
+			} else if d.failover.probeGenerationLocked() != 7 || d.failover.probeAddr != probe || d.failover.dnsRecovery != recovery {
 				t.Error("unchanged probe authority lost its evidence")
 			}
 			if tc.discardHealth {
-				if len(d.health) != 0 || len(d.allDown) != 0 {
+				if len(d.failover.health) != 0 || len(d.failover.allDown) != 0 {
 					t.Error("a changed probe target retained old health")
 				}
-			} else if d.health["kept"] != memberHealth || !d.allDown["kept"] {
+			} else if d.failover.healthLocked("kept") != memberHealth || !d.failover.allDown["kept"] {
 				t.Error("unchanged probe target lost its health")
 			}
 			if d.startupBlocked != nil || d.startupNativeSRSRecovery || d.startupGeoRecovery ||

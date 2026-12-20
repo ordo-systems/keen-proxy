@@ -68,11 +68,11 @@ Use **Check an address** to see which country each database reports. A disabled 
 
 ### Choose the download connection
 
-In **Rules → Country databases**, choose **Download through**, select a connection, and choose **Apply**. **Direct** is the default. The applied setting covers scheduled checks and manual downloads for all remote country and category databases, including release metadata and HTTPS redirects. It does not change client DNS or routing, and it does not affect local MMDB files.
+In **Rules → Country databases**, choose **Download through**, select a standalone connection or a [subscription](user-guide.md#subscriptions), and choose **Apply**. **Direct** is the default. The applied setting covers scheduled checks and manual downloads for all remote country and category databases, including release metadata and HTTPS redirects. It does not change client DNS or routing, and it does not affect local MMDB files.
 
-When a connection is selected, KeenProxy resolves download hostnames through that connection. For downloads from named servers, configure a DNS-over-HTTPS or DNS-over-TLS upstream with a literal IP address or an explicit bootstrap IP. A disabled or unavailable connection fails the update without using its fallback or a direct route. The last installed database stays in use.
+When a connection or subscription is selected, KeenProxy resolves download hostnames through that route. For downloads from named servers, configure a DNS-over-HTTPS or DNS-over-TLS upstream with a literal IP address or an explicit bootstrap IP. A disabled or unavailable standalone connection fails the update without using its fallback or a direct route. A subscription uses its active connection and also never falls back to Direct, failing the update when the subscription is disabled, has no active connection, or requires manual server selection. In all cases, the last installed database stays in use.
 
-The YAML setting is `geoip.download_via`, set to a connection ID. Removing this field does not convert the split storage back to the 0.x format. To return to 0.x after migration, follow the [manual offline downgrade](getting-started.md#offline-downgrade-to-0x).
+The YAML setting is `geoip.download_via`, set to a standalone connection ID or a subscription ID (`direct` or omission uses direct downloads). Individual subscription member IDs are not accepted; select the subscription ID instead. Removing this field does not convert the split storage back to the 0.x format. To return to 0.x after migration, follow the [manual offline downgrade](getting-started.md#offline-downgrade-to-0x).
 
 ## Fallback chains { #fallback-chains }
 

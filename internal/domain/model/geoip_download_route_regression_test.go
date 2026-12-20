@@ -11,7 +11,8 @@ func TestGeoIPDownloadRouteSelectionAndOwnership(t *testing.T) {
 		id          string
 		connections []Connection
 		feeds       []Subscription
-		position    int // One-based; zero means no configured connection.
+		connPos     int // One-based; zero means no configured connection.
+		feedPos     int // One-based; zero means no configured subscription.
 		wantErr     string
 	}{
 		{
@@ -37,7 +38,25 @@ func TestGeoIPDownloadRouteSelectionAndOwnership(t *testing.T) {
 			id:          route,
 			connections: []Connection{link, backup},
 			feeds:       []Subscription{{ID: route, Mode: SubscriptionManual, Selected: "backup"}},
-			wantErr:     `geoip.download_via: "download" is a subscription, not a standalone connection`,
+			feedPos:     1,
+		},
+		{
+			name:    "disabled_subscription_returns_owned_element",
+			id:      route,
+			feeds:   []Subscription{{ID: "other", Mode: SubscriptionAuto}, {ID: route, Mode: SubscriptionAuto, Disabled: true}},
+			feedPos: 2,
+		},
+		{
+			name:    "empty_subscription_returns_owned_element",
+			id:      route,
+			feeds:   []Subscription{{ID: route, Mode: SubscriptionAuto}},
+			feedPos: 1,
+		},
+		{
+			name:    "selection_required_subscription_returns_owned_element",
+			id:      route,
+			feeds:   []Subscription{{ID: route, Mode: SubscriptionManual, SelectionRequired: true}},
+			feedPos: 1,
 		},
 		{
 			name: "member_rejected_before_profile_even_without_feed",
@@ -68,19 +87,19 @@ func TestGeoIPDownloadRouteSelectionAndOwnership(t *testing.T) {
 			connections: []Connection{
 				backup, {ID: route, Type: ConnLink, Disabled: true, Fallback: "backup"}, link,
 			},
-			position: 2,
+			connPos: 2,
 		},
 		{
 			name:        "wireguard",
 			id:          route,
 			connections: []Connection{backup, {ID: route, Type: ConnWireGuard}},
-			position:    2,
+			connPos:     2,
 		},
 		{
 			name:        "amneziawg",
 			id:          route,
 			connections: []Connection{{ID: route, Type: ConnAmneziaWG}},
-			position:    1,
+			connPos:     1,
 		},
 		{
 			name: "bound_router_interface",
@@ -88,12 +107,12 @@ func TestGeoIPDownloadRouteSelectionAndOwnership(t *testing.T) {
 			connections: []Connection{
 				{ID: route, Type: ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "synthetic0"}},
 			},
-			position: 1,
+			connPos: 1,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := Config{GeoIP: GeoIP{DownloadVia: tt.id}, Connections: tt.connections, Subscriptions: tt.feeds}
-			got, err := cfg.GeoIPDownloadConnection()
+			got, err := cfg.GeoIPDownloadRoute()
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Errorf("unexpected error: %v", err)
@@ -101,12 +120,19 @@ func TestGeoIPDownloadRouteSelectionAndOwnership(t *testing.T) {
 			} else if err == nil || err.Error() != tt.wantErr {
 				t.Errorf("error = %v, want %q", err, tt.wantErr)
 			}
-			var want *Connection
-			if tt.position > 0 {
-				want = &cfg.Connections[tt.position-1]
+			var wantConn *Connection
+			if tt.connPos > 0 {
+				wantConn = &cfg.Connections[tt.connPos-1]
 			}
-			if got != want {
-				t.Errorf("connection = %p, want original config element %p", got, want)
+			var wantSub *Subscription
+			if tt.feedPos > 0 {
+				wantSub = &cfg.Subscriptions[tt.feedPos-1]
+			}
+			if got.Connection != wantConn {
+				t.Errorf("connection = %p, want original config element %p", got.Connection, wantConn)
+			}
+			if got.Subscription != wantSub {
+				t.Errorf("subscription = %p, want original config element %p", got.Subscription, wantSub)
 			}
 		})
 	}

@@ -5,7 +5,7 @@ import { canonicalEntry, connectionAvailable, disabledEntryKeys, entryIdentity, 
 import { connectionChain, connectionDetourError } from '../domain/connectionDraft.ts'
 import { dnsTunnelError, dnsUDPListenerConflict, dnsUDPOptInAvailable, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL, validDNSUDPEndpoint } from '../domain/dnsSettings.ts'
 import { inspectFakeIPGroup } from '../domain/fakeIP.ts'
-import { isGeoDownloadConnection } from '../domain/geoip.ts'
+import { isGeoDownloadConnection, isGeoDownloadExit, isGeoDownloadSubscription } from '../domain/geoip.ts'
 import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../domain/groups.ts'
 import { inNet, isLANClientIP, isLANNetworkCIDR } from '../domain/lanDiscovery.ts'
 import { validInterfaceName, validWANName } from '../domain/interfaceRoles.ts'
@@ -280,9 +280,10 @@ function validate(config: Config) {
     const error = connectionDetourError(connections, c) ?? wireGuardError(c)
     if (error) throw new Error(error)
   }
-  const subIds = (config.subscriptions ?? []).map(s => s.id)
+  const subscriptions = config.subscriptions ?? []
+  const subIds = subscriptions.map(s => s.id)
   if (new Set(subIds).size !== subIds.length || subIds.some(id => !id || ids.includes(id))) throw new Error('Subscription IDs must be unique and distinct from connections')
-  for (const [index, sub] of config.subscriptions?.entries() ?? []) {
+  for (const [index, sub] of subscriptions.entries()) {
     const { error } = parseSubscriptionUserAgent(sub.user_agent ?? '')
     if (error) {
       const reason = error === 'length' ? `User-Agent cannot exceed ${subscriptionUserAgentMaxBytes} bytes` : 'User-Agent cannot contain control characters'
@@ -291,8 +292,14 @@ function validate(config: Config) {
   }
   const targets = new Set([...ids, ...subIds, 'direct', 'block'])
   const via = config.geoip?.download_via
-  if (via != null && via !== '' && via !== 'direct' && !connections.some(c => c.id === via && isGeoDownloadConnection(c))) {
-    throw new Error('geoip.download_via: choose Direct or a standalone connection that supports HTTP downloads')
+  if (
+    via != null &&
+    via !== '' &&
+    via !== 'direct' &&
+    !connections.some(c => c.id === via && isGeoDownloadConnection(c)) &&
+    !subscriptions.some(s => s.id === via && isGeoDownloadSubscription(s))
+  ) {
+    throw new Error('geoip.download_via: choose Direct, a standalone connection that supports HTTP downloads, or a subscription')
   }
   const profiles = config.ndms_profiles ?? []
   if (config.ndms_policy && profiles.length) throw new Error('ndms_policy and ndms_profiles cannot be used together')
@@ -488,6 +495,29 @@ export function createDemo(now: () => number = () => Date.now()) {
         checked: remote ? telemetry.started : undefined, updated: remote ? telemetry.started : undefined }
     }) }
   }
+  function geoRouteError(via: string): string | undefined {
+    const connections = saved.connections ?? []
+    const sub = saved.subscriptions?.find(s => s.id === via)
+    if (sub) {
+      if (sub.disabled) return `GeoIP download via "${via}": subscription is disabled`
+      if (sub.selection_required) return `GeoIP download via "${via}": subscription requires selecting a connection`
+      const active = simulatedSubscription(saved, sub).active
+      const member = active !== 'block' ? connections.find(c => c.id === active) : undefined
+      if (!member || !connectionAvailable(connections, member)) {
+        return `GeoIP download via "${via}": subscription has no active exit`
+      }
+      if (!isGeoDownloadExit(member)) {
+        return `GeoIP download via "${via}": active exit is not a TCP-capable tunnel`
+      }
+      return undefined
+    }
+    const connection = connections.find(c => c.id === via)
+    if (!connection || !connectionAvailable(connections, connection)) {
+      const issue = !connection ? 'connection is unavailable' : connection.disabled ? 'connection is disabled' : 'detour carrier is unavailable'
+      return `GeoIP download via "${via}": ${issue}`
+    }
+    return undefined
+  }
   // Simulate availability on the applied route without reading files or making requests.
   function syncGeo(id = ''): string | undefined {
     const via = saved.geoip.download_via
@@ -496,12 +526,8 @@ export function createDemo(now: () => number = () => Date.now()) {
       if (id ? db.id !== id : !db.enabled) continue
       if (!db.file) {
         if (checkRoute) {
-          const connections = saved.connections ?? []
-          const connection = connections.find(c => c.id === via)
-          if (!connection || !connectionAvailable(connections, connection)) {
-            const issue = !connection ? 'connection is unavailable' : connection.disabled ? 'connection is disabled' : 'detour carrier is unavailable'
-            return `GeoIP download via "${via}": ${issue}`
-          }
+          const error = geoRouteError(via!)
+          if (error) return error
           checkRoute = false
         }
         fetched.add(db.id)

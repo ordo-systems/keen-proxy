@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -679,5 +680,247 @@ func TestGeoDownloadResolverUsesOnlyPinnedEncryptedUpstreams(t *testing.T) {
 	if len(cfg.Upstreams) != 2 || cfg.Upstreams[0].Host != "pinned.example" || cfg.Upstreams[1].Host != "2001:db8::1" ||
 		cfg.Fallback != "" || cfg.DirectFallback || cfg.ClientIPUpstream != nil || !cfg.RequireBootstrap {
 		t.Fatalf("routed GeoIP resolver inherited unsafe DNS policy: %+v", cfg)
+	}
+}
+
+func TestGeoDownloadViaSubscription(t *testing.T) {
+	if engine.BuildVariant == "lite" {
+		t.Skip("HTTP outbound is only registered in the full build")
+	}
+	const (
+		dohIP   = "192.0.2.20"
+		assetIP = "192.0.2.21"
+	)
+	mmdb1 := geoBody(t, "DE")
+	mmdb2 := geoBody(t, "FI")
+	var currentBody atomic.Pointer[[]byte]
+	currentBody.Store(&mmdb1)
+	var literalHits atomic.Int32
+	srv := geoFixtureTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host := strings.Split(r.Host, ":")[0]
+		switch host {
+		case "resolver.geo.test":
+			raw, _ := io.ReadAll(r.Body)
+			q := new(dns.Msg)
+			if err := q.Unpack(raw); err != nil || len(q.Question) != 1 {
+				http.Error(w, "invalid query", http.StatusBadRequest)
+				return
+			}
+			resp := new(dns.Msg)
+			resp.SetReply(q)
+			if q.Question[0].Name == "asset.geo.test." && q.Question[0].Qtype == dns.TypeA {
+				resp.Answer = append(resp.Answer, &dns.A{
+					Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP(assetIP),
+				})
+			}
+			out, _ := resp.Pack()
+			w.Header().Set("Content-Type", "application/dns-message")
+			w.Write(out)
+		case "asset.geo.test":
+			w.Write(*currentBody.Load())
+		case "127.0.0.1":
+			literalHits.Add(1)
+			w.Write(mmdb1)
+		default:
+			http.Error(w, "unexpected host", http.StatusBadRequest)
+		}
+	}))
+
+	newMemberProxy := func(hits *atomic.Int32) *httptest.Server {
+		p := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host, port, err := net.SplitHostPort(r.Host)
+			if err != nil || r.Method != http.MethodConnect || port != "443" || (host != dohIP && host != assetIP) {
+				http.Error(w, "unexpected target", http.StatusBadRequest)
+				return
+			}
+			hits.Add(1)
+			remote, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				http.Error(w, "cannot reach test origin", http.StatusBadGateway)
+				return
+			}
+			defer remote.Close()
+			conn, rw, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			fmt.Fprint(rw, "HTTP/1.1 200 Connection Established\r\n\r\n")
+			rw.Flush()
+			go func() {
+				io.Copy(remote, rw.Reader)
+				remote.Close()
+			}()
+			io.Copy(conn, remote)
+		}))
+		t.Cleanup(p.Close)
+		return p
+	}
+
+	var proxy1Hits, proxy2Hits atomic.Int32
+	proxy1 := newMemberProxy(&proxy1Hits)
+	proxy2 := newMemberProxy(&proxy2Hits)
+
+	d, cfg := geoDownloadDaemon(t)
+	d.geoStore.Client = srv.Client()
+	cfg.DNS.Upstreams = []string{"https://resolver.geo.test/dns-query"}
+	cfg.DNS.Bootstrap = map[string]string{"resolver.geo.test": dohIP}
+	cfg.GeoIP.DownloadVia = "feed"
+	cfg.GeoIP.Databases = append(cfg.GeoIP.Databases,
+		model.GeoIPDatabase{ID: "sub-db", URL: "https://asset.geo.test/db.mmdb"},
+		model.GeoIPDatabase{ID: "literal", URL: srv.URL + "/literal"},
+	)
+	cfg.Subscriptions = []model.Subscription{{
+		ID:   "feed",
+		Name: "Feed",
+		URL:  "https://feed.example/list",
+		Mode: model.SubscriptionAuto,
+	}}
+	cfg.Connections = []model.Connection{
+		{
+			ID: "m1", Subscription: "feed", Type: model.ConnSingBox,
+			Outbound: map[string]any{"type": "http", "server": "127.0.0.1", "server_port": proxy1.Listener.Addr().(*net.TCPAddr).Port},
+		},
+		{
+			ID: "m2", Subscription: "feed", Type: model.ConnSingBox,
+			Outbound: map[string]any{"type": "http", "server": "127.0.0.1", "server_port": proxy2.Listener.Addr().(*net.TCPAddr).Port},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := d.Apply(ctx, cfg); err != nil {
+		t.Fatal(err)
+	}
+	// Compiled subscription members use subscription-egress, which blocks loopback
+	// proxy servers; swap the engine outbounds so local CONNECT proxies can verify
+	// live selector resolution and member reselection end-to-end.
+	rawEngine, err := json.Marshal(map[string]any{"outbounds": []map[string]any{
+		{"type": "http", "tag": "m1", "server": "127.0.0.1", "server_port": proxy1.Listener.Addr().(*net.TCPAddr).Port},
+		{"type": "http", "tag": "m2", "server": "127.0.0.1", "server_port": proxy2.Listener.Addr().(*net.TCPAddr).Port},
+		{"type": "socks", "tag": "udp-only", "server": "127.0.0.1", "server_port": 1, "network": "udp"},
+		{"type": "direct", "tag": model.TargetDirect},
+		{"type": "block", "tag": model.TargetBlock},
+		{"type": "selector", "tag": compile.SubscriptionTagPrefix + "feed", "outbounds": []string{"m1", "m2", "udp-only", model.TargetDirect}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.eng.Apply(rawEngine); err != nil {
+		t.Fatal(err)
+	}
+
+	// First download goes through the active subscription member (m1).
+	if err := d.UpdateGeo(ctx, "sub-db"); err != nil {
+		t.Fatalf("download via subscription active member m1 failed: %v", err)
+	}
+	if proxy1Hits.Load() == 0 || proxy2Hits.Load() != 0 {
+		t.Fatalf("unexpected member hits after initial download: m1=%d m2=%d", proxy1Hits.Load(), proxy2Hits.Load())
+	}
+	if got, err := os.ReadFile(d.geoStore.Path("sub-db")); err != nil || !bytes.Equal(got, mmdb1) {
+		t.Fatalf("m1 asset not installed: %v", err)
+	}
+
+	// Reselecting the subscription selector routes the next download through m2.
+	p1Before := proxy1Hits.Load()
+	if !d.eng.Select(compile.SubscriptionTagPrefix+"feed", "m2") {
+		t.Fatal("could not reselect subscription member m2")
+	}
+	currentBody.Store(&mmdb2)
+	if err := d.UpdateGeo(ctx, "sub-db"); err != nil {
+		t.Fatalf("download via reselected subscription member m2 failed: %v", err)
+	}
+	if proxy1Hits.Load() != p1Before || proxy2Hits.Load() == 0 {
+		t.Fatalf("reselected member m2 was not used: m1=%d (was %d) m2=%d", proxy1Hits.Load(), p1Before, proxy2Hits.Load())
+	}
+	if got, err := os.ReadFile(d.geoStore.Path("sub-db")); err != nil || !bytes.Equal(got, mmdb2) {
+		t.Fatalf("m2 asset not installed: %v", err)
+	}
+
+	// Non-TCP or direct selector target is rejected without falling back to direct.
+	lastGood := geoBody(t, "NL")
+	if err := os.WriteFile(d.geoStore.Path("literal"), lastGood, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !d.eng.Select(compile.SubscriptionTagPrefix+"feed", "udp-only") {
+		t.Fatal("could not select udp-only member")
+	}
+	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "not a running TCP exit") {
+		t.Fatalf("want non-TCP active exit error, got %v", err)
+	}
+	if !d.eng.Select(compile.SubscriptionTagPrefix+"feed", model.TargetDirect) {
+		t.Fatal("could not select direct outbound in selector")
+	}
+	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "not a running TCP exit") {
+		t.Fatalf("want direct active exit rejection, got %v", err)
+	}
+
+	// Empty subscription (no active members) fails without direct fallback.
+	empty := d.Config()
+	empty.Connections = nil
+	if err := d.Apply(ctx, empty); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "has no active exit") {
+		t.Fatalf("want no active exit error, got %v", err)
+	}
+
+	// Selection-required subscription fails without direct fallback.
+	needSelect := d.Config()
+	needSelect.Subscriptions[0].Mode = model.SubscriptionManual
+	needSelect.Subscriptions[0].SelectionRequired = true
+	if err := d.Apply(ctx, needSelect); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "requires selecting a connection") {
+		t.Fatalf("want selection required error, got %v", err)
+	}
+
+	// Disabled subscription fails without direct fallback.
+	disabled := d.Config()
+	disabled.Subscriptions[0].Disabled = true
+	disabled.Subscriptions[0].Mode = model.SubscriptionAuto
+	disabled.Subscriptions[0].SelectionRequired = false
+	if err := d.Apply(ctx, disabled); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpdateGeo(ctx, "literal"); err == nil || !strings.Contains(err.Error(), "is disabled") {
+		t.Fatalf("want disabled subscription error, got %v", err)
+	}
+
+	if literalHits.Load() != 0 {
+		t.Fatalf("unavailable subscription fell back to direct: %d hits", literalHits.Load())
+	}
+	if got, err := os.ReadFile(d.geoStore.Path("literal")); err != nil || !bytes.Equal(got, lastGood) {
+		t.Fatalf("failed subscription downloads damaged last good database: %v", err)
+	}
+}
+
+func TestGeoDownloadSubscriptionInUse(t *testing.T) {
+	const feed = "feed"
+	for _, tc := range []struct {
+		name string
+		via  string
+		want bool
+	}{
+		{"targets_feed", feed, true},
+		{"targets_other", "other", false},
+		{"targets_direct", model.TargetDirect, false},
+		{"unset", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := &Daemon{cfg: &model.Config{
+				Subscriptions: []model.Subscription{{ID: feed}},
+				GeoIP:         model.GeoIP{DownloadVia: tc.via},
+			}}
+			d.mu.Lock()
+			got := d.subscriptionInUseLocked(feed)
+			d.mu.Unlock()
+			if got != tc.want {
+				t.Fatalf("subscriptionInUseLocked(%q) = %t, want %t", feed, got, tc.want)
+			}
+		})
 	}
 }

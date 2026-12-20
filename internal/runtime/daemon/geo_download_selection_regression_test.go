@@ -206,4 +206,50 @@ func TestGeoDownloadInputChangesRegression(t *testing.T) {
 			t.Fatal("first policy was not recognized as a change")
 		}
 	})
+	t.Run("subscription_route_changes", func(t *testing.T) {
+		subConfig := func() *model.Config {
+			c := config("feed")
+			c.Subscriptions = []model.Subscription{{
+				ID: "feed", Name: "Feed", URL: "https://feed.example/list",
+				Mode: model.SubscriptionManual, Selected: "m1", ManualBackups: []string{"m2"},
+			}}
+			c.Connections = append(c.Connections,
+				model.Connection{ID: "m1", Name: "One", Subscription: "feed", Type: model.ConnLink, Link: "vless://one@192.0.2.1:443"},
+				model.Connection{ID: "m2", Name: "Two", Subscription: "feed", Type: model.ConnLink, Link: "vless://two@192.0.2.2:443"},
+			)
+			return c
+		}
+		for _, tc := range []struct {
+			name string
+			edit func(*model.Config)
+			want bool
+		}{
+			{"cosmetic_subscription_and_member_edits", func(c *model.Config) {
+				c.Subscriptions[0].Name = "Renamed"
+				c.Subscriptions[0].URL = "https://feed.example/other"
+				c.Subscriptions[0].AutoUpdate = true
+				c.Subscriptions[0].RefreshInterval = 900
+				c.Subscriptions[0].UserAgent = "Custom/1"
+				c.Subscriptions[0].SendHWID = true
+				c.Connections[2].Name = "Renamed One"
+			}, false},
+			{"subscription_disabled", func(c *model.Config) {
+				c.Subscriptions[0].Disabled = true
+			}, true},
+			{"subscription_selected_member_changed", func(c *model.Config) {
+				c.Subscriptions[0].Selected = "m2"
+			}, true},
+			{"subscription_member_credentials_changed", func(c *model.Config) {
+				c.Connections[2].Link = "vless://rotated@192.0.2.1:443"
+			}, true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				prev, next := subConfig(), subConfig()
+				tc.edit(next)
+				if got := geoDownloadChanged(prev, next); got != tc.want {
+					t.Fatalf("download policy changed = %t, want %t", got, tc.want)
+				}
+			})
+		}
+	})
 }

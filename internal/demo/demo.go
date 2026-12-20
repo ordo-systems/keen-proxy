@@ -546,7 +546,7 @@ func (d *Demo) syncGeoRemotesLocked(databases []model.GeoIPDatabase, includeDisa
 			continue
 		}
 		if checkRoute {
-			if issue := demoConnectionIssue(d.cfg, via); issue != "" {
+			if issue := demoGeoDownloadIssue(d.cfg, via); issue != "" {
 				return fmt.Errorf("GeoIP download via %q: %s", via, issue)
 			}
 			checkRoute = false
@@ -557,6 +557,34 @@ func (d *Demo) syncGeoRemotesLocked(databases []model.GeoIPDatabase, includeDisa
 		d.geoFetched[db.ID] = true
 	}
 	return nil
+}
+
+func demoGeoDownloadIssue(cfg *model.Config, via string) string {
+	if sub := cfg.SubscriptionByID(via); sub != nil {
+		if sub.Disabled {
+			return "subscription is disabled"
+		}
+		if sub.SelectionRequired {
+			return "subscription requires selecting a connection"
+		}
+		active := demoActive(cfg, via)
+		if active == "" || active == model.TargetBlock {
+			return "subscription has no active exit"
+		}
+		if issue := demoConnectionIssue(cfg, active); issue != "" {
+			return issue
+		}
+		for i := range cfg.Connections {
+			if cfg.Connections[i].ID == active {
+				if !cfg.Connections[i].SupportsGeoIPDownload() {
+					return "active exit is not a TCP-capable tunnel"
+				}
+				return ""
+			}
+		}
+		return "subscription has no active exit"
+	}
+	return demoConnectionIssue(cfg, via)
 }
 
 // LookupGeo answers from the synthetic table for every selected database.

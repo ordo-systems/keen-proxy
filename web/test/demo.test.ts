@@ -436,11 +436,16 @@ test('GeoIP demo rejects invalid download routes without changing the applied ro
   )
   draft.geoip.download_via = 'router-vpn'
   demo.save(draft)
-  for (const id of ['block', 'missing', 'FI', 'failover-fi', 'sub-demo', 'sub-demo-a1', 'selector', 'direct-outbound', 'udp-only']) {
+  for (const id of ['block', 'missing', 'FI', 'failover-fi', 'sub-demo-a1', 'selector', 'direct-outbound', 'udp-only']) {
     draft.geoip.download_via = id
     assert.throws(() => demo.save(draft), /geoip\.download_via/)
     assert.equal(demo.config().geoip.download_via, 'router-vpn')
   }
+  draft.geoip.download_via = 'sub-demo'
+  assert.equal(demo.save(draft).geoip.download_via, 'sub-demo')
+  draft.subscriptions = draft.subscriptions!.filter(s => s.id !== 'sub-demo')
+  assert.throws(() => demo.save(draft), /geoip\.download_via/)
+  draft.subscriptions = demo.config().subscriptions
   draft.geoip.download_via = 'router-vpn'
   draft.connections = draft.connections!.filter(c => c.id !== 'router-vpn')
   assert.throws(() => demo.save(draft), /geoip\.download_via/)
@@ -448,6 +453,72 @@ test('GeoIP demo rejects invalid download routes without changing the applied ro
   assert.equal(demo.save(draft).geoip.download_via, 'direct')
   delete draft.geoip.download_via
   assert.equal(demo.save(draft).geoip.download_via, undefined)
+})
+
+test('GeoIP demo downloads through a subscription use its active exit without falling back to Direct', () => {
+  const demo = createDemo()
+  const draft = demo.config()
+  const sub = draft.subscriptions!.find(s => s.id === 'sub-demo')!
+  draft.geoip.download_via = sub.id
+  draft.geoip.databases.push({ id: 'local', enabled: true, file: '/opt/etc/demo.mmdb' })
+
+  assert.equal(demo.save(draft).geoip.download_via, sub.id)
+  const activeRun = demo.updateGeo('runetfreedom-ru')
+  assert.equal(activeRun.error, undefined)
+  assert.equal(activeRun.databases.find(db => db.id === 'runetfreedom-ru')?.present, true)
+
+  sub.disabled = true
+  demo.save(draft)
+  const disabledRun = demo.updateGeo('ip-location-db')
+  assert.match(disabledRun.error ?? '', /"sub-demo": subscription is disabled/)
+  assert.equal(disabledRun.databases.find(db => db.id === 'ip-location-db')?.present, false)
+  assert.equal(demo.updateGeo('local').error, undefined)
+
+  sub.disabled = false
+  sub.mode = 'manual'
+  sub.selection_required = true
+  delete sub.selected
+  demo.save(draft)
+  const needsSelection = demo.updateGeo('ip-location-db')
+  assert.match(needsSelection.error ?? '', /"sub-demo": subscription requires selecting a connection/)
+  assert.equal(needsSelection.databases.find(db => db.id === 'ip-location-db')?.present, false)
+
+  sub.selection_required = false
+  sub.selected = 'sub-demo-a1'
+  const memberA = draft.connections!.find(c => c.id === 'sub-demo-a1')!
+  memberA.disabled = true
+  demo.save(draft)
+  const disabledSelected = demo.updateGeo('ip-location-db')
+  assert.match(disabledSelected.error ?? '', /"sub-demo": subscription has no active exit/)
+  assert.equal(disabledSelected.databases.find(db => db.id === 'ip-location-db')?.present, false)
+
+  sub.selected = 'sub-demo-b2'
+  demo.save(draft)
+  const manualOk = demo.updateGeo('ip-location-db')
+  assert.equal(manualOk.error, undefined)
+  assert.equal(manualOk.databases.find(db => db.id === 'ip-location-db')?.present, true)
+
+  sub.mode = 'auto'
+  delete sub.selected
+  for (const c of draft.connections!) {
+    if (c.subscription === sub.id) c.disabled = true
+  }
+  demo.save(draft)
+  const emptyAuto = demo.updateGeo('loyalsoldier')
+  assert.match(emptyAuto.error ?? '', /"sub-demo": subscription has no active exit/)
+  assert.equal(emptyAuto.databases.find(db => db.id === 'loyalsoldier')?.present, false)
+
+  draft.connections!.push({
+    id: 'sub-demo-udp',
+    name: 'UDP only',
+    type: 'singbox',
+    subscription: sub.id,
+    outbound: { type: 'socks', server: '192.0.2.10', server_port: 1080, network: 'udp' },
+  })
+  demo.save(draft)
+  const udpOnly = demo.updateGeo('loyalsoldier')
+  assert.match(udpOnly.error ?? '', /"sub-demo": active exit is not a TCP-capable tunnel/)
+  assert.equal(udpOnly.databases.find(db => db.id === 'loyalsoldier')?.present, false)
 })
 
 test('GeoIP demo downloads use the applied choice without a disabled connection fallback', () => {

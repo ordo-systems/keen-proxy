@@ -157,8 +157,8 @@ func (d *Daemon) subStateLocked(id string) *subState {
 	return d.subscriptions.ensureStateLocked(id)
 }
 
-// subscriptionInUseLocked reports whether routing currently targets the
-// subscription, so failure-triggered refreshes only watch feeds that matter.
+// subscriptionInUseLocked reports whether routing or GeoIP downloads currently
+// target the subscription, so failure-triggered refreshes only watch feeds that matter.
 func (d *Daemon) subscriptionInUseLocked(id string) bool {
 	cfg := d.cfg
 	for _, g := range cfg.Groups {
@@ -176,7 +176,7 @@ func (d *Daemon) subscriptionInUseLocked(id string) bool {
 			return true
 		}
 	}
-	return cfg.DNS.Route == "connection" && cfg.DNS.Connection == id
+	return (cfg.DNS.Route == "connection" && cfg.DNS.Connection == id) || cfg.GeoIP.DownloadVia == id
 }
 
 // subscriptionDownLocked reports sustained failure of every enabled member.

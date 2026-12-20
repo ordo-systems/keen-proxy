@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.2.1](https://github.com/ordo-systems/keen-proxy/compare/v1.2.0...v1.2.1) (2026-12-20)
+
+
+### Features
+
+* **diagnostics:** log redacted feed egress rejection stage ([#296](https://github.com/ordo-systems/keen-proxy/issues/296)) ([ae9c126](https://github.com/ordo-systems/keen-proxy/commit/ae9c126bd46560cd9dd345d968aa6ad3bf7b10d1))
+* **geoip:** support subscriptions in geoip.download_via ([#297](https://github.com/ordo-systems/keen-proxy/issues/297)) ([eb6dce0](https://github.com/ordo-systems/keen-proxy/commit/eb6dce0371162a6f3ae5da8f4cdef48a0cf061ec))
+
+
+### Miscellaneous Chores
+
+* **release:** target 1.2.1 and document geoip.download_via rollback ([#302](https://github.com/ordo-systems/keen-proxy/issues/302)) ([d72999f](https://github.com/ordo-systems/keen-proxy/commit/d72999fcc1d0f002b0ad8c37fc2611050e82ae42)), closes [#298](https://github.com/ordo-systems/keen-proxy/issues/298)
+
 ## [1.2.0](https://github.com/ordo-systems/keen-proxy/compare/v1.1.1...v1.2.0) (2026-12-19)
 
 

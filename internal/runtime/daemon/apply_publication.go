@@ -54,15 +54,7 @@ func (d *Daemon) invalidateAppliedProbeEvidenceLocked(prev, cfg *model.Config) {
 		return
 	}
 	targetChanged := prev.Failover.URL != cfg.Failover.URL
-	if targetChanged || probeDNSPolicyChanged(prev, cfg) {
-		d.probeTargetGeneration++
-		d.probeAddr = probeAddress{}
-		d.dnsRecovery = dnsRecovery{}
-	}
-	if targetChanged {
-		clear(d.health)
-		clear(d.allDown)
-	}
+	d.failover.invalidateProbeEvidenceLocked(targetChanged, probeDNSPolicyChanged(prev, cfg))
 }
 
 // probeDNSPolicyChanged tests resolver and route authority, not listener-only

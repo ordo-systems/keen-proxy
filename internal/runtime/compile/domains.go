@@ -1,8 +1,6 @@
 package compile
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"iter"
 	"net/netip"
@@ -13,20 +11,18 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/ruletags"
 )
 
 const (
-	dnsTagPrefix  = "dns-"
-	dnsDigestSize = 8
+	dnsTagPrefix  = ruletags.DNSTagPrefix
+	dnsDigestSize = ruletags.DNSDigestSize
 )
 
 // DomainTag changes with group content relevant to the legacy fallback, not
 // with binary route attachments or the group's position.
 func DomainTag(g model.Group) string {
-	g.NativeRuleSets = nil
-	raw, _ := json.Marshal(g)
-	sum := sha256.Sum256(raw)
-	return dnsTagPrefix + hex.EncodeToString(sum[:dnsDigestSize])
+	return ruletags.DomainTag(g)
 }
 
 // IsDNSRuleSetFilename identifies the namespace owned by DNS fallback sets.

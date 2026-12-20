@@ -102,7 +102,7 @@ func (d *Daemon) applyWatchdogNeighborCoreLocked(ctx context.Context, out compil
 	// Keep DNS from answering through the old policy after rule-set
 	// publication or a core restart changes that policy's dependencies.
 	d.fenceFakeIPRecoveryLocked()
-	previousChains := d.chains
+	previousChains := d.failover.chainsLocked()
 	if err := d.publishCompiledLocked(out); err != nil {
 		d.neighbors = previous
 		d.dependenciesPending = true
@@ -123,7 +123,7 @@ func (d *Daemon) applyWatchdogNeighborCoreLocked(ctx context.Context, out compil
 	d.log.Error("restart sing-box", "err", err)
 	if out.InlineClientRules {
 		d.neighbors = previous
-		d.chains = previousChains
+		d.failover.setChainsLocked(previousChains)
 		d.dependenciesPending = true
 		// Keep interception for the accepted plan until retry. It
 		// cannot cover a newly learned IP outside that plan.

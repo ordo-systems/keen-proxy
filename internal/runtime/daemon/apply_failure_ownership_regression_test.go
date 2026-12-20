@@ -121,7 +121,7 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 		d.plan.Interfaces = []string{"fixture-lan"} // no neighbor refresh
 		active := map[string]string{"fixture-feed": "old"}
 		healthState := map[string]*health{"old": {known: true, ok: true}}
-		d.active, d.health = active, healthState
+		d.failover.restoreSelectionsLocked(failoverSelectionSnapshot{active: active, health: healthState})
 		reads := 0
 		d.readTopology = func(*model.Config) (topology.Topology, error) {
 			reads++
@@ -137,12 +137,12 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 		err := run(d, actor, &candidate, false)
 		var rejected *compile.WireGuardError
 		if !errors.As(err, &rejected) || reads != 1 || d.live.Load() != previous || d.cfg != previous ||
-			d.active["fixture-feed"] != "old" || d.health["old"] == nil {
-			t.Fatalf("compile rejection = %v, topology reads = %d, active = %v, health = %v", err, reads, d.active, d.health)
+			d.failover.activeLocked("fixture-feed") != "old" || d.failover.healthLocked("old") == nil {
+			t.Fatalf("compile rejection = %v, topology reads = %d, active = %v, health = %v", err, reads, d.failover.active, d.failover.health)
 		}
 		active["after"] = "retained"
 		healthState["after"] = &health{}
-		if d.active["after"] != "retained" || d.health["after"] != healthState["after"] {
+		if d.failover.activeLocked("after") != "retained" || d.failover.healthLocked("after") != healthState["after"] {
 			t.Fatal("compile rejection did not restore the original map ownership")
 		}
 		applyFailureFixtureAudit(t, d, "Configuration rejected", reason+" (from 192.0.2.21)")

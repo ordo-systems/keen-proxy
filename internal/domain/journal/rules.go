@@ -9,16 +9,7 @@ import (
 	"strings"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
-)
-
-// Rule-set tags emitted by internal/runtime/compile.
-const (
-	tagGroup         = "group-"
-	tagClientOff     = "clients-off"
-	tagClientFull    = "clients-full-"
-	tagClientSplt    = "clients-split"
-	tagClientProfile = "clients-profile-"
+	"github.com/ordo-systems/keen-proxy/internal/domain/ruletags"
 )
 
 var (
@@ -59,7 +50,7 @@ func DescribeRuleWithClientClasses(cfg *model.Config, rule string, classBases ma
 			t = base
 		}
 		switch {
-		case t == tagClientOff:
+		case t == ruletags.ClientOffTag:
 			// Bound Full Direct shares the base Direct rule with OFF,
 			// but only Full Direct can have a bound class.
 			if bound {
@@ -67,28 +58,28 @@ func DescribeRuleWithClientClasses(cfg *model.Config, rule string, classBases ma
 			} else {
 				who = "device excluded"
 			}
-		case strings.HasPrefix(t, tagClientFull):
+		case strings.HasPrefix(t, ruletags.ClientFullTagPrefix):
 			who = "device in full tunnel"
-		case t == tagClientSplt:
+		case t == ruletags.ClientSplitTag:
 			who = "device"
-		case strings.HasPrefix(t, tagClientProfile):
+		case strings.HasPrefix(t, ruletags.ClientProfileTagPrefix):
 			who = "device"
-			index, err := strconv.Atoi(strings.TrimPrefix(t, tagClientProfile))
+			index, err := strconv.Atoi(strings.TrimPrefix(t, ruletags.ClientProfileTagPrefix))
 			if err == nil && cfg != nil && index >= 0 && index < len(cfg.NDMSProfiles) {
 				profile = &cfg.NDMSProfiles[index]
 			}
-		case strings.HasPrefix(t, tagGroup):
+		case strings.HasPrefix(t, ruletags.GroupTagPrefix):
 			what = groupByIndex(cfg, t)
-		case strings.HasPrefix(t, "dns-"):
+		case strings.HasPrefix(t, ruletags.DNSTagPrefix):
 			for g := range eligibleGroups(cfg, profile) {
-				if compile.DomainTag(*g) == t {
+				if ruletags.DomainTag(*g) == t {
 					what = "DNS IP fallback: group «" + g.Name + "»"
 					break
 				}
 			}
-		case strings.HasPrefix(t, compile.NativeRuleSetTagPrefix):
+		case strings.HasPrefix(t, ruletags.NativeRuleSetTagPrefix):
 			what = nativeSRSGroup(cfg, profile, tags)
-		case strings.HasPrefix(t, compile.CountryTagPrefix), strings.HasPrefix(t, compile.CategoryTagPrefix):
+		case strings.HasPrefix(t, ruletags.CountryTagPrefix), strings.HasPrefix(t, ruletags.CategoryTagPrefix):
 			what = countryGroup(cfg, profile, tags, invert)
 		}
 	}
@@ -113,7 +104,7 @@ func DescribeRuleWithClientClasses(cfg *model.Config, rule string, classBases ma
 }
 
 func groupByIndex(cfg *model.Config, tag string) string {
-	i, err := strconv.Atoi(strings.TrimPrefix(tag, tagGroup))
+	i, err := strconv.Atoi(strings.TrimPrefix(tag, ruletags.GroupTagPrefix))
 	if err != nil || cfg == nil || i < 0 || i >= len(cfg.Groups) {
 		return "group " + tag
 	}
@@ -153,7 +144,7 @@ group:
 				if source.ID != id {
 					continue
 				}
-				tag := compile.NativeRuleSetTagPrefix + source.Digest
+				tag := ruletags.NativeRuleSetTagPrefix + source.Digest
 				if slices.Contains(tags[:n], tag) {
 					break
 				}
@@ -176,10 +167,10 @@ group:
 func countryGroup(cfg *model.Config, profile *model.NDMSProfile, tags []string, invert bool) string {
 	var codes, cats []string
 	for _, t := range tags {
-		if c, ok := strings.CutPrefix(t, compile.CategoryTagPrefix); ok {
+		if c, ok := strings.CutPrefix(t, ruletags.CategoryTagPrefix); ok {
 			cats = append(cats, strings.ToUpper(c))
 		} else {
-			codes = append(codes, strings.ToUpper(strings.TrimPrefix(t, compile.CountryTagPrefix)))
+			codes = append(codes, strings.ToUpper(strings.TrimPrefix(t, ruletags.CountryTagPrefix)))
 		}
 	}
 	all := strings.Join(append(append([]string{}, codes...), cats...), ", ")

@@ -86,14 +86,14 @@ func TestFailoverInfoExposesUnknownDiagnosticSeparately(t *testing.T) {
 		cfg: &model.Config{
 			Connections: []model.Connection{{ID: "vpn", Name: "VPN"}},
 		},
-		failoverRuntime: failoverRuntime{
+		failover: failoverRuntime{
 			chains: []compile.FailoverChain{{ID: "vpn", Tag: "fc-vpn", Chain: []string{"vpn", model.TargetDirect}}},
 			active: map[string]string{"vpn": "vpn"},
 			health: map[string]*health{"vpn": {}},
 		},
 	}
-	d.health["vpn"].record(true, 25*time.Millisecond, "", t0)
-	d.health["vpn"].recordUnknown("probe address probe.example did not resolve: protected DNS returned SERVFAIL", t0.Add(10*time.Second))
+	d.failover.healthLocked("vpn").record(true, 25*time.Millisecond, "", t0)
+	d.failover.healthLocked("vpn").recordUnknown("probe address probe.example did not resolve: protected DNS returned SERVFAIL", t0.Add(10*time.Second))
 
 	d.mu.Lock()
 	_, hs := d.failoverInfoLocked()
@@ -685,13 +685,13 @@ func TestFailoverDiscardsProbeCycleAfterDependencyReplacement(t *testing.T) {
 			}
 			d.log = slog.New(slog.DiscardHandler)
 			d.journals = journal.NewSet("")
-			d.chains = []compile.FailoverChain{{ID: "vpn", Tag: "fc-vpn", Chain: []string{"vpn", model.TargetDirect}}}
-			d.active = map[string]string{"vpn": "vpn"}
+			d.failover.setChainsLocked([]compile.FailoverChain{{ID: "vpn", Tag: "fc-vpn", Chain: []string{"vpn", model.TargetDirect}}})
+			d.failover.active = map[string]string{"vpn": "vpn"}
 			previous := time.Now().Add(-time.Minute)
 			h := &health{}
 			h.record(false, 0, "previous failure", previous)
-			d.health = map[string]*health{"vpn": h}
-			d.allDown = map[string]bool{}
+			d.failover.health = map[string]*health{"vpn": h}
+			d.failover.allDown = map[string]bool{}
 			oldCfg := d.cfg
 			raw := `{"log":{"disabled":true},"outbounds":[{"type":"direct","tag":"vpn"},{"type":"direct","tag":"keep"},{"type":"direct","tag":"direct"},{"type":"selector","tag":"fc-vpn","outbounds":["vpn","direct"],"default":"vpn"}]}`
 			if _, err := d.eng.Apply([]byte(raw)); err != nil {
@@ -740,13 +740,13 @@ func TestFailoverDiscardsProbeCycleAfterDependencyReplacement(t *testing.T) {
 				d.dns = dnsfront.New(dnsfront.Config{})
 				t.Cleanup(func() { _ = d.dns.Close() })
 			case "config":
-				generation, resolver, targetGeneration := d.eng.Generation(), d.dns, d.probeTargetGeneration
+				generation, resolver, targetGeneration := d.eng.Generation(), d.dns, d.failover.probeGenerationLocked()
 				next := d.cfg.Clone()
 				next.Revision = "fixture:new"
 				next.Connections[0].Disabled = true
 				d.cfg = next
 				d.live.Store(next)
-				if d.eng.Generation() != generation || d.dns != resolver || d.probeTargetGeneration != targetGeneration {
+				if d.eng.Generation() != generation || d.dns != resolver || d.failover.probeGenerationLocked() != targetGeneration {
 					d.mu.Unlock()
 					t.Fatal("config swap changed engine, resolver, or target generation")
 				}
@@ -759,15 +759,15 @@ func TestFailoverDiscardsProbeCycleAfterDependencyReplacement(t *testing.T) {
 					d.cfg.Revision != "fixture:new" || !d.cfg.Connections[0].Disabled {
 					t.Errorf("config swap aliased or mutated old snapshot: old=%+v new=%+v", oldCfg, d.cfg)
 				}
-				if keep := d.health["keep"]; keep == nil || (keep.checked.IsZero() && keep.probeChecked.IsZero()) {
+				if keep := d.failover.healthLocked("keep"); keep == nil || (keep.checked.IsZero() && keep.probeChecked.IsZero()) {
 					t.Errorf("config swap cycle did not commit eligible keep health: %+v", keep)
 				}
 			} else {
-				if active := d.active["vpn"]; active != "vpn" {
+				if active := d.failover.activeLocked("vpn"); active != "vpn" {
 					t.Errorf("obsolete HTTP cycle switched selector to %q", active)
 				}
-				if d.health["keep"] != nil {
-					t.Errorf("rejected dependency cycle published keep health: %+v", d.health["keep"])
+				if d.failover.healthLocked("keep") != nil {
+					t.Errorf("rejected dependency cycle published keep health: %+v", d.failover.healthLocked("keep"))
 				}
 			}
 			if !h.checked.Equal(previous) || h.unknown {
@@ -839,11 +839,11 @@ func TestFailoverApplyChangesProbeTargetWithoutRestart(t *testing.T) {
 				t.Fatal(err)
 			}
 			core, resolver := d.eng.Generation(), d.dns
-			oldGeneration := d.probeTargetGeneration
+			oldGeneration := d.failover.probeGenerationLocked()
 			previous := time.Now().Add(-time.Minute)
 			h := &health{}
 			h.record(false, 0, "old target failure", previous)
-			d.health["vpn"] = h
+			d.failover.health["vpn"] = h
 
 			done := make(chan struct{})
 			var oldResult probeResult
@@ -917,7 +917,7 @@ func TestFailoverApplyChangesProbeTargetWithoutRestart(t *testing.T) {
 			}
 
 			dnsUp.Store(false)
-			r := d.probeAllWithTimeouts(t.Context(), []string{"vpn"}, wantURL, d.probeTargetGeneration, time.Second, time.Second)["vpn"]
+			r := d.probeAllWithTimeouts(t.Context(), []string{"vpn"}, wantURL, d.failover.probeGenerationLocked(), time.Second, time.Second)["vpn"]
 			if mode == "rollback" {
 				if r.err != nil || r.unknown || httpHits.Load() != 2 {
 					t.Errorf("rollback lost original target cache: %+v; HTTP hits=%d", r, httpHits.Load())
@@ -940,7 +940,7 @@ func TestManualDNSRecoveryFromBackup(t *testing.T) {
 		ID: "feed", Tag: "subscription-feed", Mode: model.SubscriptionManual,
 		ManualOrder: []string{"a", "c", "b"}, Members: []string{"a", "b", "c", "other"},
 	}}
-	d.active["feed"] = "b"
+	d.failover.setActiveLocked("feed", "b")
 	_, targets := d.dnsRecoveryChainLocked()
 	if !slices.Equal(targets, []string{"b", "a", "c"}) || !slices.Equal(d.subChains[0].ManualOrder, []string{"a", "c", "b"}) {
 		t.Fatalf("recovery targets %v, configured order %v", targets, d.subChains[0].ManualOrder)
@@ -992,22 +992,22 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 				chain = append(chain, model.TargetDirect)
 				failure = "direct"
 			}
-			d.chains = []compile.FailoverChain{
+			d.failover.setChainsLocked([]compile.FailoverChain{
 				{ID: "vpnA", Tag: "fc-vpnA", Chain: chain},
 				{ID: "unrelated", Tag: "fc-unrelated", Chain: []string{"unrelated", "vpnA", model.TargetDirect}},
-			}
-			d.active = map[string]string{"vpnA": "vpnA", "unrelated": "vpnA"}
+			})
+			d.failover.active = map[string]string{"vpnA": "vpnA", "unrelated": "vpnA"}
 			if tt.manualFeed {
-				d.chains = d.chains[1:]
-				delete(d.active, "vpnA")
-				d.active["feed"] = "vpnA"
+				d.failover.setChainsLocked(d.failover.chainsLocked()[1:])
+				d.failover.deleteActiveLocked("vpnA")
+				d.failover.setActiveLocked("feed", "vpnA")
 				d.subChains = []compile.SubscriptionChain{{
 					ID: "feed", Tag: "fc-vpnA", Mode: model.SubscriptionManual,
 					Selected: "vpnA", Members: ids, ManualOrder: chain,
 				}}
 			}
-			d.health = map[string]*health{}
-			d.allDown = map[string]bool{}
+			d.failover.health = map[string]*health{}
+			d.failover.allDown = map[string]bool{}
 			installOutbounds := func(a, b string) {
 				t.Helper()
 				raw := fmt.Sprintf(`{"log":{"disabled":true},"outbounds":[%s,%s,{"type":"direct","tag":"direct"},{"type":"direct","tag":"unrelated"},{"type":"selector","tag":"fc-vpnA","outbounds":["%s"],"default":"vpnA"},{"type":"selector","tag":"fc-unrelated","outbounds":["unrelated","vpnA","direct"],"default":"vpnA"}]}`, a, b, strings.Join(chain, `","`))
@@ -1070,7 +1070,7 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 			}
 			t.Cleanup(func() { d.closeDNSLocked() })
 			probe := func(now time.Time) map[string]probeResult {
-				results := d.probeAll(t.Context(), ids, d.cfg.Failover, d.probeTargetGeneration)
+				results := d.probeAll(t.Context(), ids, d.cfg.Failover, d.failover.probeGenerationLocked())
 				d.mu.Lock()
 				if now.IsZero() {
 					now = time.Now()
@@ -1109,7 +1109,7 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 				if first["vpnA"].unknown || first["vpnA"].err == nil || first["vpnB"].err != nil {
 					t.Fatalf("expected a real failure with a still-valid answer: %+v", first)
 				}
-				downAt := d.health["vpnA"].since.Add(time.Duration(d.cfg.Failover.DownAfter) * time.Second)
+				downAt := d.failover.healthLocked("vpnA").since.Add(time.Duration(d.cfg.Failover.DownAfter) * time.Second)
 				time.Sleep(time.Duration(tt.ttl) * time.Second)
 				probe(time.Time{})
 				if got := selected("fc-vpnA"); got != "vpnA" {
@@ -1131,7 +1131,7 @@ func TestFailoverBreaksDeadlockWhenDNSRoutesThroughChain(t *testing.T) {
 			}
 			if wantUnrelated == "vpnA" {
 				for _, id := range ids {
-					if !d.health[id].unknown {
+					if !d.failover.healthLocked(id).unknown {
 						t.Errorf("stale cycle reported confirmed general health for %s", id)
 					}
 				}

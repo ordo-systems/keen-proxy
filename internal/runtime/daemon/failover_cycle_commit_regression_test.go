@@ -19,7 +19,7 @@ func TestFailoverCyclePublishesEligibleHealth(t *testing.T) {
 		cfg: &model.Config{Connections: []model.Connection{
 			{ID: "previous"}, {ID: "new"}, {ID: "unprobed"}, {ID: "disabled", Disabled: true},
 		}},
-		failoverRuntime: failoverRuntime{
+		failover: failoverRuntime{
 			health:      map[string]*health{"previous": old, "disabled": disabled},
 			dnsRecovery: dnsRecovery{active: "stale", since: since},
 		},
@@ -44,12 +44,12 @@ func TestFailoverCyclePublishesEligibleHealth(t *testing.T) {
 	if got := status["new"]; !got.OK || got.Unknown || got.Since != now || got.Checked != now || got.Latency != 8 {
 		t.Errorf("new confirmed health was not published: %+v", got)
 	}
-	if d.health["previous"] != old || d.health["disabled"] != disabled || disabled.checked != lastCheck ||
-		len(d.health) != 3 || d.health["removed"] != nil || d.health["unprobed"] != nil {
+	if d.failover.healthLocked("previous") != old || d.failover.healthLocked("disabled") != disabled || disabled.checked != lastCheck ||
+		len(d.failover.health) != 3 || d.failover.healthLocked("removed") != nil || d.failover.healthLocked("unprobed") != nil {
 		t.Errorf("cycle replaced existing health or admitted an ineligible connection")
 	}
-	if d.dnsRecovery != (dnsRecovery{}) {
-		t.Errorf("normal cycle with no eligible DNS recovery chain retained a stale timer: %+v", d.dnsRecovery)
+	if d.failover.dnsRecovery != (dnsRecovery{}) {
+		t.Errorf("normal cycle with no eligible DNS recovery chain retained a stale timer: %+v", d.failover.dnsRecovery)
 	}
 }
 
@@ -64,7 +64,7 @@ func commitRecoveryFixture(revision string, stale time.Time) *Daemon {
 			},
 			Subscriptions: []model.Subscription{{ID: "on"}, {ID: "off", Disabled: true}},
 		},
-		failoverRuntime: failoverRuntime{
+		failover: failoverRuntime{
 			chains:      []compile.FailoverChain{{ID: "a", Tag: "fallback-a", Chain: []string{"a", "feed-on"}}},
 			active:      map[string]string{"a": "a"},
 			health:      map[string]*health{},
@@ -111,16 +111,16 @@ func TestFailoverCycleCommitRecoveryEvidence(t *testing.T) {
 			d.commitProbeResultsLocked(tt.results, tt.probe, now)
 			d.mu.Unlock()
 
-			if d.dnsRecovery != (dnsRecovery{active: "a", since: now}) {
-				t.Errorf("timer = %+v, want normal active failure", d.dnsRecovery)
+			if d.failover.dnsRecovery != (dnsRecovery{active: "a", since: now}) {
+				t.Errorf("timer = %+v, want normal active failure", d.failover.dnsRecovery)
 			}
-			if h := d.health["a"]; len(d.health) != tt.wantHealth || h == nil || !h.known || h.ok || h.checked != now {
-				t.Errorf("health = %+v, want %d with confirmed active failure", d.health, tt.wantHealth)
+			if h := d.failover.healthLocked("a"); len(d.failover.health) != tt.wantHealth || h == nil || !h.known || h.ok || h.checked != now {
+				t.Errorf("health = %+v, want %d with confirmed active failure", d.failover.health, tt.wantHealth)
 			}
-			if d.health["feed-off"] != nil || d.health["removed"] != nil {
-				t.Errorf("ineligible recovery evidence published health: %+v", d.health)
+			if d.failover.healthLocked("feed-off") != nil || d.failover.healthLocked("removed") != nil {
+				t.Errorf("ineligible recovery evidence published health: %+v", d.failover.health)
 			}
-			if tt.validMembers && d.health["feed-on"] == nil {
+			if tt.validMembers && d.failover.healthLocked("feed-on") == nil {
 				t.Error("eligible feed control was not published")
 			}
 		})

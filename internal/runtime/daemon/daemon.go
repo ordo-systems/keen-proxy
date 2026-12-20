@@ -105,7 +105,7 @@ type Daemon struct {
 	interceptionRuntime
 	deviceRuntime
 	geoRuntime
-	failoverRuntime
+	failover failoverRuntime
 	subscriptionRuntime
 }
 
@@ -148,11 +148,7 @@ func New(opt Options) *Daemon {
 			geoStore:     geoip.NewStore(filepath.Join(filepath.Dir(opt.RuleSetDir), "geoip")),
 			geoWake:      make(chan struct{}, 1),
 		},
-		failoverRuntime: failoverRuntime{
-			active:  map[string]string{},
-			health:  map[string]*health{},
-			allDown: map[string]bool{},
-		},
+		failover: newFailoverRuntime(),
 		subscriptionRuntime: subscriptionRuntime{
 			subs:    map[string]*subState{},
 			subWake: make(chan struct{}, 1),
@@ -580,7 +576,7 @@ func (d *Daemon) startDNS(primaryIfIndex int) error {
 		return err
 	}
 	d.dns, d.dnsPolicy = s, d.cfg
-	d.probeAddr.resolver = nil // a new resolver never inherits an ordinary cache entry
+	d.failover.clearProbeResolverLocked() // a new resolver never inherits an ordinary cache entry
 	d.dnsBoundIfIndex = cfg.BindInterfaceIndex
 	return nil
 }

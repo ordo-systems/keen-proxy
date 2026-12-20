@@ -78,7 +78,8 @@ func (d *Daemon) restoreInactiveLocked(cfg *model.Config) {
 		d.reloadGeoLocked(cfg)
 	}
 	d.cfg = cfg
-	d.chains, d.subChains, d.serverHosts = nil, nil, nil
+	d.failover.setChainsLocked(nil)
+	d.subChains, d.serverHosts = nil, nil
 	d.reselectLocked()
 	d.filters.Configure(cfg.Filters)
 	d.resetDomainGeneration()

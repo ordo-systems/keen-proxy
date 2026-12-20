@@ -133,8 +133,8 @@ func TestSubscriptionTickStoredTargetCooldown(t *testing.T) {
 				}
 				now := time.Now()
 				d.subs["feed"].lastCheck = now
-				d.health["first"] = &health{known: true, since: now.Add(-30 * time.Second)}
-				d.health["second"] = &health{known: true, since: now.Add(-30*time.Second + time.Nanosecond), ok: tt.oneUp}
+				d.failover.health["first"] = &health{known: true, since: now.Add(-30 * time.Second)}
+				d.failover.health["second"] = &health{known: true, since: now.Add(-30*time.Second + time.Nanosecond), ok: tt.oneUp}
 				d.subscriptionTick(t.Context()) // Just short of sustained failure.
 				requireSubscriptionTickAudit(t, d)
 				time.Sleep(time.Nanosecond)
@@ -164,7 +164,7 @@ func TestSubscriptionTickStoredTargetCooldown(t *testing.T) {
 			d.cfg.Connections = []model.Connection{{ID: "member", Subscription: "feed"}}
 			now := time.Now()
 			d.subs["feed"].lastCheck = now.Add(-time.Hour)
-			d.health["member"] = &health{known: true, since: now.Add(-time.Minute)}
+			d.failover.health["member"] = &health{known: true, since: now.Add(-time.Minute)}
 			d.subscriptionTick(t.Context())
 			const failed = "subscription/feed/error"
 			requireSubscriptionTickAudit(t, d, failed)

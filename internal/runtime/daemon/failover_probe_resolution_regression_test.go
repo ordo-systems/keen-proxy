@@ -59,7 +59,7 @@ func TestFailoverProbeResolutionAdmission(t *testing.T) {
 			}
 			d := &Daemon{
 				interceptionRuntime: interceptionRuntime{dns: resolver},
-				failoverRuntime: failoverRuntime{
+				failover: failoverRuntime{
 					probeAddr:             retained,
 					probeTargetGeneration: generation,
 				},
@@ -92,8 +92,8 @@ func TestFailoverProbeResolutionAdmission(t *testing.T) {
 			if tc.clear {
 				retained = probeAddress{}
 			}
-			if d.probeAddr != retained {
-				t.Errorf("retained answer = %+v, want %+v", d.probeAddr, retained)
+			if d.failover.probeAddr != retained {
+				t.Errorf("retained answer = %+v, want %+v", d.failover.probeAddr, retained)
 			}
 		})
 	}
@@ -125,7 +125,7 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(ctx)
 			defer cancel(nil)
 			cancelCause := errors.New("synthetic lookup canceled")
-			d := &Daemon{failoverRuntime: failoverRuntime{probeTargetGeneration: 7}}
+			d := &Daemon{failover: failoverRuntime{probeTargetGeneration: 7}}
 			arrived := make(chan time.Time, 1)
 			release := make(chan struct{})
 			d.dns = newProbeResolutionFixture(t, probeResolutionReply(t, name, resolvedIP, tc.ttl), func(string) {
@@ -140,7 +140,7 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 			if !tc.cancel {
 				old.expires = time.Now().Add(time.Minute)
 			}
-			d.probeAddr = old
+			d.failover.setProbeAddrLocked(old)
 			type resolution struct {
 				addr probeAddress
 				err  error
@@ -175,7 +175,7 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 					t.Fatal("protected DNS lookup retained the daemon lock")
 				}
 				if tc.changeGen {
-					d.probeTargetGeneration++
+					d.failover.probeTargetGeneration++
 				}
 				if tc.changeDNS {
 					d.dns = new(dnsfront.Server)
@@ -210,7 +210,7 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 			if tc.changeGen || tc.changeDNS {
 				want = probeAddress{}
 			}
-			retained := d.probeAddr
+			retained := d.failover.probeAddr
 			switch {
 			case !tc.wantRetain:
 				if retained != old {
@@ -337,15 +337,15 @@ func TestFailoverRecoveryProbeAdmission(t *testing.T) {
 		{label: "active VPN was not probed", ids: []string{"last", "earlier", "next"}},
 		{label: "no permitted backup was probed", ids: []string{"active", "earlier", "disabled", "unknown", model.TargetDirect, model.TargetBlock}},
 		{label: "chain contains only its active tail", ids: []string{"last", "active", "next"},
-			alter: func(d *Daemon, _ *probeTarget) { d.active["earlier"] = "last" }},
+			alter: func(d *Daemon, _ *probeTarget) { d.failover.setActiveLocked("earlier", "last") }},
 		{label: "no active DNS chain", ids: []string{"active", "next"},
 			alter: func(d *Daemon, _ *probeTarget) { d.cfg.DNS.Route = "direct" }},
-		{label: "outdated cycle", ids: []string{"active", "next"}, alter: func(d *Daemon, _ *probeTarget) { d.probeTargetGeneration++ }},
+		{label: "outdated cycle", ids: []string{"active", "next"}, alter: func(d *Daemon, _ *probeTarget) { d.failover.probeTargetGeneration++ }},
 		{label: "no resolver even if pointers match", ids: []string{"active", "next"},
 			alter: func(d *Daemon, p *probeTarget) { d.dns, p.addr.resolver = nil, nil }},
 		{label: "resolver replaced", ids: []string{"active", "next"}, alter: func(d *Daemon, _ *probeTarget) { d.dns = new(dnsfront.Server) }},
-		{label: "old hostname", ids: []string{"active", "next"}, alter: func(d *Daemon, _ *probeTarget) { d.probeAddr.name = "old.invalid." }},
-		{label: "no retained IP", ids: []string{"active", "next"}, alter: func(d *Daemon, _ *probeTarget) { d.probeAddr.ip = netip.Addr{} }},
+		{label: "old hostname", ids: []string{"active", "next"}, alter: func(d *Daemon, _ *probeTarget) { d.failover.probeAddr.name = "old.invalid." }},
+		{label: "no retained IP", ids: []string{"active", "next"}, alter: func(d *Daemon, _ *probeTarget) { d.failover.probeAddr.ip = netip.Addr{} }},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			resolver := new(dnsfront.Server)
@@ -357,7 +357,7 @@ func TestFailoverRecoveryProbeAdmission(t *testing.T) {
 						{ID: "disabled", Disabled: true}},
 				},
 				interceptionRuntime: interceptionRuntime{dns: resolver},
-				failoverRuntime: failoverRuntime{
+				failover: failoverRuntime{
 					probeTargetGeneration: 9,
 					probeAddr:             probeAddress{name: name, ip: ip, resolver: resolver, expires: time.Unix(1, 0)},
 					chains:                []compile.FailoverChain{{ID: "earlier", Tag: "fallback-earlier", Chain: slices.Clone(order)}},
@@ -369,7 +369,7 @@ func TestFailoverRecoveryProbeAdmission(t *testing.T) {
 			if tc.alter != nil {
 				tc.alter(d, &target)
 			}
-			retained := d.probeAddr
+			retained := d.failover.probeAddr
 			input := slices.Clone(tc.ids)
 			got, members := d.recoveryProbeTarget(target, input)
 			want := target
@@ -379,14 +379,14 @@ func TestFailoverRecoveryProbeAdmission(t *testing.T) {
 			if got != want || (members == nil) != (tc.want == nil) || !slices.Equal(members, tc.want) {
 				t.Errorf("recovery target, members = %+v, %v; want %+v, %v", got, members, want, tc.want)
 			}
-			if d.probeAddr != retained {
-				t.Errorf("recovery changed retained answer to %+v, want %+v", d.probeAddr, retained)
+			if d.failover.probeAddr != retained {
+				t.Errorf("recovery changed retained answer to %+v, want %+v", d.failover.probeAddr, retained)
 			}
 			for i := range members {
 				members[i] = "changed by probe cycle"
 			}
-			if !slices.Equal(input, tc.ids) || !slices.Equal(d.chains[0].Chain, order) {
-				t.Errorf("recovery members alias probed IDs %v or configured order %v", input, d.chains[0].Chain)
+			if !slices.Equal(input, tc.ids) || !slices.Equal(d.failover.chainsLocked()[0].Chain, order) {
+				t.Errorf("recovery members alias probed IDs %v or configured order %v", input, d.failover.chainsLocked()[0].Chain)
 			}
 		})
 	}

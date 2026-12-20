@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/ruletags"
 )
 
 // groupSet associates shared match sets with a target and optional country exclusion.
@@ -35,12 +36,12 @@ func (g groupSet) match() obj {
 
 // Rule-set tag prefixes of the local sets the daemon fills from IP databases.
 const (
-	CountryTagPrefix  = "geoip-"
-	CategoryTagPrefix = "geocat-"
+	CountryTagPrefix  = ruletags.CountryTagPrefix
+	CategoryTagPrefix = ruletags.CategoryTagPrefix
 )
 
 // NativeRuleSetTagPrefix identifies binary rule sets by content digest.
-const NativeRuleSetTagPrefix = "native-srs-"
+const NativeRuleSetTagPrefix = ruletags.NativeRuleSetTagPrefix
 
 // geoCodes lists the country codes and category labels whose local rule-set
 // files the daemon must populate.
@@ -62,7 +63,7 @@ func groupRuleSets(c *model.Config, dir, nativeDir string) (sets []obj, block, r
 			continue
 		}
 		if rule := groupInlineRule(g, c.Intercept.Mode); rule != nil {
-			tag := "group-" + strconv.Itoa(i)
+			tag := ruletags.GroupTagPrefix + strconv.Itoa(i)
 			decl.sets = append(decl.sets, obj{"type": "inline", "tag": tag, "rules": []obj{rule}})
 			gs.tags = []string{tag}
 			explicit.add(gs)

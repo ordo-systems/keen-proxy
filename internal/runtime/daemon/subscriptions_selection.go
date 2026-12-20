@@ -61,8 +61,8 @@ func (d *Daemon) switchSubscriptionsLocked(now time.Time) {
 	downAfter := time.Duration(d.cfg.Failover.DownAfter) * time.Second
 	upAfter := time.Duration(d.cfg.Failover.UpAfter) * time.Second
 	for _, sc := range d.subChains {
-		cur := d.active[sc.ID]
-		next := pickSubscription(sc, cur, d.health, now, downAfter, upAfter)
+		cur := d.failover.activeLocked(sc.ID)
+		next := d.failover.pickSubscriptionLocked(sc, cur, now, downAfter, upAfter)
 		if next == "" || next == cur {
 			continue
 		}
@@ -70,7 +70,7 @@ func (d *Daemon) switchSubscriptionsLocked(now time.Time) {
 			d.log.Error("subscription selector did not switch", "subscription", sc.ID, "to", next)
 			continue
 		}
-		d.active[sc.ID] = next
+		d.failover.setActiveLocked(sc.ID, next)
 		d.log.Info("subscription switched server", "subscription", sc.ID, "from", cur, "to", next)
 		d.audit("subscription", "Subscription server selected", sc.ID, "ok",
 			fmt.Sprintf("«%s» now routes via «%s»", d.subscriptionName(sc.ID), d.connName(next)))

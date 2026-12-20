@@ -22,7 +22,7 @@ func TestManualBackupRestoreFailureStopsAdmission(t *testing.T) {
 		Selected: "primary", Members: []string{"other", "primary", "backup"},
 		ManualOrder: []string{"primary", "backup"},
 	}}
-	d.active["feed"] = "backup"
+	d.failover.setActiveLocked("feed", "backup")
 	err := d.reselectBeforeAdmission(func(group, tag string) bool {
 		if group != "subscription-feed" || tag != "backup" {
 			t.Fatalf("unexpected selection %q/%q", group, tag)
@@ -32,7 +32,7 @@ func TestManualBackupRestoreFailureStopsAdmission(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "feed") || !strings.Contains(err.Error(), "backup") {
 		t.Fatalf("missing selection failure: %v", err)
 	}
-	if got := d.active["feed"]; got != "backup" {
+	if got := d.failover.activeLocked("feed"); got != "backup" {
 		t.Fatalf("published unconfirmed selection %q", got)
 	}
 }
@@ -166,7 +166,7 @@ networks:
 	d := New(Options{})
 	t.Cleanup(func() { _ = d.eng.Close() })
 	d.cfg = cfg
-	d.chains = out.Failover
+	d.failover.setChainsLocked(out.Failover)
 	start := func() {
 		t.Helper()
 		if _, err := d.eng.Apply(raw); err != nil {
@@ -197,12 +197,12 @@ networks:
 	start()
 	assertSelected(t, "vpn")
 	now := time.Now()
-	d.health["vpn"] = &health{}
-	d.health["vpn"].record(false, 0, "test failure", now.Add(-time.Hour))
+	d.failover.health["vpn"] = &health{}
+	d.failover.health["vpn"].record(false, 0, "test failure", now.Add(-time.Hour))
 	d.switchLocked(now)
 	assertSelected(t, model.TargetDirect)
-	if d.active[fc.ID] != model.TargetDirect {
-		t.Errorf("failover status should expose logical Direct, got %q", d.active[fc.ID])
+	if d.failover.activeLocked(fc.ID) != model.TargetDirect {
+		t.Errorf("failover status should expose logical Direct, got %q", d.failover.activeLocked(fc.ID))
 	}
 	if err := d.eng.Close(); err != nil {
 		t.Fatal(err)
@@ -211,7 +211,7 @@ networks:
 		t.Fatalf("core did not restart: restarted=%v, error=%v", restarted, err)
 	}
 	assertSelected(t, model.TargetDirect)
-	d.health["vpn"].record(true, 0, "", now)
+	d.failover.healthLocked("vpn").record(true, 0, "", now)
 	d.switchLocked(now.Add(time.Hour))
 	assertSelected(t, "vpn")
 
@@ -243,11 +243,11 @@ networks:
 			if _, err := d.eng.Apply(broken); err != nil {
 				t.Fatal(err)
 			}
-			d.active[fc.ID] = model.TargetDirect
+			d.failover.setActiveLocked(fc.ID, model.TargetDirect)
 			assertSelected(t, model.TargetDirect)
 			d.switchLocked(now.Add(time.Hour))
 			assertSelected(t, model.TargetDirect)
-			if got := d.active[fc.ID]; got != model.TargetDirect {
+			if got := d.failover.activeLocked(fc.ID); got != model.TargetDirect {
 				t.Fatalf("failed transition advanced active member to %q", got)
 			}
 			if got := d.Status(t.Context()).Failover[fc.ID].Error; got != "" {
@@ -273,12 +273,12 @@ networks:
 		if err != nil {
 			t.Fatal(err)
 		}
-		d.active[fc.ID] = model.TargetDirect
+		d.failover.setActiveLocked(fc.ID, model.TargetDirect)
 		restarted, err := d.applyCoreLocked(context.Background(), broken)
 		if err == nil || !strings.Contains(err.Error(), "selector") || restarted || d.eng.Generation() != (engine.Generation{}) {
 			t.Errorf("failed restore admitted a generation: restarted=%v, error=%v", restarted, err)
 		}
-		if got := d.active[fc.ID]; got != model.TargetDirect {
+		if got := d.failover.activeLocked(fc.ID); got != model.TargetDirect {
 			t.Errorf("failed restore overwrote previous active member: %q", got)
 		}
 		if restarted, err := d.applyCoreLocked(context.Background(), raw); err != nil || !restarted {
@@ -287,12 +287,12 @@ networks:
 		assertSelected(t, model.TargetDirect)
 	})
 	t.Run("unchanged core keeps already active bound selections", func(t *testing.T) {
-		d.active[fc.ID] = model.TargetDirect
+		d.failover.setActiveLocked(fc.ID, model.TargetDirect)
 		d.reselectWith(func(group, tag string) bool {
 			t.Errorf("unchanged failover unexpectedly selected %q on %q", tag, group)
 			return false
 		})
-		if got := d.active[fc.ID]; got != model.TargetDirect {
+		if got := d.failover.activeLocked(fc.ID); got != model.TargetDirect {
 			t.Errorf("unchanged Apply lost active Direct: %q", got)
 		}
 	})
@@ -337,10 +337,10 @@ func TestFailoverRollbackDegraded(t *testing.T) {
 			Connections: []model.Connection{{ID: "vpn"}, {ID: "backup"}},
 			Failover:    model.Failover{DownAfter: 1, UpAfter: 1},
 		}
-		d.chains = []compile.FailoverChain{{
+		d.failover.setChainsLocked([]compile.FailoverChain{{
 			ID: "vpn", Tag: "shared", Chain: []string{"vpn", "backup", "direct"}, BoundDirect: variants,
-		}}
-		d.active["vpn"] = active
+		}})
+		d.failover.setActiveLocked("vpn", active)
 		if _, err := d.eng.Apply([]byte(graph)); err != nil {
 			t.Fatal(err)
 		}
@@ -377,14 +377,14 @@ func TestFailoverRollbackDegraded(t *testing.T) {
 		variants := []compile.BoundDirectSelector{{Tag: "first", Direct: "stale-first"}, {Tag: "second", Direct: "stale-second"}}
 		graph := strings.Replace(raw, `["direct","vpn"]`, `["direct"]`, 1)
 		d := setup(t, graph, "direct", variants)
-		d.health["vpn"] = &health{}
-		d.health["vpn"].record(true, 0, "", now.Add(-time.Hour))
+		d.failover.health["vpn"] = &health{}
+		d.failover.health["vpn"].record(true, 0, "", now.Add(-time.Hour))
 		d.switchLocked(now)
 		check(t, d, "direct", true, "vpn", "vpn", "direct")
 
 		// A later probe keeps current Direct. Even while the first selector
 		// cannot be repaired, the retry must restore the second selector.
-		d.health["vpn"].record(false, 0, "test failure", now)
+		d.failover.healthLocked("vpn").record(false, 0, "test failure", now)
 		variants[1].Direct = "second-direct"
 		d.switchLocked(now)
 		check(t, d, "direct", true, "vpn", "second-direct", "direct")
@@ -428,8 +428,8 @@ func TestFailoverRollbackDegraded(t *testing.T) {
 func TestHealthVisibleWithoutFailoverChain(t *testing.T) {
 	d := New(Options{})
 	d.cfg = &model.Config{Connections: []model.Connection{{ID: "tt"}}}
-	d.health["tt"] = &health{}
-	d.health["tt"].record(false, 0, "timeout", time.Now())
+	d.failover.health["tt"] = &health{}
+	d.failover.health["tt"].record(false, 0, "timeout", time.Now())
 	_, hs := d.failoverInfoLocked()
 	if h, ok := hs["tt"]; !ok || h.OK || h.Error != "timeout" {
 		t.Fatalf("missing standalone profile health: %v", hs)

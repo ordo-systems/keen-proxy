@@ -17,7 +17,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/domain/ruletags"
 )
 
 func TestFindPagesAndFilters(t *testing.T) {
@@ -710,8 +710,8 @@ func TestDescribeNativeSRSRule(t *testing.T) {
 	first := strings.Repeat("a", 64)
 	second := strings.Repeat("b", 64)
 	third := strings.Repeat("c", 64)
-	firstTag := compile.NativeRuleSetTagPrefix + first
-	secondTag := compile.NativeRuleSetTagPrefix + second
+	firstTag := ruletags.NativeRuleSetTagPrefix + first
+	secondTag := ruletags.NativeRuleSetTagPrefix + second
 	cfg := &model.Config{
 		NDMSProfiles: []model.NDMSProfile{{ID: "region"}},
 		NativeRuleSets: []model.NativeRuleSet{
@@ -747,7 +747,7 @@ func TestDescribeNativeSRSRule(t *testing.T) {
 
 func TestDescribeRuleGroupEligibility(t *testing.T) {
 	digest := strings.Repeat("b", 64)
-	srsTag := compile.NativeRuleSetTagPrefix + digest
+	srsTag := ruletags.NativeRuleSetTagPrefix + digest
 	offDNS := model.Group{Name: "OffDNS", Disabled: true, Entries: []string{"off.example"}}
 	blockDNS := model.Group{Name: "BlockDNS", Target: model.TargetBlock, Entries: []string{"ads.example"}, NDMSProfiles: []string{"region"}}
 	unassignedDNS := model.Group{Name: "UnassignedDNS", Entries: []string{"open.example"}}
@@ -774,10 +774,10 @@ func TestDescribeRuleGroupEligibility(t *testing.T) {
 		},
 	}
 
-	offTag := compile.DomainTag(offDNS)
-	blockTag := compile.DomainTag(blockDNS)
-	unassignedTag := compile.DomainTag(unassignedDNS)
-	assignedTag := compile.DomainTag(assignedDNS)
+	offTag := ruletags.DomainTag(offDNS)
+	blockTag := ruletags.DomainTag(blockDNS)
+	unassignedTag := ruletags.DomainTag(unassignedDNS)
+	assignedTag := ruletags.DomainTag(assignedDNS)
 
 	for _, tc := range []struct {
 		name string

@@ -21,7 +21,7 @@ func (d *Daemon) runFailover(ctx context.Context) {
 		// Capture the revision with the member snapshot; old config is not retained.
 		revision := d.cfg.Revision
 		generation, resolver := d.eng.Generation(), d.dns
-		targetGeneration := d.probeTargetGeneration
+		targetGeneration := d.failover.probeGenerationLocked()
 		d.mu.Unlock()
 
 		if len(members) > 0 {
@@ -29,7 +29,7 @@ func (d *Daemon) runFailover(ctx context.Context) {
 			d.mu.Lock()
 			// A concurrent Apply can change what the completed cycle measured,
 			// even when the engine and resolver did not restart.
-			if d.eng.Generation() == generation && d.dns == resolver && d.probeTargetGeneration == targetGeneration {
+			if d.eng.Generation() == generation && d.dns == resolver && d.failover.probeGenerationLocked() == targetGeneration {
 				d.commitProbeResultsLocked(results, revision, time.Now())
 			}
 			d.mu.Unlock()
@@ -55,16 +55,7 @@ func (d *Daemon) commitProbeResultsLocked(results map[string]probeResult, probeR
 		if !sameRevision && !connectionEnabled(d.cfg, id) {
 			continue
 		}
-		h := d.health[id]
-		if h == nil {
-			h = &health{}
-			d.health[id] = h
-		}
-		if r.unknown {
-			h.recordUnknown(errText(r.err), now)
-		} else {
-			h.record(r.err == nil, r.latency, errText(r.err), now)
-		}
+		d.failover.recordProbeResultLocked(id, r, now)
 		recovering = recovering || r.recovery != recoveryNone
 	}
 	if recovering {
@@ -103,15 +94,11 @@ func (d *Daemon) switchLocked(now time.Time) {
 	f := d.cfg.Failover
 	downAfter := time.Duration(f.DownAfter) * time.Second
 	upAfter := time.Duration(f.UpAfter) * time.Second
-	for _, fc := range d.chains {
-		cur := d.active[fc.ID]
-		if cur == "" {
-			cur = fc.Chain[0]
-		}
-		next := pick(fc.Chain, cur, d.health, now, downAfter, upAfter)
+	for _, fc := range d.failover.chainsLocked() {
+		cur := d.failover.activeOrDefaultLocked(fc.ID, fc.Chain[0])
+		next := d.failover.pickChainLocked(fc.Chain, cur, now, downAfter, upAfter)
 		if next == cur {
-			if cur != model.TargetDirect && d.health[cur].down(now, downAfter) && !d.allDown[fc.ID] {
-				d.allDown[fc.ID] = true
+			if cur != model.TargetDirect && d.failover.isDownLocked(cur, now, downAfter) && d.failover.markAllDownLocked(fc.ID) {
 				d.log.Error("no connection in the chain is available", "connection", fc.ID)
 				d.audit("watchdog", "No working connection", fc.ID, "error",
 					fmt.Sprintf("none of %s is available — traffic remains on «%s»", d.chainNames(fc.Chain), d.connName(cur)))
@@ -121,8 +108,7 @@ func (d *Daemon) switchLocked(now time.Time) {
 		if !d.switchFailoverSelectorsLocked(fc, cur, next) {
 			continue
 		}
-		d.active[fc.ID] = next
-		d.allDown[fc.ID] = false
+		d.failover.commitChainSelectionLocked(fc.ID, next)
 		d.reportFailoverSwitchLocked(fc, cur, next, now)
 	}
 	d.switchSubscriptionsLocked(now)
@@ -132,7 +118,7 @@ func (d *Daemon) switchLocked(now time.Time) {
 // chain priority and the corresponding confirmed health duration.
 func (d *Daemon) reportFailoverSwitchLocked(fc compile.FailoverChain, cur, next string, now time.Time) {
 	if slices.Index(fc.Chain, next) > slices.Index(fc.Chain, cur) {
-		h := d.health[cur]
+		h := d.failover.healthLocked(cur)
 		d.log.Warn("connection is unavailable, switching to fallback", "connection", fc.ID, "from", cur, "to", next, "err", h.err)
 		d.audit("watchdog", "Switch to fallback", fc.ID, "warn",
 			fmt.Sprintf("«%s» unavailable for %s (%s) — traffic via «%s»", d.connName(cur), failover.FormatDuration(now.Sub(h.since)), h.err, d.connName(next)))
@@ -144,7 +130,7 @@ func (d *Daemon) reportFailoverSwitchLocked(fc compile.FailoverChain, cur, next 
 		action = "Return to higher priority"
 	}
 	d.audit("watchdog", action, fc.ID, "ok",
-		fmt.Sprintf("«%s» available again for %s — traffic via it instead of «%s»", d.connName(next), failover.FormatDuration(now.Sub(d.health[next].since)), d.connName(cur)))
+		fmt.Sprintf("«%s» available again for %s — traffic via it instead of «%s»", d.connName(next), failover.FormatDuration(now.Sub(d.failover.healthLocked(next).since)), d.connName(cur)))
 }
 
 var errFailoverRollback = errors.New("cannot restore selector")
@@ -155,16 +141,13 @@ func (d *Daemon) switchFailoverSelectorsLocked(fc compile.FailoverChain, cur, ne
 	if err := selectFailover(d.eng.Select, fc, cur, next); err != nil {
 		failed := errors.Is(err, errFailoverRollback)
 		if failed {
-			if d.failoverErrors == nil {
-				d.failoverErrors = make(map[string]error)
-			}
-			d.failoverErrors[fc.ID] = err
+			d.failover.setErrorLocked(fc.ID, err)
 		}
 		d.log.Error("selector did not switch", "connection", fc.ID, "to", next, "rollback_failed", failed, "err", err)
 		return false
 	}
 	if !d.dependenciesPending && d.rollbackPending == nil {
-		delete(d.failoverErrors, fc.ID)
+		d.failover.clearErrorLocked(fc.ID)
 	}
 	return true
 }
@@ -173,12 +156,12 @@ func (d *Daemon) switchFailoverSelectorsLocked(fc compile.FailoverChain, cur, ne
 // when the next probe does not call for a logical switch. A pending
 // configuration rollback or publication may describe a different core.
 func (d *Daemon) reconcileFailoverLocked() {
-	if len(d.failoverErrors) == 0 || d.dependenciesPending || d.rollbackPending != nil {
+	if !d.failover.hasErrorsLocked() || d.dependenciesPending || d.rollbackPending != nil {
 		return
 	}
-	for _, fc := range d.chains {
-		if d.failoverErrors[fc.ID] != nil && d.restoreDegradedFailoverLocked(fc) {
-			delete(d.failoverErrors, fc.ID)
+	for _, fc := range d.failover.chainsLocked() {
+		if d.failover.errorLocked(fc.ID) != nil && d.restoreDegradedFailoverLocked(fc) {
+			d.failover.clearErrorLocked(fc.ID)
 		}
 	}
 }
@@ -186,10 +169,7 @@ func (d *Daemon) reconcileFailoverLocked() {
 // restoreDegradedFailoverLocked retries all bound selectors followed by the
 // shared selector, without abandoning the remaining repairs on rejection.
 func (d *Daemon) restoreDegradedFailoverLocked(fc compile.FailoverChain) bool {
-	cur := d.active[fc.ID]
-	if cur == "" {
-		cur = fc.Chain[0]
-	}
+	cur := d.failover.activeOrDefaultLocked(fc.ID, fc.Chain[0])
 	restored := true
 	for _, variant := range fc.BoundDirect {
 		if !d.eng.Select(variant.Tag, failoverMember(variant, cur)) {
@@ -239,11 +219,11 @@ func (d *Daemon) reselectLocked() error {
 // reselectBeforeAdmission first seeds the new core's bound chains. A failure
 // must leave the previous logical selections intact for configuration rollback.
 func (d *Daemon) reselectBeforeAdmission(sel func(group, tag string) bool) error {
-	for _, fc := range d.chains {
+	for _, fc := range d.failover.chainsLocked() {
 		if len(fc.BoundDirect) == 0 {
 			continue
 		}
-		cur := d.active[fc.ID]
+		cur := d.failover.activeLocked(fc.ID)
 		if slices.Index(fc.Chain, cur) < 0 {
 			cur = fc.Chain[0]
 		}
@@ -255,7 +235,7 @@ func (d *Daemon) reselectBeforeAdmission(sel func(group, tag string) bool) error
 	if err := d.reselectWith(sel); err != nil {
 		return err
 	}
-	clear(d.failoverErrors)
+	d.failover.clearAllErrorsLocked()
 	d.publishRouteMetadataLocked()
 	return nil
 }
@@ -265,13 +245,13 @@ func (d *Daemon) reselectBeforeAdmission(sel func(group, tag string) bool) error
 // still run in the unchanged core, so they need no new switch here. Requires d.mu.
 func (d *Daemon) reselectWith(sel func(group, tag string) bool) error {
 	keep := map[string]bool{}
-	for _, fc := range d.chains {
+	for _, fc := range d.failover.chainsLocked() {
 		keep[fc.ID] = true
 		d.restoreFailoverSelectionLocked(sel, fc)
 	}
 	for _, sc := range d.subChains {
 		keep[sc.ID] = true
-		cur := subscriptionRestoreMember(sc, d.active[sc.ID])
+		cur := subscriptionRestoreMember(sc, d.failover.activeLocked(sc.ID))
 		// Select even when cur is the compiled default: after a runtime switch
 		// to another member the engine keeps that selection across an Apply
 		// with identical bytes, so skipping Select here would leave the live
@@ -279,14 +259,9 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) error {
 		if !sel(sc.Tag, cur) {
 			return fmt.Errorf("restore subscription %q to member %q: selector rejected selection", sc.ID, cur)
 		}
-		d.active[sc.ID] = cur
+		d.failover.setActiveLocked(sc.ID, cur)
 	}
-	for id := range d.active {
-		if !keep[id] {
-			delete(d.active, id)
-			delete(d.allDown, id)
-		}
-	}
+	d.failover.pruneActiveLocked(keep)
 	d.pruneProbeHealthLocked()
 	return nil
 }
@@ -294,15 +269,15 @@ func (d *Daemon) reselectWith(sel func(group, tag string) bool) error {
 // restoreFailoverSelectionLocked retains a valid logical member when possible
 // and falls back to the compiled default if the unbound selector rejects it.
 func (d *Daemon) restoreFailoverSelectionLocked(sel func(group, tag string) bool, fc compile.FailoverChain) {
-	cur := d.active[fc.ID]
+	cur := d.failover.activeLocked(fc.ID)
 	if !slices.Contains(fc.Chain, cur) {
 		cur = fc.Chain[0]
-		delete(d.allDown, fc.ID)
+		d.failover.deleteAllDownLocked(fc.ID)
 	}
 	if len(fc.BoundDirect) == 0 && cur != fc.Chain[0] && !sel(fc.Tag, cur) {
 		cur = fc.Chain[0]
 	}
-	d.active[fc.ID] = cur
+	d.failover.setActiveLocked(fc.ID, cur)
 }
 
 // subscriptionRestoreMember keeps an allowed backup without evaluating probes
@@ -320,11 +295,7 @@ func (d *Daemon) pruneProbeHealthLocked() {
 			members[cn.ID] = true
 		}
 	}
-	for id := range d.health {
-		if !members[id] {
-			delete(d.health, id)
-		}
-	}
+	d.failover.pruneHealthLocked(members)
 }
 
 func (d *Daemon) connName(id string) string {
@@ -358,27 +329,5 @@ type ConnHealth = failover.ConnHealth
 
 // failoverInfoLocked snapshots chain choices and connection health while d.mu is held.
 func (d *Daemon) failoverInfoLocked() (map[string]FailoverInfo, map[string]ConnHealth) {
-	fo := map[string]FailoverInfo{}
-	for _, fc := range d.chains {
-		active := d.active[fc.ID]
-		if active == "" {
-			active = fc.Chain[0]
-		}
-		fo[fc.ID] = FailoverInfo{Active: active, Chain: fc.Chain, Error: errText(d.failoverErrors[fc.ID])}
-	}
-	hs := map[string]ConnHealth{}
-	for _, c := range d.cfg.Connections {
-		id := c.ID
-		if c.Disabled {
-			hs[id] = ConnHealth{Error: "connection is disabled"}
-			continue
-		}
-		if h := d.health[id]; h != nil {
-			fh := h.toFailover()
-			if fh.HasSample() {
-				hs[id] = fh.Snapshot()
-			}
-		}
-	}
-	return fo, hs
+	return d.failover.infoLocked(d.cfg.Connections)
 }

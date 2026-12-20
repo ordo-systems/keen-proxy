@@ -67,7 +67,7 @@ func (d *Daemon) publishCompiledLocked(out compile.Output) error {
 		return fmt.Errorf("DNS rule-sets: %s", d.domainError)
 	}
 	d.serverHosts = out.ServerHosts
-	d.chains = out.Failover
+	d.failover.setChainsLocked(out.Failover)
 	d.subChains = out.Subscriptions
 	d.stageRouteMetadataLocked(out)
 	d.pruneClientClassFiles(out.RuleSets)

@@ -29,7 +29,7 @@ func exerciseFailoverAllDownNotice(t *testing.T, install func(*Daemon) func()) {
 		},
 		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		journals: journal.Set{journal.Audit: audit},
-		failoverRuntime: failoverRuntime{
+		failover: failoverRuntime{
 			chains: []compile.FailoverChain{
 				{ID: "primary", Tag: "shared", Chain: []string{"primary", "backup"}},
 				{ID: "local", Tag: "local", Chain: []string{"direct"}},
@@ -68,7 +68,7 @@ func exerciseFailoverAllDownNotice(t *testing.T, install func(*Daemon) func()) {
 		!strings.HasSuffix(got.Details, "\u00abPrimary exit\u00bb") {
 		t.Errorf("wrong all-down report: %+v", got)
 	}
-	if d.active["primary"] != "" || d.active["local"] != "direct" || d.allDown["local"] {
+	if d.failover.activeLocked("primary") != "" || d.failover.activeLocked("local") != "direct" || d.failover.allDown["local"] {
 		t.Errorf("no-op switch changed selection or reported Direct as unavailable")
 	}
 }
@@ -87,12 +87,12 @@ func TestSubscriptionSelectionFailureKeepsActiveAndAudit(t *testing.T) {
 				Mode: model.SubscriptionManual, Selected: "b", Members: []string{"a", "b"},
 			}},
 		},
-		failoverRuntime: failoverRuntime{active: map[string]string{"feed": "a"}},
+		failover: failoverRuntime{active: map[string]string{"feed": "a"}},
 	}
 
 	d.mu.Lock()
 	d.switchSubscriptionsLocked(time.Unix(1_700_000_000, 0))
-	active := d.active["feed"]
+	active := d.failover.activeLocked("feed")
 	d.mu.Unlock()
 
 	if active != "a" {

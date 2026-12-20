@@ -62,10 +62,11 @@ func TestRouteDirectSourceUsesLogicalOutbound(t *testing.T) {
 	if err := d.Apply(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
-	if len(d.chains) != 1 || len(d.chains[0].BoundDirect) != 1 {
-		t.Fatalf("missing bound selector for configured fallback: %+v", d.chains)
+	chains := d.failover.chainsLocked()
+	if len(chains) != 1 || len(chains[0].BoundDirect) != 1 {
+		t.Fatalf("missing bound selector for configured fallback: %+v", chains)
 	}
-	bound := d.chains[0].BoundDirect[0]
+	bound := chains[0].BoundDirect[0]
 	out, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: d.opt.RuleSetDir})
 	if err != nil || len(out.DirectClassBases) != 1 {
 		t.Fatalf("expected one bound client class, got %v (%v)", out.DirectClassBases, err)

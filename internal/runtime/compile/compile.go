@@ -17,6 +17,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/fakeip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/ruletags"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
@@ -109,11 +110,11 @@ type Output struct {
 // Ordinary client classes depend only on configuration. Inline bound variants
 // also depend on the accepted address and membership snapshot.
 const (
-	classOff            = "clients-off"
-	classSplit          = "clients-split"
-	classFull           = "clients-full-"    // logical tag + target ID
-	classFullFilePrefix = "clients-target-"  // filename + digest of target ID
-	classProfile        = "clients-profile-" // + configured profile ordinal
+	classOff            = ruletags.ClientOffTag
+	classSplit          = ruletags.ClientSplitTag
+	classFull           = ruletags.ClientFullTagPrefix    // logical tag + target ID
+	classFullFilePrefix = "clients-target-"               // filename + digest of target ID
+	classProfile        = ruletags.ClientProfileTagPrefix // + configured profile ordinal
 )
 
 // FullClientRuleSetFilename maps a logical connection or subscription ID to a

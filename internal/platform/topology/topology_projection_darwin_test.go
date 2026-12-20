@@ -1,9 +1,10 @@
 package topology
 
 import (
-	"maps"
-	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -16,19 +17,13 @@ func TestReadConfigTopologyProjectsConfiguredIngressDarwin(t *testing.T) {
 		AdditionalWANs:       []string{"br-reserve", "wan-extra"},
 	}}
 	got, err := ReadConfigTopology(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := []string{"br-office", "br-home"}; !slices.Equal(got.Ingress.Interfaces, want) {
-		t.Errorf("eligible ingress = %v, want %v", got.Ingress.Interfaces, want)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, []string{"br-office", "br-home"}, got.Ingress.Interfaces, "eligible ingress")
 	const excluded = "configured WAN interface"
 	wantProtected := map[string]string{"br-uplink": excluded, "br-reserve": excluded, "wan-extra": excluded}
-	if !maps.Equal(got.ProtectedInterfaces, wantProtected) {
-		t.Errorf("protected interfaces = %v, want %v", got.ProtectedInterfaces, wantProtected)
-	}
-	if len(got.Ingress.Skipped) != 2 || got.Ingress.Reason("br-uplink") != excluded ||
-		got.Ingress.Reason("br-reserve") != excluded || got.Ingress.Reason("br-home") != "" {
-		t.Errorf("unexpected skipped ingress: %v", got.Ingress.Skipped)
-	}
+	assert.Equal(t, wantProtected, got.ProtectedInterfaces, "protected interfaces")
+	assert.Len(t, got.Ingress.Skipped, 2, "unexpected skipped ingress: %v", got.Ingress.Skipped)
+	assert.Equal(t, excluded, got.Ingress.Reason("br-uplink"))
+	assert.Equal(t, excluded, got.Ingress.Reason("br-reserve"))
+	assert.Empty(t, got.Ingress.Reason("br-home"))
 }

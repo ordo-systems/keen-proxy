@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -17,14 +18,12 @@ func TestTProxyRouteReadinessReportsRouteListFailure(t *testing.T) {
 	exact := policyRuleMessage(unix.FR_ACT_TO_TBL, 101, 0x400, 0x400, RulePriority)
 	f := &routingFixture{rules: [][]byte{exact}, routeListErr: listErr}
 
-	if ready, err := p.ready(f, &rt); ready || !errors.Is(err, listErr) {
-		t.Errorf("readiness with matching rule = (%t, %v), want not ready and the list error", ready, err)
-	}
+	ready, err := p.ready(f, &rt)
+	assert.False(t, ready, "readiness with matching rule")
+	assert.ErrorIs(t, err, listErr, "readiness with matching rule")
 	f.rules = nil
-	if ready, err := p.ready(f, &rt); ready || err != nil {
-		t.Errorf("readiness without matching rule = (%t, %v), want not ready and no error", ready, err)
-	}
-	if len(f.calls) != 0 {
-		t.Errorf("readiness changed synthetic routing: %v", f.calls)
-	}
+	ready, err = p.ready(f, &rt)
+	assert.False(t, ready, "readiness without matching rule")
+	assert.NoError(t, err, "readiness without matching rule")
+	assert.Empty(t, f.calls, "readiness changed synthetic routing")
 }

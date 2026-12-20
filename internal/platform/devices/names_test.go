@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseDHCPNames(t *testing.T) {
@@ -32,45 +34,29 @@ lease:
  mac: aa:bb:cc:dd:ee:04
  hostname: *
 `))
-	if len(leases) != 1 || leases[0].MAC != "aa:bb:cc:dd:ee:01" || leases[0].Hostname != "laptop" || leases[0].IP.String() != "192.0.2.10" {
-		t.Fatalf("leases = %+v", leases)
-	}
+	require.Len(t, leases, 1, "leases = %+v", leases)
+	require.Equal(t, "aa:bb:cc:dd:ee:01", leases[0].MAC)
+	require.Equal(t, "laptop", leases[0].Hostname)
+	require.Equal(t, "192.0.2.10", leases[0].IP.String())
 }
 
 func TestNameValidationAndCancellation(t *testing.T) {
 	for _, name := range []string{"", "*", "bad name", "bad\x00name", "\x00bad", strings.Repeat("a", 254)} {
-		if cleanName(name) != "" {
-			t.Errorf("accepted %q", name)
-		}
+		assert.Empty(t, cleanName(name), "accepted %q", name)
 	}
-	if cleanName(" printer.local. ") != "printer.local" {
-		t.Fatal("normalization")
-	}
+	require.Equal(t, "printer.local", cleanName(" printer.local. "), "normalization")
 	maxName := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
-	if cleanName(maxName) != maxName {
-		t.Fatal("valid maximum-length hostname rejected")
-	}
+	require.Equal(t, maxName, cleanName(maxName), "valid maximum-length hostname rejected")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	r := NameResolver{Leases: func(context.Context) []LeaseName { t.Fatal("canceled source called"); return nil }}
-	if len(r.Lookup(ctx, nil)) != 0 {
-		t.Fatal("unexpected canceled results")
-	}
-	if len(orderedMACs(nil)) != 0 {
-		t.Fatal("empty neighbors")
-	}
-	if len(LocalNames(ctx, nil)) != 0 {
-		t.Fatal("canceled local lookup")
-	}
-	if len(NewNameLookup(nil)(ctx, nil)) != 0 {
-		t.Fatal("canceled background lookup")
-	}
-	if _, err := localPTR(ctx, netip.MustParseAddr("192.0.2.10")); err == nil {
-		t.Fatal("canceled PTR unexpectedly succeeded")
-	}
-	if got := ParseDHCPNames(strings.NewReader("prompt\nlease:\n ip: 192.0.2.10\n mac: invalid\n hostname: laptop\n")); len(got) != 0 {
-		t.Fatal(got)
-	}
+	r := NameResolver{Leases: func(context.Context) []LeaseName { require.FailNow(t, "canceled source called"); return nil }}
+	require.Empty(t, r.Lookup(ctx, nil), "unexpected canceled results")
+	require.Empty(t, orderedMACs(nil), "empty neighbors")
+	require.Empty(t, LocalNames(ctx, nil), "canceled local lookup")
+	require.Empty(t, NewNameLookup(nil)(ctx, nil), "canceled background lookup")
+	_, err := localPTR(ctx, netip.MustParseAddr("192.0.2.10"))
+	require.Error(t, err, "canceled PTR unexpectedly succeeded")
+	require.Empty(t, ParseDHCPNames(strings.NewReader("prompt\nlease:\n ip: 192.0.2.10\n mac: invalid\n hostname: laptop\n")))
 }
 
 func TestNameResolverResumesAfterCanceledBatch(t *testing.T) {
@@ -88,44 +74,33 @@ func TestNameResolverResumesAfterCanceledBatch(t *testing.T) {
 		source.Lookup(ctx, neighbors)
 		cancel()
 	}
-	if len(visited) != len(neighbors) {
-		t.Fatalf("starved clients: visited=%v", visited)
-	}
-	if got := source.Lookup(context.Background(), nil); len(got) != 0 {
-		t.Fatal(got)
-	}
+	require.Len(t, visited, len(neighbors), "starved clients: visited=%v", visited)
+	require.Empty(t, source.Lookup(context.Background(), nil))
 }
 
 func TestKeeneticCommandUsesFixedReadOnlyArguments(t *testing.T) {
 	started := time.Now()
 	output := func(ctx context.Context, name string, args ...string) ([]byte, error) {
-		if name != "ndmc" || len(args) != 2 || args[0] != "-c" || args[1] != "show ip dhcp bindings" {
-			t.Fatalf("unexpected command: %s %v", name, args)
-		}
+		require.Equal(t, "ndmc", name, "unexpected command: %s %v", name, args)
+		require.Equal(t, []string{"-c", "show ip dhcp bindings"}, args, "unexpected command: %s %v", name, args)
 		deadline, ok := ctx.Deadline()
-		if !ok || deadline.Before(started.Add(2*time.Second)) || time.Until(deadline) > 2*time.Second {
-			t.Fatal("missing CLI deadline")
-		}
+		require.True(t, ok, "missing CLI deadline")
+		require.False(t, deadline.Before(started.Add(2*time.Second)), "missing CLI deadline")
+		require.LessOrEqual(t, time.Until(deadline), 2*time.Second, "missing CLI deadline")
 		return []byte("lease:\n ip: 192.0.2.10\n mac: aa:bb:cc:dd:ee:01\n hostname: laptop\n"), nil
 	}
-	if got := readKeeneticLeases(context.Background(), output); len(got) != 1 || got[0].Hostname != "laptop" {
-		t.Fatalf("leases=%v", got)
-	}
+	got := readKeeneticLeases(context.Background(), output)
+	require.Len(t, got, 1, "leases=%v", got)
+	require.Equal(t, "laptop", got[0].Hostname, "leases=%v", got)
 	unavailable := func(context.Context, string, ...string) ([]byte, error) { return nil, errors.New("CLI unavailable") }
-	if got := readKeeneticLeases(context.Background(), unavailable); len(got) != 0 {
-		t.Fatal(got)
-	}
+	require.Empty(t, readKeeneticLeases(context.Background(), unavailable))
 }
 
 func TestLocalReverseDNSDoesNotRequestRecursion(t *testing.T) {
 	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	server := &dns.Server{PacketConn: conn, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, req *dns.Msg) {
-		if req.RecursionDesired {
-			t.Error("local lookup requested upstream recursion")
-		}
+		assert.False(t, req.RecursionDesired, "local lookup requested upstream recursion")
 		if req.Question[0].Name == "12.2.0.192.in-addr.arpa." {
 			return
 		}
@@ -139,25 +114,19 @@ func TestLocalReverseDNSDoesNotRequestRecursion(t *testing.T) {
 	go func() { _ = server.ActivateAndServe() }()
 	t.Cleanup(func() { _ = server.Shutdown() })
 	name, err := reverseDNS(context.Background(), netip.MustParseAddr("192.0.2.10"), conn.LocalAddr().String())
-	if err != nil || name != "printer.local." {
-		t.Fatalf("name=%q err=%v", name, err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, "printer.local.", name)
 	name, err = reverseDNS(context.Background(), netip.MustParseAddr("192.0.2.11"), conn.LocalAddr().String())
-	if err != nil || name != "" {
-		t.Fatalf("empty name=%q err=%v", name, err)
-	}
-	if _, err = reverseDNS(context.Background(), netip.Addr{}, conn.LocalAddr().String()); err == nil {
-		t.Fatal("invalid address accepted")
-	}
+	require.NoError(t, err)
+	require.Empty(t, name)
+	_, err = reverseDNS(context.Background(), netip.Addr{}, conn.LocalAddr().String())
+	require.Error(t, err, "invalid address accepted")
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	started := time.Now()
-	if _, err := reverseDNS(ctx, netip.MustParseAddr("192.0.2.12"), conn.LocalAddr().String()); err == nil {
-		t.Fatal("silent DNS server unexpectedly answered")
-	}
-	if time.Since(started) >= 800*time.Millisecond {
-		t.Fatal("individual DNS timeout was not bounded")
-	}
+	_, err = reverseDNS(ctx, netip.MustParseAddr("192.0.2.12"), conn.LocalAddr().String())
+	require.Error(t, err, "silent DNS server unexpectedly answered")
+	require.Less(t, time.Since(started), 800*time.Millisecond, "individual DNS timeout was not bounded")
 }
 
 func TestPlatformGatePreservesLocalPTR(t *testing.T) {
@@ -174,13 +143,13 @@ func TestPlatformGatePreservesLocalPTR(t *testing.T) {
 		Reverse: func(context.Context, netip.Addr) (string, error) { return "printer.local", nil },
 	}
 	neighbors := map[string]netip.Addr{mac: ip}
-	if got := r.Lookup(t.Context(), neighbors)[mac]; got.Hostname != "printer.local" || calls != 0 {
-		t.Fatal(got, calls)
-	}
+	got := r.Lookup(t.Context(), neighbors)[mac]
+	require.Equal(t, "printer.local", got.Hostname)
+	require.Equal(t, 0, calls)
 	enabled = true
-	if got := r.Lookup(t.Context(), neighbors)[mac]; got.Hostname != "lease" || calls != 1 {
-		t.Fatal(got, calls)
-	}
+	got = r.Lookup(t.Context(), neighbors)[mac]
+	require.Equal(t, "lease", got.Hostname)
+	require.Equal(t, 1, calls)
 }
 
 func TestNameLookupMatchesIdentityAndFallsBack(t *testing.T) {
@@ -193,11 +162,11 @@ func TestNameLookupMatchesIdentityAndFallsBack(t *testing.T) {
 		Reverse: func(_ context.Context, ip netip.Addr) (string, error) { lookups++; return "printer.local.", nil },
 	}
 	got := source.Lookup(context.Background(), neighbors)
-	if lookups != 1 || got["aa:bb:cc:dd:ee:01"].Hostname != "laptop" || got["aa:bb:cc:dd:ee:01"].Source != "dhcp" || got["aa:bb:cc:dd:ee:02"].Hostname != "printer.local" || got["aa:bb:cc:dd:ee:02"].Source != "dns" {
-		t.Fatalf("names=%+v lookups=%d", got, lookups)
-	}
+	require.Equal(t, 1, lookups, "names=%+v", got)
+	require.Equal(t, "laptop", got["aa:bb:cc:dd:ee:01"].Hostname, "names=%+v", got)
+	require.Equal(t, "dhcp", got["aa:bb:cc:dd:ee:01"].Source, "names=%+v", got)
+	require.Equal(t, "printer.local", got["aa:bb:cc:dd:ee:02"].Hostname, "names=%+v", got)
+	require.Equal(t, "dns", got["aa:bb:cc:dd:ee:02"].Source, "names=%+v", got)
 	source.Reverse = func(context.Context, netip.Addr) (string, error) { return "", errors.New("unavailable") }
-	if len(source.Lookup(context.Background(), neighbors)) != 1 {
-		t.Fatal("DNS failure must not discard DHCP names")
-	}
+	require.Len(t, source.Lookup(context.Background(), neighbors), 1, "DNS failure must not discard DHCP names")
 }

@@ -2,9 +2,10 @@ package topology
 
 import (
 	"net/netip"
-	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -24,7 +25,6 @@ func TestLocalHostPrefixesKeepsOnlyLocalIPv4Hosts(t *testing.T) {
 		local("192.0.2.8/32"), local("192.0.2.9/32"),
 	})
 	want := []netip.Prefix{netip.MustParsePrefix("192.0.2.8/31")}
-	if err != nil || !slices.Equal(got, want) {
-		t.Fatalf("local host prefixes = %v (%v), want %v", got, err, want)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "local host prefixes")
 }

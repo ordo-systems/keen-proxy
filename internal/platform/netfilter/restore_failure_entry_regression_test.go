@@ -6,6 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDescribeRestoreFailureEntry(t *testing.T) {
@@ -28,19 +31,14 @@ COMMIT
 	check := func(t *testing.T, err error, wait bool, want RestoreFailure) {
 		t.Helper()
 		got := describeRestoreFailure(err, rules, wait)
-		if got == nil {
-			t.Fatal("no restore diagnostic")
-		}
-		if got.Err != err || got.Unwrap() != err || !errors.Is(got, err) {
-			t.Error("restore diagnostic did not retain and unwrap the original error")
-		} else if got.Error() != err.Error() {
-			t.Errorf("restore error text = %q, want %q", got.Error(), err.Error())
+		require.NotNil(t, got, "no restore diagnostic")
+		if assert.Same(t, err, got.Err, "restore diagnostic did not retain the original error") &&
+			assert.Same(t, err, got.Unwrap(), "restore diagnostic did not unwrap the original error") &&
+			assert.ErrorIs(t, got, err, "restore diagnostic did not match the original error") {
+			assert.EqualError(t, got, err.Error())
 		}
 		want.Err, want.Wait = err, wait
-		if *got != want {
-			type diagnostic RestoreFailure
-			t.Errorf("restore diagnostic = %+v, want %+v", diagnostic(*got), diagnostic(want))
-		}
+		assert.Equal(t, want, *got, "restore diagnostic")
 	}
 
 	t.Run("ordinary failure", func(t *testing.T) {

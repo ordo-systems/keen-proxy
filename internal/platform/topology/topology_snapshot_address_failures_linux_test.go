@@ -2,9 +2,10 @@ package topology
 
 import (
 	"errors"
-	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -24,11 +25,11 @@ func TestTopologySnapshotPrimaryAddressError(t *testing.T) {
 	lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-work"}}
 
 	got, err := FromSnapshot(links, nil, addrs, addrErr, wanroles.View{}, lan, nil, true, false, "")
+	require.NoError(t, err)
 	wantSkipped := []IngressSkip{{Interface: "br-home", Reason: "IPv4 address unavailable: synthetic IPv4 read failure"}}
-	if err != nil || got.PrimaryIfIndex != 0 ||
-		!slices.Equal(got.Ingress.Interfaces, []string{"br-work"}) || !slices.Equal(got.Ingress.Skipped, wantSkipped) {
-		t.Fatalf("want primary skipped with its address error, zero primary index, and work ingress retained; got %+v (%v)", got, err)
-	}
+	assert.Equal(t, 0, got.PrimaryIfIndex, "want zero primary index; got %+v", got)
+	assert.Equal(t, []string{"br-work"}, got.Ingress.Interfaces, "want work ingress retained; got %+v", got)
+	assert.Equal(t, wantSkipped, got.Ingress.Skipped, "want primary skipped with its address error; got %+v", got)
 }
 
 func TestTopologySnapshotCarrierConflictPrecedesMissingScopedAddress(t *testing.T) {
@@ -55,11 +56,11 @@ func TestTopologySnapshotCarrierConflictPrecedesMissingScopedAddress(t *testing.
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, tt.carrier)
-			if err != nil || got.ScopeIfIndex != 0 || got.ScopeCarrierConflict != tt.conflict ||
-				got.ScopeUnavailable != tt.reason || !slices.Equal(got.Ingress.Interfaces, []string{"br-home", "br-work"}) {
-				t.Fatalf("want unavailable scope (carrier conflict %t, reason %q) and unchanged ordinary ingress; got %+v (%v)",
-					tt.conflict, tt.reason, got, err)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, 0, got.ScopeIfIndex, "got %+v", got)
+			assert.Equal(t, tt.conflict, got.ScopeCarrierConflict, "got %+v", got)
+			assert.Equal(t, tt.reason, got.ScopeUnavailable, "got %+v", got)
+			assert.Equal(t, []string{"br-home", "br-work"}, got.Ingress.Interfaces, "want unchanged ordinary ingress; got %+v", got)
 		})
 	}
 }

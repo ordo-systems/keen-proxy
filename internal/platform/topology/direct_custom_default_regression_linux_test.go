@@ -3,9 +3,10 @@ package topology
 import (
 	"fmt"
 	"net"
-	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -36,23 +37,22 @@ func TestTopologyDirectCustomDefaultTableAndTOS(t *testing.T) {
 				LinkIndex: 2, Table: tt.table, Tos: tt.tos,
 			}
 			got, err := FromSnapshot(links, []netlink.Route{route}, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			if tt.wantAllowed {
-				if got.LANConfirmationCandidates["br-home"] == "" || got.Ingress.LegacyInterface != "br-home" ||
-					got.PrimaryIfIndex != 2 || !slices.Equal(got.Ingress.Interfaces, []string{"br-home"}) ||
-					got.ProtectedInterfaces["br-home"] != "" {
-					t.Fatalf("direct custom default should allow the bridge-only legacy exception: %+v", got)
-				}
+				assert.NotEmpty(t, got.LANConfirmationCandidates["br-home"], "direct custom default should allow the bridge-only legacy exception: %+v", got)
+				assert.Equal(t, "br-home", got.Ingress.LegacyInterface)
+				assert.Equal(t, 2, got.PrimaryIfIndex)
+				assert.Equal(t, []string{"br-home"}, got.Ingress.Interfaces)
+				assert.Empty(t, got.ProtectedInterfaces["br-home"])
 				return
 			}
 			wantReason := fmt.Sprintf("ambiguous default route in table %d", tt.table)
-			if len(got.LANConfirmationCandidates) != 0 || got.Ingress.LegacyInterface != "" ||
-				got.PrimaryIfIndex != 0 || len(got.Ingress.Interfaces) != 0 ||
-				got.ProtectedInterfaces["br-home"] != wantReason || got.Ingress.Reason("br-home") != wantReason {
-				t.Fatalf("reserved or selective default should keep the route veto: %+v", got)
-			}
+			assert.Empty(t, got.LANConfirmationCandidates, "reserved or selective default should keep the route veto: %+v", got)
+			assert.Empty(t, got.Ingress.LegacyInterface)
+			assert.Equal(t, 0, got.PrimaryIfIndex)
+			assert.Empty(t, got.Ingress.Interfaces)
+			assert.Equal(t, wantReason, got.ProtectedInterfaces["br-home"])
+			assert.Equal(t, wantReason, got.Ingress.Reason("br-home"))
 		})
 	}
 }

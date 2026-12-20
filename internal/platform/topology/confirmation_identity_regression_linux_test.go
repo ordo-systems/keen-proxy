@@ -2,9 +2,9 @@ package topology
 
 import (
 	"net"
-	"reflect"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/vishvananda/netlink"
 )
 
@@ -29,9 +29,9 @@ func TestConfirmationLinkIdentityHardwareAddresses(t *testing.T) {
 			link := testLink("device", index, "fixture-port", 0)
 			link.Attrs().HardwareAddr = tt.mac
 			got, numbered := ConfirmationLinkIdentity(link, addrs, nil)
-			if wantNumbered := tt.want.Index != 0; numbered != wantNumbered || !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("identity = %+v, numbered = %t; want %+v, %t", got, numbered, tt.want, wantNumbered)
-			}
+			wantNumbered := tt.want.Index != 0
+			assert.Equal(t, wantNumbered, numbered, "numbered")
+			assert.Equal(t, tt.want, got, "identity")
 		})
 	}
 }

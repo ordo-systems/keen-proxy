@@ -5,9 +5,9 @@ package netfilter
 import (
 	"errors"
 	"net"
-	"reflect"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -18,12 +18,10 @@ func TestTProxyRoutePreflightReportsListFailure(t *testing.T) {
 	p := TProxyRoute{Mark: 0x400, Table: 101}
 	rt := netlink.Route{Table: p.Table, Type: unix.RTN_LOCAL, Scope: netlink.SCOPE_HOST, LinkIndex: 2}
 	const want = "inspect local default route in table 101: synthetic route list failure"
-	if err := p.preflight(f, &rt, nil); !errors.Is(err, listErr) || err.Error() != want {
-		t.Errorf("preflight error = %v, want %q wrapping the list error", err, want)
-	}
-	if len(f.calls) != 0 {
-		t.Errorf("failed preflight changed objects: %v", f.calls)
-	}
+	err := p.preflight(f, &rt, nil)
+	assert.ErrorIs(t, err, listErr)
+	assert.EqualError(t, err, want)
+	assert.Empty(t, f.calls, "failed preflight changed objects")
 }
 
 func TestRouteInspectionProjectsOrderedRoutes(t *testing.T) {
@@ -44,12 +42,9 @@ func TestRouteInspectionProjectsOrderedRoutes(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := view.Routes(tt.table)
-			if err != nil || !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("projected routes = %v, error %v; want %v", got, err, tt.want)
-			}
-			if len(f.calls) != 0 {
-				t.Errorf("route inspection changed objects: %v", f.calls)
-			}
+			assert.NoError(t, err)
+			assert.Equal(t, tt.want, got, "projected routes")
+			assert.Empty(t, f.calls, "route inspection changed objects")
 		})
 	}
 }
@@ -62,10 +57,8 @@ func TestExistingPolicyRuleDiscardsInterruptedMatch(t *testing.T) {
 	dumpErr := errors.New("synthetic interrupted rule dump")
 	f := &routingFixture{rules: [][]byte{exact}, ruleDumpErr: dumpErr}
 	view := routeInspection{ops: f}
-	if found, err := view.existingPolicyRule(want); found || !errors.Is(err, dumpErr) {
-		t.Errorf("existing rule = (%t, %v), want no match and the dump error", found, err)
-	}
-	if len(f.calls) != 0 {
-		t.Errorf("rule inspection changed objects: %v", f.calls)
-	}
+	found, err := view.existingPolicyRule(want)
+	assert.False(t, found)
+	assert.ErrorIs(t, err, dumpErr)
+	assert.Empty(t, f.calls, "rule inspection changed objects")
 }

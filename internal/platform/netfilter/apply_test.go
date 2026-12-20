@@ -9,6 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
@@ -52,22 +55,19 @@ func (r *fakeRunner) Run(_ context.Context, stdin, name string, args ...string) 
 func TestApplyInsertsOnlyMissingJumps(t *testing.T) {
 	r := &fakeRunner{missing: map[string]bool{"nat/PREROUTING/KEENPROXY_DNS": true}}
 	f := &Firewall{Run: r, IPTables: "iptables", Restore: "iptables-restore"}
-	if err := f.Apply(context.Background(), testPlan(model.InterceptRedirect)); err != nil {
-		t.Fatal(err)
-	}
-	if r.calls[0] != "iptables-restore -w --noflush --test <stdin>" ||
-		r.calls[1] != "iptables-restore -w --noflush <stdin>" {
-		t.Fatalf("restore must preflight before committing, got %v", r.calls)
-	}
+	require.NoError(t, f.Apply(context.Background(), testPlan(model.InterceptRedirect)))
+	require.GreaterOrEqual(t, len(r.calls), 2, "restore must preflight before committing, got %v", r.calls)
+	require.Equal(t, []string{
+		"iptables-restore -w --noflush --test <stdin>",
+		"iptables-restore -w --noflush <stdin>",
+	}, r.calls[:2], "restore must preflight before committing, got %v", r.calls)
 	var inserts []string
 	for _, c := range r.calls {
 		if strings.Contains(c, " -I ") {
 			inserts = append(inserts, c)
 		}
 	}
-	if len(inserts) != 1 || inserts[0] != "iptables -w -t nat -I PREROUTING 1 -j KEENPROXY_DNS" {
-		t.Errorf("expected insertion of only the DNS jump, got %v", inserts)
-	}
+	assert.Equal(t, []string{"iptables -w -t nat -I PREROUTING 1 -j KEENPROXY_DNS"}, inserts, "expected insertion of only the DNS jump")
 }
 
 func TestApplyDoesNotCommitWhenConntrackPreflightFails(t *testing.T) {
@@ -81,9 +81,7 @@ case "$*" in
   *) touch "$FIREWALL_MUTATION" ;;
 esac
 `
-	if err := os.WriteFile(restore, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(restore, []byte(script), 0700))
 	f := &Firewall{Run: ExecRunner{}, IPTables: restore, Restore: restore}
 	app := testPlan(model.InterceptRedirect)
 	dns := app
@@ -96,12 +94,9 @@ esac
 	}{{"application traffic", app}, {"DNS guard only", dns}} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := f.Apply(t.Context(), tc.plan)
-			if err == nil || !strings.Contains(err.Error(), "Couldn't load match conntrack") {
-				t.Fatalf("Apply error = %v, want the conntrack preflight failure", err)
-			}
-			if _, err := os.Stat(mutation); !errors.Is(err, os.ErrNotExist) {
-				t.Fatalf("Apply attempted to modify the firewall after preflight failed: %v", err)
-			}
+			require.ErrorContains(t, err, "Couldn't load match conntrack")
+			_, err = os.Stat(mutation)
+			require.ErrorIs(t, err, os.ErrNotExist, "Apply attempted to modify the firewall after preflight failed")
 		})
 	}
 }
@@ -153,29 +148,20 @@ case "$*" in
   *) exit 99 ;;
 esac
 `
-			if err := os.WriteFile(restore, []byte(script), 0700); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(restore, []byte(script), 0700))
 			iptables := filepath.Join(dir, "iptables")
-			if err := os.WriteFile(iptables, []byte("#!/bin/sh\n[ \"$1\" = -w ] && [ \"$4\" = -C ]\n"), 0700); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(iptables, []byte("#!/bin/sh\n[ \"$1\" = -w ] && [ \"$4\" = -C ]\n"), 0700))
 			f := &Firewall{Run: ExecRunner{}, IPTables: iptables, Restore: restore}
 			p := testPlan(model.InterceptTProxy)
 			err := f.Apply(t.Context(), p)
 			if tc.wantError != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-					t.Fatalf("Apply error = %v, want %q", err, tc.wantError)
-				}
+				require.ErrorContains(t, err, tc.wantError)
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			got, err := os.ReadFile(input)
-			if err != nil || string(got) != p.Render() {
-				t.Fatalf("legacy restore did not receive the full firewall plan: %v", err)
-			}
+			require.NoError(t, err, "legacy restore did not receive the full firewall plan")
+			require.Equal(t, p.Render(), string(got), "legacy restore did not receive the full firewall plan")
 		})
 	}
 }
@@ -183,9 +169,7 @@ esac
 func TestRemoveDeletesJumpsBeforeChains(t *testing.T) {
 	r := &fakeRunner{deleted: map[string]int{}}
 	f := &Firewall{Run: r, IPTables: "iptables", Restore: "iptables-restore"}
-	if err := f.Remove(context.Background(), testPlan(model.InterceptTProxy)); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, f.Remove(context.Background(), testPlan(model.InterceptTProxy)))
 	firstFlush := -1
 	lastDelete := -1
 	for i, c := range r.calls {
@@ -196,36 +180,26 @@ func TestRemoveDeletesJumpsBeforeChains(t *testing.T) {
 			firstFlush = i
 		}
 	}
-	if lastDelete < 0 || firstFlush < lastDelete {
-		t.Errorf("jumps must be removed before flushing chains: %v", r.calls)
-	}
-	if r.deleted["nat/PREROUTING/KEENPROXY_DNS"] != 2 {
-		t.Errorf("all duplicate jumps must be removed: %v", r.deleted)
-	}
+	assert.GreaterOrEqual(t, lastDelete, 0, "jumps must be removed before flushing chains: %v", r.calls)
+	assert.GreaterOrEqual(t, firstFlush, lastDelete, "jumps must be removed before flushing chains: %v", r.calls)
+	assert.Equal(t, 2, r.deleted["nat/PREROUTING/KEENPROXY_DNS"], "all duplicate jumps must be removed: %v", r.deleted)
 }
 
 func TestRemovePreservesDetachFailure(t *testing.T) {
 	lockErr := errors.New("xtables lock is busy")
 	r := &fakeRunner{deleteErr: lockErr}
 	f := &Firewall{Run: r, IPTables: "iptables"}
-	if err := f.Remove(t.Context(), testPlan(model.InterceptTProxy)); !errors.Is(err, lockErr) {
-		t.Fatalf("Remove returned %v, want detach error", err)
-	}
+	require.ErrorIs(t, f.Remove(t.Context(), testPlan(model.InterceptTProxy)), lockErr)
 	for _, call := range r.calls {
-		if strings.Contains(call, " -F ") || strings.Contains(call, " -X ") {
-			t.Fatalf("mutated a chain with unconfirmed jump removal: %s", call)
-		}
+		require.NotContains(t, call, " -F ", "mutated a chain with unconfirmed jump removal: %s", call)
+		require.NotContains(t, call, " -X ", "mutated a chain with unconfirmed jump removal: %s", call)
 	}
 }
 
 func TestDetachLegacyMissingChain(t *testing.T) {
 	iptables := filepath.Join(t.TempDir(), "iptables")
 	script := "#!/bin/sh\nprintf \"iptables v1.8.9 (legacy): Couldn't load target \\140%s':No such file or directory\\n\" \"$7\" >&2\nexit 2\n"
-	if err := os.WriteFile(iptables, []byte(script), 0700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(iptables, []byte(script), 0700))
 	f := &Firewall{Run: ExecRunner{}, IPTables: iptables}
-	if err := f.Detach(t.Context(), testPlan(model.InterceptTProxy)); err != nil {
-		t.Fatalf("absent owned chains should already be detached: %v", err)
-	}
+	require.NoError(t, f.Detach(t.Context(), testPlan(model.InterceptTProxy)), "absent owned chains should already be detached")
 }

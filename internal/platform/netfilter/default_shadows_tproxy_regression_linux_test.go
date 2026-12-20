@@ -3,9 +3,9 @@
 package netfilter
 
 import (
-	"errors"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
@@ -48,9 +48,8 @@ func TestDefaultShadowsTProxyRegression(t *testing.T) {
 			}}
 			view := (&routeInspection{ops: f}).view()
 			shadows, err := view.DefaultShadowsTProxy(table, tc.suppressDefault, tc.suppressGroup)
-			if shadows != tc.shadows || err != nil {
-				t.Fatalf("defaultShadowsTProxy = (%t, %v), want (%t, nil)", shadows, err, tc.shadows)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tc.shadows, shadows)
 		})
 	}
 
@@ -62,8 +61,8 @@ func TestDefaultShadowsTProxyRegression(t *testing.T) {
 
 		matched, err := view.MatchingPolicyRule(data, want)
 		wantDiagnostic := "inspect table 254 for policy rule at priority 10099: " + unix.ENODEV.Error()
-		if matched || !errors.Is(err, unix.ENODEV) || err.Error() != wantDiagnostic {
-			t.Fatalf("matchingPolicyRule = (%t, %v), want (false, %q) wrapping ENODEV", matched, err, wantDiagnostic)
-		}
+		require.False(t, matched)
+		require.ErrorIs(t, err, unix.ENODEV)
+		require.EqualError(t, err, wantDiagnostic)
 	})
 }

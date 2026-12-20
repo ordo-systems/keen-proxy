@@ -3,6 +3,8 @@ package netfilter
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestInterfaceRuleCountDNSIngress(t *testing.T) {
@@ -22,16 +24,12 @@ func TestInterfaceRuleCountDNSIngress(t *testing.T) {
 			if !tt.scoped {
 				p.OpenWrtScope = nil
 			}
-			if got := p.InterfaceRuleCount(); got != tt.want {
-				t.Errorf("InterfaceRuleCount() = %d, want %d", got, tt.want)
-			}
+			assert.Equal(t, tt.want, p.InterfaceRuleCount())
 			rendered := strings.Count(p.Render(), " -i ")
 			if tt.scoped {
 				rendered += 2 // The listener's TCP and UDP direct-access rejects have no ingress match.
 			}
-			if rendered != tt.want {
-				t.Errorf("rendered budgeted rules = %d, want %d", rendered, tt.want)
-			}
+			assert.Equal(t, tt.want, rendered, "rendered budgeted rules")
 		})
 	}
 }

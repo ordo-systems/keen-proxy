@@ -2,9 +2,10 @@ package netfilter
 
 import (
 	"encoding/json"
-	"errors"
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNFTRuleJSONActionsRegression(t *testing.T) {
@@ -32,13 +33,10 @@ func TestNFTRuleJSONActionsRegression(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var want []nftExpr
-			if err := json.Unmarshal([]byte(tc.want), &want); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, json.Unmarshal([]byte(tc.want), &want))
 			got, err := nftRuleJSON(tc.rule)
-			if err != nil || !reflect.DeepEqual(got, want) {
-				t.Errorf("nftRuleJSON(%q) = (%v, %v); want (%v, nil)", tc.rule, got, err, want)
-			}
+			assert.NoError(t, err, "nftRuleJSON(%q)", tc.rule)
+			assert.Equal(t, want, got, "nftRuleJSON(%q)", tc.rule)
 		})
 	}
 
@@ -55,9 +53,9 @@ func TestNFTRuleJSONActionsRegression(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := nftRuleJSON(tc.rule)
 			want := "unrecognized nft JSON: unsupported rendered rule clause \"" + tc.clause + "\""
-			if got != nil || !errors.Is(err, errNFTUnsupportedOutput) || err.Error() != want {
-				t.Errorf("nftRuleJSON(%q) = (%v, %v); want nil and wrapped %q", tc.rule, got, err, want)
-			}
+			assert.Nil(t, got, "nftRuleJSON(%q)", tc.rule)
+			assert.ErrorIs(t, err, errNFTUnsupportedOutput, "nftRuleJSON(%q)", tc.rule)
+			assert.EqualError(t, err, want, "nftRuleJSON(%q)", tc.rule)
 		})
 	}
 }

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -43,26 +45,17 @@ func TestCheckNFTLegacyJumps(t *testing.T) {
 			err := f.CheckNFTLegacyJumps(context.Background())
 			switch {
 			case tc.err != nil:
-				if !errors.Is(err, tc.err) {
-					t.Fatalf("check = %v; want query error %v", err, tc.err)
-				}
+				require.ErrorIs(t, err, tc.err)
 			case tc.want != "":
-				if err == nil || !strings.Contains(err.Error(), tc.want) {
-					t.Fatalf("check = %v; want diagnostic containing %q", err, tc.want)
-				}
+				require.ErrorContains(t, err, tc.want)
 			default:
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 			}
-			wantCalls := 2
+			wantCalls := []nftTestCall{{args: nftTestInventory}, {args: nftTestLegacyNAT}}
 			if tc.inventory == nftTestFW4Inventory {
-				wantCalls = 1
+				wantCalls = []nftTestCall{{args: nftTestInventory}}
 			}
-			if len(r.calls) != wantCalls || r.calls[0].args != nftTestInventory ||
-				wantCalls == 2 && r.calls[1] != (nftTestCall{args: nftTestLegacyNAT}) {
-				t.Fatalf("unexpected legacy queries: %v", r.calls)
-			}
+			require.Equal(t, wantCalls, r.calls, "unexpected legacy queries")
 		})
 	}
 }
@@ -72,22 +65,13 @@ func TestNFTScopeConflictBlocksInstallAndStatusNotRemoval(t *testing.T) {
 	r := &nftTestRunner{out: map[string]string{nftTestInventory: inventory}}
 	f := &Firewall{Run: r}
 	ctx, p := context.Background(), nftRuntimeTestPlan()
-	if err := f.PreflightNFT(ctx, p); err == nil || !strings.Contains(err.Error(), "keenproxy_scope") {
-		t.Fatalf("preflight scope collision = %v", err)
-	}
-	if err := f.Apply(ctx, p); err == nil || !strings.Contains(err.Error(), "keenproxy_scope") {
-		t.Fatalf("apply scope collision = %v", err)
-	}
-	if _, hooks, err := f.NFTStatus(ctx, p); err == nil || hooks["dns"] {
-		t.Fatalf("status allowed colliding tables: %v, %v", hooks, err)
-	}
-	if len(r.calls) != 3 {
-		t.Fatalf("scope check must use the existing inventory without mutation: %v", r.calls)
-	}
-	if err := f.RemoveNFT(ctx); err != nil {
-		t.Fatalf("cannot remove own table with scope present: %v", err)
-	}
-	if len(r.calls) != 5 || r.calls[4] != (nftTestCall{args: "nft -f -", input: "delete table ip handle 42\n"}) {
-		t.Fatalf("removal interfered with the separate scope table: %v", r.calls)
-	}
+	require.ErrorContains(t, f.PreflightNFT(ctx, p), "keenproxy_scope", "preflight scope collision")
+	require.ErrorContains(t, f.Apply(ctx, p), "keenproxy_scope", "apply scope collision")
+	_, hooks, err := f.NFTStatus(ctx, p)
+	require.Error(t, err, "status allowed colliding tables: %v", hooks)
+	require.False(t, hooks["dns"], "status allowed colliding tables: %v", hooks)
+	require.Len(t, r.calls, 3, "scope check must use the existing inventory without mutation: %v", r.calls)
+	require.NoError(t, f.RemoveNFT(ctx), "cannot remove own table with scope present")
+	require.Len(t, r.calls, 5, "removal interfered with the separate scope table: %v", r.calls)
+	require.Equal(t, nftTestCall{args: "nft -f -", input: "delete table ip handle 42\n"}, r.calls[4], "removal interfered with the separate scope table: %v", r.calls)
 }

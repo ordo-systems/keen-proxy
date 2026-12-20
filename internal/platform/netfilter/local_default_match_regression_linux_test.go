@@ -6,6 +6,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -44,9 +45,8 @@ func TestLocalDefaultMatchFieldEquality(t *testing.T) {
 			if tt.edit != nil {
 				tt.edit(&route)
 			}
-			if got, _ := topology.FindLocalDefault([]netlink.Route{route}, &want); got != tt.wantIndex {
-				t.Errorf("local default index = %d, want %d", got, tt.wantIndex)
-			}
+			got, _ := topology.FindLocalDefault([]netlink.Route{route}, &want)
+			assert.Equal(t, tt.wantIndex, got, "local default index")
 		})
 	}
 }

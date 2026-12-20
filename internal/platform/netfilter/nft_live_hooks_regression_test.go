@@ -2,10 +2,11 @@ package netfilter
 
 import (
 	"encoding/json"
-	"errors"
-	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -19,9 +20,7 @@ const (
 func hookSnapshot(t *testing.T, objects ...string) (nftLiveHooks, error) {
 	t.Helper()
 	var raw []map[string]json.RawMessage
-	if err := json.Unmarshal([]byte("["+strings.Join(objects, ",")+"]"), &raw); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal([]byte("["+strings.Join(objects, ",")+"]"), &raw))
 	return readNFTLiveHooks(raw, 42)
 }
 
@@ -35,8 +34,10 @@ func TestReadNFTLiveHooksOwnership(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := hookSnapshot(t, tc.table)
-			if err != tc.wantErr {
-				t.Fatalf("read hooks = %v; want %v", err, tc.wantErr)
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.Same(t, tc.wantErr, err)
 			}
 		})
 	}
@@ -80,9 +81,8 @@ func TestReadNFTLiveHooksObservations(t *testing.T) {
 				},
 				unexpected: tc.unexpected,
 			}
-			if err != nil || !reflect.DeepEqual(got, want) {
-				t.Fatalf("read hooks = %+v, %v; want %+v, no error", got, err, want)
-			}
+			require.NoError(t, err)
+			require.Equal(t, want, got)
 		})
 	}
 }
@@ -145,12 +145,9 @@ func TestReadNFTLiveHooksDiagnostics(t *testing.T) {
 				wantErr = errNFTUnsupportedOutput
 				wantText = "unrecognized nft JSON: " + tc.detail
 			}
-			if !errors.Is(err, wantErr) || err.Error() != wantText {
-				t.Errorf("error = %v; want %q (wrapping %v)", err, wantText, wantErr)
-			}
-			if !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("partial hooks = %+v; want %+v", got, tc.want)
-			}
+			assert.ErrorIs(t, err, wantErr)
+			assert.EqualError(t, err, wantText)
+			assert.Equal(t, tc.want, got, "partial hooks")
 		})
 	}
 }

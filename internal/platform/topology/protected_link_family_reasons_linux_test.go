@@ -1,10 +1,10 @@
 package topology
 
 import (
-	"maps"
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/vishvananda/netlink"
 )
 
@@ -26,9 +26,7 @@ func TestProtectLinkFamiliesKeepsExplicitReasons(t *testing.T) {
 		t.Helper()
 		protected := map[int]string{8: "firmware provider role", 2: "configured WAN"}
 		protectLinkFamilies(links, protected)
-		if !maps.Equal(protected, want) {
-			t.Fatalf("protected family = %v, want %v", protected, want)
-		}
+		assert.Equal(t, want, protected, "protected family")
 	}
 	t.Run("original dump", check)
 	slices.Reverse(links)

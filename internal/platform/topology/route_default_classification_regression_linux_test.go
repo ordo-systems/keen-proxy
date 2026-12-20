@@ -6,6 +6,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/vishvananda/netlink"
 )
 
@@ -24,12 +25,8 @@ func TestRouteDefaultClassification(t *testing.T) {
 		{"specific_ipv4_destination", netlink.Route{Dst: v4Specific}, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := IsDefaultRoute(tt.route); got != tt.isDefault {
-				t.Errorf("default route = %t, want %t", got, tt.isDefault)
-			}
-			if got := IsIPv4Default(tt.route); got != tt.ipv4Only {
-				t.Errorf("IPv4 default route = %t, want %t", got, tt.ipv4Only)
-			}
+			assert.Equal(t, tt.isDefault, IsDefaultRoute(tt.route), "default route")
+			assert.Equal(t, tt.ipv4Only, IsIPv4Default(tt.route), "IPv4 default route")
 		})
 	}
 }

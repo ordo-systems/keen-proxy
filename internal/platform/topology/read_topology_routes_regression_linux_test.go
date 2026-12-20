@@ -3,11 +3,10 @@ package topology
 import (
 	"errors"
 	"net"
-	"reflect"
-	"slices"
-	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 )
@@ -45,9 +44,9 @@ func TestReadTopologyRoutesCollectsOrderedSnapshot(t *testing.T) {
 			var families []int
 			list := func(family int, filter *netlink.Route, mask uint64, emit func(netlink.Route) bool) error {
 				families = append(families, family)
-				if filter == nil || filter.Table != unix.RT_TABLE_UNSPEC || mask != netlink.RT_FILTER_TABLE {
-					t.Fatalf("want an all-table dump request, got filter %v mask %d", filter, mask)
-				}
+				require.NotNil(t, filter, "want an all-table dump request, got filter %v mask %d", filter, mask)
+				require.Equal(t, unix.RT_TABLE_UNSPEC, filter.Table, "want an all-table dump request, got filter %v mask %d", filter, mask)
+				require.Equal(t, netlink.RT_FILTER_TABLE, mask, "want an all-table dump request, got filter %v mask %d", filter, mask)
 				for _, route := range dumps[family] {
 					if !emit(route) {
 						break
@@ -56,12 +55,9 @@ func TestReadTopologyRoutesCollectsOrderedSnapshot(t *testing.T) {
 				return nil
 			}
 			got, err := ReadTopologyRoutes(list, tt.singleIngress)
-			if err != nil || !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("route snapshot = %v (%v), want %v", got, err, tt.want)
-			}
-			if !slices.Equal(families, []int{netlink.FAMILY_V4, netlink.FAMILY_V6}) {
-				t.Fatalf("dump family order = %v, want IPv4 then IPv6", families)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got, "route snapshot")
+			assert.Equal(t, []int{netlink.FAMILY_V4, netlink.FAMILY_V6}, families, "dump family order")
 		})
 	}
 
@@ -74,9 +70,9 @@ func TestReadTopologyRoutesCollectsOrderedSnapshot(t *testing.T) {
 			return wantErr
 		}
 		got, err := ReadTopologyRoutes(list, false)
-		if got != nil || err != wantErr || !slices.Equal(families, []int{netlink.FAMILY_V4}) {
-			t.Fatalf("want original IPv4 error and no partial snapshot or IPv6 query, got %v (%v), families %v", got, err, families)
-		}
+		assert.Nil(t, got, "want no partial snapshot")
+		assert.Same(t, wantErr, err, "want original IPv4 error")
+		assert.Equal(t, []int{netlink.FAMILY_V4}, families, "want no IPv6 query")
 	})
 
 	t.Run("IPv6 failure discards partial dump", func(t *testing.T) {
@@ -91,9 +87,9 @@ func TestReadTopologyRoutesCollectsOrderedSnapshot(t *testing.T) {
 			return unix.EIO
 		}
 		got, err := ReadTopologyRoutes(list, false)
-		if got != nil || !errors.Is(err, unix.EIO) || !strings.Contains(err.Error(), "read IPv6 default routes") ||
-			!slices.Equal(families, []int{netlink.FAMILY_V4, netlink.FAMILY_V6}) {
-			t.Fatalf("want no partial snapshot and a wrapped IPv6 error, got %v (%v), families %v", got, err, families)
-		}
+		assert.Nil(t, got, "want no partial snapshot")
+		require.ErrorIs(t, err, unix.EIO, "want wrapped IPv6 error")
+		assert.ErrorContains(t, err, "read IPv6 default routes")
+		assert.Equal(t, []int{netlink.FAMILY_V4, netlink.FAMILY_V6}, families)
 	})
 }

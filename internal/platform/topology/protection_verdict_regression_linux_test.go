@@ -3,9 +3,10 @@ package topology
 import (
 	"net"
 	"net/netip"
-	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -44,8 +45,11 @@ func TestProtectedPrefixesRequiresDirectLANForSingleAndMultipath(t *testing.T) {
 					route.Gw, route.Via, route.Encap = tt.gw, tt.via, tt.encap
 				}
 				got, err := SnapshotProtectedPrefixes(links, []netlink.Route{route}, lan)
-				if err != nil || !slices.Equal(got, tt.want) {
-					t.Fatalf("protected prefixes = %v (%v), want %v", got, err, tt.want)
+				require.NoError(t, err)
+				if len(tt.want) == 0 {
+					assert.Empty(t, got, "protected prefixes")
+				} else {
+					assert.Equal(t, tt.want, got, "protected prefixes")
 				}
 			})
 		}

@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -23,11 +24,13 @@ func TestIngressDefaultEgressDiagnosticsIgnoreRouteOrder(t *testing.T) {
 		t.Helper()
 		for order := range 2 {
 			got := SnapshotIngress(links, routes, addrs, lan)
-			if !slices.Equal(got.Interfaces, wantIngress) ||
-				got.Reason(home) != wantHome || got.Reason(uplink) != wantUplink {
-				t.Fatalf("order %d: want ingress %v and reasons %q / %q, got %+v",
-					order, wantIngress, wantHome, wantUplink, got)
+			if len(wantIngress) == 0 {
+				require.Empty(t, got.Interfaces, "order %d: got %+v", order, got)
+			} else {
+				require.Equal(t, wantIngress, got.Interfaces, "order %d: got %+v", order, got)
 			}
+			require.Equal(t, wantHome, got.Reason(home), "order %d: got %+v", order, got)
+			require.Equal(t, wantUplink, got.Reason(uplink), "order %d: got %+v", order, got)
 			slices.Reverse(routes)
 		}
 	}

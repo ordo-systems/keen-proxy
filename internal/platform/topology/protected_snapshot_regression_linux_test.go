@@ -3,11 +3,10 @@ package topology
 import (
 	"net"
 	"net/netip"
-	"reflect"
-	"slices"
-	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -31,12 +30,9 @@ func TestTopologySnapshotReturnsPrefixError(t *testing.T) {
 	}
 
 	got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, false, "")
-	if err == nil || !strings.Contains(err.Error(), "192.0.2.0/24") || !strings.Contains(err.Error(), "equal-metric") {
-		t.Fatalf("want the conflicting prefix error, got %v", err)
-	}
-	if !reflect.DeepEqual(got, Topology{}) {
-		t.Fatalf("prefix failure published partial topology: %+v", got)
-	}
+	require.ErrorContains(t, err, "192.0.2.0/24", "want the conflicting prefix error")
+	require.ErrorContains(t, err, "equal-metric", "want the conflicting prefix error")
+	assert.Equal(t, Topology{}, got, "prefix failure published partial topology")
 }
 
 func TestTopologyLegacyRequiresKnownBridgeIdentity(t *testing.T) {
@@ -52,24 +48,22 @@ func TestTopologyLegacyRequiresKnownBridgeIdentity(t *testing.T) {
 	read := func() Topology {
 		t.Helper()
 		got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return got
 	}
 
 	got := read()
-	if len(got.Ingress.Interfaces) != 0 || got.Ingress.LegacyInterface != "" || got.PrimaryIfIndex != 0 ||
-		!strings.Contains(got.Ingress.Reason("br-home"), "700") {
-		t.Fatalf("bridge with an unidentified member lost its route veto: %+v", got)
-	}
+	require.Empty(t, got.Ingress.Interfaces, "bridge with an unidentified member lost its route veto: %+v", got)
+	require.Empty(t, got.Ingress.LegacyInterface, "bridge with an unidentified member lost its route veto: %+v", got)
+	require.Equal(t, 0, got.PrimaryIfIndex, "bridge with an unidentified member lost its route veto: %+v", got)
+	require.Contains(t, got.Ingress.Reason("br-home"), "700", "bridge with an unidentified member lost its route veto: %+v", got)
 
 	port.Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, 3}
 	got = read()
-	if !slices.Equal(got.Ingress.Interfaces, []string{"br-home"}) || got.Ingress.LegacyInterface != "br-home" ||
-		got.PrimaryIfIndex != 2 || got.ProtectedInterfaces["home-port"] == "" {
-		t.Fatalf("known bridge should receive the bridge-only legacy exception: %+v", got)
-	}
+	assert.Equal(t, []string{"br-home"}, got.Ingress.Interfaces, "known bridge should receive the bridge-only legacy exception: %+v", got)
+	assert.Equal(t, "br-home", got.Ingress.LegacyInterface)
+	assert.Equal(t, 2, got.PrimaryIfIndex)
+	assert.NotEmpty(t, got.ProtectedInterfaces["home-port"])
 }
 
 func TestProtectedPrefixesRestoresMoreSpecificLAN(t *testing.T) {
@@ -82,7 +76,6 @@ func TestProtectedPrefixesRestoresMoreSpecificLAN(t *testing.T) {
 	}
 	want := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/25"), netip.MustParsePrefix("192.0.2.192/26")}
 	got, err := SnapshotProtectedPrefixes(links, routes, lan)
-	if err != nil || !slices.Equal(got, want) {
-		t.Fatalf("protected prefixes = %v (%v), want %v", got, err, want)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, want, got, "protected prefixes")
 }

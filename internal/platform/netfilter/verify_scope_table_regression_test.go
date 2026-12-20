@@ -3,6 +3,8 @@ package netfilter
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestVerifyScopeTableDiagnostics(t *testing.T) {
@@ -94,11 +96,9 @@ func TestVerifyScopeTableDiagnostics(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got := verifyScopeTable([]byte(tc.raw), want)
 			if tc.message == "" {
-				if got != nil {
-					t.Fatalf("verifyScopeTable returned %v, want success", got)
-				}
-			} else if got == nil || got.Error() != tc.message {
-				t.Fatalf("verifyScopeTable returned %v, want %q", got, tc.message)
+				require.NoError(t, got)
+			} else {
+				require.EqualError(t, got, tc.message)
 			}
 		})
 	}

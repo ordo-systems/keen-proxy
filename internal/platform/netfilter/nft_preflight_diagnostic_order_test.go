@@ -2,9 +2,10 @@ package netfilter
 
 import (
 	"errors"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
@@ -73,16 +74,16 @@ func TestNFTPreflightDiagnosticOrder(t *testing.T) {
 			r := &nftTestRunner{out: map[string]string{inventory: tc.output}, errs: tc.runErrs, rejectTProxy: tc.probeErr}
 			f := &Firewall{Run: r}
 			err := f.PreflightNFT(t.Context(), p)
-			if err == nil || !strings.HasPrefix(err.Error(), tc.diagnostic) || tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
-				t.Fatalf("preflight error = %v; want %q (cause %v)", err, tc.diagnostic, tc.wantErr)
+			require.Error(t, err)
+			require.True(t, strings.HasPrefix(err.Error(), tc.diagnostic), "preflight error = %v; want prefix %q", err, tc.diagnostic)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
 			}
 			var got []string
 			for _, call := range r.calls {
 				got = append(got, call.args)
 			}
-			if !slices.Equal(got, tc.calls) {
-				t.Fatalf("preflight calls = %v; want %v", got, tc.calls)
-			}
+			require.Equal(t, tc.calls, got)
 		})
 	}
 }

@@ -2,9 +2,10 @@ package topology
 
 import (
 	"net"
-	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -36,21 +37,20 @@ func TestTopologyBridgeIdentityRejectsNestedMembership(t *testing.T) {
 				a.HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 0, byte(a.Index)}
 			}
 			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			if tt.wantAllowed {
-				if got.LANConfirmationCandidates["br-home"] == "" || got.Ingress.LegacyInterface != "br-home" ||
-					got.PrimaryIfIndex != 2 || !slices.Equal(got.Ingress.Interfaces, []string{"br-home"}) {
-					t.Fatalf("known flat membership should allow a candidate and the legacy bridge exception: %+v", got)
-				}
+				assert.NotEmpty(t, got.LANConfirmationCandidates["br-home"], "known flat membership should allow a candidate: %+v", got)
+				assert.Equal(t, "br-home", got.Ingress.LegacyInterface, "known flat membership should allow the legacy bridge exception: %+v", got)
+				assert.Equal(t, 2, got.PrimaryIfIndex)
+				assert.Equal(t, []string{"br-home"}, got.Ingress.Interfaces)
 				return
 			}
 			const reason = "ambiguous default route in table 700"
-			if len(got.LANConfirmationCandidates) != 0 || got.Ingress.LegacyInterface != "" ||
-				got.PrimaryIfIndex != 0 || len(got.Ingress.Interfaces) != 0 || got.Ingress.Reason("br-home") != reason {
-				t.Fatalf("nested membership should keep the bridge veto without a confirmation candidate: %+v", got)
-			}
+			assert.Empty(t, got.LANConfirmationCandidates, "nested membership should keep the bridge veto without a confirmation candidate: %+v", got)
+			assert.Empty(t, got.Ingress.LegacyInterface)
+			assert.Equal(t, 0, got.PrimaryIfIndex)
+			assert.Empty(t, got.Ingress.Interfaces)
+			assert.Equal(t, reason, got.Ingress.Reason("br-home"))
 		})
 	}
 }

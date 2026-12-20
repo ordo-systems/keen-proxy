@@ -2,12 +2,12 @@ package netfilter
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os/exec"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 type fakeIPGuardStep struct {
@@ -23,15 +23,13 @@ type fakeIPGuardRunner struct {
 
 func (r *fakeIPGuardRunner) Run(_ context.Context, stdin, name string, args ...string) error {
 	r.t.Helper()
-	if len(r.steps) == 0 {
-		r.t.Fatalf("unexpected command: %s %q (stdin: %q)", name, args, stdin)
-	}
+	require.NotEmpty(r.t, r.steps, "unexpected command: %s %q (stdin: %q)", name, args, stdin)
 	step := r.steps[0]
 	r.steps = r.steps[1:]
 	want := strings.Fields("-w -t filter " + step.args)
-	if stdin != "" || name != "synthetic-iptables" || !slices.Equal(args, want) {
-		r.t.Fatalf("command = %s %q (stdin: %q), want synthetic-iptables %q with no stdin", name, args, stdin, want)
-	}
+	require.Empty(r.t, stdin, "command = %s %q (stdin: %q), want synthetic-iptables %q with no stdin", name, args, stdin, want)
+	require.Equal(r.t, "synthetic-iptables", name, "command = %s %q (stdin: %q), want synthetic-iptables %q with no stdin", name, args, stdin, want)
+	require.Equal(r.t, want, args, "command = %s %q (stdin: %q), want synthetic-iptables %q with no stdin", name, args, stdin, want)
 	return step.err
 }
 
@@ -124,22 +122,24 @@ func TestEnsureFakeIPPoolGuard(t *testing.T) {
 			r := &fakeIPGuardRunner{t: t, steps: tc.steps}
 			f := &Firewall{Run: r, IPTables: "synthetic-iptables", Restore: "synthetic-iptables-restore"}
 			err := f.EnsureFakeIPPoolGuard(t.Context())
-			if len(r.steps) != 0 {
-				t.Fatalf("missing commands starting at %q; EnsureFakeIPPoolGuard returned %v", r.steps[0].args, err)
-			}
+			require.Empty(t, r.steps, "missing commands; EnsureFakeIPPoolGuard returned %v", err)
 			wantErr := tc.steps[len(tc.steps)-1].err
-			if !errors.Is(err, wantErr) {
-				t.Fatalf("EnsureFakeIPPoolGuard error = %v, want cause %v", err, wantErr)
+			if wantErr == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, wantErr)
 			}
-			if tc.op != "" && !strings.HasPrefix(err.Error(), tc.op+": ") {
-				t.Fatalf("EnsureFakeIPPoolGuard error = %v, want operation %q", err, tc.op)
+			if tc.op != "" {
+				require.Error(t, err)
+				require.True(t, strings.HasPrefix(err.Error(), tc.op+": "), "EnsureFakeIPPoolGuard error = %v, want operation %q", err, tc.op)
 			}
 			if wantErr == context.Canceled {
 				var failure *JumpInsertFailure
 				wantJump := Jump{Table: "filter", From: "FORWARD", To: "KEENPROXY_QUIC"}
-				if !errors.As(err, &failure) || failure.Jump != wantJump || failure.ExitCode != -1 || failure.Reason != "canceled" {
-					t.Fatalf("EnsureFakeIPPoolGuard error = %#v, want canceled insert failure for %+v", err, wantJump)
-				}
+				require.ErrorAs(t, err, &failure)
+				require.Equal(t, wantJump, failure.Jump)
+				require.Equal(t, -1, failure.ExitCode)
+				require.Equal(t, "canceled", failure.Reason)
 			}
 		})
 	}

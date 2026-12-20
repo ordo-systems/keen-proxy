@@ -2,13 +2,14 @@ package topology
 
 import (
 	"encoding/hex"
-	"errors"
 	"net"
 	"net/netip"
 	"slices"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -50,9 +51,7 @@ func TestProtectedIPv4Routes(t *testing.T) {
 	lan := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"wg-home"}, WAN: "isp-port"}
 	route := func(cidr string, link, kind int) netlink.Route {
 		ip, dst, err := net.ParseCIDR(cidr)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		dst.IP = ip // the snapshot must canonicalize the prefix
 		return netlink.Route{Dst: dst, Type: kind, LinkIndex: link, Table: unix.RT_TABLE_MAIN}
 	}
@@ -86,9 +85,7 @@ func TestProtectedIPv4Routes(t *testing.T) {
 		policyOnly, local,
 	}
 	got, err := SnapshotProtectedPrefixes(links, routes, lan)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, tc := range []struct {
 		ip   string
 		want bool
@@ -100,19 +97,16 @@ func TestProtectedIPv4Routes(t *testing.T) {
 		{"203.0.113.80", false}, {"203.0.113.81", false}, {"8.8.8.8", false},
 	} {
 		addr := netip.MustParseAddr(tc.ip)
-		if contains := slices.ContainsFunc(got, func(p netip.Prefix) bool { return p.Contains(addr) }); contains != tc.want {
-			t.Errorf("protection for %s = %t, want %t; prefixes = %v", addr, contains, tc.want, got)
-		}
+		contains := slices.ContainsFunc(got, func(p netip.Prefix) bool { return p.Contains(addr) })
+		assert.Equal(t, tc.want, contains, "protection for %s; prefixes = %v", addr, got)
 	}
 	slices.Reverse(links)
 	slices.Reverse(routes)
 	reordered, err := SnapshotProtectedPrefixes(links, routes, lan)
-	if err != nil || !slices.Equal(got, reordered) {
-		t.Fatalf("dump reordering changed protection: %v → %v (%v)", got, reordered, err)
-	}
-	if _, err := SnapshotProtectedPrefixes(links, append(routes, netlink.Route{Type: unix.RTN_UNICAST, Table: 1090}), lan); err == nil {
-		t.Fatal("accepted a route snapshot with unknown default-route egress")
-	}
+	require.NoError(t, err)
+	require.Equal(t, got, reordered, "dump reordering changed protection")
+	_, err = SnapshotProtectedPrefixes(links, append(routes, netlink.Route{Type: unix.RTN_UNICAST, Table: 1090}), lan)
+	assert.Error(t, err, "accepted a route snapshot with unknown default-route egress")
 }
 
 func testLink(kind string, index int, name string, master int) netlink.Link {
@@ -166,9 +160,7 @@ func TestIngressSelectionSkipsUnnumberedAndProviderLinks(t *testing.T) {
 		},
 	}
 	got := SnapshotIngress(links, routes, addrs, lan)
-	if want := []string{"br0", "lan78", "lan79"}; !slices.Equal(got.Interfaces, want) {
-		t.Fatalf("eligible ingress = %v, want %v (skipped: %+v)", got.Interfaces, want, got.Skipped)
-	}
+	require.Equal(t, []string{"br0", "lan78", "lan79"}, got.Interfaces, "eligible ingress (skipped: %+v)", got.Skipped)
 	for name, reason := range map[string]string{
 		"lan76":    "no IPv4 address",
 		"veth-w":   "carries the default route",
@@ -178,15 +170,12 @@ func TestIngressSelectionSkipsUnnumberedAndProviderLinks(t *testing.T) {
 		"wanport":  "configured WAN",
 		"br-isp":   "eth3",
 	} {
-		if value := got.Reason(name); !strings.Contains(value, reason) {
-			t.Errorf("reason for %s = %q, want %q", name, value, reason)
-		}
+		assert.Contains(t, got.Reason(name), reason, "reason for %s", name)
 	}
 	slices.Reverse(links)
 	slices.Reverse(routes)
-	if again := SnapshotIngress(links, routes, addrs, lan); !slices.Equal(again.Interfaces, got.Interfaces) {
-		t.Fatalf("link dump ordering changed eligibility: %v", again.Interfaces)
-	}
+	again := SnapshotIngress(links, routes, addrs, lan)
+	assert.Equal(t, got.Interfaces, again.Interfaces, "link dump ordering changed eligibility")
 }
 
 func TestIngressSelectionNeverFallsBackToPrimary(t *testing.T) {
@@ -196,12 +185,8 @@ func TestIngressSelectionNeverFallsBackToPrimary(t *testing.T) {
 	}
 	lan := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"lan76"}}
 	got := SnapshotIngress(links, nil, nil, lan)
-	if len(got.Interfaces) != 0 {
-		t.Fatalf("unnumbered ingress must stay empty, got %v", got.Interfaces)
-	}
-	if len(got.Skipped) != 2 {
-		t.Fatalf("expected a reason for every configured interface: %+v", got.Skipped)
-	}
+	require.Empty(t, got.Interfaces, "unnumbered ingress must stay empty")
+	assert.Len(t, got.Skipped, 2, "expected a reason for every configured interface: %+v", got.Skipped)
 }
 
 func TestIngressSelectionRejectsIncompleteUplinkSnapshot(t *testing.T) {
@@ -217,9 +202,9 @@ func TestIngressSelectionRejectsIncompleteUplinkSnapshot(t *testing.T) {
 		{Type: unix.RTN_UNICAST, Table: 4242, MultiPath: []*netlink.NexthopInfo{{LinkIndex: 3}, {}}},
 	} {
 		got := SnapshotIngress(links, []netlink.Route{route}, addrs, lan)
-		if got.Interfaces == nil || len(got.Interfaces) != 0 || !strings.Contains(got.Reason("br0"), "4242") {
-			t.Fatalf("incomplete default-route evidence must install nothing, got %+v for route %v", got, route)
-		}
+		require.NotNil(t, got.Interfaces, "incomplete default-route evidence must install nothing, got %+v for route %v", got, route)
+		require.Empty(t, got.Interfaces, "incomplete default-route evidence must install nothing, got %+v for route %v", got, route)
+		require.Contains(t, got.Reason("br0"), "4242", "incomplete default-route evidence must install nothing, got %+v for route %v", got, route)
 	}
 }
 
@@ -239,13 +224,9 @@ func TestIngressSelectionTreatsTOSDefaultRouteAsUplink(t *testing.T) {
 	}
 	lan := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"veth-w", "br-wan", "wanport"}}
 	got := SnapshotIngress(links, routes, addrs, lan)
-	if want := []string{"br0"}; !slices.Equal(got.Interfaces, want) {
-		t.Fatalf("TOS default-route uplink entered ingress %v (skipped: %+v)", got.Interfaces, got.Skipped)
-	}
+	require.Equal(t, []string{"br0"}, got.Interfaces, "TOS default-route uplink entered ingress (skipped: %+v)", got.Skipped)
 	for _, name := range []string{"veth-w", "br-wan", "wanport"} {
-		if reason := got.Reason(name); !strings.Contains(reason, "default") {
-			t.Errorf("reason for %s = %q, want default-route evidence", name, reason)
-		}
+		assert.Contains(t, got.Reason(name), "default", "reason for %s, want default-route evidence", name)
 	}
 }
 
@@ -261,12 +242,10 @@ func TestIngressSelectionExplainsSecondaryTableDefault(t *testing.T) {
 	}
 	lan := model.LAN{Interface: "br-home", AdditionalInterfaces: []string{"br-secondary"}}
 	got := SnapshotIngress(links, routes, addrs, lan)
-	if !slices.Equal(got.Interfaces, []string{"br-home"}) {
-		t.Fatalf("secondary default granted ingress: %+v", got)
-	}
-	if reason := got.Reason("br-secondary"); !strings.Contains(reason, "ambiguous") || !strings.Contains(reason, "4242") {
-		t.Fatalf("secondary default reason = %q, want ambiguity and table ID", reason)
-	}
+	require.Equal(t, []string{"br-home"}, got.Interfaces, "secondary default granted ingress: %+v", got)
+	reason := got.Reason("br-secondary")
+	assert.Contains(t, reason, "ambiguous", "secondary default reason, want ambiguity and table ID")
+	assert.Contains(t, reason, "4242", "secondary default reason, want ambiguity and table ID")
 }
 
 // TestTopologyIssue264 covers the observed FIB, not a claim about what owns
@@ -301,9 +280,7 @@ func TestTopologyIssue264(t *testing.T) {
 	readWith := func(t *testing.T, lan model.LAN, roles wanroles.View, scope *model.OpenWrtScope, more ...netlink.Route) Topology {
 		t.Helper()
 		got, err := FromSnapshot(links, slices.Concat(ordinary, more), addrs, nil, roles, lan, scope, true, true, "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return got
 	}
 	read := func(t *testing.T, lan model.LAN, more ...netlink.Route) Topology {
@@ -312,44 +289,43 @@ func TestTopologyIssue264(t *testing.T) {
 	}
 	check := func(t *testing.T, got Topology, index int, want ...string) {
 		t.Helper()
-		if got.Ingress.Interfaces == nil || !slices.Equal(got.Ingress.Interfaces, want) || got.PrimaryIfIndex != index {
-			t.Fatalf("want ingress %v and FakeIP index %d, got %+v", want, index, got)
+		require.NotNil(t, got.Ingress.Interfaces, "want ingress %v and FakeIP index %d, got %+v", want, index, got)
+		if len(want) == 0 {
+			require.Empty(t, got.Ingress.Interfaces, "want ingress %v and FakeIP index %d, got %+v", want, index, got)
+		} else {
+			require.Equal(t, want, got.Ingress.Interfaces, "want ingress %v and FakeIP index %d, got %+v", want, index, got)
 		}
+		require.Equal(t, index, got.PrimaryIfIndex, "want ingress %v and FakeIP index %d, got %+v", want, index, got)
 	}
 	ambiguous := func(t *testing.T, got Topology) {
 		t.Helper()
 		reason := got.Ingress.Reason("br0")
-		if !strings.Contains(reason, "ambiguous") || !strings.Contains(reason, "4096") ||
-			reason != got.ProtectedInterfaces["br0"] {
-			t.Fatalf("br0 needs the unresolved table 4096 explanation, not a confirmed-WAN label: %+v", got)
-		}
+		require.Contains(t, reason, "ambiguous", "br0 needs the unresolved table 4096 explanation, not a confirmed-WAN label: %+v", got)
+		require.Contains(t, reason, "4096", "br0 needs the unresolved table 4096 explanation, not a confirmed-WAN label: %+v", got)
+		require.Equal(t, got.ProtectedInterfaces["br0"], reason, "br0 needs the unresolved table 4096 explanation, not a confirmed-WAN label: %+v", got)
 	}
 	candidate := func(t *testing.T, got Topology) string {
 		t.Helper()
 		fingerprint := got.LANConfirmationCandidates["br0"]
 		decoded, err := hex.DecodeString(fingerprint)
-		if err != nil || len(decoded) != 32 || fingerprint != strings.ToLower(fingerprint) ||
-			len(got.LANConfirmationCandidates) != 1 {
-			t.Fatalf("want exactly one SHA-256 LAN confirmation candidate for br0, got %+v", got.LANConfirmationCandidates)
-		}
+		require.NoError(t, err, "want exactly one SHA-256 LAN confirmation candidate for br0, got %+v", got.LANConfirmationCandidates)
+		require.Len(t, decoded, 32, "want exactly one SHA-256 LAN confirmation candidate for br0, got %+v", got.LANConfirmationCandidates)
+		require.Equal(t, strings.ToLower(fingerprint), fingerprint, "want exactly one SHA-256 LAN confirmation candidate for br0, got %+v", got.LANConfirmationCandidates)
+		require.Len(t, got.LANConfirmationCandidates, 1, "want exactly one SHA-256 LAN confirmation candidate for br0, got %+v", got.LANConfirmationCandidates)
 		return fingerprint
 	}
 	single := model.LAN{Interface: "br0"}
 	t.Run("legacy single br0 with FakeIP binding", func(t *testing.T) {
 		control := read(t, single)
 		check(t, control, 2, "br0")
-		if control.Ingress.LegacyInterface != "" {
-			t.Fatalf("ordinary LAN was labeled as a legacy exception: %+v", control)
-		}
+		require.Empty(t, control.Ingress.LegacyInterface, "ordinary LAN was labeled as a legacy exception: %+v", control)
 		got := read(t, single, reported...)
 		check(t, got, 2, "br0")
 		candidate(t, got)
-		if got.Ingress.LegacyInterface != "br0" || got.ProtectedInterfaces["client-port"] == "" || got.ProtectedInterfaces["eth3"] == "" {
-			t.Fatalf("legacy exception removed an unrelated veto: %+v", got)
-		}
-		if !slices.Equal(got.ProtectedPrefixes, []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}) {
-			t.Fatalf("single-ingress DNAT destination protection changed: %v", got.ProtectedPrefixes)
-		}
+		require.Equal(t, "br0", got.Ingress.LegacyInterface, "legacy exception removed an unrelated veto: %+v", got)
+		require.NotEmpty(t, got.ProtectedInterfaces["client-port"], "legacy exception removed an unrelated veto: %+v", got)
+		require.NotEmpty(t, got.ProtectedInterfaces["eth3"], "legacy exception removed an unrelated veto: %+v", got)
+		assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.1/32")}, got.ProtectedPrefixes, "single-ingress DNAT destination protection changed")
 	})
 	t.Run("legacy direct defaults versus strict confirmation", func(t *testing.T) {
 		strict := single
@@ -371,29 +347,24 @@ func TestTopologyIssue264(t *testing.T) {
 				routes := slices.Concat(reported, []netlink.Route{tt.extra})
 				got := read(t, single, routes...)
 				check(t, got, 2, "br0")
-				if got.Ingress.LegacyInterface != "br0" || got.ProtectedInterfaces["client-port"] == "" ||
-					got.ProtectedInterfaces["eth3"] == "" {
-					t.Fatalf("expected a bridge-only legacy exception: %+v", got)
-				}
+				require.Equal(t, "br0", got.Ingress.LegacyInterface, "expected a bridge-only legacy exception: %+v", got)
+				require.NotEmpty(t, got.ProtectedInterfaces["client-port"], "expected a bridge-only legacy exception: %+v", got)
+				require.NotEmpty(t, got.ProtectedInterfaces["eth3"], "expected a bridge-only legacy exception: %+v", got)
 				got = read(t, strict, routes...)
 				check(t, got, 0)
 				ambiguous(t, got)
-				if got.Ingress.LegacyInterface != "" {
-					t.Fatalf("strict mode admitted a legacy exception: %+v", got)
-				}
+				require.Empty(t, got.Ingress.LegacyInterface, "strict mode admitted a legacy exception: %+v", got)
 				confirmed := strict
 				confirmed.ConfirmedLANs = map[string]string{"br0": token}
 				got = read(t, confirmed, routes...)
 				if tt.terminal {
 					check(t, got, 2, "br0")
-					if candidate(t, got) != token || got.Ingress.LegacyInterface != "" {
-						t.Fatalf("terminal default changed valid expert consent: %+v", got)
-					}
+					assert.Equal(t, token, candidate(t, got), "terminal default changed valid expert consent: %+v", got)
+					assert.Empty(t, got.Ingress.LegacyInterface, "terminal default changed valid expert consent: %+v", got)
 				} else {
 					check(t, got, 0)
-					if len(got.LANConfirmationCandidates) != 0 || got.Ingress.LegacyInterface != "" {
-						t.Fatalf("additional forwarding default became confirmable: %+v", got)
-					}
+					assert.Empty(t, got.LANConfirmationCandidates, "additional forwarding default became confirmable: %+v", got)
+					assert.Empty(t, got.Ingress.LegacyInterface, "additional forwarding default became confirmable: %+v", got)
 				}
 			})
 		}
@@ -407,9 +378,9 @@ func TestTopologyIssue264(t *testing.T) {
 		reject := func(t *testing.T, got Topology) {
 			t.Helper()
 			check(t, got, 0)
-			if got.Ingress.LegacyInterface != "" || got.ProtectedInterfaces["br0"] == "" || got.ScopeIfIndex != 0 {
-				t.Fatalf("legacy cleared an independent veto: %+v", got)
-			}
+			require.Empty(t, got.Ingress.LegacyInterface, "legacy cleared an independent veto: %+v", got)
+			require.NotEmpty(t, got.ProtectedInterfaces["br0"], "legacy cleared an independent veto: %+v", got)
+			require.Equal(t, 0, got.ScopeIfIndex, "legacy cleared an independent veto: %+v", got)
 		}
 		for _, tt := range []struct {
 			name  string
@@ -446,9 +417,7 @@ func TestTopologyIssue264(t *testing.T) {
 			check(t, top, 0)
 			ambiguous(t, top)
 			candidate(t, top)
-			if top.Ingress.LegacyInterface != "" {
-				t.Fatalf("explicit ingress settings enabled legacy compatibility: %+v", top)
-			}
+			require.Empty(t, top.Ingress.LegacyInterface, "explicit ingress settings enabled legacy compatibility: %+v", top)
 		}
 	})
 	t.Run("br0 and br2", func(t *testing.T) {
@@ -460,12 +429,8 @@ func TestTopologyIssue264(t *testing.T) {
 		check(t, got, 0, "br2")
 		ambiguous(t, got)
 		fingerprint := candidate(t, got)
-		if fromSingle := candidate(t, read(t, single, reported...)); fromSingle != fingerprint {
-			t.Fatalf("choosing another LAN changed the fingerprint: %q, %q", fingerprint, fromSingle)
-		}
-		if !slices.Equal(got.ProtectedPrefixes, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}) {
-			t.Fatalf("ambiguous ingress changed connected LAN destination protection: %v", got.ProtectedPrefixes)
-		}
+		require.Equal(t, fingerprint, candidate(t, read(t, single, reported...)), "choosing another LAN changed the fingerprint")
+		require.Equal(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}, got.ProtectedPrefixes, "ambiguous ingress changed connected LAN destination protection")
 		multi.WAN = "eth3"
 		multi.AdditionalWANs = []string{"backup-admin"}
 		multi.AdditionalInterfaces = append(multi.AdditionalInterfaces, "eth4", "policy-uplink")
@@ -474,40 +439,32 @@ func TestTopologyIssue264(t *testing.T) {
 		check(t, got, 0, "br2")
 		ambiguous(t, got)
 		for name, want := range map[string]string{"eth4": "configured WAN", "policy-uplink": "4097"} {
-			if reason := got.Ingress.Reason(name); !strings.Contains(reason, want) {
-				t.Errorf("%s reason = %q, want %q", name, reason, want)
-			}
+			assert.Contains(t, got.Ingress.Reason(name), want, "%s reason", name)
 		}
 		multi.ConfirmedLANs = map[string]string{"br0": fingerprint}
 		multi.AdditionalInterfaces = append(multi.AdditionalInterfaces, "client-port")
 		confirmed := read(t, multi, append(slices.Clone(reported), policyUplink)...)
 		check(t, confirmed, 2, "br0", "br2")
 		for _, name := range []string{"eth3", "eth4", "policy-uplink", "client-port"} {
-			if confirmed.ProtectedInterfaces[name] == "" {
-				t.Fatalf("br0 confirmation leaked to %s: %+v", name, confirmed)
-			}
+			require.NotEmpty(t, confirmed.ProtectedInterfaces[name], "br0 confirmation leaked to %s: %+v", name, confirmed)
 		}
 		unchanged := links[5].Attrs().HardwareAddr
 		links[5].Attrs().HardwareAddr = net.HardwareAddr{2, 0, 0, 0, 1, 7}
 		changed := read(t, multi, reported...)
 		links[5].Attrs().HardwareAddr = unchanged
 		ambiguous(t, changed)
-		if candidate(t, changed) == fingerprint || !strings.Contains(changed.Ingress.Reason("br0"), "no longer matches") {
-			t.Fatalf("existing confirmation survived a replaced member: %+v", changed)
-		}
+		require.NotEqual(t, fingerprint, candidate(t, changed), "existing confirmation survived a replaced member: %+v", changed)
+		require.Contains(t, changed.Ingress.Reason("br0"), "no longer matches", "existing confirmation survived a replaced member: %+v", changed)
 		newMetric := slices.Clone(reported)
 		newMetric[0].Priority++
 		changed = read(t, multi, newMetric...)
 		ambiguous(t, changed)
-		if candidate(t, changed) == fingerprint {
-			t.Fatalf("existing confirmation survived a changed policy default: %+v", changed)
-		}
+		require.NotEqual(t, fingerprint, candidate(t, changed), "existing confirmation survived a changed policy default: %+v", changed)
 		slices.Reverse(links)
 		reordered := read(t, multi, reported[1], reported[0])
 		slices.Reverse(links)
-		if candidate(t, reordered) != fingerprint || !slices.Equal(reordered.Ingress.Interfaces, []string{"br0", "br2", "policy-uplink"}) {
-			t.Fatalf("dump order changed confirmation: %+v", reordered)
-		}
+		assert.Equal(t, fingerprint, candidate(t, reordered), "dump order changed confirmation: %+v", reordered)
+		assert.Equal(t, []string{"br0", "br2", "policy-uplink"}, reordered.Ingress.Interfaces, "dump order changed confirmation: %+v", reordered)
 	})
 }
 
@@ -526,17 +483,14 @@ func TestLANConfirmationRetainsIndependentVetoes(t *testing.T) {
 	topology := func(t *testing.T, links []netlink.Link, routes []netlink.Route, lan model.LAN, roles wanroles.View, scope *model.OpenWrtScope) Topology {
 		t.Helper()
 		got, err := FromSnapshot(links, routes, addresses, nil, roles, lan, scope, true, true, "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return got
 	}
 	lan := model.LAN{Interface: "br0", StrictIngress: true}
 	control := topology(t, makeLinks(), []netlink.Route{direct}, lan, wanroles.View{}, nil)
 	token := control.LANConfirmationCandidates["br0"]
-	if token == "" || len(control.Ingress.Interfaces) != 0 {
-		t.Fatalf("strict control must require confirmation: %+v", control)
-	}
+	require.NotEmpty(t, token, "strict control must require confirmation: %+v", control)
+	require.Empty(t, control.Ingress.Interfaces, "strict control must require confirmation: %+v", control)
 	lan.ConfirmedLANs = map[string]string{"br0": token}
 	type fixture struct {
 		links []netlink.Link
@@ -584,10 +538,11 @@ func TestLANConfirmationRetainsIndependentVetoes(t *testing.T) {
 			f := fixture{links: makeLinks(), route: []netlink.Route{direct}, lan: lan}
 			change(&f)
 			got := topology(t, f.links, f.route, f.lan, f.roles, f.scope)
-			if len(got.Ingress.Interfaces) != 0 || got.PrimaryIfIndex != 0 || got.ScopeIfIndex != 0 ||
-				len(got.LANConfirmationCandidates) != 0 || got.ProtectedInterfaces["br0"] == "" {
-				t.Fatalf("LAN confirmation overrode independent evidence: %+v", got)
-			}
+			assert.Empty(t, got.Ingress.Interfaces, "LAN confirmation overrode independent evidence: %+v", got)
+			assert.Equal(t, 0, got.PrimaryIfIndex)
+			assert.Equal(t, 0, got.ScopeIfIndex)
+			assert.Empty(t, got.LANConfirmationCandidates)
+			assert.NotEmpty(t, got.ProtectedInterfaces["br0"])
 		})
 	}
 }
@@ -611,15 +566,11 @@ func TestLANConfirmationBindsBridgeIdentity(t *testing.T) {
 	read := func(t *testing.T, f fixture) Topology {
 		t.Helper()
 		got, err := FromSnapshot(f.links, []netlink.Route{f.route}, f.addrs, nil, wanroles.View{}, lan, nil, true, true, "")
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return got
 	}
 	token := read(t, makeFixture()).LANConfirmationCandidates["br0"]
-	if token == "" {
-		t.Fatal("baseline bridge was not confirmable")
-	}
+	require.NotEmpty(t, token, "baseline bridge was not confirmable")
 	lan.ConfirmedLANs = map[string]string{"br0": token}
 	for _, tt := range []struct {
 		name   string
@@ -648,12 +599,15 @@ func TestLANConfirmationBindsBridgeIdentity(t *testing.T) {
 			got := read(t, f)
 			digest := got.LANConfirmationCandidates["br0"]
 			if tt.stable {
-				if digest != token || !slices.Equal(got.Ingress.Interfaces, []string{"br0"}) || got.PrimaryIfIndex != 2 {
-					t.Fatalf("reorder invalidated the same confirmed bridge: %+v", got)
-				}
-			} else if digest == "" || digest == token || len(got.Ingress.Interfaces) != 0 ||
-				got.PrimaryIfIndex != 0 || !strings.Contains(got.Ingress.Reason("br0"), "confirmation no longer matches") {
-				t.Fatalf("stale confirmation authorized a new topology: %+v", got)
+				assert.Equal(t, token, digest, "reorder invalidated the same confirmed bridge: %+v", got)
+				assert.Equal(t, []string{"br0"}, got.Ingress.Interfaces)
+				assert.Equal(t, 2, got.PrimaryIfIndex)
+			} else {
+				assert.NotEmpty(t, digest, "stale confirmation authorized a new topology: %+v", got)
+				assert.NotEqual(t, token, digest, "stale confirmation authorized a new topology: %+v", got)
+				assert.Empty(t, got.Ingress.Interfaces)
+				assert.Equal(t, 0, got.PrimaryIfIndex)
+				assert.Contains(t, got.Ingress.Reason("br0"), "confirmation no longer matches")
 			}
 		})
 	}
@@ -683,25 +637,23 @@ func TestTopologyWANRoleAndAliasIdentity(t *testing.T) {
 		Labels:    map[string]string{"br-home": "backup-alt"},
 	}
 	got, err := FromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, "")
-	if err != nil || !slices.Equal(got.Ingress.Interfaces, []string{"br-home"}) {
-		t.Fatalf("manual altname collision and detected provider protection: %+v (%v)", got, err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []string{"br-home"}, got.Ingress.Interfaces, "manual altname collision and detected provider protection: %+v", got)
 	for name, want := range map[string]string{
 		"port-b": "ambiguous", "backup-alt": "ambiguous", "br-b": "port-b", "peer-b": "port-b",
 		"role-wan": "firmware provider role", "role-master": "firmware provider role",
 	} {
-		if got.Ingress.Reason(name) != got.ProtectedInterfaces[name] || !strings.Contains(got.ProtectedInterfaces[name], want) {
-			t.Errorf("missing protection for %s (%s): %+v", name, want, got)
-		}
+		assert.Equal(t, got.ProtectedInterfaces[name], got.Ingress.Reason(name), "missing protection for %s (%s): %+v", name, want, got)
+		assert.Contains(t, got.ProtectedInterfaces[name], want, "missing protection for %s (%s): %+v", name, want, got)
 	}
 	// Keeping the same display labels cannot keep a previous authorization or
 	// exclusion after the next structured role snapshot changes.
 	roles.Protected = map[string]string{"br-home": "firmware provider role"}
 	got, err = FromSnapshot(links, nil, addrs, nil, roles, lan, nil, false, false, "")
-	if err != nil || !slices.Equal(got.Ingress.Interfaces, []string{"role-wan", "role-master"}) ||
-		got.ProtectedInterfaces["br-home"] == "" || got.ProtectedInterfaces["role-wan"] != "" {
-		t.Fatalf("fresh role snapshot did not replace previous evidence: %+v (%v)", got, err)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, []string{"role-wan", "role-master"}, got.Ingress.Interfaces, "fresh role snapshot did not replace previous evidence: %+v", got)
+	assert.NotEmpty(t, got.ProtectedInterfaces["br-home"], "fresh role snapshot did not replace previous evidence: %+v", got)
+	assert.Empty(t, got.ProtectedInterfaces["role-wan"], "fresh role snapshot did not replace previous evidence: %+v", got)
 }
 
 func TestTopologyFirmwareProtectionKeepsConnectedDestinations(t *testing.T) {
@@ -725,16 +677,15 @@ func TestTopologyFirmwareProtectionKeepsConnectedDestinations(t *testing.T) {
 		{Protected: map[string]string{"br0-port": "Keenetic policy egress"}},
 	} {
 		top, err := FromSnapshot(links, routes, addrs, nil, roles, lan, nil, false, false, "")
-		if err != nil || !slices.Equal(top.Ingress.Interfaces, []string{"br2"}) ||
-			!slices.Equal(top.ProtectedPrefixes, want) {
-			t.Fatalf("firmware ingress evidence changed connected destination protection: %+v (%v)", top, err)
-		}
+		require.NoError(t, err)
+		require.Equal(t, []string{"br2"}, top.Ingress.Interfaces, "firmware ingress evidence changed connected destination protection: %+v", top)
+		require.Equal(t, want, top.ProtectedPrefixes, "firmware ingress evidence changed connected destination protection: %+v", top)
 	}
 	lan.AdditionalWANs = []string{"home-bridge"}
 	top, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
-	if err != nil || len(top.ProtectedPrefixes) != 0 || !slices.Equal(top.Ingress.Interfaces, []string{"br2"}) {
-		t.Fatalf("explicit WAN must still remove its connected prefix exception: %+v (%v)", top, err)
-	}
+	require.NoError(t, err)
+	assert.Empty(t, top.ProtectedPrefixes, "explicit WAN must still remove its connected prefix exception: %+v", top)
+	assert.Equal(t, []string{"br2"}, top.Ingress.Interfaces, "explicit WAN must still remove its connected prefix exception: %+v", top)
 }
 
 func TestTopologySinglePrimaryDisappearanceAndReturn(t *testing.T) {
@@ -743,10 +694,11 @@ func TestTopologySinglePrimaryDisappearanceAndReturn(t *testing.T) {
 		check := func(links []netlink.Link, addrs map[int][]netlink.Addr, wantIndex int, reason string) {
 			t.Helper()
 			got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, nil, true, legacy, "")
-			if err != nil || got.PrimaryIfIndex != wantIndex || got.Ingress.Interfaces == nil ||
-				slices.Contains(got.Ingress.Interfaces, "br0") != (wantIndex != 0) || got.Ingress.Reason("br0") != reason {
-				t.Fatalf("legacy=%v, want primary=%d reason=%q, got %+v (%v)", legacy, wantIndex, reason, got, err)
-			}
+			require.NoError(t, err, "legacy=%v, want primary=%d reason=%q", legacy, wantIndex, reason)
+			require.Equal(t, wantIndex, got.PrimaryIfIndex, "legacy=%v, want primary=%d reason=%q, got %+v", legacy, wantIndex, reason, got)
+			require.NotNil(t, got.Ingress.Interfaces, "legacy=%v, want primary=%d reason=%q, got %+v", legacy, wantIndex, reason, got)
+			require.Equal(t, wantIndex != 0, slices.Contains(got.Ingress.Interfaces, "br0"), "legacy=%v, want primary=%d reason=%q, got %+v", legacy, wantIndex, reason, got)
+			require.Equal(t, reason, got.Ingress.Reason("br0"), "legacy=%v, want primary=%d reason=%q, got %+v", legacy, wantIndex, reason, got)
 		}
 		check([]netlink.Link{testLink("bridge", 2, "br0", 0)}, map[int][]netlink.Addr{2: {testIPv4("192.0.2.1/24")}}, 2, "")
 		check(nil, nil, 0, "interface is missing")
@@ -774,13 +726,10 @@ func TestIngressDefaultsProtectBackupsAndEveryNexthop(t *testing.T) {
 	}
 	for range 2 {
 		got := SnapshotIngress(links, routes, addrs, lan)
-		if !slices.Equal(got.Interfaces, []string{"br-home"}) || len(got.Skipped) != 5 {
-			t.Fatalf("an alternate default egress entered ingress: %+v", got)
-		}
+		require.Equal(t, []string{"br-home"}, got.Interfaces, "an alternate default egress entered ingress: %+v", got)
+		require.Len(t, got.Skipped, 5, "an alternate default egress entered ingress: %+v", got)
 		for _, name := range []string{"policy-a", "policy-b", "policy-master"} {
-			if !strings.Contains(got.Reason(name), "4242") {
-				t.Fatalf("missing policy route reason for %s: %+v", name, got)
-			}
+			require.Contains(t, got.Reason(name), "4242", "missing policy route reason for %s: %+v", name, got)
 		}
 		// Still protect both main egresses after the primary/backup metric switch.
 		routes[0].Priority, routes[1].Priority = routes[1].Priority, routes[0].Priority
@@ -821,21 +770,16 @@ func TestTopologyIPv6DefaultsProtectIngressOnly(t *testing.T) {
 			}
 			routes, err := ReadTopologyRoutes(listRoutes, false)
 			if tt.err6 == unix.EIO {
-				if !errors.Is(err, tt.err6) {
-					t.Fatalf("unreadable IPv6 routes must not allow stale ingress: %v", err)
-				}
+				require.ErrorIs(t, err, tt.err6, "unreadable IPv6 routes must not allow stale ingress")
 				return
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, false, false, "")
-			if err != nil || !slices.Equal(got.Ingress.Interfaces, tt.want) ||
-				!slices.Equal(got.ProtectedPrefixes, []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}) {
-				t.Fatalf("want IPv4 destination protection and ingress %v, got %+v (%v)", tt.want, got, err)
-			}
-			if tt.err6 == nil && !strings.Contains(got.Ingress.Reason("out-port"), "6060") {
-				t.Fatalf("missing IPv6 default route evidence: %+v", got)
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got.Ingress.Interfaces, "want IPv4 destination protection and ingress %v, got %+v", tt.want, got)
+			require.Equal(t, []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}, got.ProtectedPrefixes, "want IPv4 destination protection and ingress %v, got %+v", tt.want, got)
+			if tt.err6 == nil {
+				assert.Contains(t, got.Ingress.Reason("out-port"), "6060", "missing IPv6 default route evidence: %+v", got)
 			}
 		})
 	}
@@ -848,9 +792,7 @@ func TestProtectedPrefixesRejectsAmbiguousEqualMetricRoutes(t *testing.T) {
 	}
 	lan := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"lan78"}}
 	_, dst, err := net.ParseCIDR("203.0.113.0/24")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	route := func(link, priority int) netlink.Route {
 		return netlink.Route{
 			Dst: dst, Type: unix.RTN_UNICAST, LinkIndex: link,
@@ -867,25 +809,21 @@ func TestProtectedPrefixesRejectsAmbiguousEqualMetricRoutes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := SnapshotProtectedPrefixes(links, tc.routes, lan)
-			if err == nil || !strings.Contains(err.Error(), "203.0.113.0/24") || !strings.Contains(err.Error(), "equal-metric") {
-				t.Fatalf("ambiguous equal-metric routes must be rejected, got %v", err)
-			}
+			require.ErrorContains(t, err, "203.0.113.0/24", "ambiguous equal-metric routes must be rejected")
+			require.ErrorContains(t, err, "equal-metric", "ambiguous equal-metric routes must be rejected")
 		})
 	}
 	// A better unambiguous route decides the FIB even if a worse route mixes.
 	got, err := SnapshotProtectedPrefixes(links, []netlink.Route{route(2, 10), route(4, 20)}, lan)
-	if err != nil || !slices.Contains(got, netip.MustParsePrefix("203.0.113.0/24")) {
-		t.Fatalf("best LAN route must stay protected: %v, %v", got, err)
-	}
+	require.NoError(t, err)
+	require.Contains(t, got, netip.MustParsePrefix("203.0.113.0/24"), "best LAN route must stay protected")
 	got, err = SnapshotProtectedPrefixes(links, []netlink.Route{route(4, 10), route(2, 20)}, lan)
-	if err != nil || slices.Contains(got, netip.MustParsePrefix("203.0.113.0/24")) {
-		t.Fatalf("best WAN route must stay unprotected: %v, %v", got, err)
-	}
+	require.NoError(t, err)
+	require.NotContains(t, got, netip.MustParsePrefix("203.0.113.0/24"), "best WAN route must stay unprotected")
 	// Equal best routes that agree are still unambiguous.
 	got, err = SnapshotProtectedPrefixes(links, []netlink.Route{route(2, 10), route(2, 10)}, lan)
-	if err != nil || !slices.Contains(got, netip.MustParsePrefix("203.0.113.0/24")) {
-		t.Fatalf("agreeing equal-metric routes must stay protected: %v, %v", got, err)
-	}
+	require.NoError(t, err)
+	assert.Contains(t, got, netip.MustParsePrefix("203.0.113.0/24"), "agreeing equal-metric routes must stay protected")
 }
 
 func TestProtectedPrefixesRejectsMixedMultipathNexthops(t *testing.T) {
@@ -894,26 +832,21 @@ func TestProtectedPrefixesRejectsMixedMultipathNexthops(t *testing.T) {
 		testLink("veth", 4, "veth-w", 0),
 	}
 	_, dst, err := net.ParseCIDR("203.0.113.0/24")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	mixed := netlink.Route{
 		Dst: dst, Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, Priority: 10,
 		MultiPath: []*netlink.NexthopInfo{{LinkIndex: 2}, {LinkIndex: 4}},
 	}
 	lan := model.LAN{Interface: "br0", AdditionalInterfaces: []string{"lan78"}}
 	_, err = SnapshotProtectedPrefixes(links, []netlink.Route{mixed}, lan)
-	if err == nil || !strings.Contains(err.Error(), "multipath") {
-		t.Fatalf("mixed multipath nexthops must be rejected, got %v", err)
-	}
+	require.ErrorContains(t, err, "multipath", "mixed multipath nexthops must be rejected")
 	// A better single route makes a worse mixed multipath irrelevant in either dump order.
 	better := netlink.Route{Dst: dst, Type: unix.RTN_UNICAST, Table: unix.RT_TABLE_MAIN, Priority: 5, LinkIndex: 2}
 	mixed.Priority = 20
 	for i, routes := range [][]netlink.Route{{better, mixed}, {mixed, better}} {
 		got, err := SnapshotProtectedPrefixes(links, routes, lan)
-		if err != nil || !slices.Contains(got, netip.MustParsePrefix("203.0.113.0/24")) {
-			t.Fatalf("dump order %d: worse mixed route must not poison a better single route: %v, %v", i, got, err)
-		}
+		require.NoError(t, err, "dump order %d: worse mixed route must not poison a better single route", i)
+		require.Contains(t, got, netip.MustParsePrefix("203.0.113.0/24"), "dump order %d: worse mixed route must not poison a better single route", i)
 	}
 }
 
@@ -927,29 +860,28 @@ func TestScopedDNSAddressLossKeepsOrdinaryIngress(t *testing.T) {
 		3: {testIPv4("192.168.7.1/24"), dnsAddress},
 	}
 	start, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
-	if err != nil || start.ScopeIfIndex != 3 || start.ScopeUnavailable != "" {
-		t.Fatalf("scope address on its ingress should be ready: %+v (%v)", start, err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, 3, start.ScopeIfIndex, "scope address on its ingress should be ready: %+v", start)
+	require.Empty(t, start.ScopeUnavailable, "scope address on its ingress should be ready: %+v", start)
 	addrs[3] = addrs[3][:1]
 	addrs[2] = append(addrs[2], dnsAddress) // The address on a different link cannot satisfy scope.
 	got, err := FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
-	if err != nil || got.ScopeIfIndex != 0 || !strings.Contains(got.ScopeUnavailable, "192.168.7.5") {
-		t.Fatalf("lost scoped IPv4 should block scoped sockets: %+v (%v)", got, err)
-	}
-	if !slices.Equal(got.Ingress.Interfaces, []string{"br-home", "br-work"}) || got.Ingress.Reason("br-work") != "" {
-		t.Fatalf("losing only the DNS address removed ordinary ingress: %+v", got.Ingress)
-	}
+	require.NoError(t, err)
+	require.Equal(t, 0, got.ScopeIfIndex, "lost scoped IPv4 should block scoped sockets: %+v", got)
+	require.Contains(t, got.ScopeUnavailable, "192.168.7.5", "lost scoped IPv4 should block scoped sockets: %+v", got)
+	require.Equal(t, []string{"br-home", "br-work"}, got.Ingress.Interfaces, "losing only the DNS address removed ordinary ingress: %+v", got.Ingress)
+	require.Empty(t, got.Ingress.Reason("br-work"), "losing only the DNS address removed ordinary ingress: %+v", got.Ingress)
 	addrs[3] = append(addrs[3], dnsAddress)
 	uplink := []netlink.Route{{Type: unix.RTN_UNICAST, LinkIndex: 3, Table: 4242}}
 	got, err = FromSnapshot(links, uplink, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
-	if err != nil || got.ScopeIfIndex != 0 || !strings.Contains(got.ProtectedInterfaces["br-work"], "4242") ||
-		!slices.Equal(got.Ingress.Interfaces, []string{"br-home"}) {
-		t.Fatalf("valid scoped address authorized a secondary default route: %+v (%v)", got, err)
-	}
+	require.NoError(t, err)
+	require.Equal(t, 0, got.ScopeIfIndex, "valid scoped address authorized a secondary default route: %+v", got)
+	require.Contains(t, got.ProtectedInterfaces["br-work"], "4242", "valid scoped address authorized a secondary default route: %+v", got)
+	require.Equal(t, []string{"br-home"}, got.Ingress.Interfaces, "valid scoped address authorized a secondary default route: %+v", got)
 	got, err = FromSnapshot(links, nil, addrs, nil, wanroles.View{}, lan, scope, false, false, "")
-	if err != nil || got.ScopeIfIndex != 3 || !slices.Equal(got.Ingress.Interfaces, []string{"br-home", "br-work"}) {
-		t.Fatalf("scope did not recover when the conflicting route left: %+v (%v)", got, err)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, 3, got.ScopeIfIndex, "scope did not recover when the conflicting route left: %+v", got)
+	assert.Equal(t, []string{"br-home", "br-work"}, got.Ingress.Interfaces, "scope did not recover when the conflicting route left: %+v", got)
 }
 
 func TestScopedDirectCarrierConflictsWithManualWANAltName(t *testing.T) {
@@ -987,28 +919,27 @@ func TestScopedDirectCarrierConflictsWithManualWANAltName(t *testing.T) {
 				t.Helper()
 				top, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, cfg.LAN,
 					cfg.OpenWrtScope, false, false, scopedDirectCarrier(cfg))
-				if err != nil || !slices.Equal(top.Ingress.Interfaces, []string{"br-work"}) {
-					t.Fatalf("scope carrier changed ordinary ingress: %+v (%v)", top, err)
-				}
+				require.NoError(t, err)
+				require.Equal(t, []string{"br-work"}, top.Ingress.Interfaces, "scope carrier changed ordinary ingress: %+v", top)
 				return top
 			}
 			checkReady := func() {
 				t.Helper()
 				top := snapshot()
-				if top.ScopeCarrierConflict || top.ScopeIfIndex != 2 || top.ScopeUnavailable != "" ||
-					top.ProtectedInterfaces["wg-vpn"] == "" {
-					t.Fatalf("legitimate VPN default was treated as a manual-WAN conflict: %+v", top)
-				}
+				require.False(t, top.ScopeCarrierConflict, "legitimate VPN default was treated as a manual-WAN conflict: %+v", top)
+				require.Equal(t, 2, top.ScopeIfIndex, "legitimate VPN default was treated as a manual-WAN conflict: %+v", top)
+				require.Empty(t, top.ScopeUnavailable, "legitimate VPN default was treated as a manual-WAN conflict: %+v", top)
+				require.NotEmpty(t, top.ProtectedInterfaces["wg-vpn"], "legitimate VPN default was treated as a manual-WAN conflict: %+v", top)
 			}
 			checkReady()
 			from.Attrs().AltNames = nil
 			to.Attrs().AltNames = []string{alt}
-			if top := snapshot(); !top.ScopeCarrierConflict || top.ScopeIfIndex != 0 ||
-				!strings.Contains(top.ScopeUnavailable, tt.carrier) ||
-				!strings.Contains(top.ScopeUnavailable, to.Attrs().Name) ||
-				!strings.Contains(top.ScopeUnavailable, "WAN") {
-				t.Fatalf("refresh accepted scope carrier on the same link as a manual WAN: %+v", top)
-			}
+			top := snapshot()
+			require.True(t, top.ScopeCarrierConflict, "refresh accepted scope carrier on the same link as a manual WAN: %+v", top)
+			require.Equal(t, 0, top.ScopeIfIndex, "refresh accepted scope carrier on the same link as a manual WAN: %+v", top)
+			require.Contains(t, top.ScopeUnavailable, tt.carrier, "refresh accepted scope carrier on the same link as a manual WAN: %+v", top)
+			require.Contains(t, top.ScopeUnavailable, to.Attrs().Name, "refresh accepted scope carrier on the same link as a manual WAN: %+v", top)
+			require.Contains(t, top.ScopeUnavailable, "WAN", "refresh accepted scope carrier on the same link as a manual WAN: %+v", top)
 			to.Attrs().AltNames = nil
 			from.Attrs().AltNames = []string{alt}
 			checkReady()

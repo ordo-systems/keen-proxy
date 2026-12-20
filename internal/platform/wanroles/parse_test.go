@@ -1,9 +1,10 @@
 package wanroles
 
 import (
-	"maps"
-	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // pendingMember continuation only captures a single non-empty space-prefixed
@@ -67,13 +68,9 @@ func TestParseInterfacesInvalidFirstIDThenValid(t *testing.T) {
 `
 	got := fixtureView(testLinks("br0", "eth2"), interfaces, policy, nil)
 	checkProtected(t, got, "eth2")
-	if got.Protected["eth2"] != policyEgress {
-		t.Errorf("eth2 reason = %q, want %q", got.Protected["eth2"], policyEgress)
-	}
+	assert.Equal(t, policyEgress, got.Protected["eth2"], "eth2 reason")
 	wantLabels := map[string]string{"eth2": "Broadband"}
-	if !maps.Equal(got.Labels, wantLabels) {
-		t.Errorf("labels = %v, want %v", got.Labels, wantLabels)
-	}
+	assert.Equal(t, wantLabels, got.Labels)
 }
 
 // A second id at the anchored column marks the record conflicting only when its
@@ -107,12 +104,12 @@ func TestParseInterfacesSameColumnConflictingID(t *testing.T) {
 				checkProtected(t, got)
 			} else {
 				checkProtected(t, got, "br0")
-				if got.Protected["br0"] != tt.wantReason {
-					t.Errorf("br0 reason = %q, want %q", got.Protected["br0"], tt.wantReason)
-				}
+				assert.Equal(t, tt.wantReason, got.Protected["br0"], "br0 reason")
 			}
-			if !maps.Equal(got.Labels, tt.wantLabels) {
-				t.Errorf("labels = %v, want %v", got.Labels, tt.wantLabels)
+			if len(tt.wantLabels) == 0 {
+				assert.Empty(t, got.Labels)
+			} else {
+				assert.Equal(t, tt.wantLabels, got.Labels)
 			}
 		})
 	}
@@ -213,7 +210,5 @@ policy, name = Policy0:
             gateway: 0.0.0.0
           interface: second`
 	got := parsePolicyEgress([]byte(trace))
-	if !slices.Equal(got, []string{"first", "second"}) {
-		t.Fatalf("parsePolicyEgress = %#v, want [first second]", got)
-	}
+	require.Equal(t, []string{"first", "second"}, got)
 }

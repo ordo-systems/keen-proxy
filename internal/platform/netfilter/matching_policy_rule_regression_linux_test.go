@@ -3,11 +3,11 @@
 package netfilter
 
 import (
-	"errors"
 	"slices"
-	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
 
@@ -151,23 +151,18 @@ func TestMatchingPolicyRuleRegressionIncompleteDump(t *testing.T) {
 			// A compatible entry must not hide a decoding error later in the dump.
 			view := routeInspection{ops: &routingFixture{rules: [][]byte{exact, tc.data}}}
 			matched, err := view.existingPolicyRule(want)
-			if matched || !errors.Is(err, topology.ErrInvalidPolicyRule) {
-				t.Fatalf("existingPolicyRule = (%t, %v), want (false, %v)", matched, err, topology.ErrInvalidPolicyRule)
-			}
+			require.False(t, matched)
+			require.ErrorIs(t, err, topology.ErrInvalidPolicyRule)
 		})
 	}
 }
 
 func checkPolicyRuleRegressionOutcome(t *testing.T, matched bool, err error, wantMatch bool, wantErr string) {
 	t.Helper()
-	if matched != wantMatch {
-		t.Errorf("matched = %t, want %t (error: %v)", matched, wantMatch, err)
-	}
+	assert.Equal(t, wantMatch, matched, "matched (error: %v)", err)
 	if wantErr == "" {
-		if err != nil {
-			t.Errorf("error = %v, want nil", err)
-		}
-	} else if err == nil || !strings.Contains(err.Error(), wantErr) {
-		t.Errorf("error = %v, want message containing %q", err, wantErr)
+		assert.NoError(t, err)
+	} else {
+		assert.ErrorContains(t, err, wantErr)
 	}
 }

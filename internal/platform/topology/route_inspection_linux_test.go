@@ -5,9 +5,10 @@ package topology
 import (
 	"errors"
 	"net"
-	"reflect"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
@@ -85,13 +86,12 @@ func TestRouteInspectionProjectsRetiringRoute(t *testing.T) {
 	view := RouteInspection{Ops: ops, RetireRoute: &owned}
 
 	got, err := view.Routes(101)
-	if err != nil || !reflect.DeepEqual(got, []netlink.Route{extra}) {
-		t.Fatalf("Routes(101) = (%v, %v), want [%v]", got, err, extra)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []netlink.Route{extra}, got, "Routes(101)")
 	found, occupied, err := view.LocalDefault(&owned)
-	if err != nil || found || occupied {
-		t.Fatalf("LocalDefault after retirement = (%t, %t, %v), want (false, false, nil)", found, occupied, err)
-	}
+	require.NoError(t, err)
+	assert.False(t, found, "LocalDefault after retirement")
+	assert.False(t, occupied, "LocalDefault after retirement")
 }
 
 func TestRouteInspectionMatchesAndRejectsPolicyRules(t *testing.T) {
@@ -109,23 +109,24 @@ func TestRouteInspectionMatchesAndRejectsPolicyRules(t *testing.T) {
 	shadow := testPolicyRuleMessage(unix.FR_ACT_PROHIBIT, 0, mark, mask, priority-1)
 
 	view := RouteInspection{Ops: &stubRouteOps{rules: [][]byte{exact}}}
-	if found, err := view.ExistingPolicyRule(want); err != nil || !found {
-		t.Fatalf("ExistingPolicyRule(exact) = (%t, %v), want (true, nil)", found, err)
-	}
+	found, err := view.ExistingPolicyRule(want)
+	require.NoError(t, err)
+	require.True(t, found, "ExistingPolicyRule(exact)")
 
 	view = RouteInspection{Ops: &stubRouteOps{rules: [][]byte{exact}}, RetireRule: want}
-	if found, err := view.ExistingPolicyRule(want); err != nil || found || view.RetireRule != nil {
-		t.Fatalf("ExistingPolicyRule(retired) = (%t, %v), retireRule=%v; want (false, nil, nil)", found, err, view.RetireRule)
-	}
+	found, err = view.ExistingPolicyRule(want)
+	require.NoError(t, err)
+	require.False(t, found, "ExistingPolicyRule(retired)")
+	require.Nil(t, view.RetireRule, "ExistingPolicyRule(retired)")
 
 	view = RouteInspection{Ops: &stubRouteOps{rules: [][]byte{shadow, exact}}}
-	if found, err := view.ExistingPolicyRule(want); found || err == nil {
-		t.Fatalf("ExistingPolicyRule(shadowed) = (%t, %v), want shadow error", found, err)
-	}
+	found, err = view.ExistingPolicyRule(want)
+	require.Error(t, err, "ExistingPolicyRule(shadowed) want shadow error")
+	require.False(t, found, "ExistingPolicyRule(shadowed)")
 
-	if matched, err := view.MatchingPolicyRule(exact[:unix.SizeofRtMsg-1], want); matched || !errors.Is(err, ErrInvalidPolicyRule) {
-		t.Fatalf("MatchingPolicyRule(short) = (%t, %v), want (false, ErrInvalidPolicyRule)", matched, err)
-	}
+	matched, err := view.MatchingPolicyRule(exact[:unix.SizeofRtMsg-1], want)
+	require.ErrorIs(t, err, ErrInvalidPolicyRule, "MatchingPolicyRule(short)")
+	assert.False(t, matched, "MatchingPolicyRule(short)")
 }
 
 func TestFindLocalDefaultMatchesCompatibleSlot(t *testing.T) {
@@ -134,10 +135,11 @@ func TestFindLocalDefaultMatchesCompatibleSlot(t *testing.T) {
 		Table: 101, Type: unix.RTN_UNICAST, Scope: netlink.SCOPE_UNIVERSE,
 		LinkIndex: 2, Gw: net.IPv4(192, 0, 2, 1),
 	}
-	if idx, occupied := FindLocalDefault([]netlink.Route{conflict}, &want); idx != -1 || !occupied {
-		t.Fatalf("FindLocalDefault(conflict) = (%d, %t), want (-1, true)", idx, occupied)
-	}
-	if idx, occupied := FindLocalDefault([]netlink.Route{conflict, want}, &want); idx != 1 || !occupied {
-		t.Fatalf("FindLocalDefault(match) = (%d, %t), want (1, true)", idx, occupied)
-	}
+	idx, occupied := FindLocalDefault([]netlink.Route{conflict}, &want)
+	assert.Equal(t, -1, idx, "FindLocalDefault(conflict)")
+	assert.True(t, occupied, "FindLocalDefault(conflict)")
+
+	idx, occupied = FindLocalDefault([]netlink.Route{conflict, want}, &want)
+	assert.Equal(t, 1, idx, "FindLocalDefault(match)")
+	assert.True(t, occupied, "FindLocalDefault(match)")
 }

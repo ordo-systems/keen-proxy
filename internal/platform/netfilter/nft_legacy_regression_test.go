@@ -3,9 +3,10 @@ package netfilter
 import (
 	"context"
 	"errors"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestCheckNFTLegacyJumpsSnapshot(t *testing.T) {
@@ -98,19 +99,15 @@ func TestCheckNFTLegacyJumpsSnapshot(t *testing.T) {
 				nftTestLegacyNAT: `{"nftables":[` + strings.Join(tc.objects, ",") + `]}`,
 			}}
 			err := (&Firewall{Run: r}).CheckNFTLegacyJumps(t.Context())
-			want := ""
 			switch {
 			case tc.unsupported != "":
-				want = "inspect legacy interception in nft table ip nat: unrecognized nft JSON: " + tc.unsupported
+				require.ErrorIs(t, err, errNFTUnsupportedOutput)
+				require.EqualError(t, err, "inspect legacy interception in nft table ip nat: unrecognized nft JSON: "+tc.unsupported)
 			case tc.intercept != "":
-				want = "inspect legacy interception in nft table ip nat: " + reachable(tc.intercept)
-			}
-			got := ""
-			if err != nil {
-				got = err.Error()
-			}
-			if got != want || errors.Is(err, errNFTUnsupportedOutput) != (tc.unsupported != "") {
-				t.Fatalf("check = %v; want diagnostic %q (unsupported: %t)", err, want, tc.unsupported != "")
+				require.NotErrorIs(t, err, errNFTUnsupportedOutput)
+				require.EqualError(t, err, "inspect legacy interception in nft table ip nat: "+reachable(tc.intercept))
+			default:
+				require.NoError(t, err)
 			}
 		})
 	}
@@ -173,12 +170,13 @@ func TestCheckNFTLegacyJumpsQueryOrderAndErrors(t *testing.T) {
 				delete(r.errs, tc.stopAt) // The canceled command must return ctx.Err itself.
 			}
 			err := (&Firewall{Run: r}).CheckNFTLegacyJumps(ctx)
-			if !errors.Is(err, tc.err) || tc.err != nil && err.Error() != tc.prefix+tc.err.Error() {
-				t.Fatalf("check = %v; want cause %v with prefix %q", err, tc.err, tc.prefix)
+			if tc.err == nil {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, tc.err)
+				require.EqualError(t, err, tc.prefix+tc.err.Error())
 			}
-			if !slices.Equal(r.calls, tc.calls) {
-				t.Fatalf("queries = %v; want %v", r.calls, tc.calls)
-			}
+			require.Equal(t, tc.calls, r.calls)
 		})
 	}
 }

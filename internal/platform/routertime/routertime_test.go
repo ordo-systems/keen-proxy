@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 type testFixtures struct {
@@ -41,22 +43,14 @@ func (f testFixtures) resolve(now time.Time) Settings { return Resolve(f.sources
 
 func writeSource(t *testing.T, path, content string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
 }
 
 func symlinkSource(t *testing.T, target, path string) {
 	t.Helper()
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, path); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.Symlink(target, path))
 }
 
 func noZoneDatabase(string) (*time.Location, error) { return nil, os.ErrNotExist }
@@ -70,23 +64,22 @@ func stubLoadLocation(t *testing.T, lookup func(string) (*time.Location, error))
 
 func requireOffset(t *testing.T, got Settings, want int) {
 	t.Helper()
-	if got.Timezone != "" || got.UTCOffsetMinutes == nil || *got.UTCOffsetMinutes != want {
-		t.Fatalf("settings = %+v, want UTC offset %d minutes and no named zone", got, want)
-	}
+	require.Empty(t, got.Timezone, "settings = %+v, want UTC offset %d minutes and no named zone", got, want)
+	require.NotNil(t, got.UTCOffsetMinutes, "settings = %+v, want UTC offset %d minutes and no named zone", got, want)
+	require.Equal(t, want, *got.UTCOffsetMinutes, "settings = %+v, want UTC offset %d minutes and no named zone", got, want)
 }
 
 func requireNamed(t *testing.T, got Settings, want string) {
 	t.Helper()
-	if got.Timezone != want || got.UTCOffsetMinutes != nil {
-		t.Fatalf("settings = %+v, want named zone %q and no offset", got, want)
-	}
+	require.Equal(t, want, got.Timezone, "settings = %+v, want named zone %q and no offset", got, want)
+	require.Nil(t, got.UTCOffsetMinutes, "settings = %+v, want named zone %q and no offset", got, want)
 }
 
 func requireNamedWithOffset(t *testing.T, got Settings, want string, minutes int) {
 	t.Helper()
-	if got.Timezone != want || got.UTCOffsetMinutes == nil || *got.UTCOffsetMinutes != minutes {
-		t.Fatalf("settings = %+v, want named zone %q with UTC offset %d minutes", got, want, minutes)
-	}
+	require.Equal(t, want, got.Timezone, "settings = %+v, want named zone %q with UTC offset %d minutes", got, want, minutes)
+	require.NotNil(t, got.UTCOffsetMinutes, "settings = %+v, want named zone %q with UTC offset %d minutes", got, want, minutes)
+	require.Equal(t, minutes, *got.UTCOffsetMinutes, "settings = %+v, want named zone %q with UTC offset %d minutes", got, want, minutes)
 }
 
 // minimalTZif builds a bounded synthetic TZif v2 file whose binary transitions
@@ -205,9 +198,7 @@ func TestResolveOpenWRTNamedAndNumericFallbackTogether(t *testing.T) {
 	winterSettings := f.resolve(winter)
 	requireNamedWithOffset(t, winterSettings, "Europe/Berlin", 60)
 	requireNamedWithOffset(t, f.resolve(summer), "Europe/Berlin", 120)
-	if winterSettings.DST == nil {
-		t.Fatal("named zone with configured POSIX timezone lost DST rules")
-	}
+	require.NotNil(t, winterSettings.DST, "named zone with configured POSIX timezone lost DST rules")
 
 	// Canonical syntax is handed to the browser to validate. A configured
 	// numeric fallback is sent alongside it so an unknown name still renders.
@@ -260,9 +251,7 @@ func TestResolveNamedZoneNumericFallbackFromZoneDatabase(t *testing.T) {
 		writeSource(t, f.openWRT(), "package system\nconfig system\n\toption zonename 'Europe/Berlin'\n\toption timezone 'EST5EDT,M3.2.0,M11.1.0'\n")
 		got := f.resolve(at)
 		requireNamedWithOffset(t, got, "Europe/Berlin", 60)
-		if got.DST != nil {
-			t.Fatalf("conflicting configured DST attached to authoritative zone: %+v", got.DST)
-		}
+		require.Nil(t, got.DST, "conflicting configured DST attached to authoritative zone")
 	})
 	t.Run("generic timezone file derives numeric fallback", func(t *testing.T) {
 		stubLoadLocation(t, func(name string) (*time.Location, error) {
@@ -522,9 +511,9 @@ func TestResolvePOSIXRuleTransitions(t *testing.T) {
 	requireOffset(t, before, 60)
 	after := f.resolve(time.Date(2026, time.March, 29, 1, 0, 0, 0, time.UTC))
 	requireOffset(t, after, 120)
-	if before.DST == nil || after.DST == nil || *before.DST != *after.DST {
-		t.Fatalf("CET DST rules changed across transition: before=%+v after=%+v", before.DST, after.DST)
-	}
+	require.NotNil(t, before.DST, "CET DST rules missing before transition")
+	require.NotNil(t, after.DST, "CET DST rules missing after transition")
+	require.Equal(t, *before.DST, *after.DST, "CET DST rules changed across transition")
 	// The autumn transition is 03:00 DST wall time: 2026-10-25T01:00Z.
 	requireOffset(t, f.resolve(time.Date(2026, time.October, 25, 0, 59, 59, 0, time.UTC)), 120)
 	requireOffset(t, f.resolve(time.Date(2026, time.October, 25, 1, 0, 0, 0, time.UTC)), 60)
@@ -535,28 +524,20 @@ func TestResolvePOSIXYearBoundaryAndZeroBasedRules(t *testing.T) {
 	writeSource(t, f.openWRT(), "package system\nconfig system\n\toption timezone 'STD0DST,365/2,90/2'\n")
 	before := f.resolve(time.Date(2027, time.January, 1, 0, 30, 0, 0, time.UTC))
 	requireOffset(t, before, 0)
-	if before.DST == nil {
-		t.Fatal("year-boundary POSIX DST rules were not returned")
-	}
+	require.NotNil(t, before.DST, "year-boundary POSIX DST rules were not returned")
 	want := DST{
 		StandardMinutes: 0, DaylightMinutes: 60,
 		Start: DSTRule{Kind: "N", Day: 365, Seconds: 7200},
 		End:   DSTRule{Kind: "N", Day: 90, Seconds: 7200},
 	}
-	if *before.DST != want {
-		t.Fatalf("DST rules = %+v, want %+v", *before.DST, want)
-	}
+	require.Equal(t, want, *before.DST)
 	raw, err := json.Marshal(before.DST)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, field := range []string{
 		`"start":{"kind":"N","day":365,"month":0,"week":0,"weekday":0,"seconds":7200}`,
 		`"end":{"kind":"N","day":90,"month":0,"week":0,"weekday":0,"seconds":7200}`,
 	} {
-		if !strings.Contains(string(raw), field) {
-			t.Fatalf("DST JSON = %s, missing %s", raw, field)
-		}
+		require.Contains(t, string(raw), field)
 	}
 	requireOffset(t, f.resolve(time.Date(2027, time.January, 1, 2, 0, 0, 0, time.UTC)), 60)
 	requireOffset(t, f.resolve(time.Date(2027, time.January, 1, 3, 0, 0, 0, time.UTC)), 60)
@@ -572,9 +553,7 @@ func TestResolvePOSIXEqualTransitionTimesChooseStandard(t *testing.T) {
 	} {
 		got := f.resolve(instant)
 		requireOffset(t, got, 0)
-		if got.DST == nil {
-			t.Fatalf("tie at %v did not return POSIX DST rules", instant)
-		}
+		require.NotNil(t, got.DST, "tie at %v did not return POSIX DST rules", instant)
 	}
 }
 
@@ -597,32 +576,31 @@ func TestResolveUnknownAndMalformedOmitMetadata(t *testing.T) {
 			f := newTestFixtures(t)
 			writeSource(t, f.openWRT(), "package system\nconfig system\n\toption timezone '"+value+"'\n")
 			got := f.resolve(at)
-			if got.Timezone != "" || got.UTCOffsetMinutes != nil {
-				t.Fatalf("malformed %q produced %+v, want omitted metadata", value, got)
-			}
+			require.Empty(t, got.Timezone, "malformed %q produced %+v", value, got)
+			require.Nil(t, got.UTCOffsetMinutes, "malformed %q produced %+v", value, got)
 		})
 	}
 	for _, name := range []string{"Nowhere", "Local", "UTC-8", "Europe/", "/Europe/Berlin", "Europe/../Berlin"} {
 		t.Run("bare or malformed name "+name, func(t *testing.T) {
 			f := newTestFixtures(t)
 			writeSource(t, f.openWRT(), "package system\nconfig system\n\toption zonename '"+name+"'\n")
-			if got := f.resolve(at); got.Timezone != "" || got.UTCOffsetMinutes != nil {
-				t.Fatalf("name %q produced %+v, want omitted metadata", name, got)
-			}
+			got := f.resolve(at)
+			require.Empty(t, got.Timezone, "name %q produced %+v", name, got)
+			require.Nil(t, got.UTCOffsetMinutes, "name %q produced %+v", name, got)
 		})
 	}
 	t.Run("empty sources", func(t *testing.T) {
 		f := newTestFixtures(t)
-		if got := f.resolve(at); got.Timezone != "" || got.UTCOffsetMinutes != nil {
-			t.Fatalf("empty sources produced %+v", got)
-		}
+		got := f.resolve(at)
+		require.Empty(t, got.Timezone, "empty sources produced %+v", got)
+		require.Nil(t, got.UTCOffsetMinutes, "empty sources produced %+v", got)
 	})
 	t.Run("oversized file ignored", func(t *testing.T) {
 		f := newTestFixtures(t)
 		writeSource(t, f.varTZ, strings.Repeat("x", 70<<10)+"\nMSK-3\n")
-		if got := f.resolve(at); got.Timezone != "" || got.UTCOffsetMinutes != nil {
-			t.Fatalf("oversized TZ file produced %+v", got)
-		}
+		got := f.resolve(at)
+		require.Empty(t, got.Timezone, "oversized TZ file produced %+v", got)
+		require.Nil(t, got.UTCOffsetMinutes, "oversized TZ file produced %+v", got)
 	})
 }
 
@@ -635,18 +613,14 @@ func TestResolveTZifBinaryUsesActualDataNotFooter(t *testing.T) {
 		writeSource(t, f.varTZ, data)
 		got := f.resolve(at)
 		requireOffset(t, got, 60)
-		if got.DST != nil {
-			t.Fatalf("TZif binary exposed footer DST rules: %+v", got.DST)
-		}
+		require.Nil(t, got.DST, "TZif binary exposed footer DST rules")
 	})
 	t.Run("generic localtime", func(t *testing.T) {
 		f := newTestFixtures(t)
 		writeSource(t, f.localtime(), data)
 		got := f.resolve(at)
 		requireOffset(t, got, 60)
-		if got.DST != nil {
-			t.Fatalf("TZif localtime exposed footer DST rules: %+v", got.DST)
-		}
+		require.Nil(t, got.DST, "TZif localtime exposed footer DST rules")
 	})
 	t.Run("named symlink fallback", func(t *testing.T) {
 		stubLoadLocation(t, noZoneDatabase)
@@ -655,23 +629,24 @@ func TestResolveTZifBinaryUsesActualDataNotFooter(t *testing.T) {
 		writeSource(t, target, data)
 		symlinkSource(t, target, f.varTZ)
 		got := f.resolve(at)
-		if got.Timezone != "Europe/Berlin" || got.UTCOffsetMinutes == nil || *got.UTCOffsetMinutes != 60 || got.DST != nil {
-			t.Fatalf("named TZif settings = %+v, want Europe/Berlin with actual binary offset 60", got)
-		}
+		requireNamedWithOffset(t, got, "Europe/Berlin", 60)
+		require.Nil(t, got.DST, "named TZif settings = %+v", got)
 	})
 	t.Run("malformed TZif ignored", func(t *testing.T) {
 		f := newTestFixtures(t)
 		writeSource(t, f.varTZ, "TZif2\x00\x01binary\nCET-1CEST,M3.5.0,M10.5.0/3\n")
-		if got := f.resolve(at); got.Timezone != "" || got.UTCOffsetMinutes != nil || got.DST != nil {
-			t.Fatalf("malformed TZif produced %+v, want omitted settings", got)
-		}
+		got := f.resolve(at)
+		require.Empty(t, got.Timezone, "malformed TZif produced %+v", got)
+		require.Nil(t, got.UTCOffsetMinutes, "malformed TZif produced %+v", got)
+		require.Nil(t, got.DST, "malformed TZif produced %+v", got)
 	})
 	t.Run("unsupported TZif version with printable footer ignored", func(t *testing.T) {
 		f := newTestFixtures(t)
 		writeSource(t, f.varTZ, "TZif9\nCET-1CEST,M3.5.0,M10.5.0/3\n")
-		if got := f.resolve(at); got.Timezone != "" || got.UTCOffsetMinutes != nil || got.DST != nil {
-			t.Fatalf("unsupported TZif version produced %+v, want omitted settings", got)
-		}
+		got := f.resolve(at)
+		require.Empty(t, got.Timezone, "unsupported TZif version produced %+v", got)
+		require.Nil(t, got.UTCOffsetMinutes, "unsupported TZif version produced %+v", got)
+		require.Nil(t, got.DST, "unsupported TZif version produced %+v", got)
 	})
 }
 
@@ -691,9 +666,8 @@ func TestResolveTZifBinaryFooterVariants(t *testing.T) {
 				writeSource(t, f.varTZ, data)
 				got := f.resolve(instant)
 				requireOffset(t, got, 60)
-				if got.DST != nil || len(got.OffsetIntervals) != 0 {
-					t.Fatalf("footer %q at %v produced %+v, want authoritative constant +60 only", tc.footer, instant, got)
-				}
+				require.Nil(t, got.DST, "footer %q at %v produced %+v", tc.footer, instant, got)
+				require.Empty(t, got.OffsetIntervals, "footer %q at %v produced %+v", tc.footer, instant, got)
 			}
 		})
 	}
@@ -709,20 +683,18 @@ func TestResolveTZifFooterRequiresGoCompatibleSyntax(t *testing.T) {
 		t.Run("reject "+footer, func(t *testing.T) {
 			data := syntheticTZif(transitions, []byte{1, 0}, []int32{3600, 7200}, []bool{false, true}, "TST", footer)
 			location, err := time.LoadLocationFromTZData("test", data)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			// Go's own TZif parser rejects this footer and keeps the final
 			// explicit +60 standard transition.
-			if _, seconds := now.In(location).Zone(); seconds != 3600 {
-				t.Fatalf("Go Location offset with footer %q = %d, want fallback 3600", footer, seconds)
-			}
+			_, seconds := now.In(location).Zone()
+			require.Equal(t, 3600, seconds, "Go Location offset with footer %q", footer)
 			f := newTestFixtures(t)
 			writeSource(t, f.varTZ, string(data))
 			got := f.resolve(now)
-			if got.Timezone != "" || got.UTCOffsetMinutes != nil || got.DST != nil || len(got.OffsetIntervals) != 0 {
-				t.Fatalf("footer %q produced %+v, want untrustworthy tail omitted", footer, got)
-			}
+			require.Empty(t, got.Timezone, "footer %q produced %+v", footer, got)
+			require.Nil(t, got.UTCOffsetMinutes, "footer %q produced %+v", footer, got)
+			require.Nil(t, got.DST, "footer %q produced %+v", footer, got)
+			require.Empty(t, got.OffsetIntervals, "footer %q produced %+v", footer, got)
 		})
 	}
 	t.Run("preserve UTC0", func(t *testing.T) {
@@ -748,9 +720,10 @@ func TestResolveTZifStandardTailWithoutFooterIsOmitted(t *testing.T) {
 			f := newTestFixtures(t)
 			writeSource(t, f.varTZ, data)
 			got := f.resolve(at)
-			if got.Timezone != "" || got.UTCOffsetMinutes != nil || got.DST != nil || len(got.OffsetIntervals) != 0 {
-				t.Fatalf("standard tail with %s produced %+v, want omitted settings", tc.name, got)
-			}
+			require.Empty(t, got.Timezone, "standard tail with %s produced %+v", tc.name, got)
+			require.Nil(t, got.UTCOffsetMinutes, "standard tail with %s produced %+v", tc.name, got)
+			require.Nil(t, got.DST, "standard tail with %s produced %+v", tc.name, got)
+			require.Empty(t, got.OffsetIntervals, "standard tail with %s produced %+v", tc.name, got)
 		})
 	}
 }
@@ -764,9 +737,8 @@ func TestResolveTZifFixedWithoutTransitionsIsPreserved(t *testing.T) {
 			writeSource(t, f.varTZ, data)
 			got := f.resolve(at)
 			requireOffset(t, got, 60)
-			if got.DST != nil || len(got.OffsetIntervals) != 0 {
-				t.Fatalf("fixed zero-transition TZif produced %+v", got)
-			}
+			require.Nil(t, got.DST, "fixed zero-transition TZif produced %+v", got)
+			require.Empty(t, got.OffsetIntervals, "fixed zero-transition TZif produced %+v", got)
 		})
 	}
 }
@@ -794,9 +766,10 @@ func TestResolveTZifUnboundedFinalDSTIsOmitted(t *testing.T) {
 		f := newTestFixtures(t)
 		writeSource(t, f.varTZ, data)
 		got := f.resolve(instant)
-		if got.Timezone != "" || got.UTCOffsetMinutes != nil || got.DST != nil || len(got.OffsetIntervals) != 0 {
-			t.Fatalf("unbounded final DST at %v produced %+v, want omitted settings", instant, got)
-		}
+		require.Empty(t, got.Timezone, "unbounded final DST at %v produced %+v", instant, got)
+		require.Nil(t, got.UTCOffsetMinutes, "unbounded final DST at %v produced %+v", instant, got)
+		require.Nil(t, got.DST, "unbounded final DST at %v produced %+v", instant, got)
+		require.Empty(t, got.OffsetIntervals, "unbounded final DST at %v produced %+v", instant, got)
 	}
 }
 
@@ -812,27 +785,23 @@ func TestResolveTZifStaleUnboundedDSTIntervalIsOmitted(t *testing.T) {
 	writeSource(t, f.varTZ, data)
 	got := f.resolve(now)
 	requireOffset(t, got, 60)
-	if len(got.OffsetIntervals) != 1 || got.OffsetIntervals[0] != (OffsetInterval{
+	require.Equal(t, []OffsetInterval{{
 		From: transitions[0], Until: transitions[1], Minutes: 120,
-	}) {
-		t.Fatalf("intervals = %+v, want only the explicit valid 2025 DST period", got.OffsetIntervals)
-	}
+	}}, got.OffsetIntervals, "want only the explicit valid 2025 DST period")
 }
 
 func TestLeapYearEndBoundary(t *testing.T) {
 	boundary := time.Date(2029, time.January, 1, 0, 0, 0, 0, time.UTC)
 	midnight := time.Date(2028, time.December, 31, 0, 0, 0, 0, time.UTC)
-	if got := leapYearEndBoundary(midnight); !got.Equal(boundary) {
-		t.Fatalf("leapYearEndBoundary(%v) = %v, want %v", midnight, got, boundary)
-	}
+	got := leapYearEndBoundary(midnight)
+	require.True(t, got.Equal(boundary), "leapYearEndBoundary(%v) = %v, want %v", midnight, got, boundary)
 	for _, instant := range []time.Time{
 		time.Date(2028, time.December, 31, 12, 0, 0, 0, time.UTC),
 		time.Date(2027, time.December, 31, 0, 0, 0, 0, time.UTC),
 		time.Date(2028, time.December, 30, 0, 0, 0, 0, time.UTC),
 	} {
-		if got := leapYearEndBoundary(instant); !got.IsZero() {
-			t.Fatalf("leapYearEndBoundary(%v) = %v, want zero", instant, got)
-		}
+		got := leapYearEndBoundary(instant)
+		require.True(t, got.IsZero(), "leapYearEndBoundary(%v) = %v, want zero", instant, got)
 	}
 }
 

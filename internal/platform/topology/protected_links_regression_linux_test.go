@@ -3,9 +3,10 @@ package topology
 import (
 	"net"
 	"net/netip"
-	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -46,9 +47,8 @@ func TestProtectedPrefixesExplicitOrNonUplinkWiredBridge(t *testing.T) {
 				want = append(want, netip.MustParsePrefix("198.51.100.0/24"))
 			}
 			got, err := SnapshotProtectedPrefixes(links, routes, lan)
-			if err != nil || !slices.Equal(got, want) {
-				t.Fatalf("protected prefixes = %v (%v), want %v", got, err, want)
-			}
+			require.NoError(t, err)
+			assert.Equal(t, want, got, "protected prefixes")
 		})
 	}
 }

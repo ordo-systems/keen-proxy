@@ -5,6 +5,9 @@ import (
 	"io/fs"
 	"testing"
 	"testing/fstest"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestTProxyInventoryPreservesEvidenceAndOrder(t *testing.T) {
@@ -72,9 +75,9 @@ func TestTProxyInventoryPreservesEvidenceAndOrder(t *testing.T) {
 			next := 0
 			call := func(path string, stat bool) step {
 				t.Helper()
-				if next == len(tt.steps) || path != tt.steps[next].path || stat != tt.steps[next].stat {
-					t.Fatalf("unexpected probe %d: path=%q stat=%t; remaining: %+v", next+1, path, stat, tt.steps[next:])
-				}
+				require.Less(t, next, len(tt.steps), "unexpected probe %d: path=%q stat=%t; no remaining probes", next+1, path, stat)
+				require.Equal(t, tt.steps[next].path, path, "unexpected probe %d path; remaining: %+v", next+1, tt.steps[next:])
+				require.Equal(t, tt.steps[next].stat, stat, "unexpected probe %d stat; remaining: %+v", next+1, tt.steps[next:])
 				s := tt.steps[next]
 				next++
 				if s.cancel {
@@ -94,12 +97,8 @@ func TestTProxyInventoryPreservesEvidenceAndOrder(t *testing.T) {
 				return fs.Stat(fstest.MapFS{"fixture": {Mode: s.mode}}, "fixture")
 			}
 			got := probeTProxyInventory(ctx, release, readFile, stat)
-			if got != tt.want {
-				t.Errorf("readiness = %+v; want %+v", got, tt.want)
-			}
-			if next != len(tt.steps) {
-				t.Errorf("skipped expected probes: %+v", tt.steps[next:])
-			}
+			assert.Equal(t, tt.want, got, "readiness")
+			assert.Equal(t, len(tt.steps), next, "skipped expected probes: %+v", tt.steps[next:])
 		})
 	}
 }

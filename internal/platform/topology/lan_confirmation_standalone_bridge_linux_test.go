@@ -2,10 +2,10 @@ package topology
 
 import (
 	"net"
-	"slices"
-	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
@@ -37,17 +37,18 @@ func TestTopologyLANDefaultRequiresStandaloneBridge(t *testing.T) {
 			link.Attrs().ParentIndex = tt.parent
 			links := []netlink.Link{link, testLink("bridge", 3, "br-master", 0), testLink("device", 4, "carrier", 0)}
 			got, err := FromSnapshot(links, routes, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			if tt.wantAllowed {
-				if got.LANConfirmationCandidates[name] == "" || got.Ingress.LegacyInterface != name ||
-					!slices.Equal(got.Ingress.Interfaces, []string{name}) || got.PrimaryIfIndex != 2 {
-					t.Fatalf("want expert eligibility and legacy ingress for the standalone bridge, got %+v", got)
-				}
-			} else if len(got.LANConfirmationCandidates) != 0 || got.Ingress.LegacyInterface != "" ||
-				len(got.Ingress.Interfaces) != 0 || got.PrimaryIfIndex != 0 || !strings.Contains(got.Ingress.Reason(name), "table 700") {
-				t.Fatalf("non-standalone link lost its route veto or became confirmable: %+v", got)
+				assert.NotEmpty(t, got.LANConfirmationCandidates[name], "want expert eligibility and legacy ingress for the standalone bridge, got %+v", got)
+				assert.Equal(t, name, got.Ingress.LegacyInterface)
+				assert.Equal(t, []string{name}, got.Ingress.Interfaces)
+				assert.Equal(t, 2, got.PrimaryIfIndex)
+			} else {
+				assert.Empty(t, got.LANConfirmationCandidates, "non-standalone link lost its route veto or became confirmable: %+v", got)
+				assert.Empty(t, got.Ingress.LegacyInterface)
+				assert.Empty(t, got.Ingress.Interfaces)
+				assert.Equal(t, 0, got.PrimaryIfIndex)
+				assert.Contains(t, got.Ingress.Reason(name), "table 700")
 			}
 		})
 	}

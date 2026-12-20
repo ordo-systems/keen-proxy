@@ -1,12 +1,12 @@
 package fw4watch
 
 import (
-	"errors"
 	"net"
 	"os"
 	"testing"
 
 	"github.com/mdlayher/netlink"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -29,29 +29,21 @@ func TestFW4ChangesOnly(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attrs, err := netlink.MarshalAttributes([]netlink.Attribute{{Type: 1, Data: []byte(tc.table + "\x00")}})
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			msg := netlink.Message{
 				Header: netlink.Header{Type: nftablesSubsystem<<8 | tc.kind},
 				Data:   append([]byte{tc.family, 0, 0, 0}, attrs...),
 			}
-			if got := isFW4Change(msg); got != tc.want {
-				t.Fatalf("wake watchdog = %t, want %t", got, tc.want)
-			}
+			require.Equal(t, tc.want, isFW4Change(msg), "wake watchdog")
 			msg.Data = msg.Data[:nfgenHeaderSize+1]
-			if isFW4Change(msg) {
-				t.Fatal("truncated event woke watchdog")
-			}
+			require.False(t, isFW4Change(msg), "truncated event woke watchdog")
 		})
 	}
 }
 
 func TestReceiveChangesContinuesAfterOverflow(t *testing.T) {
 	attrs, err := netlink.MarshalAttributes([]netlink.Attribute{{Type: unix.NFTA_TABLE_NAME, Data: []byte("fw4\x00")}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	reads, wakes := 0, 0
 	err = receiveChanges(func() ([]netlink.Message, error) {
 		reads++
@@ -67,7 +59,6 @@ func TestReceiveChangesContinuesAfterOverflow(t *testing.T) {
 			return nil, net.ErrClosed
 		}
 	}, func() { wakes++ })
-	if !errors.Is(err, net.ErrClosed) || wakes != 2 {
-		t.Fatalf("got %d wakes and %v, want one recovery check and one live event before close", wakes, err)
-	}
+	require.ErrorIs(t, err, net.ErrClosed, "want one recovery check and one live event before close")
+	require.Equal(t, 2, wakes, "want one recovery check and one live event before close")
 }

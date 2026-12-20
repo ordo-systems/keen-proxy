@@ -87,23 +87,6 @@ func FromSnapshot(links []netlink.Link, routes []netlink.Route, addrs map[int][]
 	return topology, nil
 }
 
-// SnapshotProtectedPrefixes computes protected IPv4 destination prefixes from a
-// netlink snapshot and LAN configuration.
-func SnapshotProtectedPrefixes(links []netlink.Link, routes []netlink.Route, lan model.LAN) ([]netip.Prefix, error) {
-	manual := manualUplinks(links, lan)
-	protectLinkFamilies(links, manual)
-	return protectedPrefixes(links, routes, lan, manual)
-}
-
-// SnapshotIngress resolves eligible ingress interfaces from a netlink snapshot
-// without firmware role hints or legacy exceptions.
-func SnapshotIngress(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, lan model.LAN) IngressSelection {
-	manual := manualUplinks(links, lan)
-	protectLinkFamilies(links, manual)
-	protected, _, _ := ingressProtection(links, routes, manual, nil, 0)
-	return SelectIngress(links, addrs, nil, lan, protected, false)
-}
-
 // Scope availability is separate from ordinary ingress and reports a carrier
 // conflict before checking the scope's own interface and address.
 func setScopedTopology(topology *Topology, links []netlink.Link, addrs map[int][]netlink.Addr, scope *model.OpenWrtScope, carrierReason string) {

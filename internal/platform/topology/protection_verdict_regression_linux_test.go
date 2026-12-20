@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"net"
@@ -43,7 +43,7 @@ func TestProtectedPrefixesRequiresDirectLANForSingleAndMultipath(t *testing.T) {
 					route.LinkIndex = 2
 					route.Gw, route.Via, route.Encap = tt.gw, tt.via, tt.encap
 				}
-				got, err := snapshotProtectedPrefixes(links, []netlink.Route{route}, lan)
+				got, err := SnapshotProtectedPrefixes(links, []netlink.Route{route}, lan)
 				if err != nil || !slices.Equal(got, tt.want) {
 					t.Fatalf("protected prefixes = %v (%v), want %v", got, err, tt.want)
 				}

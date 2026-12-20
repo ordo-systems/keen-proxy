@@ -16,6 +16,24 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
 )
 
+// SnapshotProtectedPrefixes is a test-only helper that computes protected IPv4
+// destination prefixes from a netlink snapshot and LAN configuration.
+func SnapshotProtectedPrefixes(links []netlink.Link, routes []netlink.Route, lan model.LAN) ([]netip.Prefix, error) {
+	manual := manualUplinks(links, lan)
+	protectLinkFamilies(links, manual)
+	return protectedPrefixes(links, routes, lan, manual)
+}
+
+// SnapshotIngress is a test-only helper that resolves eligible ingress
+// interfaces from a netlink snapshot without firmware role hints or legacy
+// exceptions.
+func SnapshotIngress(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, lan model.LAN) IngressSelection {
+	manual := manualUplinks(links, lan)
+	protectLinkFamilies(links, manual)
+	protected, _, _ := ingressProtection(links, routes, manual, nil, 0)
+	return SelectIngress(links, addrs, nil, lan, protected, false)
+}
+
 func TestProtectedIPv4Routes(t *testing.T) {
 	links := []netlink.Link{
 		&netlink.Bridge{LinkAttrs: netlink.LinkAttrs{Name: "br0", Index: 2}},

@@ -19,14 +19,6 @@ func topologyFromSnapshot(links []netlink.Link, routes []netlink.Route, addrs ma
 	return topology.FromSnapshot(links, routes, addrs, addrErr, roles, lan, scope, trackPrimary, legacy, scopeCarrier)
 }
 
-func snapshotProtectedPrefixes(links []netlink.Link, routes []netlink.Route, lan model.LAN) ([]netip.Prefix, error) {
-	return topology.SnapshotProtectedPrefixes(links, routes, lan)
-}
-
-func snapshotIngress(links []netlink.Link, routes []netlink.Route, addrs map[int][]netlink.Addr, lan model.LAN) IngressSelection {
-	return topology.SnapshotIngress(links, routes, addrs, lan)
-}
-
 func ingressSelection(links []netlink.Link, addrs map[int][]netlink.Addr, addrErr map[int]error, lan model.LAN, protected map[string]string, allowLoopback bool) IngressSelection {
 	return topology.SelectIngress(links, addrs, addrErr, lan, protected, allowLoopback)
 }

@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"slices"
@@ -22,7 +22,7 @@ func TestIngressDefaultEgressDiagnosticsIgnoreRouteOrder(t *testing.T) {
 	check := func(t *testing.T, routes []netlink.Route, wantIngress []string, wantHome, wantUplink string) {
 		t.Helper()
 		for order := range 2 {
-			got := snapshotIngress(links, routes, addrs, lan)
+			got := SnapshotIngress(links, routes, addrs, lan)
 			if !slices.Equal(got.Interfaces, wantIngress) ||
 				got.Reason(home) != wantHome || got.Reason(uplink) != wantUplink {
 				t.Fatalf("order %d: want ingress %v and reasons %q / %q, got %+v",

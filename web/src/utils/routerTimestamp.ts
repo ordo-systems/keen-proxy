@@ -1,6 +1,10 @@
-import { computed } from 'vue'
-import { store } from '../composables/store'
-import type { RouterDST, RouterDSTRule, RouterOffsetInterval } from '../types'
+import type { RouterDST, RouterDSTRule, RouterOffsetInterval, Status } from '../types'
+
+export type RouterTimeZoneInput = Pick<
+  Status,
+  'router_timezone' | 'router_offset_intervals' | 'router_dst' | 'router_utc_offset_minutes'
+>
+export type ResolvedRouterZone = string | ((date: Date) => number) | undefined
 
 function validOffset(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && Math.abs(value) < 1440
@@ -72,9 +76,9 @@ function boundedOffset(intervals: RouterOffsetInterval[] | undefined, fallback: 
   }
 }
 
-// Resolve from the latest status rather than from the component's initial snapshot.
-const routerZone = computed<string | ((date: Date) => number) | undefined>(() => {
-  const { router_timezone: name, router_offset_intervals: intervals, router_dst: dst, router_utc_offset_minutes: offset } = store.state.status ?? {}
+// Resolve an IANA timezone, bounded TZif intervals, POSIX DST rules, or fixed UTC offset.
+export function resolveRouterZone(status?: RouterTimeZoneInput | null): ResolvedRouterZone {
+  const { router_timezone: name, router_offset_intervals: intervals, router_dst: dst, router_utc_offset_minutes: offset } = status ?? {}
   if (typeof name === 'string' && name && !/^[+-]/.test(name)) {
     try {
       new Intl.DateTimeFormat(undefined, { timeZone: name })
@@ -88,17 +92,17 @@ const routerZone = computed<string | ((date: Date) => number) | undefined>(() =>
   if (dst && validOffset(dst.standard_minutes) && validOffset(dst.daylight_minutes)
     && validRule(dst.start) && validRule(dst.end)) return seasonalOffset(dst)
   if (validOffset(offset)) return () => offset
-})
+}
 
 // Format an ISO instant or epoch milliseconds using the caller's existing locale and shape.
 // For numeric offsets (including for TZif or POSIX), shift only a UTC display copy.
-export function routerTimestamp(
+export function formatRouterTimestamp(
   instant: string | number,
   kind: 'time' | 'date' | 'datetime',
+  zone: ResolvedRouterZone,
   locale?: string,
   options?: Omit<Intl.DateTimeFormatOptions, 'timeZone' | 'timeZoneName'>,
 ): string {
-  const zone = routerZone.value
   const date = new Date(instant)
   const offset = typeof zone === 'function' ? zone(date) : 0
   const display = offset ? new Date(date.getTime() + offset * 60_000) : date
@@ -109,6 +113,6 @@ export function routerTimestamp(
 }
 
 // Keep Journal rows and grouped time ranges on the same locale and precision.
-export function journalTime(instant: string, locale: string): string {
-  return routerTimestamp(instant, 'time', locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+export function formatJournalTime(instant: string, zone: ResolvedRouterZone, locale: string): string {
+  return formatRouterTimestamp(instant, 'time', zone, locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' })
 }

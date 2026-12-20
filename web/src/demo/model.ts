@@ -1,7 +1,7 @@
 import dnsProfiles from '../../../internal/domain/catalog/dns.json' with { type: 'json' }
 import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
-import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit, simulatedSubscription } from '../domain/activation.ts'
+import { canonicalEntry, connectionAvailable, disabledEntryKeys, entryIdentity, entryMatches, isGeo, retainPresetActivation, simulatedExit, simulatedSubscription } from '../domain/activation.ts'
 import { connectionChain, connectionDetourError } from '../domain/connectionDraft.ts'
 import { dnsTunnelError, dnsUDPListenerConflict, dnsUDPOptInAvailable, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL, validDNSUDPEndpoint } from '../domain/dnsSettings.ts'
 import { inspectFakeIPGroup } from '../domain/fakeIP.ts'
@@ -564,7 +564,7 @@ function preview(config: Config, id: string, target: string, index?: number) {
   const managed = previous?.preset?.id === id ? previous.preset : undefined
   const base = new Map((managed?.base ?? []).map(entry => [entryIdentity(entry), entry]))
   const current = new Set(old.map(entryIdentity))
-  const off = previous ? groupDisabledEntryKeys(previous) : new Set<string>()
+  const off = previous ? disabledEntryKeys(previous) : new Set<string>()
   const excluded = new Set([...base.keys()].filter(key => !current.has(key) && !off.has(key)))
   const excludedPrefixes = [...excluded, ...off].filter(key => key.startsWith('ip_cidr:')).map(key => key.slice('ip_cidr:'.length))
   const entries = new Map<string, string>()
@@ -610,7 +610,7 @@ function diagnostics(saved: Config, connection: string): DiagnosticReport {
 function routingNames(saved: Config): string[] {
   return (saved.groups ?? []).flatMap(group => {
     if (group.disabled || isGeo(group)) return []
-    const off = groupDisabledEntryKeys(group)
+    const off = disabledEntryKeys(group)
     return group.entries.flatMap(entry => {
       const parsed = canonicalEntry(entry)
       return parsed.type === 'domain_suffix' && !off.has(entryIdentity(parsed)) ? [parsed.value] : []

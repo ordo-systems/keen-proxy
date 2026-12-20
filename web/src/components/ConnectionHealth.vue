@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { store } from '../composables/store'
-import { routerTimestamp } from '../utils/routerTimestamp'
+import { routerTimestamp } from '../composables/useRouterTimestamp'
 import { hasProbeTime, useHealthState } from '../composables/health'
 const props = defineProps<{ id: string; compact?: boolean }>()
 const { t, locale } = useI18n()

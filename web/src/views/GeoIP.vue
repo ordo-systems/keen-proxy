@@ -5,8 +5,9 @@ import { NAlert, NButton, NCard, NCheckbox, NInput, NSelect, NSwitch, NTag, useM
 import { ArrowDown, ArrowUp, Download, MapPin, Search, Trash2 } from '@lucide/vue'
 import { api } from '../api'
 import { store } from '../composables/store'
-import { routerTimestamp } from '../utils/routerTimestamp'
-import { countryName, flag } from '../utils/countries'
+import { routerTimestamp } from '../composables/useRouterTimestamp'
+import { countryName } from '../composables/useCountries'
+import { flag } from '../utils/countries'
 import { MAX_GEO_DATABASES, customGeo, geoDownloadConnections, geoName, isCategoryDB, isGeoDownloadConnection, move } from '../domain/geoip'
 import type { Connection, GeoBuiltin, GeoDatabaseInfo, GeoLookup, GeoStatus } from '../types'
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // Lightweight SVG chart with smoothed lines, gradient fills, and hover details.
 import { computed, ref, useId } from 'vue'
-import { hhmm } from '../utils/format'
+import { hhmm } from '../composables/useFormat'
 
 export interface Series {
   name: string

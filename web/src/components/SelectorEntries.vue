@@ -3,7 +3,8 @@ import { NButton, NSwitch } from 'naive-ui'
 import { Trash2 } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
 import type { Group } from '../types'
-import { countryName, flag } from '../utils/countries'
+import { countryName } from '../composables/useCountries'
+import { flag } from '../utils/countries'
 import { dropRemoved, geoIdentity, selectorOff, setSelectorEnabled } from '../domain/activation'
 
 // Keep selected countries and categories visible. A switch does not delete the value.

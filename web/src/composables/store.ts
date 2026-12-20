@@ -285,7 +285,7 @@ export const store = {
   dirty: computed(() => state.config !== null && JSON.stringify(state.config) !== state.saved),
   applied: appliedConfig,
   review: computed(() => draftReview(appliedConfig.value, state.config,
-    group => renamedGroups.value.get(toRaw(group)))),
+    group => renamedGroups.value.get(toRaw(group)), t)),
   legacyIngressWarning: computed(() => {
     const applied = appliedConfig.value
     const draft = state.config?.lan

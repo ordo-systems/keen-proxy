@@ -34,7 +34,7 @@ import {
 import { api } from '../api'
 import { clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText, type RouteGroup } from '../domain/journal'
 import { firewallJournalEntry } from '../domain/firewallJournal'
-import { journalTime, routerTimestamp } from '../utils/routerTimestamp'
+import { journalTime, routerTimestamp } from '../composables/useRouterTimestamp'
 import { store, targetLabel } from '../composables/store'
 import { useJournalHistory } from '../composables/useJournalHistory'
 import { useJournalStream } from '../composables/useJournalStream'

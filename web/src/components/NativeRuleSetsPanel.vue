@@ -5,7 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { api } from '../api'
 import { ApiError } from '../apiError'
 import { saveDownload } from '../utils/download'
-import { routerTimestamp } from '../utils/routerTimestamp'
+import { routerTimestamp } from '../composables/useRouterTimestamp'
 import { groupKey } from '../domain/groups'
 import {
   acceptsNativeRuleSets, addNativeRuleSet, GeoSiteRequestStale, geoSiteTagsKey, maxNativeRuleSets,

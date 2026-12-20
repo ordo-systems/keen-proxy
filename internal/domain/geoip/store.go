@@ -135,7 +135,7 @@ func (s *Store) statePath(id string) string { return filepath.Join(s.Dir, id+".j
 func (s *Store) State(id string) State {
 	var st State
 	if raw, err := os.ReadFile(s.statePath(id)); err == nil {
-		json.Unmarshal(raw, &st)
+		_ = json.Unmarshal(raw, &st)
 	}
 	// Older releases copied full request URLs into status diagnostics.
 	if strings.Contains(st.Error, "://") {
@@ -336,7 +336,7 @@ type httpBodyReader struct{ io.Reader }
 
 func (r httpBodyReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		err = fmt.Errorf("read HTTP response: %w", safeHTTPError(err))
 	}
 	return n, err

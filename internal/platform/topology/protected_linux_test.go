@@ -2,6 +2,7 @@ package topology
 
 import (
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/netip"
 	"slices"
@@ -769,7 +770,7 @@ func TestTopologyIPv6DefaultsProtectIngressOnly(t *testing.T) {
 				return tt.err6
 			}
 			routes, err := ReadTopologyRoutes(listRoutes, false)
-			if tt.err6 == unix.EIO {
+			if errors.Is(tt.err6, unix.EIO) {
 				require.ErrorIs(t, err, tt.err6, "unreadable IPv6 routes must not allow stale ingress")
 				return
 			}

@@ -249,7 +249,7 @@ func dialFeed(ctx context.Context, network, address string, local netip.AddrPort
 		return nil, &destinationError{msg: errFeedDestination.Error(), stage: stage, resolved: resolved}
 	}
 	deadline, hasDeadline := ctx.Deadline()
-	var dialErr error = errFeedDestination
+	dialErr := errFeedDestination
 	for i, ip := range ips {
 		if err := ctx.Err(); err != nil {
 			return nil, err

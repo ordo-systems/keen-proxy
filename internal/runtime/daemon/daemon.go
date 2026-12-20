@@ -350,7 +350,7 @@ func (d *Daemon) loadStartupConfigLocked(timing startupTiming, started time.Time
 	if err != nil {
 		return nil, false, atConfigStage(err, "load configuration: "+configstore.DiagnosticReason(err))
 	}
-	d.confirmConfigStorageLocked()
+	_ = d.confirmConfigStorageLocked()
 	catalog.AutoUpdate(cfg)
 	nativeNFT = cfg.Firewall.EffectiveBackend() == model.FirewallBackendNFTables
 	if cfg.OpenWrtScope != nil || nativeNFT {
@@ -494,7 +494,7 @@ func (d *Daemon) startupActivationCanRecover(cfg *model.Config, nativeNFT, tprox
 // startManagementOnlyLocked cleans up even after cancellation, but never
 // publishes readiness when the daemon is already stopping.
 func (d *Daemon) startManagementOnlyLocked(ctx context.Context, cfg *model.Config, nativeNFT bool, started time.Time, blocked error) (<-chan struct{}, error) {
-	d.stopInterceptionLocked()
+	_ = d.stopInterceptionLocked()
 	var detachErr error
 	if nativeNFT {
 		// Startup can follow an unclean stop of either backend. This is

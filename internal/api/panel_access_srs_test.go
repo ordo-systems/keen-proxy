@@ -79,6 +79,7 @@ func TestPanelAccessNativeRuleSetsViaApplyAPI(t *testing.T) {
 		draft := d.cfg.Clone()
 		draft.NativeRuleSets = []model.NativeRuleSet{geoA, feedA}
 		resp := put(t, draft, "")
+		defer resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode, "PUT reorder without token")
 	})
 
@@ -94,6 +95,7 @@ func TestPanelAccessNativeRuleSetsViaApplyAPI(t *testing.T) {
 			Name: "Routed", Target: model.TargetDirect, NativeRuleSets: []string{"feed-a"},
 		})
 		resp := put(t, draft, "")
+		defer resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode, "PUT routing edit without token")
 		require.Len(t, d.cfg.Groups, 1, "routing edit not committed: %+v", d.cfg.Groups)
 		require.Equal(t, "Routed", d.cfg.Groups[0].Name, "routing edit not committed: %+v", d.cfg.Groups)
@@ -105,6 +107,7 @@ func TestPanelAccessNativeRuleSetsViaApplyAPI(t *testing.T) {
 			ID: "feed-b", Name: "Feed B", Digest: digestB, URL: "https://lists.example/feed-b.srs",
 		})
 		resp := put(t, draft, s.Token)
+		defer resp.Body.Close()
 		require.Equal(t, http.StatusOK, resp.StatusCode, "PUT add source with token")
 		require.Len(t, d.cfg.NativeRuleSets, 3, "new source not committed: %+v", d.cfg.NativeRuleSets)
 	})

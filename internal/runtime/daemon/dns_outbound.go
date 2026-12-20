@@ -70,14 +70,14 @@ func (d *Daemon) dnsDial(id, tag string, direct dnsDirectDial) func(context.Cont
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		if generation, ok := ctx.Value(fakeIPGenerationKey{}).(engine.Generation); ok {
 			out, engCtx, found := generation.DNSOutbound(tag)
-			return dialDNSOutbound(ctx, network, address, id, out, engCtx, found, direct)
+			return dialDNSOutbound(ctx, engCtx, network, address, id, out, found, direct)
 		}
 		gen, captured := ctx.Value(dnsQueryGenerationKey{}).(engine.Generation)
 		if !captured {
 			gen = d.eng.Generation()
 		}
 		out, engCtx, ok := d.eng.OutboundAt(tag, gen)
-		return dialDNSOutbound(ctx, network, address, id, out, engCtx, ok, direct)
+		return dialDNSOutbound(ctx, engCtx, network, address, id, out, ok, direct)
 	}
 }
 
@@ -86,7 +86,7 @@ func (d *Daemon) dnsDial(id, tag string, direct dnsDirectDial) func(context.Cont
 func (d *Daemon) scopedDNSDial(tag string, queryGeneration func(context.Context) engine.Generation, direct dnsDirectDial) func(context.Context, string, string) (net.Conn, error) {
 	return func(ctx context.Context, network, address string) (net.Conn, error) {
 		out, engCtx, ok := d.eng.OutboundAt(tag, queryGeneration(ctx))
-		return dialDNSOutbound(ctx, network, address, tag, out, engCtx, ok, direct)
+		return dialDNSOutbound(ctx, engCtx, network, address, tag, out, ok, direct)
 	}
 }
 
@@ -114,7 +114,7 @@ func dnsSelectorCanDial(ctx context.Context, group adapter.OutboundGroup) bool {
 
 // dialDNSOutbound admits a route in its captured generation and hands the
 // caller a connection whose lifetime is bound to that generation.
-func dialDNSOutbound(ctx context.Context, network, address, id string, out adapter.Outbound, engCtx context.Context, ok bool, direct dnsDirectDial) (net.Conn, error) {
+func dialDNSOutbound(ctx, engCtx context.Context, network, address, id string, out adapter.Outbound, ok bool, direct dnsDirectDial) (net.Conn, error) {
 	if !ok {
 		return nil, fmt.Errorf("DNS connection %s is not running", id)
 	}

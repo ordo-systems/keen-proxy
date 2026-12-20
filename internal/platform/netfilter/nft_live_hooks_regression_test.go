@@ -139,7 +139,7 @@ func TestReadNFTLiveHooksDiagnostics(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := hookSnapshot(t, tc.objects...)
-			var wantErr error = ErrNFTForeignTable
+			wantErr := ErrNFTForeignTable
 			wantText := "nft table ip keenproxy is not owned by KeenProxy"
 			if tc.detail != "" {
 				wantErr = errNFTUnsupportedOutput

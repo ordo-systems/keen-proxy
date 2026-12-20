@@ -89,7 +89,7 @@ func TestGeoDownloadEntryDialHost(t *testing.T) {
 					_ = peer.SetDeadline(time.Now().Add(2 * time.Second))
 					wg.Go(func() {
 						defer peer.Close()
-						var wire net.Conn = peer
+						wire := peer
 						if network == "udp" {
 							wire = geoEntryDatagram{peer}
 						}

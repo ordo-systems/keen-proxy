@@ -129,7 +129,7 @@ func TestLoadKernelModuleEntry(t *testing.T) {
 				if tc.wantCause == nil {
 					assert.Nil(t, errors.Unwrap(err), "unexpected error cause")
 				} else {
-					assert.True(t, err == tc.wantCause || errors.Unwrap(err) == tc.wantCause, "error = %v (cause %v), want %v", err, errors.Unwrap(err), tc.wantCause)
+					assert.ErrorIs(t, err, tc.wantCause, "error = %v (cause %v), want %v", err, errors.Unwrap(err), tc.wantCause)
 				}
 			}
 			if tc.repeat {

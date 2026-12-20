@@ -6,10 +6,6 @@ import "errors"
 // cannot run on this installation or with the current opkg configuration.
 var ErrEntwarePrereqsUnavailable = errors.New("Entware package prerequisites cannot be managed on this installation")
 
-// entwarePrereqPackages is the fixed allowlist of Entware packages checked and
-// installed for package-based updates.
-var entwarePrereqPackages = [...]string{"openssl-util", "wget-ssl", "ca-bundle", "curl"}
-
 // EntwarePackageStatus reports whether one required Entware package is available.
 type EntwarePackageStatus struct {
 	Name      string `json:"name"`

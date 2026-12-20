@@ -90,7 +90,7 @@ func decodeCSV(data []byte, d *decoder) {
 				return
 			}
 			d.issue(location, "error", parseErr.Err.Error())
-			if parseErr.Err != csv.ErrFieldCount {
+			if !errors.Is(parseErr.Err, csv.ErrFieldCount) {
 				return
 			}
 			continue

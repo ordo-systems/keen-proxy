@@ -109,16 +109,17 @@ func TestDialDNSOutboundAdmission(t *testing.T) {
 					return nil, errors.New("unexpected named direct dial")
 				}
 			}
-			conn, err := dialDNSOutbound(t.Context(), "tcp", tt.address, "route", tt.out, context.Background(), tt.running, direct)
+			conn, err := dialDNSOutbound(t.Context(), context.Background(), "tcp", tt.address, "route", tt.out, tt.running, direct)
 			if conn != nil {
 				defer conn.Close()
 			}
 			require.True(t, conn == nil, "admission returned a connection: %T", conn)
 			require.Error(t, err, "admission returned no error")
-			switch tt.wantErr.(type) {
-			case nil:
+			var wantAddrErr *net.AddrError
+			switch {
+			case tt.wantErr == nil:
 				assert.EqualError(t, err, tt.reason)
-			case *net.AddrError:
+			case errors.As(tt.wantErr, &wantAddrErr):
 				var addrErr *net.AddrError
 				if assert.ErrorAs(t, err, &addrErr, "error = %v, want malformed host:port error", err) {
 					assert.Equal(t, "malformed", addrErr.Addr, "error = %v, want malformed host:port error", err)
@@ -213,7 +214,7 @@ func TestDialDNSOutboundRouting(t *testing.T) {
 					eng = service.ContextWith[adapter.OutboundManager](eng, dnsDialFixtureManager{members: members})
 				}
 			}
-			conn, err := dialDNSOutbound(t.Context(), "udp", dnsDialFixtureAddress, "route", out, eng, true, direct)
+			conn, err := dialDNSOutbound(t.Context(), eng, "udp", dnsDialFixtureAddress, "route", out, true, direct)
 			if err != nil && conn != nil {
 				defer conn.Close()
 			}
@@ -294,7 +295,7 @@ func TestDialDNSOutboundReselection(t *testing.T) {
 					return nil, errors.New("unexpected direct dial")
 				}
 			}
-			conn, err := dialDNSOutbound(t.Context(), "tcp", "resolver.test:0", "route", group, eng, true, direct)
+			conn, err := dialDNSOutbound(t.Context(), eng, "tcp", "resolver.test:0", "route", group, true, direct)
 			defer func() {
 				if conn != nil {
 					_ = conn.Close()
@@ -367,7 +368,7 @@ func TestDialDNSOutboundCancellation(t *testing.T) {
 				captured = ctx
 				return raw, nil
 			}}
-			conn, err := dialDNSOutbound(query, "tcp", "resolver.test:443", "route", out, eng, true, nil)
+			conn, err := dialDNSOutbound(query, eng, "tcp", "resolver.test:443", "route", out, true, nil)
 			if (conn == nil || err != nil || captured == nil) && conn != nil {
 				defer conn.Close()
 			}

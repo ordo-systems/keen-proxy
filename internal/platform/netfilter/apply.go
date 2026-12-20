@@ -45,7 +45,8 @@ func runFirewallCommand(ctx context.Context, stdin, name string, args []string, 
 		cmd.Stdout = stdout
 	}
 	if err := cmd.Run(); err != nil {
-		if exit, ok := err.(*exec.ExitError); ok {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) {
 			exit.Stderr = stderr.Bytes()
 		}
 		return nil, fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(stderr.String()))

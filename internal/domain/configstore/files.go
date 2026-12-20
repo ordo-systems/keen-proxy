@@ -197,7 +197,9 @@ func (s *store) verifyRules(ref string) error {
 func objectReadError(name string, err error) error {
 	if errors.Is(err, os.ErrNotExist) {
 		// An absent dependency is corruption, not an absent optional snapshot.
-		return fmt.Errorf("managed object %s is missing: %v", name, err)
+		// Keep os.ErrNotExist out of the chain so callers do not mistake
+		// corruption for an absent optional snapshot.
+		return fmt.Errorf("managed object %s is missing: %s", name, err.Error())
 	}
 	return fmt.Errorf("read managed object %s: %w", name, err)
 }

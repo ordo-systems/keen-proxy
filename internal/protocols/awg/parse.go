@@ -205,7 +205,7 @@ func peerField(peer map[string]any, name, value string) error {
 func peerValue(name, value string) (string, any, error) {
 	var parsed any
 	var err error
-	out := name
+	var out string
 	switch name {
 	case "publickey", "presharedkey":
 		out = profileFieldNames[name]

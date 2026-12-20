@@ -101,7 +101,6 @@ type geoState struct {
 	sets               map[string][]byte // country code to geoip-<code>.json for the current set
 	catSets            map[string][]byte // category label to geocat-<label>.json for the current cats
 	conns              map[string]string // connection ID to server country code
-	resolved           map[string]string // cached server hostname to IP mapping
 }
 
 // geoSource returns the download source of a database, or nil for local files.

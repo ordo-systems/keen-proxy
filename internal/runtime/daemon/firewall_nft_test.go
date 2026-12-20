@@ -413,16 +413,17 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			runner.dnsPort = netip.MustParseAddrPort(dns).Port()
 			next.DNS.Listen = dns
 			err = d.Apply(ctx, next)
-			if stage == "foreign_scope" {
+			switch stage {
+			case "foreign_scope":
 				require.ErrorContains(t, err, "keenproxy_scope", "migration did not safely reject the foreign scope")
 				require.True(t, runner.scopePresent, "migration did not safely reject the foreign scope")
 				require.Zero(t, runner.scopeWrites, "migration did not safely reject the foreign scope")
-			} else if stage == "compatibility_jump" {
+			case "compatibility_jump":
 				require.ErrorContains(t, err, "KEENPROXY_TCP", "migration did not safely reject reachable nft compatibility jump")
 				require.Zero(t, runner.nftCommits, "migration did not safely reject reachable nft compatibility jump")
 				require.Zero(t, runner.scopeWrites, "migration did not safely reject reachable nft compatibility jump")
 				require.True(t, runner.legacyJumps, "migration did not safely reject reachable nft compatibility jump")
-			} else {
+			default:
 				require.ErrorIs(t, err, failure, "native migration error")
 			}
 			require.Equal(t, cfg.DNS.Listen, d.Config().DNS.Listen, "failed migration did not restore legacy DNS listener: status=%q", d.Status(ctx).DNS)
@@ -432,7 +433,8 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			require.Equal(t, "iptables", got.Backend, "legacy firewall not restored: %+v, legacy jump missing=%t", got, runner.missing)
 			require.False(t, runner.missing, "legacy firewall not restored: %+v", got)
 			require.Equal(t, "iptables", d.Config().Firewall.EffectiveBackend(), "legacy firewall not restored: %+v", got)
-			if stage == "foreign_scope" || stage == "preflight" {
+			switch stage {
+			case "foreign_scope", "preflight":
 				wantChecks := 0
 				if stage == "preflight" {
 					wantChecks = 1
@@ -444,7 +446,7 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 				require.Same(t, listener, d.dns, "preflight rejection disturbed active legacy dependencies")
 				require.Equal(t, dns, d.Status(ctx).DNS, "preflight rejection disturbed active legacy dependencies")
 				require.Equal(t, *before.Generation, *got.Generation, "preflight rejection disturbed active legacy dependencies")
-			} else if stage == "commit" {
+			case "commit":
 				require.Equal(t, 1, runner.nftCommits, "expected one failed native commit then one legacy restore, got legacy=%d", runner.applyCalls)
 				require.Equal(t, 2, runner.applyCalls, "expected one failed native commit then one legacy restore, got nft=%d", runner.nftCommits)
 			}

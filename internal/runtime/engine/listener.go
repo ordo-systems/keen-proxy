@@ -226,7 +226,8 @@ func (l *gatedListener) loopTCP(handoff func(net.Conn, *admission)) {
 			}
 			continue
 		}
-		if failure, ok := err.(net.Error); ok && failure.Temporary() {
+		var failure net.Error
+		if errors.As(err, &failure) && failure.Temporary() { //nolint:staticcheck // SA1019: Accept still signals transient socket errors such as EMFILE via net.Error.Temporary
 			if retry == 0 {
 				retry = 5 * time.Millisecond
 			} else {
@@ -256,13 +257,13 @@ func (l *gatedListener) loopTCP(handoff func(net.Conn, *admission)) {
 func (l *gatedListener) routeTCP(conn net.Conn, a *admission) {
 	ctx := context.WithValue(log.ContextWithNewID(l.options.Context), admissionKey{}, a)
 	metadata := adapter.InboundContext{
-		InboundDetour:     l.options.Listen.Detour,
+		InboundDetour:     l.options.Listen.Detour, //nolint:staticcheck // required by current sing-box listener detour integration
 		Source:            M.SocksaddrFromNet(conn.RemoteAddr()).Unwrap(),
 		OriginDestination: M.SocksaddrFromNet(conn.LocalAddr()).Unwrap(),
 	}
 	onClose, allowed := l.fence.tcp(metadata.Source.Addr, conn, a.closed)
 	if !allowed {
-		N.CloseOnHandshakeFailure(conn, onClose, errQuarantinedSource)
+		_ = N.CloseOnHandshakeFailure(conn, onClose, errQuarantinedSource)
 		return
 	}
 	l.options.Logger.InfoContext(ctx, "inbound connection from ", metadata.Source)

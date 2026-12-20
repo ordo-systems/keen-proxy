@@ -34,15 +34,15 @@ func (d *Daemon) captureApplyRollbackLocked(prev *model.Config) applyRollbackChe
 
 // recoverProtectedApplyFailureLocked classifies a protected apply failure,
 // restores runtime state if needed, and returns the audit entry to attribute.
-func (d *Daemon) recoverProtectedApplyFailureLocked(err error, rollback applyRollbackCheckpoint, activation bool) (error, *journal.Entry) {
+func (d *Daemon) recoverProtectedApplyFailureLocked(err error, rollback applyRollbackCheckpoint, activation bool) (*journal.Entry, error) {
 	if errors.Is(err, errNFTPreflight) || errors.Is(err, errIPTablesPreflight) ||
 		errors.Is(err, compile.ErrIngressRuleBudget) || errors.Is(err, compile.ErrOpenWrtScopeTopology) ||
 		errors.Is(err, compile.ErrSubscriptionProfile) || compile.RejectedSavedConnection(err) != nil {
-		return err, &journal.Entry{Action: "Configuration rejected", Target: "config", Result: "error", Details: configFailureReason(err)}
+		return &journal.Entry{Action: "Configuration rejected", Target: "config", Result: "error", Details: configFailureReason(err)}, err
 	}
 	if errors.Is(err, engine.ErrRestartDeferred) {
 		// The engine rejected the swap before dependency publication.
-		return err, nil
+		return nil, err
 	}
 
 	details := configFailureReason(err)
@@ -72,7 +72,7 @@ func (d *Daemon) recoverProtectedApplyFailureLocked(err error, rollback applyRol
 	if restore != nil || rollbackRestore != nil {
 		entry.FirewallApply = &journal.FirewallApplyDiagnostic{Restore: restore, RollbackRestore: rollbackRestore}
 	}
-	return err, entry
+	return entry, err
 }
 
 // tryApplyRollbackLocked bounds rollback by the daemon lifetime, not the

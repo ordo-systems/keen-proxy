@@ -6,8 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -113,7 +114,9 @@ func assertStatusTimezoneFixture(t *testing.T, d *Daemon, fixturePath string) {
 // zone files or live sources.
 func readZoneinfoTestData(t *testing.T, name string) []byte {
 	t.Helper()
-	path := filepath.Join(runtime.GOROOT(), "lib", "time", "zoneinfo.zip")
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	require.NoError(t, err, "locate Go GOROOT")
+	path := filepath.Join(strings.TrimSpace(string(out)), "lib", "time", "zoneinfo.zip")
 	archive, err := zip.OpenReader(path)
 	require.NoError(t, err, "open Go zoneinfo test data")
 	defer archive.Close()

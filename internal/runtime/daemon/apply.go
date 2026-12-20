@@ -212,7 +212,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		// Keep the previous bindings unless the rollback topology changes their
 		// eligible interfaces. Never compile with neighbors from the draft.
 		d.neighbors = attempt.neighbors
-		err, entry := d.recoverProtectedApplyFailureLocked(err, attempt.rollback, activation != nil)
+		entry, err := d.recoverProtectedApplyFailureLocked(err, attempt.rollback, activation != nil)
 		if entry != nil {
 			entry.Actor = by
 			entry.Details += from
@@ -428,7 +428,8 @@ func (d *Daemon) restoreConfigurationLocked(ctx context.Context, cfg *model.Conf
 		d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, len(cfg.LAN.AdditionalInterfaces) != 0)
 	}
 	err = d.applyProtectedLocked(ctx, cfg, topology, d.ndms.acceptedFor(cfg), false)
-	if errors.Is(err, errInstallInterception) {
+	switch {
+	case errors.Is(err, errInstallInterception):
 		d.dnsResumeAfterFirewall = true
 		noLongerEligible := func(name string) bool { return !slices.Contains(topology.Ingress.Interfaces, name) }
 		if isNativeNFT(d.plan) && (slices.ContainsFunc(priorNativeIngress, noLongerEligible) ||
@@ -440,9 +441,9 @@ func (d *Daemon) restoreConfigurationLocked(ctx context.Context, cfg *model.Conf
 				err = errors.Join(err, atConfigStage(detachErr, "detach stale native interception"))
 			}
 		}
-	} else if err != nil {
+	case err != nil:
 		d.neighbors = neighbors
-	} else if !d.fakeIPWithoutIngress() {
+	case !d.fakeIPWithoutIngress():
 		d.dnsAdmission.Resume()
 	}
 	return err

@@ -46,11 +46,6 @@ func (m *Manager) launchUpgrade(current installState, target releaseIdentity) er
 	return m.startWorkerMode(current, target, tools.PackageInstall, workerUpgrade)
 }
 
-// launchPackage is retained for the existing explicit migration path.
-func (m *Manager) launchPackage(current installState, target releaseIdentity) error {
-	return m.launchMigrationOverride(current, target)
-}
-
 func (m *Manager) startWorker(current installState, target releaseIdentity, installer []byte, migrate bool) error {
 	mode := workerRaw
 	if migrate {

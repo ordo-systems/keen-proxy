@@ -309,7 +309,7 @@ func TestSubscriptionTickCancellation(t *testing.T) {
 	lockAvailable = make(chan struct{})
 	go func() {
 		d.mu.Lock()
-		d.mu.Unlock()
+		d.mu.Unlock() //nolint:staticcheck // SA2001: intentional lock acquisition probe verifying d.mu is not held during stalled refresh
 		close(lockAvailable)
 	}()
 	if !await(lockAvailable, "daemon lock during a stalled refresh") {

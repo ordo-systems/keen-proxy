@@ -2,6 +2,7 @@ package netfilter
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -133,7 +134,7 @@ func TestEnsureFakeIPPoolGuard(t *testing.T) {
 				require.Error(t, err)
 				require.True(t, strings.HasPrefix(err.Error(), tc.op+": "), "EnsureFakeIPPoolGuard error = %v, want operation %q", err, tc.op)
 			}
-			if wantErr == context.Canceled {
+			if errors.Is(wantErr, context.Canceled) {
 				var failure *JumpInsertFailure
 				wantJump := Jump{Table: "filter", From: "FORWARD", To: "KEENPROXY_QUIC"}
 				require.ErrorAs(t, err, &failure)

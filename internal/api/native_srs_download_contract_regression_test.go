@@ -83,9 +83,10 @@ func TestNativeSRSDownloadContractRegression(t *testing.T) {
 				}
 				require.NoError(t, err)
 				t.Cleanup(func() { _ = f.Close() })
-				if tc.file == "closed" {
+				switch tc.file {
+				case "closed":
 					require.NoError(t, f.Close())
-				} else if tc.file == "regular" {
+				case "regular":
 					require.NoError(t, f.Truncate(tc.size))
 					if tc.size == int64(len(payload)) {
 						_, err := f.WriteAt([]byte(payload), 0)

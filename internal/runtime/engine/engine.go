@@ -180,7 +180,7 @@ func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare f
 		}
 	}
 	// Close the old instance first because both instances bind the same ports.
-	e.closeLocked()
+	_ = e.closeLocked()
 	paused = false
 	if err := instance.Start(); err != nil {
 		instance.Close()
@@ -195,7 +195,7 @@ func (e *Engine) ApplyPrepared(callCtx context.Context, config []byte, prepare f
 	}
 	if state.held {
 		if err := state.activate(); err != nil {
-			e.closeLocked()
+			_ = e.closeLocked()
 			return false, fmt.Errorf("start interception listeners: %w", err)
 		}
 	}
@@ -226,7 +226,7 @@ func (e *Engine) checkRestartGate(ctx context.Context, gate func() bool) error {
 	}
 	if err != nil {
 		if resumeErr := e.inbound.resume(); resumeErr != nil {
-			return fmt.Errorf("resume interception listeners after %v: %w", err, resumeErr)
+			return fmt.Errorf("resume interception listeners after %v: %w", err, resumeErr) //nolint:errorlint // intentionally wrap only resumeErr so ErrRestartDeferred is not matched when resume fails
 		}
 	}
 	return err

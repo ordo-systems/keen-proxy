@@ -90,14 +90,6 @@ func query(u *url.URL) (url.Values, error) {
 	return q, nil
 }
 
-func truthy(v string) bool {
-	switch strings.ToLower(v) {
-	case "1", "true", "yes":
-		return true
-	}
-	return false
-}
-
 func splitList(v string) []string {
 	var out []string
 	for _, s := range strings.Split(v, ",") {

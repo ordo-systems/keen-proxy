@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -217,7 +218,8 @@ func parseJSONEntries(dec *json.Decoder) ([]Server, error) {
 		if err := json.Unmarshal(item, &o); err != nil {
 			// The raw entry is already valid JSON, but a number outside
 			// float64's range can still fail to decode into an interface value.
-			if _, ok := err.(*json.UnmarshalTypeError); ok {
+			var typeErr *json.UnmarshalTypeError
+			if errors.As(err, &typeErr) {
 				continue
 			}
 			return nil, fmt.Errorf("subscription JSON: %w", err)

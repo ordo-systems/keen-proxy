@@ -9,21 +9,21 @@ import (
 )
 
 func BindEgressAddress(_ context.Context, _ string, _ []string, _ syscall.RawConn) error {
-	return ErrEgressNotAllowed
+	return &EgressError{Stage: "unsupported_platform"}
 }
 
-func BindEgress(_ context.Context, _ netip.Addr, _ []string, _ syscall.RawConn) error {
-	return ErrEgressNotAllowed
+func BindEgress(_ context.Context, addr netip.Addr, _ []string, _ syscall.RawConn) error {
+	return &EgressError{Stage: "unsupported_platform", Family: addrFamily(addr)}
 }
 
-func BindSocketToDevice(_ syscall.RawConn, _ string) error {
-	return ErrEgressNotAllowed
+func BindSocketToDevice(_ syscall.RawConn, device string) error {
+	return &EgressError{Stage: "unsupported_platform", Device: device}
 }
 
-func VerifySocketDevice(_ syscall.RawConn, _ string) error {
-	return ErrEgressNotAllowed
+func VerifySocketDevice(_ syscall.RawConn, device string) error {
+	return &EgressError{Stage: "unsupported_platform", Device: device}
 }
 
-func EgressDevice(_ context.Context, _ netip.Addr, _ []string) (string, error) {
-	return "", ErrEgressNotAllowed
+func EgressDevice(_ context.Context, addr netip.Addr, _ []string) (string, error) {
+	return "", &EgressError{Stage: "unsupported_platform", Family: addrFamily(addr)}
 }

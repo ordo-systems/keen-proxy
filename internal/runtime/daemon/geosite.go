@@ -94,6 +94,7 @@ func (d *Daemon) openGeoSite(ctx context.Context, url string) (*resourceexchange
 func (d *Daemon) downloadGeoSite(ctx context.Context, url string, lan []string) (*resourceexchange.GeoSite, error) {
 	file, catalog, err := geosrs.DownloadGeoSite(ctx, filepath.Dir(d.nativeSRSDir), url, lan)
 	if err != nil {
+		d.logFeedDestinationDenied("geosite", err)
 		return nil, NativeSRSDiagnostic(err.Error())
 	}
 	d.cacheGeoSite(geoSiteDownload{geoSiteSnapshot: geoSiteSnapshot{url: url}, file: file, catalog: catalog, expires: time.Now().Add(geoSiteCacheLifetime)})

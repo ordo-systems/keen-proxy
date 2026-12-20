@@ -3,6 +3,7 @@ package subscription
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -433,6 +434,66 @@ func TestFetchDestinationErrorIsSafe(t *testing.T) {
 	egressErr := &url.Error{Op: "Get", URL: "http://feed.example/sub?token=secret", Err: publicip.ErrEgressNotAllowed}
 	if got := fetchError(egressErr).Error(); got != "subscription destination is not allowed" {
 		t.Fatalf("unexpected egress failure category: %s", got)
+	}
+
+	detailed := &url.Error{
+		Op:  "Get",
+		URL: "https://feed.example/sub?token=supersecret",
+		Err: &publicip.EgressError{Stage: "outside_peers", Family: "ipv4", Device: "ppp0"},
+	}
+	safe := fetchError(detailed)
+	if got := safe.Error(); got != "subscription destination is not allowed" {
+		t.Fatalf("fetchError(detailed) = %q, want redacted destination error", got)
+	}
+	if !errors.Is(safe, errFeedDestination) {
+		t.Fatalf("errors.Is(safe, errFeedDestination) = false")
+	}
+	if !errors.Is(safe, publicip.ErrEgressNotAllowed) {
+		t.Fatalf("errors.Is(safe, publicip.ErrEgressNotAllowed) = false")
+	}
+	attrs, ok := DestinationDiagnostic(safe)
+	if !ok {
+		t.Fatal("DestinationDiagnostic(safe) = false, want true")
+	}
+	rendered := fmt.Sprint(attrs)
+	for _, want := range []string{"stage", "outside_peers", "family", "ipv4", "device", "ppp0"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("DestinationDiagnostic = %v, missing %q", attrs, want)
+		}
+	}
+	if strings.Contains(rendered, "supersecret") || strings.Contains(rendered, "feed.example") {
+		t.Fatalf("DestinationDiagnostic leaked URL details: %v", attrs)
+	}
+
+	srsSafe := downloadError(detailed, "native SRS")
+	if got := srsSafe.Error(); got != "native SRS destination is not allowed" {
+		t.Fatalf("downloadError(native SRS) = %q", got)
+	}
+	if srsAttrs, ok := DestinationDiagnostic(srsSafe); !ok || !strings.Contains(fmt.Sprint(srsAttrs), "outside_peers") {
+		t.Fatalf("native SRS diagnostic lost: ok=%v attrs=%v", ok, srsAttrs)
+	}
+
+	_, dnsFilteredErr := dialFeed(t.Context(), "tcp", "feed.example:443", netip.AddrPort{},
+		func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("192.168.1.1")}, nil
+		},
+		func(context.Context, string, string) (net.Conn, error) {
+			t.Fatal("dial should not run when all resolved IPs are filtered")
+			return nil, nil
+		},
+	)
+	if !errors.Is(dnsFilteredErr, errFeedDestination) {
+		t.Fatalf("dnsFilteredErr = %v, want errFeedDestination", dnsFilteredErr)
+	}
+	if dnsAttrs, ok := DestinationDiagnostic(dnsFilteredErr); !ok ||
+		!strings.Contains(fmt.Sprint(dnsAttrs), "dns_filtered") ||
+		!strings.Contains(fmt.Sprint(dnsAttrs), "resolved 2") {
+		t.Fatalf("dnsFilteredErr diagnostic = %v (ok=%v)", dnsAttrs, ok)
+	}
+
+	_, literalErr := dialFeed(t.Context(), "tcp", "127.0.0.1:8080", netip.AddrPort{}, nil, nil)
+	if litAttrs, ok := DestinationDiagnostic(literalErr); !ok || !strings.Contains(fmt.Sprint(litAttrs), "local_literal_denied") {
+		t.Fatalf("literalErr diagnostic = %v (ok=%v)", litAttrs, ok)
 	}
 }
 

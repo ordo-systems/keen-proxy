@@ -31,7 +31,11 @@ func (d *Daemon) FetchSubscription(ctx context.Context, url string, sendHWID boo
 		lan = d.cfg.LAN.IngressInterfaces()
 	}
 	d.mu.Unlock()
-	return subscription.FetchWithLAN(ctx, url, secret, userAgent, policy, lan)
+	body, userinfo, err := subscription.FetchWithLAN(ctx, url, secret, userAgent, policy, lan)
+	if err != nil {
+		d.logFeedDestinationDenied("subscription_preview", err)
+	}
+	return body, userinfo, err
 }
 
 // loadInstallationSecret only publishes a secret once it is durable. A malformed

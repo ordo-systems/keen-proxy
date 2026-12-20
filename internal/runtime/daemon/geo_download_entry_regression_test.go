@@ -193,6 +193,7 @@ func geoEntryRR(name string, kind uint16) dns.RR_Header {
 
 func TestGeoDownloadEntryOpenGuards(t *testing.T) {
 	const selected = "fixture-exit"
+	const feed = "fixture-feed"
 	canceled := errors.New("update replaced")
 	stopped, stop := context.WithCancel(t.Context())
 	stop()
@@ -236,12 +237,26 @@ func TestGeoDownloadEntryOpenGuards(t *testing.T) {
 			d.dependenciesPending = true
 		}, nil, `"fixture-exit" is not running`},
 		{"no active engine", selected, nil, nil, `"fixture-exit" is not running`},
+		{"disabled subscription precedes readiness", feed, func(d *Daemon, _ *geoUpdate, cfg *model.Config) {
+			d.apply.startupBlocked = make(chan struct{})
+			cfg.Subscriptions[0].Disabled = true
+		}, nil, `GeoIP download subscription "fixture-feed" is disabled`},
+		{"selection required subscription precedes readiness", feed, func(d *Daemon, _ *geoUpdate, cfg *model.Config) {
+			d.apply.startupBlocked = make(chan struct{})
+			cfg.Subscriptions[0].Mode = model.SubscriptionManual
+			cfg.Subscriptions[0].SelectionRequired = true
+		}, nil, `GeoIP download subscription "fixture-feed" requires selecting a connection`},
+		{"subscription startup blocked", feed, func(d *Daemon, _ *geoUpdate, _ *model.Config) {
+			d.apply.startupBlocked = make(chan struct{})
+		}, nil, `GeoIP download subscription "fixture-feed" is not running`},
+		{"subscription no active engine", feed, nil, nil, `GeoIP download subscription "fixture-feed" is not running`},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d, a := geoEntryAttempt(t, &http.Client{Transport: geoEntryRoundTripper{}})
 			cfg := &model.Config{
-				GeoIP:       model.GeoIP{DownloadVia: tt.route},
-				Connections: []model.Connection{{ID: selected, Type: model.ConnWireGuard}},
+				GeoIP:         model.GeoIP{DownloadVia: tt.route},
+				Connections:   []model.Connection{{ID: selected, Type: model.ConnWireGuard}},
+				Subscriptions: []model.Subscription{{ID: feed, Mode: model.SubscriptionAuto}},
 			}
 			if tt.set != nil {
 				tt.set(d, a, cfg)

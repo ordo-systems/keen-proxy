@@ -26,37 +26,56 @@ var (
 // such as RU-BLOCKED; it serves Group.Categories, never country lookups.
 const GeoIPKindCategory = geoip.KindCategory
 
-// GeoIPDownloadConnection resolves the configured route without following fallbacks.
-// A nil connection means direct. Disabled connections retain their references;
-// runtime updates report their unavailability rather than switching routes.
-func (c *Config) GeoIPDownloadConnection() (*Connection, error) {
+// GeoIPDownloadRoute identifies the configured GeoIP download exit.
+// Both fields are nil when downloads use the direct route.
+type GeoIPDownloadRoute struct {
+	Connection   *Connection
+	Subscription *Subscription
+}
+
+// GeoIPDownloadRoute resolves the configured route without following fallbacks.
+// Both fields are nil for direct downloads. Disabled connections and disabled,
+// empty, or selection-required subscriptions retain their references; runtime
+// updates report their unavailability rather than switching routes.
+func (c *Config) GeoIPDownloadRoute() (GeoIPDownloadRoute, error) {
 	id := c.GeoIP.DownloadVia
 	switch id {
 	case "", TargetDirect:
-		return nil, nil
+		return GeoIPDownloadRoute{}, nil
 	case TargetBlock:
-		return nil, fmt.Errorf("geoip.download_via: %q is not a download route", id)
+		return GeoIPDownloadRoute{}, fmt.Errorf("geoip.download_via: %q is not a download route", id)
 	}
-	if c.SubscriptionByID(id) != nil {
-		return nil, fmt.Errorf("geoip.download_via: %q is a subscription, not a standalone connection", id)
+	if sub := c.SubscriptionByID(id); sub != nil {
+		return GeoIPDownloadRoute{Subscription: sub}, nil
 	}
 	i := slices.IndexFunc(c.Connections, func(cn Connection) bool { return cn.ID == id })
 	if i < 0 {
-		return nil, fmt.Errorf("geoip.download_via: unknown connection %q", id)
+		return GeoIPDownloadRoute{}, fmt.Errorf("geoip.download_via: unknown connection %q", id)
 	}
 	cn := &c.Connections[i]
 	if cn.Subscription != "" {
-		return nil, fmt.Errorf("geoip.download_via: %q is a subscription member, not a standalone connection", id)
+		return GeoIPDownloadRoute{}, fmt.Errorf("geoip.download_via: %q is a subscription member, not a standalone connection", id)
+	}
+	if cn.SupportsGeoIPDownload() {
+		return GeoIPDownloadRoute{Connection: cn}, nil
+	}
+	return GeoIPDownloadRoute{}, fmt.Errorf("geoip.download_via: %q is not a TCP-capable tunnel or bound router interface", id)
+}
+
+// SupportsGeoIPDownload reports whether the connection's structural type can
+// carry GeoIP HTTP downloads. Subscription members cannot use bound direct exits.
+func (cn *Connection) SupportsGeoIPDownload() bool {
+	if cn == nil {
+		return false
 	}
 	switch cn.Type {
 	case ConnWireGuard, ConnAmneziaWG, ConnLink:
-		return cn, nil
+		return true
 	case ConnSingBox:
-		if geoIPRawProfile(cn) {
-			return cn, nil
-		}
+		return geoIPRawProfile(cn)
+	default:
+		return false
 	}
-	return nil, fmt.Errorf("geoip.download_via: %q is not a TCP-capable tunnel or bound router interface", id)
 }
 
 func geoIPRawProfile(cn *Connection) bool {
@@ -66,6 +85,9 @@ func geoIPRawProfile(cn *Connection) bool {
 	out := cn.Outbound
 	switch out["type"] {
 	case "direct":
+		if cn.Subscription != "" {
+			return false
+		}
 		// Match the router interface editor's canonical shape. Extra fields could
 		// bypass the binding (detour) or override the requested destination.
 		bind, _ := out["bind_interface"].(string)

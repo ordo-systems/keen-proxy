@@ -75,6 +75,152 @@ func TestDownloadRouteAndChangeDetection(t *testing.T) {
 	}
 }
 
+func TestDownloadChangedSubscription(t *testing.T) {
+	subCfg := func() *model.Config {
+		return &model.Config{
+			Subscriptions: []model.Subscription{
+				{
+					ID:              "feed",
+					Name:            "Primary Feed",
+					URL:             "https://feed.example/list",
+					Mode:            model.SubscriptionManual,
+					Selected:        "m1",
+					ManualBackups:   []string{"m2"},
+					AutoUpdate:      true,
+					RefreshInterval: 600,
+					UserAgent:       "Agent/1",
+					SendHWID:        false,
+				},
+				{
+					ID:   "other",
+					Name: "Other Feed",
+					URL:  "https://other.example/list",
+					Mode: model.SubscriptionAuto,
+				},
+			},
+			Connections: []model.Connection{
+				{ID: "m1", Name: "Node 1", Subscription: "feed", Type: model.ConnLink, Link: "vless://one@192.0.2.1:443"},
+				{ID: "m2", Name: "Node 2", Subscription: "feed", Type: model.ConnLink, Link: "vless://two@192.0.2.2:443"},
+				{ID: "other-m1", Name: "Other Node", Subscription: "other", Type: model.ConnLink, Link: "vless://three@192.0.2.3:443"},
+			},
+			GeoIP: model.GeoIP{
+				DownloadVia: "feed",
+				Databases:   []model.GeoIPDatabase{{ID: "db1", URL: "https://geo.example/one.mmdb", Enabled: true}},
+			},
+			DNS: model.DNS{
+				Upstreams: []string{"https://dns.example/dns-query"},
+				Bootstrap: map[string]string{"dns.example": "192.0.2.53"},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		edit func(*model.Config)
+		want bool
+	}{
+		{
+			name: "non_routing_subscription_and_member_display_edits_ignored",
+			edit: func(c *model.Config) {
+				c.Subscriptions[0].Name = "Renamed Feed"
+				c.Subscriptions[0].URL = "https://feed.example/updated"
+				c.Subscriptions[0].AutoUpdate = false
+				c.Subscriptions[0].RefreshInterval = 3600
+				c.Subscriptions[0].UserAgent = "Agent/2"
+				c.Subscriptions[0].SendHWID = true
+				c.Connections[0].Name = "Renamed Node 1"
+				c.Subscriptions[1].Disabled = true
+				c.Connections[2].Link = "vless://changed@192.0.2.4:443"
+			},
+			want: false,
+		},
+		{
+			name: "subscription_disabled_changed",
+			edit: func(c *model.Config) { c.Subscriptions[0].Disabled = true },
+			want: true,
+		},
+		{
+			name: "subscription_mode_changed",
+			edit: func(c *model.Config) {
+				c.Subscriptions[0].Mode = model.SubscriptionAuto
+				c.Subscriptions[0].Selected = ""
+				c.Subscriptions[0].ManualBackups = nil
+			},
+			want: true,
+		},
+		{
+			name: "subscription_selected_changed",
+			edit: func(c *model.Config) { c.Subscriptions[0].Selected = "m2" },
+			want: true,
+		},
+		{
+			name: "subscription_selection_required_changed",
+			edit: func(c *model.Config) {
+				c.Subscriptions[0].SelectionRequired = true
+				c.Subscriptions[0].Selected = ""
+			},
+			want: true,
+		},
+		{
+			name: "subscription_manual_backups_changed",
+			edit: func(c *model.Config) { c.Subscriptions[0].ManualBackups = nil },
+			want: true,
+		},
+		{
+			name: "member_added",
+			edit: func(c *model.Config) {
+				c.Connections = append(c.Connections, model.Connection{
+					ID: "m3", Subscription: "feed", Type: model.ConnLink, Link: "vless://four@192.0.2.4:443",
+				})
+			},
+			want: true,
+		},
+		{
+			name: "member_removed",
+			edit: func(c *model.Config) { c.Connections = append(c.Connections[:1], c.Connections[2:]...) },
+			want: true,
+		},
+		{
+			name: "member_reordered",
+			edit: func(c *model.Config) { c.Connections[0], c.Connections[1] = c.Connections[1], c.Connections[0] },
+			want: true,
+		},
+		{
+			name: "member_credentials_changed",
+			edit: func(c *model.Config) { c.Connections[0].Link = "vless://rotated@192.0.2.1:443" },
+			want: true,
+		},
+		{
+			name: "member_disabled_changed",
+			edit: func(c *model.Config) { c.Connections[1].Disabled = true },
+			want: true,
+		},
+		{
+			name: "subscription_replaced_by_connection_same_id",
+			edit: func(c *model.Config) {
+				c.Subscriptions = c.Subscriptions[1:]
+				c.Connections = []model.Connection{{ID: "feed", Type: model.ConnWireGuard}}
+			},
+			want: true,
+		},
+		{
+			name: "subscription_removed_invalid_route",
+			edit: func(c *model.Config) {
+				c.Subscriptions = c.Subscriptions[1:]
+			},
+			want: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev, next := subCfg(), subCfg()
+			tc.edit(next)
+			if got := DownloadChanged(prev, next); got != tc.want {
+				t.Fatalf("DownloadChanged = %t; want %t", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestDialableIPAndDNSConfig(t *testing.T) {
 	if !DialableIP(netip.MustParseAddr("192.0.2.1"), true) {
 		t.Fatal("global IPv4 should be dialable when bound")

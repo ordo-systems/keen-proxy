@@ -178,6 +178,7 @@ function refs(s: Subscription): number {
     + (c.networks ?? []).filter((n) => n.target === s.id).length
     + (c.clients ?? []).filter((cl) => cl.target === s.id).length
     + (c.dns.connection === s.id ? 1 : 0)
+    + (c.geoip?.download_via === s.id ? 1 : 0)
 }
 function remove(s: Subscription) {
   const n = refs(s)

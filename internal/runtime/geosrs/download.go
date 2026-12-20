@@ -37,8 +37,8 @@ func (c *managedConn) Close() error {
 	return err
 }
 
-// DownloadRouteID returns the configured GeoIP download connection ID, or empty
-// when downloads use the direct route.
+// DownloadRouteID returns the configured GeoIP download target ID (connection or
+// subscription), or empty when downloads use the direct route.
 func DownloadRouteID(c *model.Config) string {
 	if c == nil || c.GeoIP.DownloadVia == model.TargetDirect {
 		return ""
@@ -54,13 +54,56 @@ func DownloadChanged(prev, next *model.Config) bool {
 		return true
 	}
 	if nextID != "" {
-		a, _ := prev.GeoIPDownloadConnection()
-		b, _ := next.GeoIPDownloadConnection()
-		if !DownloadConnectionEqual(a, b) || !slices.Equal(prev.DNS.Upstreams, next.DNS.Upstreams) || !maps.Equal(prev.DNS.Bootstrap, next.DNS.Bootstrap) {
+		if !downloadRouteEqual(prev, next) || !slices.Equal(prev.DNS.Upstreams, next.DNS.Upstreams) || !maps.Equal(prev.DNS.Bootstrap, next.DNS.Bootstrap) {
 			return true
 		}
 	}
 	return DownloadSourcesChanged(prev.GeoIP.Databases, next.GeoIP.Databases)
+}
+
+func downloadRouteEqual(prev, next *model.Config) bool {
+	a, errA := prev.GeoIPDownloadRoute()
+	b, errB := next.GeoIPDownloadRoute()
+	if errA != nil || errB != nil {
+		return false
+	}
+	switch {
+	case a.Connection != nil && b.Connection != nil:
+		return DownloadConnectionEqual(a.Connection, b.Connection)
+	case a.Subscription != nil && b.Subscription != nil:
+		return downloadSubscriptionEqual(prev, a.Subscription, next, b.Subscription)
+	default:
+		return false
+	}
+}
+
+func downloadSubscriptionEqual(prev *model.Config, a *model.Subscription, next *model.Config, b *model.Subscription) bool {
+	if a.ID != b.ID || a.Disabled != b.Disabled || a.Mode != b.Mode ||
+		a.Selected != b.Selected || a.SelectionRequired != b.SelectionRequired ||
+		!slices.Equal(a.ManualBackups, b.ManualBackups) {
+		return false
+	}
+	prevMembers := subscriptionMemberConnections(prev, a.ID)
+	nextMembers := subscriptionMemberConnections(next, b.ID)
+	if len(prevMembers) != len(nextMembers) {
+		return false
+	}
+	for i := range prevMembers {
+		if !DownloadConnectionEqual(prevMembers[i], nextMembers[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func subscriptionMemberConnections(c *model.Config, id string) []*model.Connection {
+	var out []*model.Connection
+	for i := range c.Connections {
+		if c.Connections[i].Subscription == id {
+			out = append(out, &c.Connections[i])
+		}
+	}
+	return out
 }
 
 // DownloadSourcesChanged reports whether the identity or source location of any

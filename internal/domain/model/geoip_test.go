@@ -180,7 +180,15 @@ func TestGeoIPDownloadRouteValidation(t *testing.T) {
 		{"feed", func(c *Config) {
 			c.Subscriptions = []Subscription{{ID: "feed", URL: "https://feed.example/list", Mode: SubscriptionAuto}}
 			c.GeoIP.DownloadVia = "feed"
-		}, "is a subscription,"},
+		}, ""},
+		{"disabled feed", func(c *Config) {
+			c.Subscriptions = []Subscription{{ID: "feed", URL: "https://feed.example/list", Mode: SubscriptionAuto, Disabled: true}}
+			c.GeoIP.DownloadVia = "feed"
+		}, ""},
+		{"selection required feed", func(c *Config) {
+			c.Subscriptions = []Subscription{{ID: "feed", URL: "https://feed.example/list", Mode: SubscriptionManual, SelectionRequired: true}}
+			c.GeoIP.DownloadVia = "feed"
+		}, ""},
 		{"member", func(c *Config) { c.Connections[0].Subscription = "feed" }, "is a subscription member"},
 		{"bound interface", func(c *Config) {
 			c.Connections[0] = Connection{ID: "fi", Type: ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "nwg0"}}

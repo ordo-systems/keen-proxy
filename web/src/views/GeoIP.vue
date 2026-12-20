@@ -8,8 +8,8 @@ import { store } from '../composables/store'
 import { routerTimestamp } from '../composables/useRouterTimestamp'
 import { countryName } from '../composables/useCountries'
 import { flag } from '../utils/countries'
-import { MAX_GEO_DATABASES, customGeo, geoDownloadConnections, geoName, isCategoryDB, isGeoDownloadConnection, move } from '../domain/geoip'
-import type { Connection, GeoBuiltin, GeoDatabaseInfo, GeoLookup, GeoStatus } from '../types'
+import { MAX_GEO_DATABASES, customGeo, geoDownloadConnections, geoDownloadSubscriptions, geoName, isCategoryDB, isGeoDownloadConnection, isGeoDownloadSubscription, move } from '../domain/geoip'
+import type { Connection, GeoBuiltin, GeoDatabaseInfo, GeoLookup, GeoStatus, Subscription } from '../types'
 
 const { t } = useI18n()
 const message = useMessage()
@@ -45,12 +45,22 @@ const downloadVia = computed({
 })
 const appliedVia = computed(() => store.applied.value?.geoip.download_via || 'direct')
 const appliedConnection = computed(() => store.applied.value?.connections?.find(c => c.id === appliedVia.value))
+const appliedSubscription = computed(() => store.applied.value?.subscriptions?.find(s => s.id === appliedVia.value))
 const downloadConnections = computed(() => geoDownloadConnections(config.value.connections ?? [], downloadVia.value))
-const invalidDownloadVia = computed(() => downloadVia.value !== 'direct' && !downloadConnections.value.some(c => c.id === downloadVia.value))
+const downloadSubscriptions = computed(() => geoDownloadSubscriptions(config.value.subscriptions ?? [], downloadVia.value))
+const invalidDownloadVia = computed(() =>
+  downloadVia.value !== 'direct' &&
+  !downloadConnections.value.some(c => c.id === downloadVia.value) &&
+  !downloadSubscriptions.value.some(s => s.id === downloadVia.value),
+)
 
-function downloadViaLabel(id: string, connection?: Connection): string {
+function downloadViaLabel(id: string, connection?: Connection, subscription?: Subscription): string {
   if (id === 'direct') return t('target.direct')
-  const name = connection?.name || id
+  if (subscription && isGeoDownloadSubscription(subscription)) {
+    const name = subscription.name || id
+    return subscription.disabled ? t('groups.disabledChoice', { name }) : name
+  }
+  const name = connection?.name || subscription?.name || id
   if (!connection || !isGeoDownloadConnection(connection)) return t('geoip.downloadViaUnavailable', { name })
   return connection.disabled ? t('groups.disabledChoice', { name }) : name
 }
@@ -191,14 +201,21 @@ onUnmounted(() => {
           :aria-describedby="invalidDownloadVia ? 'geo-download-via-hint geo-download-via-error' : 'geo-download-via-hint'"
         >
           <option value="direct">{{ t('target.direct') }}</option>
-          <option v-for="c in downloadConnections" :key="c.id" :value="c.id" :disabled="c.disabled">
-            {{ downloadViaLabel(c.id, c) }}
-          </option>
+          <optgroup v-if="downloadConnections.length" :label="t('nav.connections')">
+            <option v-for="c in downloadConnections" :key="'conn:' + c.id" :value="c.id" :disabled="c.disabled">
+              {{ downloadViaLabel(c.id, c) }}
+            </option>
+          </optgroup>
+          <optgroup v-if="downloadSubscriptions.length" :label="t('nav.subscriptions')">
+            <option v-for="s in downloadSubscriptions" :key="'sub:' + s.id" :value="s.id" :disabled="s.disabled">
+              {{ downloadViaLabel(s.id, undefined, s) }}
+            </option>
+          </optgroup>
           <option v-if="invalidDownloadVia" :value="downloadVia" disabled>{{ downloadViaLabel(downloadVia) }}</option>
         </select>
-        <p v-if="store.applied.value" role="status">{{ t('geoip.appliedDownloadVia', { name: downloadViaLabel(appliedVia, appliedConnection) }) }}</p>
+        <p v-if="store.applied.value" role="status">{{ t('geoip.appliedDownloadVia', { name: downloadViaLabel(appliedVia, appliedConnection, appliedSubscription) }) }}</p>
         <p v-if="invalidDownloadVia" id="geo-download-via-error" class="small bad" role="alert">{{ t('geoip.downloadViaInvalid') }}</p>
-        <p v-if="appliedConnection?.disabled" class="small warn-text">{{ t('geoip.downloadViaDisabled') }}</p>
+        <p v-if="appliedConnection?.disabled || appliedSubscription?.disabled" class="small warn-text">{{ t('geoip.downloadViaDisabled') }}</p>
         <div id="geo-download-via-hint" class="muted small download-route">
           <p>{{ t('geoip.downloadViaHint') }}</p>
           <p v-if="downloadVia !== 'direct' || appliedVia !== 'direct'">{{ t('geoip.downloadViaDNS') }}</p>

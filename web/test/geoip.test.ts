@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { customGeo, geoDownloadConnections, geoName, move } from '../src/domain/geoip.ts'
-import type { Connection } from '../src/types.ts'
+import { customGeo, geoDownloadConnections, geoDownloadSubscriptions, geoName, isGeoDownloadSubscription, move } from '../src/domain/geoip.ts'
+import type { Connection, Subscription } from '../src/types.ts'
 
 test('custom databases accept HTTPS URLs and absolute files only', () => {
   const url = customGeo('', 'https://geo.example/db-{month}.mmdb.gz', [])
@@ -73,4 +73,28 @@ test('GeoIP download choices only offer supported standalone connections and ret
   assert.deepEqual(geoDownloadConnections(connections, 'direct').map(c => c.id), eligible)
   assert.deepEqual(geoDownloadConnections(connections, 'disabled').map(c => c.id), [...eligible, 'disabled'])
   assert.deepEqual(geoDownloadConnections(connections, 'member').map(c => c.id), eligible)
+})
+
+test('GeoIP download subscription choices accept valid subscriptions and retain the selected disabled one', () => {
+  const sub = (id: string, disabled = false): Subscription => ({
+    id, name: id, url: 'https://provider.example/sub', mode: 'auto', auto_update: false, disabled,
+  })
+  const subscriptions: Subscription[] = [
+    sub('feed-a'),
+    sub('feed-b'),
+    sub('disabled-feed', true),
+    sub('other-disabled', true),
+    sub(''),
+    sub('direct'),
+    sub('block'),
+  ]
+  assert.equal(isGeoDownloadSubscription(sub('feed-a')), true)
+  assert.equal(isGeoDownloadSubscription(sub('disabled-feed', true)), true)
+  assert.equal(isGeoDownloadSubscription(sub('')), false)
+  assert.equal(isGeoDownloadSubscription(sub('direct')), false)
+  assert.equal(isGeoDownloadSubscription(sub('block')), false)
+
+  assert.deepEqual(geoDownloadSubscriptions(subscriptions, 'direct').map(s => s.id), ['feed-a', 'feed-b'])
+  assert.deepEqual(geoDownloadSubscriptions(subscriptions, 'disabled-feed').map(s => s.id), ['feed-a', 'feed-b', 'disabled-feed'])
+  assert.deepEqual(geoDownloadSubscriptions(subscriptions, 'block').map(s => s.id), ['feed-a', 'feed-b'])
 })

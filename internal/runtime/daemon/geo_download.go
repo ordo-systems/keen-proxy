@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/geosrs"
 	"github.com/sagernet/sing-box/adapter"
 	N "github.com/sagernet/sing/common/network"
@@ -70,21 +71,22 @@ func (d *Daemon) openGeoClientLocked(a *geoUpdate, cfg *model.Config) (*http.Cli
 		a.close = closeClient
 		return client, nil
 	}
-	cn, err := cfg.GeoIPDownloadConnection()
+	route, err := cfg.GeoIPDownloadRoute()
 	if err != nil {
 		return nil, err
 	}
-	if cn.Disabled {
-		return nil, fmt.Errorf("GeoIP download connection %q is disabled", cn.ID)
+	var (
+		out    adapter.Outbound
+		engCtx context.Context
+		bound  bool
+	)
+	if route.Subscription != nil {
+		out, engCtx, err = d.geoSubscriptionOutboundLocked(route.Subscription)
+	} else {
+		out, engCtx, bound, err = d.geoConnectionOutboundLocked(route.Connection)
 	}
-	out, engCtx, ok := d.geoDownloadOutboundLocked(cn.ID)
-	if !ok {
-		return nil, fmt.Errorf("GeoIP download connection %q is not running", cn.ID)
-	}
-	bound := cn.Type == model.ConnSingBox && cn.Outbound["type"] == model.TargetDirect
-	if out.Tag() != cn.ID || (out.Type() == model.TargetDirect) != bound || out.Type() == model.TargetBlock ||
-		out.Type() == "selector" || out.Type() == "urltest" || !slices.Contains(out.Network(), N.NetworkTCP) {
-		return nil, fmt.Errorf("GeoIP download connection %q is not a running standalone TCP exit", cn.ID)
+	if err != nil {
+		return nil, err
 	}
 
 	// Use configured trust roots, never the default client's proxy/dial hooks.
@@ -98,6 +100,56 @@ func (d *Daemon) openGeoClientLocked(a *geoUpdate, cfg *model.Config) (*http.Cli
 	stopEngine := context.AfterFunc(engCtx, func() { a.cancel(errGeoEngineClosed) })
 	a.close = func() { stopEngine(); closeClient() }
 	return client, nil
+}
+
+func (d *Daemon) geoConnectionOutboundLocked(cn *model.Connection) (adapter.Outbound, context.Context, bool, error) {
+	if cn.Disabled {
+		return nil, nil, false, fmt.Errorf("GeoIP download connection %q is disabled", cn.ID)
+	}
+	out, engCtx, ok := d.geoDownloadOutboundLocked(cn.ID)
+	if !ok {
+		return nil, nil, false, fmt.Errorf("GeoIP download connection %q is not running", cn.ID)
+	}
+	bound := cn.Type == model.ConnSingBox && cn.Outbound["type"] == model.TargetDirect
+	if out.Tag() != cn.ID || (out.Type() == model.TargetDirect) != bound || out.Type() == model.TargetBlock ||
+		out.Type() == "selector" || out.Type() == "urltest" || !slices.Contains(out.Network(), N.NetworkTCP) {
+		return nil, nil, false, fmt.Errorf("GeoIP download connection %q is not a running standalone TCP exit", cn.ID)
+	}
+	return out, engCtx, bound, nil
+}
+
+func (d *Daemon) geoSubscriptionOutboundLocked(sub *model.Subscription) (adapter.Outbound, context.Context, error) {
+	if sub.Disabled {
+		return nil, nil, fmt.Errorf("GeoIP download subscription %q is disabled", sub.ID)
+	}
+	if sub.SelectionRequired {
+		return nil, nil, fmt.Errorf("GeoIP download subscription %q requires selecting a connection", sub.ID)
+	}
+	tag := compile.SubscriptionTagPrefix + sub.ID
+	out, engCtx, ok := d.geoDownloadOutboundLocked(tag)
+	if !ok {
+		return nil, nil, fmt.Errorf("GeoIP download subscription %q is not running", sub.ID)
+	}
+	group, ok := out.(adapter.OutboundGroup)
+	if !ok || out.Tag() != tag || group.Type() != "selector" {
+		return nil, nil, fmt.Errorf("GeoIP download subscription %q is not a running selector", sub.ID)
+	}
+	selectedOut := group.Selected(N.NetworkTCP)
+	if selectedOut == nil {
+		return nil, nil, fmt.Errorf("GeoIP download subscription %q has no active exit", sub.ID)
+	}
+	selected := selectedOut.Tag()
+	if selected == "" || selected == model.TargetBlock || !slices.Contains(group.All(), selected) {
+		return nil, nil, fmt.Errorf("GeoIP download subscription %q has no active exit", sub.ID)
+	}
+	memberOut, memberCtx, ok := d.geoDownloadOutboundLocked(selected)
+	if !ok || memberCtx != engCtx || memberOut.Tag() != selected ||
+		memberOut.Type() == model.TargetDirect || memberOut.Type() == model.TargetBlock ||
+		memberOut.Type() == "selector" || memberOut.Type() == "urltest" ||
+		!slices.Contains(memberOut.Network(), N.NetworkTCP) {
+		return nil, nil, fmt.Errorf("GeoIP download subscription %q active exit %q is not a running TCP exit", sub.ID, selected)
+	}
+	return memberOut, engCtx, nil
 }
 
 // geoDownloadOutboundLocked exposes only the selected outbound of a ready runtime.

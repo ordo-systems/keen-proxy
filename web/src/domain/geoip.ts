@@ -1,5 +1,5 @@
 import { boundRouterInterface } from './routerInterface.ts'
-import type { Connection, GeoBuiltin, GeoIPDatabase, Group } from '../types'
+import type { Connection, GeoBuiltin, GeoIPDatabase, Group, Subscription } from '../types'
 
 // Mirrors model.MaxGeoIPDatabases; the backend validation is authoritative.
 export const MAX_GEO_DATABASES = 12
@@ -9,13 +9,14 @@ const geoDownloadOutbounds: Record<string, true> = {
   hysteria: true, hysteria2: true, ssh: true, anytls: true, trusttunnel: true, masque: true,
 }
 
-// Mirror structural GeoIP eligibility; the daemon also checks build and runtime capabilities.
-export function isGeoDownloadConnection(connection: Connection): boolean {
+// Mirror structural GeoIP exit eligibility for standalone connections and active
+// subscription members. Subscription members cannot use bound direct exits.
+export function isGeoDownloadExit(connection: Connection): boolean {
   const { id, type, outbound, endpoint, subscription } = connection
-  if (!id || id === 'direct' || id === 'block' || subscription) return false
+  if (!id || id === 'direct' || id === 'block') return false
   if (type !== 'singbox') return type === 'wireguard' || type === 'amneziawg' || type === 'link'
   if (endpoint) return !outbound && endpoint.type === 'wireguard'
-  if (boundRouterInterface(connection)) return true
+  if (!subscription && boundRouterInterface(connection)) return true
   const kind = outbound?.type
   if (typeof kind !== 'string' || !Object.hasOwn(geoDownloadOutbounds, kind)) return false
   const network = kind === 'masque' ? outbound?.network_list : outbound?.network
@@ -23,9 +24,24 @@ export function isGeoDownloadConnection(connection: Connection): boolean {
     : network == null || network === '' || network === 'tcp'
 }
 
+// Mirror structural GeoIP eligibility for standalone connections; the daemon also
+// checks build and runtime capabilities.
+export function isGeoDownloadConnection(connection: Connection): boolean {
+  return !connection.subscription && isGeoDownloadExit(connection)
+}
+
 // Keep a selected disabled connection visible without offering it as a new choice.
 export function geoDownloadConnections(connections: readonly Connection[], selected: string): Connection[] {
   return connections.filter(c => isGeoDownloadConnection(c) && (!c.disabled || c.id === selected))
+}
+
+export function isGeoDownloadSubscription(subscription: Subscription): boolean {
+  return Boolean(subscription.id) && subscription.id !== 'direct' && subscription.id !== 'block'
+}
+
+// Keep a selected disabled subscription visible without offering it as a new choice.
+export function geoDownloadSubscriptions(subscriptions: readonly Subscription[], selected: string): Subscription[] {
+  return subscriptions.filter(s => isGeoDownloadSubscription(s) && (!s.disabled || s.id === selected))
 }
 
 // Built-ins show their catalog name; custom databases their name or ID.

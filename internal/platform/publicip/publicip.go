@@ -2,13 +2,108 @@
 package publicip
 
 import (
+	"context"
 	"errors"
 	"net/netip"
+	"syscall"
 )
 
 // ErrEgressNotAllowed is returned when a numeric destination fails kernel
 // egress admission or socket device binding. It is intentionally redacted.
 var ErrEgressNotAllowed = errors.New("destination egress is not allowed")
+
+// EgressError wraps ErrEgressNotAllowed with non-sensitive diagnostic metadata
+// identifying which admission or socket-binding step rejected the destination.
+// Its Error text stays redacted so callers that log or surface err.Error() do
+// not expose internal routing details.
+type EgressError struct {
+	Stage     string
+	Family    string
+	Device    string
+	RouteType int
+	Routes    int
+	Cause     error
+}
+
+// Error returns the redacted ErrEgressNotAllowed message.
+func (e *EgressError) Error() string {
+	return ErrEgressNotAllowed.Error()
+}
+
+// Unwrap lets errors.Is match ErrEgressNotAllowed.
+func (e *EgressError) Unwrap() error {
+	return ErrEgressNotAllowed
+}
+
+// LogAttrs returns safe slog key/value pairs describing the rejection stage.
+func (e *EgressError) LogAttrs() []any {
+	if e == nil {
+		return nil
+	}
+	attrs := make([]any, 0, 12)
+	if e.Stage != "" {
+		attrs = append(attrs, "stage", e.Stage)
+	}
+	if e.Family != "" {
+		attrs = append(attrs, "family", e.Family)
+	}
+	if e.Device != "" {
+		attrs = append(attrs, "device", e.Device)
+	}
+	if e.Stage == "route_type" || e.Stage == "fib_match_route" {
+		attrs = append(attrs, "route_type", e.RouteType)
+	}
+	if e.Stage == "route_count" || e.Stage == "fib_match_count" {
+		attrs = append(attrs, "routes", e.Routes)
+	}
+	if cause := safeCause(e.Cause); cause != "" {
+		attrs = append(attrs, "cause", cause)
+	}
+	return attrs
+}
+
+// safeCause maps underlying syscall/context errors to a closed set of safe
+// labels so arbitrary third-party error text cannot enter the system journal.
+func safeCause(err error) string {
+	if err == nil {
+		return ""
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return errno.Error()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "deadline_exceeded"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	return "other"
+}
+
+// DiagnosticAttrs extracts safe slog key/value pairs when err wraps an
+// EgressError.
+func DiagnosticAttrs(err error) ([]any, bool) {
+	var egressErr *EgressError
+	if !errors.As(err, &egressErr) || egressErr == nil || egressErr.Stage == "" {
+		return nil, false
+	}
+	return egressErr.LogAttrs(), true
+}
+
+func addrFamily(addr netip.Addr) string {
+	if !addr.IsValid() {
+		return ""
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return "ipv4"
+	}
+	if addr.Is6() {
+		return "ipv6"
+	}
+	return ""
+}
 
 var (
 	globalIPv6 = netip.MustParsePrefix("2000::/3")

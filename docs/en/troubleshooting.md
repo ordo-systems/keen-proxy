@@ -46,6 +46,12 @@ Run HTTPS and transfer checks separately. Inspect certificate/time errors, profi
 
 Check whether the group is enabled and applied. Review its DNS route, resolver availability, expiration and error details. Manual preview observations are separate from applying the configuration. Demo `.invalid` names intentionally return synthetic errors.
 
+## Subscription or feed fails with `destination is not allowed` { #feed-egress-denied }
+
+When a subscription, native SRS, or GeoSite download is rejected by the egress guard, the panel and audit journal show only a redacted message (`subscription destination is not allowed` or similar) so URLs, tokens, and IP addresses are never exposed.
+
+Inspect the **System** journal (or `/opt/var/lib/keenproxy/journal/system.jsonl`) for `feed egress denied`. The warning records safe metadata—`source`, `stage`, and where applicable `family`, `device`, `route_type`, `routes`, `resolved`/`allowed`, and `cause`—to distinguish DNS filtering (`dns_filtered`), route admission (`route_get`, `lan_interface`, `outside_peers`, `fib_match`), and socket binding (`bind_device`). Share this warning line without feed URLs or tokens when reporting an issue.
+
 ## KeenProxy starts slowly or fails to start on Entware { #entware-startup }
 
 The Entware service waits about 90 seconds for startup readiness. A web port that already responds does not mean interception is ready. If a new process misses the readiness window, the service sends SIGTERM and waits about 30 more seconds for it to exit. The two timeouts are reported separately.

@@ -235,6 +235,7 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 		st.err = err.Error()
 		st.failures++
 		st.nextRetry = time.Now().Add(fetchBackoff(st.failures))
+		d.logFeedDestinationDenied("subscription", err)
 		d.audit("subscription", "Subscription refresh failed", id, "error", err.Error())
 		return err
 	}
@@ -570,4 +571,18 @@ func (d *Daemon) fetchSubscriptionWithLAN(ctx context.Context, url string, sendH
 		}
 	}
 	return subscription.FetchWithLAN(ctx, url, secret, userAgent, policy, lan)
+}
+
+func (d *Daemon) logFeedDestinationDenied(source string, err error) {
+	if d.log == nil {
+		return
+	}
+	attrs, ok := subscription.DestinationDiagnostic(err)
+	if !ok {
+		return
+	}
+	args := make([]any, 0, len(attrs)+2)
+	args = append(args, "source", source)
+	args = append(args, attrs...)
+	d.log.Warn("feed egress denied", args...)
 }

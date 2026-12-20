@@ -82,9 +82,75 @@ func publicFeedDialer(lan []string) net.Dialer {
 func bindFeedEgress(ctx context.Context, address string, lan []string, raw syscall.RawConn) error {
 	err := publicip.BindEgressAddress(ctx, address, lan, raw)
 	if errors.Is(err, publicip.ErrEgressNotAllowed) {
-		return errFeedDestination
+		return wrapDestinationError(errFeedDestination.Error(), err)
 	}
 	return err
+}
+
+// destinationError carries redacted user-facing error text alongside
+// non-sensitive egress rejection metadata for the system journal.
+type destinationError struct {
+	msg      string
+	stage    string
+	resolved int
+	allowed  int
+	egress   *publicip.EgressError
+}
+
+func (e *destinationError) Error() string {
+	if e.msg != "" {
+		return e.msg
+	}
+	return errFeedDestination.Error()
+}
+
+func (e *destinationError) Unwrap() []error {
+	var errs []error
+	if e.msg == "" || e.msg == errFeedDestination.Error() {
+		errs = append(errs, errFeedDestination)
+	}
+	if e.egress != nil {
+		errs = append(errs, e.egress)
+	}
+	return errs
+}
+
+func wrapDestinationError(msg string, err error) error {
+	var destErr *destinationError
+	if errors.As(err, &destErr) && destErr != nil {
+		return &destinationError{
+			msg:      msg,
+			stage:    destErr.stage,
+			resolved: destErr.resolved,
+			allowed:  destErr.allowed,
+			egress:   destErr.egress,
+		}
+	}
+	var egressErr *publicip.EgressError
+	if errors.As(err, &egressErr) && egressErr != nil {
+		return &destinationError{msg: msg, egress: egressErr}
+	}
+	if msg == errFeedDestination.Error() {
+		return errFeedDestination
+	}
+	return errors.New(msg)
+}
+
+// DestinationDiagnostic returns safe slog key/value pairs describing why a feed
+// destination was rejected, without exposing URLs, tokens, or IP addresses.
+func DestinationDiagnostic(err error) ([]any, bool) {
+	if attrs, ok := publicip.DiagnosticAttrs(err); ok {
+		return attrs, true
+	}
+	var destErr *destinationError
+	if !errors.As(err, &destErr) || destErr == nil || destErr.stage == "" {
+		return nil, false
+	}
+	attrs := []any{"stage", destErr.stage}
+	if destErr.stage == "dns_filtered" || destErr.stage == "dns_empty" {
+		attrs = append(attrs, "resolved", destErr.resolved, "allowed", destErr.allowed)
+	}
+	return attrs, true
 }
 
 // Keep the local socket exception and its connection pool confined to the
@@ -161,7 +227,7 @@ func dialFeed(ctx context.Context, network, address string, local netip.AddrPort
 			addr := ip.Unmap()
 			if err != nil || !localFeedIP(addr) || n == 0 || uint16(n) != local.Port() ||
 				addr != local.Addr().Unmap() || ip.Zone() != local.Addr().Zone() {
-				return nil, errFeedDestination
+				return nil, &destinationError{msg: errFeedDestination.Error(), stage: "local_literal_denied"}
 			}
 		}
 		return dial(ctx, network, net.JoinHostPort(ip.String(), port))
@@ -171,11 +237,19 @@ func dialFeed(ctx context.Context, network, address string, local netip.AddrPort
 	if err != nil {
 		return nil, err
 	}
+	resolved := len(ips)
 	ips = slices.DeleteFunc(ips, func(ip netip.Addr) bool {
 		return !publicip.Allowed(ip)
 	})
+	if len(ips) == 0 {
+		stage := "dns_empty"
+		if resolved > 0 {
+			stage = "dns_filtered"
+		}
+		return nil, &destinationError{msg: errFeedDestination.Error(), stage: stage, resolved: resolved}
+	}
 	deadline, hasDeadline := ctx.Deadline()
-	dialErr := errFeedDestination
+	var dialErr error = errFeedDestination
 	for i, ip := range ips {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -434,10 +508,11 @@ func downloadError(err error, source string) error {
 	case errors.Is(err, context.Canceled):
 		return errors.New(source + " download canceled")
 	case errors.Is(err, errFeedDestination), errors.Is(err, publicip.ErrEgressNotAllowed):
-		if source == "subscription" {
-			return errFeedDestination
+		msg := errFeedDestination.Error()
+		if source != "subscription" {
+			msg = source + " destination is not allowed"
 		}
-		return errors.New(source + " destination is not allowed")
+		return wrapDestinationError(msg, err)
 	}
 	var ue *url.Error
 	if errors.As(err, &ue) {

@@ -69,6 +69,7 @@ func (d *Daemon) fetchNativeSRS(ctx context.Context, url string) (string, error)
 	d.mu.Unlock()
 	data, err := subscription.FetchNativeSRS(ctx, url, resourceexchange.MaxNativeSRSBytes, lan)
 	if err != nil {
+		d.logFeedDestinationDenied("native_srs", err)
 		return "", NativeSRSDiagnostic(err.Error())
 	}
 	return d.stageNativeSRS(ctx, data)

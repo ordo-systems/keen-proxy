@@ -113,11 +113,11 @@ func TestDiagnosticHTTPContractRegression(t *testing.T) {
 				assert.False(t, deadline.Before(start.Add(25*time.Second)), "diagnostic deadline = %v, want 25 seconds from admission", deadline)
 				assert.False(t, deadline.After(end.Add(25*time.Second)), "diagnostic deadline = %v, want 25 seconds from admission", deadline)
 				if tc.canceled {
-					assert.Equal(t, context.Canceled, checkErr, "diagnostic context error during operation")
+					assert.Same(t, context.Canceled, checkErr, "diagnostic context error during operation")
 				} else {
 					assert.NoError(t, checkErr, "diagnostic context error during operation")
 				}
-				assert.Equal(t, context.Canceled, checkCtx.Err(), "diagnostic context error after operation")
+				assert.Same(t, context.Canceled, checkCtx.Err(), "diagnostic context error after operation")
 			}
 			if tc.message != "" {
 				var got map[string]string

@@ -84,7 +84,7 @@ func TestFailoverProbeResolutionAdmission(t *testing.T) {
 			case tc.reuse:
 				want = retained
 			}
-			assert.Equal(t, want, got, "address")
+			assert.True(t, got == want, "address = %+v, want %+v", got, want)
 			assert.Equal(t, wantDials, dials, "dials")
 			if tc.cancel && !tc.reuse {
 				assert.ErrorIs(t, err, cancelCause, "cancellation cause lost")
@@ -93,7 +93,7 @@ func TestFailoverProbeResolutionAdmission(t *testing.T) {
 			if tc.clear {
 				retained = probeAddress{}
 			}
-			assert.Equal(t, retained, d.failover.probeAddr, "retained answer")
+			assert.True(t, d.failover.probeAddr == retained, "retained answer = %+v, want %+v", d.failover.probeAddr, retained)
 		})
 	}
 }
@@ -210,7 +210,7 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 			retained := d.failover.probeAddr
 			switch {
 			case !tc.wantRetain:
-				assert.Equal(t, old, retained, "discarded reply changed retained answer")
+				assert.True(t, retained == old, "discarded reply changed retained answer: got %+v, want %+v", retained, old)
 			default:
 				assert.Equal(t, name, retained.name, "retained answer = %+v", retained)
 				assert.Equal(t, resolvedIP, retained.ip, "retained answer = %+v", retained)
@@ -226,7 +226,7 @@ func TestFailoverProbeResolutionReceiptAndOwnership(t *testing.T) {
 					want = retained
 				}
 			}
-			assert.Equal(t, want, got.addr, "lookup address")
+			assert.True(t, got.addr == want, "lookup address = %+v, want %+v", got.addr, want)
 		})
 	}
 }
@@ -361,9 +361,9 @@ func TestFailoverRecoveryProbeAdmission(t *testing.T) {
 			if tc.want != nil {
 				want.addr.ip, want.recovery = ip, true
 			}
-			assert.Equal(t, want, got, "recovery target")
+			assert.True(t, got == want, "recovery target = %+v, want %+v", got, want)
 			assert.Equal(t, tc.want, members, "recovery members")
-			assert.Equal(t, retained, d.failover.probeAddr, "recovery changed retained answer")
+			assert.True(t, d.failover.probeAddr == retained, "recovery changed retained answer: got %+v, want %+v", d.failover.probeAddr, retained)
 			for i := range members {
 				members[i] = "changed by probe cycle"
 			}

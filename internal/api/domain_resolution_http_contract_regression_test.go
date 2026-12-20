@@ -113,12 +113,12 @@ func TestDomainResolutionHTTPContractRegression(t *testing.T) {
 					assert.False(t, deadline.Before(start.Add(30*time.Second)), "refresh deadline = %v, want 30 seconds from admission", deadline)
 					assert.False(t, deadline.After(end.Add(30*time.Second)), "refresh deadline = %v, want 30 seconds from admission", deadline)
 				}
-				var wantErr error
 				if tc.canceled {
-					wantErr = context.Canceled
+					assert.Same(t, context.Canceled, callErr, "refresh context error during operation")
+				} else {
+					assert.NoError(t, callErr, "refresh context error during operation")
 				}
-				assert.Equal(t, wantErr, callErr, "refresh context error during operation")
-				assert.Equal(t, context.Canceled, callCtx.Err(), "refresh context error after operation")
+				assert.Same(t, context.Canceled, callCtx.Err(), "refresh context error after operation")
 			}
 			if tc.message != "" {
 				var got map[string]string

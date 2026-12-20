@@ -194,7 +194,7 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 				}
 				failure := errors.Join(engine.ErrRestartDeferred, tc.failure, errors.New("private detail"))
 				err, entry := run(d, failure, applyRollbackCheckpoint{previous: prev})
-				require.Equal(t, failure, err)
+				require.Same(t, failure, err)
 				require.NotNil(t, entry)
 				require.Equal(t, "Configuration rejected", entry.Action)
 				require.Equal(t, tc.reason, entry.Details)
@@ -217,7 +217,7 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 		}
 		failure := fmt.Errorf("restart: %w", engine.ErrRestartDeferred)
 		err, entry := run(d, failure, applyRollbackCheckpoint{previous: prev})
-		require.Equal(t, failure, err)
+		require.Same(t, failure, err)
 		require.Nil(t, entry)
 		require.Zero(t, calls, "want no topology calls")
 		require.Nil(t, d.apply.rollbackPending)
@@ -226,7 +226,7 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 		d := newApplyFailureFixture(nil)
 		failure := atConfigStage(errors.New("private listener detail"), "prepare listener")
 		err, entry := run(d, failure, applyRollbackCheckpoint{})
-		require.Equal(t, failure, err)
+		require.Same(t, failure, err)
 		require.NotNil(t, entry)
 		require.Equal(t, "Configuration apply failed", entry.Action)
 		require.Equal(t, "prepare listener", entry.Details)

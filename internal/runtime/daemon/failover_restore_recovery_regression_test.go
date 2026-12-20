@@ -242,7 +242,7 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 		want := fresh
 		want.recovery, want.addr.ip = true, ip
 		got, members := d.recoveryProbeTarget(fresh, probed)
-		assert.Equal(t, want, got, "current probe recovery")
+		assert.True(t, got == want, "current probe recovery = %+v, want %+v", got, want)
 		assert.Equal(t, []string{"a", "b", "c"}, members, "current probe recovery members")
 	})
 }

@@ -19,7 +19,7 @@ func TestDialDNSRouterVPNRejectsUnsupportedAddress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// A non-network label keeps regressions from attempting an actual dial.
 			conn, err := dialDNSRouterVPN(t.Context(), "", tc.address, device, model.LAN{})
-			require.Nil(t, conn, "dialDNSRouterVPN(%q) conn", tc.address)
+			require.True(t, conn == nil, "dialDNSRouterVPN(%q) conn: %T", tc.address, conn)
 			require.EqualError(t, err, want, "dialDNSRouterVPN(%q)", tc.address)
 		})
 	}

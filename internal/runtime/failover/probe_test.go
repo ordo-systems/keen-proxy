@@ -50,10 +50,10 @@ func TestProbeDNSErrorAndClassification(t *testing.T) {
 	require.Equal(t, 12*time.Millisecond, okRes.Latency, "unexpected ok ProbeResult: %+v", okRes)
 	dnsRes := ClassifyProbeResult(0, wrapped)
 	require.True(t, dnsRes.Unknown, "unexpected DNS ProbeResult: %+v", dnsRes)
-	require.Equal(t, wrapped, dnsRes.Err, "unexpected DNS ProbeResult: %+v", dnsRes)
+	require.Same(t, wrapped, dnsRes.Err, "unexpected DNS ProbeResult: %+v", dnsRes)
 	dialRes := ClassifyProbeResult(0, cause)
 	require.False(t, dialRes.Unknown, "unexpected dial ProbeResult: %+v", dialRes)
-	require.Equal(t, cause, dialRes.Err, "unexpected dial ProbeResult: %+v", dialRes)
+	require.Same(t, cause, dialRes.Err, "unexpected dial ProbeResult: %+v", dialRes)
 
 	assert.Equal(t, RecoveryReached, ClassifyRecoveryEvidence(nil), "nil recovery evidence")
 	assert.Equal(t, RecoveryFailed, ClassifyRecoveryEvidence(cause), "dial error recovery evidence")

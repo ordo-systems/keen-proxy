@@ -156,11 +156,11 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			assert.True(t, debugLog.Enabled(t.Context(), slog.LevelDebug), "deferred persistence or journal level did not follow the committed config")
 			if tc.discardProbe {
 				assert.Equal(t, uint64(8), d.failover.probeGenerationLocked(), "probe address or recovery evidence survived a change of authority")
-				assert.Equal(t, probeAddress{}, d.failover.probeAddr, "probe address or recovery evidence survived a change of authority")
+				assert.True(t, d.failover.probeAddr == (probeAddress{}), "probe address or recovery evidence survived a change of authority: %+v", d.failover.probeAddr)
 				assert.Equal(t, dnsRecovery{}, d.failover.dnsRecovery, "probe address or recovery evidence survived a change of authority")
 			} else {
 				assert.Equal(t, uint64(7), d.failover.probeGenerationLocked(), "unchanged probe authority lost its evidence")
-				assert.Equal(t, probe, d.failover.probeAddr, "unchanged probe authority lost its evidence")
+				assert.True(t, d.failover.probeAddr == probe, "unchanged probe authority lost its evidence: got %+v, want %+v", d.failover.probeAddr, probe)
 				assert.Equal(t, recovery, d.failover.dnsRecovery, "unchanged probe authority lost its evidence")
 			}
 			if tc.discardHealth {

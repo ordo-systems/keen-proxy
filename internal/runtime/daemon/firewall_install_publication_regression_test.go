@@ -188,7 +188,7 @@ func TestFirewallInstallPublicationRegression(t *testing.T) {
 			assert.Equal(t, tt.wantCalls, calls, "firewall operations")
 			if tt.native && !tt.canceled {
 				if assert.NotNil(t, nativeCtx, "native install did not cancel its own budget at return") {
-					assert.ErrorIs(t, nativeCtx.Err(), context.Canceled, "native install did not cancel its own budget at return")
+					assert.Same(t, context.Canceled, nativeCtx.Err(), "native install did not cancel its own budget at return")
 				}
 				assert.NoError(t, parent.Err(), "native install canceled parent context")
 			}

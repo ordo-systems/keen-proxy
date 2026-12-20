@@ -94,7 +94,7 @@ func TestDetachedScopeGuardRecovery(t *testing.T) {
 			assert.Equal(t, tt.wantActions, actions, "guard actions")
 			for _, cmdCtx := range []context.Context{inspection, replacement} {
 				if cmdCtx != nil {
-					assert.ErrorIs(t, cmdCtx.Err(), context.Canceled, "guard operation left its context live")
+					assert.Same(t, context.Canceled, cmdCtx.Err(), "guard operation left its context live")
 				}
 			}
 			assertDetachedScopeGuardState(t, d, tt.pending)

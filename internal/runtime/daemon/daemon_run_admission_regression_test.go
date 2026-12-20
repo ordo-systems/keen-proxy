@@ -81,7 +81,7 @@ func TestDaemonRunAdmissionAndCleanup(t *testing.T) {
 			releases := 0
 			d.routeRelease = func() error {
 				releases++
-				assert.Equal(t, context.Canceled, context.Cause(updateCtx), "synthetic update at route cleanup")
+				assert.Same(t, context.Canceled, context.Cause(updateCtx), "synthetic update at route cleanup")
 				assert.Equal(t, [][3]string{startFailed}, daemonRunAuditActions(d), "audit before route cleanup completes")
 				return tc.cleanupErr
 			}

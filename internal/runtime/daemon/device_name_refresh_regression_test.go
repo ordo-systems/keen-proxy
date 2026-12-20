@@ -61,7 +61,7 @@ func TestDeviceNameRefreshPublication(t *testing.T) {
 				assert.Equal(t, map[string]netip.Addr{stable: stableIP, moved: movedIP}, peers, "lookup peers")
 				close(started)
 				<-resume
-				assert.Equal(t, context.Canceled, ctx.Err(), "lookup context error after parent cancellation")
+				assert.Same(t, context.Canceled, ctx.Err(), "lookup context error after parent cancellation")
 				return map[string]devices.Name{
 					stable: {Hostname: "desk-host", Source: "dhcp"},
 					moved:  {Hostname: "old-owner", Source: "dns"},
@@ -121,7 +121,7 @@ func TestDeviceNameRefreshPublication(t *testing.T) {
 			d.refreshDeviceNames(t.Context(), now.Add(tc.age))
 			checkName(t, d, stable, tc.host, tc.from, tc.label)
 			require.NotNil(t, lookupCtx, "lookup context was not released when refresh returned")
-			require.Equal(t, context.Canceled, lookupCtx.Err(), "lookup context was not released when refresh returned")
+			require.Same(t, context.Canceled, lookupCtx.Err(), "lookup context was not released when refresh returned")
 		}
 		// Moving a MAC must evict its still-fresh name, not merely hide it
 		// while the device is displayed at its new address.

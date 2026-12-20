@@ -246,7 +246,7 @@ func TestRunCLIAdmission(t *testing.T) {
 			assert.Nil(t, got, "unavailable output = %q", got)
 			if tc.dispatch {
 				require.Equal(t, 1, calls, "dispatch calls")
-				assert.ErrorIs(t, commandCtx.Err(), context.Canceled, "command scope must end without canceling request")
+				assert.Same(t, context.Canceled, commandCtx.Err(), "command scope must end without canceling request")
 				assert.NoError(t, ctx.Err(), "command scope must end without canceling request")
 			}
 		})
@@ -283,7 +283,7 @@ func TestReadInterfacesFromCLI(t *testing.T) {
 			require.Equal(t, "Home tunnel", found.Label, "metadata after %s = %+v", mode, found)
 			require.Equal(t, mode == "ok", found.VPNServer, "metadata after %s = %+v", mode, found)
 			if mode == "deadline" {
-				require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded, "server command did not use request deadline")
+				require.True(t, ctx.Err() == context.DeadlineExceeded, "server command did not use request deadline: %v", ctx.Err())
 			}
 		})
 	}

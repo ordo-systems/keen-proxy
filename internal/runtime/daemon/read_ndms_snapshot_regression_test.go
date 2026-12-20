@@ -61,7 +61,7 @@ func checkNDMSSnapshot(t *testing.T, ctx context.Context, replies []ndmsSnapshot
 	assert.Equal(t, want, got)
 	assert.Len(t, contexts, len(replies))
 	for i, reqCtx := range contexts {
-		assert.Equal(t, context.Canceled, reqCtx.Err(), "request %d context after return", i+1)
+		assert.Same(t, context.Canceled, reqCtx.Err(), "request %d context after return", i+1)
 	}
 	for i, body := range bodies {
 		assert.Equal(t, 1, body.closes, "response %d closes", i+1)
@@ -130,7 +130,7 @@ func TestReadNDMSSnapshotRegressionCancellation(t *testing.T) {
 		{status: 200, json: `{"a":{}}`},
 		{status: 200, read: func(reqCtx context.Context, p []byte) (int, error) {
 			cancel()
-			assert.Equal(t, context.Canceled, reqCtx.Err(), "hotspot read context")
+			assert.Same(t, context.Canceled, reqCtx.Err(), "hotspot read context")
 			return copy(p, `{"host":[]}`), context.Canceled
 		}},
 	}, ndmsSnapshot{}, "read")

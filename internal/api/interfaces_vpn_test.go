@@ -136,7 +136,7 @@ func TestNDMInterfacesCLIStatus(t *testing.T) {
 			require.Equal(t, "Home tunnel", found.label, "metadata after %s server command = %+v", mode, found)
 			require.Equal(t, mode == "ok", found.vpnServer, "metadata after %s server command = %+v", mode, found)
 			if mode == "deadline" {
-				require.Equal(t, context.DeadlineExceeded, ctx.Err(), "server command did not use the request deadline")
+				require.True(t, ctx.Err() == context.DeadlineExceeded, "server command did not use the request deadline: %v", ctx.Err())
 			}
 		})
 	}

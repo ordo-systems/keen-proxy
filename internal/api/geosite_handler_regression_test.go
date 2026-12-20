@@ -101,7 +101,7 @@ func TestGeoSiteHandlerContract(t *testing.T) {
 				return
 			}
 			require.NotNil(t, backendContext, "expected a non-nil GeoSite backend context")
-			assert.Equal(t, context.Canceled, backendContext.Err(), "backend context after return")
+			assert.Same(t, context.Canceled, backendContext.Err(), "backend context after return")
 		})
 	}
 }

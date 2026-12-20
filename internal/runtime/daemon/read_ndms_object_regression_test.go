@@ -177,7 +177,7 @@ func TestReadNDMSObjectLifetime(t *testing.T) {
 		defer cancel()
 		client := &http.Client{Transport: ndmsFixtureTransport(func(req *http.Request) (*http.Response, error) {
 			cancel()
-			assert.Equal(t, context.Canceled, req.Context().Err(), "request context error")
+			assert.Same(t, context.Canceled, req.Context().Err(), "request context error")
 			return nil, context.Canceled
 		})}
 		object, reason := readNDMSObject(ctx, client, ndmsFixtureURL)
@@ -190,7 +190,7 @@ func TestReadNDMSObjectLifetime(t *testing.T) {
 		client := &http.Client{Transport: ndmsFixtureTransport(func(req *http.Request) (*http.Response, error) {
 			body.reader = ndmsFixtureReadFunc(func(p []byte) (int, error) {
 				cancel()
-				assert.Equal(t, context.Canceled, req.Context().Err(), "request context error during body read")
+				assert.Same(t, context.Canceled, req.Context().Err(), "request context error during body read")
 				return copy(p, `{}`), context.Canceled
 			})
 			return &http.Response{StatusCode: 200, ContentLength: -1, Body: body}, nil

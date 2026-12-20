@@ -140,7 +140,7 @@ func TestNativeSRSStageRegression(t *testing.T) {
 			}
 			require.Len(t, contexts, wantCalls, "backend calls")
 			if wantCalls == 1 {
-				require.ErrorIs(t, contexts[0].Err(), context.Canceled, "backend context not canceled on return")
+				require.Same(t, context.Canceled, contexts[0].Err(), "backend context not canceled on return")
 			}
 			assertNativeSRSStageReusable(t, s)
 		})

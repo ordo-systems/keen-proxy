@@ -141,7 +141,7 @@ func TestReadSnapshotSharedDeadlineAndCancellation(t *testing.T) {
 	require.Len(t, deadlines, 2, "requests did not share one deadline: %v", deadlines)
 	require.True(t, deadlines[0].Equal(deadlines[1]), "requests did not share one deadline: %v", deadlines)
 	for i, c := range reqCtxs {
-		assert.ErrorIs(t, c.Err(), context.Canceled, "request %d context err", i+1)
+		assert.Same(t, context.Canceled, c.Err(), "request %d context err", i+1)
 	}
 	for i, b := range bodies {
 		assert.Equal(t, 1, b.closes, "body %d closes", i+1)

@@ -106,7 +106,7 @@ func TestDialerAndCancellation(t *testing.T) {
 	conn, err := dial(context.Background(), "tcp", "127.0.0.1:443")
 	require.NoError(t, err)
 	require.NoError(t, conn.Close())
-	require.Equal(t, context.Canceled, profileContext.Err(), "profile dial context leaked")
+	require.Same(t, context.Canceled, profileContext.Err(), "profile dial context leaked")
 
 	var failedCtx context.Context
 	failDial := Dialer(context.Background(), func(ctx context.Context, _ string, _ M.Socksaddr) (net.Conn, error) {
@@ -115,7 +115,7 @@ func TestDialerAndCancellation(t *testing.T) {
 	})
 	_, err = failDial(context.Background(), "tcp", "127.0.0.1:443")
 	require.Error(t, err, "expected dial failure")
-	require.Equal(t, context.Canceled, failedCtx.Err(), "failed dial context leaked")
+	require.Same(t, context.Canceled, failedCtx.Err(), "failed dial context leaked")
 
 	for _, address := range []string{"invalid", "127.0.0.1:bad"} {
 		_, err := dial(context.Background(), "tcp", address)

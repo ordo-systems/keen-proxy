@@ -161,7 +161,7 @@ func TestUDPFallbackManyUpstreams(t *testing.T) {
 										return nil, errors.New("fixture did not reach a shortened slot")
 									}
 									<-ctx.Done()
-									assert.Equal(t, context.DeadlineExceeded, ctx.Err(), "expected the shortened deadline to pass before returning a dial error")
+									assert.True(t, ctx.Err() == context.DeadlineExceeded, "expected the shortened deadline to pass before returning a dial error: %v", ctx.Err())
 									assert.False(t, time.Now().Before(deadline), "expected the shortened deadline to pass before returning a dial error")
 									record("tunnel-last-dial")
 									t.Logf("last tunnel dial: remaining at entry=%s, context at error=%v", remaining.Round(time.Millisecond), ctx.Err())

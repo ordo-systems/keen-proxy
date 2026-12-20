@@ -224,7 +224,7 @@ func TestWatchdogInstallsOrdinaryAddressUpdateDespiteCoreRejection(t *testing.T)
 	logs.Reset()
 	d.watch(ctx)
 	runner.onRestore = nil
-	require.ErrorIs(t, ctx.Err(), context.Canceled, "fixture did not cancel an in-flight restore")
+	require.Same(t, context.Canceled, ctx.Err(), "fixture did not cancel an in-flight restore")
 	require.Equal(t, applies+4, runner.applyCalls, "fixture did not cancel an in-flight restore")
 	require.NotContains(t, logs.String(), "msg=\"rule update\"", "canceled restore was reported as a firewall error")
 

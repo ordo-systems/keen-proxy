@@ -80,7 +80,7 @@ func TestRefreshFiltersHandlerContract(t *testing.T) {
 			(&Server{D: d}).refreshFilters(w, httptest.NewRequest(http.MethodPost, path, nil))
 			assert.Equal(t, 1, calls, "backend refresh calls")
 			require.NotNil(t, refreshContext, "expected a non-nil backend refresh context")
-			assert.ErrorIs(t, refreshContext.Err(), context.Canceled, "backend refresh context after handler return")
+			assert.Same(t, context.Canceled, refreshContext.Err(), "backend refresh context after handler return")
 			if tt.err != nil {
 				var got map[string]string
 				require.Equal(t, http.StatusBadGateway, w.Code, "failed refresh body: %s", w.Body)

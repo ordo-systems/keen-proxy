@@ -328,7 +328,7 @@ func TestDialDNSOutboundReselection(t *testing.T) {
 				assert.Equal(t, int32(1), raw.closes.Load(), "reselection closes")
 			}
 			if assert.NotNil(t, captured, "completion did not cancel the dial context") {
-				assert.Equal(t, context.Canceled, captured.Err(), "completion did not cancel the dial context")
+				assert.Same(t, context.Canceled, captured.Err(), "completion did not cancel the dial context")
 			}
 			assert.NoError(t, eng.Err(), "completion canceled the engine")
 			assert.NoError(t, t.Context().Err(), "completion canceled the caller")
@@ -388,7 +388,7 @@ func TestDialDNSOutboundCancellation(t *testing.T) {
 			}
 			select {
 			case <-captured.Done():
-				assert.Equal(t, context.Canceled, captured.Err(), "dial context error")
+				assert.Same(t, context.Canceled, captured.Err(), "dial context error")
 			case <-time.After(time.Second):
 				assert.Fail(t, "dial context stayed active")
 			}

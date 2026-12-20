@@ -54,7 +54,7 @@ func TestReadNDMAdmission(t *testing.T) {
 			assert.Nil(t, got, "unavailable output = %q", got)
 			if tc.dispatch {
 				require.Equal(t, 1, calls, "dispatch calls")
-				assert.ErrorIs(t, commandCtx.Err(), context.Canceled, "command scope must end without canceling the request")
+				assert.Same(t, context.Canceled, commandCtx.Err(), "command scope must end without canceling the request")
 				assert.NoError(t, ctx.Err(), "command scope must end without canceling the request")
 			}
 		})

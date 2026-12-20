@@ -1,10 +1,11 @@
 package daemon
 
 import (
-	"reflect"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDNSRouteMatchesRegression(t *testing.T) {
@@ -115,17 +116,12 @@ func TestDNSRouteMatchesRegression(t *testing.T) {
 					wantCurrent, wantNext := configure(tc.applied), configure(tc.draft)
 					assertInputsUnchanged := func(operation string) {
 						t.Helper()
-						if !reflect.DeepEqual(current, wantCurrent) || !reflect.DeepEqual(next, wantNext) {
-							t.Fatalf("%s modified the applied or draft configuration", operation)
-						}
+						require.Equal(t, wantCurrent, current, "%s modified the applied configuration", operation)
+						require.Equal(t, wantNext, next, "%s modified the draft configuration", operation)
 					}
-					if got := dnsRouteMatches(current, next); got != tc.match {
-						t.Errorf("route matches = %t, want %t", got, tc.match)
-					}
+					assert.Equal(t, tc.match, dnsRouteMatches(current, next), "route matches")
 					assertInputsUnchanged("route comparison")
-					if got := probeDNSPolicyChanged(current, next); got != !tc.match {
-						t.Errorf("probe DNS policy changed = %t, want %t", got, !tc.match)
-					}
+					assert.Equal(t, !tc.match, probeDNSPolicyChanged(current, next), "probe DNS policy changed")
 					assertInputsUnchanged("probe policy comparison")
 				})
 			}
@@ -191,16 +187,10 @@ func TestDNSRouteAdmissionRegression(t *testing.T) {
 			if tc.edit != nil {
 				current = tc.edit(current, next)
 			}
-			if got := CheckDNSProbeAccess(t.Context(), current, next); got != tc.probe {
-				t.Errorf("credentialed DNS probe = %v, want %v", got, tc.probe)
-			}
+			assert.Equal(t, tc.probe, CheckDNSProbeAccess(t.Context(), current, next), "credentialed DNS probe")
 			ctx := RestrictPanelAccess(t.Context())
-			if got := CheckDNSProbeAccess(ctx, current, next); got != tc.tokenless {
-				t.Errorf("token-exempt DNS probe = %v, want %v", got, tc.tokenless)
-			}
-			if got := CheckPanelAccess(ctx, current, next); got != tc.tokenless {
-				t.Errorf("token-exempt Apply admission = %v, want %v", got, tc.tokenless)
-			}
+			assert.Equal(t, tc.tokenless, CheckDNSProbeAccess(ctx, current, next), "token-exempt DNS probe")
+			assert.Equal(t, tc.tokenless, CheckPanelAccess(ctx, current, next), "token-exempt Apply admission")
 		})
 	}
 }

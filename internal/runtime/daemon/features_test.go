@@ -6,6 +6,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFirefoxCanaryNXDOMAIN(t *testing.T) {
@@ -14,16 +15,13 @@ func TestFirefoxCanaryNXDOMAIN(t *testing.T) {
 	d.cfg.Defaults()
 	d.cfg.DNS.Listen = "127.0.0.1:0"
 	d.cfg.DNS.FirefoxCanary = true
-	if err := d.startDNS(0); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.startDNS(0))
 	defer d.dns.Close()
 	for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA} {
 		q := new(dns.Msg)
 		q.SetQuestion("use-application-dns.net.", typ)
 		r := d.dns.Resolve(context.Background(), q)
-		if r.Rcode != dns.RcodeNameError || len(r.Answer) != 0 {
-			t.Fatal(r)
-		}
+		require.Equal(t, dns.RcodeNameError, r.Rcode, "%v", r)
+		require.Empty(t, r.Answer, "%v", r)
 	}
 }

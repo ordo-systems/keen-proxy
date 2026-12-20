@@ -7,13 +7,13 @@ import (
 	"net"
 	"path/filepath"
 	"slices"
-	"strings"
 	"syscall"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDirectSourceInventory(t *testing.T) {
@@ -21,9 +21,7 @@ func TestDirectSourceInventory(t *testing.T) {
 	addr := func(literal string) net.Addr {
 		t.Helper()
 		ip, prefix, err := net.ParseCIDR(literal)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		prefix.IP = ip
 		return prefix
 	}
@@ -47,9 +45,8 @@ func TestDirectSourceInventory(t *testing.T) {
 		{Address: "192.0.2.90", Interface: "eth3"},
 		{Address: "fc00::90", Interface: "eth3"},
 	}
-	if err != nil || !slices.Equal(got, want) {
-		t.Fatalf("inventory = %+v, %v; want %+v", got, err, want)
-	}
+	require.NoError(t, err)
+	require.Equal(t, want, got, "inventory")
 }
 
 func TestDirectSourceInventoryPreservesInternalCause(t *testing.T) {
@@ -66,14 +63,12 @@ func TestDirectSourceInventoryPreservesInternalCause(t *testing.T) {
 			_, err := collectDirectSourceAddresses(interfaces, func(*net.Interface) ([]net.Addr, error) {
 				return nil, cause
 			})
-			if !errors.Is(err, ErrDirectSourceInventory) || !errors.Is(err, cause) || !errors.Is(err, syscall.ENOBUFS) ||
-				!strings.Contains(err.Error(), step) {
-				t.Fatalf("inventory discarded the cause or failed step: %v", err)
-			}
+			require.ErrorIs(t, err, ErrDirectSourceInventory, "inventory discarded the cause")
+			require.ErrorIs(t, err, cause, "inventory discarded the cause")
+			require.ErrorIs(t, err, syscall.ENOBUFS, "inventory discarded the cause")
+			require.ErrorContains(t, err, step, "inventory discarded the failed step")
 			result := ValidateDirectSources(cfg, func() ([]DirectSourceAddress, error) { return nil, err })
-			if result != ErrDirectSourceInventory {
-				t.Fatalf("draft validation exposed the internal inventory error: %v", result)
-			}
+			require.Equal(t, ErrDirectSourceInventory, result, "draft validation exposed the internal inventory error")
 		})
 	}
 }
@@ -92,40 +87,32 @@ func TestDirectSourceApplyAndSavedRestart(t *testing.T) {
 		return local, inventoryErr
 	}
 	cfg := quietConfig(t)
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
-	if st := d.Status(t.Context()); len(st.DirectSources) != 0 || calls != 0 {
-		t.Fatalf("unconfigured status = %+v after %d inventory calls", st.DirectSources, calls)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
+	st := d.Status(t.Context())
+	require.Empty(t, st.DirectSources, "unconfigured status")
+	require.Equal(t, 0, calls, "inventory calls")
 	next := d.Config()
 	next.Clients = []model.Client{{Name: "Device", MAC: "02:00:00:00:00:01", DirectSourceIPv4: address}}
-	if err := d.Apply(t.Context(), next); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), next))
 	checkBinding := func(current *model.Config) {
 		t.Helper()
-		if len(current.Clients) != 1 || current.Clients[0].DirectSourceIPv4 != address ||
-			current.Clients[0].Mode != "" || current.Clients[0].Target != "" {
-			t.Fatalf("source-only client policy not preserved: %+v", current.Clients)
-		}
+		require.Len(t, current.Clients, 1, "source-only client policy not preserved: %+v", current.Clients)
+		require.Equal(t, address, current.Clients[0].DirectSourceIPv4, "source-only client policy not preserved: %+v", current.Clients)
+		require.Empty(t, current.Clients[0].Mode, "source-only client policy not preserved: %+v", current.Clients)
+		require.Empty(t, current.Clients[0].Target, "source-only client policy not preserved: %+v", current.Clients)
 	}
 	local = nil
 	status := d.Status(t.Context())
-	if !status.Firewall || !slices.Equal(status.DirectSources, []DirectSourceStatus{{Address: address, State: "unavailable"}}) {
-		t.Fatalf("removed source status = %+v, firewall = %v", status.DirectSources, status.Firewall)
-	}
+	require.True(t, status.Firewall, "removed source status firewall")
+	require.Equal(t, []DirectSourceStatus{{Address: address, State: "unavailable"}}, status.DirectSources, "removed source status")
 	bad := d.Config()
 	bad.Clients[0].DirectSourceIPv4 = "192.0.2.67"
-	if err := d.Apply(t.Context(), bad); !errors.Is(err, ErrDirectSourceUnavailable) ||
-		!strings.Contains(err.Error(), "clients[0].direct_source_ipv4") {
-		t.Fatalf("Apply with nonlocal address returned %v", err)
-	}
+	err := d.Apply(t.Context(), bad)
+	require.ErrorIs(t, err, ErrDirectSourceUnavailable, "Apply with nonlocal address")
+	require.ErrorContains(t, err, "clients[0].direct_source_ipv4", "Apply with nonlocal address")
 	checkBinding(d.Config())
 	saved, err := configstore.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	checkBinding(saved)
 	d.shutdown()
 
@@ -135,28 +122,23 @@ func TestDirectSourceApplyAndSavedRestart(t *testing.T) {
 	restarted.mu.Lock()
 	blocked, err := restarted.startLocked(t.Context(), restarted.applyLocked)
 	restarted.mu.Unlock()
-	if err != nil || blocked != nil {
-		t.Fatalf("saved startup with unavailable source returned blocked=%t error=%v", blocked != nil, err)
-	}
+	require.NoError(t, err, "saved startup with unavailable source")
+	require.Nil(t, blocked, "saved startup with unavailable source")
 	checkBinding(restarted.Config())
 	inventoryErr = fmt.Errorf("%w: list router interfaces: %w", ErrDirectSourceInventory, syscall.ENOBUFS)
-	if err := restarted.Apply(t.Context(), restarted.Config()); err != ErrDirectSourceInventory {
-		t.Fatalf("Apply exposed an internal inventory error: %v", err)
-	}
+	require.Equal(t, ErrDirectSourceInventory, restarted.Apply(t.Context(), restarted.Config()), "Apply exposed an internal inventory error")
 	entries := restarted.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if len(entries) == 0 || entries[0].Action != "Configuration rejected" || entries[0].Details != ErrDirectSourceInventory.Error() {
-		t.Fatalf("Apply did not audit the safe inventory category: %+v", entries)
-	}
-	if st := restarted.Status(t.Context()); !st.Firewall ||
-		!slices.Equal(st.DirectSources, []DirectSourceStatus{{Address: address, State: "inventory_unavailable"}}) {
-		t.Fatalf("inventory failure status = %+v, firewall = %v", st.DirectSources, st.Firewall)
-	}
+	require.NotEmpty(t, entries, "Apply did not audit the safe inventory category")
+	require.Equal(t, "Configuration rejected", entries[0].Action, "Apply did not audit the safe inventory category")
+	require.Equal(t, ErrDirectSourceInventory.Error(), entries[0].Details, "Apply did not audit the safe inventory category")
+	st = restarted.Status(t.Context())
+	require.True(t, st.Firewall, "inventory failure status firewall")
+	require.Equal(t, []DirectSourceStatus{{Address: address, State: "inventory_unavailable"}}, st.DirectSources, "inventory failure status")
 	inventoryErr = nil
 	local = []DirectSourceAddress{{Address: address, Interface: "eth3"}}
-	if st := restarted.Status(t.Context()); !st.Firewall ||
-		!slices.Equal(st.DirectSources, []DirectSourceStatus{{Address: address, State: "available"}}) {
-		t.Fatalf("restored source status = %+v, firewall = %v", st.DirectSources, st.Firewall)
-	}
+	st = restarted.Status(t.Context())
+	require.True(t, st.Firewall, "restored source status firewall")
+	require.Equal(t, []DirectSourceStatus{{Address: address, State: "available"}}, st.DirectSources, "restored source status")
 }
 
 func TestDirectSourceApplyRejectsConflictingPinnedClients(t *testing.T) {
@@ -180,29 +162,22 @@ func TestDirectSourceApplyRejectsConflictingPinnedClients(t *testing.T) {
 				{Name: "Inherits", MAC: "02:00:00:00:00:01", IP: "198.51.100.42"},
 				{Name: "Overrides", MAC: "02:00:00:00:00:02", IP: "198.51.100.42", DirectSourceIPv6: "2001:0DB8::90"},
 			}
-			if err := d.Apply(t.Context(), cfg); err != nil {
-				t.Fatalf("Apply with equivalent source settings: %v", err)
-			}
+			require.NoError(t, d.Apply(t.Context(), cfg), "Apply with equivalent source settings")
 			accepted, draft := d.Config(), d.Config()
 			draft.Clients[1].DirectSourceIPv6 = "system"
 			if order == "system first" {
 				slices.Reverse(draft.Clients)
 			}
-			if err := d.Apply(t.Context(), draft); err == nil || !strings.Contains(err.Error(), "clients[1].ip") ||
-				!strings.Contains(err.Error(), "Direct source") {
-				t.Fatalf("Apply with conflicting pinned clients returned %v", err)
-			}
+			err := d.Apply(t.Context(), draft)
+			require.ErrorContains(t, err, "clients[1].ip", "Apply with conflicting pinned clients")
+			require.ErrorContains(t, err, "Direct source", "Apply with conflicting pinned clients")
 			current := d.Config()
-			if current.Revision != accepted.Revision || !slices.Equal(current.Clients, accepted.Clients) {
-				t.Fatalf("rejected draft changed active config: revision %q, clients %+v", current.Revision, current.Clients)
-			}
+			require.Equal(t, accepted.Revision, current.Revision, "rejected draft changed active config revision")
+			require.Equal(t, accepted.Clients, current.Clients, "rejected draft changed active config clients")
 			saved, err := configstore.Load(path)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !slices.Equal(saved.Clients, accepted.Clients) || !slices.Equal(saved.Networks, accepted.Networks) {
-				t.Fatalf("rejected draft changed saved routing: clients %+v, networks %+v", saved.Clients, saved.Networks)
-			}
+			require.NoError(t, err)
+			require.Equal(t, accepted.Clients, saved.Clients, "rejected draft changed saved routing clients")
+			require.Equal(t, accepted.Networks, saved.Networks, "rejected draft changed saved routing networks")
 		})
 	}
 }
@@ -234,29 +209,22 @@ func TestDirectSourceRollbackPreservesUnavailablePreviousBinding(t *testing.T) {
 	}
 	cfg := quietConfig(t)
 	cfg.Networks = []model.Network{{Name: "LAN", CIDR: "198.51.100.0/24", Mode: model.ModeSplit, DirectSourceIPv4: oldAddress}}
-	if err := d.Apply(t.Context(), cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(t.Context(), cfg))
 	accepted := d.Config()
 	local = newAddress
 	change := accepted.Clone()
 	change.Networks[0].DirectSourceIPv4 = newAddress
 	firewallErr := errors.New("injected firewall install failure")
 	runner.nextError = firewallErr
-	if err := d.Apply(t.Context(), change); !errors.Is(err, firewallErr) {
-		t.Fatalf("Apply returned %v, want injected firewall failure", err)
-	}
-	if st := d.Status(t.Context()); !st.Firewall || st.ConfigRevision != accepted.Revision ||
-		!slices.Equal(st.DirectSources, []DirectSourceStatus{{Address: oldAddress, State: "unavailable"}}) {
-		t.Fatalf("rollback status = firewall:%v revision:%s sources:%+v", st.Firewall, st.ConfigRevision, st.DirectSources)
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), change), firewallErr, "Apply")
+	st := d.Status(t.Context())
+	require.True(t, st.Firewall, "rollback status firewall")
+	require.Equal(t, accepted.Revision, st.ConfigRevision, "rollback status revision")
+	require.Equal(t, []DirectSourceStatus{{Address: oldAddress, State: "unavailable"}}, st.DirectSources, "rollback status sources")
 	saved, err := configstore.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, current := range []*model.Config{d.Config(), saved} {
-		if len(current.Networks) != 1 || current.Networks[0].DirectSourceIPv4 != oldAddress {
-			t.Fatalf("failed draft replaced the previous binding: %+v", current.Networks)
-		}
+		require.Len(t, current.Networks, 1, "failed draft replaced the previous binding: %+v", current.Networks)
+		require.Equal(t, oldAddress, current.Networks[0].DirectSourceIPv4, "failed draft replaced the previous binding: %+v", current.Networks)
 	}
 }

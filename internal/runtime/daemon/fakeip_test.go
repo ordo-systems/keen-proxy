@@ -21,6 +21,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFakeIPEligibilityUsesInstalledSourcesAndProtectedDestinations(t *testing.T) {
@@ -45,9 +47,7 @@ func TestFakeIPEligibilityUsesInstalledSourcesAndProtectedDestinations(t *testin
 		{"192.168.1.21", true}, {"192.168.2.12", true}, {"192.168.1.20", false}, {"192.168.1.30", false}, {"192.168.2.9", false}, {"::1", false},
 		{"192.168.1.31", false}, {"192.168.1.32", true},
 	} {
-		if got := state.eligible(a(pair.peer)); got != pair.eligible {
-			t.Errorf("source %s eligible: %t", pair.peer, got)
-		}
+		assert.Equal(t, pair.eligible, state.eligible(a(pair.peer)), "source %s eligible", pair.peer)
 	}
 	for _, pair := range []struct {
 		addr    string
@@ -55,9 +55,7 @@ func TestFakeIPEligibilityUsesInstalledSourcesAndProtectedDestinations(t *testin
 	}{
 		{"203.0.113.12", true}, {"203.0.113.11", false}, {"192.0.2.15", false}, {"198.18.0.1", false}, {"10.0.0.2", false}, {"::1", false},
 	} {
-		if got := state.allowReal(a(pair.addr)); got != pair.allowed {
-			t.Errorf("real destination %s allowed: %t", pair.addr, got)
-		}
+		assert.Equal(t, pair.allowed, state.allowReal(a(pair.addr)), "real destination %s allowed", pair.addr)
 	}
 }
 
@@ -69,9 +67,8 @@ func TestFakeIPWaitsForFirewallRepairVerification(t *testing.T) {
 	d.dnsBoundIfIndex, d.topology.PrimaryIfIndex = 12, 12
 	d.eng.FakeIPRuntime.Path = filepath.Join(t.TempDir(), "aliases.db")
 	payload := []byte(`{"dns":{"final":"local","servers":[{"type":"local","tag":"local"},{"type":"keenproxy-fakeip","tag":"mapping","names":["selected.test"]}]}}`)
-	if _, err := d.eng.Apply(payload); err != nil {
-		t.Fatal(err)
-	}
+	_, err := d.eng.Apply(payload)
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = d.eng.Close() })
 	peer := netip.MustParseAddr("192.168.1.2")
 	d.plan.FakeIP = true
@@ -79,20 +76,18 @@ func TestFakeIPWaitsForFirewallRepairVerification(t *testing.T) {
 	d.plan.Interfaces = []string{"lan0"}
 	d.plan.Sources = []netip.Prefix{netip.MustParsePrefix("192.168.1.0/24")}
 	probe := &fakeIPVerificationRunner{watchdogRunner: runner, duringCheck: func() {
-		if d.clientFakeIP(peer).Address != nil {
-			t.Error("DNS could issue synthetic addresses before the repair was verified")
-		}
+		assert.Nil(t, d.clientFakeIP(peer).Address, "DNS could issue synthetic addresses before the repair was verified")
 	}}
 	d.opt.Firewall.Run = probe
 	var event journal.FirewallEvent
 	d.applyAndVerifyFirewall(t.Context(), &event)
 	policy := d.clientFakeIP(peer)
-	if !probe.checked || event.Outcome != "restored" || policy.Address == nil {
-		t.Fatalf("repair did not verify and enable FakeIP: checked=%t, outcome=%q", probe.checked, event.Outcome)
-	}
-	if addr, ok := policy.Address("selected.test"); !ok || !fakeip.Prefix.Contains(addr) {
-		t.Fatalf("verified repair did not activate selected aliases: %s", addr)
-	}
+	require.True(t, probe.checked, "repair did not verify and enable FakeIP: outcome=%q", event.Outcome)
+	require.Equal(t, "restored", event.Outcome, "repair did not verify and enable FakeIP")
+	require.NotNil(t, policy.Address, "repair did not verify and enable FakeIP")
+	addr, ok := policy.Address("selected.test")
+	require.True(t, ok, "verified repair did not activate selected aliases: %s", addr)
+	require.True(t, fakeip.Prefix.Contains(addr), "verified repair did not activate selected aliases: %s", addr)
 }
 
 func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
@@ -128,26 +123,19 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 					table += alias + " 0x1 0x2 " + offMAC + " * lan0\n"
 				}
 				table += primary + " 0x1 0x2 " + offMAC + " * lan0\n"
-				if err := os.WriteFile(d.opt.ARPPath, []byte(table), 0o600); err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(table), 0o600))
 			}
 			writeARP(false)
 			d.neighbors = d.readNeighbors(topo.Ingress.Interfaces, false)
 			out, err := d.compileLocked(nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			d.plan = out.Plan
 			t.Cleanup(d.shutdown)
-			if _, err := d.applyCoreLocked(t.Context(), out.SingBox); err != nil {
-				t.Fatal(err)
-			}
+			_, err = d.applyCoreLocked(t.Context(), out.SingBox)
+			require.NoError(t, err)
 			upstream, _ := startTestUDPUpstream(t, map[string]string{"selected.test": realA})
 			resolver, err := model.ParseUpstream(upstream)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			peers := []netip.Addr{netip.MustParseAddr("192.168.1.2"), netip.MustParseAddr(primary), netip.MustParseAddr(alias)}
 			var requestPeer atomic.Int32
 			d.dns = dnsfront.New(dnsfront.Config{
@@ -159,12 +147,8 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 					return d.clientFakeIP(peers[requestPeer.Load()])
 				},
 			})
-			if err := d.dns.Start(); err != nil {
-				t.Fatal(err)
-			}
-			if err := d.installFirewall(t.Context()); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.dns.Start())
+			require.NoError(t, d.installFirewall(t.Context()))
 			d.dnsAdmission.Resume()
 			assertDNS := func(phase string, want int, aliasOff bool) {
 				t.Helper()
@@ -173,14 +157,12 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 					peer := peers[i]
 					requestPeer.Store(int32(i))
 					resp, _, err := client.ExchangeContext(t.Context(), new(dns.Msg).SetQuestion("selected.test.", dns.TypeA), d.dns.Addr())
-					if err != nil || resp.Rcode != want {
-						t.Errorf("%s: %s: want %s, got %v (%v)", phase, peer, dns.RcodeToString[want], resp, err)
+					if !assert.NoError(t, err, "%s: %s: want %s, got %v", phase, peer, dns.RcodeToString[want], resp) ||
+						!assert.Equal(t, want, resp.Rcode, "%s: %s: want %s, got %v", phase, peer, dns.RcodeToString[want], resp) {
 						continue
 					}
 					if want != dns.RcodeSuccess {
-						if len(resp.Answer) != 0 {
-							t.Errorf("%s: %s: suspended DNS returned answers: %v", phase, peer, resp.Answer)
-						}
+						assert.Empty(t, resp.Answer, "%s: %s: suspended DNS returned answers", phase, peer)
 						continue
 					}
 					if len(resp.Answer) == 1 {
@@ -192,7 +174,7 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 							}
 						}
 					}
-					t.Errorf("%s: %s: expected one A answer (synthetic=%t), got %v", phase, peer, wantFake, resp.Answer)
+					assert.Failf(t, "unexpected A answer", "%s: %s: expected one A answer (synthetic=%t), got %v", phase, peer, wantFake, resp.Answer)
 				}
 			}
 			changeSnapshot := func(protected string, withAlias bool) {
@@ -207,30 +189,23 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 			runner.applyErr = errors.New("synthetic restore failure")
 			changeSnapshot("192.0.2.0/24", true)
 			d.watch(t.Context())
-			if runner.applyCalls != 2 {
-				t.Fatalf("watchdog did not attempt the runtime install: %d restores", runner.applyCalls)
-			}
+			require.Equal(t, 2, runner.applyCalls, "watchdog did not attempt the runtime install")
 			assertDNS("after failed restore", dns.RcodeServerFailure, false)
 
 			runner.applyErr = nil
 			d.watch(t.Context())
-			if runner.applyCalls != 3 {
-				t.Fatalf("watchdog did not retry the runtime install: %d restores", runner.applyCalls)
-			}
+			require.Equal(t, 3, runner.applyCalls, "watchdog did not retry the runtime install")
 			assertDNS("after verified retry", dns.RcodeSuccess, update == "neighbors")
 
 			changeSnapshot("198.51.100.0/24", false)
 			d.watch(t.Context())
-			if runner.applyCalls != 4 {
-				t.Fatalf("watchdog did not apply the next runtime install: %d restores", runner.applyCalls)
-			}
+			require.Equal(t, 4, runner.applyCalls, "watchdog did not apply the next runtime install")
 			assertDNS("after verified update", dns.RcodeSuccess, false)
 
 			if update == "topology" {
 				runner.onRestore = func(context.Context) {
-					if d.dns != nil || d.clientFakeIP(peers[0]).Address != nil {
-						t.Error("FakeIP could still answer while removing the now-ineligible ingress")
-					}
+					assert.Nil(t, d.dns, "FakeIP could still answer while removing the now-ineligible ingress")
+					assert.Nil(t, d.clientFakeIP(peers[0]).Address, "FakeIP could still answer while removing the now-ineligible ingress")
 				}
 				topo.PrimaryIfIndex = 0
 				topo.Ingress = topology.IngressSelection{
@@ -239,13 +214,13 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 				}
 				d.checkFirewallEvent(t.Context(), "netfilter_hook")
 				_, applied, ok, _ := d.AppliedIngress()
-				if !ok || len(applied.Interfaces) != 0 || applied.Reason("lan0") == "" ||
-					d.Status(t.Context()).DNS != "" || d.clientFakeIP(peers[0]).Address != nil {
-					t.Fatalf("ineligible LAN still had FakeIP interception or DNS: ingress=%+v known=%t", applied, ok)
-				}
-				if !strings.Contains(runner.restoreInput, "-d 198.18.0.0/15 -j REJECT") || strings.Contains(runner.restoreInput, "-i lan0 ") {
-					t.Fatalf("ineligible LAN lost the pool fence or retained interception:\n%s", runner.restoreInput)
-				}
+				require.True(t, ok, "ineligible LAN still had FakeIP interception or DNS: ingress=%+v", applied)
+				require.Empty(t, applied.Interfaces, "ineligible LAN still had FakeIP interception or DNS: ingress=%+v", applied)
+				require.NotEmpty(t, applied.Reason("lan0"), "ineligible LAN still had FakeIP interception or DNS: ingress=%+v", applied)
+				require.Empty(t, d.Status(t.Context()).DNS, "ineligible LAN still had FakeIP interception or DNS: ingress=%+v", applied)
+				require.Nil(t, d.clientFakeIP(peers[0]).Address, "ineligible LAN still had FakeIP interception or DNS: ingress=%+v", applied)
+				require.Contains(t, runner.restoreInput, "-d 198.18.0.0/15 -j REJECT", "ineligible LAN lost the pool fence")
+				require.NotContains(t, runner.restoreInput, "-i lan0 ", "ineligible LAN retained interception")
 			}
 		})
 	}
@@ -271,20 +246,20 @@ func TestFakeIPPendingDNSRebindRepairsOnlyPoolGuard(t *testing.T) {
 			return topology.Topology{PrimaryIfIndex: index}, nil
 		}
 		d.checkFirewallEvent(t.Context(), "netfilter_hook")
-		if !runner.reject || !runner.jump || !runner.verified {
-			t.Fatalf("index %d: owned pool rejection and FORWARD jump not verified", index)
-		}
-		if d.dns != nil || d.fakeIP.Load() != nil || !d.dnsResumeAfterFirewall || d.dnsBoundIfIndex != 0 {
-			t.Fatal("stale DNS listeners or synthetic admission survived device removal")
-		}
-		if !d.planOn || !d.planPending || !d.dependenciesPending {
-			t.Fatal("pool firewall was discarded or device recovery was not scheduled")
-		}
+		require.True(t, runner.reject, "index %d: owned pool rejection not verified", index)
+		require.True(t, runner.jump, "index %d: FORWARD jump not verified", index)
+		require.True(t, runner.verified, "index %d: owned pool guard not verified", index)
+		require.Nil(t, d.dns, "stale DNS listeners survived device removal")
+		require.Nil(t, d.fakeIP.Load(), "synthetic admission survived device removal")
+		require.True(t, d.dnsResumeAfterFirewall, "stale DNS admission state survived device removal")
+		require.Zero(t, d.dnsBoundIfIndex, "stale bound ifindex survived device removal")
+		require.True(t, d.planOn, "pool firewall was discarded")
+		require.True(t, d.planPending, "device recovery was not scheduled")
+		require.True(t, d.dependenciesPending, "device recovery was not scheduled")
 	}
-	if got := logs.String(); strings.Count(got, "primary LAN interface missing; FakeIP DNS fenced") != 1 ||
-		!strings.Contains(got, "interface=kp-test-missing") {
-		t.Fatalf("missing-device diagnostic was absent or repeated: %s", got)
-	}
+	got := logs.String()
+	require.Equal(t, 1, strings.Count(got, "primary LAN interface missing; FakeIP DNS fenced"), "missing-device diagnostic was absent or repeated: %s", got)
+	require.Contains(t, got, "interface=kp-test-missing", "missing-device diagnostic was absent or repeated")
 }
 
 func TestFakeIPBoundDNSStaysFencedAcrossFailedInstallAndRetry(t *testing.T) {
@@ -294,9 +269,7 @@ func TestFakeIPBoundDNSStaysFencedAcrossFailedInstallAndRetry(t *testing.T) {
 	d.dnsBoundIfIndex, d.topology.PrimaryIfIndex = 43, 43
 	d.topology.Ingress.Interfaces = d.plan.Interfaces
 	d.dns = dnsfront.New(dnsfront.Config{Listen: "127.0.0.1:0", Admission: &d.dnsAdmission})
-	if err := d.dns.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.dns.Start())
 	t.Cleanup(func() { _ = d.dns.Close() })
 	d.dnsAdmission.Resume()
 	d.fenceFakeIPRecoveryLocked() // Both sockets are now bound, but not admitted.
@@ -305,13 +278,11 @@ func TestFakeIPBoundDNSStaysFencedAcrossFailedInstallAndRetry(t *testing.T) {
 		full:  watchdogRunner{missing: true, dropAfterInsert: true},
 	}
 	d.opt.Firewall.Run = runner
-	if err := d.installFirewall(t.Context()); err == nil || !strings.Contains(err.Error(), "verify FakeIP interception") {
-		t.Fatalf("full firewall verification failed to notice a lost redirect: %v", err)
-	}
+	require.ErrorContains(t, d.installFirewall(t.Context()), "verify FakeIP interception", "full firewall verification failed to notice a lost redirect")
 	d.discardUnsafePlanLocked(t.Context())
-	if !runner.detachedRedirect || !runner.guard.reject || !runner.guard.jump {
-		t.Fatal("stale redirects were not detached, or the pool guard was removed")
-	}
+	require.True(t, runner.detachedRedirect, "stale redirects were not detached")
+	require.True(t, runner.guard.reject, "the pool guard was removed")
+	require.True(t, runner.guard.jump, "the pool guard was removed")
 	// Firmware rebuild can remove the guard between attempts while the
 	// next topology snapshot is unavailable or still needs a detach retry.
 	for _, pendingDetach := range []bool{false, true} {
@@ -320,20 +291,21 @@ func TestFakeIPBoundDNSStaysFencedAcrossFailedInstallAndRetry(t *testing.T) {
 		d.readTopology = func(*model.Config) (topology.Topology, error) {
 			return topology.Topology{}, errors.New("topology temporarily unavailable")
 		}
-		if _, ok := d.refreshTopologyLocked(t.Context()); ok || !runner.guard.verified {
-			t.Fatalf("pending detach %t: recovery did not restore the pool guard", pendingDetach)
-		}
+		_, ok := d.refreshTopologyLocked(t.Context())
+		require.False(t, ok, "pending detach %t: unexpected topology refresh success", pendingDetach)
+		require.True(t, runner.guard.verified, "pending detach %t: recovery did not restore the pool guard", pendingDetach)
 	}
 	d.readTopology = func(*model.Config) (topology.Topology, error) { return d.topology, nil }
 	runner.guard = fakeIPPoolGuardRunner{t: t}
-	if _, ok := d.refreshTopologyLocked(t.Context()); !ok || !runner.guard.verified || runner.full.applyCalls != 1 {
-		t.Fatal("bound-socket retry did not reconcile the independent guard before a full install")
-	}
+	_, ok := d.refreshTopologyLocked(t.Context())
+	require.True(t, ok, "bound-socket retry did not reconcile the independent guard before a full install")
+	require.True(t, runner.guard.verified, "bound-socket retry did not reconcile the independent guard before a full install")
+	require.Equal(t, 1, runner.full.applyCalls, "bound-socket retry did not reconcile the independent guard before a full install")
 	q := new(dns.Msg).SetQuestion("selected.test.", dns.TypeA)
 	resp, _, err := (&dns.Client{Timeout: time.Second}).ExchangeContext(t.Context(), q, d.dns.Addr())
-	if err != nil || resp.Rcode != dns.RcodeServerFailure || d.fakeIP.Load() != nil {
-		t.Fatalf("DNS admitted before the full plan passed verification: %v, %v", resp, err)
-	}
+	require.NoError(t, err, "DNS admitted before the full plan passed verification: %v", resp)
+	require.Equal(t, dns.RcodeServerFailure, resp.Rcode, "DNS admitted before the full plan passed verification: %v", resp)
+	require.Nil(t, d.fakeIP.Load(), "DNS admitted before the full plan passed verification")
 }
 
 type fakeIPRecoveryRunner struct {
@@ -360,9 +332,10 @@ type fakeIPPoolGuardRunner struct {
 
 func (r *fakeIPPoolGuardRunner) Run(_ context.Context, input, name string, args ...string) error {
 	r.t.Helper()
-	if name != "iptables" || input != "" || len(args) < 4 || strings.Join(args[:3], " ") != "-w -t filter" {
-		r.t.Fatalf("pending DNS rebind touched more than the filter pool guard: %s %v", name, args)
-	}
+	require.Equal(r.t, "iptables", name, "pending DNS rebind touched more than the filter pool guard: %s %v", name, args)
+	require.Empty(r.t, input, "pending DNS rebind touched more than the filter pool guard: %s %v", name, args)
+	require.GreaterOrEqual(r.t, len(args), 4, "pending DNS rebind touched more than the filter pool guard: %s %v", name, args)
+	require.Equal(r.t, "-w -t filter", strings.Join(args[:3], " "), "pending DNS rebind touched more than the filter pool guard: %s %v", name, args)
 	missing := &exec.ExitError{Stderr: []byte("Bad rule (does a matching rule exist in that chain?)")}
 	switch strings.Join(args[3:], " ") {
 	case "-C KEENPROXY_QUIC -d 198.18.0.0/15 -j REJECT":
@@ -380,9 +353,7 @@ func (r *fakeIPPoolGuardRunner) Run(_ context.Context, input, name string, args 
 		}
 		r.chain = true
 	case "-I KEENPROXY_QUIC 1 -d 198.18.0.0/15 -j REJECT":
-		if !r.chain {
-			r.t.Fatal("inserted rejection before creating the chain")
-		}
+		require.True(r.t, r.chain, "inserted rejection before creating the chain")
 		r.reject = true
 	case "-C FORWARD -j KEENPROXY_QUIC":
 		if !r.jump {
@@ -390,12 +361,10 @@ func (r *fakeIPPoolGuardRunner) Run(_ context.Context, input, name string, args 
 		}
 		r.verified = r.checkedAfterInsert
 	case "-I FORWARD 1 -j KEENPROXY_QUIC":
-		if !r.reject {
-			r.t.Fatal("installed jump before the owned chain rejected the pool")
-		}
+		require.True(r.t, r.reject, "installed jump before the owned chain rejected the pool")
 		r.jump = true
 	default:
-		r.t.Fatalf("unexpected pool guard command: %v", args)
+		require.FailNowf(r.t, "unexpected pool guard command", "%v", args)
 	}
 	return nil
 }

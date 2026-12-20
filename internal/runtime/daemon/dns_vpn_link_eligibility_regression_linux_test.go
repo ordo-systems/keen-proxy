@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
 	"github.com/vishvananda/netlink"
 )
 
@@ -24,9 +25,7 @@ func TestDNSVPNLinkSyntheticEligibility(t *testing.T) {
 		{"wan_altname", &netlink.Wireguard{LinkAttrs: netlink.LinkAttrs{Name: device, AltNames: []string{wan}}}, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := dnsVPNLink(tt.link, device, lan); got != tt.want {
-				t.Errorf("link eligible = %t, want %t", got, tt.want)
-			}
+			assert.Equal(t, tt.want, dnsVPNLink(tt.link, device, lan), "link eligible")
 		})
 	}
 }

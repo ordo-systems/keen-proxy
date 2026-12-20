@@ -18,14 +18,14 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func dnsTestConnectProxy(t *testing.T, upstream net.Addr, connects *atomic.Int32) (net.Listener, int) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
 	go func() {
 		for {
@@ -68,18 +68,15 @@ func TestCheckDNSActiveCoreReadiness(t *testing.T) {
 	// and records the CONNECT before completing the synchronous DoT dial.
 	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := r.Context().Value(http.LocalAddrContextKey).(net.Addr).String()
-		if r.Method != http.MethodConnect || r.RequestURI != want {
-			t.Errorf("proxy request = %s %s, want CONNECT %s", r.Method, r.RequestURI, want)
-		} else {
+		if assert.Equal(t, http.MethodConnect, r.Method, "proxy request method") &&
+			assert.Equal(t, want, r.RequestURI, "proxy request URI") {
 			connects.Add(1)
 		}
 		http.Error(w, "fixture refuses CONNECT", http.StatusBadGateway)
 	}))
 	t.Cleanup(proxy.Close)
 	addr := proxy.Listener.Addr().(*net.TCPAddr)
-	if !addr.IP.Equal(net.IPv4(127, 0, 0, 1)) {
-		t.Fatal("proxy fixture must bind IPv4 loopback")
-	}
+	require.True(t, addr.IP.Equal(net.IPv4(127, 0, 0, 1)), "proxy fixture must bind IPv4 loopback")
 	proxy.Config.ConnState = func(_ net.Conn, state http.ConnState) {
 		if state == http.StateNew {
 			accepts.Add(1)
@@ -97,19 +94,15 @@ func TestCheckDNSActiveCoreReadiness(t *testing.T) {
 	raw, err := json.Marshal(map[string]any{"outbounds": []map[string]any{{
 		"type": "http", "tag": "vpn", "server": "127.0.0.1", "server_port": addr.Port,
 	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	d := &Daemon{cfg: cfg, log: slog.Default()}
 	d.live.Store(cfg)
-	if _, err := d.eng.Apply(raw); err != nil {
-		t.Fatal(err)
-	}
+	_, err = d.eng.Apply(raw)
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = d.eng.Close() })
 	generation := d.eng.Generation()
-	if _, _, ok := d.eng.OutboundAt("vpn", generation); !ok {
-		t.Fatal("fixture tunnel is not present in the running engine")
-	}
+	_, _, ok := d.eng.OutboundAt("vpn", generation)
+	require.True(t, ok, "fixture tunnel is not present in the running engine")
 
 	probe := func(t *testing.T, wantHits int32) {
 		t.Helper()
@@ -117,11 +110,13 @@ func TestCheckDNSActiveCoreReadiness(t *testing.T) {
 		got, err := d.CheckDNS(t.Context(), cfg.Clone())
 		gotAccepts, gotConnects := accepts.Load()-beforeAccepts, connects.Load()-beforeConnects
 		t.Logf("rcode=%s, proxy accepts=%d, CONNECT requests=%d", dns.RcodeToString[got.RCode], gotAccepts, gotConnects)
-		if err != nil || got.RCode != dns.RcodeServerFailure || got.Error != "SERVFAIL" || got.Route != "" ||
-			gotAccepts != wantHits || gotConnects != wantHits || d.eng.Generation() != generation {
-			t.Fatalf("check = %+v, %v; accepts=%d CONNECTs=%d, want SERVFAIL with no route and %d hits on each counter in the same generation",
-				got, err, gotAccepts, gotConnects, wantHits)
-		}
+		require.NoError(t, err, "check = %+v", got)
+		require.Equal(t, dns.RcodeServerFailure, got.RCode, "check = %+v", got)
+		require.Equal(t, "SERVFAIL", got.Error, "check = %+v", got)
+		require.Empty(t, got.Route, "check = %+v", got)
+		require.Equal(t, wantHits, gotAccepts, "proxy accepts")
+		require.Equal(t, wantHits, gotConnects, "proxy CONNECTs")
+		require.Equal(t, generation, d.eng.Generation(), "engine generation")
 	}
 	if !t.Run("ready", func(t *testing.T) { probe(t, 1) }) {
 		return
@@ -156,14 +151,10 @@ func testEncryptedDNSThroughEngineOutbound(t *testing.T, http2 bool) {
 	var upstreamQueries atomic.Int32
 	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamQueries.Add(1)
-		if (r.ProtoMajor == 2) != http2 {
-			t.Errorf("unexpected DoH protocol %s", r.Proto)
-		}
+		assert.Equal(t, http2, r.ProtoMajor == 2, "unexpected DoH protocol %s", r.Proto)
 		raw, _ := io.ReadAll(r.Body)
 		q := new(dns.Msg)
-		if q.Unpack(raw) != nil {
-			t.Error("bad DNS")
-		}
+		assert.NoError(t, q.Unpack(raw), "bad DNS")
 		m := new(dns.Msg)
 		m.SetReply(q)
 		raw, _ = m.Pack()
@@ -192,9 +183,8 @@ func testEncryptedDNSThroughEngineOutbound(t *testing.T, http2 bool) {
 		{"type": "http", "tag": "vpn-2", "server": "127.0.0.1", "server_port": p2},
 		{"type": "selector", "tag": compile.SubscriptionTagPrefix + "feed", "outbounds": []string{"vpn", "vpn-2"}, "interrupt_exist_connections": false},
 	}})
-	if _, err := d.eng.Apply(raw); err != nil {
-		t.Fatal(err)
-	}
+	_, err := d.eng.Apply(raw)
+	require.NoError(t, err)
 	defer d.eng.Close()
 	c := d.dnsConfig(cfg.DNS, cfg)
 	c.TLSRoots = x509.NewCertPool()
@@ -203,9 +193,9 @@ func testEncryptedDNSThroughEngineOutbound(t *testing.T, http2 bool) {
 	defer resolver.CloseIdle()
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
-	if r, _ := resolver.ResolveRaw(context.Background(), q); r.Rcode != 0 || connects.Load() != 1 {
-		t.Fatal(r, connects.Load())
-	}
+	r, _ := resolver.ResolveRaw(context.Background(), q)
+	require.Equal(t, dns.RcodeSuccess, r.Rcode, "response=%v, connects=%d", r, connects.Load())
+	require.Equal(t, int32(1), connects.Load(), "response=%v", r)
 	// During activation the new frontend must use the newly compiled selector
 	// even before the corresponding configuration is published to d.live.
 	next := cfg.Clone()
@@ -222,84 +212,67 @@ func testEncryptedDNSThroughEngineOutbound(t *testing.T, http2 bool) {
 	subDNS.TLSRoots = c.TLSRoots
 	subResolver := dnsfront.New(subDNS)
 	defer subResolver.Close()
-	if err := subResolver.Start(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, subResolver.Start())
 	d.dnsAdmission.Resume()
 	queryLive := func(name string) {
 		t.Helper()
 		query := new(dns.Msg).SetQuestion(name, dns.TypeA)
 		resp, _, err := (&dns.Client{Timeout: 2 * time.Second}).ExchangeContext(t.Context(), query, subResolver.Addr())
-		if err != nil || resp.Rcode != dns.RcodeSuccess {
-			t.Fatalf("live DNS query %s: %v, %v", name, resp, err)
-		}
+		require.NoError(t, err, "live DNS query %s", name)
+		require.Equal(t, dns.RcodeSuccess, resp.Rcode, "live DNS query %s: %v", name, resp)
 	}
 	queryLive("selector-first.example.")
 	queryLive("selector-warm.example.")
-	if connects.Load() != 2 || secondConnects.Load() != 0 {
-		t.Fatalf("expected a warm pool on the original subscription member, got CONNECT counts %d/%d", connects.Load(), secondConnects.Load())
-	}
-	if !d.eng.Select(compile.SubscriptionTagPrefix+"feed", "vpn-2") {
-		t.Fatal("could not select the second subscription member")
-	}
+	require.Equal(t, int32(2), connects.Load(), "expected a warm pool on the original subscription member")
+	require.Equal(t, int32(0), secondConnects.Load(), "expected a warm pool on the original subscription member")
+	require.True(t, d.eng.Select(compile.SubscriptionTagPrefix+"feed", "vpn-2"), "could not select the second subscription member")
 	queryLive("selector-switched.example.")
-	if connects.Load() != 2 || secondConnects.Load() != 1 {
-		t.Fatalf("live DNS did not follow subscription reselection: CONNECT counts %d/%d", connects.Load(), secondConnects.Load())
-	}
+	require.Equal(t, int32(2), connects.Load(), "live DNS did not follow subscription reselection")
+	require.Equal(t, int32(1), secondConnects.Load(), "live DNS did not follow subscription reselection")
 	// With the pool warm, replacing the engine must not reuse the previous
 	// TLS socket or send the new query through an unchecked named direct.
 	pooled := new(dns.Msg).SetQuestion("warm.example.", dns.TypeA)
-	if r, _ := resolver.ResolveRaw(t.Context(), pooled); r.Rcode != dns.RcodeSuccess || connects.Load() != 2 {
-		t.Fatalf("the DoH pool did not reuse the original proxy connection: %v, proxy connects=%d", r, connects.Load())
-	}
+	r, _ = resolver.ResolveRaw(t.Context(), pooled)
+	require.Equal(t, dns.RcodeSuccess, r.Rcode, "the DoH pool did not reuse the original proxy connection: %v", r)
+	require.Equal(t, int32(2), connects.Load(), "the DoH pool did not reuse the original proxy connection: %v", r)
 	staleQuery := d.snapshotDNSQuery(t.Context())
 	priorQueries := upstreamQueries.Load()
-	if _, err := d.eng.Apply([]byte(`{"outbounds":[{"type":"direct","tag":"vpn"}]}`)); err != nil {
-		t.Fatal(err)
-	}
+	_, err = d.eng.Apply([]byte(`{"outbounds":[{"type":"direct","tag":"vpn"}]}`))
+	require.NoError(t, err)
 	for _, ctx := range []context.Context{staleQuery, t.Context()} {
 		fresh := new(dns.Msg).SetQuestion("new-generation.example.", dns.TypeA)
-		if r, _ := resolver.ResolveRaw(ctx, fresh); r.Rcode != dns.RcodeServerFailure || upstreamQueries.Load() != priorQueries {
-			t.Fatalf("retired or unchecked outbound carried a new DoH query: %v", r)
-		}
+		r, _ := resolver.ResolveRaw(ctx, fresh)
+		require.Equal(t, dns.RcodeServerFailure, r.Rcode, "retired or unchecked outbound carried a new DoH query: %v", r)
+		require.Equal(t, priorQueries, upstreamQueries.Load(), "retired or unchecked outbound carried a new DoH query: %v", r)
 	}
-	if _, err := d.eng.Apply(raw); err != nil {
-		t.Fatal(err)
-	}
+	_, err = d.eng.Apply(raw)
+	require.NoError(t, err)
 	// With the same bootstrap destination reachable directly, a dead proxy still
 	// must cause strict failure, proving it cannot silently dial the destination.
 	ln.Close()
 	resolver.CloseIdle()
 	resolver = dnsfront.New(c)
 	defer resolver.CloseIdle()
-	if r, _ := resolver.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure {
-		t.Fatal("strict bypassed dead outbound")
-	}
+	r, _ = resolver.ResolveRaw(context.Background(), q)
+	require.Equal(t, dns.RcodeServerFailure, r.Rcode, "strict bypassed dead outbound")
 	// Disabling the configured profile leaves strict DNS blocked even though the
 	// trusted upstream remains directly reachable.
 	cfg.Connections[0].Disabled = true
 	out, err := compile.Compile(compile.Input{Config: cfg})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var compiled map[string]json.RawMessage
-	if err := json.Unmarshal(out.SingBox, &compiled); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(out.SingBox, &compiled))
 	raw, err = json.Marshal(map[string]json.RawMessage{"outbounds": compiled["outbounds"]})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := d.eng.Apply(raw); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
+	_, err = d.eng.Apply(raw)
+	require.NoError(t, err)
 	resolver.CloseIdle()
 	c = d.dnsConfig(cfg.DNS, cfg)
 	c.TLSRoots = x509.NewCertPool()
 	c.TLSRoots.AddCert(upstream.Certificate())
 	resolver = dnsfront.New(c)
 	defer resolver.CloseIdle()
-	if r, _ := resolver.ResolveRaw(context.Background(), q); r.Rcode != dns.RcodeServerFailure || connects.Load() != 2 {
-		t.Fatal("strict bypassed disabled outbound", r, connects.Load())
-	}
+	r, _ = resolver.ResolveRaw(context.Background(), q)
+	require.Equal(t, dns.RcodeServerFailure, r.Rcode, "strict bypassed disabled outbound: %v", r)
+	require.Equal(t, int32(2), connects.Load(), "strict bypassed disabled outbound: %v", r)
 }

@@ -10,6 +10,9 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip/geoiptest"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -20,24 +23,16 @@ func TestGeoLookupOfflineRegression(t *testing.T) {
 	fixture := func(id, prefix, code string) string {
 		t.Helper()
 		path := filepath.Join(dir, id+".mmdb")
-		if err := os.WriteFile(path, nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := geoiptest.WriteTestDB(path, map[string]string{prefix: code}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(path, nil, 0o600))
+		require.NoError(t, geoiptest.WriteTestDB(path, map[string]string{prefix: code}))
 		return path
 	}
 	member := func(id, prefix, code string) geoip.Member {
 		t.Helper()
 		db, err := geoip.Open(fixture(id, prefix, code))
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		t.Cleanup(func() {
-			if err := db.Close(); err != nil {
-				t.Error(err)
-			}
+			assert.NoError(t, db.Close())
 		})
 		return geoip.Member{ID: id, DB: db}
 	}
@@ -89,13 +84,12 @@ func TestGeoLookupOfflineRegression(t *testing.T) {
 	check := func(t *testing.T, d *Daemon, id string, want GeoLookup, wantErr string) GeoLookup {
 		t.Helper()
 		got, err := d.LookupGeo(ip, id)
-		message := ""
-		if err != nil {
-			message = err.Error()
+		if wantErr == "" {
+			require.NoError(t, err, "LookupGeo(%q)", id)
+		} else {
+			require.EqualError(t, err, wantErr, "LookupGeo(%q)", id)
 		}
-		if message != wantErr || !reflect.DeepEqual(got, want) {
-			t.Fatalf("LookupGeo(%q) = (%+v, %v); want (%+v, %q)", id, got, err, want, wantErr)
-		}
+		require.Equal(t, want, got, "LookupGeo(%q)", id)
 		return got
 	}
 	t.Run("all enabled in config order", func(t *testing.T) {
@@ -117,14 +111,13 @@ func TestGeoLookupOfflineRegression(t *testing.T) {
 	})
 	t.Run("local open failure is a result not a selection error", func(t *testing.T) {
 		got, err := d.LookupGeo(ip, "no-file")
-		if err != nil || len(got.Results) != 1 {
-			t.Fatalf("LookupGeo local failure = (%+v, %v)", got, err)
-		}
+		require.NoError(t, err, "LookupGeo local failure")
+		require.Len(t, got.Results, 1, "LookupGeo local failure = %+v", got)
 		detail := got.Results[0].Error
 		want := GeoLookup{IP: normalized, Results: []GeoLookupResult{{ID: "no-file", Name: "no-file", Kind: "country", Error: detail}}}
-		if !strings.HasPrefix(detail, "database failed to open: ") || !strings.Contains(detail, localMissing) || !reflect.DeepEqual(got, want) {
-			t.Errorf("LookupGeo local failure = %+v; want a local open diagnostic for no-file", got)
-		}
+		assert.True(t, strings.HasPrefix(detail, "database failed to open: "), "LookupGeo local failure = %+v; want a local open diagnostic for no-file", got)
+		assert.Contains(t, detail, localMissing, "LookupGeo local failure = %+v", got)
+		assert.Equal(t, want, got)
 	})
 	t.Run("unknown versus not loaded", func(t *testing.T) {
 		check(t, d, "unknown", empty, `unknown database "unknown"`)
@@ -151,8 +144,8 @@ func TestGeoLookupOfflineRegression(t *testing.T) {
 			<-start
 			for range 64 {
 				got, err := d.LookupGeo(ip, "")
-				if err != nil || !reflect.DeepEqual(got, all) && !reflect.DeepEqual(got, empty) {
-					t.Errorf("LookupGeo returned a partial snapshot: (%+v, %v)", got, err)
+				if !assert.NoError(t, err, "LookupGeo returned a partial snapshot: (%+v, %v)", got, err) ||
+					!assert.True(t, reflect.DeepEqual(got, all) || reflect.DeepEqual(got, empty), "LookupGeo returned a partial snapshot: (%+v, %v)", got, err) {
 					return
 				}
 			}
@@ -195,9 +188,7 @@ func TestGeoRecoveryReadinessRegression(t *testing.T) {
 			d := &Daemon{geoRuntime: geoRuntime{geo: geoState{countryErr: tc.countryErr, categoryErr: tc.categoryErr}}}
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			if got := d.geoRecoveryReadyLocked(tc.cfg); got != tc.want {
-				t.Errorf("geo recovery readiness = %t; want %t", got, tc.want)
-			}
+			assert.Equal(t, tc.want, d.geoRecoveryReadyLocked(tc.cfg), "geo recovery readiness")
 		})
 	}
 }

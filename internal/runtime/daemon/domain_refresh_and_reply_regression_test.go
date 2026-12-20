@@ -2,12 +2,9 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +13,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/require"
 )
 
 func domainRefreshReplyFixture(t *testing.T) (*Daemon, *model.Config) {
@@ -44,7 +42,7 @@ func domainRefreshReplyAwait[T any](t *testing.T, ch <-chan T) T {
 	case v := <-ch:
 		return v
 	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for fixture event")
+		require.FailNow(t, "timed out waiting for fixture event")
 		var zero T
 		return zero
 	}
@@ -96,9 +94,8 @@ func TestPrepareDomainRefreshNamesKeepsFirstOccurrence(t *testing.T) {
 	input := []string{"ZETA.Applied.TEST.", "zeta.applied.test", "ALPHA.applied.test.", "ZETA.Applied.TEST."}
 	want := []string{"zeta.applied.test", "alpha.applied.test"}
 	got, err := prepareDomainRefreshNames(cfg, input, false)
-	if err != nil || !reflect.DeepEqual(got, want) {
-		t.Fatalf("prepared names = %q, err = %v; want %q", got, err, want)
-	}
+	require.NoError(t, err)
+	require.Equal(t, want, got, "prepared names")
 }
 
 func TestDomainRefreshBatchRegression(t *testing.T) {
@@ -124,12 +121,11 @@ func TestDomainRefreshBatchRegression(t *testing.T) {
 				ctx, cancel := context.WithCancel(t.Context())
 				cancel()
 				st, err := d.RefreshDomains(ctx, tc.names, tc.preview)
-				if err == nil || !strings.Contains(err.Error(), tc.want) || !reflect.DeepEqual(st, DomainStatus{}) {
-					t.Fatalf("status=%+v err=%v, want zero status and %q", st, err, tc.want)
-				}
-				if len(d.domainSlots) != 0 || len(d.domainWake) != 0 || len(d.domains.Snapshot(nil)) != 0 {
-					t.Fatal("rejected batch consumed a slot, woke the scheduler, or reached the cache")
-				}
+				require.ErrorContains(t, err, tc.want, "status=%+v", st)
+				require.Equal(t, DomainStatus{}, st)
+				require.Empty(t, d.domainSlots, "rejected batch consumed a slot")
+				require.Empty(t, d.domainWake, "rejected batch woke the scheduler")
+				require.Empty(t, d.domains.Snapshot(nil), "rejected batch reached the cache")
 			})
 		}
 	})
@@ -142,30 +138,36 @@ func TestDomainRefreshBatchRegression(t *testing.T) {
 		const name, ip = "applied.test", "192.0.2.8"
 		d.observeDomain(name, dnsAnswer(name+".", 300, ip), now)
 		preview, err := d.RefreshDomains(t.Context(), []string{"DRAFT.TEST.", "draft.test # duplicate"}, true)
-		if err != nil || preview.Application != "preview" || preview.Conflicts == nil || !preview.WrittenAt.IsZero() ||
-			len(preview.Records) != 1 || preview.Records[0].Name != "draft.test" ||
-			preview.Records[0].Error != "DNS: SERVFAIL" || len(preview.Records[0].Addresses) != 0 {
-			t.Fatalf("preview = %+v, %v", preview, err)
-		}
-		if live := d.domains.Snapshot(nil); len(live) != 1 || live[0].Name != name || live[0].Error != "" {
-			t.Fatalf("preview reached the live cache: %+v", live)
-		}
-		if files, err := os.ReadDir(d.opt.RuleSetDir); err != nil || len(files) != 0 {
-			t.Fatalf("preview touched publication: %v, %v", files, err)
-		}
+		require.NoError(t, err, "preview = %+v", preview)
+		require.Equal(t, "preview", preview.Application, "preview = %+v", preview)
+		require.NotNil(t, preview.Conflicts, "preview = %+v", preview)
+		require.True(t, preview.WrittenAt.IsZero(), "preview = %+v", preview)
+		require.Len(t, preview.Records, 1, "preview = %+v", preview)
+		require.Equal(t, "draft.test", preview.Records[0].Name, "preview = %+v", preview)
+		require.Equal(t, "DNS: SERVFAIL", preview.Records[0].Error, "preview = %+v", preview)
+		require.Empty(t, preview.Records[0].Addresses, "preview = %+v", preview)
+		liveSnap := d.domains.Snapshot(nil)
+		require.Len(t, liveSnap, 1, "preview reached the live cache: %+v", liveSnap)
+		require.Equal(t, name, liveSnap[0].Name, "preview reached the live cache: %+v", liveSnap)
+		require.Empty(t, liveSnap[0].Error, "preview reached the live cache: %+v", liveSnap)
+		files, err := os.ReadDir(d.opt.RuleSetDir)
+		require.NoError(t, err, "preview touched publication: %v", files)
+		require.Empty(t, files, "preview touched publication")
 		live, err := d.RefreshDomains(t.Context(), []string{"APPLIED.TEST."}, false)
-		if err != nil || live.Application != "files_written_reload_pending" || live.WrittenAt.IsZero() ||
-			len(live.Records) != 1 || live.Records[0].Name != name || live.Records[0].Error != "DNS: SERVFAIL" {
-			t.Fatalf("applied refresh = %+v, %v", live, err)
-		}
+		require.NoError(t, err, "applied refresh = %+v", live)
+		require.Equal(t, "files_written_reload_pending", live.Application, "applied refresh = %+v", live)
+		require.False(t, live.WrittenAt.IsZero(), "applied refresh = %+v", live)
+		require.Len(t, live.Records, 1, "applied refresh = %+v", live)
+		require.Equal(t, name, live.Records[0].Name, "applied refresh = %+v", live)
+		require.Equal(t, "DNS: SERVFAIL", live.Records[0].Error, "applied refresh = %+v", live)
 		r := live.Records[0]
-		if len(r.Addresses) != 1 || r.Addresses[0].IP != ip || !r.CheckedAt.Equal(now) || !r.AttemptedAt.After(now) {
-			t.Fatalf("failed refresh lost or retimestamped the observed address: %+v", r)
-		}
+		require.Len(t, r.Addresses, 1, "failed refresh lost or retimestamped the observed address: %+v", r)
+		require.Equal(t, ip, r.Addresses[0].IP, "failed refresh lost or retimestamped the observed address: %+v", r)
+		require.True(t, r.CheckedAt.Equal(now), "failed refresh lost or retimestamped the observed address: %+v", r)
+		require.True(t, r.AttemptedAt.After(now), "failed refresh lost or retimestamped the observed address: %+v", r)
 		domainRefreshReplyCheckFile(t, d, `{"rules":[{"ip_cidr":["192.0.2.8/32"]}],"version":3}`)
-		if len(d.domainSlots) != 0 || len(d.domainWake) != 1 {
-			t.Fatal("refresh did not return its slot or signal the scheduler")
-		}
+		require.Empty(t, d.domainSlots, "refresh did not return its slot")
+		require.Len(t, d.domainWake, 1, "refresh did not signal the scheduler")
 	})
 
 	t.Run("cancellation does not take or return someone else's slot", func(t *testing.T) {
@@ -181,10 +183,11 @@ func TestDomainRefreshBatchRegression(t *testing.T) {
 		cancel()
 		resume()
 		got := domainRefreshReplyAwait(t, done)
-		if !errors.Is(got.err, context.Canceled) || !reflect.DeepEqual(got.status, DomainStatus{}) ||
-			len(d.domainSlots) != 1 || len(d.domainWake) != 0 || len(d.domains.Snapshot(nil)) != 0 {
-			t.Fatalf("canceled admission changed state: %+v", got)
-		}
+		require.ErrorIs(t, got.err, context.Canceled, "canceled admission changed state: %+v", got)
+		require.Equal(t, DomainStatus{}, got.status, "canceled admission changed state: %+v", got)
+		require.Len(t, d.domainSlots, 1, "canceled admission changed state: %+v", got)
+		require.Empty(t, d.domainWake, "canceled admission changed state: %+v", got)
+		require.Empty(t, d.domains.Snapshot(nil), "canceled admission changed state: %+v", got)
 	})
 
 	t.Run("replacement stays the error when admitted work is canceled", func(t *testing.T) {
@@ -202,28 +205,23 @@ func TestDomainRefreshBatchRegression(t *testing.T) {
 		d.live.Store(&model.Config{})
 		resume()
 		got := domainRefreshReplyAwait(t, done)
-		if got.err == nil || got.err.Error() != "configuration changed" || !reflect.DeepEqual(got.status, DomainStatus{}) {
-			t.Fatalf("replacement lost priority: %+v", got)
-		}
-		if !errors.Is(ctx.Err(), context.Canceled) {
-			t.Fatal("the admitted worker did not cancel its context")
-		}
-		if len(d.domainSlots) != 0 || len(d.domainWake) != 1 || len(d.domains.Snapshot(nil)) != 0 {
-			t.Fatal("replacement returned before the admitted canceled worker's cleanup")
-		}
+		require.EqualError(t, got.err, "configuration changed", "replacement lost priority: %+v", got)
+		require.Equal(t, DomainStatus{}, got.status, "replacement lost priority: %+v", got)
+		require.ErrorIs(t, ctx.Err(), context.Canceled, "the admitted worker did not cancel its context")
+		require.Empty(t, d.domainSlots, "replacement returned before the admitted canceled worker's cleanup")
+		require.Len(t, d.domainWake, 1, "replacement returned before the admitted canceled worker's cleanup")
+		require.Empty(t, d.domains.Snapshot(nil), "replacement returned before the admitted canceled worker's cleanup")
 	})
 }
 
 func domainRefreshReplyCheckFile(t *testing.T, d *Daemon, want string) {
 	t.Helper()
 	files, err := os.ReadDir(d.opt.RuleSetDir)
-	if err != nil || len(files) != 1 {
-		t.Fatalf("rule files = %v, %v; want one", files, err)
-	}
+	require.NoError(t, err, "rule files = %v", files)
+	require.Len(t, files, 1, "rule files = %v", files)
 	data, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, files[0].Name()))
-	if err != nil || string(data) != want {
-		t.Fatalf("rule file = %s, %v; want %s", data, err, want)
-	}
+	require.NoError(t, err)
+	require.Equal(t, want, string(data), "rule file")
 }
 
 func TestDomainReplyPublicationRegression(t *testing.T) {
@@ -233,10 +231,13 @@ func TestDomainReplyPublicationRegression(t *testing.T) {
 		missing := d.observeDomainReply("applied.test.", dnsAnswer("applied.test.", 300, "192.0.2.10"), now)
 		d.domainFallback.Store(compile.NewDNSFallbackMatcher(cfg))
 		unmatched := d.observeDomainReply("unapplied.test.", dnsAnswer("unapplied.test.", 300, "192.0.2.11"), now)
-		if missing.Check != nil || missing.Publish != nil || unmatched.Check != nil || unmatched.Publish != nil ||
-			len(d.domains.Snapshot(nil)) != 0 || len(d.domainWake) != 0 || len(d.domainUrgent) != 0 {
-			t.Fatal("unmatched reply was observed, checked, or published")
-		}
+		require.Nil(t, missing.Check, "unmatched reply was observed, checked, or published")
+		require.Nil(t, missing.Publish, "unmatched reply was observed, checked, or published")
+		require.Nil(t, unmatched.Check, "unmatched reply was observed, checked, or published")
+		require.Nil(t, unmatched.Publish, "unmatched reply was observed, checked, or published")
+		require.Empty(t, d.domains.Snapshot(nil), "unmatched reply was observed, checked, or published")
+		require.Empty(t, d.domainWake, "unmatched reply was observed, checked, or published")
+		require.Empty(t, d.domainUrgent, "unmatched reply was observed, checked, or published")
 	})
 
 	t.Run("empty zero TTL and over-limit are distinct outcomes", func(t *testing.T) {
@@ -258,9 +259,11 @@ func TestDomainReplyPublicationRegression(t *testing.T) {
 					msg.Answer = append(msg.Answer, dnsAnswer("applied.test.", tc.ttl, fmt.Sprintf("192.0.2.%d", i)).Answer[0])
 				}
 				route := d.observeDomainReply("applied.test.", msg, time.Now())
-				if (route.Check != nil) != tc.check || (route.Check != nil && route.Check()) || route.Publish != nil {
-					t.Fatalf("unexpected answer route: check=%v publish=%v", route.Check != nil, route.Publish != nil)
+				require.Equal(t, tc.check, route.Check != nil, "unexpected answer route: check=%v publish=%v", route.Check != nil, route.Publish != nil)
+				if route.Check != nil {
+					require.False(t, route.Check(), "unexpected answer route: check=%v publish=%v", route.Check != nil, route.Publish != nil)
 				}
+				require.Nil(t, route.Publish, "unexpected answer route: check=%v publish=%v", route.Check != nil, route.Publish != nil)
 			})
 		}
 	})
@@ -272,47 +275,36 @@ func TestDomainReplyPublicationRegression(t *testing.T) {
 		now := time.Now().Add(-time.Second)
 		msg := dnsAnswer(name+".", 300, ip)
 		route := d.observeDomainReply(name+".", msg, now)
-		if route.Check == nil || route.Check() || route.Publish == nil || len(d.domainUrgent) != 0 {
-			t.Fatal("missing rule sets should deny admission and offer deferred publication")
-		}
+		require.NotNil(t, route.Check, "missing rule sets should deny admission and offer deferred publication")
+		require.False(t, route.Check(), "missing rule sets should deny admission and offer deferred publication")
+		require.NotNil(t, route.Publish, "missing rule sets should deny admission and offer deferred publication")
+		require.Empty(t, d.domainUrgent, "missing rule sets should deny admission and offer deferred publication")
 		live := d.Domains()
-		if len(live.Records) != 1 {
-			t.Fatalf("matched observation was not recorded: %+v", live)
-		}
+		require.Len(t, live.Records, 1, "matched observation was not recorded: %+v", live)
 		r := live.Records[0]
-		if r.Name != name || r.Source != "observed" || !r.ObservedAt.Equal(now) ||
-			len(r.Addresses) != 1 || r.Addresses[0].IP != ip || !r.Addresses[0].ExpiresAt.Equal(now.Add(300*time.Second)) {
-			t.Fatalf("observation did not retain the wire receipt and address: %+v", r)
-		}
+		require.Equal(t, name, r.Name, "observation did not retain the wire receipt and address: %+v", r)
+		require.Equal(t, "observed", r.Source, "observation did not retain the wire receipt and address: %+v", r)
+		require.True(t, r.ObservedAt.Equal(now), "observation did not retain the wire receipt and address: %+v", r)
+		require.Len(t, r.Addresses, 1, "observation did not retain the wire receipt and address: %+v", r)
+		require.Equal(t, ip, r.Addresses[0].IP, "observation did not retain the wire receipt and address: %+v", r)
+		require.True(t, r.Addresses[0].ExpiresAt.Equal(now.Add(300*time.Second)), "observation did not retain the wire receipt and address: %+v", r)
 		var calls sync.WaitGroup
 		for range 8 {
 			calls.Go(route.Publish)
 		}
 		calls.Wait()
-		if len(d.domainUrgent) != 1 {
-			t.Fatal("first answer did not request publication")
-		}
+		require.Len(t, d.domainUrgent, 1, "first answer did not request publication")
 		<-d.domainUrgent
 		route.Publish()
-		if len(d.domainUrgent) != 0 {
-			t.Fatal("same outstanding request queued another wake")
-		}
-		if !d.flushDomains() {
-			t.Fatal("pending rule publication failed")
-		}
+		require.Empty(t, d.domainUrgent, "same outstanding request queued another wake")
+		require.True(t, d.flushDomains(), "pending rule publication failed")
 		domainRefreshReplyCheckFile(t, d, `{"rules":[{"ip_cidr":["192.0.2.15/32"]}],"version":3}`)
 		d.domainFirstQueued.Store(false) // Simulate the scheduler retiring its request.
 		route.Publish()
-		if len(d.domainUrgent) != 0 {
-			t.Fatal("an already published revision queued a wake")
-		}
+		require.Empty(t, d.domainUrgent, "an already published revision queued a wake")
 		next := d.observeDomainReply(name+".", dnsAnswer(name+".", 300, "192.0.2.16"), now.Add(time.Second))
-		if next.Publish == nil {
-			t.Fatal("a new cacheable revision lost its publish callback")
-		}
+		require.NotNil(t, next.Publish, "a new cacheable revision lost its publish callback")
 		next.Publish()
-		if len(d.domainUrgent) != 1 {
-			t.Fatal("an already published callback claimed the next revision's wake")
-		}
+		require.Len(t, d.domainUrgent, 1, "an already published callback claimed the next revision's wake")
 	})
 }

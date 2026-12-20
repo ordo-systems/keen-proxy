@@ -9,6 +9,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestRecordDNSBlockNormalizesHostInRoutesJournal(t *testing.T) {
@@ -37,12 +39,9 @@ func TestRecordDNSBlockNormalizesHostInRoutesJournal(t *testing.T) {
 		req := new(dns.Msg)
 		req.SetQuestion(tc.qname, dns.TypeA)
 		resp := srv.Resolve(context.Background(), req)
-		if resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
-			t.Fatalf("Resolve(%q) reply = rcode %d answers %d, want blocked A answer", tc.qname, resp.Rcode, len(resp.Answer))
-		}
-		if resp.Question[0].Name != tc.qname {
-			t.Fatalf("Resolve(%q) question name = %q, want unchanged", tc.qname, resp.Question[0].Name)
-		}
+		require.Equal(t, dns.RcodeSuccess, resp.Rcode, "Resolve(%q) reply rcode", tc.qname)
+		require.Len(t, resp.Answer, 1, "Resolve(%q) reply answers", tc.qname)
+		require.Equal(t, tc.qname, resp.Question[0].Name, "Resolve(%q) question name", tc.qname)
 	}
 
 	// Also exercise direct callback inputs that cannot be represented as normal DNS wire names.
@@ -50,14 +49,10 @@ func TestRecordDNSBlockNormalizesHostInRoutesJournal(t *testing.T) {
 	d.recordDNSBlock("bad host\r\n", "192.168.1.10:53001", "filter")
 	d.recordDNSBlock(strings.Repeat("a", 300)+".example", "192.168.1.10:53002", "filter")
 
-	if got := d.DNSInfo().Blocked; got != 5 {
-		t.Fatalf("DNSInfo().Blocked = %d, want 5", got)
-	}
+	require.Equal(t, uint64(5), d.DNSInfo().Blocked, "DNSInfo().Blocked")
 
 	entries := d.journals[journal.Routes].Find(journal.Query{Limit: 10}, nil).Entries
-	if len(entries) != 5 {
-		t.Fatalf("routes journal has %d entries, want 5", len(entries))
-	}
+	require.Len(t, entries, 5, "routes journal entries")
 	// Find returns newest-first.
 	wantHosts := []string{
 		stats.InvalidHost,
@@ -67,11 +62,8 @@ func TestRecordDNSBlockNormalizesHostInRoutesJournal(t *testing.T) {
 		"ads.example.com",
 	}
 	for i, want := range wantHosts {
-		if entries[i].Host != want {
-			t.Errorf("entry[%d].Host = %q, want %q", i, entries[i].Host, want)
-		}
-		if entries[i].Network != "dns" || entries[i].Outbound != "block" {
-			t.Errorf("entry[%d] = %+v, want Network=dns Outbound=block", i, entries[i])
-		}
+		assert.Equal(t, want, entries[i].Host, "entry[%d].Host", i)
+		assert.Equal(t, "dns", entries[i].Network, "entry[%d].Network", i)
+		assert.Equal(t, "block", entries[i].Outbound, "entry[%d].Outbound", i)
 	}
 }

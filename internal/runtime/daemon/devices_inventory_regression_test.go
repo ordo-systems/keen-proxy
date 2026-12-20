@@ -2,12 +2,13 @@ package daemon
 
 import (
 	"net/netip"
-	"reflect"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDevicesInventoryMergesEvidence(t *testing.T) {
@@ -167,9 +168,7 @@ func TestDevicesInventorySingleLANAndStaleOverlay(t *testing.T) {
 		{MAC: second, IP: "198.51.100.2", RoutingSource: "network"},
 	})
 	d.neighbors.Unique = nil
-	if got := d.Devices(); got != nil {
-		t.Fatalf("empty inventory = %+v, want nil", got)
-	}
+	require.Nil(t, d.Devices(), "empty inventory")
 }
 
 func TestDevicesInventorySnapshotOwnership(t *testing.T) {
@@ -198,9 +197,7 @@ func TestDevicesInventorySnapshotOwnership(t *testing.T) {
 	assertDeviceInventory(t, second, want)
 	*first[0].Online = true
 	first[0].Client, first[1].RouterLabel = "caller edit", "caller edit"
-	if *first[1].Online {
-		t.Fatal("editing one offline row changed another row's online state")
-	}
+	require.False(t, *first[1].Online, "editing one offline row changed another row's online state")
 	assertDeviceInventory(t, second, want)
 	assertDeviceInventory(t, d.Devices(), want)
 
@@ -214,7 +211,7 @@ func TestDevicesInventorySnapshotOwnership(t *testing.T) {
 	select {
 	case got := <-finished:
 		d.mu.Unlock()
-		t.Fatalf("inventory returned an unpublished view while the writer held the lock: %+v", got)
+		require.FailNowf(t, "inventory returned an unpublished view while the writer held the lock", "%+v", got)
 	case <-time.After(20 * time.Millisecond):
 	}
 	d.cfg.Clients[0].Name = "Revised"
@@ -231,19 +228,15 @@ func TestDevicesInventorySnapshotOwnership(t *testing.T) {
 			{MAC: pinned, IP: "192.0.2.4", Client: "Revised", Mode: model.ModeOff, RoutingSource: "ndms", RouterLabel: "Now observed"},
 		})
 	case <-time.After(time.Second):
-		t.Fatal("inventory did not return after the writer published and unlocked")
+		require.FailNow(t, "inventory did not return after the writer published and unlocked")
 	}
 	assertDeviceInventory(t, second, want)
 }
 
 func assertDeviceInventory(t *testing.T, got, want []Device) {
 	t.Helper()
-	if len(got) != len(want) {
-		t.Fatalf("inventory has %d rows, want %d: %+v", len(got), len(want), got)
-	}
+	require.Len(t, got, len(want), "inventory rows: %+v", got)
 	for i := range want {
-		if !reflect.DeepEqual(got[i], want[i]) {
-			t.Errorf("inventory row %d = %+v, want %+v", i, got[i], want[i])
-		}
+		assert.Equal(t, want[i], got[i], "inventory row %d", i)
 	}
 }

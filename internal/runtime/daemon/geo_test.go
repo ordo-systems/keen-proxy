@@ -13,11 +13,13 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip/geoiptest"
@@ -28,9 +30,7 @@ import (
 func writeGeo(t *testing.T, path string, nets map[string]string) {
 	t.Helper()
 	os.MkdirAll(filepath.Dir(path), 0o755)
-	if err := geoiptest.WriteTestDB(path, nets); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, geoiptest.WriteTestDB(path, nets))
 }
 
 // Lookups follow database priority; a disabled database can be downloaded
@@ -63,59 +63,55 @@ func TestGeoLookupAndDisabledDatabase(t *testing.T) {
 	d.mu.Unlock()
 
 	res, err := d.LookupGeo(netip.MustParseAddr("10.0.1.1"), "")
-	if err != nil || res.Country != "FI" || res.Database != "local" || len(res.Results) != 2 || res.Results[0].Country != "" {
-		t.Fatalf("all enabled: %+v %v", res, err)
-	}
-	if res, _ := d.LookupGeo(netip.MustParseAddr("10.0.0.1"), ""); res.Country != "RU" || res.Database != "dbip" {
-		t.Fatalf("priority: %+v", res)
-	}
-	if res, _ := d.LookupGeo(netip.MustParseAddr("10.0.1.1"), "remote"); !strings.Contains(res.Results[0].Error, "not downloaded") {
-		t.Fatalf("before download: %+v", res)
-	}
+	require.NoError(t, err, "all enabled")
+	require.Equal(t, "FI", res.Country, "all enabled: %+v", res)
+	require.Equal(t, "local", res.Database, "all enabled: %+v", res)
+	require.Len(t, res.Results, 2, "all enabled: %+v", res)
+	require.Empty(t, res.Results[0].Country, "all enabled: %+v", res)
+	res, _ = d.LookupGeo(netip.MustParseAddr("10.0.0.1"), "")
+	require.Equal(t, "RU", res.Country, "priority: %+v", res)
+	require.Equal(t, "dbip", res.Database, "priority: %+v", res)
+	res, _ = d.LookupGeo(netip.MustParseAddr("10.0.1.1"), "remote")
+	require.Contains(t, res.Results[0].Error, "not downloaded", "before download: %+v", res)
 	p, err := d.geo.set.Prefixes([]string{"FI"})
-	if err != nil || len(p["FI"]) != 2 || p["FI"][0].String() != "10.0.1.0/24" || p["FI"][1].String() != "10.0.2.0/23" {
-		t.Fatalf("country sets: %v %v", p, err)
-	}
+	require.NoError(t, err, "country sets")
+	require.Len(t, p["FI"], 2, "country sets: %v", p)
+	require.Equal(t, "10.0.1.0/24", p["FI"][0].String(), "country sets: %v", p)
+	require.Equal(t, "10.0.2.0/23", p["FI"][1].String(), "country sets: %v", p)
 
 	// Automatic checks skip disabled databases.
-	if err := d.updateGeo(context.Background(), "", false); err != nil || hits != 0 {
-		t.Fatalf("automatic: hits=%d err=%v", hits, err)
-	}
-	if err := d.UpdateGeo(context.Background(), "remote"); err != nil || hits != 1 {
-		t.Fatalf("manual download: hits=%d err=%v", hits, err)
-	}
-	if res, _ := d.LookupGeo(netip.MustParseAddr("10.0.1.1"), "remote"); res.Country != "DE" || res.Results[0].Enabled {
-		t.Fatalf("disabled database: %+v", res)
-	}
-	if d.geo.set.Len() != 2 {
-		t.Fatalf("disabled database must not affect routing")
-	}
+	require.NoError(t, d.updateGeo(context.Background(), "", false), "automatic")
+	require.Zero(t, hits, "automatic hits")
+	require.NoError(t, d.UpdateGeo(context.Background(), "remote"), "manual download")
+	require.Equal(t, 1, hits, "manual download hits")
+	res, _ = d.LookupGeo(netip.MustParseAddr("10.0.1.1"), "remote")
+	require.Equal(t, "DE", res.Country, "disabled database: %+v", res)
+	require.False(t, res.Results[0].Enabled, "disabled database: %+v", res)
+	require.Equal(t, 2, d.geo.set.Len(), "disabled database must not affect routing")
 	infos := d.GeoDatabases()
-	if len(infos) != 3 || !infos[2].Present || infos[2].Loaded || !infos[2].Next.IsZero() || infos[1].Name != "Local" || !infos[1].Local {
-		t.Fatalf("state: %+v", infos)
-	}
-	if err := d.UpdateGeo(context.Background(), "nope"); err == nil {
-		t.Fatal("unknown database")
-	}
-	if _, err := d.LookupGeo(netip.MustParseAddr("10.0.1.1"), "nope"); err == nil {
-		t.Fatal("unknown database in lookup")
-	}
+	require.Len(t, infos, 3, "state: %+v", infos)
+	require.True(t, infos[2].Present, "state: %+v", infos)
+	require.False(t, infos[2].Loaded, "state: %+v", infos)
+	require.True(t, infos[2].Next.IsZero(), "state: %+v", infos)
+	require.Equal(t, "Local", infos[1].Name, "state: %+v", infos)
+	require.True(t, infos[1].Local, "state: %+v", infos)
+	require.Error(t, d.UpdateGeo(context.Background(), "nope"), "unknown database")
+	_, err = d.LookupGeo(netip.MustParseAddr("10.0.1.1"), "nope")
+	require.Error(t, err, "unknown database in lookup")
 
 	// Removing a custom database deletes its download on the next check.
 	d.mu.Lock()
 	d.cfg = &model.Config{GeoIP: model.GeoIP{Databases: cfg.GeoIP.Databases[:2]}}
 	d.mu.Unlock()
 	d.updateGeo(context.Background(), "", false)
-	if _, err := os.Stat(d.geoStore.Path("remote")); err == nil {
-		t.Fatal("file of removed database remains")
-	}
-	if _, err := os.Stat(d.geoStore.Path("dbip")); err != nil {
-		t.Fatal("built-in database file was removed")
-	}
+	_, err = os.Stat(d.geoStore.Path("remote"))
+	require.Error(t, err, "file of removed database remains")
+	_, err = os.Stat(d.geoStore.Path("dbip"))
+	require.NoError(t, err, "built-in database file was removed")
 	info := d.geoInfoLocked()
-	if !info.Loaded || info.Active != 2 || len(info.Attributions) != 1 {
-		t.Fatalf("summary: %+v", info)
-	}
+	require.True(t, info.Loaded, "summary: %+v", info)
+	require.Equal(t, 2, info.Active, "summary: %+v", info)
+	require.Len(t, info.Attributions, 1, "summary: %+v", info)
 }
 
 // Category databases never answer country lookups; their labels are unioned
@@ -137,26 +133,26 @@ func TestGeoCategoryDatabases(t *testing.T) {
 	defer d.mu.Unlock()
 	d.cfg = cfg
 	d.reloadGeoLocked(cfg)
-	if cc, id := d.geo.set.Country(netip.MustParseAddr("10.0.1.1")); cc != "RU" || id != "local" {
-		t.Fatalf("country: %s %s", cc, id)
-	}
+	cc, id := d.geo.set.Country(netip.MustParseAddr("10.0.1.1"))
+	require.Equal(t, "RU", cc)
+	require.Equal(t, "local", id)
 	os.MkdirAll(d.opt.RuleSetDir, 0o755)
-	if err := d.writeCategorySetsLocked([]string{"RU-BLOCKED"}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.writeCategorySetsLocked([]string{"RU-BLOCKED"}))
 	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "geocat-ru-blocked.json"))
-	if err != nil || !strings.Contains(string(raw), "10.0.1.0/24") || !strings.Contains(string(raw), "10.0.2.0/24") {
-		t.Fatalf("category set: %s %v", raw, err)
-	}
+	require.NoError(t, err, "category set")
+	require.Contains(t, string(raw), "10.0.1.0/24", "category set")
+	require.Contains(t, string(raw), "10.0.2.0/24", "category set")
 	d.mu.Unlock()
 	res, err := d.LookupGeo(netip.MustParseAddr("10.0.1.1"), "")
 	d.mu.Lock()
-	if err != nil || res.Country != "RU" || res.Database != "local" || strings.Join(res.Categories, ",") != "RU-BLOCKED,TELEGRAM" || res.Results[0].Kind != "category" {
-		t.Fatalf("lookup: %+v %v", res, err)
-	}
-	if info := d.geoInfoLocked(); info.Active != 1 || info.Categories != 2 {
-		t.Fatalf("summary: %+v", info)
-	}
+	require.NoError(t, err, "lookup")
+	require.Equal(t, "RU", res.Country, "lookup: %+v", res)
+	require.Equal(t, "local", res.Database, "lookup: %+v", res)
+	require.Equal(t, []string{"RU-BLOCKED", "TELEGRAM"}, res.Categories, "lookup: %+v", res)
+	require.Equal(t, "category", res.Results[0].Kind, "lookup: %+v", res)
+	info := d.geoInfoLocked()
+	require.Equal(t, 1, info.Active, "summary: %+v", info)
+	require.Equal(t, 2, info.Categories, "summary: %+v", info)
 }
 
 // An upgraded router keeps the single-database layout's file until the first
@@ -174,20 +170,18 @@ func TestGeoLegacyFileAndPrune(t *testing.T) {
 	d.adoptLegacyGeo(cfg)
 	d.reloadGeoLocked(cfg)
 	d.mu.Unlock()
-	if cc, id := d.geo.set.Country(netip.MustParseAddr("10.1.1.1")); cc != "RU" || id != "dbip" {
-		t.Fatalf("adopted database: %q %q", cc, id)
-	}
-	if _, err := os.Stat(legacy); err == nil {
-		t.Fatal("legacy file remains")
-	}
+	cc, id := d.geo.set.Country(netip.MustParseAddr("10.1.1.1"))
+	require.Equal(t, "RU", cc, "adopted database")
+	require.Equal(t, "dbip", id, "adopted database")
+	_, err := os.Stat(legacy)
+	require.Error(t, err, "legacy file remains")
 
 	// A local entry points at a file downloaded under a removed ID.
 	writeGeo(t, d.geoStore.Path("old"), map[string]string{"10.0.0.0/8": "FI"})
 	os.WriteFile(filepath.Join(d.geoStore.Dir, "old.json"), []byte("{}"), 0o600)
 	d.pruneGeo([]model.GeoIPDatabase{{ID: "mine", File: d.geoStore.Path("old"), Enabled: true}})
-	if _, err := os.Stat(d.geoStore.Path("old")); err != nil {
-		t.Fatal("referenced managed file was pruned")
-	}
+	_, err = os.Stat(d.geoStore.Path("old"))
+	require.NoError(t, err, "referenced managed file was pruned")
 }
 
 // A download reloads databases enabled by an Apply that ran meanwhile, and
@@ -199,9 +193,7 @@ func TestGeoUpdateUsesCurrentConfig(t *testing.T) {
 	writeGeo(t, remote, map[string]string{"10.0.0.0/8": "DE"})
 	raw, _ := os.ReadFile(remote)
 	off, err := model.Parse([]byte("{}"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	on := *off
 	off.GeoIP.Databases = []model.GeoIPDatabase{{ID: "remote"}}
 	on.GeoIP.Databases = []model.GeoIPDatabase{{ID: "remote", Enabled: true}}
@@ -222,12 +214,10 @@ func TestGeoUpdateUsesCurrentConfig(t *testing.T) {
 	os.WriteFile(ruleSets, nil, 0o644)
 
 	err = d.UpdateGeo(context.Background(), "remote")
-	if err == nil || !strings.Contains(err.Error(), "routing rule sets") {
-		t.Fatalf("want rule-set error, got %v", err)
-	}
-	if cc, id := d.geo.set.Country(netip.MustParseAddr("10.1.1.1")); cc != "DE" || id != "remote" {
-		t.Fatalf("database enabled during download is not loaded: %q %q", cc, id)
-	}
+	require.ErrorContains(t, err, "routing rule sets", "want rule-set error")
+	cc, id := d.geo.set.Country(netip.MustParseAddr("10.1.1.1"))
+	require.Equal(t, "DE", cc, "database enabled during download is not loaded")
+	require.Equal(t, "remote", id, "database enabled during download is not loaded")
 }
 
 // A local database pointing at the legacy file keeps it in place.
@@ -240,12 +230,10 @@ func TestGeoLegacyFileUsedLocally(t *testing.T) {
 		{ID: "local", File: legacy, Enabled: true},
 	}}}
 	d.adoptLegacyGeo(cfg)
-	if _, err := os.Stat(legacy); err != nil {
-		t.Fatal("legacy file used by a local database was moved")
-	}
-	if _, err := os.Stat(d.geoStore.Path("dbip")); err == nil {
-		t.Fatal("legacy file was adopted by dbip")
-	}
+	_, err := os.Stat(legacy)
+	require.NoError(t, err, "legacy file used by a local database was moved")
+	_, err = os.Stat(d.geoStore.Path("dbip"))
+	require.Error(t, err, "legacy file was adopted by dbip")
 }
 
 // A database installed before its state save failed is still loaded.
@@ -258,9 +246,7 @@ func TestGeoUpdateLoadsFileDespiteStateError(t *testing.T) {
 	defer srv.Close()
 	d.geoStore.Client = srv.Client()
 	cfg, err := model.Parse([]byte("{}"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	cfg.GeoIP.Databases = []model.GeoIPDatabase{{ID: "remote", URL: srv.URL + "/r.mmdb", Enabled: true}}
 	d.mu.Lock()
 	d.cfg = cfg
@@ -268,12 +254,10 @@ func TestGeoUpdateLoadsFileDespiteStateError(t *testing.T) {
 	// A directory in place of the state file makes saving it fail.
 	os.MkdirAll(filepath.Join(d.geoStore.Dir, "remote.json"), 0o755)
 
-	if err := d.UpdateGeo(context.Background(), "remote"); err == nil {
-		t.Fatal("want state save error")
-	}
-	if cc, id := d.geo.set.Country(netip.MustParseAddr("10.1.1.1")); cc != "DE" || id != "remote" {
-		t.Fatalf("installed database is not loaded: %q %q", cc, id)
-	}
+	require.Error(t, d.UpdateGeo(context.Background(), "remote"), "want state save error")
+	cc, id := d.geo.set.Country(netip.MustParseAddr("10.1.1.1"))
+	require.Equal(t, "DE", cc, "installed database is not loaded")
+	require.Equal(t, "remote", id, "installed database is not loaded")
 }
 
 // writeSharedTreeMMDB writes a small finite IPv4 MMDB whose search tree shares
@@ -321,12 +305,8 @@ func writeSharedTreeMMDB(t *testing.T, path string) {
 	b.Write(binary.BigEndian.AppendUint64(nil, 1))
 	str("description")
 	b.WriteByte(0xE0)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, b.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, b.Bytes(), 0o600))
 }
 
 func TestColdStartInvalidGeoIPRecoversViaAutoUpdate(t *testing.T) {
@@ -336,9 +316,7 @@ func TestColdStartInvalidGeoIPRecoversViaAutoUpdate(t *testing.T) {
 	goodPath := filepath.Join(t.TempDir(), "good.mmdb")
 	writeGeo(t, goodPath, map[string]string{"10.0.0.0/24": "RU"})
 	goodRaw, err := os.ReadFile(goodPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	allowGood := make(chan struct{})
 	sawConditional := make(chan bool, 1)
@@ -380,13 +358,11 @@ func TestColdStartInvalidGeoIPRecoversViaAutoUpdate(t *testing.T) {
 		ETag:    `"bad"`,
 		Checked: time.Now(),
 	})
-	if err := os.WriteFile(filepath.Join(d.geoStore.Dir, "custom.json"), freshState, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(d.geoStore.Dir, "custom.json"), freshState, 0o600))
 
 	blocked := make(chan struct{}, 1)
 	d.opt.OnStartupBlocked = func() { blocked <- struct{}{} }
-	d.opt.OnStartupActive = func() { t.Error("active startup callback fired with invalid GeoIP database") }
+	d.opt.OnStartupActive = func() { assert.Fail(t, "active startup callback fired with invalid GeoIP database") }
 
 	errC := make(chan error, 1)
 	stop := sync.OnceFunc(func() { stopDaemon(t, cancel, errC) })
@@ -396,32 +372,27 @@ func TestColdStartInvalidGeoIPRecoversViaAutoUpdate(t *testing.T) {
 	select {
 	case <-blocked:
 	case err := <-errC:
-		t.Fatalf("daemon exited instead of entering management-only recovery: %v", err)
+		require.FailNowf(t, "daemon exited instead of entering management-only recovery", "%v", err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("management-only startup callback did not fire")
+		require.FailNow(t, "management-only startup callback did not fire")
 	}
 
 	// Management is available while interception remains inactive.
 	status := d.Status(ctx)
-	if status.Firewall || status.DNS != "" {
-		t.Fatalf("interception must stay inactive during GeoIP recovery: %+v", status)
-	}
-	if status.GeoIP.Loaded || !strings.Contains(status.GeoIP.Error, geoip.ErrTooManyNetworks.Error()) {
-		t.Fatalf("status must report GeoIP validation error: %+v", status.GeoIP)
-	}
-	if _, _, running := d.eng.Outbound(model.TargetDirect); running {
-		t.Fatal("engine must not run during management-only GeoIP recovery")
-	}
-	if len(runner.jumps) != 0 {
-		t.Fatalf("firewall jumps must stay empty during recovery: %v", runner.jumps)
-	}
+	require.False(t, status.Firewall, "interception must stay inactive during GeoIP recovery: %+v", status)
+	require.Empty(t, status.DNS, "interception must stay inactive during GeoIP recovery: %+v", status)
+	require.False(t, status.GeoIP.Loaded, "status must report GeoIP validation error: %+v", status.GeoIP)
+	require.Contains(t, status.GeoIP.Error, geoip.ErrTooManyNetworks.Error(), "status must report GeoIP validation error: %+v", status.GeoIP)
+	_, _, running := d.eng.Outbound(model.TargetDirect)
+	require.False(t, running, "engine must not run during management-only GeoIP recovery")
+	require.Empty(t, runner.jumps, "firewall jumps must stay empty during recovery")
 	dbs := d.GeoDatabases()
-	if len(dbs) == 0 || dbs[0].ID != "custom" || dbs[0].Loaded || !dbs[0].Present || !strings.Contains(dbs[0].Error, geoip.ErrTooManyNetworks.Error()) {
-		t.Fatalf("GeoDatabases must expose invalid stored DB: %+v", dbs)
-	}
-	if got := lastAudit(t, d, "Start keenProxy without interception"); !strings.Contains(got, geoip.ErrTooManyNetworks.Error()) {
-		t.Fatalf("startup audit missing validation reason: %q", got)
-	}
+	require.NotEmpty(t, dbs, "GeoDatabases must expose invalid stored DB")
+	require.Equal(t, "custom", dbs[0].ID, "GeoDatabases must expose invalid stored DB: %+v", dbs)
+	require.False(t, dbs[0].Loaded, "GeoDatabases must expose invalid stored DB: %+v", dbs)
+	require.True(t, dbs[0].Present, "GeoDatabases must expose invalid stored DB: %+v", dbs)
+	require.Contains(t, dbs[0].Error, geoip.ErrTooManyNetworks.Error(), "GeoDatabases must expose invalid stored DB: %+v", dbs)
+	require.Contains(t, lastAudit(t, d, "Start keenProxy without interception"), geoip.ErrTooManyNetworks.Error(), "startup audit missing validation reason")
 
 	// Unblock automatic recovery update in runGeoUpdates.
 	close(allowGood)
@@ -433,17 +404,14 @@ func TestColdStartInvalidGeoIPRecoversViaAutoUpdate(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("automatic GeoIP recovery did not activate interception: %+v", st)
+			require.FailNowf(t, "automatic GeoIP recovery did not activate interception", "%+v", st)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if cond := <-sawConditional; cond {
-		t.Fatal("recovery download sent If-None-Match for an invalid stored database")
-	}
+	require.False(t, <-sawConditional, "recovery download sent If-None-Match for an invalid stored database")
 	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "geoip-ru.json"))
-	if err != nil || !strings.Contains(string(raw), "10.0.0.0/24") {
-		t.Fatalf("recovered country rule set missing expected prefix: %s %v", raw, err)
-	}
+	require.NoError(t, err, "recovered country rule set")
+	require.Contains(t, string(raw), "10.0.0.0/24", "recovered country rule set missing expected prefix")
 }
 
 func TestColdStartInvalidLocalGeoIPRecoversViaReplaceAndApply(t *testing.T) {
@@ -476,24 +444,22 @@ func TestColdStartInvalidLocalGeoIPRecoversViaReplaceAndApply(t *testing.T) {
 	select {
 	case <-blocked:
 	case err := <-errC:
-		t.Fatalf("daemon exited instead of entering management-only recovery: %v", err)
+		require.FailNowf(t, "daemon exited instead of entering management-only recovery", "%v", err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("management-only startup callback did not fire")
+		require.FailNow(t, "management-only startup callback did not fire")
 	}
 
 	// Replacing the local file in place and calling Apply must reload GeoIP and activate interception.
 	writeGeo(t, localPath, map[string]string{"10.2.0.0/24": "RU"})
-	if err := d.Apply(ctx, d.Config()); err != nil {
-		t.Fatalf("Apply after replacing local GeoIP database failed: %v", err)
-	}
+	require.NoError(t, d.Apply(ctx, d.Config()), "Apply after replacing local GeoIP database failed")
 	st := d.Status(ctx)
-	if !st.Firewall || st.DNS == "" || !st.GeoIP.Loaded || st.GeoIP.Error != "" {
-		t.Fatalf("interception did not activate after replacing local GeoIP database: %+v", st)
-	}
+	require.True(t, st.Firewall, "interception did not activate after replacing local GeoIP database: %+v", st)
+	require.NotEmpty(t, st.DNS, "interception did not activate after replacing local GeoIP database: %+v", st)
+	require.True(t, st.GeoIP.Loaded, "interception did not activate after replacing local GeoIP database: %+v", st)
+	require.Empty(t, st.GeoIP.Error, "interception did not activate after replacing local GeoIP database: %+v", st)
 	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "geoip-ru.json"))
-	if err != nil || !strings.Contains(string(raw), "10.2.0.0/24") {
-		t.Fatalf("recovered country rule set missing expected prefix: %s %v", raw, err)
-	}
+	require.NoError(t, err, "recovered country rule set")
+	require.Contains(t, string(raw), "10.2.0.0/24", "recovered country rule set missing expected prefix")
 }
 
 // writeCorruptTreeMMDB writes a minimal IPv4 MMDB that opens cleanly via Open
@@ -537,12 +503,8 @@ func writeCorruptTreeMMDB(t *testing.T, path string) {
 	b.Write(binary.BigEndian.AppendUint64(nil, 1))
 	str("description")
 	b.WriteByte(0xE0)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, b.Bytes(), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, b.Bytes(), 0o600))
 }
 
 func TestColdStartCorruptTreeGeoIPStaysInactive(t *testing.T) {
@@ -566,7 +528,7 @@ func TestColdStartCorruptTreeGeoIPStaysInactive(t *testing.T) {
 	d := newMemoryDaemon(t, path, runner)
 	blocked := make(chan struct{}, 1)
 	d.opt.OnStartupBlocked = func() { blocked <- struct{}{} }
-	d.opt.OnStartupActive = func() { t.Error("active startup callback fired with corrupt GeoIP tree") }
+	d.opt.OnStartupActive = func() { assert.Fail(t, "active startup callback fired with corrupt GeoIP tree") }
 
 	errC := make(chan error, 1)
 	stop := sync.OnceFunc(func() { stopDaemon(t, cancel, errC) })
@@ -576,24 +538,19 @@ func TestColdStartCorruptTreeGeoIPStaysInactive(t *testing.T) {
 	select {
 	case <-blocked:
 	case err := <-errC:
-		t.Fatalf("daemon exited instead of entering management-only recovery: %v", err)
+		require.FailNowf(t, "daemon exited instead of entering management-only recovery", "%v", err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("management-only startup callback did not fire")
+		require.FailNow(t, "management-only startup callback did not fire")
 	}
 
 	st := d.Status(ctx)
-	if st.Firewall || st.DNS != "" {
-		t.Fatalf("interception must stay inactive for corrupt GeoIP tree: %+v", st)
-	}
-	if st.GeoIP.Loaded || !strings.Contains(st.GeoIP.Error, geoip.ErrInvalidTree.Error()) {
-		t.Fatalf("status must report ErrInvalidTree: %+v", st.GeoIP)
-	}
-	if _, err := os.Stat(filepath.Join(d.opt.RuleSetDir, "geoip-ru.json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("placeholder country rule-set must not be published: %v", err)
-	}
-	if len(runner.jumps) != 0 {
-		t.Fatalf("firewall jumps must stay empty: %v", runner.jumps)
-	}
+	require.False(t, st.Firewall, "interception must stay inactive for corrupt GeoIP tree: %+v", st)
+	require.Empty(t, st.DNS, "interception must stay inactive for corrupt GeoIP tree: %+v", st)
+	require.False(t, st.GeoIP.Loaded, "status must report ErrInvalidTree: %+v", st.GeoIP)
+	require.Contains(t, st.GeoIP.Error, geoip.ErrInvalidTree.Error(), "status must report ErrInvalidTree: %+v", st.GeoIP)
+	_, err := os.Stat(filepath.Join(d.opt.RuleSetDir, "geoip-ru.json"))
+	require.ErrorIs(t, err, os.ErrNotExist, "placeholder country rule-set must not be published")
+	require.Empty(t, runner.jumps, "firewall jumps must stay empty")
 	// Automatic ticks while the local file is still invalid must not error or retry activation.
 	deadline := time.Now().Add(2 * time.Second)
 	for {
@@ -602,25 +559,21 @@ func TestColdStartCorruptTreeGeoIPStaysInactive(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 			continue
 		}
-		if err != nil {
-			t.Fatalf("automatic tick with still-invalid local DB returned error: %v", err)
-		}
+		require.NoError(t, err, "automatic tick with still-invalid local DB returned error")
 		break
 	}
 
 	// Replacing the local file and applying activates interception cleanly.
 	writeGeo(t, localPath, map[string]string{"10.3.0.0/24": "RU"})
-	if err := d.Apply(ctx, d.Config()); err != nil {
-		t.Fatalf("Apply after replacing corrupt local DB failed: %v", err)
-	}
+	require.NoError(t, d.Apply(ctx, d.Config()), "Apply after replacing corrupt local DB failed")
 	st = d.Status(ctx)
-	if !st.Firewall || st.DNS == "" || !st.GeoIP.Loaded || st.GeoIP.Error != "" {
-		t.Fatalf("interception did not activate after replacing corrupt DB: %+v", st)
-	}
+	require.True(t, st.Firewall, "interception did not activate after replacing corrupt DB: %+v", st)
+	require.NotEmpty(t, st.DNS, "interception did not activate after replacing corrupt DB: %+v", st)
+	require.True(t, st.GeoIP.Loaded, "interception did not activate after replacing corrupt DB: %+v", st)
+	require.Empty(t, st.GeoIP.Error, "interception did not activate after replacing corrupt DB: %+v", st)
 	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "geoip-ru.json"))
-	if err != nil || !strings.Contains(string(raw), "10.3.0.0/24") {
-		t.Fatalf("recovered country rule set missing expected prefix: %s %v", raw, err)
-	}
+	require.NoError(t, err, "recovered country rule set")
+	require.Contains(t, string(raw), "10.3.0.0/24", "recovered country rule set missing expected prefix")
 }
 
 func TestColdStartGeoRecoveryRetriesPendingActivationWithoutRedownload(t *testing.T) {
@@ -630,9 +583,7 @@ func TestColdStartGeoRecoveryRetriesPendingActivationWithoutRedownload(t *testin
 	goodPath := filepath.Join(t.TempDir(), "good.mmdb")
 	writeGeo(t, goodPath, map[string]string{"10.4.0.0/24": "RU"})
 	goodRaw, err := os.ReadFile(goodPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	var hits atomic.Int64
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -679,9 +630,9 @@ func TestColdStartGeoRecoveryRetriesPendingActivationWithoutRedownload(t *testin
 	select {
 	case <-blocked:
 	case err := <-errC:
-		t.Fatalf("daemon exited instead of entering management-only recovery: %v", err)
+		require.FailNowf(t, "daemon exited instead of entering management-only recovery", "%v", err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("management-only startup callback did not fire")
+		require.FailNow(t, "management-only startup callback did not fire")
 	}
 
 	// Wait for runGeoUpdates to download the valid DB and record the first transient activation failure.
@@ -696,13 +647,11 @@ func TestColdStartGeoRecoveryRetriesPendingActivationWithoutRedownload(t *testin
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("expected valid DB with 1 pending activation failure: valid=%v failures=%d blocked=%v hits=%d", validDB, failures, stillBlocked, hits.Load())
+			require.FailNowf(t, "expected valid DB with 1 pending activation failure", "valid=%v failures=%d blocked=%v hits=%d", validDB, failures, stillBlocked, hits.Load())
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	if got := hits.Load(); got != 1 {
-		t.Fatalf("expected 1 download before activation retry, got %d", got)
-	}
+	require.Equal(t, int64(1), hits.Load(), "expected 1 download before activation retry")
 
 	// Clear the transient firewall failure. Before backoff elapses, an automatic pass must not retry yet.
 	runner.fail = false
@@ -715,16 +664,12 @@ func TestColdStartGeoRecoveryRetriesPendingActivationWithoutRedownload(t *testin
 				time.Sleep(5 * time.Millisecond)
 				continue
 			}
-			if err != nil {
-				t.Fatalf("automatic pass returned error: %v", err)
-			}
+			require.NoError(t, err, "automatic pass returned error")
 			return
 		}
 	}
 	runAutoPass()
-	if st := d.Status(ctx); st.Firewall {
-		t.Fatal("activation retried before backoff elapsed")
-	}
+	require.False(t, d.Status(ctx).Firewall, "activation retried before backoff elapsed")
 
 	// Advance clock past backoff; pending activation must succeed without a second download.
 	clockMu.Lock()
@@ -732,16 +677,14 @@ func TestColdStartGeoRecoveryRetriesPendingActivationWithoutRedownload(t *testin
 	clockMu.Unlock()
 	runAutoPass()
 	st := d.Status(ctx)
-	if !st.Firewall || st.DNS == "" || !st.GeoIP.Loaded || st.GeoIP.Error != "" {
-		t.Fatalf("pending activation did not succeed after backoff: %+v", st)
-	}
-	if got := hits.Load(); got != 1 {
-		t.Fatalf("activation retry triggered an unnecessary second download: hits=%d", got)
-	}
+	require.True(t, st.Firewall, "pending activation did not succeed after backoff: %+v", st)
+	require.NotEmpty(t, st.DNS, "pending activation did not succeed after backoff: %+v", st)
+	require.True(t, st.GeoIP.Loaded, "pending activation did not succeed after backoff: %+v", st)
+	require.Empty(t, st.GeoIP.Error, "pending activation did not succeed after backoff: %+v", st)
+	require.Equal(t, int64(1), hits.Load(), "activation retry triggered an unnecessary second download")
 	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "geoip-ru.json"))
-	if err != nil || !strings.Contains(string(raw), "10.4.0.0/24") {
-		t.Fatalf("recovered country rule set missing expected prefix: %s %v", raw, err)
-	}
+	require.NoError(t, err, "recovered country rule set")
+	require.Contains(t, string(raw), "10.4.0.0/24", "recovered country rule set missing expected prefix")
 }
 
 func TestColdStartCountryRecoveryIgnoresUnusedInvalidCategoryDB(t *testing.T) {
@@ -751,9 +694,7 @@ func TestColdStartCountryRecoveryIgnoresUnusedInvalidCategoryDB(t *testing.T) {
 	goodCountryPath := filepath.Join(t.TempDir(), "good-country.mmdb")
 	writeGeo(t, goodCountryPath, map[string]string{"10.5.0.0/24": "RU"})
 	goodCountryRaw, err := os.ReadFile(goodCountryPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	// Local category DB stays invalid throughout the test, while the saved
 	// configuration only has country rules (no category selectors).
@@ -795,9 +736,9 @@ func TestColdStartCountryRecoveryIgnoresUnusedInvalidCategoryDB(t *testing.T) {
 	select {
 	case <-blocked:
 	case err := <-errC:
-		t.Fatalf("daemon exited instead of entering management-only recovery: %v", err)
+		require.FailNowf(t, "daemon exited instead of entering management-only recovery", "%v", err)
 	case <-time.After(5 * time.Second):
-		t.Fatal("management-only startup callback did not fire")
+		require.FailNow(t, "management-only startup callback did not fire")
 	}
 
 	// Repair only the country database; the unused invalid category database must not block recovery.
@@ -810,18 +751,15 @@ func TestColdStartCountryRecoveryIgnoresUnusedInvalidCategoryDB(t *testing.T) {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("country recovery stayed blocked by unused invalid category DB: %+v", st)
+			require.FailNowf(t, "country recovery stayed blocked by unused invalid category DB", "%+v", st)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	d.mu.Lock()
 	catErr := d.geo.categoryErr
 	d.mu.Unlock()
-	if !errors.Is(catErr, geoip.ErrInvalidTree) {
-		t.Fatalf("expected unused category DB to remain flagged invalid, got %v", catErr)
-	}
+	require.ErrorIs(t, catErr, geoip.ErrInvalidTree, "expected unused category DB to remain flagged invalid")
 	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "geoip-ru.json"))
-	if err != nil || !strings.Contains(string(raw), "10.5.0.0/24") {
-		t.Fatalf("recovered country rule set missing expected prefix: %s %v", raw, err)
-	}
+	require.NoError(t, err, "recovered country rule set")
+	require.Contains(t, string(raw), "10.5.0.0/24", "recovered country rule set missing expected prefix")
 }

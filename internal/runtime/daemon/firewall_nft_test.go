@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +19,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type nativeLifecycleRunner struct {
@@ -168,9 +169,7 @@ func TestReverseFirewallPreflightPreservesNativeInstallation(t *testing.T) {
 			cfg.DNS.Listen = "127.0.0.1:" + strconv.Itoa(int(port))
 			path := writeSavedConfig(t, cfg)
 			saved, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			runner := &nativeLifecycleRunner{dnsPort: port, legacyProbe: filepath.Join(t.TempDir(), "iptables")}
 			d := newMemoryDaemon(t, path, runner)
 			d.opt.Firewall.IPTables = runner.legacyProbe
@@ -180,9 +179,10 @@ func TestReverseFirewallPreflightPreservesNativeInstallation(t *testing.T) {
 			blocked, err := d.startLocked(ctx, d.applyLocked)
 			d.mu.Unlock()
 			before := d.FirewallStatus(ctx)
-			if err != nil || blocked != nil || before.State != "active" || before.Generation == nil {
-				t.Fatalf("start native: blocked=%t err=%v status=%+v", blocked != nil, err, before)
-			}
+			require.NoError(t, err, "start native: blocked=%t status=%+v", blocked != nil, before)
+			require.Nil(t, blocked, "start native: status=%+v", before)
+			require.Equal(t, "active", before.State, "start native: status=%+v", before)
+			require.NotNil(t, before.Generation, "start native: status=%+v", before)
 			d.planDetachPending = tc.detachPending
 			before = d.FirewallStatus(ctx)
 			core, dns := d.eng.Generation(), d.Status(ctx).DNS
@@ -200,26 +200,26 @@ func TestReverseFirewallPreflightPreservesNativeInstallation(t *testing.T) {
 			next.Firewall.Backend = model.FirewallBackendIPTables
 			next.DNS.Listen = "127.0.0.1:0"
 			err = d.Apply(ctx, next)
-			if !errors.Is(err, failure) {
-				t.Fatalf("reverse migration error = %v; want %v", err, failure)
-			}
+			require.ErrorIs(t, err, failure, "reverse migration error")
 			got := d.FirewallStatus(ctx)
-			if !runner.installed || runner.nftCommits != 1 || got.State != before.State || got.Backend != "nftables" ||
-				got.Generation == nil || *got.Generation != *before.Generation || d.eng.Generation() != core ||
-				d.Status(ctx).DNS != dns || releases != 0 || d.Config().Revision != next.Revision {
-				t.Fatalf("rejected migration disturbed native runtime: installed=%t commits=%d releases=%d status=%+v",
-					runner.installed, runner.nftCommits, releases, got)
-			}
+			require.True(t, runner.installed, "rejected migration disturbed native runtime: commits=%d releases=%d status=%+v", runner.nftCommits, releases, got)
+			require.Equal(t, 1, runner.nftCommits, "rejected migration disturbed native runtime: status=%+v", got)
+			require.Equal(t, before.State, got.State, "rejected migration disturbed native runtime: status=%+v", got)
+			require.Equal(t, "nftables", got.Backend, "rejected migration disturbed native runtime: status=%+v", got)
+			require.NotNil(t, got.Generation, "rejected migration disturbed native runtime: status=%+v", got)
+			require.Equal(t, *before.Generation, *got.Generation, "rejected migration disturbed native runtime: status=%+v", got)
+			require.Equal(t, core, d.eng.Generation(), "rejected migration disturbed native runtime")
+			require.Equal(t, dns, d.Status(ctx).DNS, "rejected migration disturbed native runtime")
+			require.Zero(t, releases, "rejected migration released route lease")
+			require.Equal(t, next.Revision, d.Config().Revision, "rejected migration disturbed config revision")
 			wantChecks := 1
 			if tc.missing {
 				wantChecks = 0
 			}
-			if runner.legacyChecks != wantChecks {
-				t.Fatalf("unexpected iptables-restore dry-check count %d", runner.legacyChecks)
-			}
-			if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, saved) {
-				t.Fatalf("rejected migration changed saved configuration: %v", err)
-			}
+			require.Equal(t, wantChecks, runner.legacyChecks, "unexpected iptables-restore dry-check count")
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err, "rejected migration changed saved configuration")
+			require.Equal(t, saved, raw, "rejected migration changed saved configuration")
 		})
 	}
 }
@@ -244,15 +244,20 @@ func TestNativeSingleIngressRecoversAfterInterfaceAppears(t *testing.T) {
 	d.mu.Lock()
 	blocked, err := d.startLocked(ctx, d.applyLocked)
 	d.mu.Unlock()
-	if got := d.FirewallStatus(ctx); err != nil || blocked != nil || got.State != "incomplete" ||
-		got.TablePresent == nil || !*got.TablePresent || d.Status(ctx).Firewall {
-		t.Fatalf("native startup without eligible interface: status=%+v blocked=%t err=%v", got, blocked != nil, err)
-	}
+	got := d.FirewallStatus(ctx)
+	require.NoError(t, err, "native startup without eligible interface: status=%+v blocked=%t", got, blocked != nil)
+	require.Nil(t, blocked, "native startup without eligible interface: status=%+v", got)
+	require.Equal(t, "incomplete", got.State, "native startup without eligible interface: status=%+v", got)
+	require.NotNil(t, got.TablePresent, "native startup without eligible interface: status=%+v", got)
+	require.True(t, *got.TablePresent, "native startup without eligible interface: status=%+v", got)
+	require.False(t, d.Status(ctx).Firewall, "native startup without eligible interface: status=%+v", got)
 	eligible = []string{"br-lan"}
 	d.watch(ctx)
-	if got := d.FirewallStatus(ctx); got.State != "active" || !got.Hooks["dns"] || !d.Status(ctx).Firewall || runner.nftCommits != 2 {
-		t.Fatalf("native firewall did not adopt the newly eligible ingress: status=%+v commits=%d", got, runner.nftCommits)
-	}
+	got = d.FirewallStatus(ctx)
+	require.Equal(t, "active", got.State, "native firewall did not adopt the newly eligible ingress: status=%+v commits=%d", got, runner.nftCommits)
+	require.True(t, got.Hooks["dns"], "native firewall did not adopt the newly eligible ingress: status=%+v commits=%d", got, runner.nftCommits)
+	require.True(t, d.Status(ctx).Firewall, "native firewall did not adopt the newly eligible ingress: status=%+v commits=%d", got, runner.nftCommits)
+	require.Equal(t, 2, runner.nftCommits, "native firewall did not adopt the newly eligible ingress: status=%+v", got)
 }
 
 func TestNativeFailedRollbackDetachesNewlyIneligibleIngress(t *testing.T) {
@@ -287,9 +292,7 @@ func TestNativeFailedRollbackDetachesNewlyIneligibleIngress(t *testing.T) {
 				}
 				return topology.Topology{Ingress: selection}, nil
 			}
-			if err := d.Apply(ctx, cfg); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, d.Apply(ctx, cfg))
 
 			commitFailure := errors.New("native atomic commit failed")
 			runner.commitErr = commitFailure
@@ -319,35 +322,29 @@ func TestNativeFailedRollbackDetachesNewlyIneligibleIngress(t *testing.T) {
 				draft.LAN.Interface = "br-draft"
 			}
 			var rollback *ApplyRollbackError
-			if err := d.Apply(ctx, draft); !errors.Is(err, commitFailure) || !errors.As(err, &rollback) {
-				t.Fatalf("Apply returned %v, want the failed rollback and original commit error", err)
-			}
-			if rollback.detachFailed != tc.detachFails || runner.installed != (!tc.provider || tc.detachFails) {
-				t.Fatalf("rollback: unsafe old table installed=%t, detach failed=%t", runner.installed, rollback.detachFailed)
-			}
-			if d.Config().DNS.FirefoxCanary != cfg.DNS.FirefoxCanary {
-				t.Fatal("draft config became active")
-			}
+			err := d.Apply(ctx, draft)
+			require.ErrorIs(t, err, commitFailure, "Apply should return the original commit error")
+			require.ErrorAs(t, err, &rollback, "Apply should return the failed rollback error")
+			require.Equal(t, tc.detachFails, rollback.detachFailed, "rollback: unsafe old table installed=%t", runner.installed)
+			require.Equal(t, !tc.provider || tc.detachFails, runner.installed, "rollback: detach failed=%t", rollback.detachFailed)
+			require.Equal(t, cfg.DNS.FirefoxCanary, d.Config().DNS.FirefoxCanary, "draft config became active")
 			if !tc.provider {
-				if runner.nftCommits != 3 {
-					t.Fatal("safe same-backend rollback removed the previous table")
-				}
+				require.Equal(t, 3, runner.nftCommits, "safe same-backend rollback removed the previous table")
 				runner.commitErr = nil
 				return
 			}
 			if tc.detachFails {
 				d.checkFirewallEvent(ctx, "fw4_event")
-				if !runner.installed || runner.nftCommits != 5 {
-					t.Fatalf("retry bypassed the failed detach: installed=%t attempts=%d", runner.installed, runner.nftCommits)
-				}
+				require.True(t, runner.installed, "retry bypassed the failed detach: attempts=%d", runner.nftCommits)
+				require.Equal(t, 5, runner.nftCommits, "retry bypassed the failed detach")
 			}
 			runner.commitErr = nil
 			d.watch(ctx)
 			_, applied, ok, _ := d.AppliedIngress()
-			if !runner.installed || !ok || len(applied.Interfaces) != 0 ||
-				strings.Contains(runner.lastNFTBatch, "th dport 53 redirect to :") {
-				t.Fatalf("watchdog restored a stale ingress: installed=%t ingress=%+v known=%t", runner.installed, applied, ok)
-			}
+			require.True(t, runner.installed, "watchdog restored a stale ingress: ingress=%+v known=%t", applied, ok)
+			require.True(t, ok, "watchdog restored a stale ingress: ingress=%+v", applied)
+			require.Empty(t, applied.Interfaces, "watchdog restored a stale ingress: ingress=%+v", applied)
+			require.NotContains(t, runner.lastNFTBatch, "th dport 53 redirect to :", "watchdog restored a stale ingress")
 		})
 	}
 }
@@ -365,10 +362,11 @@ func TestLegacyOpenWrtStartupDoesNotRequireNFTJSON(t *testing.T) {
 	blocked, err := d.startLocked(ctx, d.applyLocked)
 	d.mu.Unlock()
 	got := d.FirewallStatus(ctx)
-	if blocked != nil || err != nil || got.Backend != "iptables" || got.State != "active" || runner.applyCalls != 1 {
-		t.Fatalf("legacy fw4 startup needed native JSON support: blocked=%t err=%v status=%+v applies=%d",
-			blocked != nil, err, got, runner.applyCalls)
-	}
+	require.Nil(t, blocked, "legacy fw4 startup needed native JSON support: status=%+v applies=%d", got, runner.applyCalls)
+	require.NoError(t, err, "legacy fw4 startup needed native JSON support: status=%+v applies=%d", got, runner.applyCalls)
+	require.Equal(t, "iptables", got.Backend, "legacy fw4 startup needed native JSON support: status=%+v", got)
+	require.Equal(t, "active", got.State, "legacy fw4 startup needed native JSON support: status=%+v", got)
+	require.Equal(t, 1, runner.applyCalls, "legacy fw4 startup needed native JSON support: status=%+v", got)
 }
 
 func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
@@ -380,9 +378,7 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			cfg.LAN.Interface = "br-lan"
 			path := writeSavedConfig(t, cfg)
 			saved, err := os.ReadFile(path)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			runner := &nativeLifecycleRunner{watchdogRunner: watchdogRunner{missing: true}}
 			d := newMemoryDaemon(t, path, runner)
 			d.runCtx = ctx
@@ -390,9 +386,8 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			d.mu.Lock()
 			blocked, err := d.startLocked(ctx, d.applyLocked)
 			d.mu.Unlock()
-			if err != nil || blocked != nil {
-				t.Fatalf("start legacy: blocked=%t, err=%v", blocked != nil, err)
-			}
+			require.NoError(t, err, "start legacy: blocked=%t", blocked != nil)
+			require.Nil(t, blocked, "start legacy")
 			before := d.FirewallStatus(ctx)
 			core, dns := d.eng.Generation(), d.Status(ctx).DNS
 			listener := d.dns
@@ -408,9 +403,7 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			case "commit":
 				runner.commitErr = failure
 				runner.onCommit = func(string) {
-					if !runner.missing {
-						t.Error("attempted native install while the legacy jump was still attached")
-					}
+					assert.True(t, runner.missing, "attempted native install while the legacy jump was still attached")
 				}
 			}
 			next := d.Config()
@@ -421,41 +414,43 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 			next.DNS.Listen = dns
 			err = d.Apply(ctx, next)
 			if stage == "foreign_scope" {
-				if err == nil || !strings.Contains(err.Error(), "keenproxy_scope") ||
-					!runner.scopePresent || runner.scopeWrites != 0 {
-					t.Fatalf("migration did not safely reject the foreign scope: %v", err)
-				}
+				require.ErrorContains(t, err, "keenproxy_scope", "migration did not safely reject the foreign scope")
+				require.True(t, runner.scopePresent, "migration did not safely reject the foreign scope")
+				require.Zero(t, runner.scopeWrites, "migration did not safely reject the foreign scope")
 			} else if stage == "compatibility_jump" {
-				if err == nil || !strings.Contains(err.Error(), "KEENPROXY_TCP") ||
-					runner.nftCommits != 0 || runner.scopeWrites != 0 || !runner.legacyJumps {
-					t.Fatalf("migration did not safely reject reachable nft compatibility jump: %v, commits=%d", err, runner.nftCommits)
-				}
-			} else if !errors.Is(err, failure) {
-				t.Fatalf("native migration returned %v, want %v", err, failure)
+				require.ErrorContains(t, err, "KEENPROXY_TCP", "migration did not safely reject reachable nft compatibility jump")
+				require.Zero(t, runner.nftCommits, "migration did not safely reject reachable nft compatibility jump")
+				require.Zero(t, runner.scopeWrites, "migration did not safely reject reachable nft compatibility jump")
+				require.True(t, runner.legacyJumps, "migration did not safely reject reachable nft compatibility jump")
+			} else {
+				require.ErrorIs(t, err, failure, "native migration error")
 			}
-			if d.Config().DNS.Listen != cfg.DNS.Listen || d.Status(ctx).DNS == "" {
-				t.Fatalf("failed migration did not restore legacy DNS listener: config=%q status=%q",
-					d.Config().DNS.Listen, d.Status(ctx).DNS)
-			}
+			require.Equal(t, cfg.DNS.Listen, d.Config().DNS.Listen, "failed migration did not restore legacy DNS listener: status=%q", d.Status(ctx).DNS)
+			require.NotEmpty(t, d.Status(ctx).DNS, "failed migration did not restore legacy DNS listener")
 			got := d.FirewallStatus(ctx)
-			if got.State != "active" || got.Backend != "iptables" || runner.missing || d.Config().Firewall.EffectiveBackend() != "iptables" {
-				t.Fatalf("legacy firewall not restored: %+v, legacy jump missing=%t", got, runner.missing)
-			}
+			require.Equal(t, "active", got.State, "legacy firewall not restored: %+v, legacy jump missing=%t", got, runner.missing)
+			require.Equal(t, "iptables", got.Backend, "legacy firewall not restored: %+v, legacy jump missing=%t", got, runner.missing)
+			require.False(t, runner.missing, "legacy firewall not restored: %+v", got)
+			require.Equal(t, "iptables", d.Config().Firewall.EffectiveBackend(), "legacy firewall not restored: %+v", got)
 			if stage == "foreign_scope" || stage == "preflight" {
 				wantChecks := 0
 				if stage == "preflight" {
 					wantChecks = 1
 				}
-				if runner.nftChecks != wantChecks || runner.nftCommits != 0 || runner.applyCalls != 1 ||
-					d.eng.Generation() != core || d.dns != listener || d.Status(ctx).DNS != dns || *before.Generation != *got.Generation {
-					t.Fatal("preflight rejection disturbed active legacy dependencies")
-				}
-			} else if stage == "commit" && (runner.nftCommits != 1 || runner.applyCalls != 2) {
-				t.Fatalf("expected one failed native commit then one legacy restore, got nft=%d legacy=%d", runner.nftCommits, runner.applyCalls)
+				require.Equal(t, wantChecks, runner.nftChecks, "preflight rejection disturbed active legacy dependencies")
+				require.Zero(t, runner.nftCommits, "preflight rejection disturbed active legacy dependencies")
+				require.Equal(t, 1, runner.applyCalls, "preflight rejection disturbed active legacy dependencies")
+				require.Equal(t, core, d.eng.Generation(), "preflight rejection disturbed active legacy dependencies")
+				require.Same(t, listener, d.dns, "preflight rejection disturbed active legacy dependencies")
+				require.Equal(t, dns, d.Status(ctx).DNS, "preflight rejection disturbed active legacy dependencies")
+				require.Equal(t, *before.Generation, *got.Generation, "preflight rejection disturbed active legacy dependencies")
+			} else if stage == "commit" {
+				require.Equal(t, 1, runner.nftCommits, "expected one failed native commit then one legacy restore, got legacy=%d", runner.applyCalls)
+				require.Equal(t, 2, runner.applyCalls, "expected one failed native commit then one legacy restore, got nft=%d", runner.nftCommits)
 			}
-			if raw, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, saved) {
-				t.Fatalf("failed migration changed saved configuration: %v", err)
-			}
+			raw, err := os.ReadFile(path)
+			require.NoError(t, err, "failed migration changed saved configuration")
+			require.Equal(t, saved, raw, "failed migration changed saved configuration")
 		})
 	}
 }
@@ -464,9 +459,7 @@ func TestNativeMigrationRollbackKeepsLegacyFirewall(t *testing.T) {
 func availableIPTablesLegacy(t *testing.T) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "iptables-legacy")
-	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o700))
 	return path
 }
 
@@ -500,30 +493,27 @@ func TestNativeStartupChecksCompatibilityJumps(t *testing.T) {
 			blocked, err := d.startLocked(t.Context(), d.applyLocked)
 			d.mu.Unlock()
 			if tc.residual {
-				if err == nil || !strings.Contains(err.Error(), "KEENPROXY_TCP") ||
-					runner.nftCommits != 0 || runner.scopeWrites != 0 || !runner.legacyJumps {
-					t.Fatalf("legacy compatibility jump did not block native install: %v, commits=%d", err, runner.nftCommits)
-				}
-			} else if err != nil || blocked != nil || d.FirewallStatus(t.Context()).State != "active" ||
-				runner.nftCommits != 1 || runner.scopeWrites != 0 {
-				t.Fatalf("clean native-only startup: %v, blocked=%t commits=%d scope writes=%d",
-					err, blocked != nil, runner.nftCommits, runner.scopeWrites)
+				require.ErrorContains(t, err, "KEENPROXY_TCP", "legacy compatibility jump did not block native install")
+				require.Zero(t, runner.nftCommits, "legacy compatibility jump did not block native install")
+				require.Zero(t, runner.scopeWrites, "legacy compatibility jump did not block native install")
+				require.True(t, runner.legacyJumps, "legacy compatibility jump did not block native install")
 			} else {
+				require.NoError(t, err, "clean native-only startup: blocked=%t commits=%d scope writes=%d", blocked != nil, runner.nftCommits, runner.scopeWrites)
+				require.Nil(t, blocked, "clean native-only startup")
+				require.Equal(t, "active", d.FirewallStatus(t.Context()).State, "clean native-only startup")
+				require.Equal(t, 1, runner.nftCommits, "clean native-only startup")
+				require.Zero(t, runner.scopeWrites, "clean native-only startup")
 				// A foreign scope may appear later. Shutdown must only remove
 				// the table this backend installed.
 				runner.scopePresent = true
 				d.shutdown()
-				if runner.installed || !runner.scopePresent || runner.scopeWrites != 0 || runner.nftCommits != 2 {
-					t.Fatalf("shutdown did not preserve the foreign scope: native=%t scope=%t scope writes=%d commits=%d",
-						runner.installed, runner.scopePresent, runner.scopeWrites, runner.nftCommits)
-				}
+				require.False(t, runner.installed, "shutdown did not preserve the foreign scope")
+				require.True(t, runner.scopePresent, "shutdown did not preserve the foreign scope")
+				require.Zero(t, runner.scopeWrites, "shutdown did not preserve the foreign scope")
+				require.Equal(t, 2, runner.nftCommits, "shutdown did not preserve the foreign scope")
 			}
-			if runner.applyCalls != 0 {
-				t.Fatalf("native startup installed iptables rules: %d", runner.applyCalls)
-			}
-			if runner.missing != tc.legacy {
-				t.Fatalf("legacy detach occurred = %t, executable available = %t", runner.missing, tc.legacy)
-			}
+			require.Zero(t, runner.applyCalls, "native startup installed iptables rules")
+			require.Equal(t, tc.legacy, runner.missing, "legacy detach occurred vs executable available")
 		})
 	}
 }
@@ -541,23 +531,22 @@ func TestNativeStartupUsesNftPreflightInsteadOfIptablesModules(t *testing.T) {
 	d.runCtx = t.Context()
 	d.opt.Firewall.IPTables = filepath.Join(t.TempDir(), "no-iptables")
 	d.moduleAutoload = func(context.Context, string) (bool, error) {
-		t.Error("native startup attempted firmware module autoload")
+		assert.Fail(t, "native startup attempted firmware module autoload")
 		return false, nil
 	}
-	if err := os.WriteFile(path+".autoload-tproxy", nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(path+".autoload-tproxy", nil, 0o600))
 	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
-		t.Error("native startup attempted iptables TPROXY probe")
+		assert.Fail(t, "native startup attempted iptables TPROXY probe")
 		return kmods.TProxyReadiness{}
 	}
 	d.mu.Lock()
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
-	if err != nil || blocked == nil || runner.nftChecks != 1 || runner.nftCommits != 0 || runner.applyCalls != 0 {
-		t.Fatalf("expected management-only startup after failed native check: blocked=%t, checks=%d commits=%d legacy=%d err=%v",
-			blocked != nil, runner.nftChecks, runner.nftCommits, runner.applyCalls, err)
-	}
+	require.NoError(t, err, "expected management-only startup after failed native check")
+	require.NotNil(t, blocked, "expected management-only startup after failed native check")
+	require.Equal(t, 1, runner.nftChecks, "expected management-only startup after failed native check")
+	require.Zero(t, runner.nftCommits, "expected management-only startup after failed native check")
+	require.Zero(t, runner.applyCalls, "expected management-only startup after failed native check")
 }
 
 func TestBlockedNativeStartupDetachesResidualLegacyJumps(t *testing.T) {
@@ -580,22 +569,21 @@ func TestBlockedNativeStartupDetachesResidualLegacyJumps(t *testing.T) {
 			t.Cleanup(d.shutdown)
 			// LookPath checks availability before the fake firewall runner handles commands.
 			d.opt.Firewall.IPTables = filepath.Join(t.TempDir(), "iptables")
-			if err := os.WriteFile(d.opt.Firewall.IPTables, []byte("#!/bin/sh\nexit 1\n"), 0o700); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, os.WriteFile(d.opt.Firewall.IPTables, []byte("#!/bin/sh\nexit 1\n"), 0o700))
 			d.mu.Lock()
 			blocked, err := d.startLocked(ctx, d.applyLocked)
 			d.mu.Unlock()
 			if failDetach {
-				if blocked != nil || !errors.Is(err, runner.detachErr) || runner.missing {
-					t.Fatalf("failed detach did not block startup: blocked=%t jump missing=%t err=%v", blocked != nil, runner.missing, err)
-				}
-			} else if err != nil || blocked == nil || !runner.missing {
-				t.Fatalf("residual legacy jump survived native startup: blocked=%t jump missing=%t err=%v", blocked != nil, runner.missing, err)
+				require.Nil(t, blocked, "failed detach did not block startup")
+				require.ErrorIs(t, err, runner.detachErr, "failed detach did not block startup")
+				require.False(t, runner.missing, "failed detach should leave jump present")
+			} else {
+				require.NoError(t, err, "residual legacy jump survived native startup")
+				require.NotNil(t, blocked, "residual legacy jump survived native startup")
+				require.True(t, runner.missing, "residual legacy jump survived native startup")
 			}
-			if runner.nftCommits != 0 || runner.applyCalls != 0 {
-				t.Fatal("startup rejection attempted to install interception")
-			}
+			require.Zero(t, runner.nftCommits, "startup rejection attempted to install interception")
+			require.Zero(t, runner.applyCalls, "startup rejection attempted to install interception")
 		})
 	}
 }
@@ -613,10 +601,12 @@ func TestNativeStartupRejectsForeignScopeWithoutRemovingIt(t *testing.T) {
 	blocked, err := d.startLocked(t.Context(), d.applyLocked)
 	d.mu.Unlock()
 	d.shutdown()
-	if err != nil || blocked == nil || runner.nftChecks != 0 || !runner.scopePresent || runner.scopeWrites != 0 || runner.nftCommits != 0 {
-		t.Fatalf("native startup touched or ignored a foreign scope: blocked=%t err=%v checks=%d commits=%d scope=%t scope writes=%d",
-			blocked != nil, err, runner.nftChecks, runner.nftCommits, runner.scopePresent, runner.scopeWrites)
-	}
+	require.NoError(t, err, "native startup touched or ignored a foreign scope")
+	require.NotNil(t, blocked, "native startup touched or ignored a foreign scope")
+	require.Zero(t, runner.nftChecks, "native startup touched or ignored a foreign scope")
+	require.True(t, runner.scopePresent, "native startup touched or ignored a foreign scope")
+	require.Zero(t, runner.scopeWrites, "native startup touched or ignored a foreign scope")
+	require.Zero(t, runner.nftCommits, "native startup touched or ignored a foreign scope")
 }
 
 func TestScopedBackendTransitionRequiresSeparateApply(t *testing.T) {
@@ -644,13 +634,12 @@ func TestScopedBackendTransitionRequiresSeparateApply(t *testing.T) {
 				next, want = native, "disable openwrt_scope before switching to nftables"
 			}
 			before := d.cfg.Firewall.EffectiveBackend()
-			if err := d.Apply(t.Context(), next); err == nil || !strings.Contains(err.Error(), want) {
-				t.Fatalf("combined backend and scope change returned %v, want %q", err, want)
-			}
-			if runner.nftChecks != 0 || runner.nftCommits != 0 || runner.scopeWrites != 0 || runner.applyCalls != 0 ||
-				d.Config().Firewall.EffectiveBackend() != before {
-				t.Fatal("rejected transition disturbed the running backend")
-			}
+			require.ErrorContains(t, d.Apply(t.Context(), next), want, "combined backend and scope change")
+			require.Zero(t, runner.nftChecks, "rejected transition disturbed the running backend")
+			require.Zero(t, runner.nftCommits, "rejected transition disturbed the running backend")
+			require.Zero(t, runner.scopeWrites, "rejected transition disturbed the running backend")
+			require.Zero(t, runner.applyCalls, "rejected transition disturbed the running backend")
+			require.Equal(t, before, d.Config().Firewall.EffectiveBackend(), "rejected transition disturbed the running backend")
 		})
 	}
 }
@@ -669,27 +658,27 @@ func TestNativeWatchdogDoesNotChangeUninspectableFirewall(t *testing.T) {
 		d.checkFirewallEvent(t.Context(), <-d.firewallWake)
 	}
 	got := d.FirewallStatus(t.Context())
-	if !got.ProcessRunning || got.State != "unknown" || got.TablePresent != nil || got.LastError == nil || *got.LastError != "inspect_unsupported" {
-		t.Fatalf("uninspectable firewall: %+v", got)
-	}
+	require.True(t, got.ProcessRunning, "uninspectable firewall: %+v", got)
+	require.Equal(t, "unknown", got.State, "uninspectable firewall: %+v", got)
+	require.Nil(t, got.TablePresent, "uninspectable firewall: %+v", got)
+	require.NotNil(t, got.LastError, "uninspectable firewall: %+v", got)
+	require.Equal(t, "inspect_unsupported", *got.LastError, "uninspectable firewall: %+v", got)
 	raw, err := json.Marshal(got)
-	if err != nil || strings.Contains(string(raw), "synthetic-private-nft-output") {
-		t.Fatalf("status contains raw tool output: %s (%v)", raw, err)
-	}
-	if runner.nftChecks != 0 || runner.nftCommits != 0 {
-		t.Fatalf("reattempted install without evidence of drift: checks=%d commits=%d", runner.nftChecks, runner.nftCommits)
-	}
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "synthetic-private-nft-output", "status contains raw tool output")
+	require.Zero(t, runner.nftChecks, "reattempted install without evidence of drift")
+	require.Zero(t, runner.nftCommits, "reattempted install without evidence of drift")
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if len(entries) != 1 || entries[0].Firewall == nil || entries[0].Firewall.Outcome != "inspect_unsupported" ||
-		strings.Contains(entries[0].Details, "synthetic-private-nft-output") {
-		t.Fatalf("unsupported output was not audited once without raw output: %+v", entries)
-	}
+	require.Len(t, entries, 1, "unsupported output was not audited once: %+v", entries)
+	require.NotNil(t, entries[0].Firewall, "unsupported output was not audited once: %+v", entries)
+	require.Equal(t, "inspect_unsupported", entries[0].Firewall.Outcome, "unsupported output was not audited once: %+v", entries)
+	require.NotContains(t, entries[0].Details, "synthetic-private-nft-output", "unsupported output leaked raw output")
 
 	runner.malformed = false
 	got = d.FirewallStatus(t.Context())
-	if got.State != "incomplete" || got.TablePresent == nil || *got.TablePresent {
-		t.Fatalf("confirmed missing table: %+v", got)
-	}
+	require.Equal(t, "incomplete", got.State, "confirmed missing table: %+v", got)
+	require.NotNil(t, got.TablePresent, "confirmed missing table: %+v", got)
+	require.False(t, *got.TablePresent, "confirmed missing table: %+v", got)
 }
 
 func nativeFW4Daemon(t *testing.T) (*Daemon, *nativeLifecycleRunner) {
@@ -712,33 +701,38 @@ func TestNativeFW4EventsRestoreOnceAndShutdownRemovesOwnedTable(t *testing.T) {
 
 	notifyAndCheckFW4(t, d)
 	installed := d.FirewallStatus(t.Context()).Generation
-	if installed == nil {
-		t.Fatal("first restoration did not publish a firewall generation")
-	}
+	require.NotNil(t, installed, "first restoration did not publish a firewall generation")
 	notifyAndCheckFW4(t, d)
 	got := d.FirewallStatus(t.Context())
-	if got.State != "active" || got.Generation == nil || got.TablePresent == nil || !*got.TablePresent ||
-		got.LastReconcile == nil || got.LastError != nil || got.TProxyRoute != nil ||
-		!got.Hooks["dns"] || !got.Hooks["tcp_redirect"] || !got.Hooks["quic_guard"] {
-		t.Fatalf("recovered firewall status: %+v", got)
-	}
-	if *got.Generation != *installed {
-		t.Errorf("healthy event changed the firewall generation: got %q, want %q", *got.Generation, *installed)
-	}
-	if runner.nftChecks != 1 || runner.nftCommits != 1 || d.restored != 1 {
-		t.Fatalf("repeated event replaced healthy hooks: checks=%d commits=%d restorations=%d", runner.nftChecks, runner.nftCommits, d.restored)
-	}
+	require.Equal(t, "active", got.State, "recovered firewall status: %+v", got)
+	require.NotNil(t, got.Generation, "recovered firewall status: %+v", got)
+	require.NotNil(t, got.TablePresent, "recovered firewall status: %+v", got)
+	require.True(t, *got.TablePresent, "recovered firewall status: %+v", got)
+	require.NotNil(t, got.LastReconcile, "recovered firewall status: %+v", got)
+	require.Nil(t, got.LastError, "recovered firewall status: %+v", got)
+	require.Nil(t, got.TProxyRoute, "recovered firewall status: %+v", got)
+	require.True(t, got.Hooks["dns"], "recovered firewall status: %+v", got)
+	require.True(t, got.Hooks["tcp_redirect"], "recovered firewall status: %+v", got)
+	require.True(t, got.Hooks["quic_guard"], "recovered firewall status: %+v", got)
+	assert.Equal(t, *installed, *got.Generation, "healthy event changed the firewall generation")
+	require.Equal(t, 1, runner.nftChecks, "repeated event replaced healthy hooks")
+	require.Equal(t, 1, runner.nftCommits, "repeated event replaced healthy hooks")
+	require.Equal(t, 1, d.restored, "repeated event replaced healthy hooks")
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if len(entries) != 1 || entries[0].Firewall == nil || entries[0].Firewall.Trigger != "fw4_event" ||
-		entries[0].Firewall.DurationMS == nil || entries[0].Firewall.Outcome != "restored" {
-		t.Fatalf("missing fw4 repair evidence: %+v", entries)
-	}
+	require.Len(t, entries, 1, "missing fw4 repair evidence: %+v", entries)
+	require.NotNil(t, entries[0].Firewall, "missing fw4 repair evidence: %+v", entries)
+	require.Equal(t, "fw4_event", entries[0].Firewall.Trigger, "missing fw4 repair evidence: %+v", entries)
+	require.NotNil(t, entries[0].Firewall.DurationMS, "missing fw4 repair evidence: %+v", entries)
+	require.Equal(t, "restored", entries[0].Firewall.Outcome, "missing fw4 repair evidence: %+v", entries)
 
 	d.shutdown()
 	got = d.FirewallStatus(t.Context())
-	if got.ProcessRunning || got.State != "inactive" || got.TablePresent == nil || *got.TablePresent || runner.nftCommits != 2 || runner.installed {
-		t.Fatalf("native table left behind at shutdown: status=%+v commits=%d installed=%t", got, runner.nftCommits, runner.installed)
-	}
+	require.False(t, got.ProcessRunning, "native table left behind at shutdown: status=%+v commits=%d installed=%t", got, runner.nftCommits, runner.installed)
+	require.Equal(t, "inactive", got.State, "native table left behind at shutdown: status=%+v", got)
+	require.NotNil(t, got.TablePresent, "native table left behind at shutdown: status=%+v", got)
+	require.False(t, *got.TablePresent, "native table left behind at shutdown: status=%+v", got)
+	require.Equal(t, 2, runner.nftCommits, "native table left behind at shutdown")
+	require.False(t, runner.installed, "native table left behind at shutdown")
 }
 
 func TestNativeFirewallInspectionClearsPreviousError(t *testing.T) {
@@ -748,28 +742,27 @@ func TestNativeFirewallInspectionClearsPreviousError(t *testing.T) {
 			d, runner := nativeFW4Daemon(t)
 			notifyAndCheckFW4(t, d)
 			installed := d.FirewallStatus(ctx).Generation
-			if installed == nil || runner.nftCommits != 1 {
-				t.Fatalf("fixture did not install the firewall: generation=%v, commits=%d", installed, runner.nftCommits)
-			}
+			require.NotNil(t, installed, "fixture did not install the firewall: commits=%d", runner.nftCommits)
+			require.Equal(t, 1, runner.nftCommits, "fixture did not install the firewall")
 
 			runner.malformed = true
 			notifyAndCheckFW4(t, d)
-			if got := d.FirewallStatus(ctx); got.LastError == nil || *got.LastError != "inspect_unsupported" {
-				t.Fatalf("inspection failure was not recorded: %+v", got)
-			}
+			got := d.FirewallStatus(ctx)
+			require.NotNil(t, got.LastError, "inspection failure was not recorded: %+v", got)
+			require.Equal(t, "inspect_unsupported", *got.LastError, "inspection failure was not recorded: %+v", got)
 			runner.malformed = false
 			if trigger == "watchdog" {
 				d.watch(ctx)
 			} else {
 				notifyAndCheckFW4(t, d)
 			}
-			got := d.FirewallStatus(ctx)
-			if got.State != "active" || got.LastError != nil {
-				t.Errorf("healthy inspection did not clear the error: state=%s errorPresent=%t", got.State, got.LastError != nil)
+			got = d.FirewallStatus(ctx)
+			assert.Equal(t, "active", got.State, "healthy inspection did not clear the error")
+			assert.Nil(t, got.LastError, "healthy inspection did not clear the error")
+			if assert.NotNil(t, got.Generation, "healthy inspection should not clear generation") {
+				assert.Equal(t, *installed, *got.Generation, "healthy inspection should not change generation")
 			}
-			if got.Generation == nil || *got.Generation != *installed || runner.nftCommits != 1 {
-				t.Errorf("healthy inspection should not reinstall or change generation: generation=%v, commits=%d", got.Generation, runner.nftCommits)
-			}
+			assert.Equal(t, 1, runner.nftCommits, "healthy inspection should not reinstall")
 		})
 	}
 }
@@ -793,21 +786,18 @@ func TestNativeWatchdogRecordsLocalTimeoutButIgnoresParentCancellation(t *testin
 			runner.waitForCheck = false
 			entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 			if stage == "shutdown" {
-				if len(entries) != 0 || d.FirewallStatus(t.Context()).LastError != nil {
-					t.Fatalf("parent cancellation reported a repair failure: %+v", entries)
-				}
+				require.Empty(t, entries, "parent cancellation reported a repair failure")
+				require.Nil(t, d.FirewallStatus(t.Context()).LastError, "parent cancellation reported a repair failure")
 				return
 			}
-			if got := d.FirewallStatus(t.Context()); got.LastError == nil || *got.LastError != "timeout" {
-				t.Fatalf("local timeout missing from status: %+v", got)
-			}
-			if len(entries) != 1 || entries[0].Firewall == nil ||
-				entries[0].Firewall.Outcome != "timeout" || entries[0].Firewall.DurationMS == nil {
-				t.Fatalf("local timeout missing from audit: %+v", entries)
-			}
-			if (runner.nftCommits == 1) != (stage == "apply") {
-				t.Fatalf("unexpected commit attempts for %s: %d", stage, runner.nftCommits)
-			}
+			got := d.FirewallStatus(t.Context())
+			require.NotNil(t, got.LastError, "local timeout missing from status: %+v", got)
+			require.Equal(t, "timeout", *got.LastError, "local timeout missing from status: %+v", got)
+			require.Len(t, entries, 1, "local timeout missing from audit: %+v", entries)
+			require.NotNil(t, entries[0].Firewall, "local timeout missing from audit: %+v", entries)
+			require.Equal(t, "timeout", entries[0].Firewall.Outcome, "local timeout missing from audit: %+v", entries)
+			require.NotNil(t, entries[0].Firewall.DurationMS, "local timeout missing from audit: %+v", entries)
+			require.Equal(t, stage == "apply", runner.nftCommits == 1, "unexpected commit attempts for %s: %d", stage, runner.nftCommits)
 		})
 	}
 }
@@ -834,26 +824,23 @@ func TestPartialTProxyRouteReleaseIsRetriedBeforeReacquire(t *testing.T) {
 		return route == want && hasRule && hasRoute, nil
 	}
 	d.acquireTProxyRoute = func(route netfilter.TProxyRoute) (func() error, error) {
-		if route != want || hasRoute || hasRule {
-			t.Fatalf("acquired route before old lease was released: %+v, rule=%t route=%t", route, hasRule, hasRoute)
-		}
+		require.Equal(t, want, route, "acquired route before old lease was released: rule=%t route=%t", hasRule, hasRoute)
+		require.False(t, hasRoute, "acquired route before old lease was released: rule=%t route=%t", hasRule, hasRoute)
+		require.False(t, hasRule, "acquired route before old lease was released: rule=%t route=%t", hasRule, hasRoute)
 		hasRoute, hasRule = true, true
 		return func() error {
 			hasRoute, hasRule = false, false
 			return nil
 		}, nil
 	}
-	if err := d.removeRouteLocked(); !errors.Is(err, failure) {
-		t.Fatalf("partial route release returned %v", err)
-	}
-	if err := d.ensureTProxyRouteLocked(); err != nil || !d.nativeRouteHealthyLocked() || releaseCalls != 2 {
-		t.Fatalf("rollback could not restore routing: rule=%t route=%t old releases=%d err=%v",
-			hasRule, hasRoute, releaseCalls, err)
-	}
-	if err := d.removeRouteLocked(); err != nil || hasRule || hasRoute || releaseCalls != 2 {
-		t.Fatalf("reacquired lease cleanup failed: rule=%t route=%t old releases=%d err=%v",
-			hasRule, hasRoute, releaseCalls, err)
-	}
+	require.ErrorIs(t, d.removeRouteLocked(), failure, "partial route release")
+	require.NoError(t, d.ensureTProxyRouteLocked(), "rollback could not restore routing: rule=%t route=%t old releases=%d", hasRule, hasRoute, releaseCalls)
+	require.True(t, d.nativeRouteHealthyLocked(), "rollback could not restore routing: rule=%t route=%t old releases=%d", hasRule, hasRoute, releaseCalls)
+	require.Equal(t, 2, releaseCalls, "rollback could not restore routing: rule=%t route=%t", hasRule, hasRoute)
+	require.NoError(t, d.removeRouteLocked(), "reacquired lease cleanup failed: rule=%t route=%t old releases=%d", hasRule, hasRoute, releaseCalls)
+	require.False(t, hasRule, "reacquired lease cleanup failed")
+	require.False(t, hasRoute, "reacquired lease cleanup failed")
+	require.Equal(t, 2, releaseCalls, "reacquired lease cleanup failed")
 }
 
 // NFTables JSON for a LAN with DNS interception but no participating application clients.

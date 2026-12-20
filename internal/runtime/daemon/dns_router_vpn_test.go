@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDNSRouterVPNExcludesManualWANViaAltName(t *testing.T) {
@@ -19,9 +21,7 @@ func TestDNSRouterVPNExcludesManualWANViaAltName(t *testing.T) {
 		{name: "wg-backup", aliases: []string{"wan-backup"}, excluded: true},
 		{name: "wg-company", aliases: []string{"vpn-company"}},
 	} {
-		if got := dnsVPNExcluded(lan, tc.name, tc.aliases); got != tc.excluded {
-			t.Errorf("%s aliases %v: excluded=%t, want %t", tc.name, tc.aliases, got, tc.excluded)
-		}
+		assert.Equal(t, tc.excluded, dnsVPNExcluded(lan, tc.name, tc.aliases), "%s aliases %v", tc.name, tc.aliases)
 	}
 }
 
@@ -35,10 +35,6 @@ func TestDNSRouterVPNPolicyChangesWhenWANExclusionsChange(t *testing.T) {
 	}
 	draft := cfg.Clone()
 	draft.LAN.AdditionalWANs = []string{"wan-backup"}
-	if !dnsRouterVPNPolicyChanged(cfg, draft) {
-		t.Fatal("an existing DNS listener would retain its previous WAN exclusions")
-	}
-	if dnsRouterVPNPolicyChanged(draft, draft.Clone()) {
-		t.Fatal("unchanged DNS policy should not rebuild the listener")
-	}
+	require.True(t, dnsRouterVPNPolicyChanged(cfg, draft), "an existing DNS listener would retain its previous WAN exclusions")
+	require.False(t, dnsRouterVPNPolicyChanged(draft, draft.Clone()), "unchanged DNS policy should not rebuild the listener")
 }

@@ -8,10 +8,12 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
@@ -46,36 +48,26 @@ func TestGeoUpdateManualRereadsOnlyEnabledLocal(t *testing.T) {
 	d.reloadGeoLocked(cfg)
 	replacement := filepath.Join(t.TempDir(), "replacement.mmdb")
 	writeGeo(t, replacement, map[string]string{"10.2.0.0/16": "FI"})
-	if err := os.Rename(replacement, local); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.Rename(replacement, local))
 
 	addr := netip.MustParseAddr("10.2.0.1")
 	check := func(want string) {
 		t.Helper()
-		if got, err := d.LookupGeo(addr, ""); err != nil || got.Country != want {
-			t.Fatalf("country for replacement prefix = %q, want %q (err %v)", got.Country, want, err)
-		}
+		got, err := d.LookupGeo(addr, "")
+		require.NoError(t, err, "country for replacement prefix")
+		require.Equal(t, want, got.Country, "country for replacement prefix")
 	}
-	if err := d.updateGeo(t.Context(), "", false); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.updateGeo(t.Context(), "", false))
 	check("")
-	if err := d.UpdateGeo(t.Context(), "off"); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.UpdateGeo(t.Context(), "off"))
 	check("")
-	if err := d.UpdateGeo(t.Context(), "absent"); err == nil || err.Error() != `unknown database "absent"` {
-		t.Fatalf("unknown ID returned %v", err)
-	}
-	if err := d.UpdateGeo(t.Context(), "on"); err != nil {
-		t.Fatal(err)
-	}
+	require.EqualError(t, d.UpdateGeo(t.Context(), "absent"), `unknown database "absent"`)
+	require.NoError(t, d.UpdateGeo(t.Context(), "on"))
 	check("FI")
 	raw, err := os.ReadFile(filepath.Join(d.opt.RuleSetDir, "geoip-fi.json"))
-	if err != nil || !strings.Contains(string(raw), "10.2.0.0/16") || strings.Contains(string(raw), "10.1.0.0/16") {
-		t.Fatalf("country rule set did not replace the old prefix: %s (%v)", raw, err)
-	}
+	require.NoError(t, err, "country rule set")
+	require.Contains(t, string(raw), "10.2.0.0/16", "country rule set did not replace the old prefix")
+	require.NotContains(t, string(raw), "10.1.0.0/16", "country rule set did not replace the old prefix")
 }
 
 func TestGeoUpdateFailureOrderAndAuditBackoff(t *testing.T) {
@@ -102,19 +94,16 @@ func TestGeoUpdateFailureOrderAndAuditBackoff(t *testing.T) {
 		t.Helper()
 		paths = nil
 		err := d.updateGeo(t.Context(), "", manual)
-		if wantErr == "" && err != nil || wantErr != "" && (err == nil || err.Error() != wantErr) {
-			t.Fatalf("update returned %v, want %q", err, wantErr)
+		if wantErr == "" {
+			require.NoError(t, err)
+		} else {
+			require.EqualError(t, err, wantErr)
 		}
-		if !slices.Equal(paths, wantPaths) {
-			t.Fatalf("request order = %q, want %q", paths, wantPaths)
-		}
+		require.Equal(t, wantPaths, paths, "request order")
 		entries := d.Journal(journal.Audit).Find(journal.Query{Text: "IP database update failed"}, nil).Entries
-		if len(entries) != wantAudits {
-			t.Fatalf("failure audit count = %d, want %d", len(entries), wantAudits)
-		}
-		if entries[0].Details != second || entries[1].Details != first {
-			t.Fatalf("failure audit order and details changed: %+v", entries[:2])
-		}
+		require.Len(t, entries, wantAudits, "failure audit count")
+		require.Equal(t, second, entries[0].Details, "failure audit order and details changed: %+v", entries[:2])
+		require.Equal(t, first, entries[1].Details, "failure audit order and details changed: %+v", entries[:2])
 	}
 	order := []string{"/z", "/a"}
 	check(false, first+"\n"+second, order, 2)
@@ -124,9 +113,7 @@ func TestGeoUpdateFailureOrderAndAuditBackoff(t *testing.T) {
 	check(false, first+"\n"+second, order, 2)
 	check(true, first+"\n"+second, order, 4)
 	for _, id := range []string{"z", "a"} {
-		if got := d.geoStore.State(id).Failures; got != 3 {
-			t.Fatalf("stored failure count for %s = %d, want 3", id, got)
-		}
+		require.Equal(t, 3, d.geoStore.State(id).Failures, "stored failure count for %s", id)
 	}
 }
 
@@ -153,18 +140,14 @@ func testGeoUpdateRunCancellation(t *testing.T, afterBody bool) {
 	readFile := func(path string) string {
 		t.Helper()
 		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, err)
 		return string(b)
 	}
 	var priorDB string
 	if afterBody {
 		writeGeo(t, dbPath, map[string]string{"10.0.0.0/8": "FI"})
 		priorDB = readFile(dbPath)
-		if err := os.WriteFile(statePath, []byte(priorState), 0o600); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.WriteFile(statePath, []byte(priorState), 0o600))
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	run, stop := context.WithCancel(ctx)
@@ -199,70 +182,51 @@ func testGeoUpdateRunCancellation(t *testing.T, afterBody bool) {
 		defer close(finished)
 		done <- d.UpdateGeo(ctx, "")
 	}()
-	// Join before daemon and temporary directory cleanup, even after t.Fatal.
+	// Join before daemon and temporary directory cleanup, even after require failure.
 	defer func() {
 		stop()
 		cancel()
 		select {
 		case <-finished:
 		case <-time.After(5 * time.Second):
-			t.Error("UpdateGeo did not finish before test cleanup")
+			assert.Fail(t, "UpdateGeo did not finish before test cleanup")
 		}
 	}()
 	select {
 	case path := <-started:
-		if path != "/first" {
-			t.Fatalf("first request = %s", path)
-		}
+		require.Equal(t, "/first", path, "first request")
 	case <-ctx.Done():
-		t.Fatal("download did not start")
+		require.FailNow(t, "download did not start")
 	}
 	if afterBody {
-		if got := readFile(dbPath + ".tmp.download"); got != partial {
-			t.Fatalf("raw download before cancellation = %q, want %q", got, partial)
-		}
+		require.Equal(t, partial, readFile(dbPath+".tmp.download"), "raw download before cancellation")
 	}
-	if err := d.UpdateGeo(ctx, "later"); !errors.Is(err, geoip.ErrBusy) {
-		t.Fatalf("concurrent update returned %v, want busy", err)
-	}
+	require.ErrorIs(t, d.UpdateGeo(ctx, "later"), geoip.ErrBusy, "concurrent update")
 	stop()
 	select {
 	case err := <-done:
-		if !errors.Is(err, context.Canceled) || err.Error() != "First: context canceled" {
-			t.Fatalf("active update returned %v, want the canceled-first diagnostic", err)
-		}
+		require.ErrorIs(t, err, context.Canceled, "active update")
+		require.EqualError(t, err, "First: context canceled", "active update")
 	case <-ctx.Done():
-		t.Fatal("run cancellation did not stop the download")
+		require.FailNow(t, "run cancellation did not stop the download")
 	}
 	// A reservation leak would return busy rather than the run cancellation.
-	if err := d.UpdateGeo(ctx, "later"); err != context.Canceled {
-		t.Fatalf("update after run cancellation returned %v", err)
-	}
+	require.Same(t, context.Canceled, d.UpdateGeo(ctx, "later"), "update after run cancellation")
 	select {
 	case path := <-started:
-		t.Fatalf("attempt continued to %s after cancellation", path)
+		require.FailNowf(t, "attempt continued after cancellation", "%s", path)
 	default:
 	}
 	entries, err := os.ReadDir(d.geoStore.Dir)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for _, entry := range entries {
-		if !afterBody || entry.Name() != "first.mmdb" && entry.Name() != "first.json" {
-			t.Errorf("canceled download left unexpected file %s", entry.Name())
-		}
+		assert.True(t, afterBody && (entry.Name() == "first.mmdb" || entry.Name() == "first.json"), "canceled download left unexpected file %s", entry.Name())
 	}
 	if afterBody {
-		if got := readFile(dbPath); got != priorDB {
-			t.Error("canceled download replaced the prior database")
-		}
-		if got := readFile(statePath); got != priorState {
-			t.Errorf("canceled download changed prior state to %q", got)
-		}
+		assert.Equal(t, priorDB, readFile(dbPath), "canceled download replaced the prior database")
+		assert.Equal(t, priorState, readFile(statePath), "canceled download changed prior state")
 	}
-	if got := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries; len(got) != 0 {
-		t.Fatalf("cancellation produced an audit entry: %+v", got)
-	}
+	require.Empty(t, d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries, "cancellation produced an audit entry")
 }
 
 func TestGeoUpdatePublishGuard(t *testing.T) {
@@ -308,9 +272,7 @@ func TestGeoUpdatePublishGuard(t *testing.T) {
 				defer stopReplacement(nil)
 				d.geoUpdate = &geoUpdate{ctx: replacement, cancel: stopReplacement}
 				defer func() {
-					if cause := context.Cause(replacement); cause != nil {
-						t.Errorf("stale publication canceled the replacement: %v", cause)
-					}
+					assert.NoError(t, context.Cause(replacement), "stale publication canceled the replacement")
 				}()
 			}
 
@@ -319,16 +281,18 @@ func TestGeoUpdatePublishGuard(t *testing.T) {
 				commits++
 				return nil
 			})
-			if err != tt.want || context.Cause(ctx) != tt.want {
-				t.Errorf("Publish error = %v, attempt cause = %v; want both identical to %v", err, context.Cause(ctx), tt.want)
+			if tt.want == nil {
+				assert.NoError(t, err, "Publish error")
+				assert.NoError(t, context.Cause(ctx), "attempt cause")
+			} else {
+				assert.Same(t, tt.want, err, "Publish error")
+				assert.Same(t, tt.want, context.Cause(ctx), "attempt cause")
 			}
 			wantCommits := 0
 			if tt.want == nil {
 				wantCommits = 1
 			}
-			if commits != wantCommits {
-				t.Errorf("commit calls = %d, want %d", commits, wantCommits)
-			}
+			assert.Equal(t, wantCommits, commits, "commit calls")
 		})
 	}
 }

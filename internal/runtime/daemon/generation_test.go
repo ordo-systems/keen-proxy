@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
@@ -52,14 +54,12 @@ func TestDomainRefreshDoesNotDialReplacementEngine(t *testing.T) {
 	d.live.Store(cfg)
 	startCore := func(port string) {
 		t.Helper()
-		if changed, err := d.eng.Apply([]byte(fmt.Sprintf(`{"outbounds":[{"type":"http","tag":"vpn","server":"127.0.0.1","server_port":%s}]}`, port))); err != nil || !changed {
-			t.Fatalf("apply core: changed=%v err=%v", changed, err)
-		}
+		changed, err := d.eng.Apply([]byte(fmt.Sprintf(`{"outbounds":[{"type":"http","tag":"vpn","server":"127.0.0.1","server_port":%s}]}`, port)))
+		require.NoError(t, err, "apply core")
+		require.True(t, changed, "apply core: expected changed")
 	}
 	_, port, err := net.SplitHostPort(proxy.Listener.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	oldPort := "1"
 	if port == oldPort {
 		oldPort = "2"
@@ -76,32 +76,23 @@ func TestDomainRefreshDoesNotDialReplacementEngine(t *testing.T) {
 	select {
 	case <-pause.paused:
 	case <-ctx.Done():
-		t.Fatal("refresh did not reach admission")
+		require.FailNow(t, "refresh did not reach admission")
 	}
 	// A core-only restart does not cancel the configuration refresh lifetime.
 	startCore(port)
 	close(pause.proceed)
-	if err := <-result; err != nil {
-		t.Fatal(err)
-	}
-	if got := connects.Load(); got != 0 {
-		t.Fatalf("stale refresh sent %d CONNECT request(s) through the replacement core", got)
-	}
+	require.NoError(t, <-result)
+	require.Zero(t, connects.Load(), "stale refresh sent CONNECT request(s) through the replacement core")
 	// The same policy admitted after the restart must still reach the selected
 	// proxy. This proxy deliberately declines CONNECT rather than serving DNS.
-	if _, err := d.RefreshDomains(ctx, []string{"one.test"}, false); err != nil {
-		t.Fatal(err)
-	}
-	if got := connects.Load(); got != 1 {
-		t.Fatalf("fresh refresh sent %d CONNECT requests, want 1", got)
-	}
+	_, err = d.RefreshDomains(ctx, []string{"one.test"}, false)
+	require.NoError(t, err)
+	require.Equal(t, int32(1), connects.Load(), "fresh refresh CONNECT requests")
 }
 
 func TestApplyGenerationCancelsDomainResolution(t *testing.T) {
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	defer pc.Close()
 	received := make(chan struct{})
 	go func() { buf := make([]byte, 1024); pc.ReadFrom(buf); close(received) }()
@@ -118,10 +109,8 @@ func TestApplyGenerationCancelsDomainResolution(t *testing.T) {
 	d.resetDomainGeneration()
 	select {
 	case err := <-done:
-		if err == nil {
-			t.Fatal("stale resolution succeeded")
-		}
+		require.Error(t, err, "stale resolution succeeded")
 	case <-time.After(time.Second):
-		t.Fatal("old DNS policy kept running")
+		require.FailNow(t, "old DNS policy kept running")
 	}
 }

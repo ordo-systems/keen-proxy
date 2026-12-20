@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
-	"strings"
 	"testing"
 	"time"
 
@@ -17,6 +16,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDaemonConstructorRegression(t *testing.T) {
@@ -24,28 +25,14 @@ func TestDaemonConstructorRegression(t *testing.T) {
 		setConstructorMemoryLimit(t, "", math.MaxInt64)
 		d := New(Options{})
 		checkConstructorMemory(t, d, math.MaxInt64, 805306368)
-		if got := d.opt.WatchInterval; got != 30*time.Second {
-			t.Errorf("default watchdog interval = %s, want 30s", got)
-		}
-		if d.log != slog.Default() {
-			t.Error("daemon did not select the default logger")
-		}
-		if d.opt.DeviceNames == nil {
-			t.Error("default device name lookup was not registered")
-		}
-		if got := d.opt.RuleSetDir; got != "/opt/var/lib/keenproxy/rule-sets" {
-			t.Errorf("default rule-set directory = %q", got)
-		}
-		if got := d.nativeSRSDir; got != "/opt/var/lib/keenproxy/rule-sets/native" {
-			t.Errorf("default native rule-set directory = %q", got)
-		}
-		if got := d.eng.FakeIPRuntime.Path; got != "/opt/var/lib/keenproxy/fake-ip.db" {
-			t.Errorf("default FakeIP database path = %q", got)
-		}
+		assert.Equal(t, 30*time.Second, d.opt.WatchInterval, "default watchdog interval")
+		assert.Same(t, slog.Default(), d.log, "daemon did not select the default logger")
+		assert.NotNil(t, d.opt.DeviceNames, "default device name lookup was not registered")
+		assert.Equal(t, "/opt/var/lib/keenproxy/rule-sets", d.opt.RuleSetDir, "default rule-set directory")
+		assert.Equal(t, "/opt/var/lib/keenproxy/rule-sets/native", d.nativeSRSDir, "default native rule-set directory")
+		assert.Equal(t, "/opt/var/lib/keenproxy/fake-ip.db", d.eng.FakeIPRuntime.Path, "default FakeIP database path")
 		for _, kind := range []journal.Kind{journal.Routes, journal.Audit, journal.System} {
-			if d.Journal(kind) == nil {
-				t.Errorf("missing default %s journal", kind)
-			}
+			assert.NotNil(t, d.Journal(kind), "missing default %s journal", kind)
 		}
 		checkConstructorConnectionError(t, d, d.Journal(journal.System))
 	})
@@ -69,39 +56,23 @@ func TestDaemonConstructorRegression(t *testing.T) {
 			},
 		})
 		checkConstructorMemory(t, d, limit, limit)
-		if d.opt.InitialConfig != cfg || d.opt.Firewall != fw || d.log != log {
-			t.Error("constructor replaced a caller-supplied dependency")
-		}
-		if got := d.opt.WatchInterval; got != 7*time.Second {
-			t.Errorf("supplied watchdog interval = %s, want 7s", got)
-		}
-		if got := d.opt.RuleSetDir; got != filepath.Join(dir, "rules") {
-			t.Errorf("supplied rule-set directory = %q", got)
-		}
-		if got := d.nativeSRSDir; got != filepath.Join(dir, "config.yaml.native-srs") {
-			t.Errorf("native assets did not follow configuration: %q", got)
-		}
-		if got := d.eng.FakeIPRuntime.Path; got != filepath.Join(dir, "config.yaml.fake-ip.db") {
-			t.Errorf("FakeIP database did not follow configuration: %q", got)
-		}
-		if got := d.eng.LogOutput; got != filepath.Join(dir, "sing-box.log") {
-			t.Errorf("engine log path = %q", got)
-		}
-		if d.opt.DeviceNames == nil {
-			t.Fatal("constructor discarded the supplied name lookup")
-		}
+		assert.Same(t, cfg, d.opt.InitialConfig, "constructor replaced caller-supplied initial config")
+		assert.Same(t, fw, d.opt.Firewall, "constructor replaced caller-supplied firewall")
+		assert.Same(t, log, d.log, "constructor replaced caller-supplied logger")
+		assert.Equal(t, 7*time.Second, d.opt.WatchInterval, "supplied watchdog interval")
+		assert.Equal(t, filepath.Join(dir, "rules"), d.opt.RuleSetDir, "supplied rule-set directory")
+		assert.Equal(t, filepath.Join(dir, "config.yaml.native-srs"), d.nativeSRSDir, "native assets did not follow configuration")
+		assert.Equal(t, filepath.Join(dir, "config.yaml.fake-ip.db"), d.eng.FakeIPRuntime.Path, "FakeIP database did not follow configuration")
+		assert.Equal(t, filepath.Join(dir, "sing-box.log"), d.eng.LogOutput, "engine log path")
+		require.NotNil(t, d.opt.DeviceNames, "constructor discarded the supplied name lookup")
 		// If defaulting mistakenly replaces the fake, cancellation stops the
 		// production lookup before any platform check or discovery.
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		if got := d.opt.DeviceNames(ctx, nil)[mac].Hostname; got != "synthetic-client" {
-			t.Errorf("supplied name lookup returned %q", got)
-		}
+		assert.Equal(t, "synthetic-client", d.opt.DeviceNames(ctx, nil)[mac].Hostname, "supplied name lookup")
 		audit := journal.NewSet("")[journal.Audit]
 		journals[journal.Audit] = audit
-		if d.Journal(journal.Audit) != audit {
-			t.Error("daemon no longer shares the supplied journal set")
-		}
+		assert.Same(t, audit, d.Journal(journal.Audit), "daemon no longer shares the supplied journal set")
 		checkConstructorConnectionError(t, d, system)
 	})
 
@@ -110,12 +81,9 @@ func TestDaemonConstructorRegression(t *testing.T) {
 		dir := t.TempDir()
 		d := New(Options{Journals: journal.Set{}, RuleSetDir: filepath.Join(dir, "rules")})
 		checkConstructorMemory(t, d, math.MaxInt64, math.MaxInt64)
-		if d.Journal(journal.System) != nil || d.eng.OnConnectionError != nil {
-			t.Error("an explicitly empty journal set gained a system journal or callback")
-		}
-		if got := d.nativeSRSDir; got != filepath.Join(dir, "rules", "native") {
-			t.Errorf("native assets did not follow the supplied rule-set directory: %q", got)
-		}
+		assert.Nil(t, d.Journal(journal.System), "an explicitly empty journal set gained a system journal")
+		assert.Nil(t, d.eng.OnConnectionError, "an explicitly empty journal set gained a connection error callback")
+		assert.Equal(t, filepath.Join(dir, "rules", "native"), d.nativeSRSDir, "native assets did not follow the supplied rule-set directory")
 	})
 }
 
@@ -123,9 +91,7 @@ func setConstructorMemoryLimit(t *testing.T, env string, limit int64) {
 	t.Helper()
 	t.Setenv("GOMEMLIMIT", env)
 	if env == "" {
-		if err := os.Unsetenv("GOMEMLIMIT"); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, os.Unsetenv("GOMEMLIMIT"))
 	}
 	previous := debug.SetMemoryLimit(limit)
 	t.Cleanup(func() { debug.SetMemoryLimit(previous) })
@@ -134,21 +100,20 @@ func setConstructorMemoryLimit(t *testing.T, env string, limit int64) {
 func checkConstructorMemory(t *testing.T, d *Daemon, baseline, fallback int64) {
 	t.Helper()
 	// Read the staged budget without starting the daemon or applying a policy.
-	if d.apply.memoryBaseline != baseline || d.apply.memoryActive != baseline || d.apply.memoryDefault != fallback {
-		t.Errorf("memory baseline/active/default = %d/%d/%d, want %d/%d/%d",
-			d.apply.memoryBaseline, d.apply.memoryActive, d.apply.memoryDefault, baseline, baseline, fallback)
-	}
+	assert.Equal(t, baseline, d.apply.memoryBaseline, "memory baseline")
+	assert.Equal(t, baseline, d.apply.memoryActive, "memory active")
+	assert.Equal(t, fallback, d.apply.memoryDefault, "memory default")
 	requireLimit(t, baseline)
 }
 
 func checkConstructorConnectionError(t *testing.T, d *Daemon, system *journal.Journal) {
 	t.Helper()
-	if system == nil || d.eng.OnConnectionError == nil {
-		t.Fatal("system journal connection error callback was not wired")
-	}
+	require.NotNil(t, system, "system journal connection error callback was not wired")
+	require.NotNil(t, d.eng.OnConnectionError, "system journal connection error callback was not wired")
 	d.eng.OnConnectionError(netip.MustParseAddr("192.0.2.10"), "synthetic connection failure")
 	entries := system.Find(journal.Query{}, nil).Entries
-	if len(entries) != 1 || entries[0].Source != "sing-box" || !strings.Contains(entries[0].Message, "synthetic connection failure") {
-		t.Errorf("system journal did not record the engine error: %+v", entries)
+	if assert.Len(t, entries, 1, "system journal did not record the engine error: %+v", entries) {
+		assert.Equal(t, "sing-box", entries[0].Source, "system journal entry source")
+		assert.Contains(t, entries[0].Message, "synthetic connection failure", "system journal entry message")
 	}
 }

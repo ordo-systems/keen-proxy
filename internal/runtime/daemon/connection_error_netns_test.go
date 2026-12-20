@@ -18,6 +18,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/testutil"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // Run in a fresh router namespace; a second namespace supplies a real
@@ -30,14 +32,10 @@ func TestRedirectFlowSourceReachesSystemJournal(t *testing.T) {
 		conn, err := net.DialTimeout("tcp4", destination, 3*time.Second)
 		if err == nil {
 			defer conn.Close()
-			if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
 			_, err = conn.Read(make([]byte, 1))
 		}
-		if !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
-			t.Fatalf("intercepted connection did not close after its failed dial: %v", err)
-		}
+		require.True(t, errors.Is(err, io.EOF) || errors.Is(err, syscall.ECONNRESET), "intercepted connection did not close after its failed dial: %v", err)
 		return
 	case "router":
 	default:
@@ -46,16 +44,14 @@ func TestRedirectFlowSourceReachesSystemJournal(t *testing.T) {
 
 	run := func(name string, args ...string) {
 		t.Helper()
-		if out, err := exec.CommandContext(t.Context(), name, args...).CombinedOutput(); err != nil {
-			t.Fatalf("%s %v: %v\n%s", name, args, err, out)
-		}
+		out, err := exec.CommandContext(t.Context(), name, args...).CombinedOutput()
+		require.NoError(t, err, "%s %v\n%s", name, args, out)
 	}
 	const clientNS = "journal-redirect-client"
 	run("ip", "netns", "add", clientNS)
 	t.Cleanup(func() {
-		if out, err := exec.Command("ip", "netns", "del", clientNS).CombinedOutput(); err != nil {
-			t.Errorf("remove client namespace: %v\n%s", err, out)
-		}
+		out, err := exec.Command("ip", "netns", "del", clientNS).CombinedOutput()
+		assert.NoError(t, err, "remove client namespace\n%s", out)
 	})
 	run("ip", "link", "set", "lo", "up")
 	run("ip", "link", "add", "kp-journal-lan", "type", "veth", "peer", "name", "kp-journal-host", "netns", clientNS)
@@ -81,25 +77,22 @@ func TestRedirectFlowSourceReachesSystemJournal(t *testing.T) {
 		"outbounds":[{"type":"direct","tag":"direct"}],
 		"route":{"final":"direct"}
 	}`, port)
-	if _, err := d.eng.Apply([]byte(config)); err != nil {
-		t.Fatal(err)
-	}
+	_, err := d.eng.Apply([]byte(config))
+	require.NoError(t, err)
 
 	binary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	run("ip", "netns", "exec", clientNS, "env", "KEENPROXY_REDIRECT_NETNS=client",
 		binary, "-test.run=^TestRedirectFlowSourceReachesSystemJournal$", "-test.timeout=8s")
 
 	select {
 	case entry := <-events:
 		want := "Client connection error from " + source + ": connection: open connection to " + destination + " using outbound/direct[direct]: "
-		if entry.Level != "ERROR" || entry.Source != "sing-box" || !strings.HasPrefix(entry.Message, want) ||
-			!strings.Contains(entry.Message, "network is unreachable") {
-			t.Fatalf("unexpected System journal entry: %+v", entry)
-		}
+		require.Equal(t, "ERROR", entry.Level, "unexpected System journal entry: %+v", entry)
+		require.Equal(t, "sing-box", entry.Source, "unexpected System journal entry: %+v", entry)
+		require.True(t, strings.HasPrefix(entry.Message, want), "unexpected System journal entry: %+v", entry)
+		require.Contains(t, entry.Message, "network is unreachable", "unexpected System journal entry: %+v", entry)
 	case <-time.After(3 * time.Second):
-		t.Fatal("the TCP REDIRECT outbound failure did not reach the daemon System journal")
+		require.FailNow(t, "the TCP REDIRECT outbound failure did not reach the daemon System journal")
 	}
 }

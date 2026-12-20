@@ -1,7 +1,6 @@
 package daemon
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"net/netip"
@@ -18,6 +17,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 var errApplyEntryTopology = errors.New("fixture topology unavailable")
@@ -37,11 +38,9 @@ func applyEntryFixture(t *testing.T) (*Daemon, *model.Config) {
 	d.cfg = cfg
 	d.live.Store(cfg)
 	d.opt.RuleSetDir = filepath.Join(d.opt.RuleSetDir, "blocked-rule-sets")
-	if err := os.WriteFile(d.opt.RuleSetDir, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(d.opt.RuleSetDir, nil, 0o600))
 	d.readDirectSources = func() ([]DirectSourceAddress, error) {
-		t.Error("unexpected inventory read")
+		assert.Fail(t, "unexpected inventory read")
 		return nil, nil
 	}
 	d.readTopology = func(*model.Config) (topology.Topology, error) {
@@ -51,7 +50,7 @@ func applyEntryFixture(t *testing.T) (*Daemon, *model.Config) {
 		return kmods.TProxyReadiness{State: kmods.TProxyReady}
 	}
 	d.saveConfig = func(string, *model.Config) error {
-		t.Error("pre-listener failure attempted to save a draft")
+		assert.Fail(t, "pre-listener failure attempted to save a draft")
 		return errors.New("unexpected save")
 	}
 	return d, d.Config()
@@ -63,7 +62,7 @@ func (r applyEntryRunner) Run(_ context.Context, input, name string, args ...str
 	if input == "" && name == "nft" && slices.Equal(args, []string{"list", "table", "inet", "fw4"}) {
 		return nil
 	}
-	r.t.Errorf("unexpected firewall operation: %s %v", name, args)
+	assert.Failf(r.t, "unexpected firewall operation", "%s %v", name, args)
 	return errors.New("unexpected firewall operation")
 }
 
@@ -76,14 +75,15 @@ func expectApplyEntryRejection(t *testing.T, d *Daemon, reason string) {
 	t.Helper()
 	entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 	if reason == "" {
-		if len(entries) != 0 {
-			t.Errorf("unexpected audit: %+v", entries)
-		}
+		assert.Empty(t, entries, "unexpected audit")
 		return
 	}
-	if len(entries) != 1 || entries[0].Actor != "fixture-user" || entries[0].Action != "Configuration rejected" ||
-		entries[0].Target != "config" || entries[0].Result != "error" || entries[0].Details != reason+" (from 192.0.2.9)" {
-		t.Errorf("audit must report only %q with request attribution, got %+v", reason, entries)
+	if assert.Len(t, entries, 1, "audit must report only %q with request attribution, got %+v", reason, entries) {
+		assert.Equal(t, "fixture-user", entries[0].Actor, "audit must report only %q with request attribution, got %+v", reason, entries)
+		assert.Equal(t, "Configuration rejected", entries[0].Action, "audit must report only %q with request attribution, got %+v", reason, entries)
+		assert.Equal(t, "config", entries[0].Target, "audit must report only %q with request attribution, got %+v", reason, entries)
+		assert.Equal(t, "error", entries[0].Result, "audit must report only %q with request attribution, got %+v", reason, entries)
+		assert.Equal(t, reason+" (from 192.0.2.9)", entries[0].Details, "audit must report only %q with request attribution, got %+v", reason, entries)
 	}
 }
 
@@ -106,7 +106,7 @@ func TestApplyEntryErrorPriority(t *testing.T) {
 				inventoryReads++
 				if d.mu.TryLock() {
 					d.mu.Unlock()
-					t.Error("live source preflight escaped the configuration transaction")
+					assert.Fail(t, "live source preflight escaped the configuration transaction")
 				}
 				return nil, nil
 			}
@@ -146,38 +146,38 @@ func TestApplyEntryErrorPriority(t *testing.T) {
 			}
 			cancel() // Admission cancellation must not erase a more specific preflight rejection.
 			err := d.Apply(ctx, draft)
-			if want != nil && !errors.Is(err, want) || detail != "" && (err == nil || !strings.Contains(err.Error(), detail)) {
-				t.Errorf("Apply error = %v, want %v or detail %q", err, want, detail)
+			if want != nil {
+				assert.ErrorIs(t, err, want)
+			}
+			if detail != "" {
+				assert.ErrorContains(t, err, detail)
 			}
 			if step == "starting" {
-				if draft.LAN.Interface != "br0" || draft.Intercept.Mode != model.InterceptRedirect {
-					t.Errorf("early rejection skipped draft defaults: lan=%q mode=%q", draft.LAN.Interface, draft.Intercept.Mode)
-				}
+				assert.Equal(t, "br0", draft.LAN.Interface, "early rejection skipped draft defaults")
+				assert.Equal(t, model.InterceptRedirect, draft.Intercept.Mode, "early rejection skipped draft defaults")
 				preset, ok := catalog.Find(presetID)
-				if !ok {
-					t.Fatalf("bundled preset %q is missing", presetID)
-				}
+				require.True(t, ok, "bundled preset %q is missing", presetID)
 				latest, _ := catalog.Update(model.Group{}, preset)
 				group := draft.Groups[0]
 				var revision string
 				if group.Preset != nil {
 					revision = group.Preset.Version
 				}
-				if revision != latest.Preset.Version || len(group.Entries) == 0 {
-					t.Errorf("early rejection skipped catalog refresh: revision=%q entries=%d; want revision=%q and populated entries",
-						revision, len(group.Entries), latest.Preset.Version)
-				}
+				assert.Equal(t, latest.Preset.Version, revision, "early rejection skipped catalog refresh")
+				assert.NotEmpty(t, group.Entries, "early rejection skipped catalog refresh")
 			}
 			wantReads := 0
 			if step == "source" {
 				wantReads = 1
 			}
-			if inventoryReads != wantReads || topologyReads != 0 {
-				t.Errorf("rejection reached the wrong preflight: inventory=%d topology=%d", inventoryReads, topologyReads)
-			}
+			assert.Equal(t, wantReads, inventoryReads, "rejection reached the wrong preflight")
+			assert.Zero(t, topologyReads, "rejection reached the wrong preflight")
 			expectApplyEntryRejection(t, d, reason)
-			if live := d.Config(); live == nil && wantRevision != "" || live != nil && live.Revision != wantRevision {
-				t.Errorf("rejection changed the accepted configuration: %+v", live)
+			live := d.Config()
+			if wantRevision == "" {
+				assert.Nil(t, live, "rejection changed the accepted configuration")
+			} else if assert.NotNil(t, live, "rejection changed the accepted configuration") {
+				assert.Equal(t, wantRevision, live.Revision, "rejection changed the accepted configuration")
 			}
 		})
 	}
@@ -231,8 +231,11 @@ func TestApplyEntryTransportValidation(t *testing.T) {
 				}
 			}
 			err := d.Apply(ctx, draft)
-			if want != nil && !errors.Is(err, want) || detail != "" && (err == nil || err.Error() != detail) {
-				t.Errorf("Apply error = %v, want %v or message %q", err, want, detail)
+			if want != nil {
+				assert.ErrorIs(t, err, want)
+			}
+			if detail != "" {
+				assert.EqualError(t, err, detail)
 			}
 			expectApplyEntryRejection(t, d, reason)
 		})
@@ -270,8 +273,10 @@ func TestApplyEntryGeoSiteSourceIdentity(t *testing.T) {
 			}
 			draft.NativeRuleSets = []model.NativeRuleSet{source}
 			err := d.Apply(applyEntryContext(t), draft)
-			if want != nil && !errors.Is(err, want) || want == nil && (err == nil || err.Error() != reason) {
-				t.Errorf("Apply error = %v, want %v or message %q", err, want, reason)
+			if want != nil {
+				assert.ErrorIs(t, err, want)
+			} else {
+				assert.EqualError(t, err, reason)
 			}
 			expectApplyEntryRejection(t, d, reason)
 		})
@@ -283,12 +288,9 @@ func TestApplyEntryRetiresReplacedFeedBeforeValidation(t *testing.T) {
 	d.cfg.Subscriptions = []model.Subscription{{ID: "feed", Name: "Fixture", URL: "https://old.example/sub"}}
 	draft.Subscriptions = []model.Subscription{{ID: "feed", Name: "Fixture", URL: "https://new.example/sub"}}
 	draft.Connections = []model.Connection{{ID: "invalid-old-member", Type: model.ConnLink, Link: "bad://invalid", Subscription: "feed"}}
-	if err := d.Apply(t.Context(), draft); !errors.Is(err, errApplyEntryTopology) {
-		t.Fatalf("replacing a feed should discard its invalid old member before validation: %v", err)
-	}
-	if len(draft.Connections) != 0 || d.Config().Subscriptions[0].URL != "https://old.example/sub" {
-		t.Fatal("subscription preparation retained the old member or committed the rejected draft")
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), draft), errApplyEntryTopology, "replacing a feed should discard its invalid old member before validation")
+	require.Empty(t, draft.Connections, "subscription preparation retained the old member or committed the rejected draft")
+	require.Equal(t, "https://old.example/sub", d.Config().Subscriptions[0].URL, "subscription preparation retained the old member or committed the rejected draft")
 }
 
 func TestApplyEntryCandidateOwnershipOnFailedTopology(t *testing.T) {
@@ -311,24 +313,24 @@ func TestApplyEntryCandidateOwnershipOnFailedTopology(t *testing.T) {
 		staged = candidate
 		if d.mu.TryLock() {
 			d.mu.Unlock()
-			t.Error("topology validation escaped the configuration transaction")
+			assert.Fail(t, "topology validation escaped the configuration transaction")
 		}
 		return topology.Topology{}, errApplyEntryTopology
 	}
-	if err := d.Apply(t.Context(), draft); !errors.Is(err, errApplyEntryTopology) {
-		t.Fatalf("Apply returned %v, want topology failure", err)
-	}
-	if draft.LAN.StrictIngress || draft.Revision != "fixture:1" || staged == nil || !staged.LAN.StrictIngress {
-		t.Fatal("rejected draft received the staged ingress decision or lost its base revision")
-	}
+	require.ErrorIs(t, d.Apply(t.Context(), draft), errApplyEntryTopology)
+	require.False(t, draft.LAN.StrictIngress, "rejected draft received the staged ingress decision or lost its base revision")
+	require.Equal(t, "fixture:1", draft.Revision, "rejected draft received the staged ingress decision or lost its base revision")
+	require.NotNil(t, staged, "rejected draft received the staged ingress decision or lost its base revision")
+	require.True(t, staged.LAN.StrictIngress, "rejected draft received the staged ingress decision or lost its base revision")
 	draft.LAN.AdditionalInterfaces[0] = "changed"
 	draft.LAN.AdditionalWANs[0] = "changed"
 	delete(draft.LAN.ConfirmedLANs, "br-work")
 	draft.OpenWrtScope.DNSListen = "192.0.2.6:15354"
-	if !slices.Equal(staged.LAN.AdditionalInterfaces, []string{"br-work"}) ||
-		!slices.Equal(staged.LAN.AdditionalWANs, []string{"wan-fixture"}) || staged.LAN.ConfirmedLANs["br-work"] != digest ||
-		staged.OpenWrtScope == nil || staged.OpenWrtScope.DNSListen != "192.0.2.5:15354" {
-		t.Errorf("topology saw an Apply candidate aliased to the caller's LAN or scope data: %+v / %+v", staged.LAN, staged.OpenWrtScope)
+	assert.Equal(t, []string{"br-work"}, []string(staged.LAN.AdditionalInterfaces), "topology saw an Apply candidate aliased to the caller's LAN or scope data")
+	assert.Equal(t, []string{"wan-fixture"}, []string(staged.LAN.AdditionalWANs), "topology saw an Apply candidate aliased to the caller's LAN or scope data")
+	assert.Equal(t, digest, staged.LAN.ConfirmedLANs["br-work"], "topology saw an Apply candidate aliased to the caller's LAN or scope data")
+	if assert.NotNil(t, staged.OpenWrtScope, "topology saw an Apply candidate aliased to the caller's LAN or scope data") {
+		assert.Equal(t, "192.0.2.5:15354", staged.OpenWrtScope.DNSListen, "topology saw an Apply candidate aliased to the caller's LAN or scope data")
 	}
 }
 
@@ -340,9 +342,7 @@ func TestApplyEntryFailedPublicationKeepsPriorDiskAndSnapshot(t *testing.T) {
 	// Match the old root to the seeded active policy before attempting Apply.
 	d.opt.ConfigPath = writeSavedConfig(t, d.cfg)
 	saved, err := os.ReadFile(d.opt.ConfigPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var visited []string
 	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
 		visited = append(visited, cfg.LAN.Interface)
@@ -354,19 +354,26 @@ func TestApplyEntryFailedPublicationKeepsPriorDiskAndSnapshot(t *testing.T) {
 	var rollback *ApplyRollbackError
 	var publish *os.PathError
 	err = d.Apply(applyEntryContext(t), draft)
-	if !errors.As(err, &rollback) || !errors.As(err, &publish) || publish.Path != d.opt.RuleSetDir ||
-		errors.Is(err, errApplyEntryTopology) || errors.Is(err, ErrConfigNotSaved) || strings.Contains(err.Error(), d.opt.RuleSetDir) {
-		t.Errorf("Apply must classify failed rollback while retaining the publication cause without revealing its path: %v", err)
+	assert.ErrorAs(t, err, &rollback, "Apply must classify failed rollback while retaining the publication cause without revealing its path")
+	if assert.ErrorAs(t, err, &publish, "Apply must classify failed rollback while retaining the publication cause without revealing its path") {
+		assert.Equal(t, d.opt.RuleSetDir, publish.Path, "Apply must classify failed rollback while retaining the publication cause without revealing its path")
 	}
-	if !slices.Equal(visited, []string{"br-replacement", priorLAN}) {
-		t.Errorf("topology requests = %v, want draft then previous config", visited)
+	assert.NotErrorIs(t, err, errApplyEntryTopology, "Apply must classify failed rollback while retaining the publication cause without revealing its path")
+	assert.NotErrorIs(t, err, ErrConfigNotSaved, "Apply must classify failed rollback while retaining the publication cause without revealing its path")
+	if err != nil {
+		assert.NotContains(t, err.Error(), d.opt.RuleSetDir, "Apply must classify failed rollback while retaining the publication cause without revealing its path")
 	}
-	if live := d.Config(); live == nil || live.LAN.Interface != priorLAN || live.Revision != "fixture:1" ||
-		!slices.Equal(d.NoTokenFrom(), []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}) ||
-		draft.LAN.StrictIngress || draft.Revision != "fixture:1" {
-		t.Errorf("failed Apply committed staged policy: active=%+v strict=%t revision=%s", live, draft.LAN.StrictIngress, draft.Revision)
+	assert.Equal(t, []string{"br-replacement", priorLAN}, visited, "want draft then previous config")
+	live := d.Config()
+	if assert.NotNil(t, live, "failed Apply committed staged policy") {
+		assert.Equal(t, priorLAN, live.LAN.Interface, "failed Apply committed staged policy")
+		assert.Equal(t, "fixture:1", live.Revision, "failed Apply committed staged policy")
 	}
-	if raw, err := os.ReadFile(d.opt.ConfigPath); err != nil || !bytes.Equal(raw, saved) {
-		t.Errorf("failed Apply changed saved configuration: %v", err)
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}, d.NoTokenFrom(), "failed Apply committed staged policy")
+	assert.False(t, draft.LAN.StrictIngress, "failed Apply committed staged policy")
+	assert.Equal(t, "fixture:1", draft.Revision, "failed Apply committed staged policy")
+	raw, err := os.ReadFile(d.opt.ConfigPath)
+	if assert.NoError(t, err, "failed Apply changed saved configuration") {
+		assert.Equal(t, saved, raw, "failed Apply changed saved configuration")
 	}
 }

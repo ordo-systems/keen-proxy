@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
@@ -15,6 +13,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func newApplyFailureFixture(cfg *model.Config) *Daemon {
@@ -32,10 +32,12 @@ func newApplyFailureFixture(cfg *model.Config) *Daemon {
 func applyFailureFixtureAudit(t *testing.T, d *Daemon, action, details string) {
 	t.Helper()
 	got := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
-	if len(got) != 1 || got[0].Actor != "fixture" || got[0].Action != action ||
-		got[0].Target != "config" || got[0].Result != "error" || got[0].Details != details {
-		t.Fatalf("audit = %+v, want one attributed %q: %q", got, action, details)
-	}
+	require.Len(t, got, 1, "audit = %+v, want one attributed %q: %q", got, action, details)
+	require.Equal(t, "fixture", got[0].Actor, "audit = %+v", got)
+	require.Equal(t, action, got[0].Action, "audit = %+v", got)
+	require.Equal(t, "config", got[0].Target, "audit = %+v", got)
+	require.Equal(t, "error", got[0].Result, "audit = %+v", got)
+	require.Equal(t, details, got[0].Details, "audit = %+v", got)
 }
 
 func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
@@ -68,10 +70,10 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 					return topology.Topology{}, errors.New("unexpected topology read")
 				}
 				err := run(d, canceled, cfg, true)
-				if !errors.Is(err, tc.want) || calls != 0 || d.live.Load() != cfg ||
-					len(d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries) != 0 {
-					t.Fatalf("admission = %v, topology reads = %d, want %v without runtime effects", err, calls, tc.want)
-				}
+				require.ErrorIs(t, err, tc.want)
+				require.Zero(t, calls, "want no topology reads")
+				require.Same(t, cfg, d.live.Load())
+				require.Empty(t, d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries)
 			})
 		}
 	})
@@ -87,12 +89,17 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 			return topology.Topology{}, topologyErr
 		}
 		err := run(d, actor, cfg, true)
-		if !errors.Is(err, topologyErr) || !errors.Is(err, errProtectionPreflight) ||
-			observed == nil || observed == cfg || !candidateStrict || cfg.LAN.StrictIngress ||
-			cfg.Revision != "retained" || d.cfg != cfg || d.live.Load() != cfg || !d.planPending || d.apply.rollbackPending != nil {
-			t.Fatalf("topology rejection = %v, candidate = %p (strict=%t), retained = %p (strict=%t), planPending=%t",
-				err, observed, candidateStrict, cfg, cfg.LAN.StrictIngress, d.planPending)
-		}
+		require.ErrorIs(t, err, topologyErr)
+		require.ErrorIs(t, err, errProtectionPreflight)
+		require.NotNil(t, observed)
+		require.NotSame(t, cfg, observed)
+		require.True(t, candidateStrict)
+		require.False(t, cfg.LAN.StrictIngress)
+		require.Equal(t, "retained", cfg.Revision)
+		require.Same(t, cfg, d.cfg)
+		require.Same(t, cfg, d.live.Load())
+		require.True(t, d.planPending)
+		require.Nil(t, d.apply.rollbackPending)
 		applyFailureFixtureAudit(t, d, "Configuration rejected", "prepare runtime topology snapshot (from 192.0.2.21)")
 	})
 	t.Run("new LAN authority rejects before runtime changes", func(t *testing.T) {
@@ -109,10 +116,11 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 		}
 		const reason = `lan.confirmed_lans: confirmation for "fixture-lan" is no longer current; reload interfaces and confirm again`
 		err := run(d, actor, candidate, true)
-		if err == nil || err.Error() != reason || d.cfg != previous || d.live.Load() != previous ||
-			!d.scopeMayExist || d.apply.rollbackPending != nil {
-			t.Fatalf("LAN authority preflight = %v, want %q without scope changes", err, reason)
-		}
+		require.EqualError(t, err, reason)
+		require.Same(t, previous, d.cfg)
+		require.Same(t, previous, d.live.Load())
+		require.True(t, d.scopeMayExist)
+		require.Nil(t, d.apply.rollbackPending)
 		applyFailureFixtureAudit(t, d, "Configuration rejected", reason+" (from 192.0.2.21)")
 	})
 	t.Run("compile rejection restores owned selections", func(t *testing.T) {
@@ -136,15 +144,16 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 		const reason = `connection "bad-peer": wireguard peer.endpoint: expected host:port; private_key: must be a 32-byte key in standard base64; peer.public_key: must be a 32-byte key in standard base64; correct the connection and apply`
 		err := run(d, actor, &candidate, false)
 		var rejected *compile.WireGuardError
-		if !errors.As(err, &rejected) || reads != 1 || d.live.Load() != previous || d.cfg != previous ||
-			d.failover.activeLocked("fixture-feed") != "old" || d.failover.healthLocked("old") == nil {
-			t.Fatalf("compile rejection = %v, topology reads = %d, active = %v, health = %v", err, reads, d.failover.active, d.failover.health)
-		}
+		require.ErrorAs(t, err, &rejected)
+		require.Equal(t, 1, reads)
+		require.Same(t, previous, d.live.Load())
+		require.Same(t, previous, d.cfg)
+		require.Equal(t, "old", d.failover.activeLocked("fixture-feed"))
+		require.NotNil(t, d.failover.healthLocked("old"))
 		active["after"] = "retained"
 		healthState["after"] = &health{}
-		if d.failover.activeLocked("after") != "retained" || d.failover.healthLocked("after") != healthState["after"] {
-			t.Fatal("compile rejection did not restore the original map ownership")
-		}
+		require.Equal(t, "retained", d.failover.activeLocked("after"), "compile rejection did not restore the original map ownership")
+		require.Same(t, healthState["after"], d.failover.healthLocked("after"), "compile rejection did not restore the original map ownership")
 		applyFailureFixtureAudit(t, d, "Configuration rejected", reason+" (from 192.0.2.21)")
 	})
 }
@@ -185,11 +194,16 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 				}
 				failure := errors.Join(engine.ErrRestartDeferred, tc.failure, errors.New("private detail"))
 				err, entry := run(d, failure, applyRollbackCheckpoint{previous: prev})
-				if err != failure || entry == nil || entry.Action != "Configuration rejected" ||
-					entry.Details != tc.reason || entry.Target != "config" || entry.Result != "error" ||
-					calls != 0 || d.apply.rollbackPending != nil || d.live.Load() != prev || entry.FirewallApply != nil {
-					t.Fatalf("rejected failure = %v, entry = %+v, topology calls = %d", err, entry, calls)
-				}
+				require.Equal(t, failure, err)
+				require.NotNil(t, entry)
+				require.Equal(t, "Configuration rejected", entry.Action)
+				require.Equal(t, tc.reason, entry.Details)
+				require.Equal(t, "config", entry.Target)
+				require.Equal(t, "error", entry.Result)
+				require.Zero(t, calls, "want no topology calls")
+				require.Nil(t, d.apply.rollbackPending)
+				require.Same(t, prev, d.live.Load())
+				require.Nil(t, entry.FirewallApply)
 			})
 		}
 	})
@@ -203,18 +217,21 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 		}
 		failure := fmt.Errorf("restart: %w", engine.ErrRestartDeferred)
 		err, entry := run(d, failure, applyRollbackCheckpoint{previous: prev})
-		if err != failure || entry != nil || calls != 0 || d.apply.rollbackPending != nil {
-			t.Fatalf("deferred failure = %v, entry = %+v, topology calls = %d", err, entry, calls)
-		}
+		require.Equal(t, failure, err)
+		require.Nil(t, entry)
+		require.Zero(t, calls, "want no topology calls")
+		require.Nil(t, d.apply.rollbackPending)
 	})
 	t.Run("ordinary failure has no firewall metadata", func(t *testing.T) {
 		d := newApplyFailureFixture(nil)
 		failure := atConfigStage(errors.New("private listener detail"), "prepare listener")
 		err, entry := run(d, failure, applyRollbackCheckpoint{})
-		if err != failure || entry == nil || entry.Action != "Configuration apply failed" ||
-			entry.Details != "prepare listener" || entry.FirewallApply != nil || d.apply.rollbackPending != nil {
-			t.Fatalf("plain failure = %v, entry = %+v; want a failed Apply with no firewall metadata", err, entry)
-		}
+		require.Equal(t, failure, err)
+		require.NotNil(t, entry)
+		require.Equal(t, "Configuration apply failed", entry.Action)
+		require.Equal(t, "prepare listener", entry.Details)
+		require.Nil(t, entry.FirewallApply)
+		require.Nil(t, d.apply.rollbackPending)
 	})
 	for _, livePlan := range []bool{false, true} {
 		t.Run(fmt.Sprintf("failed rollback with live plan %t", livePlan), func(t *testing.T) {
@@ -227,15 +244,14 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 			topologyReads, commands := 0, 0
 			d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
 				topologyReads++
-				if cfg != previous || commands != 0 {
-					t.Errorf("rollback read did not use the prior configuration before detaching")
-				}
+				assert.Same(t, previous, cfg, "rollback read did not use the prior configuration before detaching")
+				assert.Zero(t, commands, "rollback read did not use the prior configuration before detaching")
 				return topology.Topology{}, errors.New("private rollback detail")
 			}
 			d.opt.Firewall = &netfilter.Firewall{IPTables: "fixture-firewall", Run: applyFailureFixtureRunner(func(_ context.Context, input, name string, args ...string) error {
 				commands++
 				if input != "" || name != "fixture-firewall" || len(args) < 4 || args[3] != "-D" {
-					t.Errorf("unexpected fake detach request: %s %v", name, args)
+					assert.Failf(t, "unexpected fake detach request", "%s %v", name, args)
 				}
 				return errors.New("private detach detail")
 			})}
@@ -247,21 +263,34 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 				wantError += "; interception detach failed"
 				wantDetails += "; detach failed: detach interception rules"
 			}
-			if err == nil || err.Error() != wantError || !errors.Is(err, failure) || entry == nil ||
-				entry.Action != "Configuration apply failed" || entry.Target != "config" ||
-				entry.Result != "error" || entry.Details != wantDetails || entry.FirewallApply == nil ||
-				!reflect.DeepEqual(entry.FirewallApply.Restore, &journal.RestoreDiagnostic{ExitCode: 2, Line: 5, Table: "nat"}) ||
-				entry.FirewallApply.RollbackRestore != nil || strings.Contains(entry.Details, "private") {
-				t.Fatalf("rollback failure = %v, entry = %+v; want %q, %q and restore metadata", err, entry, wantError, wantDetails)
-			}
+			require.EqualError(t, err, wantError)
+			require.ErrorIs(t, err, failure)
+			require.NotNil(t, entry)
+			require.Equal(t, "Configuration apply failed", entry.Action)
+			require.Equal(t, "config", entry.Target)
+			require.Equal(t, "error", entry.Result)
+			require.Equal(t, wantDetails, entry.Details)
+			require.NotNil(t, entry.FirewallApply)
+			require.Equal(t, &journal.RestoreDiagnostic{ExitCode: 2, Line: 5, Table: "nat"}, entry.FirewallApply.Restore)
+			require.Nil(t, entry.FirewallApply.RollbackRestore)
+			require.NotContains(t, entry.Details, "private")
 			wantPlan := netfilter.Plan{Mode: model.InterceptRedirect, Backend: model.FirewallBackendIPTables}
-			if topologyReads != 1 || (commands > 0) != livePlan || d.planDetachPending != livePlan ||
-				d.planOn != livePlan || d.planPending || d.dnsPolicy != nil || d.dnsBoundIfIndex != 0 ||
-				d.cfg != previous || d.live.Load() != previous || d.apply.rollbackPending != previous ||
-				!reflect.DeepEqual(d.apply.rollbackIngress, []string{"old-lan"}) || !reflect.DeepEqual(d.plan, wantPlan) {
-				t.Fatalf("unsafe rollback state: reads=%d detachCalls=%d plan=%+v pending=%t detachPending=%t rollbackIngress=%v dns=%v",
-					topologyReads, commands, d.plan, d.planPending, d.planDetachPending, d.apply.rollbackIngress, d.dnsPolicy != nil)
+			require.Equal(t, 1, topologyReads)
+			if livePlan {
+				require.Positive(t, commands)
+			} else {
+				require.Zero(t, commands)
 			}
+			require.Equal(t, livePlan, d.planDetachPending)
+			require.Equal(t, livePlan, d.planOn)
+			require.False(t, d.planPending)
+			require.Nil(t, d.dnsPolicy)
+			require.Zero(t, d.dnsBoundIfIndex)
+			require.Same(t, previous, d.cfg)
+			require.Same(t, previous, d.live.Load())
+			require.Same(t, previous, d.apply.rollbackPending)
+			require.Equal(t, []string{"old-lan"}, d.apply.rollbackIngress)
+			require.Equal(t, wantPlan, d.plan)
 		})
 	}
 }

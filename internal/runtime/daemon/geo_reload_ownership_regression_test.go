@@ -3,9 +3,10 @@ package daemon
 import (
 	"net/netip"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -34,10 +35,10 @@ func TestGeoReloadRetiresBothOwnedSetsAfterLocalOpenFailure(t *testing.T) {
 	checkLookup := func(wantCountry, wantCategory string) {
 		t.Helper()
 		got, err := d.LookupGeo(addr, "")
-		if err != nil || got.Country != wantCountry || got.Database != country.ID ||
-			!slices.Equal(got.Categories, []string{wantCategory}) {
-			t.Fatalf("lookup = %+v (%v), want country %q and category %q", got, err, wantCountry, wantCategory)
-		}
+		require.NoError(t, err, "lookup")
+		require.Equal(t, wantCountry, got.Country)
+		require.Equal(t, country.ID, got.Database)
+		require.Equal(t, []string{wantCategory}, got.Categories)
 	}
 
 	oldCountries, oldCategories := reload(d.cfg)
@@ -51,16 +52,21 @@ func TestGeoReloadRetiresBothOwnedSetsAfterLocalOpenFailure(t *testing.T) {
 		fixture(country.ID, "newer-country.mmdb", "", "FI"),
 		fixture(category.ID, "newer-category.mmdb", model.GeoIPKindCategory, "BRAVO"),
 	}}})
-	if oldCountries.Len() != 0 || oldCategories.Len() != 0 {
-		t.Fatalf("reload left members in the previous country/category sets: %d/%d", oldCountries.Len(), oldCategories.Len())
-	}
+	require.Zero(t, oldCountries.Len(), "reload left members in the previous country set")
+	require.Zero(t, oldCategories.Len(), "reload left members in the previous category set")
 	checkLookup("FI", "BRAVO")
 
 	rows := d.GeoDatabases()
-	if len(rows) != 3 || rows[0].ID != missing.ID || rows[0].Loaded || rows[0].Present ||
-		!strings.HasPrefix(rows[0].Error, "database failed to open: ") || !strings.Contains(rows[0].Error, "absent.mmdb") ||
-		rows[1].ID != country.ID || !rows[1].Loaded || rows[1].Error != "" ||
-		rows[2].ID != category.ID || !rows[2].Loaded || rows[2].Error != "" {
-		t.Fatalf("want first local failure followed by both loaded replacements, got %+v", rows)
-	}
+	require.Len(t, rows, 3, "want first local failure followed by both loaded replacements, got %+v", rows)
+	require.Equal(t, missing.ID, rows[0].ID)
+	require.False(t, rows[0].Loaded)
+	require.False(t, rows[0].Present)
+	require.True(t, strings.HasPrefix(rows[0].Error, "database failed to open: "), "rows[0].Error = %q", rows[0].Error)
+	require.Contains(t, rows[0].Error, "absent.mmdb")
+	require.Equal(t, country.ID, rows[1].ID)
+	require.True(t, rows[1].Loaded)
+	require.Empty(t, rows[1].Error)
+	require.Equal(t, category.ID, rows[2].ID)
+	require.True(t, rows[2].Loaded)
+	require.Empty(t, rows[2].Error)
 }

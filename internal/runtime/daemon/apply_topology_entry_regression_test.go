@@ -3,7 +3,6 @@ package daemon
 import (
 	"context"
 	"errors"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -12,6 +11,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestApplyTopologyEntryConfirmation(t *testing.T) {
@@ -62,24 +62,24 @@ func TestApplyTopologyEntryConfirmation(t *testing.T) {
 			want, pending := confirmed, &startup
 			if tt.reason != "" {
 				want = topology.Topology{}
-				if err == nil || err.Error() != tt.reason || !slices.Equal(rejected, []string{tt.reason}) {
-					t.Errorf("error/rejection = %v / %q, want %q", err, rejected, tt.reason)
-				}
+				assert.EqualError(t, err, tt.reason)
+				assert.Equal(t, []string{tt.reason}, rejected)
 			} else {
-				if err != nil || len(rejected) != 0 {
-					t.Errorf("unexpected error/rejection = %v / %q", err, rejected)
-				}
+				assert.NoError(t, err)
+				assert.Empty(t, rejected)
 				if !tt.save {
 					want, pending = startup, nil
 				}
 			}
-			if !slices.Equal(steps, tt.want) || !reflect.DeepEqual(got, want) || d.apply.startupTopology != pending {
-				t.Errorf("steps/snapshot/pending = %v / %+v / %p, want %v / %+v / %p",
-					steps, got, d.apply.startupTopology, tt.want, want, pending)
+			assert.Equal(t, tt.want, steps)
+			assert.Equal(t, want, got)
+			if pending == nil {
+				assert.Nil(t, d.apply.startupTopology)
+			} else {
+				assert.Same(t, pending, d.apply.startupTopology)
 			}
-			if cfg.LAN.StrictIngress != tt.save || d.Config().LAN.StrictIngress {
-				t.Errorf("confirmation changed wrong snapshot: candidate=%t live=%t", cfg.LAN.StrictIngress, d.Config().LAN.StrictIngress)
-			}
+			assert.Equal(t, tt.save, cfg.LAN.StrictIngress, "confirmation changed wrong snapshot")
+			assert.False(t, d.Config().LAN.StrictIngress, "confirmation changed wrong snapshot")
 		})
 	}
 }
@@ -149,16 +149,14 @@ func TestApplyTopologyEntryPreflight(t *testing.T) {
 			}
 			cfg.Intercept.FWMark, cfg.Intercept.RouteTable = 0x4000, 121
 			d.preflightTProxyRoute = func(route netfilter.TProxyRoute) error {
-				if want := (netfilter.TProxyRoute{Mark: 0x4000, Table: 121}); route != want {
-					t.Errorf("candidate route = %+v, want %+v", route, want)
-				}
+				assert.Equal(t, netfilter.TProxyRoute{Mark: 0x4000, Table: 121}, route, "candidate route")
 				return step("route")
 			}
 			d.routeReleasePending = true
 			d.routeRelease = func() error { return step("cleanup") }
 			d.opt.Firewall.Run = scopeRefreshRunnerFunc(func(_ context.Context, input, name string, args ...string) error {
 				if input != "" || name != "nft" || !slices.Equal(args, []string{"list", "table", "inet", "fw4"}) {
-					t.Errorf("unexpected firewall operation: %s %v", name, args)
+					assert.Failf(t, "unexpected firewall operation", "%s %v", name, args)
 					return failure
 				}
 				return step("scope")
@@ -190,22 +188,27 @@ func TestApplyTopologyEntryPreflight(t *testing.T) {
 			}
 			if tt.wantErr != nil || tt.rejection != "" {
 				want = topology.Topology{}
-				if err == nil || tt.wantErr != nil && !errors.Is(err, tt.wantErr) ||
-					tt.otherCause != nil && !errors.Is(err, tt.otherCause) ||
-					tt.stage != "" && configFailureReason(err) != tt.stage ||
-					tt.wantErr == nil && err.Error() != tt.rejection {
-					t.Errorf("error = %v, want cause %v / %v and stage %q", err, tt.wantErr, tt.otherCause, tt.stage)
+				assert.Error(t, err)
+				if tt.wantErr != nil {
+					assert.ErrorIs(t, err, tt.wantErr)
 				}
-			} else if err != nil {
-				t.Errorf("unexpected error: %v", err)
+				if tt.otherCause != nil {
+					assert.ErrorIs(t, err, tt.otherCause)
+				}
+				if tt.stage != "" {
+					assert.Equal(t, tt.stage, configFailureReason(err))
+				}
+				if tt.wantErr == nil {
+					assert.EqualError(t, err, tt.rejection)
+				}
+			} else {
+				assert.NoError(t, err)
 			}
-			if !slices.Equal(steps, strings.Fields(tt.steps)) || !slices.Equal(rejected, reasons) || !reflect.DeepEqual(got, want) {
-				t.Errorf("steps/rejections/topology = %v / %q / %+v, want %s / %q / %+v", steps, rejected, got, tt.steps, reasons, want)
-			}
+			assert.Equal(t, strings.Fields(tt.steps), steps)
+			assert.Equal(t, reasons, rejected)
+			assert.Equal(t, want, got)
 			wantPending := !slices.Contains(strings.Fields(tt.steps), "cleanup") || tt.stop == "cleanup"
-			if d.routeReleasePending != wantPending {
-				t.Errorf("residual route release pending=%t, want %t", d.routeReleasePending, wantPending)
-			}
+			assert.Equal(t, wantPending, d.routeReleasePending, "residual route release pending")
 		})
 	}
 }

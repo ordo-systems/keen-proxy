@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDialDNSRouterVPNRejectsUnsupportedAddress(t *testing.T) {
@@ -18,9 +19,8 @@ func TestDialDNSRouterVPNRejectsUnsupportedAddress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// A non-network label keeps regressions from attempting an actual dial.
 			conn, err := dialDNSRouterVPN(t.Context(), "", tc.address, device, model.LAN{})
-			if conn != nil || err == nil || err.Error() != want {
-				t.Fatalf("dialDNSRouterVPN(%q) = (%v, %v); want (nil, %q)", tc.address, conn, err, want)
-			}
+			require.Nil(t, conn, "dialDNSRouterVPN(%q) conn", tc.address)
+			require.EqualError(t, err, want, "dialDNSRouterVPN(%q)", tc.address)
 		})
 	}
 }

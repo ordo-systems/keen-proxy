@@ -2,17 +2,17 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"net"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func dnsCheckEntryConfig() *model.Config {
@@ -50,9 +50,9 @@ func assertDNSCheckEntrySERVFAIL(t *testing.T, got DNSCheck, err error) {
 	t.Helper()
 	latency := got.Latency
 	got.Latency = 0
-	if want := (DNSCheck{RCode: dns.RcodeServerFailure, Error: "SERVFAIL"}); got != want || err != nil || latency < 0 {
-		t.Errorf("CheckDNS = %+v, %v, latency %dms; want %+v and nonnegative latency", got, err, latency, want)
-	}
+	assert.NoError(t, err)
+	assert.Equal(t, DNSCheck{RCode: dns.RcodeServerFailure, Error: "SERVFAIL"}, got)
+	assert.GreaterOrEqual(t, latency, int64(0), "want nonnegative latency")
 }
 
 func TestCheckDNSEntryValidationAndLegacyAvoidRuntimeLock(t *testing.T) {
@@ -69,7 +69,7 @@ func TestCheckDNSEntryValidationAndLegacyAvoidRuntimeLock(t *testing.T) {
 			d := &Daemon{}
 			ctx := dnsCheckEntryAccessContext{Context: RestrictPanelAccess(t.Context()), access: func() {
 				if tc.invalid {
-					t.Error("authorization ran before validation")
+					assert.Fail(t, "authorization ran before validation")
 				}
 			}}
 			done := make(chan struct{})
@@ -78,9 +78,8 @@ func TestCheckDNSEntryValidationAndLegacyAvoidRuntimeLock(t *testing.T) {
 				defer close(done)
 				got, err := d.CheckDNS(ctx, cfg)
 				if tc.invalid {
-					if got != (DNSCheck{}) || err == nil || !strings.Contains(err.Error(), "dns.listen:") {
-						t.Errorf("invalid unapproved draft = %+v, %v; want listener validation error", got, err)
-					}
+					assert.Equal(t, DNSCheck{}, got, "want zero result on invalid unapproved draft")
+					assert.ErrorContains(t, err, "dns.listen:", "want listener validation error")
 					return
 				}
 				assertDNSCheckEntrySERVFAIL(t, got, err)
@@ -88,7 +87,7 @@ func TestCheckDNSEntryValidationAndLegacyAvoidRuntimeLock(t *testing.T) {
 			select {
 			case <-done:
 			case <-time.After(time.Second):
-				t.Error("CheckDNS waited for the runtime lock")
+				assert.Fail(t, "CheckDNS waited for the runtime lock")
 			}
 			d.mu.Unlock()
 			<-done
@@ -122,7 +121,7 @@ func TestCheckDNSEntryAuthorizesCapturedConnection(t *testing.T) {
 			}
 			probe := dnsCheckEntryAccessContext{Context: ctx, access: func() {
 				if !d.mu.TryLock() {
-					t.Error("authorization held the runtime lock")
+					assert.Fail(t, "authorization held the runtime lock")
 					return
 				}
 				defer d.mu.Unlock()
@@ -132,21 +131,20 @@ func TestCheckDNSEntryAuthorizesCapturedConnection(t *testing.T) {
 			got, err := d.CheckDNS(probe, draft)
 			if tc.wantErr == nil {
 				assertDNSCheckEntrySERVFAIL(t, got, err)
-			} else if got != (DNSCheck{}) || !errors.Is(err, tc.wantErr) {
-				t.Errorf("CheckDNS = %+v, %v; want zero result with %v", got, err, tc.wantErr)
+			} else {
+				assert.Equal(t, DNSCheck{}, got, "want zero result")
+				assert.ErrorIs(t, err, tc.wantErr)
 			}
-			if d.cfg != after || d.live.Load() != after || d.DNSInfo() != (DNSInfo{}) {
-				t.Fatal("CheckDNS published a draft or changed running DNS status")
-			}
+			require.Same(t, after, d.cfg, "CheckDNS published a draft or changed running DNS status")
+			require.Same(t, after, d.live.Load(), "CheckDNS published a draft or changed running DNS status")
+			require.Equal(t, DNSInfo{}, d.DNSInfo(), "CheckDNS published a draft or changed running DNS status")
 		})
 	}
 }
 
 func TestCheckDNSOrdinarySuspendedUDPAdmission(t *testing.T) {
 	upstream, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var accepts atomic.Int32
 	done := make(chan struct{})
 	go func() {
@@ -177,9 +175,7 @@ func TestCheckDNSOrdinarySuspendedUDPAdmission(t *testing.T) {
 		assertDNSCheckEntrySERVFAIL(t, got, err)
 		hits := accepts.Load()
 		t.Logf("rcode=%s, total DoT accepts=%d", dns.RcodeToString[got.RCode], hits)
-		if hits != wantAccepts {
-			t.Errorf("DoT accepted %d connections, want %d", hits, wantAccepts)
-		}
+		assert.Equal(t, wantAccepts, hits, "DoT accepted connections")
 	}
 	t.Run("suspended", func(t *testing.T) { probe(t, 0) })
 	d.dnsAdmission.Resume()

@@ -4,8 +4,9 @@ import (
 	"bytes"
 	"log/slog"
 	"net/netip"
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestBoundMembershipRetirementFence(t *testing.T) {
@@ -21,24 +22,19 @@ func TestBoundMembershipRetirementFence(t *testing.T) {
 		d.mu.Lock()
 		d.quarantineStaleBoundSourcesLocked(candidate)
 		d.mu.Unlock()
-		if logs.Len() != 0 {
-			t.Errorf("fencing with no active streams emitted a diagnostic: %s", &logs)
-		}
+		assert.Empty(t, logs.String(), "fencing with no active streams emitted a diagnostic")
 	}
 	check := func(t *testing.T, d *Daemon, pending bool, snapshot ndmsSnapshot, quarantined ...string) {
 		t.Helper()
-		if d.boundClientFencePending != pending || !reflect.DeepEqual(d.boundClientNDMS, snapshot) {
-			t.Errorf("pending=%t NDMS=%+v; want pending=%t NDMS=%+v", d.boundClientFencePending, d.boundClientNDMS, pending, snapshot)
-		}
+		assert.Equal(t, pending, d.boundClientFencePending)
+		assert.Equal(t, snapshot, d.boundClientNDMS)
 		want := map[string]bool{}
 		for _, prefix := range quarantined {
 			want[prefix] = true
 		}
 		for _, prefix := range []string{retained, moved, removed, added} {
 			addr := netip.MustParsePrefix(prefix).Addr()
-			if got := d.eng.SourceQuarantined(addr); got != want[prefix] {
-				t.Errorf("source %v quarantined = %t, want %t", addr, got, want[prefix])
-			}
+			assert.Equal(t, want[prefix], d.eng.SourceQuarantined(addr), "source %v quarantined", addr)
 		}
 	}
 	latest := ndmsSnapshot{policies: []NDMSPolicy{{ID: "fresh"}}, hosts: map[string]string{"02:00:00:00:00:01": "fresh"}}

@@ -4,13 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestDetachedScopeGuardRecovery(t *testing.T) {
@@ -50,14 +49,13 @@ func TestDetachedScopeGuardRecovery(t *testing.T) {
 			d.opt.Firewall.Run = firewallPlanRunner{
 				capture: func(cmdCtx context.Context, name string, args ...string) ([]byte, error) {
 					actions = append(actions, "inspect")
-					if name != "nft" || !slices.Equal(args, []string{"-j", "list", "table", "ip", "keenproxy_scope"}) {
-						t.Errorf("unexpected scope inspection: %s %v", name, args)
-					}
+					assert.Equal(t, "nft", name, "scope inspection command")
+					assert.Equal(t, []string{"-j", "list", "table", "ip", "keenproxy_scope"}, args, "scope inspection args")
 					inspection = cmdCtx
 					deadline, ok := cmdCtx.Deadline()
-					if !ok || deadline.After(time.Now().Add(time.Second)) || !deadline.After(start) {
-						t.Errorf("scope inspection is not bounded by the detach budget: %v", deadline)
-					}
+					assert.True(t, ok, "scope inspection is not bounded by the detach budget")
+					assert.False(t, deadline.After(time.Now().Add(time.Second)), "scope inspection deadline %v exceeds detach budget", deadline)
+					assert.True(t, deadline.After(start), "scope inspection deadline %v not after start %v", deadline, start)
 					inspectDeadline = deadline
 					if tt.cancel {
 						cancel(interrupted)
@@ -67,28 +65,24 @@ func TestDetachedScopeGuardRecovery(t *testing.T) {
 				run: func(cmdCtx context.Context, input, name string, args ...string) error {
 					actions = append(actions, "replace")
 					replacement = cmdCtx
-					if deadline, ok := cmdCtx.Deadline(); !ok || !deadline.Equal(inspectDeadline) {
-						t.Errorf("replacement did not share the inspection's detach budget: %v, inspection %v", deadline, inspectDeadline)
-					}
-					if name != "nft" || !slices.Equal(args, []string{"-f", "-"}) ||
-						!strings.Contains(input, "table ip keenproxy_scope {") ||
-						strings.Contains(input, "candidate") || strings.Contains(input, "tproxy to") || strings.Contains(input, "dnat to") {
-						t.Errorf("expected a guard-only replacement for the installed scope, got %s %v:\n%s", name, args, input)
-					}
+					deadline, ok := cmdCtx.Deadline()
+					assert.True(t, ok && deadline.Equal(inspectDeadline), "replacement did not share the inspection's detach budget: %v, inspection %v", deadline, inspectDeadline)
+					assert.Equal(t, "nft", name, "guard-only replacement command")
+					assert.Equal(t, []string{"-f", "-"}, args, "guard-only replacement args")
+					assert.Contains(t, input, "table ip keenproxy_scope {", "expected a guard-only replacement for the installed scope")
+					assert.NotContains(t, input, "candidate", "expected a guard-only replacement for the installed scope")
+					assert.NotContains(t, input, "tproxy to", "expected a guard-only replacement for the installed scope")
+					assert.NotContains(t, input, "dnat to", "expected a guard-only replacement for the installed scope")
 					for _, rule := range []string{
 						`iifname "previous" meta l4proto { tcp, udp } th dport 53 drop`,
 						`iifname "previous" ip daddr { 10.77.0.80/32 } tcp dport != 53 fib daddr type unicast drop`,
 						`ip daddr 192.0.2.5 meta l4proto { tcp, udp } th dport 15354 drop`,
 						`iifname "previous" fib daddr type local tcp dport 18082 drop`,
 					} {
-						if !strings.Contains(input, rule) {
-							t.Errorf("replacement does not fence %q:\n%s", rule, input)
-						}
+						assert.Contains(t, input, rule, "replacement does not fence %q", rule)
 					}
 					if tt.cancel {
-						if !errors.Is(context.Cause(cmdCtx), interrupted) {
-							t.Error("replacement did not observe parent cancellation")
-						}
+						assert.ErrorIs(t, context.Cause(cmdCtx), interrupted, "replacement did not observe parent cancellation")
 						return cmdCtx.Err()
 					}
 					return tt.replaceErr
@@ -96,12 +90,11 @@ func TestDetachedScopeGuardRecovery(t *testing.T) {
 			}
 
 			ready := d.ensureDetachedScopeGuard(ctx)
-			if ready != tt.wantReady || !slices.Equal(actions, tt.wantActions) {
-				t.Errorf("guard ready=%t, actions=%v; want ready=%t, actions=%v", ready, actions, tt.wantReady, tt.wantActions)
-			}
+			assert.Equal(t, tt.wantReady, ready, "guard ready")
+			assert.Equal(t, tt.wantActions, actions, "guard actions")
 			for _, cmdCtx := range []context.Context{inspection, replacement} {
-				if cmdCtx != nil && !errors.Is(cmdCtx.Err(), context.Canceled) {
-					t.Errorf("guard operation left its context live: %v", cmdCtx.Err())
+				if cmdCtx != nil {
+					assert.ErrorIs(t, cmdCtx.Err(), context.Canceled, "guard operation left its context live")
 				}
 			}
 			assertDetachedScopeGuardState(t, d, tt.pending)
@@ -124,17 +117,15 @@ func TestDetachedScopeGuardExemptions(t *testing.T) {
 			unexpected := errors.New("unexpected detached guard command")
 			d.opt.Firewall.Run = firewallPlanRunner{
 				capture: func(_ context.Context, name string, args ...string) ([]byte, error) {
-					t.Errorf("exempt plan inspected the scope: %s %v", name, args)
+					assert.Failf(t, "exempt plan inspected the scope", "%s %v", name, args)
 					return nil, unexpected
 				},
 				run: func(_ context.Context, _ string, name string, args ...string) error {
-					t.Errorf("exempt plan wrote to the scope: %s %v", name, args)
+					assert.Failf(t, "exempt plan wrote to the scope", "%s %v", name, args)
 					return unexpected
 				},
 			}
-			if !d.ensureDetachedScopeGuard(t.Context()) {
-				t.Error("exempt plan was blocked waiting for a detached scope guard")
-			}
+			assert.True(t, d.ensureDetachedScopeGuard(t.Context()), "exempt plan was blocked waiting for a detached scope guard")
 		})
 	}
 }
@@ -152,21 +143,22 @@ func TestDetachedScopeGuardPendingInstall(t *testing.T) {
 			calls := 0
 			d.opt.Firewall.Run = firewallPlanRunner{run: func(_ context.Context, input, name string, args ...string) error {
 				calls++
-				if name != "nft" || !slices.Equal(args, []string{"-f", "-"}) ||
-					!strings.Contains(input, `iifname "candidate"`) || !d.scopeMayExist {
-					t.Errorf("candidate scope must be owned before the guard write, got %s %v:\n%s", name, args, input)
-				}
+				assert.Equal(t, "nft", name, "candidate guard command")
+				assert.Equal(t, []string{"-f", "-"}, args, "candidate guard args")
+				assert.Contains(t, input, `iifname "candidate"`, "candidate guard input")
+				assert.True(t, d.scopeMayExist, "candidate scope must be owned before the guard write")
 				return rejected
 			}}
 
-			if err := d.installFirewall(t.Context()); !errors.Is(err, rejected) || calls != 1 {
-				t.Errorf("install error=%v, commands=%d; want one rejected candidate guard write", err, calls)
-			}
+			assert.ErrorIs(t, d.installFirewall(t.Context()), rejected, "install error")
+			assert.Equal(t, 1, calls, "candidate guard write commands")
 			assertDetachedScopeGuardState(t, d, true)
 			status := d.FirewallStatus(t.Context())
-			if status.State != "incomplete" || status.LastError == nil || *status.LastError != "apply_failed" || status.Generation != nil {
-				t.Errorf("rejected install should report an incomplete apply without a new generation: %+v", status)
+			assert.Equal(t, "incomplete", status.State, "rejected install status state")
+			if assert.NotNil(t, status.LastError, "rejected install status LastError") {
+				assert.Equal(t, "apply_failed", *status.LastError, "rejected install status LastError")
 			}
+			assert.Nil(t, status.Generation, "rejected install status Generation")
 		})
 	}
 }
@@ -196,19 +188,23 @@ func detachedScopeGuardFixture(t *testing.T) *Daemon {
 func assertDetachedScopeGuardState(t *testing.T, d *Daemon, wantPending bool) {
 	t.Helper()
 	scope := d.installedScope.OpenWrtScope
-	if !d.scopeMayExist || scope == nil || scope.Ingress != "previous" || d.plan.OpenWrtScope == nil || d.plan.OpenWrtScope.Ingress != "candidate" {
-		t.Errorf("guard operation changed ownership or the candidate: owned=%t installed=%+v candidate=%+v", d.scopeMayExist, scope, d.plan.OpenWrtScope)
+	assert.True(t, d.scopeMayExist, "guard operation changed scope ownership")
+	if assert.NotNil(t, scope, "installed scope") {
+		assert.Equal(t, "previous", scope.Ingress, "installed scope ingress")
 	}
-	if d.planPending != wantPending || d.planOn || d.planDetachPending || d.ingressInstalled {
-		t.Errorf("guard operation changed detach state: pending=%t (want %t), installed=%t, detaching=%t, ingress=%t",
-			d.planPending, wantPending, d.planOn, d.planDetachPending, d.ingressInstalled)
+	if assert.NotNil(t, d.plan.OpenWrtScope, "candidate scope") {
+		assert.Equal(t, "candidate", d.plan.OpenWrtScope.Ingress, "candidate scope ingress")
 	}
-	if status := d.Status(t.Context()); status.Firewall || status.OpenWrtScope != "unavailable" || status.Restored != 0 {
-		t.Errorf("guard operation advertised active interception or a full restore: %+v", status)
-	}
-	if _, _, known, _ := d.AppliedIngress(); known {
-		t.Error("detached guard operation published applied ingress")
-	}
+	assert.Equal(t, wantPending, d.planPending, "planPending")
+	assert.False(t, d.planOn, "planOn")
+	assert.False(t, d.planDetachPending, "planDetachPending")
+	assert.False(t, d.ingressInstalled, "ingressInstalled")
+	status := d.Status(t.Context())
+	assert.False(t, status.Firewall, "status.Firewall")
+	assert.Equal(t, "unavailable", status.OpenWrtScope, "status.OpenWrtScope")
+	assert.Equal(t, 0, status.Restored, "status.Restored")
+	_, _, known, _ := d.AppliedIngress()
+	assert.False(t, known, "detached guard operation published applied ingress")
 }
 
 // Both synthetic listings have the previous scope's base chains and preserve

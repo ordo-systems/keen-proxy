@@ -2,10 +2,10 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDiagnosticProfileValidationPrecedesRequestCancellation(t *testing.T) {
@@ -24,9 +24,7 @@ func TestDiagnosticProfileValidationPrecedesRequestCancellation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			d := &Daemon{cfg: tc.cfg}
 			_, err := d.DiagnosticChecks(ctx, tc.id)
-			if !errors.Is(err, tc.want) {
-				t.Fatalf("got %v, want %v", err, tc.want)
-			}
+			require.ErrorIs(t, err, tc.want)
 		})
 	}
 }

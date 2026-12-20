@@ -6,16 +6,16 @@ import (
 	"errors"
 	"io"
 	"log/slog"
-	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
@@ -72,9 +72,7 @@ func TestGeoDatabaseSweepOfflineSelectionRegression(t *testing.T) {
 			d.geoStore.Client = &http.Client{Transport: geoUpdateTransport(func(r *http.Request) (*http.Response, error) {
 				paths = append(paths, r.URL.Path)
 				status := map[string]int{"/z": 502, "/off": 504, "/a": 503}[r.URL.Path]
-				if status == 0 {
-					t.Fatalf("unexpected synthetic source %q", r.URL.Path)
-				}
+				require.NotZero(t, status, "unexpected synthetic source %q", r.URL.Path)
 				return &http.Response{StatusCode: status, Body: http.NoBody}, nil
 			})}
 			dbs := []model.GeoIPDatabase{
@@ -83,22 +81,20 @@ func TestGeoDatabaseSweepOfflineSelectionRegression(t *testing.T) {
 				{ID: "a", Name: "Last", URL: "https://geo.example/a", Enabled: true},
 			}
 			err := d.checkGeoDatabases(ctx, dbs, tc.id, true, nil, geoip.UpdateOptions{})
-			if err == nil || err.Error() != tc.wantError || tc.cancel && !errors.Is(err, superseded) {
-				t.Fatalf("database sweep returned %v, want %q", err, tc.wantError)
+			require.EqualError(t, err, tc.wantError, "database sweep")
+			if tc.cancel {
+				require.ErrorIs(t, err, superseded)
 			}
-			if !slices.Equal(paths, tc.wantPaths) {
-				t.Fatalf("source order = %q, want %q", paths, tc.wantPaths)
-			}
+			require.Equal(t, tc.wantPaths, paths, "source order")
 			var details []string
 			for _, e := range d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries {
-				if e.Actor != "system" || e.Action != "IP database update failed" || e.Target != "geoip" || e.Result != "warn" {
-					t.Fatalf("unexpected audit event: %+v", e)
-				}
+				require.Equal(t, "system", e.Actor, "unexpected audit event: %+v", e)
+				require.Equal(t, "IP database update failed", e.Action, "unexpected audit event: %+v", e)
+				require.Equal(t, "geoip", e.Target, "unexpected audit event: %+v", e)
+				require.Equal(t, "warn", e.Result, "unexpected audit event: %+v", e)
 				details = append(details, e.Details)
 			}
-			if !slices.Equal(details, tc.wantDetails) {
-				t.Fatalf("failure audit details (newest first) = %q, want %q", details, tc.wantDetails)
-			}
+			require.Equal(t, tc.wantDetails, details, "failure audit details (newest first)")
 		})
 	}
 }
@@ -129,41 +125,34 @@ func TestGeoDatabaseSweepCancellationRegression(t *testing.T) {
 		select {
 		case <-done:
 		case <-time.After(5 * time.Second):
-			t.Error("database sweep did not finish before fixture cleanup")
+			assert.Fail(t, "database sweep did not finish before fixture cleanup")
 		}
 	}()
 	select {
 	case path := <-started:
-		if path != "/first" {
-			t.Fatalf("first request = %q, want /first", path)
-		}
+		require.Equal(t, "/first", path, "first request")
 	case <-parent.Done():
-		t.Fatal("synthetic transport did not start")
+		require.FailNow(t, "synthetic transport did not start")
 	}
-	if !d.mu.TryLock() {
-		t.Fatal("database sweep held the daemon lock across the transport")
-	}
+	require.True(t, d.mu.TryLock(), "database sweep held the daemon lock across the transport")
 	d.mu.Unlock()
 	cancel()
 	select {
 	case <-done:
 	case <-parent.Done():
-		t.Fatal("database sweep did not stop after cancellation")
+		require.FailNow(t, "database sweep did not stop after cancellation")
 	}
-	if !errors.Is(err, context.Canceled) || err.Error() != "First: context canceled" {
-		t.Fatalf("canceled database sweep returned %v, want first-source cancellation", err)
-	}
+	require.ErrorIs(t, err, context.Canceled, "canceled database sweep")
+	require.EqualError(t, err, "First: context canceled", "canceled database sweep")
 	select {
 	case path := <-started:
-		t.Errorf("canceled database sweep continued to %q", path)
+		assert.Failf(t, "canceled database sweep continued", "%q", path)
 	default:
 	}
-	if entries := d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries; len(entries) != 0 {
-		t.Errorf("canceled database sweep emitted audit events: %+v", entries)
-	}
-	if files, err := os.ReadDir(d.geoStore.Dir); err != nil || len(files) != 0 {
-		t.Errorf("canceled database sweep left store files: %v (%v)", files, err)
-	}
+	assert.Empty(t, d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries, "canceled database sweep emitted audit events")
+	files, readErr := os.ReadDir(d.geoStore.Dir)
+	assert.NoError(t, readErr, "canceled database sweep store dir")
+	assert.Empty(t, files, "canceled database sweep left store files")
 }
 
 func TestGeoUpdateLoopContract(t *testing.T) {
@@ -180,9 +169,7 @@ func TestGeoUpdateLoopContract(t *testing.T) {
 			var calls atomic.Int32
 			d.geoStore.Client.Transport = geoUpdateTransport(func(r *http.Request) (*http.Response, error) {
 				calls.Add(1)
-				if got := r.URL.String(); got != "https://geo.example/db.mmdb" {
-					t.Errorf("unexpected request URL %q", got)
-				}
+				assert.Equal(t, "https://geo.example/db.mmdb", r.URL.String(), "unexpected request URL")
 				return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
 			})
 
@@ -194,9 +181,8 @@ func TestGeoUpdateLoopContract(t *testing.T) {
 				d.mu.Lock()
 				countries := d.geo.conns
 				d.mu.Unlock()
-				if got := calls.Load(); got != wantCalls || !maps.Equal(countries, want) {
-					t.Errorf("requests=%d countries=%v; want requests=%d countries=%v", got, countries, wantCalls, want)
-				}
+				assert.Equal(t, wantCalls, calls.Load(), "requests")
+				assert.Equal(t, want, countries, "countries")
 			}
 			check(1, map[string]string{"primary": "FI"})
 
@@ -214,10 +200,8 @@ func TestGeoUpdateLoopContract(t *testing.T) {
 			synctest.Wait()
 			check(2, want) // The periodic check retries when the state is due.
 			stop()
-			if !strings.Contains(logs.String(), `level=WARN msg="IP database update failed"`) ||
-				!strings.Contains(logs.String(), "Fixture: IP database request: HTTP 503") {
-				t.Errorf("missing loop warning with database identity and status: %s", logs)
-			}
+			assert.Contains(t, logs.String(), `level=WARN msg="IP database update failed"`)
+			assert.Contains(t, logs.String(), "Fixture: IP database request: HTTP 503")
 		})
 	})
 
@@ -229,9 +213,7 @@ func TestGeoUpdateLoopContract(t *testing.T) {
 				// ordinary wake behavior are exercised separately above.
 				d.geo.conns = map[string]string{"obsolete": "FI"}
 				if name == "busy" {
-					if !d.geoStore.TryLock() {
-						t.Fatal("could not reserve fixture store")
-					}
+					require.True(t, d.geoStore.TryLock(), "could not reserve fixture store")
 					defer d.geoStore.Unlock()
 				}
 
@@ -242,7 +224,7 @@ func TestGeoUpdateLoopContract(t *testing.T) {
 					calls++
 					switch name {
 					case "busy":
-						t.Error("attempt reached the transport with the store reserved")
+						assert.Fail(t, "attempt reached the transport with the store reserved")
 					case "superseded":
 						d.mu.Lock()
 						d.cancelGeoUpdateLocked(errGeoSuperseded)
@@ -266,22 +248,18 @@ func TestGeoUpdateLoopContract(t *testing.T) {
 					select {
 					case <-done:
 					default:
-						t.Error("loop did not exit after cancellation")
+						assert.Fail(t, "loop did not exit after cancellation")
 					}
 				}
 				stop()
-				if name != "busy" && calls != 1 {
-					t.Errorf("transport calls = %d, want 1", calls)
+				if name != "busy" {
+					assert.Equal(t, 1, calls, "transport calls")
 				}
-				if got := d.geoStore.State("fixture"); got.Failures != 0 || !got.Checked.IsZero() {
-					t.Errorf("quiet outcome wrote retry state: %+v", got)
-				}
-				if len(d.geo.conns) != 0 {
-					t.Errorf("quiet outcome retained obsolete flags: %v", d.geo.conns)
-				}
-				if strings.Contains(logs.String(), "level=WARN") {
-					t.Errorf("quiet outcome emitted a warning: %s", logs)
-				}
+				got := d.geoStore.State("fixture")
+				assert.Zero(t, got.Failures, "quiet outcome wrote retry state: %+v", got)
+				assert.True(t, got.Checked.IsZero(), "quiet outcome wrote retry state: %+v", got)
+				assert.Empty(t, d.geo.conns, "quiet outcome retained obsolete flags")
+				assert.NotContains(t, logs.String(), "level=WARN", "quiet outcome emitted a warning")
 			})
 		})
 	}
@@ -314,7 +292,7 @@ func startGeoLoopFixture(t *testing.T, d *Daemon, parent context.Context) (<-cha
 		select {
 		case <-done:
 		case <-time.After(time.Second):
-			t.Fatal("geography update loop did not stop")
+			require.FailNow(t, "geography update loop did not stop")
 		}
 	}
 }
@@ -360,19 +338,16 @@ func TestGeoActivationRetryRegression(t *testing.T) {
 			defer d.mu.Unlock()
 			err := d.retryGeoActivationLocked(ctx, tt.manual)
 			if tt.wantError == "" {
-				if err != nil {
-					t.Errorf("activation retry error = %v, want nil", err)
-				}
-			} else if !errors.Is(err, context.Canceled) || err.Error() != tt.wantError {
-				t.Errorf("activation retry error = %v, want %q wrapping context.Canceled", err, tt.wantError)
+				assert.NoError(t, err, "activation retry error")
+			} else {
+				assert.ErrorIs(t, err, context.Canceled, "activation retry error")
+				assert.EqualError(t, err, tt.wantError, "activation retry error")
 			}
-			if d.geo.activationFailures != tt.wantFailures || !d.geo.activationNext.Equal(tt.wantDeadline) {
-				t.Errorf("activation retry state = (%d, %s), want (%d, %s)",
-					d.geo.activationFailures, d.geo.activationNext, tt.wantFailures, tt.wantDeadline)
-			}
-			if d.cfg != cfg || !d.apply.startupGeoRecovery || d.apply.startupBlocked == nil {
-				t.Error("failed or skipped retry must leave saved recovery pending")
-			}
+			assert.Equal(t, tt.wantFailures, d.geo.activationFailures, "activation retry failures")
+			assert.True(t, d.geo.activationNext.Equal(tt.wantDeadline), "activation retry deadline = %s, want %s", d.geo.activationNext, tt.wantDeadline)
+			assert.Same(t, cfg, d.cfg, "failed or skipped retry must leave saved recovery pending")
+			assert.True(t, d.apply.startupGeoRecovery, "failed or skipped retry must leave saved recovery pending")
+			assert.NotNil(t, d.apply.startupBlocked, "failed or skipped retry must leave saved recovery pending")
 		})
 	}
 }

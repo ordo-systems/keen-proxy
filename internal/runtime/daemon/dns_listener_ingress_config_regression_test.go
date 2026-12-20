@@ -4,21 +4,18 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestDNSListenerConfigProjectsOrdinaryLANs(t *testing.T) {
 	d := &Daemon{cfg: &model.Config{LAN: model.LAN{Interface: "br-lan"}}}
 
 	single := d.dnsListenerConfig()
-	if single.IPv4Only || single.BindInterface != "" {
-		t.Errorf("single LAN: IPv4Only = %t, bind interface = %q; want false and no interface binding",
-			single.IPv4Only, single.BindInterface)
-	}
+	assert.False(t, single.IPv4Only, "single LAN IPv4Only")
+	assert.Empty(t, single.BindInterface, "single LAN bind interface")
 
 	d.cfg.LAN.AdditionalInterfaces = []string{"br-guest"}
 	multiple := d.dnsListenerConfig()
-	if !multiple.IPv4Only || multiple.BindInterface != "" {
-		t.Errorf("multiple LANs: IPv4Only = %t, bind interface = %q; want true and no interface binding",
-			multiple.IPv4Only, multiple.BindInterface)
-	}
+	assert.True(t, multiple.IPv4Only, "multiple LANs IPv4Only")
+	assert.Empty(t, multiple.BindInterface, "multiple LANs bind interface")
 }

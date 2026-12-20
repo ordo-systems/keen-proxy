@@ -12,6 +12,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/sagernet/sing-box/adapter"
 	M "github.com/sagernet/sing/common/metadata"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestFakeIPResolutionGuard(t *testing.T) {
@@ -43,9 +45,7 @@ func TestFakeIPResolutionGuard(t *testing.T) {
 				Upstreams: []model.Upstream{upstream},
 				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
 					dialCalls++
-					if got := ctx.Value(fakeIPGenerationKey{}); got != generation {
-						t.Errorf("fake dial generation = %v, want the request generation", got)
-					}
+					assert.Equal(t, generation, ctx.Value(fakeIPGenerationKey{}), "fake dial generation")
 					return dial(ctx, network, address)
 				},
 				OnRoute: func(string) {
@@ -74,23 +74,24 @@ func TestFakeIPResolutionGuard(t *testing.T) {
 
 			q := new(dns.Msg).SetQuestion(name, dns.TypeA)
 			resp, err := d.resolveFakeIP(ctx, generation, q)
-			if dialCalls != tt.wantDial {
-				t.Errorf("fake dials = %d, want %d", dialCalls, tt.wantDial)
-			}
-			if tt.peer && blockedPeer != peer.String() {
-				t.Errorf("blocked peer = %q, want %q", blockedPeer, peer)
+			assert.Equal(t, tt.wantDial, dialCalls, "fake dials")
+			if tt.peer {
+				assert.Equal(t, peer.String(), blockedPeer, "blocked peer")
 			}
 			if tt.wantErr != "" {
-				if resp != nil || err == nil || err.Error() != tt.wantErr {
-					t.Errorf("resolution = reply present %t, error %v; want no reply and %q", resp != nil, err, tt.wantErr)
-				}
+				assert.Nil(t, resp, "want no reply")
+				assert.EqualError(t, err, tt.wantErr)
 				return
 			}
-			if err != nil || resp == nil || resp.Id != q.Id || resp.Rcode != dns.RcodeSuccess || len(resp.Answer) != 1 {
-				t.Fatalf("stable policy returned %v, %v; want one successful answer", resp, err)
-			}
-			if a, ok := resp.Answer[0].(*dns.A); !ok || a.Hdr.Name != name || a.A.String() != ip.String() {
-				t.Errorf("stable policy answer = %v, want %s A %s", resp.Answer[0], name, ip)
+			require.NoError(t, err, "stable policy returned %v", resp)
+			require.NotNil(t, resp, "stable policy returned nil reply")
+			require.Equal(t, q.Id, resp.Id, "stable policy reply ID")
+			require.Equal(t, dns.RcodeSuccess, resp.Rcode, "stable policy rcode")
+			require.Len(t, resp.Answer, 1, "stable policy answer count")
+			a, ok := resp.Answer[0].(*dns.A)
+			if assert.True(t, ok, "stable policy answer = %v, want %s A %s", resp.Answer[0], name, ip) {
+				assert.Equal(t, name, a.Hdr.Name)
+				assert.Equal(t, ip.String(), a.A.String())
 			}
 		})
 	}

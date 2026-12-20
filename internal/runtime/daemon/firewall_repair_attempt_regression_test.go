@@ -6,9 +6,11 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
-	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -122,9 +124,7 @@ func TestFirewallRepairAttemptRegression(t *testing.T) {
 					plan:    netfilter.Plan{Interfaces: []string{"lan0"}, Sources: []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}},
 					address: func(string) (netip.Addr, bool) { return netip.Addr{}, false },
 				})
-				if d.clientFakeIP(peer).Address == nil {
-					t.Fatal("preexisting FakeIP policy is not visible to the reader")
-				}
+				require.NotNil(t, d.clientFakeIP(peer).Address, "preexisting FakeIP policy is not visible to the reader")
 			}
 
 			var calls []string
@@ -133,7 +133,7 @@ func TestFirewallRepairAttemptRegression(t *testing.T) {
 			d.checkTProxyRoute = func(r netfilter.TProxyRoute) (bool, error) {
 				calls = append(calls, route)
 				if tt.failure != "route" || r.Mark != 0x100 || r.Table != 123 {
-					t.Errorf("unexpected route inspection: %+v", r)
+					assert.Failf(t, "unexpected route inspection", "%+v", r)
 					return false, unexpected
 				}
 				return false, errors.Join(
@@ -142,14 +142,12 @@ func TestFirewallRepairAttemptRegression(t *testing.T) {
 				)
 			}
 			d.acquireTProxyRoute = func(netfilter.TProxyRoute) (func() error, error) {
-				t.Error("attempted to acquire a route after failed inspection")
+				assert.Fail(t, "attempted to acquire a route after failed inspection")
 				return nil, unexpected
 			}
 			d.opt.Firewall = &netfilter.Firewall{IPTables: "fake-iptables", Restore: "fake-restore", Run: firewallPlanRunner{
 				run: func(gotCtx context.Context, input, name string, args ...string) error {
-					if gotCtx != ctx {
-						t.Error("firewall operation did not retain the attempt context")
-					}
+					assert.True(t, gotCtx == ctx, "firewall operation did not retain the attempt context")
 					switch {
 					case name == "nft" && slices.Equal(args, []string{"-c", "-f", "-"}):
 						calls = append(calls, dry)
@@ -157,9 +155,9 @@ func TestFirewallRepairAttemptRegression(t *testing.T) {
 					case name == "fake-restore", name == "nft" && slices.Equal(args, []string{"-f", "-"}):
 						calls = append(calls, write)
 						written = true
-						if input == "" || d.ingressInstalled || !d.planOn {
-							t.Error("rules reached the writer without taking cleanup ownership and withdrawing ingress")
-						}
+						assert.NotEmpty(t, input, "rules reached the writer without taking cleanup ownership and withdrawing ingress")
+						assert.False(t, d.ingressInstalled, "rules reached the writer without taking cleanup ownership and withdrawing ingress")
+						assert.True(t, d.planOn, "rules reached the writer without taking cleanup ownership and withdrawing ingress")
 						switch tt.failure {
 						case "restore":
 							return errors.New("synthetic restore failure")
@@ -199,9 +197,7 @@ func TestFirewallRepairAttemptRegression(t *testing.T) {
 									cancel()
 									done <- d.clientFakeIP(peer).Address != nil
 								}()
-								if <-done {
-									t.Error("DNS still sees the previous FakeIP policy during verification")
-								}
+								assert.False(t, <-done, "DNS still sees the previous FakeIP policy during verification")
 								return gotCtx.Err()
 							}
 						}
@@ -209,12 +205,12 @@ func TestFirewallRepairAttemptRegression(t *testing.T) {
 					case name == "fake-iptables" && len(args) >= 8 && args[3] == "-I" && args[7] == "KEENPROXY_TCP":
 						return repairAttemptExitOne{}
 					}
-					t.Errorf("unexpected fake write or probe: %s %v", name, args)
+					assert.Failf(t, "unexpected fake write or probe", "%s %v", name, args)
 					return unexpected
 				},
 				capture: func(gotCtx context.Context, name string, args ...string) ([]byte, error) {
 					if gotCtx != ctx || name != "nft" || !slices.Equal(args, []string{"-j", "-a", "list", "tables"}) {
-						t.Errorf("unexpected fake inventory: %s %v", name, args)
+						assert.Failf(t, "unexpected fake inventory", "%s %v", name, args)
 						return nil, unexpected
 					}
 					if written {
@@ -237,33 +233,28 @@ func TestFirewallRepairAttemptRegression(t *testing.T) {
 			d.mu.Lock()
 			d.applyAndVerifyFirewall(ctx, &event)
 			d.mu.Unlock()
-			if !slices.Equal(calls, tt.calls) {
-				t.Errorf("attempt sequence = %v, want %v", calls, tt.calls)
-			}
+			assert.Equal(t, tt.calls, calls, "attempt sequence")
 			want := tt.want
 			want.Trigger, want.Before = "watchdog", before
 			if tt.failure == "route" {
 				want.ApplyError = "acquire TPROXY policy route: synthetic route detail\nsynthetic jump detail"
 			}
 			if tt.failure == "unsupported" {
-				if event.After == nil || event.After.Error == "" {
-					t.Error("unsupported verification omitted the raw observation before outer recovery accounting")
-				} else {
+				if assert.NotNil(t, event.After, "unsupported verification omitted the raw observation before outer recovery accounting") &&
+					assert.NotEmpty(t, event.After.Error, "unsupported verification omitted the raw observation before outer recovery accounting") {
 					after := *event.After
 					after.Error = ""
 					event.After = &after
 				}
 			}
-			if event.Before != before || before.Reason != "original observation" || !reflect.DeepEqual(event, want) {
-				t.Errorf("attempt outcome=%q error=%q after=%+v insert=%+v restore=%+v, want %q %q %+v %+v %+v",
-					event.Outcome, event.ApplyError, event.After, event.Insert, event.Restore,
-					want.Outcome, want.ApplyError, want.After, want.Insert, want.Restore)
-			}
-			if d.planPending != tt.pending || d.planOn != tt.owned || d.ingressInstalled != tt.publishedBeforeInstall ||
-				d.dnsResumeAfterFirewall != (tt.recovering || tt.noIngress) || d.fakeIP.Load() != nil {
-				t.Errorf("unexpected post-attempt ownership or DNS state: pending=%t on=%t ingress=%t fenced=%t fakeIP=%t",
-					d.planPending, d.planOn, d.ingressInstalled, d.dnsResumeAfterFirewall, d.fakeIP.Load() != nil)
-			}
+			assert.Same(t, before, event.Before)
+			assert.Equal(t, "original observation", before.Reason)
+			assert.Equal(t, want, event)
+			assert.Equal(t, tt.pending, d.planPending, "planPending")
+			assert.Equal(t, tt.owned, d.planOn, "planOn")
+			assert.Equal(t, tt.publishedBeforeInstall, d.ingressInstalled, "ingressInstalled")
+			assert.Equal(t, tt.recovering || tt.noIngress, d.dnsResumeAfterFirewall, "dnsResumeAfterFirewall")
+			assert.Nil(t, d.fakeIP.Load(), "fakeIP")
 		})
 	}
 }

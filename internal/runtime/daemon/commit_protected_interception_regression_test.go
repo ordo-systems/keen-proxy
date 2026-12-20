@@ -7,7 +7,6 @@ import (
 	"errors"
 	"log/slog"
 	"os/exec"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +16,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type protectedInterceptionCallerKey struct{}
@@ -193,9 +194,8 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 				d.route, d.routeRelease, held = oldRoute, release, oldRoute
 			}
 			d.acquireTProxyRoute = func(route netfilter.TProxyRoute) (func() error, error) {
-				if route != (netfilter.TProxyRoute{Mark: mark, Table: table}) || held != (netfilter.TProxyRoute{}) {
-					t.Errorf("acquire route %v with existing lease %v", route, held)
-				}
+				assert.Equal(t, netfilter.TProxyRoute{Mark: mark, Table: table}, route, "acquire route with existing lease %v", held)
+				assert.Equal(t, netfilter.TProxyRoute{}, held, "acquire route %v with existing lease", route)
 				if err := operation("acquire"); err != nil {
 					return nil, err
 				}
@@ -212,19 +212,19 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			absentJump := &exec.ExitError{Stderr: []byte("Bad rule (does a matching rule exist in that chain?)")}
 			published := func() bool { return d.plan.DNSPort == 1053 }
 			write := func(callCtx context.Context) error {
-				if !published() || d.scopeBoundIfIndex != 30 || d.apply.rollbackPending != nil || d.apply.rollbackIngress != nil {
-					t.Error("firewall write reached the runner before candidate state took ownership")
-				}
-				if callCtx.Value(protectedInterceptionCallerKey{}) != true {
-					t.Error("firewall write lost caller context")
-				}
+				assert.True(t, published(), "firewall write reached the runner before candidate state took ownership")
+				assert.Equal(t, 30, d.scopeBoundIfIndex, "firewall write reached the runner before candidate state took ownership")
+				assert.Nil(t, d.apply.rollbackPending, "firewall write reached the runner before candidate state took ownership")
+				assert.Nil(t, d.apply.rollbackIngress, "firewall write reached the runner before candidate state took ownership")
+				assert.Equal(t, true, callCtx.Value(protectedInterceptionCallerKey{}), "firewall write lost caller context")
 				return operation("write")
 			}
 			checkCleanupContext := func(cleanup context.Context) {
 				t.Helper()
-				if _, ok := cleanup.Deadline(); !ok || cleanup.Err() != nil || cleanup.Value(protectedInterceptionCallerKey{}) != nil {
-					t.Error("cleanup did not get a fresh bounded context")
-				}
+				_, ok := cleanup.Deadline()
+				assert.True(t, ok, "cleanup did not get a fresh bounded context")
+				assert.NoError(t, cleanup.Err(), "cleanup did not get a fresh bounded context")
+				assert.Nil(t, cleanup.Value(protectedInterceptionCallerKey{}), "cleanup did not get a fresh bounded context")
 			}
 			var removing, flushing, verified bool
 			runner := firewallPlanRunner{
@@ -239,13 +239,10 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 							tableInstalled = false
 							return nil
 						}
-						if !strings.Contains(input, "create table ip keenproxy ") {
-							t.Errorf("unexpected fake native batch: %q", input)
+						if !assert.Contains(t, input, "create table ip keenproxy ", "unexpected fake native batch") {
 							return rejected
 						}
-						if got := strings.HasPrefix(input, "delete table ip handle 42\n"); got != tableInstalled {
-							t.Errorf("atomic replacement delete = %t with prior table present = %t", got, tableInstalled)
-						}
+						assert.Equal(t, tableInstalled, strings.HasPrefix(input, "delete table ip handle 42\n"), "atomic replacement delete with prior table present = %t", tableInstalled)
 						if err := write(callCtx); err != nil {
 							return err
 						}
@@ -268,8 +265,8 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 						return nil
 					case name == "fake-iptables" && slices.Contains(args, "-D"):
 						checkCleanupContext(callCtx)
-						if tt.noIngress && slices.Contains(args, netfilter.ChainQUIC) {
-							t.Error("FakeIP cleanup removed the pool guard jump")
+						if tt.noIngress {
+							assert.NotContains(t, args, netfilter.ChainQUIC, "FakeIP cleanup removed the pool guard jump")
 						}
 						if !removing {
 							removing = true
@@ -294,7 +291,7 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 					case name == "fake-iptables" && slices.Contains(args, "-X"):
 						return nil
 					default:
-						t.Errorf("unexpected fake firewall call: %s %v", name, args)
+						assert.Failf(t, "unexpected fake firewall call", "%s %v", name, args)
 						return rejected
 					}
 				},
@@ -321,7 +318,7 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 						}
 						return []byte(hooks), nil
 					default:
-						t.Errorf("unexpected fake firewall query: %s %v", name, args)
+						assert.Failf(t, "unexpected fake firewall query", "%s %v", name, args)
 						return nil, rejected
 					}
 				},
@@ -343,37 +340,56 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			err := d.commitProtectedInterceptionLocked(ctx, cfg, nextTopology, next, timing)
 			d.mu.Unlock()
 
-			if (err != nil) != (tt.reason != "") || tt.cause != nil && !errors.Is(err, tt.cause) ||
-				errors.Is(err, errInstallInterception) != (tt.sentinel == errInstallInterception) ||
-				errors.Is(err, errPolicyRouteAcquisition) != (tt.sentinel == errPolicyRouteAcquisition) ||
-				errors.Is(err, cleanupRejected) != (tt.failCleanup != "") {
-				t.Errorf("commit error = %v, want reason %q, cause %v, sentinel %v, cleanup %q", err, tt.reason, tt.cause, tt.sentinel, tt.failCleanup)
+			if tt.reason != "" {
+				assert.Error(t, err, "want reason %q", tt.reason)
+			} else {
+				assert.NoError(t, err)
+			}
+			if tt.cause != nil {
+				assert.ErrorIs(t, err, tt.cause)
+			}
+			if tt.sentinel == errInstallInterception {
+				assert.ErrorIs(t, err, errInstallInterception)
+			} else {
+				assert.NotErrorIs(t, err, errInstallInterception)
+			}
+			if tt.sentinel == errPolicyRouteAcquisition {
+				assert.ErrorIs(t, err, errPolicyRouteAcquisition)
+			} else {
+				assert.NotErrorIs(t, err, errPolicyRouteAcquisition)
+			}
+			if tt.failCleanup != "" {
+				assert.ErrorIs(t, err, cleanupRejected)
+			} else {
+				assert.NotErrorIs(t, err, cleanupRejected)
 			}
 			if err != nil {
 				got, want := configFailureReason(err), tt.reason
 				if tt.cause == engine.ErrFakeIPStore {
 					// Both the explicit stage and the safe public reason survive.
-					if stage := configFailureStage(err); stage != want {
-						t.Errorf("failure stage = %q, want %q", stage, want)
-					}
+					assert.Equal(t, want, configFailureStage(err), "failure stage")
 					want = "FakeIP address book unavailable"
 				}
-				if got != want {
-					t.Errorf("safe failure reason = %q, want %q", got, want)
-				}
+				assert.Equal(t, want, got, "safe failure reason")
 			}
-			if got := strings.Join(ops, " "); got != tt.wantOps {
-				t.Errorf("operations = %q, want %q", got, tt.wantOps)
+			assert.Equal(t, tt.wantOps, strings.Join(ops, " "), "operations")
+			assert.Equal(t, tt.wantLease, held, "route ownership kernel")
+			if tt.wantLease != (netfilter.TProxyRoute{}) {
+				assert.NotNil(t, d.routeRelease, "route ownership held")
+				assert.Equal(t, tt.wantLease, d.route, "route ownership daemon")
+			} else {
+				assert.Nil(t, d.routeRelease, "route ownership held")
 			}
-			if held != tt.wantLease || (d.routeRelease != nil) != (tt.wantLease != (netfilter.TProxyRoute{})) ||
-				d.routeRelease != nil && d.route != tt.wantLease || d.routeReleasePending != tt.leasePending {
-				t.Errorf("route ownership = kernel %v/daemon %v/held %t/pending %t, want %v/pending %t",
-					held, d.route, d.routeRelease != nil, d.routeReleasePending, tt.wantLease, tt.leasePending)
+			assert.Equal(t, tt.leasePending, d.routeReleasePending, "route ownership pending")
+			assert.Equal(t, wantPlan, d.plan, "plan ownership did not match publication=%t", tt.published)
+			assert.Equal(t, wantTopology, d.topology, "topology ownership did not match publication=%t", tt.published)
+			assert.Equal(t, wantTopology.ScopeIfIndex, d.scopeBoundIfIndex, "scope ownership did not match publication=%t", tt.published)
+			if wantRollback == nil {
+				assert.Nil(t, d.apply.rollbackPending, "rollback ownership did not match publication=%t", tt.published)
+			} else {
+				assert.Same(t, wantRollback, d.apply.rollbackPending, "rollback ownership did not match publication=%t", tt.published)
 			}
-			if !reflect.DeepEqual(d.plan, wantPlan) || !reflect.DeepEqual(d.topology, wantTopology) ||
-				d.scopeBoundIfIndex != wantTopology.ScopeIfIndex || d.apply.rollbackPending != wantRollback || !reflect.DeepEqual(d.apply.rollbackIngress, wantIngress) {
-				t.Errorf("plan/topology/rollback ownership did not match publication=%t", tt.published)
-			}
+			assert.Equal(t, wantIngress, d.apply.rollbackIngress, "rollback ingress ownership did not match publication=%t", tt.published)
 			var state []string
 			for _, flag := range []struct {
 				name string
@@ -386,9 +402,8 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 					state = append(state, flag.name)
 				}
 			}
-			if got := strings.Join(state, " "); got != tt.wantState || d.firewallRun.lastError != tt.lastError {
-				t.Errorf("firewall state = %q, diagnostic %q; want %q, %q", got, d.firewallRun.lastError, tt.wantState, tt.lastError)
-			}
+			assert.Equal(t, tt.wantState, strings.Join(state, " "), "firewall state")
+			assert.Equal(t, tt.lastError, d.firewallRun.lastError, "firewall diagnostic")
 			var wantPhases []string
 			for _, op := range strings.Fields(tt.wantOps) {
 				if op == "acquire" {
@@ -415,19 +430,16 @@ func assertProtectedInterceptionTiming(t *testing.T, data []byte, want []string,
 			Phase string `json:"phase"`
 			OK    *bool  `json:"ok"`
 		}
-		if err := json.Unmarshal(line, &event); err != nil {
-			t.Fatalf("invalid startup timing: %v", err)
-		}
+		require.NoError(t, json.Unmarshal(line, &event), "invalid startup timing")
 		if len(got)%2 == 0 {
-			if event.OK != nil {
-				t.Error("startup phase finished before it started")
+			assert.Nil(t, event.OK, "startup phase finished before it started")
+		} else {
+			failed := (event.Phase == "firewall" && firewallFailed) || (event.Phase == "TPROXY policy route" && routeFailed)
+			if assert.NotNil(t, event.OK, "startup phase %q has wrong finished status", event.Phase) {
+				assert.Equal(t, !failed, *event.OK, "startup phase %q has wrong finished status", event.Phase)
 			}
-		} else if failed := (event.Phase == "firewall" && firewallFailed) || (event.Phase == "TPROXY policy route" && routeFailed); event.OK == nil || *event.OK == failed {
-			t.Errorf("startup phase %q has wrong finished status", event.Phase)
 		}
 		got = append(got, event.Phase)
 	}
-	if !slices.Equal(got, want) {
-		t.Errorf("startup phases = %v, want %v", got, want)
-	}
+	assert.Equal(t, want, got, "startup phases")
 }

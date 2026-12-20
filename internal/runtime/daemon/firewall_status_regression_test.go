@@ -3,12 +3,13 @@ package daemon
 import (
 	"context"
 	"errors"
-	"maps"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
@@ -23,9 +24,9 @@ type statusProbe struct {
 }
 
 func (p *statusProbe) Run(_ context.Context, input, name string, args ...string) error {
-	if name != "iptables" || input != "" || !slices.Contains(args, "-C") {
-		p.t.Fatalf("unexpected firewall operation: %s %v", name, args)
-	}
+	require.Equal(p.t, "iptables", name, "unexpected firewall operation: %s %v", name, args)
+	require.Empty(p.t, input, "unexpected firewall operation: %s %v", name, args)
+	require.Contains(p.t, args, "-C", "unexpected firewall operation: %s %v", name, args)
 	p.calls = append(p.calls, "iptables check")
 	return p.legacyErr
 }
@@ -34,9 +35,7 @@ func (p *statusProbe) Capture(_ context.Context, name string, args ...string) ([
 	call := name + " " + strings.Join(args, " ")
 	p.calls = append(p.calls, call)
 	reply, ok := p.nft[call]
-	if !ok {
-		p.t.Fatalf("unexpected firewall query: %s", call)
-	}
+	require.True(p.t, ok, "unexpected firewall query: %s", call)
 	return []byte(reply), nil
 }
 
@@ -56,9 +55,7 @@ func TestFirewallStatusConfigPriority(t *testing.T) {
 	}
 	d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
 		probe.calls = append(probe.calls, "route")
-		if route != (netfilter.TProxyRoute{Mark: 0x4000, Table: 121}) {
-			t.Errorf("route probe = %+v, want mark 0x4000 and table 121", route)
-		}
+		assert.Equal(t, netfilter.TProxyRoute{Mark: 0x4000, Table: 121}, route, "route probe")
 		return true, nil
 	}
 
@@ -67,9 +64,8 @@ func TestFirewallStatusConfigPriority(t *testing.T) {
 		t.Helper()
 		probe.calls = nil
 		got := d.FirewallStatus(t.Context())
-		if !reflect.DeepEqual(got, want) || !slices.Equal(probe.calls, wantCalls) {
-			t.Fatalf("status = %+v, want %+v; probes = %v, want %v", got, want, probe.calls, wantCalls)
-		}
+		require.Equal(t, want, got)
+		require.Equal(t, wantCalls, probe.calls)
 		return got
 	}
 	check() // Reconciliation evidence is not published without any configuration.
@@ -157,9 +153,7 @@ func TestFirewallStatusRouteAndStatePrecedence(t *testing.T) {
 			}
 			d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
 				probe.calls = append(probe.calls, "route")
-				if route != (netfilter.TProxyRoute{Mark: 0x2000, Table: 120}) {
-					t.Errorf("route probe = %+v, want mark 0x2000 and table 120", route)
-				}
+				assert.Equal(t, netfilter.TProxyRoute{Mark: 0x2000, Table: 120}, route, "route probe")
 				if tt.route == nil {
 					return false, failure
 				}
@@ -170,9 +164,7 @@ func TestFirewallStatusRouteAndStatePrecedence(t *testing.T) {
 				Backend: "iptables", State: tt.state, Hooks: map[string]bool{},
 				ProcessRunning: !tt.stopped && !tt.closed, TProxyMark: new("0x2000"), TProxyRoute: tt.route,
 			}
-			if !reflect.DeepEqual(got, want) {
-				t.Errorf("status = %+v, want %+v", got, want)
-			}
+			assert.Equal(t, want, got)
 			wantCalls := []string{"route"}
 			if tt.planOn {
 				n := 6 // Five common jumps plus UDP TPROXY.
@@ -181,9 +173,7 @@ func TestFirewallStatusRouteAndStatePrecedence(t *testing.T) {
 				}
 				wantCalls = append(wantCalls, slices.Repeat([]string{"iptables check"}, n)...)
 			}
-			if !slices.Equal(probe.calls, wantCalls) {
-				t.Errorf("probes = %v, want %v", probe.calls, wantCalls)
-			}
+			assert.Equal(t, wantCalls, probe.calls)
 		})
 	}
 }
@@ -239,14 +229,18 @@ func TestFirewallStatusNativeInspectionEvidence(t *testing.T) {
 				},
 			}
 			got := d.FirewallStatus(t.Context())
-			if got.Backend != "nftables" || !got.ProcessRunning || got.State != tt.state ||
-				!reflect.DeepEqual(got.TablePresent, tt.present) || got.LastError != nil ||
-				got.Hooks == nil || !maps.Equal(got.Hooks, tt.activeHooks) {
-				t.Errorf("status = %+v, want state %q, present %v, hooks %v, no raw error", got, tt.state, tt.present, tt.activeHooks)
+			wantHooks := tt.activeHooks
+			if wantHooks == nil {
+				wantHooks = map[string]bool{}
 			}
-			if !slices.Equal(probe.calls, tt.calls) {
-				t.Errorf("probes = %v, want %v", probe.calls, tt.calls)
-			}
+			assert.Equal(t, "nftables", got.Backend)
+			assert.True(t, got.ProcessRunning)
+			assert.Equal(t, tt.state, got.State)
+			assert.Equal(t, tt.present, got.TablePresent)
+			assert.Nil(t, got.LastError)
+			assert.NotNil(t, got.Hooks)
+			assert.Equal(t, wantHooks, got.Hooks)
+			assert.Equal(t, tt.calls, probe.calls)
 		})
 	}
 }

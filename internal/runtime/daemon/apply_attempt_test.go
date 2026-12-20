@@ -4,14 +4,13 @@ import (
 	"errors"
 	"net/netip"
 	"os"
-	"reflect"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestApplyDeniedAccessSkipsDraftNormalization(t *testing.T) {
@@ -34,25 +33,23 @@ func TestApplyDeniedAccessSkipsDraftNormalization(t *testing.T) {
 		reads++
 		return topology.Topology{}, errApplyEntryTopology
 	}
-	if err := d.Apply(RestrictPanelAccess(applyEntryContext(t)), draft); !errors.Is(err, ErrPanelAccess) {
-		t.Fatalf("restricted Apply returned %v, want %v", err, ErrPanelAccess)
-	}
-	if len(draft.Subscriptions) != 1 {
-		t.Fatalf("denied Apply changed draft subscriptions: %+v", draft.Subscriptions)
-	}
+	require.ErrorIs(t, d.Apply(RestrictPanelAccess(applyEntryContext(t)), draft), ErrPanelAccess)
+	require.Len(t, draft.Subscriptions, 1, "denied Apply changed draft subscriptions: %+v", draft.Subscriptions)
 	sub := draft.Subscriptions[0]
-	if sub.URL != newURL || sub.Selected != "member" || sub.SelectionRequired ||
-		!slices.Equal(sub.ManualBackups, []string{"next-backup"}) ||
-		len(draft.Connections) != 1 || draft.Connections[0].Subscription != "feed" {
-		t.Fatalf("denied Apply normalized the caller draft: subscription=%+v connections=%+v", sub, draft.Connections)
-	}
-	if reads != 0 {
-		t.Errorf("denied Apply reached topology preflight %d times", reads)
-	}
+	require.Equal(t, newURL, sub.URL, "denied Apply normalized the caller draft: subscription=%+v connections=%+v", sub, draft.Connections)
+	require.Equal(t, "member", sub.Selected, "denied Apply normalized the caller draft: subscription=%+v connections=%+v", sub, draft.Connections)
+	require.False(t, sub.SelectionRequired, "denied Apply normalized the caller draft: subscription=%+v connections=%+v", sub, draft.Connections)
+	require.Equal(t, []string{"next-backup"}, sub.ManualBackups, "denied Apply normalized the caller draft: subscription=%+v connections=%+v", sub, draft.Connections)
+	require.Len(t, draft.Connections, 1, "denied Apply normalized the caller draft: subscription=%+v connections=%+v", sub, draft.Connections)
+	require.Equal(t, "feed", draft.Connections[0].Subscription, "denied Apply normalized the caller draft: subscription=%+v connections=%+v", sub, draft.Connections)
+	assert.Zero(t, reads, "denied Apply reached topology preflight")
 	expectApplyEntryRejection(t, d, ErrPanelAccess.Error())
-	if live := d.Config(); live == nil || live.Revision != "fixture:1" ||
-		len(live.Subscriptions) != 1 || live.Subscriptions[0].URL != oldURL {
-		t.Errorf("denied Apply changed the committed configuration: %+v", live)
+	live := d.Config()
+	if assert.NotNil(t, live, "denied Apply changed the committed configuration") {
+		assert.Equal(t, "fixture:1", live.Revision, "denied Apply changed the committed configuration")
+		if assert.Len(t, live.Subscriptions, 1, "denied Apply changed the committed configuration") {
+			assert.Equal(t, oldURL, live.Subscriptions[0].URL, "denied Apply changed the committed configuration")
+		}
 	}
 }
 
@@ -74,10 +71,8 @@ func TestApplyLateRecoveryFailureRestoresNeighborsAndInactiveState(t *testing.T)
 	d.live.Store(cfg)
 	activated := make(chan struct{})
 	d.apply.startupBlocked = activated
-	if err := os.WriteFile(d.opt.ARPPath,
-		[]byte("IP address HW type Flags HW address Mask Device\n198.51.100.20 0x1 0x2 "+mac+" * lan-after\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, os.WriteFile(d.opt.ARPPath,
+		[]byte("IP address HW type Flags HW address Mask Device\n198.51.100.20 0x1 0x2 "+mac+" * lan-after\n"), 0o600))
 	previousNeighbors := devices.Neighbors{Unique: map[string]devices.ARPBinding{
 		mac: {IP: oldIP, Interface: "lan-before"},
 	}}
@@ -98,34 +93,23 @@ func TestApplyLateRecoveryFailureRestoresNeighborsAndInactiveState(t *testing.T)
 	draft := cfg.Clone()
 	draft.LAN.Interface = "lan-after"
 	err := d.Apply(applyEntryContext(t), draft)
-	if !errors.Is(err, lateFailure) {
-		t.Fatalf("late recovery failure = %v, want %v", err, lateFailure)
-	}
-	if !refreshed {
-		t.Fatal("Apply did not refresh neighbors before the late recovery failure")
-	}
-	if !reflect.DeepEqual(d.neighbors, previousNeighbors) {
-		t.Errorf("late failure neighbors = %+v, want previous %+v", d.neighbors, previousNeighbors)
-	}
-	if !slices.Equal(topologyReads, []string{"lan-after"}) {
-		t.Errorf("topology reads = %v, want only the draft snapshot", topologyReads)
-	}
-	if d.planOn || d.apply.rollbackPending != nil || d.cfg != cfg || d.live.Load() != cfg ||
-		d.Config().LAN.Interface != "lan-before" {
-		t.Errorf("late failure did not restore the inactive previous state: config=%q planOn=%t rollbackPending=%v",
-			d.Config().LAN.Interface, d.planOn, d.apply.rollbackPending)
-	}
+	require.ErrorIs(t, err, lateFailure)
+	require.True(t, refreshed, "Apply did not refresh neighbors before the late recovery failure")
+	assert.Equal(t, previousNeighbors, d.neighbors, "late failure neighbors")
+	assert.Equal(t, []string{"lan-after"}, topologyReads, "want only the draft snapshot")
+	assert.False(t, d.planOn, "late failure did not restore the inactive previous state")
+	assert.Nil(t, d.apply.rollbackPending, "late failure did not restore the inactive previous state")
+	assert.Same(t, cfg, d.cfg, "late failure did not restore the inactive previous state")
+	assert.Same(t, cfg, d.live.Load(), "late failure did not restore the inactive previous state")
+	assert.Equal(t, "lan-before", d.Config().LAN.Interface, "late failure did not restore the inactive previous state")
 	status := d.Status(t.Context())
-	if status.Firewall || status.DNS != "" || !d.TProxyReadiness(t.Context()).StartupBlocked {
-		t.Errorf("late failure left interception active: %+v blocked=%t",
-			status, d.TProxyReadiness(t.Context()).StartupBlocked)
-	}
+	assert.False(t, status.Firewall, "late failure left interception active: %+v", status)
+	assert.Empty(t, status.DNS, "late failure left interception active: %+v", status)
+	assert.True(t, d.TProxyReadiness(t.Context()).StartupBlocked, "late failure left interception active: %+v", status)
 	select {
 	case <-activated:
-		t.Error("late failure released the blocked startup signal")
+		assert.Fail(t, "late failure released the blocked startup signal")
 	default:
 	}
-	if details := lastAudit(t, d, "Configuration apply failed"); !strings.Contains(details, "interception remains inactive") {
-		t.Errorf("late failure audit lacks inactive state: %q", details)
-	}
+	assert.Contains(t, lastAudit(t, d, "Configuration apply failed"), "interception remains inactive", "late failure audit lacks inactive state")
 }

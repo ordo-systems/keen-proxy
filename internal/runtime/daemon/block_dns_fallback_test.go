@@ -16,14 +16,13 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
+	"github.com/stretchr/testify/require"
 )
 
 func startTestUDPUpstream(t *testing.T, answers map[string]string) (string, func() []string) {
 	t.Helper()
 	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var mu sync.Mutex
 	var queries []string
 	srv := &dns.Server{
@@ -80,9 +79,7 @@ groups:
 networks:
   - {name: Home, cidr: 192.0.2.0/24, mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
 	d := New(Options{RuleSetDir: dir})
 	d.cfg = cfg
@@ -92,12 +89,10 @@ networks:
 
 	// DNS blocking for Block group domains remains active.
 	dnsCfg := d.dnsListenerConfig()
-	if !dnsCfg.Blocked("evil.example.") || !dnsCfg.Blocked("sub.evil.example.") || !dnsCfg.Blocked("shared.example.") {
-		t.Fatal("DNS blocking no longer matches Block group domains")
-	}
-	if dnsCfg.Blocked("routed.example.") {
-		t.Fatal("DNS blocking unexpectedly matched routed-only domain")
-	}
+	require.True(t, dnsCfg.Blocked("evil.example."), "DNS blocking no longer matches Block group domains")
+	require.True(t, dnsCfg.Blocked("sub.evil.example."), "DNS blocking no longer matches Block group domains")
+	require.True(t, dnsCfg.Blocked("shared.example."), "DNS blocking no longer matches Block group domains")
+	require.False(t, dnsCfg.Blocked("routed.example."), "DNS blocking unexpectedly matched routed-only domain")
 
 	// refreshDomainNames excludes Block-only roots and observed subdomains,
 	// while keeping routed and shared names.
@@ -108,23 +103,18 @@ networks:
 		{Name: "sub.shared.example", ObservedAt: now},
 	}
 	refresh := refreshDomainNames(cfg, staleRecords, now)
-	if containsName(refresh, "evil.example") || containsName(refresh, "sub.evil.example") {
-		t.Fatalf("Block-only domain scheduled for refresh: %v", refresh)
-	}
+	require.False(t, containsName(refresh, "evil.example"), "Block-only domain scheduled for refresh: %v", refresh)
+	require.False(t, containsName(refresh, "sub.evil.example"), "Block-only domain scheduled for refresh: %v", refresh)
 	for _, want := range []string{"routed.example", "shared.example", "sub.routed.example", "sub.shared.example"} {
-		if !containsName(refresh, want) {
-			t.Fatalf("expected %s in refresh list, got %v", want, refresh)
-		}
+		require.True(t, containsName(refresh, want), "expected %s in refresh list, got %v", want, refresh)
 	}
 
 	// observeDomainReply ignores Block-only domains completely.
-	if route := d.observeDomainReply("evil.example.", dnsAnswer("evil.example.", 300, "198.51.100.10"), now); route.Check != nil || route.Publish != nil {
-		t.Fatalf("Block-only domain produced an AnswerRoute: %+v", route)
-	}
+	route := d.observeDomainReply("evil.example.", dnsAnswer("evil.example.", 300, "198.51.100.10"), now)
+	require.Nil(t, route.Check, "Block-only domain produced an AnswerRoute: %+v", route)
+	require.Nil(t, route.Publish, "Block-only domain produced an AnswerRoute: %+v", route)
 	for _, r := range d.Domains().Records {
-		if r.Name == "evil.example" {
-			t.Fatalf("Block-only domain was recorded in domain status: %+v", r)
-		}
+		require.NotEqual(t, "evil.example", r.Name, "Block-only domain was recorded in domain status: %+v", r)
 	}
 
 	// Background refresh resolves routed and shared domains, never Block-only domains.
@@ -146,34 +136,24 @@ networks:
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for routed/shared background refresh; queries=%v", got)
+			require.FailNowf(t, "timed out waiting for routed/shared background refresh", "queries=%v", got)
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
 	// Give the scheduler a brief moment to make sure no Block-only query is dispatched.
 	time.Sleep(50 * time.Millisecond)
-	if got := queries(); slices.Contains(got, "evil.example") {
-		t.Fatalf("background scheduler queried Block-only domain: %v", got)
-	}
+	require.NotContains(t, queries(), "evil.example", "background scheduler queried Block-only domain")
 
-	if !d.flushDomains() {
-		t.Fatal("flushDomains failed")
-	}
+	require.True(t, d.flushDomains(), "flushDomains failed")
 	blockFile := filepath.Join(dir, compile.DomainTag(cfg.Groups[0])+".json")
-	if _, err := os.Stat(blockFile); !os.IsNotExist(err) {
-		t.Fatalf("Block group DNS rule-set file exists: %s (err=%v)", blockFile, err)
-	}
+	_, err = os.Stat(blockFile)
+	require.ErrorIs(t, err, os.ErrNotExist, "Block group DNS rule-set file exists: %s", blockFile)
 	routedFile := filepath.Join(dir, compile.DomainTag(cfg.Groups[1])+".json")
 	raw, err := os.ReadFile(routedFile)
-	if err != nil {
-		t.Fatalf("routed DNS rule-set file missing: %v", err)
-	}
-	if !strings.Contains(string(raw), "198.51.100.20/32") || !strings.Contains(string(raw), "198.51.100.30/32") {
-		t.Fatalf("routed DNS rule-set missing shared/routed IPs: %s", raw)
-	}
-	if strings.Contains(string(raw), "198.51.100.10/32") {
-		t.Fatalf("routed DNS rule-set leaked Block-only IP: %s", raw)
-	}
+	require.NoError(t, err, "routed DNS rule-set file missing")
+	require.Contains(t, string(raw), "198.51.100.20/32", "routed DNS rule-set missing shared/routed IPs")
+	require.Contains(t, string(raw), "198.51.100.30/32", "routed DNS rule-set missing shared/routed IPs")
+	require.NotContains(t, string(raw), "198.51.100.10/32", "routed DNS rule-set leaked Block-only IP")
 }
 
 func TestSharedAndRoutedFirstConnectionGuarantee(t *testing.T) {
@@ -192,26 +172,20 @@ groups:
 networks:
   - {name: Home, cidr: 192.0.2.0/24, mode: split}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	out, err := compile.Compile(compile.Input{Config: cfg, RuleSetDir: dir})
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	for name, raw := range out.RuleSets {
-		if err := writeFile(dir, name, raw, 0o644); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, writeFile(dir, name, raw, 0o644))
 	}
 
 	d := New(Options{RuleSetDir: dir})
 	d.cfg = cfg
 	d.live.Store(cfg)
 	d.domainFallback.Store(compile.NewDNSFallbackMatcher(cfg))
-	if restarted, err := d.eng.ApplyCtx(engine.WithForcedRestart(t.Context()), out.SingBox); !restarted || err != nil {
-		t.Fatalf("initial engine load failed: restarted=%v, err=%v", restarted, err)
-	}
+	restarted, err := d.eng.ApplyCtx(engine.WithForcedRestart(t.Context()), out.SingBox)
+	require.NoError(t, err, "initial engine load failed")
+	require.True(t, restarted, "initial engine load failed")
 	t.Cleanup(func() { _ = d.eng.Close() })
 
 	for _, tc := range []struct{ name, ip string }{
@@ -220,18 +194,15 @@ networks:
 	} {
 		reply := dnsAnswer(tc.name+".", 300, tc.ip)
 		route := d.observeDomainReply(tc.name+".", reply, time.Now())
-		if route.Check == nil || route.Check() || route.Publish == nil {
-			t.Fatalf("%s: fresh answer before publication should wait (Check=%v, Publish=%v)", tc.name, route.Check != nil, route.Publish != nil)
-		}
-		if !d.flushDomains() {
-			t.Fatalf("%s: flushDomains failed", tc.name)
-		}
-		if restarted, err := d.eng.ApplyCtx(engine.WithForcedRestart(t.Context()), out.SingBox); !restarted || err != nil {
-			t.Fatalf("%s: reload engine failed: restarted=%v, err=%v", tc.name, restarted, err)
-		}
+		require.NotNil(t, route.Check, "%s: fresh answer before publication should wait", tc.name)
+		require.False(t, route.Check(), "%s: fresh answer before publication should wait", tc.name)
+		require.NotNil(t, route.Publish, "%s: fresh answer before publication should wait", tc.name)
+		require.True(t, d.flushDomains(), "%s: flushDomains failed", tc.name)
+		restarted, err := d.eng.ApplyCtx(engine.WithForcedRestart(t.Context()), out.SingBox)
+		require.NoError(t, err, "%s: reload engine failed", tc.name)
+		require.True(t, restarted, "%s: reload engine failed", tc.name)
 		ready := d.observeDomainReply(tc.name+".", reply, time.Now())
-		if ready.Check == nil || !ready.Check() {
-			t.Fatalf("%s: published answer was not ready in routing fallback set", tc.name)
-		}
+		require.NotNil(t, ready.Check, "%s: published answer was not ready in routing fallback set", tc.name)
+		require.True(t, ready.Check(), "%s: published answer was not ready in routing fallback set", tc.name)
 	}
 }

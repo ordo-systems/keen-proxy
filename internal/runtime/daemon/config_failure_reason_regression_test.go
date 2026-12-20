@@ -12,6 +12,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
+	"github.com/stretchr/testify/assert"
 )
 
 func TestConfigFailureReasonRegression(t *testing.T) {
@@ -88,9 +89,7 @@ func TestConfigFailureReasonRegression(t *testing.T) {
 			if err != nil {
 				err = fmt.Errorf("%s: %w", private, err)
 			}
-			if got := configFailureReason(err); got != tc.want {
-				t.Errorf("safe failure reason = %q, want %q", got, tc.want)
-			}
+			assert.Equal(t, tc.want, configFailureReason(err), "safe failure reason")
 		})
 	}
 }

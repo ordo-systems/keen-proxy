@@ -2,13 +2,14 @@ package daemon
 
 import (
 	"context"
-	"maps"
 	"net/netip"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDeviceNameRefreshPublication(t *testing.T) {
@@ -23,13 +24,12 @@ func TestDeviceNameRefreshPublication(t *testing.T) {
 			if row.MAC != mac {
 				continue
 			}
-			if row.Hostname != host || row.HostnameSource != source || row.RouterLabel != label {
-				t.Errorf("device %s: got hostname/source/label %q/%q/%q, want %q/%q/%q",
-					mac, row.Hostname, row.HostnameSource, row.RouterLabel, host, source, label)
-			}
+			assert.Equal(t, host, row.Hostname, "device %s hostname", mac)
+			assert.Equal(t, source, row.HostnameSource, "device %s hostname source", mac)
+			assert.Equal(t, label, row.RouterLabel, "device %s router label", mac)
 			return
 		}
-		t.Errorf("device %s missing", mac)
+		assert.Failf(t, "device missing", "device %s missing", mac)
 	}
 
 	t.Run("publishes only matching owners after a cancellable lookup", func(t *testing.T) {
@@ -47,26 +47,21 @@ func TestDeviceNameRefreshPublication(t *testing.T) {
 				},
 			}
 			d.readLabels = func(ctx context.Context) map[string]string {
-				if _, bounded := ctx.Deadline(); bounded || ctx.Err() != nil {
-					t.Error("label read did not receive the unbounded active parent context")
-				}
+				_, bounded := ctx.Deadline()
+				assert.False(t, bounded, "label read did not receive the unbounded active parent context")
+				assert.NoError(t, ctx.Err(), "label read did not receive the unbounded active parent context")
 				checkName(t, d, stable, "", "", "")
 				time.Sleep(time.Second) // Virtual time: label work must not spend the lookup budget.
 				return map[string]string{stable: "Desk"}
 			}
 			started, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
 			d.opt.DeviceNames = func(ctx context.Context, peers map[string]netip.Addr) map[string]devices.Name {
-				if deadline, ok := ctx.Deadline(); !ok || !deadline.Equal(now.Add(6*time.Second)) {
-					t.Errorf("lookup deadline = %v, want five seconds after label read", deadline)
-				}
-				if want := (map[string]netip.Addr{stable: stableIP, moved: movedIP}); !maps.Equal(peers, want) {
-					t.Errorf("lookup peers = %v, want %v", peers, want)
-				}
+				deadline, ok := ctx.Deadline()
+				assert.True(t, ok && deadline.Equal(now.Add(6*time.Second)), "lookup deadline = %v, want five seconds after label read", deadline)
+				assert.Equal(t, map[string]netip.Addr{stable: stableIP, moved: movedIP}, peers, "lookup peers")
 				close(started)
 				<-resume
-				if ctx.Err() != context.Canceled {
-					t.Errorf("lookup context error = %v after parent cancellation", ctx.Err())
-				}
+				assert.Equal(t, context.Canceled, ctx.Err(), "lookup context error after parent cancellation")
 				return map[string]devices.Name{
 					stable: {Hostname: "desk-host", Source: "dhcp"},
 					moved:  {Hostname: "old-owner", Source: "dns"},
@@ -91,9 +86,7 @@ func TestDeviceNameRefreshPublication(t *testing.T) {
 			checkName(t, d, stable, "desk-host", "dhcp", "Desk")
 			checkName(t, d, moved, "", "", "")
 			checkName(t, d, added, "", "", "")
-			if got := d.clientName(stableIP); got != "Desk" {
-				t.Fatalf("published event identity = %q, want Desk", got)
-			}
+			require.Equal(t, "Desk", d.clientName(stableIP), "published event identity")
 		})
 	})
 
@@ -127,9 +120,8 @@ func TestDeviceNameRefreshPublication(t *testing.T) {
 			// so an unpruned name at the exact boundary is still visible to this test.
 			d.refreshDeviceNames(t.Context(), now.Add(tc.age))
 			checkName(t, d, stable, tc.host, tc.from, tc.label)
-			if lookupCtx == nil || lookupCtx.Err() != context.Canceled {
-				t.Fatal("lookup context was not released when refresh returned")
-			}
+			require.NotNil(t, lookupCtx, "lookup context was not released when refresh returned")
+			require.Equal(t, context.Canceled, lookupCtx.Err(), "lookup context was not released when refresh returned")
 		}
 		// Moving a MAC must evict its still-fresh name, not merely hide it
 		// while the device is displayed at its new address.

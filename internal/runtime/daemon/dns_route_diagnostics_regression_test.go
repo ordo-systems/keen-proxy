@@ -1,12 +1,13 @@
 package daemon
 
 import (
-	"slices"
 	"testing"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDNSRouteDiagnosticsRegression(t *testing.T) {
@@ -33,13 +34,14 @@ func TestDNSRouteDiagnosticsRegression(t *testing.T) {
 		var got []event
 		for i := len(entries) - 1; i >= 0; i-- {
 			e := entries[i]
-			if e.Actor != "dns" || e.Target != "dns" {
-				t.Fatalf("audit actor/target = %q/%q, want dns/dns", e.Actor, e.Target)
-			}
+			require.Equal(t, "dns", e.Actor, "audit actor")
+			require.Equal(t, "dns", e.Target, "audit target")
 			got = append(got, event{e.Action, e.Result, e.Details})
 		}
-		if !slices.Equal(got, want) {
-			t.Fatalf("oldest-first audit = %+v, want %+v", got, want)
+		if len(want) == 0 {
+			require.Empty(t, got, "oldest-first audit")
+		} else {
+			require.Equal(t, want, got, "oldest-first audit")
 		}
 	}
 	type step struct {
@@ -88,17 +90,15 @@ func TestDNSRouteDiagnosticsRegression(t *testing.T) {
 				start := time.Now()
 				if step.route == "" {
 					listener.OnUDPFallback()
-					if got := d.DNSInfo(); got != before {
-						t.Errorf("%s: attempt changed DNS info from %+v to %+v", step.name, before, got)
-					}
+					assert.Equal(t, before, d.DNSInfo(), "%s: attempt changed DNS info", step.name)
 				} else {
 					listener.OnRoute(step.route)
 					got := d.DNSInfo()
-					if got.Route != step.route || got.Fallbacks != step.fallbacks || got.Blocked != 0 ||
-						got.Checked.Before(start) || got.Checked.After(time.Now()) {
-						t.Errorf("%s: DNS info = %+v, want route %q, %d fallbacks, no blocks and a fresh check",
-							step.name, got, step.route, step.fallbacks)
-					}
+					assert.Equal(t, step.route, got.Route, "%s: DNS route", step.name)
+					assert.Equal(t, step.fallbacks, got.Fallbacks, "%s: DNS fallbacks", step.name)
+					assert.Equal(t, uint64(0), got.Blocked, "%s: DNS blocked", step.name)
+					assert.False(t, got.Checked.Before(start), "%s: DNS check time %v before start %v", step.name, got.Checked, start)
+					assert.False(t, got.Checked.After(time.Now()), "%s: DNS check time %v in the future", step.name, got.Checked)
 				}
 				wantAudit = append(wantAudit, step.audit...)
 				assertAudit(t, d, wantAudit)
@@ -115,18 +115,17 @@ func TestDNSRouteDiagnosticsRegression(t *testing.T) {
 		active := d.dnsListenerConfig()
 		active.OnUDPFallback()
 		before := d.DNSInfo()
-		if before.Route != "" || !before.Checked.IsZero() || before.Fallbacks != 1 {
-			t.Fatalf("retirement discarded lifetime count or retained route: %+v", before)
-		}
+		require.Empty(t, before.Route, "retirement retained route: %+v", before)
+		require.True(t, before.Checked.IsZero(), "retirement retained check time: %+v", before)
+		require.Equal(t, uint64(1), before.Fallbacks, "retirement discarded lifetime count: %+v", before)
 		retired.OnRoute("direct-fallback")
-		if got := d.DNSInfo(); got != before {
-			t.Errorf("retired callback changed DNS info from %+v to %+v", before, got)
-		}
+		assert.Equal(t, before, d.DNSInfo(), "retired callback changed DNS info")
 		assertAudit(t, d, []event{attempted, attempted})
 		active.OnRoute("connection:vpn")
-		if got := d.DNSInfo(); got.Route != "connection:vpn" || got.Fallbacks != 1 || got.Checked.IsZero() {
-			t.Errorf("active listener DNS info = %+v, want checked connection:vpn and one lifetime fallback", got)
-		}
+		got := d.DNSInfo()
+		assert.Equal(t, "connection:vpn", got.Route, "active listener DNS route")
+		assert.Equal(t, uint64(1), got.Fallbacks, "active listener DNS fallbacks")
+		assert.False(t, got.Checked.IsZero(), "active listener DNS check time")
 		assertAudit(t, d, []event{attempted, attempted, encrypted})
 	})
 
@@ -150,12 +149,13 @@ func TestDNSRouteDiagnosticsRegression(t *testing.T) {
 			select {
 			case <-done:
 			case <-timer.C:
-				t.Fatal("concurrent route callbacks did not finish")
+				require.FailNow(t, "concurrent route callbacks did not finish")
 			}
 		}
-		if got := d.DNSInfo(); got.Route != "direct-fallback" || got.Fallbacks != count || got.Checked.IsZero() {
-			t.Errorf("concurrent DNS info = %+v, want checked direct-fallback and %d fallbacks", got, count)
-		}
+		got := d.DNSInfo()
+		assert.Equal(t, "direct-fallback", got.Route, "concurrent DNS route")
+		assert.Equal(t, uint64(count), got.Fallbacks, "concurrent DNS fallbacks")
+		assert.False(t, got.Checked.IsZero(), "concurrent DNS check time")
 		assertAudit(t, d, []event{direct})
 	})
 }

@@ -4,14 +4,13 @@ import (
 	"errors"
 	"maps"
 	"net/netip"
-	"reflect"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestReselectWithRegression(t *testing.T) {
@@ -71,7 +70,7 @@ func TestReselectWithRegression(t *testing.T) {
 			err := d.reselectWith(func(group, member string) bool {
 				if d.mu.TryLock() {
 					d.mu.Unlock()
-					t.Error("selector restore ran outside the caller's lock")
+					assert.Fail(t, "selector restore ran outside the caller's lock")
 				}
 				calls = append(calls, [2]string{group, member})
 				return group != "unbound-rejected" && (!reject || group != "manual-default")
@@ -87,30 +86,26 @@ func TestReselectWithRegression(t *testing.T) {
 			wantDown := map[string]bool{"a1": true, "b1": true, "d1": true, "e1": true}
 			wantHealth := map[string]*health{"a1": firstProbe, "f-default": firstProbe, "m1": firstProbe, "m2": failedProbe}
 			if reject {
-				if err == nil || !strings.Contains(err.Error(), `"feed"`) || !strings.Contains(err.Error(), `"f-default"`) {
-					t.Errorf("restore error = %v, want the rejected subscription and member", err)
-				}
+				assert.ErrorContains(t, err, `"feed"`, "want the rejected subscription and member")
+				assert.ErrorContains(t, err, `"f-default"`, "want the rejected subscription and member")
 				wantActive["feed"], wantActive["auto"], wantActive["gone"] = "f-disabled-for-failover", "withdrawn", "old-exit"
 				wantDown["gone"] = true
 				wantHealth = originalHealth
 			} else {
-				if err != nil {
-					t.Errorf("restore error = %v, want a committed selection", err)
-				}
+				assert.NoError(t, err, "want a committed selection")
 				wantCalls = append(wantCalls, [2]string{"auto-reset", "u1"}, [2]string{"auto-keep", "v2"})
 			}
-			if !slices.Equal(calls, wantCalls) {
-				t.Errorf("selector calls = %v, want %v", calls, wantCalls)
+			assert.Equal(t, wantCalls, calls, "selector calls")
+			assert.Equal(t, wantActive, d.failover.active, "active")
+			assert.Equal(t, wantDown, d.failover.allDown, "all-down")
+			assert.Len(t, d.failover.health, len(wantHealth), "probe state was lost or pruned at the wrong stage: %v", d.failover.health)
+			for k, want := range wantHealth {
+				assert.Same(t, want, d.failover.health[k], "probe state for %s", k)
 			}
-			if !maps.Equal(d.failover.active, wantActive) || !maps.Equal(d.failover.allDown, wantDown) {
-				t.Errorf("active = %v, all-down = %v; want %v, %v", d.failover.active, d.failover.allDown, wantActive, wantDown)
-			}
-			if !maps.Equal(d.failover.health, wantHealth) || !firstProbe.known || !firstProbe.ok {
-				t.Errorf("probe state was lost or pruned at the wrong stage: %v, retained a1 = %+v", d.failover.health, firstProbe)
-			}
-			if !maps.Equal(d.failover.failoverErrors, map[string]error{"b1": rollbackFault}) {
-				t.Errorf("unchanged generation lost its pending selector repair: %v", d.failover.failoverErrors)
-			}
+			assert.True(t, firstProbe.known, "retained a1 = %+v", firstProbe)
+			assert.True(t, firstProbe.ok, "retained a1 = %+v", firstProbe)
+			assert.Len(t, d.failover.failoverErrors, 1, "unchanged generation lost its pending selector repair: %v", d.failover.failoverErrors)
+			assert.Same(t, rollbackFault, d.failover.failoverErrors["b1"], "unchanged generation lost its pending selector repair")
 		})
 	}
 }
@@ -199,14 +194,13 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 					want.BoundDirect = []compile.BoundDirectSelector{{Tag: "src-a", Direct: "src-direct"}}
 				}
 			}
-			if !reflect.DeepEqual(fc, want) || !reflect.DeepEqual(chain, tc.wantOrder) {
-				t.Fatalf("recovery selector and order = %+v, %v; want %+v, %v", fc, chain, want, tc.wantOrder)
-			}
+			require.Equal(t, want, fc, "recovery selector")
+			require.Equal(t, tc.wantOrder, chain, "recovery order")
 			if tc.wantManualOrder != nil {
 				chain[0] = "probe-local"
 				for _, sc := range d.subscriptions.subChains {
-					if sc.ID == tc.target && !slices.Equal(sc.ManualOrder, tc.wantManualOrder) {
-						t.Errorf("configured manual order = %v after recovery, want %v", sc.ManualOrder, tc.wantManualOrder)
+					if sc.ID == tc.target {
+						assert.Equal(t, tc.wantManualOrder, sc.ManualOrder, "configured manual order after recovery")
 					}
 				}
 			}
@@ -242,16 +236,13 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 		// Invalidate the cycle without replacing the resolver or retained address.
 		d.failover.probeTargetGeneration = 2
 		d.mu.Unlock()
-		if !<-done {
-			t.Error("old probe was offered recovery using the current generation")
-		}
+		assert.True(t, <-done, "old probe was offered recovery using the current generation")
 		fresh := old
 		fresh.generation = 2
 		want := fresh
 		want.recovery, want.addr.ip = true, ip
 		got, members := d.recoveryProbeTarget(fresh, probed)
-		if got != want || !slices.Equal(members, []string{"a", "b", "c"}) {
-			t.Errorf("current probe recovery = %v %v, want %v [a b c]", got, members, want)
-		}
+		assert.Equal(t, want, got, "current probe recovery")
+		assert.Equal(t, []string{"a", "b", "c"}, members, "current probe recovery members")
 	})
 }

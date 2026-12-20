@@ -4,13 +4,14 @@ import (
 	"context"
 	"errors"
 	"net/netip"
-	"slices"
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestApplyStopsBeforeTopologyWhenDaemonStopsDuringPreflight(t *testing.T) {
@@ -20,9 +21,7 @@ func TestApplyStopsBeforeTopologyWhenDaemonStopsDuringPreflight(t *testing.T) {
 	runner := &watchdogRunner{missing: true}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
@@ -32,19 +31,17 @@ func TestApplyStopsBeforeTopologyWhenDaemonStopsDuringPreflight(t *testing.T) {
 		return kmods.TProxyReadiness{State: kmods.TProxyReady}
 	}
 	d.readTopology = func(*model.Config) (topology.Topology, error) {
-		t.Error("Apply read topology after the daemon stopped")
+		assert.Fail(t, "Apply read topology after the daemon stopped")
 		return topology.Topology{}, errors.New("synthetic topology failure")
 	}
 
 	next := d.Config()
 	next.Intercept.Mode = model.InterceptTProxy
-	if err := d.Apply(ctx, next); !errors.Is(err, errDaemonStopping) {
-		t.Fatalf("Apply returned %v, want daemon stopping", err)
-	}
-	if got := d.Config(); got.Revision != cfg.Revision || got.Intercept.Mode != model.InterceptRedirect || runner.applyCalls != 1 {
-		t.Fatalf("stopping Apply replaced active interception: revision=%q mode=%s installs=%d",
-			got.Revision, got.Intercept.Mode, runner.applyCalls)
-	}
+	require.ErrorIs(t, d.Apply(ctx, next), errDaemonStopping)
+	got := d.Config()
+	require.Equal(t, cfg.Revision, got.Revision, "stopping Apply replaced active interception: revision=%q mode=%s installs=%d", got.Revision, got.Intercept.Mode, runner.applyCalls)
+	require.Equal(t, model.InterceptRedirect, got.Intercept.Mode, "stopping Apply replaced active interception: revision=%q mode=%s installs=%d", got.Revision, got.Intercept.Mode, runner.applyCalls)
+	require.Equal(t, 1, runner.applyCalls, "stopping Apply replaced active interception: revision=%q mode=%s installs=%d", got.Revision, got.Intercept.Mode, runner.applyCalls)
 }
 
 func TestLiveApplyPublishesAfterSaveAndSupersedesDeferredWrite(t *testing.T) {
@@ -55,9 +52,7 @@ func TestLiveApplyPublishesAfterSaveAndSupersedesDeferredWrite(t *testing.T) {
 	path := writeSavedConfig(t, cfg)
 	d := newMemoryDaemon(t, path, &gateRunner{})
 	t.Cleanup(d.shutdown)
-	if err := d.Apply(ctx, cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, d.Apply(ctx, cfg))
 
 	diskFull := errors.New("synthetic disk full")
 	var duringSave []netip.Prefix
@@ -68,25 +63,17 @@ func TestLiveApplyPublishesAfterSaveAndSupersedesDeferredWrite(t *testing.T) {
 	}
 	unsaved := d.Config()
 	unsaved.API.NoTokenFrom = []string{"198.51.100.0/24"}
-	if err := d.Apply(ctx, unsaved); !errors.Is(err, ErrConfigNotSaved) || !errors.Is(err, diskFull) {
-		t.Fatalf("Apply returned %v, want a committed configuration with a save error", err)
-	}
-	if want := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}; !slices.Equal(duringSave, want) {
-		t.Errorf("policy during failing save = %v, want %v", duringSave, want)
-	}
-	if want := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}; !slices.Equal(d.NoTokenFrom(), want) {
-		t.Errorf("policy after failing save = %v, want %v", d.NoTokenFrom(), want)
-	}
-	if unsaved.Revision == cfg.Revision || unsaved.Revision != d.Config().Revision || !d.Status(ctx).SavePending {
-		t.Fatal("unsaved Apply did not publish its new revision and mark the save pending")
-	}
+	err := d.Apply(ctx, unsaved)
+	require.ErrorIs(t, err, ErrConfigNotSaved, "want a committed configuration with a save error")
+	require.ErrorIs(t, err, diskFull, "want a committed configuration with a save error")
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}, duringSave, "policy during failing save")
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}, d.NoTokenFrom(), "policy after failing save")
+	require.NotEqual(t, cfg.Revision, unsaved.Revision, "unsaved Apply did not publish its new revision and mark the save pending")
+	require.Equal(t, d.Config().Revision, unsaved.Revision, "unsaved Apply did not publish its new revision and mark the save pending")
+	require.True(t, d.Status(ctx).SavePending, "unsaved Apply did not publish its new revision and mark the save pending")
 	saved, err := configstore.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(saved.API.NoTokenFrom, []string{"192.0.2.0/24"}) {
-		t.Fatalf("policy on disk after failing save = %v", saved.API.NoTokenFrom)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []string{"192.0.2.0/24"}, saved.API.NoTokenFrom, "policy on disk after failing save")
 
 	d.saveConfig = func(path string, cfg *model.Config) error {
 		duringSave = d.NoTokenFrom()
@@ -94,23 +81,13 @@ func TestLiveApplyPublishesAfterSaveAndSupersedesDeferredWrite(t *testing.T) {
 	}
 	next := d.Config()
 	next.API.NoTokenFrom = []string{"203.0.113.0/24"}
-	if err := d.Apply(ctx, next); err != nil {
-		t.Fatal(err)
-	}
-	if want := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}; !slices.Equal(duringSave, want) {
-		t.Errorf("policy during successful save = %v, want %v", duringSave, want)
-	}
-	if want := []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}; !slices.Equal(d.NoTokenFrom(), want) {
-		t.Errorf("policy after successful save = %v, want %v", d.NoTokenFrom(), want)
-	}
-	if next.Revision == unsaved.Revision || next.Revision != d.Config().Revision || d.Status(ctx).SavePending {
-		t.Fatal("saved Apply did not publish its new revision and clear the superseded pending save")
-	}
+	require.NoError(t, d.Apply(ctx, next))
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}, duringSave, "policy during successful save")
+	assert.Equal(t, []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")}, d.NoTokenFrom(), "policy after successful save")
+	require.NotEqual(t, unsaved.Revision, next.Revision, "saved Apply did not publish its new revision and clear the superseded pending save")
+	require.Equal(t, d.Config().Revision, next.Revision, "saved Apply did not publish its new revision and clear the superseded pending save")
+	require.False(t, d.Status(ctx).SavePending, "saved Apply did not publish its new revision and clear the superseded pending save")
 	saved, err = configstore.Load(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(saved.API.NoTokenFrom, []string{"203.0.113.0/24"}) {
-		t.Fatalf("policy on disk after successful save = %v", saved.API.NoTokenFrom)
-	}
+	require.NoError(t, err)
+	require.Equal(t, []string{"203.0.113.0/24"}, saved.API.NoTokenFrom, "policy on disk after successful save")
 }

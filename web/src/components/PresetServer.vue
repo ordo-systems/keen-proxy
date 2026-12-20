@@ -2,8 +2,8 @@
 import { computed } from 'vue'
 import { NSelect } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
-import { store } from '../store'
-import { appliedPinBlocked, pinnedMember, setPresetServer } from '../groups'
+import { store } from '../composables/store'
+import { appliedPinBlocked, pinnedMember, setPresetServer } from '../domain/groups'
 import type { Group } from '../types'
 
 const props = defineProps<{ group: Group }>()

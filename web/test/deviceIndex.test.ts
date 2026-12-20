@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { deviceIndex, deviceOnline, observedDevices } from '../src/deviceIndex.ts'
-import { normalizeMAC } from '../src/mac.ts'
+import { deviceIndex, deviceOnline, observedDevices } from '../src/domain/deviceIndex.ts'
+import { normalizeMAC } from '../src/utils/mac.ts'
 import type { Device } from '../src/types.ts'
 
 const discovered: Device = { mac: '02:00:00:00:00:01', ip: '192.0.2.10', online: true }

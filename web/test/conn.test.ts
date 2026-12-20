@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { protocolOf, serverOf } from '../src/conn.ts'
+import { protocolOf, serverOf } from '../src/utils/conn.ts'
 import type { Connection } from '../src/types.ts'
 
 test('AWG summaries expose only protocol and endpoint, never profile secrets', () => {

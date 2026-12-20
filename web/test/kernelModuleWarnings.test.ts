@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { kernelModuleWarnings } from '../src/kernelModuleWarnings.ts'
+import { kernelModuleWarnings } from '../src/domain/kernelModuleWarnings.ts'
 import type { KernelModuleDiagnostics, KernelModuleStatus } from '../src/types.ts'
 
 const diagnostics = (tproxy: KernelModuleStatus, guard: KernelModuleDiagnostics['guard'] = tproxy) =>

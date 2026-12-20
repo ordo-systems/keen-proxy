@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { hasProbeTime, healthState } from '../src/health.ts'
+import { hasProbeTime, healthState } from '../src/composables/health.ts'
 const now = Date.parse('2026-11-06T12:00:00Z')
 test('a running process without a probe is not a healthy VPN', () => {
   assert.equal(healthState(undefined, 15, now), 'unknown')
@@ -78,7 +78,7 @@ test('hasProbeTime rejects empty, invalid, and Go zero timestamps', () => {
 
 test('a successful result expires even when no new status arrives', async (t) => {
   const { effectScope } = await import('vue')
-  const { useHealthState } = await import('../src/health.ts')
+  const { useHealthState } = await import('../src/composables/health.ts')
   t.mock.timers.enable({ apis: ['Date', 'setInterval'], now })
   const scope = effectScope()
   try {

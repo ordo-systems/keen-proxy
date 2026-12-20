@@ -1,14 +1,14 @@
 import { catalog, createDemo, demoDirectSources, demoDNSVPNDevices } from './model.ts'
-import { directSourceKeys } from '../directSources.ts'
-import { requestedLANs, requestedWANs } from '../interfaceRoles.ts'
-import { normalizeMAC } from '../mac.ts'
-import { ndmsProfileParticipates, ndmsRoutingProfiles } from '../ndmsPolicy.ts'
+import { directSourceKeys } from '../domain/directSources.ts'
+import { requestedLANs, requestedWANs } from '../domain/interfaceRoles.ts'
+import { normalizeMAC } from '../utils/mac.ts'
+import { ndmsProfileParticipates, ndmsRoutingProfiles } from '../domain/ndmsPolicy.ts'
 import { DEMO_JOURNAL_LIMIT, DEMO_TICK_MS } from './telemetry.ts'
 import { createDemoUpdates, demoRevision } from './updates.ts'
 import type { Config, Connection, Device, JournalKind, JournalStream, LinkPreview, NdmsPolicyStatus, Status, SubscriptionPreview, TProxyReadiness, UpdatePreferences, UpdateSelection } from '../types'
 import type { EntwarePackageDiagnostics, FeatureStatus, KernelFeature, KernelModuleDiagnostics, RouterInterface } from '../types'
 import type { NativeRuleSetStatus } from '../types'
-import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from '../resourceExchange'
+import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from '../domain/resourceExchange'
 
 const demo = createDemo()
 const updates = createDemoUpdates()

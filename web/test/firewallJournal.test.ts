@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { firewallJournal, firewallJournalEntry } from '../src/firewallJournal.ts'
+import { firewallJournal, firewallJournalEntry } from '../src/domain/firewallJournal.ts'
 import type { FirewallEvent, JournalEntry } from '../src/types.ts'
 
 const labels: Record<string, string> = {

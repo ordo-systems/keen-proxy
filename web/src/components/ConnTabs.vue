@@ -3,10 +3,10 @@
 import { computed, nextTick, onMounted, onUnmounted, onUpdated, ref, watch } from 'vue'
 import { NButton, NDropdown } from 'naive-ui'
 import { ArrowRightCircle, Ban, ChevronDown } from '@lucide/vue'
-import { store } from '../store'
+import { store } from '../composables/store'
 import { t } from '../i18n'
-import { protocolOf } from '../conn'
-import { flag } from '../countries'
+import { protocolOf } from '../utils/conn'
+import { flag } from '../utils/countries'
 import ConnectionHealth from './ConnectionHealth.vue'
 
 const props = defineProps<{ modelValue: string; withBlock?: boolean; activeCounts?: Record<string, number> }>()

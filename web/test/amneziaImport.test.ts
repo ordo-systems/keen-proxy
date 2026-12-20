@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import * as draft from '../src/connectionDraft.ts'
+import * as draft from '../src/domain/connectionDraft.ts'
 import type { Connection } from '../src/types.ts'
 
 const profiles: Connection[] = [

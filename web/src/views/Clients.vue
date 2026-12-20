@@ -1,7 +1,7 @@
 <script lang="ts">
 import { reactive } from 'vue'
 import type { Network } from '../types'
-import type { RoutingMode } from '../clientRouting'
+import type { RoutingMode } from '../domain/clientRouting'
 
 // Keep a network's next mode for this draft, without overloading its fallback target.
 const rememberedNetworkModes = reactive(new WeakMap<Network, RoutingMode>())
@@ -14,21 +14,21 @@ import { useI18n } from 'vue-i18n'
 import { Users, Plus, Trash2, RefreshCw, ChevronDown, ChevronRight, Network as NetIcon, Search, UserPlus } from '@lucide/vue'
 import {
   store, selectableConnections, selectableSubscriptions, targetLabel, isEditorOnlyClient, markConfiguredClient, markEditorOnlyClient,
-} from '../store'
+} from '../composables/store'
 import type { Client, Device, DirectSourceAddress, Mode, NdmsPolicyStatus, RouterInterface } from '../types'
-import { clientColumns, clientOrder, deviceDisplayName, deviceMatches, orderClients, type ClientColumn, type ClientOrder } from '../deviceNames'
-import { deviceIndex, deviceOnline, observedDevices } from '../deviceIndex'
-import { normalizeMAC } from '../mac.ts'
+import { clientColumns, clientOrder, deviceDisplayName, deviceMatches, orderClients, type ClientColumn, type ClientOrder } from '../domain/deviceNames'
+import { deviceIndex, deviceOnline, observedDevices } from '../domain/deviceIndex'
+import { normalizeMAC } from '../utils/mac.ts'
 import { api } from '../api'
-import { discoveredLANs, discoveredLANState, inNet, isLANClientIP, isLANNetworkCIDR, setDiscoveredLANMode } from '../lanDiscovery'
-import { routerInterfaceName } from '../routerInterface'
-import { ndmsRoutingProfiles } from '../ndmsPolicy'
-import { hasDirectSource, type DirectSourceKey } from '../directSources'
+import { discoveredLANs, discoveredLANState, inNet, isLANClientIP, isLANNetworkCIDR, setDiscoveredLANMode } from '../domain/lanDiscovery'
+import { routerInterfaceName } from '../domain/routerInterface'
+import { ndmsRoutingProfiles } from '../domain/ndmsPolicy'
+import { hasDirectSource, type DirectSourceKey } from '../domain/directSources'
 import {
   canResetClientOverride, clientOverridesPolicy, clientRoutingView, clientTargetOverride, displayedClientTarget, networkParticipationMode, networkRoutingMode,
   networkRoutingPolicy, participationPolicy, policyNetwork, resetClientOverride, routingPolicy,
   selectedRouting, setManualNetworkMode, type ClientRoutingPolicy,
-} from '../clientRouting'
+} from '../domain/clientRouting'
 import VPNNetworkHints from '../components/VPNNetworkHints.vue'
 import NdmsPolicyPanel from '../components/NdmsPolicyPanel.vue'
 import DirectSourceFields from '../components/DirectSourceFields.vue'

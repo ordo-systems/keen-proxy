@@ -3,10 +3,10 @@ import { computed, ref } from 'vue'
 import { NButton, NFormItem, NInput, NModal, NSelect, useMessage } from 'naive-ui'
 import { RouterLink } from 'vue-router'
 import { useI18n } from 'vue-i18n'
-import { routerInterfaceName } from '../routerInterface'
-import { store } from '../store'
+import { routerInterfaceName } from '../domain/routerInterface'
+import { store } from '../composables/store'
 import type { RouterInterface } from '../types'
-import { isVPNIngress, stageVPNNetwork, vpnHintInterfaces, vpnHintPrefixes, vpnHintProblem } from '../vpnNetworkHints'
+import { isVPNIngress, stageVPNNetwork, vpnHintInterfaces, vpnHintPrefixes, vpnHintProblem } from '../domain/vpnNetworkHints'
 
 const props = defineProps<{ inventory: readonly RouterInterface[]; loading: boolean; failed: boolean }>()
 const emit = defineEmits<{ manual: [] }>()

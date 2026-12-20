@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appliedPinBlocked, groupKey, changeGroupTargets, groupDNSMode, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/groups.ts'
-import { ruleActive, ruleTotal, showGroupRuleCount, simulatedRoute } from '../src/activation.ts'
+import { appliedPinBlocked, groupKey, changeGroupTargets, groupDNSMode, groupPriority, moveGroup, isUdpPortGroup, udpPortsFromText, validUdpPort } from '../src/domain/groups.ts'
+import { ruleActive, ruleTotal, showGroupRuleCount, simulatedRoute } from '../src/domain/activation.ts'
 import type { Config, Group } from '../src/types.ts'
 
 test('unpinning restores the manual feed exit without falling back from unavailable servers', () => {

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { customGeo, geoDownloadConnections, geoName, move } from '../src/geoip.ts'
+import { customGeo, geoDownloadConnections, geoName, move } from '../src/domain/geoip.ts'
 import type { Connection } from '../src/types.ts'
 
 test('custom databases accept HTTPS URLs and absolute files only', () => {
@@ -33,7 +33,7 @@ test('move reorders priority within bounds', () => {
 })
 
 test('category databases and options', async () => {
-  const { categoryOptions, hasCategoryDatabase, isCategoryDB } = await import('../src/geoip.ts')
+  const { categoryOptions, hasCategoryDatabase, isCategoryDB } = await import('../src/domain/geoip.ts')
   const builtins = [{ id: 'rf', name: 'RF', kind: 'category' as const, categories: ['RU-BLOCKED', 'RE-FILTER'], homepage: '', license: '', updates: '6h', enabled: false, origin: '' }]
   assert.equal(isCategoryDB({ id: 'rf', enabled: true }, builtins), true)
   assert.equal(isCategoryDB({ id: 'c1', kind: 'category', enabled: true }, builtins), true)

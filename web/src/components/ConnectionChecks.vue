@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { LockKeyhole, ArrowLeftRight, Database } from '@lucide/vue'
 import ConnectionHealth from './ConnectionHealth.vue'
-import { routerTimestamp } from '../routerTimestamp'
+import { routerTimestamp } from '../utils/routerTimestamp'
 import type { DiagnosticReport } from '../types'
 const props = defineProps<{ id: string; report?: DiagnosticReport | null }>()
 const { t, locale } = useI18n()

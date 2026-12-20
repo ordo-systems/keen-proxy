@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { normalizeMAC } from '../src/mac.ts'
+import { normalizeMAC } from '../src/utils/mac.ts'
 
 test('every Go-accepted MAC form maps to the backend colon spelling', () => {
   for (const mac of ['02:00:00:00:00:40', '02-00-00-00-00-40', '0200.0000.0040']) {

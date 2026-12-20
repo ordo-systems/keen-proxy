@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { clientOrder, deviceDisplayName, deviceMatches, orderClients, type ClientOrder } from '../src/deviceNames.ts'
-import { clientRouting, displayedClientTarget } from '../src/clientRouting.ts'
+import { clientOrder, deviceDisplayName, deviceMatches, orderClients, type ClientOrder } from '../src/domain/deviceNames.ts'
+import { clientRouting, displayedClientTarget } from '../src/domain/clientRouting.ts'
 
 test('MAC octets are hexadecimal and an off client keeps its planned connection', () => {
   const rows = [

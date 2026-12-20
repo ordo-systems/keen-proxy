@@ -3,8 +3,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NAlert, NButton, NCheckbox, NDynamicInput, NForm, NFormItem, NInput, NModal, NSelect } from 'naive-ui'
 import { api } from '../api'
-import { panelTokenRefusal, store, selectableConnections, selectableSubscriptions } from '../store'
-import { changeDNSFailure, dnsTunnelChoices, dnsTunnelError, dnsUDPOptInAvailable, dnsUDPProfileEndpoint, dnsVPNInterfaces, editDNSResolver, eligibleDoHResolver, selectDNSResolver, setDNSUDPOptIn } from '../dnsSettings'
+import { panelTokenRefusal, store, selectableConnections, selectableSubscriptions } from '../composables/store'
+import { changeDNSFailure, dnsTunnelChoices, dnsTunnelError, dnsUDPOptInAvailable, dnsUDPProfileEndpoint, dnsVPNInterfaces, editDNSResolver, eligibleDoHResolver, selectDNSResolver, setDNSUDPOptIn } from '../domain/dnsSettings'
 import type { DNSProfile, DNSCheck, FeatureStatus, DNSConfig, RouterInterface } from '../types'
 const props = defineProps<{ active: boolean }>()
 const { t } = useI18n()

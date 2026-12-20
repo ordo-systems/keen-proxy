@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { effectScope, nextTick, shallowRef } from 'vue'
-import { useCurrentDomainAddresses, useDomainRecordDetails } from '../src/domainAddresses.ts'
+import { useCurrentDomainAddresses, useDomainRecordDetails } from '../src/composables/domainAddresses.ts'
 import type { DomainRecord } from '../src/types.ts'
 
 test('draft DNS addresses expire without replacing the preview snapshot', (t) => {

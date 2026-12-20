@@ -4,7 +4,7 @@ import {
   canResetClientOverride, clientOverridesPolicy, clientRouting, clientRoutingView, clientTargetOverride, networkParticipationMode,
   networkRoutingMode, networkRoutingPolicy, participationPolicy, policyNetwork, resetClientOverride,
   routingPolicy, selectedRouting, setManualNetworkMode,
-} from '../src/clientRouting.ts'
+} from '../src/domain/clientRouting.ts'
 import type { Client, Device, Network } from '../src/types.ts'
 
 const lan: Network = { name: 'LAN', cidr: '192.168.7.0/24', mode: 'full', target: 'primary' }

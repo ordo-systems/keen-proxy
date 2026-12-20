@@ -3,7 +3,7 @@ import { ref, shallowRef } from 'vue'
 import {useI18n} from 'vue-i18n'
 import {NAlert,NButton,NInput} from 'naive-ui'
 import {api} from '../api'
-import {store} from '../store'
+import {store} from '../composables/store'
 import type {Config} from '../types'
 const {t}=useI18n()
 const text = ref(''), preview = shallowRef<Config>(), error = ref(''), file = ref<HTMLInputElement>()

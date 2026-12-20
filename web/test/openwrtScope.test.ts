@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { effectScope, ref } from 'vue'
-import { openWrtScopeIssueDetails, openWrtScopeIssues, scopeGroupChoice, scopeGroupEligible, scopeIngressOptions } from '../src/openwrtScope.ts'
-import { useOpenWrtScopeDiscovery } from '../src/useOpenWrtScopeDiscovery.ts'
+import { openWrtScopeIssueDetails, openWrtScopeIssues, scopeGroupChoice, scopeGroupEligible, scopeIngressOptions } from '../src/domain/openwrtScope.ts'
+import { useOpenWrtScopeDiscovery } from '../src/composables/useOpenWrtScopeDiscovery.ts'
 import type { Config, Connection, FeatureStatus, Group, RouterInterface } from '../src/types.ts'
 
 function base(): Config {

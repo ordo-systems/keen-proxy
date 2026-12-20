@@ -3,10 +3,10 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NAlert, NButton, NCard, NForm, NFormItem, NInput, NInputNumber, NPopconfirm, NSelect, type SelectOption } from 'naive-ui'
 import { Shield } from '@lucide/vue'
-import { openWrtScopeIssueDetails, parseScopePort, scopeGroupChoice, scopeGroupEligible, scopeIngressOptions, type OpenWrtScopeField } from '../openwrtScope'
-import { store } from '../store'
+import { openWrtScopeIssueDetails, parseScopePort, scopeGroupChoice, scopeGroupEligible, scopeIngressOptions, type OpenWrtScopeField } from '../domain/openwrtScope'
+import { store } from '../composables/store'
 import type { Config, RouterInterface } from '../types'
-import type { OpenWrtScopeCapability } from '../useOpenWrtScopeDiscovery'
+import type { OpenWrtScopeCapability } from '../composables/useOpenWrtScopeDiscovery'
 
 const props = defineProps<{
   config: Config

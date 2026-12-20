@@ -5,12 +5,12 @@ import { NAlert, NButton, NCard, NCheckbox, NInput, NModal, NSpace, NSwitch, NTi
 import { Download } from '@lucide/vue'
 import { api } from '../api'
 import { ApiError } from '../apiError'
-import { formatBuild } from '../buildIdentity'
-import { store } from '../store'
+import { formatBuild } from '../utils/buildIdentity'
+import { store } from '../composables/store'
 import type { UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
-import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, migrationUnsupported, releaseSelection, saveMigrationChoice } from '../updateConfirmation'
-import type { MigrationChoice } from '../updateConfirmation'
-import { updateActionAvailable, updateJobMessage, updatePanelMode, updatesAvailable } from '../updatePanel'
+import { canMigrateToPackage, installWithMigrationPreference, migrationPreferred, migrationUnsupported, releaseSelection, saveMigrationChoice } from '../domain/updateConfirmation'
+import type { MigrationChoice } from '../domain/updateConfirmation'
+import { updateActionAvailable, updateJobMessage, updatePanelMode, updatesAvailable } from '../domain/updatePanel'
 
 type Release = { target: string; rollback: boolean; managed: boolean; current?: string; savedMigration?: boolean }
 type Mutation = { kind: 'schedule'; prefs: UpdatePreferences }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { formatBuild } from '../src/buildIdentity.ts'
+import { formatBuild } from '../src/utils/buildIdentity.ts'
 
 test('formats the build variant, architecture, and source revision', () => {
   assert.equal(formatBuild({ variant: 'lite', arch: 'arm64', revision: 'a1b2c3d' }), 'lite · ARM64 · a1b2c3d')

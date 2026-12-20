@@ -6,7 +6,7 @@ import type { Status } from '../src/types.ts'
 
 register('./local-ts-resolver.mjs', import.meta.url)
 Object.defineProperty(globalThis, 'document', { configurable: true, value: { documentElement: {} } })
-const { countryName, flag } = await import('../src/countries.ts').finally(() => {
+const { countryName, flag } = await import('../src/utils/countries.ts').finally(() => {
   Reflect.deleteProperty(globalThis, 'document')
 })
 const { locale } = await import('../src/i18n.ts')

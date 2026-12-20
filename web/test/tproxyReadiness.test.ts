@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import { effectScope, nextTick, ref } from 'vue'
 import { api } from '../src/api.ts'
 import type { TProxyReadiness } from '../src/types.ts'
-import { useTProxyReadiness } from '../src/useTProxyReadiness.ts'
+import { useTProxyReadiness } from '../src/composables/useTProxyReadiness.ts'
 
 test('checks on visiting Network, and a fresh successful recheck restores the TPROXY choice', async (t) => {
   const scope = effectScope()

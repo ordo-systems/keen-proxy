@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { ref } from 'vue'
 import type { JournalEntry, JournalKind, JournalPage } from '../src/types.ts'
-import { useJournalHistory } from '../src/useJournalHistory.ts'
-import { useJournalStream } from '../src/useJournalStream.ts'
+import { useJournalHistory } from '../src/composables/useJournalHistory.ts'
+import { useJournalStream } from '../src/composables/useJournalStream.ts'
 
 const entry = (id: number): JournalEntry => ({ id, time: '2026-11-06T10:24:01Z' })
 const page = (ids: number[], has_more = true, generation = 'generation-a'): JournalPage =>

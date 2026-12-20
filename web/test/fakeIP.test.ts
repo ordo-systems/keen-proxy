@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { fakeIPDraftReview } from '../src/fakeIP.ts'
-import { changeGroupTargets, groupKey } from '../src/groups.ts'
+import { fakeIPDraftReview } from '../src/domain/fakeIP.ts'
+import { changeGroupTargets, groupKey } from '../src/domain/groups.ts'
 import demoConfig from '../src/demo/config.json' with { type: 'json' }
 import type { Config, Group } from '../src/types.ts'
 

@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NAlert, NCard, NForm, NFormItem, NInputNumber, NSelect } from 'naive-ui'
 import { Cpu } from '@lucide/vue'
-import { store } from '../store'
+import { store } from '../composables/store'
 import { logLevels, maxMemoryLimitMiB, type LogLevel } from '../types'
 
 const { t } = useI18n()

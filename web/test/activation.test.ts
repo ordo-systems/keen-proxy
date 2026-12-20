@@ -20,7 +20,7 @@ import {
   setSelectorEnabled,
   simulatedRoute,
   withFlag,
-} from '../src/activation.ts'
+} from '../src/domain/activation.ts'
 import type { Config, Group } from '../src/types.ts'
 
 test('failover status with a rollback error cannot report a confirmed exit', () => {

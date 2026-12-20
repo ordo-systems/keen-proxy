@@ -13,10 +13,10 @@ import {
   LogOut,
 } from '@lucide/vue'
 import { api, setUnauthorizedHandler } from '../api'
-import { authed, session, store } from '../store'
+import { authed, session, store } from '../composables/store'
 import { LOCALES, locale, setLocale, type Locale } from '../i18n'
 import { themeName, themePreference, type ThemePreference } from '../theme'
-import { formatBuild } from '../buildIdentity'
+import { formatBuild } from '../utils/buildIdentity'
 import mark from '../assets/keenproxy-mark.png'
 import DraftActions from './DraftActions.vue'
 const route = useRoute(),

@@ -13,12 +13,12 @@ import { useRoute, useRouter } from 'vue-router'
 import { NButton, NCard, NForm, NFormItem, NInput, NInputNumber, NRadioGroup, NRadio, NDynamicInput, NAlert, NSelect, useMessage } from 'naive-ui'
 import { Shield, MapPin, Unlock } from '@lucide/vue'
 import { api } from '../api'
-import { session, store } from '../store'
+import { session, store } from '../composables/store'
 import { LOCALES, locale, setLocale, type Locale } from '../i18n'
 import { themePreference, type ThemePreference } from '../theme'
-import { useTProxyReadiness } from '../useTProxyReadiness'
-import { useOpenWrtScopeDiscovery } from '../useOpenWrtScopeDiscovery'
-import { isUdpPortGroup } from '../groups'
+import { useTProxyReadiness } from '../composables/useTProxyReadiness'
+import { useOpenWrtScopeDiscovery } from '../composables/useOpenWrtScopeDiscovery'
+import { isUdpPortGroup } from '../domain/groups'
 
 const { t } = useI18n()
 const message = useMessage()

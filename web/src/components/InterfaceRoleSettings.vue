@@ -8,7 +8,7 @@ import {
   primaryIngress, requestedLANs, requestedWANs,
   revokeLANConfirmation, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface, stageLANConfirmation, storedLANConfirmation,
   validInterfaceName, validWANName, type InterfaceRoleRequest,
-} from '../interfaceRoles'
+} from '../domain/interfaceRoles'
 import type { Config, RouterInterface } from '../types'
 
 const props = defineProps<{

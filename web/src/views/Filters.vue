@@ -3,8 +3,8 @@ import {computed,onMounted,ref} from 'vue'
 import {useI18n} from 'vue-i18n'
 import {NAlert,NButton,NCard,NCheckbox,NDynamicInput,NInput,useMessage} from 'naive-ui'
 import {api} from '../api'
-import {store} from '../store'
-import {routerTimestamp} from '../routerTimestamp'
+import {store} from '../composables/store'
+import {routerTimestamp} from '../utils/routerTimestamp'
 import type {FilterCatalog,FeatureStatus} from '../types'
 const {t}=useI18n(),message=useMessage();const catalog=ref<FilterCatalog[]>([]),status=ref<FeatureStatus>(),error=ref(''),busy=ref(false),name=ref(''),url=ref('')
 const filters=computed(()=>store.state.config!.filters!)

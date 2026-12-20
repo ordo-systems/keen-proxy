@@ -32,12 +32,12 @@ import {
   Shield,
 } from '@lucide/vue'
 import { api } from '../api'
-import { clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText, type RouteGroup } from '../journal'
-import { firewallJournalEntry } from '../firewallJournal'
-import { journalTime, routerTimestamp } from '../routerTimestamp'
-import { store, targetLabel } from '../store'
-import { useJournalHistory } from '../useJournalHistory'
-import { useJournalStream } from '../useJournalStream'
+import { clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText, type RouteGroup } from '../domain/journal'
+import { firewallJournalEntry } from '../domain/firewallJournal'
+import { journalTime, routerTimestamp } from '../utils/routerTimestamp'
+import { store, targetLabel } from '../composables/store'
+import { useJournalHistory } from '../composables/useJournalHistory'
+import { useJournalStream } from '../composables/useJournalStream'
 import type { JournalEntry, JournalKind } from '../types'
 
 const route = useRoute()

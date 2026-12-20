@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { canRequestLAN, interfaceRoleRequest, lanConfirmationCandidate, lanRequestProblem, legacyPrimaryRisk, revokeLANConfirmation, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface, stageLANConfirmation, strictPrimaryRemovalRisk } from '../src/interfaceRoles.ts'
+import { canRequestLAN, interfaceRoleRequest, lanConfirmationCandidate, lanRequestProblem, legacyPrimaryRisk, revokeLANConfirmation, sameInterfaceRoles, setInterfaceRole, setPrimaryInterface, stageLANConfirmation, strictPrimaryRemovalRisk } from '../src/domain/interfaceRoles.ts'
 import type { Config, RouterInterface } from '../src/types.ts'
 
 const guest: RouterInterface = { name: 'br-guest', up: true, role: 'lan', ingress: 'unselected', ipv4_subnets: ['192.0.2.0/24'] }

@@ -4,14 +4,14 @@ import { NAlert, NButton, NInput, NModal, NRadioButton, NRadioGroup, NSelect, us
 import { useI18n } from 'vue-i18n'
 import { api } from '../api'
 import { ApiError } from '../apiError'
-import { saveDownload } from '../download'
-import { routerTimestamp } from '../routerTimestamp'
-import { groupKey } from '../groups'
+import { saveDownload } from '../utils/download'
+import { routerTimestamp } from '../utils/routerTimestamp'
+import { groupKey } from '../domain/groups'
 import {
   acceptsNativeRuleSets, addNativeRuleSet, GeoSiteRequestStale, geoSiteTagsKey, maxNativeRuleSets,
   removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups, withCurrentGeoSiteRequest,
-} from '../nativeRuleSets'
-import { panelTokenRefusal, store, targetLabel } from '../store'
+} from '../domain/nativeRuleSets'
+import { panelTokenRefusal, store, targetLabel } from '../composables/store'
 import type { NativeRuleSet, NativeRuleSetStatus } from '../types'
 
 const props = defineProps<{ demo?: boolean }>()

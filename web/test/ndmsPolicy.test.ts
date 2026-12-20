@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import {
   ndmsNotices, ndmsPanelVisible, ndmsPolicyMissing, ndmsProfileParticipates, ndmsRoutingProfiles,
   ndmsSelectable, removeNdmsProfile, setNdmsProfileGroups, setNdmsProfileScope,
-} from '../src/ndmsPolicy.ts'
+} from '../src/domain/ndmsPolicy.ts'
 import type { Config, Group, NdmsPolicyStatus } from '../src/types.ts'
 
 const ready: NdmsPolicyStatus = {

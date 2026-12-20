@@ -3,8 +3,8 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NButton, NModal } from 'naive-ui'
 import { ArrowDown, ArrowUp, GripVertical, ListOrdered } from '@lucide/vue'
-import { groupKey, groupPriority, isUdpPortGroup, moveGroup } from '../groups'
-import { targetLabel } from '../store'
+import { groupKey, groupPriority, isUdpPortGroup, moveGroup } from '../domain/groups'
+import { targetLabel } from '../composables/store'
 import type { Group } from '../types'
 
 const props = defineProps<{ groups: Group[] }>()

@@ -19,25 +19,25 @@ import {
   type DataTableColumns,
 } from 'naive-ui'
 import { ListChecks, Plus, Trash2, Search, Globe, RefreshCw, Tags } from '@lucide/vue'
-import { panelTokenRefusal, store, targets, targetLabel, selectableTargets } from '../store'
+import { panelTokenRefusal, store, targets, targetLabel, selectableTargets } from '../composables/store'
 import {
   acceptsNativeRuleSets, geoSiteCatalogInUse, GeoSiteRequestStale, geoSiteSelectionForGroup, geoSiteTagsKey,
   matchingGeoSiteSource, maxNativeRuleSets, pruneUnusedGeoSite, setGeoSiteCatalogURL, setGeoSiteSelection,
   validGeoSiteCatalogURL, withCurrentGeoSiteRequest,
-} from '../nativeRuleSets'
+} from '../domain/nativeRuleSets'
 import type { Group, DomainStatus, GeoBuiltin } from '../types'
-import { countries, flag } from '../countries'
-import { categoryOptions, hasCategoryDatabase } from '../geoip'
+import { countries, flag } from '../utils/countries'
+import { categoryOptions, hasCategoryDatabase } from '../domain/geoip'
 import DomainEntries from '../components/DomainEntries.vue'
 import NativeRuleSetsPanel from '../components/NativeRuleSetsPanel.vue'
 import ResourceExchangePanel from '../components/ResourceExchangePanel.vue'
 import SelectorEntries from '../components/SelectorEntries.vue'
 import GroupPriority from '../components/GroupPriority.vue'
 import { api } from '../api'
-import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled, showGroupRuleCount } from '../activation'
-import { groupKey, changeGroupTargets, groupAllowsTarget, groupDNSMode, isUdpPortGroup, setGroupTarget, udpPortsFromText } from '../groups'
+import { canonicalEntry, dropRemoved, entryIdentity, geoIdentity, geoInactive, groupDisabledEntryKeys, isGeo, ruleActive, ruleTotal, setGroupEnabled, showGroupRuleCount } from '../domain/activation'
+import { groupKey, changeGroupTargets, groupAllowsTarget, groupDNSMode, isUdpPortGroup, setGroupTarget, udpPortsFromText } from '../domain/groups'
 import PresetServer from '../components/PresetServer.vue'
-import { acceptsFakeIP, inspectFakeIPGroup } from '../fakeIP'
+import { acceptsFakeIP, inspectFakeIPGroup } from '../domain/fakeIP'
 const scopeSettings = { name: 'settings', query: { section: 'network' }, hash: '#openwrt-scope-settings' }
 const interceptionSettings = { name: 'settings', query: { section: 'network' }, hash: '#interception-settings' }
 const domainStatus = ref<DomainStatus | null>(null)

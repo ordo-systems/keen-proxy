@@ -2,9 +2,9 @@
 import { computed, ref, watch } from 'vue'
 import { NSelect, NButton, NAlert } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
-import { store, targetLabel } from '../store'
-import { canFallback, connectionChain } from '../connectionDraft'
-import { reportedFailoverExit } from '../activation'
+import { store, targetLabel } from '../composables/store'
+import { canFallback, connectionChain } from '../domain/connectionDraft'
+import { reportedFailoverExit } from '../domain/activation'
 import type { Connection } from '../types'
 // Edit only the immediate fallback; inherited links and global timing are read-only here.
 const props = defineProps<{ connection: Connection }>()

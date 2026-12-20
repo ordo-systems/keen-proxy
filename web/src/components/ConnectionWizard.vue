@@ -22,7 +22,7 @@ import {
   Router,
 } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
-import { store } from '../store'
+import { store } from '../composables/store'
 import { api } from '../api'
 import type { Config, Connection, RouterInterface } from '../types'
 import {
@@ -37,10 +37,10 @@ import {
   suggestedConnectionName,
   MAX_CONNECTION_FILE,
   type ManualFields,
-} from '../connectionDraft'
-import { slugify } from '../wgconf'
-import { protocolOf, serverOf } from '../conn'
-import { boundRouterInterface, canUseRouterVPN, routerInterfaceID, routerInterfaceName } from '../routerInterface'
+} from '../domain/connectionDraft'
+import { slugify } from '../utils/wgconf'
+import { protocolOf, serverOf } from '../utils/conn'
+import { boundRouterInterface, canUseRouterVPN, routerInterfaceID, routerInterfaceName } from '../domain/routerInterface'
 import PanelTokenModal from './PanelTokenModal.vue'
 import RouterInterfaceSelect from './RouterInterfaceSelect.vue'
 // Owns unsaved input; only a validated selected profile is added to the shared draft.

@@ -1,7 +1,7 @@
 import release from './release.json' with { type: 'json' }
 import { ApiError } from '../apiError.ts'
 import type { UpdatePreferences, UpdateSelection, UpdateStatus } from '../types'
-import { canMigrateToPackage, migrationPreferred } from '../updateConfirmation.ts'
+import { canMigrateToPackage, migrationPreferred } from '../domain/updateConfirmation.ts'
 
 // Display form matches release tags and ui-demo ldflags: v + unprefixed JSON version.
 export function demoVersion(version = release.version): string {

@@ -3,8 +3,8 @@ import { computed, ref } from 'vue'
 import { NAlert, NButton, NInput, NModal, useMessage } from 'naive-ui'
 import { Check, Undo2 } from '@lucide/vue'
 import { useI18n } from 'vue-i18n'
-import { panelTokenRefusal, store } from '../store'
-import { fakeIPDraftReview } from '../fakeIP'
+import { panelTokenRefusal, store } from '../composables/store'
+import { fakeIPDraftReview } from '../domain/fakeIP'
 import DraftReview from './DraftReview.vue'
 
 const props = defineProps<{ settings?: boolean; dnsWarningVisible?: boolean }>()

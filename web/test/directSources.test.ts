@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { api } from '../src/api.ts'
-import { clientRouting, resetClientOverride } from '../src/clientRouting.ts'
-import { directSourceField } from '../src/directSources.ts'
+import { clientRouting, resetClientOverride } from '../src/domain/clientRouting.ts'
+import { directSourceField } from '../src/domain/directSources.ts'
 import type { Client, Network } from '../src/types.ts'
 
 const addresses = [

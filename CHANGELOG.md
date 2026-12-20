@@ -1,5 +1,24 @@
 # Changelog
 
+## [1.2.1](https://github.com/ordo-systems/keen-proxy/compare/v1.2.0...v1.2.1) (2026-12-20)
+
+
+### Upgrade notes
+
+- **Package migration warning (see [English](https://github.com/ordo-systems/keen-proxy/blob/d72999fcc1d0f002b0ad8c37fc2611050e82ae42/docs/en/getting-started.md#migrate-to-packages) and [Russian](https://github.com/ordo-systems/keen-proxy/blob/d72999fcc1d0f002b0ad8c37fc2611050e82ae42/docs/ru/getting-started.md#migrate-to-packages) migration guides):** On supported Entware (excluding `386`) and native OpenWrt 24.10/25.12 raw installations running `v1.2.0` without a saved opt-out, updating to `1.2.1` can automatically migrate the installation to signed package management, including on an already-enabled automatic update schedule without anyone opening the panel (this does not enable automatic updates). To keep a raw installation, clear the migration checkbox under **Settings → Updates** before the update, or pass `--raw`. Package-managed installations do not offer ordinary panel **Roll back**. Pre-supporting updaters such as `v1.1.1` cannot save this preference: their ordinary upgrade to a supporting release stays raw, and the migration default applies to the following eligible update (disable scheduled updates on older panels first if you want to decide beforehand).
+- **Rolling back `geoip.download_via` subscriptions to `v1.2.0` ([#297](https://github.com/ordo-systems/keen-proxy/pull/297); see [English](https://github.com/ordo-systems/keen-proxy/blob/d72999fcc1d0f002b0ad8c37fc2611050e82ae42/docs/en/routing.md#download-connection) and [Russian](https://github.com/ordo-systems/keen-proxy/blob/d72999fcc1d0f002b0ad8c37fc2611050e82ae42/docs/ru/routing.md#download-connection) guides):** `v1.2.0` rejects configurations whose `geoip.download_via` points to a subscription ID, so a raw rollback from `1.2.1` to `v1.2.0` fails candidate validation while a subscription is selected. Before rolling back from `1.2.1` to `v1.2.0`, switch **Rules → Country databases → Download through** back to **Direct** or a compatible standalone connection, choose **Apply** while still on `1.2.1`, and confirm the setting is saved (or restore a known-compatible backup). Do not hand-edit managed split-storage files.
+
+
+### Features
+
+* **diagnostics:** log redacted feed egress rejection stage ([#296](https://github.com/ordo-systems/keen-proxy/issues/296)) ([ae9c126](https://github.com/ordo-systems/keen-proxy/commit/ae9c126bd46560cd9dd345d968aa6ad3bf7b10d1))
+* **geoip:** support subscriptions in geoip.download_via ([#297](https://github.com/ordo-systems/keen-proxy/issues/297)) ([eb6dce0](https://github.com/ordo-systems/keen-proxy/commit/eb6dce0371162a6f3ae5da8f4cdef48a0cf061ec))
+
+
+### Miscellaneous Chores
+
+* **release:** target 1.2.1 and document geoip.download_via rollback ([#302](https://github.com/ordo-systems/keen-proxy/issues/302)) ([d72999f](https://github.com/ordo-systems/keen-proxy/commit/d72999fcc1d0f002b0ad8c37fc2611050e82ae42))
+
 ## [1.2.0](https://github.com/ordo-systems/keen-proxy/compare/v1.1.1...v1.2.0) (2026-12-19)
 
 

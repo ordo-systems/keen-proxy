@@ -49,7 +49,7 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 			{Interface: "missing", Reason: "interface is missing"},
 		})
 		got.Interfaces[1] = "changed"
-		assert.Equal(t, []string{"provider", "br-read", "missing", "br-work"}, lan.AdditionalInterfaces, "selection aliases LAN configuration")
+		assert.Equal(t, []string{"provider", "br-read", "missing", "br-work"}, []string(lan.AdditionalInterfaces), "selection aliases LAN configuration")
 	})
 
 	t.Run("first rejection wins even with legacy loopback enabled", func(t *testing.T) {

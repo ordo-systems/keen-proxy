@@ -40,11 +40,13 @@ import (
 	"golang.org/x/net/netutil"
 )
 
-// main selects read-only disclosure, dry-run, synthetic demo, or the live router lifecycle.
+// main exits with the status returned by run so deferred cleanup always executes.
 func main() {
 	os.Exit(run())
 }
 
+// run selects read-only disclosure, dry-run, synthetic demo, or the live router lifecycle
+// and returns the process exit code.
 func run() int {
 	configPath := flag.String("config", "/opt/etc/keenproxy/config.yaml", "configuration file path")
 	arpPath := flag.String("arp", "/proc/net/arp", "ARP table path")

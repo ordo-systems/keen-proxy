@@ -19,12 +19,12 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 type fakeDaemon struct {

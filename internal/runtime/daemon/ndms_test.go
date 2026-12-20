@@ -13,9 +13,9 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 )
 
 func TestNDMSWatchdogReconcilesAndRetainsOnlyAcceptedRouting(t *testing.T) {

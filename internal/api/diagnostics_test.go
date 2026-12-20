@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 func TestDiagnosticEndpointAuthAndUnknownConnection(t *testing.T) {

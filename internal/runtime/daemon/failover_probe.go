@@ -12,9 +12,9 @@ import (
 	"github.com/miekg/dns"
 	M "github.com/sagernet/sing/common/metadata"
 
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/failover"
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // probeResult carries one HTTP probe outcome back to serialized health updates.

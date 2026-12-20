@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 func TestEntryArchiveEnvelope(t *testing.T) {

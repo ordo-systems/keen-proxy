@@ -16,8 +16,8 @@ import (
 
 	M "github.com/sagernet/sing/common/metadata"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 // Exercise dependency dispatch and stream forwarding, not only schema decoding.

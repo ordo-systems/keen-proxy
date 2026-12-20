@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/routertime"
-	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
 )
 
 // NoTokenFrom returns trusted dashboard networks from the atomic configuration

@@ -5,8 +5,8 @@ import (
 	"slices"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 // pickSubscription chooses the active member. Manual mode uses the explicit

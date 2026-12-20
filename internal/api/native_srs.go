@@ -11,8 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/resourceexchange"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 func (s *Server) nativeSRSManagement(h func(nativeSRSDaemon, http.ResponseWriter, *http.Request)) http.HandlerFunc {

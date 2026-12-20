@@ -16,9 +16,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 // BundleReadme is written to README.txt at the root of each diagnostic archive.

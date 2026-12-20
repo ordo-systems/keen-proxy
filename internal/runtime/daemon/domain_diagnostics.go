@@ -5,9 +5,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 // domainConflicts identifies cached IPs shared by distinct group rule-sets.

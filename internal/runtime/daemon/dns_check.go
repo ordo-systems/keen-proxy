@@ -6,9 +6,9 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // DNSCheck reports a single resolver probe with latency in milliseconds.

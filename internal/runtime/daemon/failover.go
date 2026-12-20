@@ -7,9 +7,9 @@ import (
 	"slices"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/failover"
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 // runFailover probes chain members and switches selectors until ctx is canceled.

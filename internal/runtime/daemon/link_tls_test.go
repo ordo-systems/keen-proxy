@@ -7,9 +7,9 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 func TestSavedTLSRequiredLinkLeavesManagementAvailable(t *testing.T) {

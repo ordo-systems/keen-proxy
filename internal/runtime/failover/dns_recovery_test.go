@@ -60,12 +60,12 @@ func TestDNSRecoveryVPN(t *testing.T) {
 		Subscriptions: []model.Subscription{{ID: "off", Disabled: true}},
 	}
 	for id, want := range map[string]bool{
-		"vpn":             true,
-		"disabled":        false,
-		"paused":          false,
+		"vpn":              true,
+		"disabled":         false,
+		"paused":           false,
 		model.TargetDirect: false,
 		model.TargetBlock:  false,
-		"missing":         false,
+		"missing":          false,
 	} {
 		if got := DNSRecoveryVPN(cfg, id); got != want {
 			t.Errorf("DNSRecoveryVPN(%q) = %t, want %t", id, got, want)

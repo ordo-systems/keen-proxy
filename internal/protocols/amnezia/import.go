@@ -14,8 +14,8 @@ import (
 	"io"
 	"strings"
 
-	"github.com/ordo-systems/keen-proxy/internal/protocols/awg"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/protocols/awg"
 )
 
 const (

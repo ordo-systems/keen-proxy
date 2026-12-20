@@ -10,10 +10,10 @@ import (
 
 	"github.com/sagernet/sing-box/adapter"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 )
 
 // actorKey keeps audit attribution separate from other context values.

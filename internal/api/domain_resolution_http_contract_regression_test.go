@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 type domainResolutionHTTPFake struct {

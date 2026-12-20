@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/miekg/dns"
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestDoHBootstrapPreservesTLSIdentity(t *testing.T) {

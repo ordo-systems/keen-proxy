@@ -129,7 +129,7 @@ func TestRunnerSlotLimitingAndCancellation(t *testing.T) {
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 	release, err := runner.Acquire(cancelled)
-	require.Equal(t, context.Canceled, err, "cancelled check acquired a slot")
+	require.Same(t, context.Canceled, err, "cancelled check acquired a slot")
 	require.Nil(t, release, "cancelled check acquired a slot")
 
 	release1, err := runner.Acquire(context.Background())

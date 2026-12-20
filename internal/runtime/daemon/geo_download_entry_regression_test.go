@@ -138,7 +138,7 @@ func TestGeoDownloadEntryDialHost(t *testing.T) {
 				assert.NoError(t, err, "dial did not transfer the accepted connection")
 				assert.Same(t, accepted, conn, "dial did not transfer the accepted connection")
 			} else {
-				assert.Nil(t, conn, "dial returned unexpected conn")
+				assert.True(t, conn == nil, "dial returned unexpected conn: %T", conn)
 				assertGeoEntryErrorMatches(t, err, tt.wantErr, tt.wantText)
 			}
 		})
@@ -330,7 +330,7 @@ func TestGeoDownloadEntryOpenDirectOwnsTransport(t *testing.T) {
 	cause := errors.New("download route changed")
 	a.cancel(cause)
 	conn, err := client.Transport.(*http.Transport).DialContext(t.Context(), "tcp", "asset.example:80")
-	assert.Nil(t, conn, "canceled attempt dial returned unexpected conn")
+	assert.True(t, conn == nil, "canceled attempt dial returned unexpected conn: %T", conn)
 	assert.ErrorIs(t, err, cause, "canceled attempt dial want its cancellation cause")
 }
 

@@ -373,7 +373,7 @@ func TestTopologyRebuildRestoresAcceptedNeighborsOnFailure(t *testing.T) {
 			d.mu.Unlock()
 			assert.False(t, ok, "failed rebuild ok")
 			assert.Equal(t, topology.Topology{}, got, "failed rebuild topology")
-			assert.Equal(t, generation, d.eng.Generation(), "failed rebuild generation")
+			assert.True(t, d.eng.Generation() == generation, "failed rebuild generation")
 			assert.Len(t, d.neighbors.Unique, 1, "failed candidate changed accepted state or lost newer ownership evidence")
 			assert.Equal(t, acceptedIP, d.neighbors.Unique["02:00:00:00:00:11"].IP, "failed candidate changed accepted state or lost newer ownership evidence")
 			assert.Equal(t, "02:00:00:00:00:22", d.observedOwners[observedIP], "failed candidate changed accepted state or lost newer ownership evidence")

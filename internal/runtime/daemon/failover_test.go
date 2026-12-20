@@ -225,7 +225,7 @@ networks:
 		restarted, err := d.applyCoreLocked(context.Background(), broken)
 		assert.ErrorContains(t, err, "selector", "failed restore admitted a generation: restarted=%v", restarted)
 		assert.False(t, restarted, "failed restore admitted a generation")
-		assert.Equal(t, engine.Generation{}, d.eng.Generation(), "failed restore admitted a generation")
+		assert.True(t, d.eng.Generation() == (engine.Generation{}), "failed restore admitted a generation")
 		assert.Equal(t, model.TargetDirect, d.failover.activeLocked(fc.ID), "failed restore overwrote previous active member")
 		restarted, err = d.applyCoreLocked(context.Background(), raw)
 		require.NoError(t, err, "healthy graph was not restored: restarted=%v", restarted)

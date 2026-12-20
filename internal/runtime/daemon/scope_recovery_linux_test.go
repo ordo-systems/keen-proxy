@@ -122,7 +122,7 @@ func TestScopeColdStartupListenerConflicts(t *testing.T) {
 				require.True(t, d.plan.ScopeGuardOnly)
 				require.Nil(t, d.dnsScoped)
 				require.Equal(t, iface.Index, d.scopeBoundIfIndex)
-				require.Equal(t, core, d.eng.Generation())
+				require.True(t, d.eng.Generation() == core)
 				require.Same(t, ordinaryDNS, d.dns)
 				require.Equal(t, detaches, runner.detaches)
 				require.Contains(t, runner.nft, " drop", "scope did not drop traffic after losing its DNS address")

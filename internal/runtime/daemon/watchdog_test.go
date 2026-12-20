@@ -1071,7 +1071,7 @@ func TestWatchdogDirectSourceConflictConverges(t *testing.T) {
 		old := d.eng.Generation()
 		setARP(ip)
 		d.watch(t.Context())
-		require.NotEqual(t, old, d.eng.Generation(), "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
+		require.True(t, d.eng.Generation() != old, "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
 		require.Equal(t, ip, d.neighbors.Unique[mac].IP.String(), "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
 		require.False(t, d.dependenciesPending, "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
 		require.True(t, d.planOn, "watchdog did not accept the neighbor update for %s while keeping the pinned IPv4 intercepted", ip)
@@ -1150,22 +1150,22 @@ func TestWatchdogBoundMembershipReplacesCoreAndRejectsFailedUpdate(t *testing.T)
 	after, err := os.ReadFile(watched)
 	require.NoError(t, err, "enabling binding rewrote the previous generation's watched class")
 	require.Equal(t, before, after, "enabling binding rewrote the previous generation's watched class")
-	require.NotEqual(t, old, d.eng.Generation(), "enabling source binding did not replace the ordinary core")
+	require.True(t, d.eng.Generation() != old, "enabling source binding did not replace the ordinary core")
 
 	old = d.eng.Generation()
 	setARP("198.51.100.35")
 	runner.onRestore = func(context.Context) {
-		assert.NotEqual(t, old, d.eng.Generation(), "watchdog started installing the new firewall plan on the old bound core")
+		assert.True(t, d.eng.Generation() != old, "watchdog started installing the new firewall plan on the old bound core")
 	}
 	d.watch(t.Context())
 	runner.onRestore = nil
-	require.NotEqual(t, old, d.eng.Generation(), "ARP membership did not swap the bound core before accepting the new source plan")
+	require.True(t, d.eng.Generation() != old, "ARP membership did not swap the bound core before accepting the new source plan")
 	require.Contains(t, runner.restoreInput, "198.51.100.35/32", "ARP membership did not swap the bound core before accepting the new source plan")
 	old = d.eng.Generation()
 	reason = ""
 	snapshot = ndmsSnapshot{policies: []NDMSPolicy{{ID: "limited"}}, hosts: map[string]string{mac: "limited"}}
 	d.watch(t.Context())
-	require.NotEqual(t, old, d.eng.Generation(), "NDMS membership did not swap the bound core before accepting the new overlay")
+	require.True(t, d.eng.Generation() != old, "NDMS membership did not swap the bound core before accepting the new overlay")
 	require.Equal(t, "limited", d.ndms.accepted.members[mac], "NDMS membership did not swap the bound core before accepting the new overlay")
 
 	// Force the candidate to fail opening its listener after the old
@@ -1245,7 +1245,7 @@ func testWatchdogQuarantinesRetiredNDMSBinding(t *testing.T, pending bool) {
 		require.NoError(t, os.WriteFile(d.opt.ARPPath, []byte(arp), 0600))
 		d.watch(t.Context())
 		require.True(t, d.dependenciesPending, "precondition: unrelated address update must leave only dependency retry pending")
-		require.Equal(t, old, d.eng.Generation(), "precondition: unrelated address update must leave only dependency retry pending")
+		require.True(t, d.eng.Generation() == old, "precondition: unrelated address update must leave only dependency retry pending")
 		require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)), "precondition: unrelated address update must leave only dependency retry pending")
 		require.Equal(t, applies, runner.applyCalls, "precondition: unrelated address update must leave only dependency retry pending")
 		require.False(t, runner.missing, "precondition: unrelated address update must leave only dependency retry pending")
@@ -1262,7 +1262,7 @@ func testWatchdogQuarantinesRetiredNDMSBinding(t *testing.T, pending bool) {
 	reason = ""
 	snapshot = ndmsSnapshot{policies: []NDMSPolicy{{ID: "different"}}, hosts: map[string]string{owner: "different"}}
 	d.watch(t.Context())
-	require.Equal(t, old, d.eng.Generation(), "retry reopened the stale binding rather than retaining the active core and quarantine")
+	require.True(t, d.eng.Generation() == old, "retry reopened the stale binding rather than retaining the active core and quarantine")
 	require.True(t, d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)), "retry reopened the stale binding rather than retaining the active core and quarantine")
 	require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)), "retry reopened the stale binding rather than retaining the active core and quarantine")
 	require.True(t, d.dependenciesPending, "retry reopened the stale binding rather than retaining the active core and quarantine")
@@ -1285,7 +1285,7 @@ func testWatchdogQuarantinesRetiredNDMSBinding(t *testing.T, pending bool) {
 	}
 	d.watch(t.Context())
 	runner.onRestore = nil
-	require.NotEqual(t, old, d.eng.Generation(), "recovery did not install the most recent complete NDMS overlay")
+	require.True(t, d.eng.Generation() != old, "recovery did not install the most recent complete NDMS overlay")
 	require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(ownerIP)), "recovery did not install the most recent complete NDMS overlay")
 	require.False(t, d.dependenciesPending, "recovery did not install the most recent complete NDMS overlay")
 	require.Equal(t, "limited", d.ndms.accepted.members[other], "recovery did not install the most recent complete NDMS overlay")
@@ -1349,7 +1349,7 @@ func testWatchdogQuarantinesBudgetRejection(t *testing.T, systemOverride bool) {
 	assertRejected := func(wantFence bool) {
 		t.Helper()
 		d.watch(t.Context())
-		require.Equal(t, original, d.eng.Generation(), "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
+		require.True(t, d.eng.Generation() == original, "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
 		require.True(t, d.neighborUpdatePending, "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
 		require.True(t, d.planOn, "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
 		require.False(t, runner.missing, "budget rejection did not keep accepted interception and the expected targeted quarantine (fenced=%v)", wantFence)
@@ -1370,7 +1370,7 @@ func testWatchdogQuarantinesBudgetRejection(t *testing.T, systemOverride bool) {
 	if systemOverride {
 		correctRoute = d.apply.activeRouteMetadata.Load().directLeaves[route]
 	}
-	require.NotEqual(t, original, d.eng.Generation(), "repair did not install the new ownership and clear its quarantine")
+	require.True(t, d.eng.Generation() != original, "repair did not install the new ownership and clear its quarantine")
 	require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(oldIP)), "repair did not install the new ownership and clear its quarantine")
 	require.True(t, correctRoute, "repair did not install the new ownership and clear its quarantine")
 	require.False(t, d.dependenciesPending, "repair did not install the new ownership and clear its quarantine")
@@ -1460,7 +1460,7 @@ func TestWatchdogFailsClosedOnStaleBoundMembershipBeforeCoreSwap(t *testing.T) {
 			if tc.pending {
 				setARP(acceptedIP, nextOtherIP)
 				assertFailedUpdate()
-				require.Equal(t, old, d.eng.Generation(), "an unrelated failed address update disrupted the bound client")
+				require.True(t, d.eng.Generation() == old, "an unrelated failed address update disrupted the bound client")
 				require.Equal(t, oldRoute, watchdogTCPRoute(t, d, acceptedIP), "an unrelated failed address update disrupted the bound client")
 				require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)), "an unrelated failed address update disrupted the bound client")
 				require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)), "an unrelated failed address update disrupted the bound client")
@@ -1468,7 +1468,7 @@ func TestWatchdogFailsClosedOnStaleBoundMembershipBeforeCoreSwap(t *testing.T) {
 			setARP(reassigned, acceptedIP)
 			for range 2 {
 				assertFailedUpdate()
-				require.Equal(t, old, d.eng.Generation(), "failed replacement did not quarantine only the reassigned address on the running core")
+				require.True(t, d.eng.Generation() == old, "failed replacement did not quarantine only the reassigned address on the running core")
 				require.True(t, d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)), "failed replacement did not quarantine only the reassigned address on the running core")
 				require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(reassigned)), "failed replacement did not quarantine only the reassigned address on the running core")
 				require.False(t, d.eng.SourceQuarantined(netip.MustParseAddr(otherIP)), "failed replacement did not quarantine only the reassigned address on the running core")
@@ -1478,7 +1478,7 @@ func TestWatchdogFailsClosedOnStaleBoundMembershipBeforeCoreSwap(t *testing.T) {
 			require.False(t, runner.missing, "firewall reload did not repair the accepted plan while retaining the source fence")
 			require.Equal(t, applies+1, runner.applyCalls, "firewall reload did not repair the accepted plan while retaining the source fence")
 			require.NotContains(t, runner.restoreInput, reassigned+"/32", "firewall reload did not repair the accepted plan while retaining the source fence")
-			require.Equal(t, old, d.eng.Generation(), "firewall reload did not repair the accepted plan while retaining the source fence")
+			require.True(t, d.eng.Generation() == old, "firewall reload did not repair the accepted plan while retaining the source fence")
 			require.True(t, d.eng.SourceQuarantined(netip.MustParseAddr(acceptedIP)), "firewall reload did not repair the accepted plan while retaining the source fence")
 			applies++
 			raw["type"] = "socks"

@@ -681,7 +681,7 @@ func TestFailoverDiscardsProbeCycleAfterDependencyReplacement(t *testing.T) {
 					next.Connections[0].Disabled = true
 					d.cfg = next
 					d.live.Store(next)
-					require.Equal(t, generation, d.eng.Generation(), "config swap changed engine generation")
+					require.True(t, d.eng.Generation() == generation, "config swap changed engine generation")
 					require.Same(t, resolver, d.dns, "config swap changed resolver")
 					require.Equal(t, targetGeneration, d.failover.probeGenerationLocked(), "config swap changed target generation")
 				}
@@ -811,7 +811,7 @@ func TestFailoverApplyChangesProbeTargetWithoutRestart(t *testing.T) {
 					wantURL = oldURL
 				}
 			}
-			require.Equal(t, core, d.eng.Generation(), "URL-only Apply must keep the same core")
+			require.True(t, d.eng.Generation() == core, "URL-only Apply must keep the same core")
 			require.Same(t, resolver, d.dns, "URL-only Apply must keep the same resolver")
 			require.Equal(t, wantURL, d.Config().Failover.URL, "URL-only Apply must expose the committed URL")
 

@@ -250,6 +250,6 @@ func readYAMLExportConfig(t *testing.T, raw string) model.Config {
 	d.KnownFields(true)
 	require.NoError(t, d.Decode(&c), "expected a configuration document")
 	var extra yaml.Node
-	require.ErrorIs(t, d.Decode(&extra), io.EOF, "expected exactly one configuration document")
+	require.Same(t, io.EOF, d.Decode(&extra), "expected exactly one configuration document")
 	return c
 }

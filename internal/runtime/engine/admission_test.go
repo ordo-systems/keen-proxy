@@ -81,7 +81,7 @@ func TestTCPRedirectRangeRejectsOccupiedPortAndReleasesOthers(t *testing.T) {
 			require.ErrorAs(t, err, &bindErr, "occupied TCP port %d", occupied)
 			require.Equal(t, uint16(occupied), bindErr.Port, "occupied TCP port %d", occupied)
 			require.ErrorIs(t, err, syscall.EADDRINUSE, "occupied TCP port %d", occupied)
-			require.Equal(t, Generation{}, e.Generation(), "published a generation after incomplete TCP binding")
+			require.True(t, e.Generation() == (Generation{}), "published a generation after incomplete TCP binding")
 			requireTCPRangeUnbound(t, base, occupied-1)
 		})
 	}
@@ -259,7 +259,7 @@ func TestPostStartHookRunsBeforeAdmission(t *testing.T) {
 			restarted, err := e.ApplyCtx(WithPostStartHook(context.Background(), hook), newConfig)
 			require.False(t, restarted, "rejected hook installed the core")
 			require.ErrorIs(t, err, refuse, "rejected hook installed the core")
-			require.Equal(t, Generation{}, e.Generation(), "rejected hook installed the core")
+			require.True(t, e.Generation() == (Generation{}), "rejected hook installed the core")
 			require.False(t, tcpBound(t, port), "rejected hook installed the core")
 			require.False(t, tcpBound(t, port+31), "rejected hook installed the core")
 			require.True(t, hookRan, "binding must wait for the hook")

@@ -10,8 +10,8 @@ func TestKernelModuleEntryPointsRejectFictionalFeature(t *testing.T) {
 	const feature = "synthetic-option"
 	const wantVerified = false
 
-	assert.ErrorIs(t, Load(t.Context(), "", feature), ErrModuleNotLoadable)
+	assert.Same(t, ErrModuleNotLoadable, Load(t.Context(), "", feature))
 	verified, err := Autoload(t.Context(), "", feature)
 	assert.Equal(t, wantVerified, verified)
-	assert.ErrorIs(t, err, ErrModuleNotLoadable)
+	assert.Same(t, ErrModuleNotLoadable, err)
 }

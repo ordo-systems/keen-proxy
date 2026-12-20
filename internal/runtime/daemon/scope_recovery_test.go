@@ -158,7 +158,7 @@ func TestScopeTopologyDNSAddressLossGuardsWithoutRemovingOrdinaryRules(t *testin
 	require.Nil(t, d.dnsScoped)
 	require.Contains(t, runner.nft, " drop")
 	require.NotContains(t, runner.nft, " dnat to ")
-	require.Equal(t, core, d.eng.Generation(), "ordinary interception was disrupted by losing only the DNS address")
+	require.True(t, d.eng.Generation() == core, "ordinary interception was disrupted by losing only the DNS address")
 	require.Same(t, ordinaryDNS, d.dns)
 	require.Zero(t, runner.detaches)
 	require.Contains(t, runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT")
@@ -184,7 +184,7 @@ func TestScopeTopologyCarrierConflictDropsScopedTCPAndRetriesOnReturn(t *testing
 	assertGuardedScopeWithOrdinaryCore(t, d, runner, eligible)
 	// The fixture starts with an ordinary-only core. Keeping scoped TCP would
 	// attempt an unnecessary core restart (and a bind to the synthetic device).
-	require.Equal(t, core, d.eng.Generation(), "the carrier conflict attempted to start a scoped inlet")
+	require.True(t, d.eng.Generation() == core, "the carrier conflict attempted to start a scoped inlet")
 	require.Same(t, ordinaryDNS, d.dns)
 	require.Contains(t, runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT",
 		"ordinary interception on the scope ingress was lost")
@@ -379,7 +379,7 @@ func TestScopeTopologyGuardedByProtectedOverlap(t *testing.T) {
 		assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
 	}
 	require.Same(t, ordinaryDNS, d.dns, "scope guard replaced ordinary dependencies or changed accepted exclusions")
-	require.Equal(t, ordinaryCore, d.eng.Generation())
+	require.True(t, d.eng.Generation() == ordinaryCore)
 	require.True(t, slices.Equal(d.plan.OpenWrtScope.ExcludedSources, accepted))
 	require.Contains(t, runner.restoreInput, "-d 10.77.0.8/32 -j RETURN", "ordinary firewall did not adopt the protected prefix")
 
@@ -418,7 +418,7 @@ func TestScopeTopologyTCPRebindFailureRestoresOrdinaryCore(t *testing.T) {
 	for range 2 {
 		_, ok := d.reconcileTopologyLocked(t.Context(), topology, probe, noDNS)
 		require.True(t, ok, "known scoped TCP conflict interrupted the ordinary core")
-		require.Equal(t, oldCore, d.eng.Generation())
+		require.True(t, d.eng.Generation() == oldCore)
 	}
 
 	// Let the probe succeed, then take the port before the replacement core
@@ -439,9 +439,9 @@ func TestScopeTopologyTCPRebindFailureRestoresOrdinaryCore(t *testing.T) {
 	require.NotNil(t, raced)
 	assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
 	restoredCore := d.eng.Generation()
-	require.NotEqual(t, oldCore, restoredCore, "bind race did not replace the stopped core while preserving ordinary DNS")
+	require.True(t, restoredCore != oldCore, "bind race did not replace the stopped core while preserving ordinary DNS")
 	require.Same(t, ordinaryDNS, d.dns)
 	_, ok = d.reconcileTopologyLocked(t.Context(), topology, probe, noDNS)
 	require.True(t, ok, "watchdog restarted the restored ordinary core while the port was still held")
-	require.Equal(t, restoredCore, d.eng.Generation())
+	require.True(t, d.eng.Generation() == restoredCore)
 }

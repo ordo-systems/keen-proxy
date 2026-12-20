@@ -90,7 +90,7 @@ func assertRejectedRouteMigration(t *testing.T, from, to string) {
 	assert.Equal(t, missing, runner.missing)
 	assert.Equal(t, legacyApplies, runner.applyCalls)
 	assert.Equal(t, nftCommits, runner.nftCommits)
-	assert.Equal(t, core, d.eng.Generation())
+	assert.True(t, d.eng.Generation() == core)
 	assert.Same(t, dnsListener, d.dns)
 	assert.Equal(t, dns, d.Status(ctx).DNS)
 	assert.Equal(t, next.Revision, d.Config().Revision)

@@ -41,7 +41,7 @@ func TestProtectedApplyRestartDeferralKeepsActiveDependencies(t *testing.T) {
 	require.Equal(t, before.Revision, got.Revision, "deferral changed the committed config")
 	require.Equal(t, before.Intercept.TCPPort, got.Intercept.TCPPort, "deferral changed the committed config")
 	require.Equal(t, 1, runner.applyCalls, "deferral replaced active interception")
-	require.Equal(t, generation, d.eng.Generation(), "deferral restarted core")
+	require.True(t, d.eng.Generation() == generation, "deferral restarted core")
 	client := &dns.Client{Net: "tcp", Timeout: time.Second}
 	res, _, err := client.Exchange(new(dns.Msg).SetQuestion("use-application-dns.net.", dns.TypeAAAA), dnsAddr)
 	require.NoError(t, err, "old DNS policy no longer admitted queries after deferral")

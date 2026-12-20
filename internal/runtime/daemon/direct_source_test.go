@@ -68,7 +68,7 @@ func TestDirectSourceInventoryPreservesInternalCause(t *testing.T) {
 			require.ErrorIs(t, err, syscall.ENOBUFS, "inventory discarded the cause")
 			require.ErrorContains(t, err, step, "inventory discarded the failed step")
 			result := ValidateDirectSources(cfg, func() ([]DirectSourceAddress, error) { return nil, err })
-			require.Equal(t, ErrDirectSourceInventory, result, "draft validation exposed the internal inventory error")
+			require.Same(t, ErrDirectSourceInventory, result, "draft validation exposed the internal inventory error")
 		})
 	}
 }
@@ -126,7 +126,7 @@ func TestDirectSourceApplyAndSavedRestart(t *testing.T) {
 	require.Nil(t, blocked, "saved startup with unavailable source")
 	checkBinding(restarted.Config())
 	inventoryErr = fmt.Errorf("%w: list router interfaces: %w", ErrDirectSourceInventory, syscall.ENOBUFS)
-	require.Equal(t, ErrDirectSourceInventory, restarted.Apply(t.Context(), restarted.Config()), "Apply exposed an internal inventory error")
+	require.Same(t, ErrDirectSourceInventory, restarted.Apply(t.Context(), restarted.Config()), "Apply exposed an internal inventory error")
 	entries := restarted.Journal(journal.Audit).Find(journal.Query{}, nil).Entries
 	require.NotEmpty(t, entries, "Apply did not audit the safe inventory category")
 	require.Equal(t, "Configuration rejected", entries[0].Action, "Apply did not audit the safe inventory category")

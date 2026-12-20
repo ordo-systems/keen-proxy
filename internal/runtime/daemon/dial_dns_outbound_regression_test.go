@@ -113,7 +113,7 @@ func TestDialDNSOutboundAdmission(t *testing.T) {
 			if conn != nil {
 				defer conn.Close()
 			}
-			require.Nil(t, conn, "admission returned a connection")
+			require.True(t, conn == nil, "admission returned a connection: %T", conn)
 			require.Error(t, err, "admission returned no error")
 			switch tt.wantErr.(type) {
 			case nil:
@@ -309,7 +309,7 @@ func TestDialDNSOutboundReselection(t *testing.T) {
 				_ = conn.Close()
 				conn = nil
 			case tt.fail:
-				assert.Nil(t, conn, "failed dial conn")
+				assert.True(t, conn == nil, "failed dial conn: %T", conn)
 				assert.ErrorIs(t, err, dialErr, "failed dial err")
 				assert.Equal(t, int32(0), raw.closes.Load(), "failed dial closes")
 				assert.Equal(t, 0, attached, "failed dial attaches")
@@ -321,7 +321,7 @@ func TestDialDNSOutboundReselection(t *testing.T) {
 				if tt.detach {
 					wantDetach = 1
 				}
-				assert.Nil(t, conn, "reselection conn")
+				assert.True(t, conn == nil, "reselection conn: %T", conn)
 				assert.EqualError(t, err, "DNS connection route changed during dial", "reselection err")
 				assert.Equal(t, wantAttach, attached, "reselection attaches")
 				assert.Equal(t, wantDetach, detached, "reselection detaches")

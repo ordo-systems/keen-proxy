@@ -116,7 +116,7 @@ func TestCheckDNSActiveCoreReadiness(t *testing.T) {
 		require.Empty(t, got.Route, "check = %+v", got)
 		require.Equal(t, wantHits, gotAccepts, "proxy accepts")
 		require.Equal(t, wantHits, gotConnects, "proxy CONNECTs")
-		require.Equal(t, generation, d.eng.Generation(), "engine generation")
+		require.True(t, d.eng.Generation() == generation, "engine generation")
 	}
 	if !t.Run("ready", func(t *testing.T) { probe(t, 1) }) {
 		return

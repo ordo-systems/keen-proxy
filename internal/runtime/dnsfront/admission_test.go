@@ -215,7 +215,7 @@ func TestDeadlineClosesPartialDNSStream(t *testing.T) {
 		require.Fail(t, "partial write remained blocked")
 	}
 	_, err = peer.Read(b[:])
-	require.Equal(t, io.EOF, err, "partial DNS stream not closed")
+	require.Same(t, io.EOF, err, "partial DNS stream not closed")
 }
 
 func TestQueuedUDPReplyRechecksGeneration(t *testing.T) {

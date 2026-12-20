@@ -137,7 +137,7 @@ func TestTopologyCoreRecoveryRegression(t *testing.T) {
 			assert.Same(t, ordinary, d.dns, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
 			assert.Equal(t, tt.boundIndex, d.scopeBoundIfIndex, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
 			assert.Equal(t, tt.rebind, d.dnsResumeAfterFirewall, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
-			assert.Equal(t, generation, d.eng.Generation(), "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
+			assert.True(t, d.eng.Generation() == generation, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
 			assert.Same(t, metadata, d.apply.activeRouteMetadata.Load(), "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
 			assert.Equal(t, tt.alreadyGuarded, d.plan.ScopeGuardOnly, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
 			assert.Same(t, accepted.OpenWrtScope, d.installedScope.OpenWrtScope, "failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")

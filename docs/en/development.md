@@ -33,7 +33,7 @@ Project-owned Go tests use `github.com/stretchr/testify`:
 - Use `require` for prerequisites that must stop the current test or subtest (setup errors, nil/length guards before dereferencing or indexing).
 - Use `assert` for independent checks where continuing produces more useful failure output.
 - Keep fatal assertions (`require`) on the goroutine running the test or subtest. Inside spawned goroutines and `httptest.NewServer` / mock server handlers, use `assert` or report errors back to the test goroutine via channels.
-- Preserve semantic distinctions explicitly: use `Nil` vs `NotNil` + `Empty` / `Equal` when distinguishing `nil` from an empty slice or map, `Equal` vs `ElementsMatch` for ordered vs unordered slices, `ErrorIs` / `ErrorAs` / `Same` for error and pointer identity, and matching Go numeric or named types.
+- Preserve semantic distinctions explicitly: use `Nil` vs `NotNil` + `Empty` / `Equal` when distinguishing `nil` from an empty slice or map, `Equal` vs `ElementsMatch` for ordered vs unordered slices, `ErrorIs` for error-chain matching, `ErrorAs` for error-type matching, `Same` or native `==` for exact sentinel, pointer, nil-interface, or opaque identity-token checks, and matching Go numeric or named types.
 - Pass contextual failure messages (`msgAndArgs`) when table cases, inputs, or loop indices aid diagnosis.
 - Manual `t.Error` / `b.Fatal` calls remain acceptable only where they provide clearer structured output or protect allocation-counted benchmark loops (for example, per-violation boundary loops in `internal/arch_test.go` and `internal/runtime/daemon/state_ownership_test.go`, and the hot loop in `internal/domain/filterlist/benchmark_test.go`).
 

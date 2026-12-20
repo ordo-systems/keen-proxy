@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -34,9 +37,8 @@ func TestValidateKeepsSavedLinkWithMalformedQuery(t *testing.T) {
 		"subscription member": "subscriptions: [{id: feed, url: 'https://feed.example/sub'}]\n" +
 			"connections: [{id: saved, type: link, subscription: feed, link: '" + malformedQueryLink + "'}]\n",
 	} {
-		if _, err := Parse([]byte(yaml)); err != nil {
-			t.Errorf("%s: %v", name, err)
-		}
+		_, err := Parse([]byte(yaml))
+		assert.NoError(t, err, "%s", name)
 	}
 	for name, carrier := range detourCarriers() {
 		for _, disabled := range []bool{false, true} {
@@ -45,16 +47,12 @@ func TestValidateKeepsSavedLinkWithMalformedQuery(t *testing.T) {
 				cfg.Defaults()
 				cfg.Connections = []Connection{carrier,
 					{ID: "saved", Type: ConnLink, Link: link, Detour: "carrier", Disabled: disabled}}
-				if err := cfg.Validate(); err != nil {
-					t.Errorf("%s, disabled=%t, link %q: %v", name, disabled, link, err)
-				}
+				assert.NoError(t, cfg.Validate(), "%s, disabled=%t, link %q", name, disabled, link)
 			}
 		}
 	}
 	_, err := Parse([]byte("connections: [{id: saved, type: link, link: 'vless://u@h.example:443?type=kcp'}]\n"))
-	if err == nil || !strings.Contains(err.Error(), "not supported") {
-		t.Errorf("other link errors must still be rejected, got %v", err)
-	}
+	assert.ErrorContains(t, err, "not supported", "other link errors must still be rejected")
 }
 
 // Deferring detour checks for an unparsed link must not skip them once the
@@ -64,9 +62,7 @@ func TestDetourChecksStillApplyToParsedLinks(t *testing.T) {
 	cfg.Defaults()
 	cfg.Connections = []Connection{detourCarriers()["native carrier"],
 		{ID: "saved", Type: ConnLink, Link: strings.Replace(correctedQueryLink, "203.0.113.10", "h.example", 1), Detour: "carrier"}}
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "IP literal") {
-		t.Fatalf("expected the detour IP literal check, got %v", err)
-	}
+	require.ErrorContains(t, cfg.Validate(), "IP literal", "expected the detour IP literal check")
 }
 
 // testWGKey returns a synthetic low-entropy WireGuard key.

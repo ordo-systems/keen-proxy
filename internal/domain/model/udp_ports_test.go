@@ -1,8 +1,9 @@
 package model
 
 import (
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestParseUDPPortRange(t *testing.T) {
@@ -16,16 +17,15 @@ func TestParseUDPPortRange(t *testing.T) {
 	} {
 		t.Run(tc.raw, func(t *testing.T) {
 			start, end, err := ParseUDPPortRange(tc.raw)
-			if start != tc.start || end != tc.end || err != nil {
-				t.Fatalf("got %d-%d, %v; want %d-%d", start, end, err, tc.start, tc.end)
-			}
+			require.NoError(t, err)
+			require.Equal(t, tc.start, start)
+			require.Equal(t, tc.end, end)
 		})
 	}
 	for _, raw := range []string{"", "0", "65536", "-1", "+1", "3.5", "1e3", "1_000", "1 00", "\u0661", "10-9", "2-", "2-3-4", "1:2", "1,2", "53", "443", "1-53", "53-55", "52-54", "442-444", "1-65535"} {
 		t.Run("invalid/"+raw, func(t *testing.T) {
-			if _, _, err := ParseUDPPortRange(raw); err == nil {
-				t.Fatalf("accepted invalid selector %q", raw)
-			}
+			_, _, err := ParseUDPPortRange(raw)
+			require.Error(t, err, "accepted invalid selector %q", raw)
 		})
 	}
 }
@@ -60,11 +60,9 @@ func TestUDPPortGroupValidation(t *testing.T) {
 			}
 			err := c.Validate()
 			if tc.want == "" {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("Validate = %v, want %q", err, tc.want)
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
 			}
 		})
 	}

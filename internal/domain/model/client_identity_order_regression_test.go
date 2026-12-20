@@ -3,6 +3,8 @@ package model
 import (
 	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestClientIdentityValidationDiagnosticOrder(t *testing.T) {
@@ -51,9 +53,7 @@ func TestClientIdentityValidationDiagnosticOrder(t *testing.T) {
 			cfg := Config{Clients: slices.Clone(tt.clients)}
 			cfg.Defaults()
 			assertGroupLANValidation(t, cfg.Validate(), tt.want)
-			if !slices.Equal(cfg.Clients, tt.clients) {
-				t.Errorf("clients changed: %+v; want %+v", cfg.Clients, tt.clients)
-			}
+			assert.Equal(t, tt.clients, cfg.Clients, "clients changed")
 		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestSavedWireGuardReportsAllOrdinaryFieldDiagnostics(t *testing.T) {
@@ -18,9 +19,7 @@ func TestSavedWireGuardReportsAllOrdinaryFieldDiagnostics(t *testing.T) {
 	cfg.Defaults()
 
 	err := cfg.Validate()
-	if err == nil {
-		t.Fatal("invalid WireGuard fields were accepted")
-	}
+	require.Error(t, err, "invalid WireGuard fields were accepted")
 	got := strings.Split(err.Error(), "\n")
 	want := []struct {
 		text          string
@@ -33,17 +32,14 @@ func TestSavedWireGuardReportsAllOrdinaryFieldDiagnostics(t *testing.T) {
 		{`  connection "tunnel": peer.endpoint: `, true},
 		{`  connection "tunnel": empty peer.public_key`, false},
 	}
-	if len(got) != len(want) {
-		t.Fatalf("want %d diagnostics, got %d: %q", len(want), len(got), got)
-	}
+	require.Len(t, got, len(want))
 	for i, diagnostic := range want {
 		if diagnostic.requireReason {
 			reason, ok := strings.CutPrefix(got[i], diagnostic.text)
-			if !ok || strings.TrimSpace(reason) == "" {
-				t.Fatalf("diagnostic %d = %q; want prefix %q and nonblank reason", i, got[i], diagnostic.text)
-			}
-		} else if got[i] != diagnostic.text {
-			t.Fatalf("diagnostic %d = %q; want %q", i, got[i], diagnostic.text)
+			require.True(t, ok, "diagnostic %d = %q; want prefix %q", i, got[i], diagnostic.text)
+			require.NotEmpty(t, strings.TrimSpace(reason), "diagnostic %d = %q; want nonblank reason after prefix %q", i, got[i], diagnostic.text)
+		} else {
+			require.Equal(t, diagnostic.text, got[i], "diagnostic %d", i)
 		}
 	}
 }

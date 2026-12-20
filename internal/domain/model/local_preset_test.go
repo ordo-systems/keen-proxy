@@ -1,33 +1,26 @@
 package model
 
 import (
-	"bytes"
 	"encoding/json"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestLocalPresetsOmittedInOldConfig(t *testing.T) {
 	cfg, err := Parse([]byte(validYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.LocalPresets != nil {
-		t.Fatalf("omitted presets = %v", cfg.LocalPresets)
-	}
+	require.NoError(t, err)
+	require.Nil(t, cfg.LocalPresets, "omitted presets")
 	for name, marshal := range map[string]func() ([]byte, error){
 		"YAML": cfg.Marshal,
 		"JSON": func() ([]byte, error) { return json.Marshal(cfg) },
 	} {
 		raw, err := marshal()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if bytes.Contains(raw, []byte("local_presets")) {
-			t.Errorf("%s includes absent local_presets", name)
-		}
+		require.NoError(t, err)
+		assert.NotContains(t, string(raw), "local_presets", "%s includes absent local_presets", name)
 	}
 }
 
@@ -39,9 +32,7 @@ local_presets:
     entries: ["Example.COM", "192.0.2.0/24", "2001:db8::7", "198.51.100.7"]
     disabled_entries: ["*.example.com", "2001:db8::7/128"]
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	want := []LocalPreset{{
 		ID:              "example-list",
 		Name:            "Example rul\u00e9s",
@@ -49,37 +40,23 @@ local_presets:
 		DisabledEntries: []string{"*.example.com", "2001:db8::7/128"},
 	}}
 	yaml, err := cfg.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	fromYAML, err := Parse(yaml)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	rawJSON, err := json.Marshal(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	var fromJSON Config
-	if err := json.Unmarshal(rawJSON, &fromJSON); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(rawJSON, &fromJSON))
 	for _, restored := range []*Config{cfg, fromYAML, &fromJSON, cfg.Clone()} {
-		if !reflect.DeepEqual(restored.LocalPresets, want) {
-			t.Fatalf("restored presets = %+v; want %+v", restored.LocalPresets, want)
-		}
-		if len(restored.Groups) != 2 || restored.Groups[0].Preset != nil || restored.Groups[1].Preset != nil {
-			t.Fatalf("local presets modified routing groups: %+v", restored.Groups)
-		}
+		require.Equal(t, want, restored.LocalPresets, "restored presets")
+		require.Len(t, restored.Groups, 2, "local presets modified routing groups")
+		require.Nil(t, restored.Groups[0].Preset, "local presets modified routing groups")
+		require.Nil(t, restored.Groups[1].Preset, "local presets modified routing groups")
 		preset := restored.LocalPresets[0]
 		active := []string{"192.0.2.0/24", "198.51.100.7"}
-		if got := slices.Collect(preset.ActiveEntries()); !slices.Equal(got, active) {
-			t.Errorf("active preset entries = %v; want %v", got, active)
-		}
+		assert.Equal(t, active, slices.Collect(preset.ActiveEntries()), "active preset entries")
 		group := Group{Entries: preset.Entries, DisabledEntries: preset.DisabledEntries}
-		if got := slices.Collect(group.ActiveEntries()); !slices.Equal(got, active) {
-			t.Errorf("active copied group entries = %v; want %v", got, active)
-		}
+		assert.Equal(t, active, slices.Collect(group.ActiveEntries()), "active copied group entries")
 	}
 }
 
@@ -90,9 +67,7 @@ local_presets:
     name: Example
     target: direct
 `))
-	if err == nil || !strings.Contains(err.Error(), "field target not found") {
-		t.Fatalf("expected rejection of a group-only field, got %v", err)
-	}
+	require.ErrorContains(t, err, "field target not found", "expected rejection of a group-only field")
 }
 
 func TestLocalPresetValidation(t *testing.T) {
@@ -135,9 +110,7 @@ func TestLocalPresetValidation(t *testing.T) {
 			cfg := &Config{LocalPresets: []LocalPreset{{ID: "example", Name: "Example", Entries: []string{"example.com"}}}}
 			cfg.Defaults()
 			tc.edit(cfg)
-			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("Validate() error = %v; want %q", err, tc.want)
-			}
+			require.ErrorContains(t, cfg.Validate(), tc.want)
 		})
 	}
 }
@@ -162,9 +135,7 @@ func TestLocalPresetBudgets(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := &Config{LocalPresets: tc.presets}
 			cfg.Defaults()
-			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("Validate() error = %v; want %q", err, tc.want)
-			}
+			require.ErrorContains(t, cfg.Validate(), tc.want)
 		})
 	}
 }

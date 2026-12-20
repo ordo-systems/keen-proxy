@@ -1,6 +1,10 @@
 package model
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestDNSClientIPEndpointValidation(t *testing.T) {
 	const literal = "https://192.0.2.53/dns-query"
@@ -36,14 +40,10 @@ func TestDNSClientIPEndpointValidation(t *testing.T) {
 
 			err := c.Validate()
 			if tc.diagnostics == "" {
-				if err != nil {
-					t.Fatalf("Validate() = %v, want success", err)
-				}
+				require.NoError(t, err)
 				return
 			}
-			if want := "invalid configuration:" + tc.diagnostics; err == nil || err.Error() != want {
-				t.Fatalf("Validate() = %v, want %s", err, want)
-			}
+			require.EqualError(t, err, "invalid configuration:"+tc.diagnostics)
 		})
 	}
 }

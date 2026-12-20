@@ -2,10 +2,11 @@ package model
 
 import (
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestNativeRuleSetOrderedDiagnostics(t *testing.T) {
@@ -53,9 +54,9 @@ func TestNativeRuleSetOrderedDiagnostics(t *testing.T) {
 	}
 	for range 2 {
 		assertNativeRuleSetDiagnostics(t, cfg, want...)
-		if cfg.GeoSiteURL != catalog || !slices.Equal(cfg.NativeRuleSets, wantSources) || !reflect.DeepEqual(cfg.Groups, wantGroups) {
-			t.Fatal("validation changed the catalog, native sources, or their routing groups")
-		}
+		require.Equal(t, catalog, cfg.GeoSiteURL, "validation changed the catalog")
+		require.Equal(t, wantSources, cfg.NativeRuleSets, "validation changed native sources")
+		require.Equal(t, wantGroups, cfg.Groups, "validation changed routing groups")
 	}
 }
 
@@ -116,13 +117,9 @@ func assertNativeRuleSetDiagnostics(t *testing.T, cfg *Config, want ...string) {
 	t.Helper()
 	err := cfg.Validate()
 	if len(want) == 0 {
-		if err != nil {
-			t.Fatalf("Validate() = %v; want success", err)
-		}
+		require.NoError(t, err)
 		return
 	}
 	wantError := "invalid configuration:\n  " + strings.Join(want, "\n  ")
-	if err == nil || err.Error() != wantError {
-		t.Fatalf("Validate() = %v\nwant %s", err, wantError)
-	}
+	require.EqualError(t, err, wantError)
 }

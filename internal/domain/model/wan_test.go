@@ -1,9 +1,11 @@
 package model
 
 import (
-	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestWANInterfaces(t *testing.T) {
@@ -19,23 +21,17 @@ func TestWANInterfaces(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := tc.lan.WANInterfaces()
-			if !slices.Equal(got, tc.want) {
-				t.Fatalf("WAN interfaces = %q, want %q", got, tc.want)
-			}
+			require.Equal(t, tc.want, got)
 			for i, name := range tc.want {
-				if !tc.lan.IsWAN(name) {
-					t.Errorf("missing WAN %q", name)
-				}
+				assert.True(t, tc.lan.IsWAN(name), "missing WAN %q", name)
 				got[i] = "changed"
 			}
-			if tc.lan.IsWAN("") || tc.lan.IsWAN("PPP0") || tc.lan.IsWAN("changed") {
-				t.Fatal("unexpected WAN matched or returned list changed the configuration")
-			}
+			require.False(t, tc.lan.IsWAN(""), "unexpected WAN matched or returned list changed the configuration")
+			require.False(t, tc.lan.IsWAN("PPP0"), "unexpected WAN matched or returned list changed the configuration")
+			require.False(t, tc.lan.IsWAN("changed"), "unexpected WAN matched or returned list changed the configuration")
 		})
 	}
-	if (LAN{WAN: "eth+"}).IsWAN("eth3") {
-		t.Fatal("legacy scalar must not match as a wildcard")
-	}
+	require.False(t, (LAN{WAN: "eth+"}).IsWAN("eth3"), "legacy scalar must not match as a wildcard")
 }
 
 func TestWANValidation(t *testing.T) {
@@ -69,11 +65,9 @@ func TestWANValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte("lan: " + tc.fields))
 			if tc.want == "" {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("want error for %s, got %v", tc.want, err)
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
 			}
 		})
 	}
@@ -92,11 +86,8 @@ connections:
     type: singbox
     outbound: {type: direct, bind_interface: wg-router}
 `
-	if _, err := Parse([]byte(raw)); err != nil {
-		t.Fatalf("separate router carrier should be allowed: %v", err)
-	}
-	_, err := Parse([]byte(strings.Replace(raw, "wg-router", "ppp0", 1)))
-	if err == nil || !strings.Contains(err.Error(), "dns.connection: interface \"ppp0\" is configured as LAN or WAN") {
-		t.Fatalf("configured backup WAN accepted as DNS carrier: %v", err)
-	}
+	_, err := Parse([]byte(raw))
+	require.NoError(t, err, "separate router carrier should be allowed")
+	_, err = Parse([]byte(strings.Replace(raw, "wg-router", "ppp0", 1)))
+	require.ErrorContains(t, err, `dns.connection: interface "ppp0" is configured as LAN or WAN`, "configured backup WAN accepted as DNS carrier")
 }

@@ -1,9 +1,11 @@
 package model
 
 import (
-	"reflect"
 	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestActiveChainSelectionRegression(t *testing.T) {
@@ -83,20 +85,13 @@ func TestActiveChainSelectionRegression(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := Config{Connections: slices.Clone(tt.connections), Subscriptions: slices.Clone(tt.feeds)}
 			got := cfg.ActiveChain(tt.target)
-			if !reflect.DeepEqual(got, tt.want) {
-				t.Fatalf("effective chain = %#v, want %#v", got, tt.want)
-			}
+			require.Equal(t, tt.want, got, "effective chain")
 			other := cfg.ActiveChain(tt.target)
 			got[0] = "changed-output"
-			if !reflect.DeepEqual(other, tt.want) {
-				t.Errorf("changing one result changed another live result: %#v, want %#v", other, tt.want)
-			}
-			if fresh := cfg.ActiveChain(tt.target); !reflect.DeepEqual(fresh, tt.want) {
-				t.Errorf("changing the result changed a subsequent chain: %#v, want %#v", fresh, tt.want)
-			}
-			if !reflect.DeepEqual(cfg.Connections, tt.connections) || !reflect.DeepEqual(cfg.Subscriptions, tt.feeds) {
-				t.Error("active-chain selection changed the input configuration")
-			}
+			assert.Equal(t, tt.want, other, "changing one result changed another live result")
+			assert.Equal(t, tt.want, cfg.ActiveChain(tt.target), "changing the result changed a subsequent chain")
+			assert.Equal(t, tt.connections, cfg.Connections, "active-chain selection changed the input configuration")
+			assert.Equal(t, tt.feeds, cfg.Subscriptions, "active-chain selection changed the input configuration")
 		})
 	}
 }

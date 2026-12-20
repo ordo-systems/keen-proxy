@@ -1,8 +1,10 @@
 package model
 
 import (
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func subscriptionConfig() *Config {
@@ -22,20 +24,14 @@ func TestSubscriptionDefaults(t *testing.T) {
 	c.Subscriptions[0].RefreshInterval = 0
 	c.Defaults()
 	s := c.Subscriptions[0]
-	if s.Mode != SubscriptionAuto {
-		t.Errorf("mode default: %q", s.Mode)
-	}
-	if s.RefreshInterval != DefaultSubscriptionInterval {
-		t.Errorf("interval default: %d", s.RefreshInterval)
-	}
+	assert.Equal(t, SubscriptionAuto, s.Mode, "mode default")
+	assert.Equal(t, DefaultSubscriptionInterval, s.RefreshInterval, "interval default")
 }
 
 func TestSubscriptionValid(t *testing.T) {
 	c := subscriptionConfig()
 	c.Groups = []Group{{Name: "Foreign", Target: "feed", Entries: []string{"youtube.com"}}}
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.Validate())
 }
 
 func TestSubscriptionManualBackups(t *testing.T) {
@@ -44,43 +40,27 @@ func TestSubscriptionManualBackups(t *testing.T) {
 	c.Connections = append(c.Connections, Connection{ID: "other-bbb", Name: "C", Type: ConnLink, Link: "trojan://pw@c.example:443#C", Subscription: "other"})
 	s := &c.Subscriptions[0]
 	s.ManualBackups = []string{"feed-bbb"}
-	if err := c.Validate(); err == nil {
-		t.Fatal("auto mode accepted backups")
-	}
+	require.Error(t, c.Validate(), "auto mode accepted backups")
 	s.Mode, s.Selected = SubscriptionManual, "feed-aaa"
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if got := c.Clone().Subscriptions[0].ManualBackups; len(got) != 1 || got[0] != "feed-bbb" {
-		t.Fatalf("lost backups in YAML: %v", got)
-	}
+	require.NoError(t, c.Validate())
+	require.Equal(t, []string{"feed-bbb"}, c.Clone().Subscriptions[0].ManualBackups, "lost backups in YAML")
 	for _, invalid := range []string{"feed-aaa", "feed-bbb", "direct", "missing", "other-bbb"} {
 		s.ManualBackups = []string{"feed-bbb", invalid}
-		if err := c.Validate(); err == nil {
-			t.Errorf("accepted backup %q", invalid)
-		}
+		assert.Error(t, c.Validate(), "accepted backup %q", invalid)
 	}
 }
 
 func TestSubscriptionManualSelection(t *testing.T) {
 	c := subscriptionConfig()
 	c.Subscriptions[0].Mode = SubscriptionManual
-	if err := c.Validate(); err == nil {
-		t.Error("manual mode without selected accepted")
-	}
+	assert.Error(t, c.Validate(), "manual mode without selected accepted")
 	c.Subscriptions[0].Selected = "feed-aaa"
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.Validate())
 	c.Subscriptions[0].Selected = "outsider"
 	c.Connections = append(c.Connections, Connection{ID: "outsider", Type: ConnLink, Link: "trojan://pw@c.example:443#C"})
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "must be a member") {
-		t.Errorf("non-member selected: %v", err)
-	}
+	assert.ErrorContains(t, c.Validate(), "must be a member", "non-member selected")
 	c.Subscriptions[0].Mode = SubscriptionAuto
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "selected is only used in manual mode") {
-		t.Errorf("auto mode with selected: %v", err)
-	}
+	assert.ErrorContains(t, c.Validate(), "selected is only used in manual mode", "auto mode with selected")
 }
 
 func TestSubscriptionValidationErrors(t *testing.T) {
@@ -100,9 +80,7 @@ func TestSubscriptionValidationErrors(t *testing.T) {
 	} {
 		c := subscriptionConfig()
 		mutate(c)
-		if err := c.Validate(); err == nil {
-			t.Errorf("%s accepted", name)
-		}
+		assert.Error(t, c.Validate(), "%s accepted", name)
 	}
 }
 
@@ -111,31 +89,20 @@ func TestSubscriptionTargetNamespace(t *testing.T) {
 	c.Groups = []Group{{Name: "G", Target: "feed", Entries: []string{"x.com"}}}
 	c.Networks = []Network{{Name: "N", CIDR: "192.168.7.0/24", Mode: ModeFull, Target: "feed"}}
 	c.Clients = []Client{{Name: "C", MAC: "02:00:00:00:00:10", Mode: ModeFull, Target: "feed"}}
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.Validate())
 	c.Groups[0].Target = "unknown-feed"
-	if err := c.Validate(); err == nil {
-		t.Error("unknown subscription target accepted")
-	}
+	assert.Error(t, c.Validate(), "unknown subscription target accepted")
 }
 
 func TestSubscriptionYAMLRoundTrip(t *testing.T) {
 	c := subscriptionConfig()
 	raw, err := c.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	back, err := Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(back.Subscriptions) != 1 || back.Subscriptions[0].URL != c.Subscriptions[0].URL {
-		t.Fatalf("subscriptions lost: %+v", back.Subscriptions)
-	}
-	if back.Connections[0].Subscription != "feed" {
-		t.Error("connection subscription marker lost")
-	}
+	require.NoError(t, err)
+	require.Len(t, back.Subscriptions, 1, "subscriptions lost")
+	require.Equal(t, c.Subscriptions[0].URL, back.Subscriptions[0].URL, "subscriptions lost")
+	assert.Equal(t, "feed", back.Connections[0].Subscription, "connection subscription marker lost")
 }
 
 func TestSubscriptionManualWithoutMembers(t *testing.T) {
@@ -144,50 +111,32 @@ func TestSubscriptionManualWithoutMembers(t *testing.T) {
 	c.Subscriptions[0].Mode = SubscriptionManual
 	c.Subscriptions[0].Selected = ""
 	// A fresh feed may be created in manual mode before servers materialize.
-	if err := c.Validate(); err != nil {
-		t.Fatalf("fresh manual subscription rejected: %v", err)
-	}
+	require.NoError(t, c.Validate(), "fresh manual subscription rejected")
 	c.Connections = []Connection{{ID: "feed-aaa", Type: ConnLink, Link: "vless://11111111-2222-3333-4444-555555555555@a.example:443?security=tls#A", Subscription: "feed"}}
-	if err := c.Validate(); err == nil {
-		t.Error("manual mode with members but no selection accepted")
-	}
+	assert.Error(t, c.Validate(), "manual mode with members but no selection accepted")
 	c.Subscriptions[0].Selected = "feed-aaa"
-	if err := c.Validate(); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, c.Validate())
 }
 
 func TestSubscriptionLostPinValidation(t *testing.T) {
 	c := subscriptionConfig()
 	sub := &c.Subscriptions[0]
 	sub.Mode, sub.SelectionRequired = SubscriptionManual, true
-	if err := c.Validate(); err != nil {
-		t.Fatalf("a blocked manual feed must remain editable: %v", err)
-	}
+	require.NoError(t, c.Validate(), "a blocked manual feed must remain editable")
 	sub.ManualBackups = []string{"feed-bbb"}
-	if err := c.Validate(); err == nil {
-		t.Fatal("selection_required without a primary cannot retain backups")
-	}
+	require.Error(t, c.Validate(), "selection_required without a primary cannot retain backups")
 	sub.ManualBackups = nil
 	sub.Selected = "feed-aaa"
-	if err := c.Validate(); err == nil {
-		t.Fatal("selection_required cannot coexist with a selected member")
-	}
+	require.Error(t, c.Validate(), "selection_required cannot coexist with a selected member")
 	sub.Selected, sub.Mode = "", SubscriptionAuto
-	if err := c.Validate(); err == nil {
-		t.Fatal("selection_required is only meaningful in manual mode")
-	}
+	require.Error(t, c.Validate(), "selection_required is only meaningful in manual mode")
 }
 
 func TestSubscriptionMembers(t *testing.T) {
 	c := subscriptionConfig()
 	c.Connections[1].Disabled = true
-	if got := c.SubscriptionMembers("feed"); len(got) != 2 {
-		t.Errorf("members: %v", got)
-	}
-	if got := c.ActiveSubscriptionMembers("feed"); len(got) != 1 || got[0] != "feed-aaa" {
-		t.Errorf("active members: %v", got)
-	}
+	assert.Len(t, c.SubscriptionMembers("feed"), 2)
+	assert.Equal(t, []string{"feed-aaa"}, c.ActiveSubscriptionMembers("feed"))
 }
 
 // Policy and DNS must target the subscription, never a raw member: a member
@@ -210,9 +159,7 @@ func TestSubscriptionMemberTargetsRejected(t *testing.T) {
 	} {
 		c := subscriptionConfig()
 		mutate(c)
-		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "target the subscription instead") {
-			t.Errorf("%s: %v", name, err)
-		}
+		assert.ErrorContains(t, c.Validate(), "target the subscription instead", "%s", name)
 	}
 }
 
@@ -230,9 +177,7 @@ func TestSubscriptionSelectorTagCollision(t *testing.T) {
 				c.Connections = nil
 			}
 			c.Connections = append(c.Connections, Connection{ID: tc.tag, Type: ConnLink, Link: "trojan://pw@c.example:443#C"})
-			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), `selector tag "`+tc.tag+`" collides`) {
-				t.Errorf("generated selector tag collision accepted: %v", err)
-			}
+			assert.ErrorContains(t, c.Validate(), `selector tag "`+tc.tag+`" collides`, "generated selector tag collision accepted")
 		})
 	}
 }
@@ -244,43 +189,26 @@ func TestSubscriptionDisabledManualSelectionValid(t *testing.T) {
 	c.Subscriptions[0].Mode = SubscriptionManual
 	c.Subscriptions[0].Selected = "feed-aaa"
 	c.Connections[0].Disabled = true
-	if err := c.Validate(); err != nil {
-		t.Fatalf("disabled manual selection must stay configurable: %v", err)
-	}
-	if got := c.ActiveSubscriptionMembers("feed"); len(got) != 1 || got[0] != "feed-bbb" {
-		t.Errorf("active members: %v", got)
-	}
+	require.NoError(t, c.Validate(), "disabled manual selection must stay configurable")
+	assert.Equal(t, []string{"feed-bbb"}, c.ActiveSubscriptionMembers("feed"))
 }
 
 func TestFeedDisabled(t *testing.T) {
 	c := subscriptionConfig()
-	if c.FeedDisabled("feed") || c.FeedDisabled("") {
-		t.Error("enabled feed reported disabled")
-	}
+	assert.False(t, c.FeedDisabled("feed"), "enabled feed reported disabled")
+	assert.False(t, c.FeedDisabled(""), "empty feed reported disabled")
 	c.Subscriptions[0].Disabled = true
-	if !c.FeedDisabled("feed") {
-		t.Error("disabled feed not reported")
-	}
-	if got := c.ActiveChain("feed-aaa"); len(got) != 1 || got[0] != TargetBlock {
-		t.Errorf("member of a disabled feed must block: %v", got)
-	}
+	assert.True(t, c.FeedDisabled("feed"), "disabled feed not reported")
+	assert.Equal(t, []string{TargetBlock}, c.ActiveChain("feed-aaa"), "member of a disabled feed must block")
 }
 
 func TestSameSubscription(t *testing.T) {
-	if !SameSubscription(Subscription{}, Subscription{ManualBackups: []string{}}) {
-		t.Error("omitted and empty manual backups must compare equal")
-	}
+	assert.True(t, SameSubscription(Subscription{}, Subscription{ManualBackups: []string{}}), "omitted and empty manual backups must compare equal")
 	a := Subscription{ManualBackups: []string{"a", "b"}}
 	b := Subscription{ManualBackups: []string{"a", "b"}}
-	if !SameSubscription(a, b) {
-		t.Error("equal ordered manual backups must compare equal")
-	}
+	assert.True(t, SameSubscription(a, b), "equal ordered manual backups must compare equal")
 	b.SelectionRequired = true
-	if SameSubscription(a, b) {
-		t.Error("different selection_required must compare unequal")
-	}
+	assert.False(t, SameSubscription(a, b), "different selection_required must compare unequal")
 	reordered := Subscription{ManualBackups: []string{"b", "a"}}
-	if SameSubscription(a, reordered) {
-		t.Error("reordered manual backups must compare unequal")
-	}
+	assert.False(t, SameSubscription(a, reordered), "reordered manual backups must compare unequal")
 }

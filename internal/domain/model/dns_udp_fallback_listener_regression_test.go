@@ -1,6 +1,10 @@
 package model
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestDNSUDPFallbackListenerOwnershipAndPrecedence(t *testing.T) {
 	const (
@@ -63,11 +67,9 @@ func TestDNSUDPFallbackListenerOwnershipAndPrecedence(t *testing.T) {
 
 			err := cfg.Validate()
 			if tt.want == "" {
-				if err != nil {
-					t.Fatalf("Validate() = %v, want no error", err)
-				}
-			} else if want := "invalid configuration:\n  " + tt.want; err == nil || err.Error() != want {
-				t.Fatalf("Validate() = %v, want %q", err, want)
+				require.NoError(t, err)
+			} else {
+				require.EqualError(t, err, "invalid configuration:\n  "+tt.want)
 			}
 		})
 	}

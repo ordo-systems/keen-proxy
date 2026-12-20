@@ -1,6 +1,10 @@
 package model
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
 
 func TestUDPPortRangeContractRegression(t *testing.T) {
 	const invalid = "expected a port or ascending range within 1-65535"
@@ -37,15 +41,12 @@ func TestUDPPortRangeContractRegression(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			start, end, err := ParseUDPPortRange(tt.raw)
-			if start != tt.start || end != tt.end {
-				t.Errorf("ParseUDPPortRange(%q) endpoints = (%d, %d), want (%d, %d)", tt.raw, start, end, tt.start, tt.end)
-			}
+			assert.Equal(t, tt.start, start, "ParseUDPPortRange(%q) start", tt.raw)
+			assert.Equal(t, tt.end, end, "ParseUDPPortRange(%q) end", tt.raw)
 			if tt.diagnostic == "" {
-				if err != nil {
-					t.Errorf("ParseUDPPortRange(%q) error = %v, want nil", tt.raw, err)
-				}
-			} else if err == nil || err.Error() != tt.diagnostic {
-				t.Errorf("ParseUDPPortRange(%q) error = %v, want %q", tt.raw, err, tt.diagnostic)
+				assert.NoError(t, err, "ParseUDPPortRange(%q)", tt.raw)
+			} else {
+				assert.EqualError(t, err, tt.diagnostic, "ParseUDPPortRange(%q)", tt.raw)
 			}
 		})
 	}

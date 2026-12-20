@@ -3,6 +3,8 @@ package model
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestLiteralInterfaceValidationLimits(t *testing.T) {
@@ -36,11 +38,9 @@ func TestLiteralInterfaceValidationLimits(t *testing.T) {
 			}
 			assertGroupLANValidation(t, cfg.Validate(), tt.want)
 			if tt.wan {
-				if got := cfg.LAN.AdditionalWANs; len(got) != 1 || got[0] != tt.literal {
-					t.Errorf("additional WAN names changed: %q, want [%q]", got, tt.literal)
-				}
-			} else if cfg.LAN.Interface != tt.literal {
-				t.Errorf("ingress name changed: %q, want %q", cfg.LAN.Interface, tt.literal)
+				assert.Equal(t, wanInterfaceNames{tt.literal}, cfg.LAN.AdditionalWANs, "additional WAN names changed")
+			} else {
+				assert.Equal(t, tt.literal, cfg.LAN.Interface, "ingress name changed")
 			}
 		})
 	}

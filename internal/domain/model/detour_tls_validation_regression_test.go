@@ -5,6 +5,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDetourTLSValidationPreservesRawOutbound(t *testing.T) {
@@ -46,9 +49,7 @@ func TestDetourTLSValidationPreservesRawOutbound(t *testing.T) {
 			raw := func(value map[string]any) string {
 				t.Helper()
 				data, err := json.Marshal(value)
-				if err != nil {
-					t.Fatal(err)
-				}
+				require.NoError(t, err)
 				return string(data)
 			}
 			before := raw(outbound)
@@ -58,35 +59,24 @@ func TestDetourTLSValidationPreservesRawOutbound(t *testing.T) {
 			}}
 			cfg.Defaults()
 			err := cfg.Validate()
-			if raw(outbound) != before || raw(cfg.Connections[0].Outbound) != before {
-				t.Errorf("validation changed raw outbound: input %#v, configured %#v; want %s", outbound, cfg.Connections[0].Outbound, before)
-			}
+			assert.Equal(t, before, raw(outbound), "validation changed raw outbound input")
+			assert.Equal(t, before, raw(cfg.Connections[0].Outbound), "validation changed configured raw outbound")
 			if len(tc.want) == 0 {
-				if err != nil {
-					t.Fatalf("validation error = %v; want none", err)
-				}
+				require.NoError(t, err)
 				return
 			}
-			if err == nil {
-				t.Fatalf("validation succeeded; want %q", tc.want)
-			}
+			require.Error(t, err, "validation succeeded; want %q", tc.want)
 			header, body, _ := strings.Cut(err.Error(), "\n  ")
-			if header != "invalid configuration:" {
-				t.Fatalf("unexpected validation error: %v", err)
-			}
+			require.Equal(t, "invalid configuration:", header, "unexpected validation error: %v", err)
 			lines := strings.Split(body, "\n  ")
 			for i, line := range lines {
 				message, ok := strings.CutPrefix(line, prefix)
-				if !ok {
-					t.Fatalf("unexpected diagnostic source: %q", line)
-				}
+				require.True(t, ok, "unexpected diagnostic source: %q", line)
 				lines[i] = message
 			}
 			// TLS field diagnostics follow map iteration, not field order.
 			slices.Sort(lines)
-			if !slices.Equal(lines, tc.want) {
-				t.Errorf("TLS diagnostics = %q; want %q", lines, tc.want)
-			}
+			assert.Equal(t, tc.want, lines, "TLS diagnostics")
 		})
 	}
 }

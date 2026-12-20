@@ -4,6 +4,9 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const validYAML = `
@@ -45,12 +48,9 @@ clients:
 
 func TestParseValid(t *testing.T) {
 	c, err := Parse([]byte(validYAML))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if c.Intercept.TCPPort == 0 || c.DNS.Listen == "" {
-		t.Fatalf("defaults not populated: %+v", c.Intercept)
-	}
+	require.NoError(t, err)
+	require.NotZero(t, c.Intercept.TCPPort, "defaults not populated: %+v", c.Intercept)
+	require.NotEmpty(t, c.DNS.Listen, "defaults not populated: %+v", c.Intercept)
 }
 
 func TestTCPRedirectRangeConflictsWithOrdinaryListeners(t *testing.T) {
@@ -75,11 +75,9 @@ func TestTCPRedirectRangeConflictsWithOrdinaryListeners(t *testing.T) {
 			tc.edit(cfg)
 			err := cfg.Validate()
 			if tc.want == "" {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("want conflict reported for %s, got %v", tc.want, err)
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.want)
 			}
 		})
 	}
@@ -90,13 +88,9 @@ func TestTCPRedirectRangeDoesNotOverlapEncryptedDNSGuard(t *testing.T) {
 	cfg.Defaults()
 	cfg.Intercept.TCPPort = 822 // inclusive end is 853
 	cfg.DNS.BlockEncrypted = true
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "intercept.tcp_port") {
-		t.Fatalf("want conflict reported for TCP redirect range and the encrypted DNS guard, got %v", err)
-	}
+	require.ErrorContains(t, cfg.Validate(), "intercept.tcp_port", "want conflict reported for TCP redirect range and the encrypted DNS guard")
 	cfg.DNS.BlockEncrypted = false
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("range should be allowed with the encrypted DNS guard disabled: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "range should be allowed with the encrypted DNS guard disabled")
 }
 
 func TestFailoverProbeURLPort(t *testing.T) {
@@ -117,12 +111,18 @@ func TestFailoverProbeURLPort(t *testing.T) {
 			const secret = "demo-query-token"
 			raw := tt.addr + "/probe?token=" + secret
 			_, got, err := ParseProbeURL(raw)
-			if got != tt.port || (err == nil) != (tt.port != 0) {
-				t.Fatalf("probe port = %d, error = %v; want port %d", got, err, tt.port)
+			require.Equal(t, tt.port, got)
+			if tt.port != 0 {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
 			}
 			_, err = Parse([]byte(validYAML + "\nfailover:\n  url: " + fmt.Sprintf("%q", raw)))
-			if (err == nil) != (tt.port != 0) || err != nil && strings.Contains(err.Error(), secret) {
-				t.Fatalf("configuration validation returned %v", err)
+			if tt.port != 0 {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+				require.NotContains(t, err.Error(), secret)
 			}
 		})
 	}
@@ -148,18 +148,15 @@ func TestLANRejectsInvalidIngressBeforeCompilation(t *testing.T) {
 		{"lan: {additional_interfaces: [br1]}\ndns: {listen: '127.0.0.1:5354'}", "dns.listen"},
 	} {
 		t.Run(tc.config, func(t *testing.T) {
-			if _, err := Parse([]byte(tc.config)); err == nil || !strings.Contains(err.Error(), tc.field) {
-				t.Fatalf("configuration should be rejected at %s: %v", tc.field, err)
-			}
+			_, err := Parse([]byte(tc.config))
+			require.ErrorContains(t, err, tc.field, "configuration should be rejected at %s", tc.field)
 		})
 	}
 	// The historical single-ingress loopback setup remains loadable.
-	if _, err := Parse([]byte(`lan: {interface: lo}`)); err != nil {
-		t.Fatalf("legacy loopback ingress must load: %v", err)
-	}
-	if _, err := Parse([]byte(`lan: {interface: "guest~lab", additional_interfaces: [br-lan.30, nwg0, "123", "lan+guest"]}`)); err != nil {
-		t.Fatalf("literal names must not require installed links: %v", err)
-	}
+	_, err := Parse([]byte(`lan: {interface: lo}`))
+	require.NoError(t, err, "legacy loopback ingress must load")
+	_, err = Parse([]byte(`lan: {interface: "guest~lab", additional_interfaces: [br-lan.30, nwg0, "123", "lan+guest"]}`))
+	require.NoError(t, err, "literal names must not require installed links")
 }
 
 func TestMultiLANRejectsOversizedFirewallPlan(t *testing.T) {
@@ -169,19 +166,13 @@ func TestMultiLANRejectsOversizedFirewallPlan(t *testing.T) {
 		cfg.LAN.AdditionalInterfaces = append(cfg.LAN.AdditionalInterfaces, fmt.Sprintf("guest%d", i))
 		cfg.DNS.BypassSources = append(cfg.DNS.BypassSources, fmt.Sprintf("198.51.100.%d", i))
 	}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("configuration still fits the rule budget: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "configuration still fits the rule budget")
 	for i := 65; i <= 128; i++ {
 		cfg.DNS.BypassSources = append(cfg.DNS.BypassSources, fmt.Sprintf("198.51.100.%d", i))
 	}
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "firewall rule budget") {
-		t.Fatalf("oversized rule expansion should be rejected: %v", err)
-	}
+	require.ErrorContains(t, cfg.Validate(), "firewall rule budget", "oversized rule expansion should be rejected")
 	cfg.LAN.AdditionalInterfaces = nil
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("unchanged single-interface configuration: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "unchanged single-interface configuration")
 }
 
 func TestMultiLANReservesScopedBypassBeforeNeighborDiscovery(t *testing.T) {
@@ -200,13 +191,9 @@ func TestMultiLANReservesScopedBypassBeforeNeighborDiscovery(t *testing.T) {
 		rule.Destinations = append(rule.Destinations, fmt.Sprintf("203.0.113.%d", i+1))
 	}
 	cfg.InterceptionBypass = []InterceptionBypass{rule}
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("unscoped returns do not use the interface budget: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "unscoped returns do not use the interface budget")
 	cfg.InterceptionBypass[0].Interface = "guest"
-	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "firewall rule budget") {
-		t.Fatalf("scoped returns left no room for the discovered client: %v", err)
-	}
+	require.ErrorContains(t, cfg.Validate(), "firewall rule budget", "scoped returns left no room for the discovered client")
 }
 
 func TestValidateLANSourceAddresses(t *testing.T) {
@@ -227,19 +214,27 @@ func TestValidateLANSourceAddresses(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := Parse([]byte(validYAML))
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			cfg.Networks[0].CIDR = tc.cidr
 			cfg.Clients[0].IP = tc.ip
 			// Destination entries and DNS upstreams are not LAN source addresses.
 			cfg.Groups[0].Entries = append(cfg.Groups[0].Entries, "2001:db8::/32")
 			cfg.DNS.Upstreams = append(cfg.DNS.Upstreams, "2001:db8::53")
 			err = cfg.Validate()
-			if tc.badCIDR != (err != nil && strings.Contains(err.Error(), "networks[0].cidr: expected an IPv4 CIDR")) ||
-				tc.badIP != (err != nil && strings.Contains(err.Error(), "clients[0].ip: expected an IPv4 address")) ||
-				!tc.badCIDR && !tc.badIP && err != nil {
-				t.Fatalf("unexpected validation result: %v", err)
+			if !tc.badCIDR && !tc.badIP {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			if tc.badCIDR {
+				require.ErrorContains(t, err, "networks[0].cidr: expected an IPv4 CIDR")
+			} else {
+				require.NotContains(t, err.Error(), "networks[0].cidr: expected an IPv4 CIDR")
+			}
+			if tc.badIP {
+				require.ErrorContains(t, err, "clients[0].ip: expected an IPv4 address")
+			} else {
+				require.NotContains(t, err.Error(), "clients[0].ip: expected an IPv4 address")
 			}
 		})
 	}
@@ -252,21 +247,15 @@ func TestValidateCollectsAllErrors(t *testing.T) {
 		"mode: tproxy", "mode: magic",
 	).Replace(validYAML)
 	_, err := Parse([]byte(bad))
-	if err == nil {
-		t.Fatal("expected an error")
-	}
+	require.Error(t, err)
 	for _, want := range []string{`unknown target "nope"`, "mac:", `unknown mode "magic"`} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("error is missing %q:\n%v", want, err)
-		}
+		assert.ErrorContains(t, err, want)
 	}
 }
 
 func TestUnknownFieldRejected(t *testing.T) {
 	_, err := Parse([]byte(validYAML + "\nfoo: 1\n"))
-	if err == nil || !strings.Contains(err.Error(), "foo") {
-		t.Fatalf("unknown field must be rejected, got %v", err)
-	}
+	require.ErrorContains(t, err, "foo", "unknown field must be rejected")
 }
 
 func TestParseEntry(t *testing.T) {
@@ -293,18 +282,18 @@ func TestParseEntry(t *testing.T) {
 	}
 	for _, c := range cases {
 		e, err := ParseEntry(c.in)
-		if err != nil {
-			t.Errorf("%q: %v", c.in, err)
+		if !assert.NoError(t, err, "%q", c.in) {
 			continue
 		}
-		if e.Kind != c.kind || e.Domain != c.domain || (c.prefix != "" && e.Prefix.String() != c.prefix) {
-			t.Errorf("%q: got %+v", c.in, e)
+		assert.Equal(t, c.kind, e.Kind, "%q", c.in)
+		assert.Equal(t, c.domain, e.Domain, "%q", c.in)
+		if c.prefix != "" {
+			assert.Equal(t, c.prefix, e.Prefix.String(), "%q", c.in)
 		}
 	}
 	for _, bad := range []string{"", "*.", "*ru", "-ru", "ru-", "r_u", "10", ".1234", "*.10.", "\uff11\uff10", "\uff11\uff10\u3002", "\u300210", strings.Repeat("a", 64), "# only comment", "http://x"} {
-		if _, err := ParseEntry(bad); err == nil {
-			t.Errorf("%q must fail", bad)
-		}
+		_, err := ParseEntry(bad)
+		assert.Error(t, err, "%q must fail", bad)
 	}
 }
 
@@ -318,39 +307,33 @@ func TestParseUpstream(t *testing.T) {
 	}
 	for in, want := range cases {
 		got, err := ParseUpstream(in)
-		if err != nil || got != want {
-			t.Errorf("%q: %+v, %v; expected %+v", in, got, err, want)
-		}
+		assert.NoError(t, err, "%q", in)
+		assert.Equal(t, want, got, "%q", in)
 	}
-	if _, err := ParseUpstream("ftp://x"); err == nil {
-		t.Error("ftp:// must fail")
-	}
+	_, err := ParseUpstream("ftp://x")
+	assert.Error(t, err, "ftp:// must fail")
 }
 
 func TestCountryGroup(t *testing.T) {
 	base := "lan: {interface: br0}\ndns: {upstreams: [\"1.1.1.1\"]}\ngroups:\n"
-	if _, err := Parse([]byte(base + "  - {name: g, target: direct, countries: [RU, BY], except: true}\n")); err != nil {
-		t.Fatal(err)
-	}
+	_, err := Parse([]byte(base + "  - {name: g, target: direct, countries: [RU, BY], except: true}\n"))
+	require.NoError(t, err)
 	for _, bad := range []string{
 		"  - {name: g, target: direct, entries: [a.com], countries: [RU]}\n",
 		"  - {name: g, target: direct, countries: [rus]}\n",
 		"  - {name: g, target: direct, entries: [\"!geoip:ru\"]}\n",
 	} {
-		if _, err := Parse([]byte(base + bad)); err == nil {
-			t.Errorf("%q must fail", bad)
-		}
+		_, err := Parse([]byte(base + bad))
+		assert.Error(t, err, "%q must fail", bad)
 	}
 }
 
 func TestDNSFilterExceptionsRequireDottedDomains(t *testing.T) {
 	base := "lan: {interface: br0}\ndns: {upstreams: [\"1.1.1.1\"]}\n"
-	if _, err := Parse([]byte(base + "filters: {exceptions: [example.x]}\n")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Parse([]byte(base + "filters: {exceptions: [x]}\n")); err == nil || !strings.Contains(err.Error(), "filters.exceptions: domain required") {
-		t.Fatalf("single-label DNS filter exception: %v", err)
-	}
+	_, err := Parse([]byte(base + "filters: {exceptions: [example.x]}\n"))
+	require.NoError(t, err)
+	_, err = Parse([]byte(base + "filters: {exceptions: [x]}\n"))
+	require.ErrorContains(t, err, "filters.exceptions: domain required", "single-label DNS filter exception")
 }
 
 func TestFallbackChain(t *testing.T) {
@@ -361,48 +344,35 @@ connections:
   - {id: de, type: link, link: "socks5://203.0.113.3:1080"%s}
 `
 	cfg, err := Parse([]byte(fmt.Sprintf(base, "")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(cfg.Chain("fi"), ","); got != "fi,nl,de" {
-		t.Errorf("fi chain: %s", got)
-	}
-	if got := strings.Join(cfg.Chain("de"), ","); got != "de" {
-		t.Errorf("de chain: %s", got)
-	}
-	if cfg.Failover.DownAfter != 60 || cfg.Failover.UpAfter != 120 || cfg.Failover.Interval != 15 {
-		t.Errorf("defaults: %+v", cfg.Failover)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "fi,nl,de", strings.Join(cfg.Chain("fi"), ","), "fi chain")
+	assert.Equal(t, "de", strings.Join(cfg.Chain("de"), ","), "de chain")
+	assert.Equal(t, 60, cfg.Failover.DownAfter, "defaults: %+v", cfg.Failover)
+	assert.Equal(t, 120, cfg.Failover.UpAfter, "defaults: %+v", cfg.Failover)
+	assert.Equal(t, 15, cfg.Failover.Interval, "defaults: %+v", cfg.Failover)
 	cfg, err = Parse([]byte(fmt.Sprintf(base, ", fallback: direct")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(cfg.Chain("fi"), ","); got != "fi,nl,de,direct" {
-		t.Errorf("with direct: %s", got)
-	}
+	require.NoError(t, err)
+	assert.Equal(t, "fi,nl,de,direct", strings.Join(cfg.Chain("fi"), ","), "with direct")
 	for tail, want := range map[string]string{
 		", fallback: fi":    "cycle",
 		", fallback: de":    "connection itself",
 		", fallback: block": "not block",
 		", fallback: xx":    "unknown fallback",
 	} {
-		if _, err := Parse([]byte(fmt.Sprintf(base, tail))); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: expected %s, got %v", tail, want, err)
-		}
+		_, err := Parse([]byte(fmt.Sprintf(base, tail)))
+		assert.ErrorContains(t, err, want, "%s", tail)
 	}
 }
 
 func TestNoTokenFrom(t *testing.T) {
 	cfg, err := Parse([]byte("api: {no_token_from: [\"192.168.7.1/24\", \" 10.0.0.0/8 \"]}\n"))
-	if err != nil {
-		t.Fatal(err)
+	require.NoError(t, err)
+	got := cfg.API.NoTokenPrefixes()
+	if assert.Len(t, got, 2) {
+		assert.Equal(t, "192.168.7.0/24", got[0].String())
 	}
-	if got := cfg.API.NoTokenPrefixes(); len(got) != 2 || got[0].String() != "192.168.7.0/24" {
-		t.Errorf("%v", got)
-	}
-	if _, err := Parse([]byte("api: {no_token_from: [\"192.168.7.1\"]}\n")); err == nil || !strings.Contains(err.Error(), "no_token_from") {
-		t.Errorf("address without a prefix must fail: %v", err)
-	}
+	_, err = Parse([]byte("api: {no_token_from: [\"192.168.7.1\"]}\n"))
+	assert.ErrorContains(t, err, "no_token_from", "address without a prefix must fail")
 }
 
 func TestFakeIPRequiresSingleIPv4TProxyLAN(t *testing.T) {
@@ -426,11 +396,10 @@ func TestFakeIPRequiresSingleIPv4TProxyLAN(t *testing.T) {
 			}
 			cfg.Defaults()
 			err := cfg.Validate()
-			if tt.name == "default" && err != nil {
-				t.Fatal(err)
-			}
-			if tt.name != "default" && (err == nil || !strings.Contains(err.Error(), "fake_ip:")) {
-				t.Fatalf("validation: %v", err)
+			if tt.name == "default" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "fake_ip:")
 			}
 		})
 	}
@@ -449,18 +418,13 @@ groups:
   - {name: Disabled, target: direct, fake_ip: true, disabled: true, entries: ['*.inactive.example']}
   - {name: Ordinary, target: direct, entries: [ordinary.example]}
 `))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := strings.Join(cfg.Clone().FakeIPNames(), ","); got != "example.com,xn--bcher-kva.example" {
-		t.Fatalf("selected names = %s", got)
-	}
+	require.NoError(t, err)
+	require.Equal(t, "example.com,xn--bcher-kva.example", strings.Join(cfg.Clone().FakeIPNames(), ","), "selected names")
 	cfg.Groups[0].DisabledEntries = append(cfg.Groups[0].DisabledEntries, "example.com", "xn--bcher-kva.example")
 	cfg.Groups[1].Entries = []string{"198.51.100.5"}
 	cfg.Intercept.Mode = InterceptRedirect
-	if err := cfg.Validate(); err != nil || len(cfg.FakeIPNames()) != 0 {
-		t.Fatalf("groups without active exact domains should not require TPROXY: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "groups without active exact domains should not require TPROXY")
+	require.Empty(t, cfg.FakeIPNames(), "groups without active exact domains should not require TPROXY")
 }
 
 func TestFakeIPGroupValidation(t *testing.T) {
@@ -481,9 +445,7 @@ func TestFakeIPGroupValidation(t *testing.T) {
 			tt.edit(&g)
 			cfg := Config{Groups: []Group{g}, Intercept: Intercept{Mode: InterceptTProxy}}
 			cfg.Defaults()
-			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "fake_ip:") {
-				t.Fatalf("expected FakeIP validation error, got %v", err)
-			}
+			require.ErrorContains(t, cfg.Validate(), "fake_ip:", "expected FakeIP validation error")
 		})
 	}
 }

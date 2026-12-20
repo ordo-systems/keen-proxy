@@ -1,10 +1,12 @@
 package model
 
 import (
-	"errors"
 	"net/netip"
 	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func syntheticBypassRule() InterceptionBypass {
@@ -37,15 +39,15 @@ func TestBypassMatchesPreservesExpansionOrder(t *testing.T) {
 		{"guest", "tcp", netip.MustParsePrefix("192.0.2.32/27"), netip.MustParsePrefix("198.51.100.0/25")},
 		{"", "tcp", netip.MustParsePrefix("192.0.2.3/32"), netip.MustParsePrefix("203.0.113.0/24")},
 	}
-	if got, err := c.BypassMatches(true); err != nil || !slices.Equal(got, want) {
-		t.Fatalf("BypassMatches(true) = %v, %v; want %v", got, err, want)
-	}
+	got, err := c.BypassMatches(true)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 
 	c.InterceptionBypass[1].Enabled = true
-	got, err := c.BypassMatches(false)
-	if err != nil || len(got) != 10 || got[8] != (BypassMatch{"", "tcp", netip.MustParsePrefix("192.0.2.3/32"), netip.MustParsePrefix("198.18.0.1/32")}) {
-		t.Fatalf("inactive FakeIP must leave its range available: got %v, %v", got, err)
-	}
+	got, err = c.BypassMatches(false)
+	require.NoError(t, err, "inactive FakeIP must leave its range available")
+	require.Len(t, got, 10, "inactive FakeIP must leave its range available")
+	require.Equal(t, BypassMatch{"", "tcp", netip.MustParsePrefix("192.0.2.3/32"), netip.MustParsePrefix("198.18.0.1/32")}, got[8], "inactive FakeIP must leave its range available")
 }
 
 func TestBypassMatchesNilWhenNoRuleEmitsMatches(t *testing.T) {
@@ -53,9 +55,9 @@ func TestBypassMatchesNilWhenNoRuleEmitsMatches(t *testing.T) {
 	disabled.Enabled = false
 	for _, rules := range [][]InterceptionBypass{nil, {}, {disabled}} {
 		c := &Config{InterceptionBypass: rules}
-		if got, err := c.BypassMatches(false); got != nil || err != nil {
-			t.Errorf("BypassMatches(false) for %#v = %#v, %v; want nil, nil", rules, got, err)
-		}
+		got, err := c.BypassMatches(false)
+		assert.NoError(t, err, "rules=%#v", rules)
+		assert.Nil(t, got, "rules=%#v", rules)
 	}
 }
 
@@ -100,8 +102,12 @@ func TestBypassMatchesFirstDiagnostic(t *testing.T) {
 				InterceptionBypass: []InterceptionBypass{syntheticBypassRule(), rule},
 			}
 			got, err := c.BypassMatches(true)
-			if got != nil || err == nil || err.Error() != tt.want || errors.Is(err, ErrFakeIPPoolConflict) != tt.fakeIP {
-				t.Fatalf("BypassMatches(true) = %v, %v; want nil, %q (FakeIP error: %v)", got, err, tt.want, tt.fakeIP)
+			require.Nil(t, got)
+			require.EqualError(t, err, tt.want)
+			if tt.fakeIP {
+				require.ErrorIs(t, err, ErrFakeIPPoolConflict)
+			} else {
+				require.NotErrorIs(t, err, ErrFakeIPPoolConflict)
 			}
 		})
 	}
@@ -117,16 +123,15 @@ func TestBypassMatchesBudgetIncludesDisabledRules(t *testing.T) {
 	active.Protocols = []string{"tcp", "udp"}
 	active.Destinations = []string{"203.0.113.3", "203.0.113.4"}
 	c := &Config{InterceptionBypass: []InterceptionBypass{disabled, active}}
-	if got, err := c.BypassMatches(false); len(got) != 4 || err != nil {
-		t.Fatalf("exactly 1024 combinations: len(matches) = %d, err = %v; want 4, nil", len(got), err)
-	}
+	got, err := c.BypassMatches(false)
+	require.NoError(t, err, "exactly 1024 combinations")
+	require.Len(t, got, 4, "exactly 1024 combinations")
 
 	invalid := syntheticBypassRule()
 	invalid.Sources = []string{"not-an-address"}
 	c.InterceptionBypass = append(c.InterceptionBypass, invalid)
-	got, err := c.BypassMatches(false)
+	got, err = c.BypassMatches(false)
 	const want = "[2] exceeds the limit of 1024 source/destination/protocol combinations"
-	if got != nil || err == nil || err.Error() != want {
-		t.Fatalf("1025 combinations: BypassMatches(false) = %v, %v; want nil, %q", got, err, want)
-	}
+	require.Nil(t, got, "1025 combinations")
+	require.EqualError(t, err, want, "1025 combinations")
 }

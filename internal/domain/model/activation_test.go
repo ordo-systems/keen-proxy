@@ -2,48 +2,34 @@ package model
 
 import (
 	"slices"
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestActivationSurvivesRestoreAndParentToggle(t *testing.T) {
 	cfg := &Config{Groups: []Group{{Name: "rules", Target: TargetDirect, Disabled: true, Entries: []string{"Example.COM", "192.0.2.0/24"}, DisabledEntries: []string{"*.example.com"}}}}
 	cfg.Defaults()
 	raw, err := cfg.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	restored, err := Parse(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	g := &restored.Groups[0]
-	if got := slices.Collect(g.ActiveEntries()); len(got) != 0 {
-		t.Fatalf("parent off entries = %v", got)
-	}
+	require.Empty(t, slices.Collect(g.ActiveEntries()), "parent off entries")
 	g.Disabled = false
-	if got := slices.Collect(g.ActiveEntries()); !slices.Equal(got, []string{"192.0.2.0/24"}) {
-		t.Fatalf("restored child state = %v", got)
-	}
-	if !slices.Equal(g.Entries, cfg.Groups[0].Entries) || !slices.Equal(g.DisabledEntries, cfg.Groups[0].DisabledEntries) {
-		t.Fatal("activation rewrote source values")
-	}
+	require.Equal(t, []string{"192.0.2.0/24"}, slices.Collect(g.ActiveEntries()), "restored child state")
+	require.Equal(t, cfg.Groups[0].Entries, g.Entries, "activation rewrote source values")
+	require.Equal(t, cfg.Groups[0].DisabledEntries, g.DisabledEntries, "activation rewrote source values")
 }
 
 func TestDisabledDNSReferenceRemainsValidAndStrict(t *testing.T) {
 	cfg := &Config{Connections: []Connection{{ID: "vpn", Type: ConnLink, Link: "socks5://203.0.113.1:1080", Disabled: true}}}
 	cfg.Defaults()
 	cfg.DNS = DNS{Route: "connection", Connection: "vpn", Failure: "strict", Listen: "127.0.0.1:5354", Upstreams: []string{"https://1.1.1.1/dns-query"}}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if got := cfg.ActiveChain("vpn"); !slices.Equal(got, []string{TargetBlock}) {
-		t.Fatalf("chain = %v", got)
-	}
+	require.NoError(t, cfg.Validate())
+	require.Equal(t, []string{TargetBlock}, cfg.ActiveChain("vpn"), "chain")
 	cfg.Connections[0].Fallback = TargetDirect
-	if err := cfg.Validate(); err == nil {
-		t.Fatal("strict DNS acquired a direct fallback")
-	}
+	require.Error(t, cfg.Validate(), "strict DNS acquired a direct fallback")
 }
 
 func TestFailoverSelectorTagCollision(t *testing.T) {
@@ -54,9 +40,7 @@ func TestFailoverSelectorTagCollision(t *testing.T) {
 				{ID: "failover-vpn", Type: ConnLink, Link: "socks5://203.0.113.2:1080"},
 			}}
 			cfg.Defaults()
-			if err := cfg.Validate(); err != nil {
-				t.Fatalf("ID without a generated collision must be allowed: %v", err)
-			}
+			require.NoError(t, cfg.Validate(), "ID without a generated collision must be allowed")
 			switch state {
 			case "fallback":
 				cfg.Connections[0].Fallback = TargetDirect
@@ -66,9 +50,7 @@ func TestFailoverSelectorTagCollision(t *testing.T) {
 				cfg.Subscriptions = []Subscription{{ID: "feed", URL: "https://example.com/feed", Mode: SubscriptionAuto, Disabled: true}}
 				cfg.Connections[0].Subscription = "feed"
 			}
-			if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), `failover selector tag "failover-vpn" collides`) {
-				t.Fatalf("unexpected validation result: %v", err)
-			}
+			require.ErrorContains(t, cfg.Validate(), `failover selector tag "failover-vpn" collides`, "unexpected validation result")
 		})
 	}
 	t.Run("empty id", func(t *testing.T) {

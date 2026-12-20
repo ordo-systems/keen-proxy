@@ -3,6 +3,8 @@ package model
 import (
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 const (
@@ -53,9 +55,7 @@ func TestDetourSupportedPairs(t *testing.T) {
 	for carrierName, newCarrier := range carriers {
 		for sourceName, newSource := range sources {
 			t.Run(sourceName+" via "+carrierName, func(t *testing.T) {
-				if err := validateDetourPair(newSource(), newCarrier()); err != nil {
-					t.Fatalf("%s via %s must validate: %v", sourceName, carrierName, err)
-				}
+				require.NoError(t, validateDetourPair(newSource(), newCarrier()), "%s via %s must validate", sourceName, carrierName)
 			})
 		}
 	}
@@ -80,16 +80,13 @@ func TestDetourSourcePeerMustBeLiteral(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := validateDetourPair(tc.source, carrier)
-			if err == nil || !strings.Contains(err.Error(), ": detour:") || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("expected detour error %q, got %v", tc.want, err)
-			}
+			require.ErrorContains(t, err, ": detour:", "expected detour error %q", tc.want)
+			require.ErrorContains(t, err, tc.want, "expected detour error %q", tc.want)
 		})
 	}
 	// An explicit zero port is the supported spelling for a detoured profile.
 	zero := detourAWGConnection("edge", "203.0.113.10", "carrier", "ListenPort = 0")
-	if err := validateDetourPair(zero, carrier); err != nil {
-		t.Fatalf("zero ListenPort must validate: %v", err)
-	}
+	require.NoError(t, validateDetourPair(zero, carrier), "zero ListenPort must validate")
 }
 
 func TestDetourWireGuardPeerRequiresPort(t *testing.T) {
@@ -98,9 +95,7 @@ func TestDetourWireGuardPeerRequiresPort(t *testing.T) {
 			{detourWGConnection("edge", invalid, "carrier"), detourWGConnection("carrier", "198.51.100.20:51820", "")},
 			{detourWGConnection("edge", "203.0.113.10:51820", "carrier"), detourWGConnection("carrier", invalid, "")},
 		} {
-			if err := validateDetourPair(pair[0], pair[1]); err == nil || !strings.Contains(err.Error(), "port from 1 to 65535") {
-				t.Fatalf("invalid peer %q was not rejected by detour validation: %v", invalid, err)
-			}
+			require.ErrorContains(t, validateDetourPair(pair[0], pair[1]), "port from 1 to 65535", "invalid peer %q was not rejected by detour validation", invalid)
 		}
 	}
 }
@@ -118,9 +113,8 @@ func TestDetourSourceRestrictionsRetainLegacy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := validateDetourPair(tc.source, carrier)
-			if err == nil || !strings.Contains(err.Error(), ": detour:") || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("expected detour error %q, got %v", tc.want, err)
-			}
+			require.ErrorContains(t, err, ": detour:", "expected detour error %q", tc.want)
+			require.ErrorContains(t, err, tc.want, "expected detour error %q", tc.want)
 		})
 	}
 	c := &Config{Subscriptions: []Subscription{{ID: "feed", URL: "https://example.com/profiles", Mode: SubscriptionAuto}},
@@ -130,9 +124,7 @@ func TestDetourSourceRestrictionsRetainLegacy(t *testing.T) {
 			carrier,
 		}}
 	c.Defaults()
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "only standalone WireGuard, AmneziaWG") {
-		t.Fatalf("subscription source must be rejected: %v", err)
-	}
+	require.ErrorContains(t, c.Validate(), "only standalone WireGuard, AmneziaWG", "subscription source must be rejected")
 }
 
 // A raw sing-box outbound keeps its own detour field when the connection has no
@@ -146,12 +138,8 @@ func TestDetourLegacyRawEmbeddedReference(t *testing.T) {
 		detourWGConnection("carrier", "198.51.100.20:51820", ""),
 	}}
 	c.Defaults()
-	if err := c.Validate(); err != nil {
-		t.Fatalf("legacy raw detour reference must validate: %v", err)
-	}
-	if got := c.Connections[0].Outbound["detour"]; got != "carrier" {
-		t.Fatalf("legacy raw detour reference changed: %v", got)
-	}
+	require.NoError(t, c.Validate(), "legacy raw detour reference must validate")
+	require.Equal(t, "carrier", c.Connections[0].Outbound["detour"], "legacy raw detour reference changed")
 }
 
 func TestDetourCarrierRestrictions(t *testing.T) {
@@ -176,9 +164,8 @@ func TestDetourCarrierRestrictions(t *testing.T) {
 			c := &Config{Subscriptions: tc.subs, Connections: []Connection{source, tc.carrier}}
 			c.Defaults()
 			err := c.Validate()
-			if err == nil || !strings.Contains(err.Error(), ": detour:") || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("expected detour error %q, got %v", tc.want, err)
-			}
+			require.ErrorContains(t, err, ": detour:", "expected detour error %q", tc.want)
+			require.ErrorContains(t, err, tc.want, "expected detour error %q", tc.want)
 		})
 	}
 }
@@ -192,13 +179,9 @@ func TestDetourDisabledCarrierStillRequiresLiteralPeer(t *testing.T) {
 	source := detourWGConnection("edge", "203.0.113.10:443", "carrier")
 	c := &Config{Connections: []Connection{source, carrier}}
 	c.Defaults()
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "carrier peer Endpoint must be an IP literal") {
-		t.Fatalf("disabled carrier must still be checked: %v", err)
-	}
+	require.ErrorContains(t, c.Validate(), "carrier peer Endpoint must be an IP literal", "disabled carrier must still be checked")
 	c.Connections[1].AmneziaWG = strings.Replace(awgProfile, "vpn.example", "198.51.100.20", 1)
-	if err := c.Validate(); err != nil {
-		t.Fatalf("disabled carrier with a fallback must validate: %v", err)
-	}
+	require.NoError(t, c.Validate(), "disabled carrier with a fallback must validate")
 }
 
 // Exactly one typed edge per path: A via B via C is rejected even when the
@@ -213,9 +196,7 @@ func TestDetourRejectsTwoHopsEvenDisabled(t *testing.T) {
 	}}
 	c.Connections[1].Disabled = true
 	c.Defaults()
-	if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "must not have a detour of its own") {
-		t.Fatalf("two-hop detour must be rejected: %v", err)
-	}
+	require.ErrorContains(t, c.Validate(), "must not have a detour of its own", "two-hop detour must be rejected")
 }
 
 func TestDetourFanInAndCarrierListenPort(t *testing.T) {
@@ -228,9 +209,7 @@ func TestDetourFanInAndCarrierListenPort(t *testing.T) {
 	second := detourAWGConnection("second", "203.0.113.11", "carrier", "")
 	c := &Config{Connections: []Connection{first, second, carrier}}
 	c.Defaults()
-	if err := c.Validate(); err != nil {
-		t.Fatalf("fan-in through a disabled carrier with a listen port must validate: %v", err)
-	}
+	require.NoError(t, c.Validate(), "fan-in through a disabled carrier with a listen port must validate")
 }
 
 func testRouterCarrier() Connection {
@@ -241,9 +220,7 @@ func testRouterCarrier() Connection {
 
 func TestRouterCarrierRequiresExactStandaloneOutbound(t *testing.T) {
 	source := detourWGConnection("edge", "10.44.0.1:51820", "carrier")
-	if err := validateDetourPair(source, testRouterCarrier()); err != nil {
-		t.Fatalf("standalone interface with a private peer rejected: %v", err)
-	}
+	require.NoError(t, validateDetourPair(source, testRouterCarrier()), "standalone interface with a private peer rejected")
 	for _, tc := range []struct {
 		name   string
 		change func(*Connection)
@@ -262,9 +239,7 @@ func TestRouterCarrierRequiresExactStandaloneOutbound(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			carrier := testRouterCarrier()
 			tc.change(&carrier)
-			if err := validateDetourPair(source, carrier); err == nil || !strings.Contains(err.Error(), ": detour:") {
-				t.Fatalf("expected a detour validation error, got %v", err)
-			}
+			require.ErrorContains(t, validateDetourPair(source, carrier), ": detour:", "expected a detour validation error")
 		})
 	}
 }
@@ -283,9 +258,7 @@ func TestRouterCarrierRejectsUnboundPeerPaths(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := detourTestRaw(map[string]any{"server": tc.address})
-			if err := validateDetourPair(source, testRouterCarrier()); err == nil || !strings.Contains(err.Error(), "non-virtual IP literal") {
-				t.Fatalf("server %q must be rejected, got %v", tc.address, err)
-			}
+			require.ErrorContains(t, validateDetourPair(source, testRouterCarrier()), "non-virtual IP literal", "server %q must be rejected", tc.address)
 		})
 	}
 	for _, tc := range []struct {
@@ -313,9 +286,8 @@ func TestRouterCarrierRejectsUnboundPeerPaths(t *testing.T) {
 			carrier := testRouterCarrier()
 			carrier.Disabled = true
 			err := validateDetourPair(tc.source, carrier)
-			if err == nil || !strings.Contains(err.Error(), ": detour:") || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("expected detour error %q, got %v", tc.want, err)
-			}
+			require.ErrorContains(t, err, ": detour:", "expected detour error %q", tc.want)
+			require.ErrorContains(t, err, tc.want, "expected detour error %q", tc.want)
 		})
 	}
 }
@@ -323,9 +295,7 @@ func TestRouterCarrierRejectsUnboundPeerPaths(t *testing.T) {
 func TestRouterCarrierSOCKSPinsEveryDial(t *testing.T) {
 	carrier := testRouterCarrier()
 	link := Connection{ID: "socks", Type: ConnLink, Detour: carrier.ID, Link: "socks5://203.0.113.10:1080"}
-	if err := validateDetourPair(link, carrier); err == nil || !strings.Contains(err.Error(), "SOCKS5 requires udp_over_tcp") {
-		t.Fatalf("plain SOCKS5 link can negotiate its own UDP relay: %v", err)
-	}
+	require.ErrorContains(t, validateDetourPair(link, carrier), "SOCKS5 requires udp_over_tcp", "plain SOCKS5 link can negotiate its own UDP relay")
 	for _, tc := range []struct {
 		name   string
 		fields map[string]any
@@ -348,11 +318,10 @@ func TestRouterCarrierSOCKSPinsEveryDial(t *testing.T) {
 				source.Outbound[field] = value
 			}
 			err := validateDetourPair(source, carrier)
-			if tc.valid && err != nil {
-				t.Fatalf("pinned SOCKS transport rejected: %v", err)
-			}
-			if !tc.valid && (err == nil || !strings.Contains(err.Error(), "SOCKS5 requires udp_over_tcp")) {
-				t.Fatalf("native SOCKS5 relay must not be configurable: %v", err)
+			if tc.valid {
+				require.NoError(t, err, "pinned SOCKS transport rejected")
+			} else {
+				require.ErrorContains(t, err, "SOCKS5 requires udp_over_tcp", "native SOCKS5 relay must not be configurable")
 			}
 		})
 	}

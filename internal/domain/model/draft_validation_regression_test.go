@@ -1,10 +1,11 @@
 package model
 
 import (
-	"errors"
-	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestDraftValidationOrdersBaseDNSAndActiveWireGuard(t *testing.T) {
@@ -26,18 +27,14 @@ func TestDraftValidationOrdersBaseDNSAndActiveWireGuard(t *testing.T) {
 	cfg.Defaults()
 	cfg.DNS.Upstreams = []string{"udp://192.0.2.1:0", "192.0.2.2", "tls://dns.example:0"}
 	current := func() *Config {
-		t.Fatal("ordinary draft must not read the current snapshot")
+		require.FailNow(t, "ordinary draft must not read the current snapshot")
 		return nil
 	}
 
 	cfg.API.TLSKeyFile = "synthetic-key"
-	if err := cfg.ValidateDraftAgainst(current); !errors.Is(err, ErrIncompletePanelTLS) {
-		t.Fatalf("base error = %v; want incomplete panel TLS", err)
-	}
+	require.ErrorIs(t, cfg.ValidateDraftAgainst(current), ErrIncompletePanelTLS, "base error")
 	cfg.API.TLSKeyFile = ""
-	if err := cfg.Validate(); err != nil {
-		t.Fatalf("saved configuration must still load: %v", err)
-	}
+	require.NoError(t, cfg.Validate(), "saved configuration must still load")
 	want := strings.Join([]string{
 		"invalid configuration:",
 		"  dns.upstreams[0]: port must be a number from 1 to 65535",
@@ -50,9 +47,7 @@ func TestDraftValidationOrdersBaseDNSAndActiveWireGuard(t *testing.T) {
 		`  connection "member": private_key: must be a 32-byte key in standard base64`,
 		`  connection "member": peer.public_key: must be a 32-byte key in standard base64`,
 	}, "\n")
-	if err := cfg.ValidateDraftAgainst(current); err == nil || err.Error() != want {
-		t.Fatalf("draft error = %v; want %q", err, want)
-	}
+	require.EqualError(t, cfg.ValidateDraftAgainst(current), want, "draft error")
 }
 
 func TestDraftValidationRetainsOnlyUnchangedInactiveLegacyLinks(t *testing.T) {
@@ -101,15 +96,14 @@ func TestDraftValidationRetainsOnlyUnchangedInactiveLegacyLinks(t *testing.T) {
 				}
 				return saved
 			})
-			if reads != 1 {
-				t.Errorf("snapshot reads = %d; want 1", reads)
+			assert.Equal(t, 1, reads, "snapshot reads")
+			if tc.want == "" {
+				assert.NoError(t, err, "draft error")
+			} else {
+				assert.EqualError(t, err, tc.want, "draft error")
 			}
-			if tc.want == "" && err != nil || tc.want != "" && (err == nil || err.Error() != tc.want) {
-				t.Errorf("draft error = %v; want %q", err, tc.want)
-			}
-			if !reflect.DeepEqual(saved, savedBefore) || !reflect.DeepEqual(cfg, draftBefore) {
-				t.Error("validation rewrote the canonical draft or saved snapshot")
-			}
+			assert.Equal(t, savedBefore, saved, "validation rewrote the saved snapshot")
+			assert.Equal(t, draftBefore, cfg, "validation rewrote the canonical draft")
 		})
 	}
 }
@@ -128,18 +122,15 @@ func TestDraftValidationNormalizesDraftButNotSavedSnapshot(t *testing.T) {
 	err := cfg.ValidateDraftAgainst(func() *Config {
 		calls++
 		cn := cfg.Connections[0]
-		if cn.Type != ConnLink || cn.Link != link || cn.TrustTunnel != nil {
-			t.Errorf("snapshot requested before draft normalization: %+v", cn)
-		}
+		assert.Equal(t, ConnLink, cn.Type, "snapshot requested before draft normalization")
+		assert.Equal(t, link, cn.Link, "snapshot requested before draft normalization")
+		assert.Nil(t, cn.TrustTunnel, "snapshot requested before draft normalization")
 		return saved
 	})
 	const want = "invalid configuration:\n  " + `connection "legacy": link has a malformed query; correct the link and apply`
-	if calls != 1 || err == nil || err.Error() != want {
-		t.Fatalf("snapshot reads = %d, error = %v; want 1 and %q", calls, err, want)
-	}
-	if !reflect.DeepEqual(saved, savedBefore) {
-		t.Fatal("validation normalized the saved snapshot in place")
-	}
+	require.Equal(t, 1, calls, "snapshot reads")
+	require.EqualError(t, err, want)
+	require.Equal(t, savedBefore, saved, "validation normalized the saved snapshot in place")
 }
 
 func TestDraftValidationChecksCurrentDraftAfterSnapshotCallback(t *testing.T) {
@@ -156,7 +147,5 @@ func TestDraftValidationChecksCurrentDraftAfterSnapshotCallback(t *testing.T) {
 		return saved
 	})
 	const want = "invalid configuration:\n  dns.upstreams[1]: port must be a number from 1 to 65535"
-	if err == nil || err.Error() != want {
-		t.Fatalf("draft error = %v; want %q", err, want)
-	}
+	require.EqualError(t, err, want, "draft error")
 }

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
 
@@ -22,40 +23,31 @@ connections:
 	var cfg Config
 	dec := yaml.NewDecoder(strings.NewReader(string(raw)))
 	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, dec.Decode(&cfg))
 	cfg.Defaults()
 	cn := cfg.Connections[0]
-	if cn.Type != ConnLink || cn.Link != "tt://?exported" || cn.TrustTunnel != nil {
-		t.Fatalf("normalized = %+v", cn)
-	}
+	require.Equal(t, ConnLink, cn.Type)
+	require.Equal(t, "tt://?exported", cn.Link)
+	require.Nil(t, cn.TrustTunnel)
 	saved, err := cfg.Marshal()
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	text := string(saved)
 	for _, gone := range []string{"trusttunnel:", "binary:", "socks_port:", "trusttunnel_client"} {
-		if strings.Contains(text, gone) {
-			t.Fatalf("saved configuration kept %s:\n%s", gone, text)
-		}
+		require.NotContains(t, text, gone, "saved configuration kept %s", gone)
 	}
-	if !strings.Contains(text, "type: link") || !strings.Contains(text, "tt://?exported") {
-		t.Fatalf("saved configuration lost the link:\n%s", text)
-	}
+	require.Contains(t, text, "type: link", "saved configuration lost the link")
+	require.Contains(t, text, "tt://?exported", "saved configuration lost the link")
 }
 
 func TestLegacyTrustTunnelJSONLoadDropsProcessFields(t *testing.T) {
 	var cfg Config
 	body := []byte(`{"connections":[{"id":"tt","type":"trusttunnel","trusttunnel":{"link":"tt://?from-api","binary":"/opt/bin/trusttunnel_client","socks_port":17101}}]}`)
-	if err := json.Unmarshal(body, &cfg); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, json.Unmarshal(body, &cfg))
 	cfg.Defaults()
 	cn := cfg.Connections[0]
-	if cn.Type != ConnLink || cn.Link != "tt://?from-api" || cn.TrustTunnel != nil {
-		t.Fatalf("JSON load = %+v", cn)
-	}
+	require.Equal(t, ConnLink, cn.Type)
+	require.Equal(t, "tt://?from-api", cn.Link)
+	require.Nil(t, cn.TrustTunnel)
 }
 
 func TestMixedTrustTunnelPayloadIsNotDropped(t *testing.T) {
@@ -88,9 +80,7 @@ func TestMixedTrustTunnelPayloadIsNotDropped(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.yaml))
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("error = %v, want %q", err, tc.want)
-			}
+			require.ErrorContains(t, err, tc.want)
 		})
 	}
 }

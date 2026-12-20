@@ -3,6 +3,8 @@ package model
 import (
 	"slices"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestGeoIPDefaultsPreserveSourcePriority(t *testing.T) {
@@ -67,13 +69,9 @@ func TestGeoIPDefaultsPreserveSourcePriority(t *testing.T) {
 			for call := 1; call <= 2; call++ {
 				cfg.Defaults()
 				got := cfg.GeoIP
-				if got.URL != tt.want.URL || got.File != tt.want.File {
-					t.Errorf("call %d: legacy URL and file = %q, %q, want %q, %q",
-						call, got.URL, got.File, tt.want.URL, tt.want.File)
-				}
-				if !slices.Equal(got.Databases, tt.want.Databases) {
-					t.Errorf("call %d: databases = %+v, want %+v", call, got.Databases, tt.want.Databases)
-				}
+				assert.Equal(t, tt.want.URL, got.URL, "call %d: legacy URL", call)
+				assert.Equal(t, tt.want.File, got.File, "call %d: legacy file", call)
+				assert.Equal(t, tt.want.Databases, got.Databases, "call %d: databases", call)
 			}
 		})
 	}

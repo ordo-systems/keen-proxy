@@ -1,8 +1,9 @@
 package model
 
 import (
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
@@ -14,12 +15,12 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 	cfg.Groups = []Group{{Name: "Work", Target: "work-vpn", Entries: []string{"work.example", "10.77.0.0/24"}}}
 	cfg.Connections = []Connection{{ID: "work-vpn", Type: ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "oc-work"}}}
 	cfg.OpenWrtScope = &OpenWrtScope{Ingress: "work-in", Group: "Work", DNSListen: "192.0.2.5:15354", DNSUpstream: "udp://10.77.0.53", TCPPort: 18082, ReplyMark: 12}
-	if err := cfg.Validate(); err != nil {
-		t.Fatal(err)
-	}
-	if got := cfg.Clone(); got.OpenWrtScope == nil || *got.OpenWrtScope != *cfg.OpenWrtScope || got.OpenWrtGroup().Target != "work-vpn" {
-		t.Fatalf("round trip lost scoped route: %+v", got.OpenWrtScope)
-	}
+	require.NoError(t, cfg.Validate())
+	got := cfg.Clone()
+	require.NotNil(t, got.OpenWrtScope, "round trip lost scoped route")
+	require.Equal(t, *cfg.OpenWrtScope, *got.OpenWrtScope, "round trip lost scoped route")
+	require.NotNil(t, got.OpenWrtGroup(), "round trip lost scoped route")
+	require.Equal(t, "work-vpn", got.OpenWrtGroup().Target, "round trip lost scoped route")
 	for _, tc := range []struct {
 		name, prefix, want string
 	}{
@@ -31,13 +32,9 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 			c.OpenWrtScope.DNSListen = "172.16.0.5:15354"
 			g := &c.Groups[0]
 			g.Entries = append(g.Entries, tc.prefix)
-			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("active prefix %q: wanted %q, got %v", tc.prefix, tc.want, err)
-			}
+			require.ErrorContains(t, c.Validate(), tc.want, "active prefix %q", tc.prefix)
 			g.DisabledEntries = []string{tc.prefix}
-			if err := c.Validate(); err != nil {
-				t.Fatalf("disabled prefix %q: %v", tc.prefix, err)
-			}
+			require.NoError(t, c.Validate(), "disabled prefix %q", tc.prefix)
 		})
 	}
 	for _, tc := range []struct {
@@ -89,9 +86,7 @@ func TestOpenWrtScopeValidationAndRoundTrip(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := cfg.Clone()
 			tc.edit(c)
-			if err := c.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("wanted %q, got %v", tc.want, err)
-			}
+			require.ErrorContains(t, c.Validate(), tc.want)
 		})
 	}
 }

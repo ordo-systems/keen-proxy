@@ -3,6 +3,8 @@ package model
 import (
 	"net/netip"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestParseEntryPrecedenceAndDiagnostics(t *testing.T) {
@@ -30,15 +32,11 @@ func TestParseEntryPrecedenceAndDiagnostics(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ParseEntry(tc.raw)
-			if got != tc.want {
-				t.Errorf("ParseEntry(%q) = %+v, want %+v", tc.raw, got, tc.want)
-			}
+			assert.Equal(t, tc.want, got, "ParseEntry(%q)", tc.raw)
 			if tc.err == "" {
-				if err != nil {
-					t.Errorf("ParseEntry(%q) error = %v, want nil", tc.raw, err)
-				}
-			} else if err == nil || err.Error() != tc.err {
-				t.Errorf("ParseEntry(%q) error = %v, want %q", tc.raw, err, tc.err)
+				assert.NoError(t, err, "ParseEntry(%q)", tc.raw)
+			} else {
+				assert.EqualError(t, err, tc.err, "ParseEntry(%q)", tc.raw)
 			}
 		})
 	}

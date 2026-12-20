@@ -1,8 +1,9 @@
 package model
 
 import (
-	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/require"
 )
 
 func TestDNSClientIPUpstream(t *testing.T) {
@@ -51,8 +52,10 @@ func TestDNSClientIPUpstream(t *testing.T) {
 			c.DNS.Route, c.DNS.ClientIPUpstream = tc.route, tc.target
 			c.DNS.Upstreams, c.DNS.Bootstrap = tc.upstreams, tc.pins
 			err := c.Validate()
-			if tc.valid && err != nil || !tc.valid && (err == nil || !strings.Contains(err.Error(), "dns.client_ip_upstream:")) {
-				t.Fatalf("Validate = %v, valid = %v", err, tc.valid)
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "dns.client_ip_upstream:")
 			}
 		})
 	}

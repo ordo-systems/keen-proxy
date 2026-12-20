@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNDMSRoutingProfilesKeepsLegacyWithEmptyMapping(t *testing.T) {
@@ -14,7 +15,5 @@ func TestNDMSRoutingProfilesKeepsLegacyWithEmptyMapping(t *testing.T) {
 	}
 	want := []model.NDMSProfile{{ID: "legacy-scope", AllGroups: true}}
 	got := slices.Collect(cfg.NDMSRoutingProfiles())
-	if !slices.Equal(got, want) {
-		t.Fatalf("routing profiles = %+v, want the legacy all-groups profile %+v", got, want)
-	}
+	require.Equal(t, want, got, "routing profiles should keep the legacy all-groups profile")
 }

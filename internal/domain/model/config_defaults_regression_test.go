@@ -1,8 +1,10 @@
 package model
 
 import (
-	"reflect"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfigDefaultsScalarsAndEmptyCollections(t *testing.T) {
@@ -53,9 +55,7 @@ func TestConfigDefaultsScalarsAndEmptyCollections(t *testing.T) {
 			cfg := tc.in
 			for pass := 1; pass <= 2; pass++ {
 				cfg.Defaults()
-				if !reflect.DeepEqual(cfg, tc.want) {
-					t.Errorf("pass %d: config = %+v, want %+v", pass, cfg, tc.want)
-				}
+				assert.Equal(t, tc.want, cfg, "pass %d", pass)
 			}
 		})
 	}
@@ -118,9 +118,7 @@ func TestConfigDefaultsLegacyNormalizationAndOwnership(t *testing.T) {
 			{"caller-owned connections", connections, wantConnections},
 			{"detached legacy payload", *legacy, TrustTunnel{Link: oldLink, Binary: "/synthetic/legacy-client", SocksPort: 3128}},
 		} {
-			if !reflect.DeepEqual(check.got, check.want) {
-				t.Errorf("pass %d: %s = %+v, want %+v", pass, check.name, check.got, check.want)
-			}
+			assert.Equal(t, check.want, check.got, "pass %d: %s", pass, check.name)
 		}
 	}
 }
@@ -134,23 +132,16 @@ func TestConfigDefaultsDatabasePriorityAndIndependence(t *testing.T) {
 	}}
 	for pass := 1; pass <= 2; pass++ {
 		cfg.Defaults()
-		if !reflect.DeepEqual(cfg.GeoIP, want) {
-			t.Errorf("pass %d: geoip = %+v, want %+v", pass, cfg.GeoIP, want)
-		}
+		assert.Equal(t, want, cfg.GeoIP, "pass %d: geoip", pass)
 	}
 
 	var first, second Config
 	first.Defaults()
 	second.Defaults()
-	if len(first.GeoIP.Databases) == 0 || len(second.GeoIP.Databases) == 0 {
-		t.Fatal("fresh database list is missing")
-	}
+	require.NotEmpty(t, first.GeoIP.Databases, "fresh database list is missing")
+	require.NotEmpty(t, second.GeoIP.Databases, "fresh database list is missing")
 	first.GeoIP.Databases[0].Enabled = false
 	first.Defaults()
-	if got := first.GeoIP.Databases[0]; got != (GeoIPDatabase{ID: "dbip"}) {
-		t.Errorf("edited dbip = %+v, want disabled dbip", got)
-	}
-	if got := second.GeoIP.Databases[0]; got != (GeoIPDatabase{ID: "dbip", Enabled: true}) {
-		t.Errorf("independent dbip = %+v, want enabled dbip", got)
-	}
+	assert.Equal(t, GeoIPDatabase{ID: "dbip"}, first.GeoIP.Databases[0], "edited dbip")
+	assert.Equal(t, GeoIPDatabase{ID: "dbip", Enabled: true}, second.GeoIP.Databases[0], "independent dbip")
 }

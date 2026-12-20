@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func assertGeoIPDiagnostics(t *testing.T, g GeoIP, want ...string) {
@@ -15,15 +17,11 @@ func assertGeoIPDiagnostics(t *testing.T, g GeoIP, want ...string) {
 	cfg.GeoIP = g
 	err := cfg.Validate()
 	if len(want) == 0 {
-		if err != nil {
-			t.Errorf("valid GeoIP settings rejected: %v", err)
-		}
+		assert.NoError(t, err, "valid GeoIP settings rejected")
 		return
 	}
 	wantText := "invalid configuration:\n  " + strings.Join(want, "\n  ")
-	if err == nil || err.Error() != wantText {
-		t.Errorf("GeoIP diagnostics:\n got: %v\nwant: %s", err, wantText)
-	}
+	assert.EqualError(t, err, wantText, "GeoIP diagnostics")
 }
 
 func TestGeoIPValidateRegressionOrder(t *testing.T) {

@@ -483,7 +483,9 @@ func TestExchangeDoHStaleRetrySharesContextBudget(t *testing.T) {
 
 	var dials atomic.Int32
 	var firstConn atomic.Pointer[staleWriteConn]
-	var retryDeadline atomic.Pointer[time.Time]
+	var retryMu sync.Mutex
+	var retryDeadlines []time.Time
+	var missingDeadline atomic.Bool
 	const budget = 150 * time.Millisecond
 	s := New(Config{
 		Upstreams:        []model.Upstream{u},
@@ -502,7 +504,11 @@ func TestExchangeDoHStaleRetrySharesContextBudget(t *testing.T) {
 				return wrapped, nil
 			}
 			if dl, ok := ctx.Deadline(); ok {
-				retryDeadline.Store(&dl)
+				retryMu.Lock()
+				retryDeadlines = append(retryDeadlines, dl)
+				retryMu.Unlock()
+			} else {
+				missingDeadline.Store(true)
 			}
 			select {
 			case <-ctx.Done():
@@ -518,6 +524,9 @@ func TestExchangeDoHStaleRetrySharesContextBudget(t *testing.T) {
 	if _, err := s.exchangeTransport(context.Background(), u, new(dns.Msg).SetQuestion("warm.example.", dns.TypeA), false, true); err != nil {
 		t.Fatalf("warm exchange failed: %v", err)
 	}
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("after warm exchange: dials = %d, want 1", got)
+	}
 	firstConn.Load().failWrite.Store(true)
 
 	callerDeadline := time.Now().Add(budget)
@@ -532,15 +541,27 @@ func TestExchangeDoHStaleRetrySharesContextBudget(t *testing.T) {
 	if !isExchangeTimeout(err) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("err = %v, want wrapped timeout/DeadlineExceeded", err)
 	}
-	if dials.Load() != 2 {
-		t.Fatalf("dials = %d, want 2", dials.Load())
+	if !strings.Contains(err.Error(), "DoH retry after stale pooled connection") {
+		t.Fatalf("err = %v, want stale-retry wrapped error", err)
 	}
-	gotDeadline := retryDeadline.Load()
-	if gotDeadline == nil {
+	// Under -race, net/http Transport.getConn can start a speculative background
+	// dial concurrently with idle-pool delivery before the stale retry dials.
+	if dials.Load() < 2 {
+		t.Fatalf("dials = %d, want at least 2", dials.Load())
+	}
+	if missingDeadline.Load() {
 		t.Fatal("retry dial context did not carry a deadline")
 	}
-	if gotDeadline.After(callerDeadline) {
-		t.Fatalf("retry dial deadline %v exceeded caller deadline %v", *gotDeadline, callerDeadline)
+	retryMu.Lock()
+	deadlines := append([]time.Time(nil), retryDeadlines...)
+	retryMu.Unlock()
+	if len(deadlines) == 0 {
+		t.Fatal("retry dial context did not record a deadline")
+	}
+	for _, gotDeadline := range deadlines {
+		if gotDeadline.After(callerDeadline) {
+			t.Fatalf("retry dial deadline %v exceeded caller deadline %v", gotDeadline, callerDeadline)
+		}
 	}
 	if elapsed > 3*budget {
 		t.Fatalf("stale retry exceeded caller budget: elapsed=%s, budget=%s", elapsed, budget)

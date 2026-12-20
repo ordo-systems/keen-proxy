@@ -37,6 +37,10 @@ Project-owned Go tests use `github.com/stretchr/testify`:
 - Pass contextual failure messages (`msgAndArgs`) when table cases, inputs, or loop indices aid diagnosis.
 - In allocation-counted benchmark hot loops (`b.ReportAllocs()`), guard error paths with an explicit `if` check before calling `require.FailNowf` so the happy path does not add assertion overhead.
 
+## Go linter
+
+Run `CGO_ENABLED=0 make lint` to run `golangci-lint` (configured in `.golangci.yml`) with the pinned Go toolchain across both the full-build tags and the lite-build tags for `internal/runtime/engine` and `internal/protocols/links`. The **Tests and builds** CI job runs `make lint` on every pull request. Override `GOLANGCI_LINT` to point at an already installed compatible binary.
+
 ## Go race detector
 
 Run `make test-race` to repeat the full-build and lite Go tests of `make test` with `-race`. The race detector requires cgo, so the target sets `CGO_ENABLED=1` and needs a C compiler on Linux. Race-instrumented tests run several times slower. The **Go race detector** CI job runs the same target on every pull request. In a release run it skips only a draft revision that is an ancestor of, or equal to, the last `main` commit before the target existed; a missing target on any later revision fails the job. It finds only races that the tests actually execute and does not cover router builds, which use `CGO_ENABLED=0`.

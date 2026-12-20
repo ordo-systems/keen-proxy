@@ -32,7 +32,8 @@ jobs:
         with:
           ref: ${{ inputs.source_ref || github.sha }}
           # The first parent of the pull request merge commit is its base.
-          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 1 }}
+          # Reusable release runs need full history for the pre-lint boundary check.
+          fetch-depth: ${{ inputs.source_ref != '' && '0' || (github.event_name == 'pull_request' && 2 || 1) }}
           persist-credentials: false
       - name: Check preset catalog freshness for version bumps
         if: github.event_name == 'pull_request' && github.base_ref == 'main'
@@ -85,6 +86,19 @@ jobs:
           bash test/package-e2e/run.sh
       - name: Go vet
         run: make vet
+      - name: Go lint
+        env:
+          SOURCE_REF: ${{ inputs.source_ref }}
+          BOUNDARY: d72999fcc1d0f002b0ad8c37fc2611050e82ae42
+        run: |
+          if [[ -n "$SOURCE_REF" ]]; then
+            git cat-file -e "$BOUNDARY^{commit}"
+            if git merge-base --is-ancestor HEAD "$BOUNDARY"; then
+              echo "::notice::$(git rev-parse HEAD) predates make lint; skipping golangci-lint."
+              exit 0
+            fi
+          fi
+          make lint
       - name: Frontend tests
         working-directory: web
         run: |

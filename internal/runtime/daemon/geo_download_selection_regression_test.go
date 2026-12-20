@@ -9,6 +9,7 @@ import (
 
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/geosrs"
 )
 
 func TestGeoDNSAnswerCandidatesRegression(t *testing.T) {
@@ -30,7 +31,7 @@ func TestGeoDNSAnswerCandidatesRegression(t *testing.T) {
 			want = append(want, netip.MustParseAddr(address))
 		}
 		q := dns.Question{Name: origin, Qtype: kind, Qclass: dns.ClassINET}
-		if got := geoAnswerIPs(q, answer); !reflect.DeepEqual(got, want) {
+		if got := geosrs.AnswerIPs(q, answer); !reflect.DeepEqual(got, want) {
 			t.Fatalf("answer candidates = %v, want %v", got, want)
 		}
 	}

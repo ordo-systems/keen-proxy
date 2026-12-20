@@ -8,10 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
+	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 const (
@@ -95,11 +96,11 @@ func TestRecoverProtectedApplyFailureLogsSanitizedReasons(t *testing.T) {
 			Connection: "fixture-peer",
 			Problems:   []string{rawLogLineBreaks},
 		}
-		d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+		d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
 			if cfg != previous {
 				t.Errorf("rollback read configuration = %p, want previous %p", cfg, previous)
 			}
-			return netfilter.Topology{}, rollbackProblem
+			return topology.Topology{}, rollbackProblem
 		}
 		failure := jump()
 		err, entry := d.recoverProtectedApplyFailureLocked(failure, applyRollbackCheckpoint{

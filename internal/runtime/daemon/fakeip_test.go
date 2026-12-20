@@ -15,11 +15,12 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/fakeip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 func TestFakeIPEligibilityUsesInstalledSourcesAndProtectedDestinations(t *testing.T) {
@@ -114,12 +115,12 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 			d.cfg.Groups = []model.Group{{Name: "selected", Target: model.TargetDirect, FakeIP: true, Entries: []string{"selected.test"}}}
 			d.cfg.Networks = []model.Network{{Name: "LAN", CIDR: "192.168.1.0/24", Mode: model.ModeSplit}}
 			d.cfg.Clients = []model.Client{{MAC: offMAC, Mode: model.ModeOff}}
-			topology := netfilter.Topology{
+			topo := topology.Topology{
 				PrimaryIfIndex: 12,
-				Ingress:        netfilter.IngressSelection{Interfaces: d.cfg.LAN.IngressInterfaces()},
+				Ingress:        topology.IngressSelection{Interfaces: d.cfg.LAN.IngressInterfaces()},
 			}
-			d.topology, d.dnsBoundIfIndex = topology, topology.PrimaryIfIndex
-			d.readTopology = func(*model.Config) (netfilter.Topology, error) { return topology, nil }
+			d.topology, d.dnsBoundIfIndex = topo, topo.PrimaryIfIndex
+			d.readTopology = func(*model.Config) (topology.Topology, error) { return topo, nil }
 			writeARP := func(withAlias bool) {
 				t.Helper()
 				table := "IP address HW type Flags HW address Mask Device\n"
@@ -132,7 +133,7 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 				}
 			}
 			writeARP(false)
-			d.neighbors = d.readNeighbors(topology.Ingress.Interfaces, false)
+			d.neighbors = d.readNeighbors(topo.Ingress.Interfaces, false)
 			out, err := d.compileLocked(nil)
 			if err != nil {
 				t.Fatal(err)
@@ -198,7 +199,7 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 				if update == "neighbors" {
 					writeARP(withAlias)
 				} else {
-					topology.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix(protected)}
+					topo.ProtectedPrefixes = []netip.Prefix{netip.MustParsePrefix(protected)}
 				}
 			}
 			assertDNS("before update", dns.RcodeSuccess, false)
@@ -231,10 +232,10 @@ func TestFakeIPWatchdogFencesDNSUntilFirewallRecovers(t *testing.T) {
 						t.Error("FakeIP could still answer while removing the now-ineligible ingress")
 					}
 				}
-				topology.PrimaryIfIndex = 0
-				topology.Ingress = netfilter.IngressSelection{
+				topo.PrimaryIfIndex = 0
+				topo.Ingress = topology.IngressSelection{
 					Interfaces: []string{},
-					Skipped:    []netfilter.IngressSkip{{Interface: "lan0", Reason: "provider default route"}},
+					Skipped:    []topology.IngressSkip{{Interface: "lan0", Reason: "provider default route"}},
 				}
 				d.checkFirewallEvent(t.Context(), "netfilter_hook")
 				_, applied, ok, _ := d.AppliedIngress()
@@ -266,8 +267,8 @@ func TestFakeIPPendingDNSRebindRepairsOnlyPoolGuard(t *testing.T) {
 		// On the next event the listener cannot bind and only the fence is gone.
 		runner := &fakeIPPoolGuardRunner{t: t, chain: index != 0, jump: index != 0}
 		d.opt.Firewall.Run = runner
-		d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-			return netfilter.Topology{PrimaryIfIndex: index}, nil
+		d.readTopology = func(*model.Config) (topology.Topology, error) {
+			return topology.Topology{PrimaryIfIndex: index}, nil
 		}
 		d.checkFirewallEvent(t.Context(), "netfilter_hook")
 		if !runner.reject || !runner.jump || !runner.verified {
@@ -316,14 +317,14 @@ func TestFakeIPBoundDNSStaysFencedAcrossFailedInstallAndRetry(t *testing.T) {
 	for _, pendingDetach := range []bool{false, true} {
 		runner.guard = fakeIPPoolGuardRunner{t: t}
 		d.planDetachPending = pendingDetach
-		d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-			return netfilter.Topology{}, errors.New("topology temporarily unavailable")
+		d.readTopology = func(*model.Config) (topology.Topology, error) {
+			return topology.Topology{}, errors.New("topology temporarily unavailable")
 		}
 		if _, ok := d.refreshTopologyLocked(t.Context()); ok || !runner.guard.verified {
 			t.Fatalf("pending detach %t: recovery did not restore the pool guard", pendingDetach)
 		}
 	}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) { return d.topology, nil }
+	d.readTopology = func(*model.Config) (topology.Topology, error) { return d.topology, nil }
 	runner.guard = fakeIPPoolGuardRunner{t: t}
 	if _, ok := d.refreshTopologyLocked(t.Context()); !ok || !runner.guard.verified || runner.full.applyCalls != 1 {
 		t.Fatal("bound-socket retry did not reconcile the independent guard before a full install")

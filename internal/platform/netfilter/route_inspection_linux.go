@@ -8,8 +8,6 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
-var errInvalidPolicyRule = topology.ErrInvalidPolicyRule
-
 type routeOpsAdapter struct{ routeOps }
 
 func (a routeOpsAdapter) DumpIPv4Rules(visit func([]byte) bool) error {
@@ -35,11 +33,6 @@ func (v *routeInspection) view() topology.RouteInspection {
 	}
 }
 
-func (v *routeInspection) routes(table int) ([]netlink.Route, error) {
-	tv := v.view()
-	return tv.Routes(table)
-}
-
 func (v *routeInspection) existingPolicyRule(want *netlink.Rule) (bool, error) {
 	tv := v.view()
 	found, err := tv.ExistingPolicyRule(want)
@@ -47,23 +40,7 @@ func (v *routeInspection) existingPolicyRule(want *netlink.Rule) (bool, error) {
 	return found, err
 }
 
-func (v *routeInspection) matchingPolicyRule(data []byte, want *netlink.Rule) (bool, error) {
-	tv := v.view()
-	matched, err := tv.MatchingPolicyRule(data, want)
-	v.retireRule = tv.RetireRule
-	return matched, err
-}
-
-func (v *routeInspection) defaultShadowsTProxy(table int, suppressDefault bool, suppressIfgroup int32) (bool, error) {
-	tv := v.view()
-	return tv.DefaultShadowsTProxy(table, suppressDefault, suppressIfgroup)
-}
-
 func (v *routeInspection) localDefault(want *netlink.Route) (found, occupied bool, err error) {
 	tv := v.view()
 	return tv.LocalDefault(want)
-}
-
-func findLocalDefault(routes []netlink.Route, want *netlink.Route) (index int, occupied bool) {
-	return topology.FindLocalDefault(routes, want)
 }

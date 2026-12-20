@@ -5,21 +5,19 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"net"
 	"net/http"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/geosrs"
 )
 
 // geoCheckEvery is how often the updater looks for databases whose check is due.
@@ -108,24 +106,12 @@ type geoState struct {
 
 // geoSource returns the download source of a database, or nil for local files.
 func geoSource(db model.GeoIPDatabase) geoip.Source {
-	if b, ok := geoip.FindBuiltin(db.ID); ok {
-		return b.Source
-	}
-	if db.URL != "" {
-		return geoip.URLSource{URL: db.URL}
-	}
-	return nil
+	return geosrs.GeoSource(db)
 }
 
 // geoOpenError explains why a database file could not be opened.
 func geoOpenError(db model.GeoIPDatabase, err error) string {
-	if geoSource(db) != nil && errors.Is(err, fs.ErrNotExist) {
-		return "database not downloaded yet"
-	}
-	if errors.Is(err, geoip.ErrInvalidTree) {
-		return "database failed validation: " + err.Error()
-	}
-	return "database failed to open: " + err.Error()
+	return geosrs.GeoOpenError(db, err)
 }
 
 func (d *Daemon) geoFile(db model.GeoIPDatabase) string {
@@ -511,67 +497,23 @@ func geoEnabled(cfg *model.Config, ids []string) bool {
 	return false
 }
 
-func (d *Daemon) legacyGeoPath() string { return filepath.Join(d.geoStore.Dir, "country.mmdb") }
-
 // adoptLegacyGeo preserves country routing until the first download succeeds.
-// If no local database references country.mmdb, it tries only the first enabled
-// downloadable country database, leaving the legacy file in place if that
-// destination already exists. Without update state, an adopted file is still
-// checked for updates right away.
 func (d *Daemon) adoptLegacyGeo(cfg *model.Config) {
-	legacy := d.legacyGeoPath()
-	g, err := geoip.Open(legacy)
+	id, err := geosrs.AdoptLegacyGeo(d.geoStore, cfg.GeoIP.Databases)
+	if id == "" {
+		return
+	}
 	if err != nil {
-		return
+		d.log.Warn("IP database migration failed", "id", id, "err", err)
+	} else {
+		d.log.Info("IP database migrated", "id", id)
 	}
-	g.Close()
-	for _, db := range cfg.GeoIP.Databases {
-		if db.File != "" && filepath.Clean(db.File) == legacy {
-			return // a local database still uses the file in place
-		}
-	}
-	for _, db := range cfg.GeoIP.Databases {
-		if !db.Enabled || db.IsCategory() || db.File != "" || geoSource(db) == nil {
-			continue
-		}
-		if path := d.geoStore.Path(db.ID); !fileExists(path) {
-			if err := os.Rename(legacy, path); err != nil {
-				d.log.Warn("IP database migration failed", "id", db.ID, "err", err)
-			} else {
-				d.log.Info("IP database migrated", "id", db.ID)
-			}
-		}
-		return
-	}
-}
-
-func fileExists(path string) bool {
-	_, err := os.Stat(path)
-	return err == nil
 }
 
 // pruneGeo removes downloads of deleted databases and the single-database
 // layout's country.mmdb unless a local database still points at a file.
 func (d *Daemon) pruneGeo(dbs []model.GeoIPDatabase) {
-	keep := map[string]bool{}
-	legacy := d.legacyGeoPath()
-	inUse := false
-	for _, db := range dbs {
-		keep[db.ID] = true
-		file := filepath.Clean(db.File)
-		inUse = inUse || file == legacy
-		// A local entry may point at a file downloaded under another ID.
-		if id, ok := strings.CutSuffix(file, ".mmdb"); ok && db.File != "" && filepath.Dir(file) == filepath.Clean(d.geoStore.Dir) {
-			keep[filepath.Base(id)] = true
-		}
-	}
-	if len(dbs) == 0 {
-		return
-	}
-	d.geoStore.Prune(keep)
-	if !inUse {
-		os.Remove(legacy)
-	}
+	geosrs.PruneGeo(d.geoStore, dbs)
 }
 
 // GeoDatabases reports every configured database in priority order,
@@ -631,10 +573,7 @@ func (d *Daemon) loadedGeoLocked() map[string]*geoip.DB {
 }
 
 func geoKind(db model.GeoIPDatabase) string {
-	if db.IsCategory() {
-		return geoip.KindCategory
-	}
-	return geoip.KindCountry
+	return geosrs.GeoKind(db)
 }
 
 // LookupGeo tests an address against the enabled databases, or against one

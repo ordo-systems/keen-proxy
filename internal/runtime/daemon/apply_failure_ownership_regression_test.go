@@ -9,11 +9,12 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/engine"
 )
 
 func newApplyFailureFixture(cfg *model.Config) *Daemon {
@@ -62,9 +63,9 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 				d := newApplyFailureFixture(cfg)
 				d.closed, d.runCtx = tc.closed, tc.runCtx
 				calls := 0
-				d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+				d.readTopology = func(*model.Config) (topology.Topology, error) {
 					calls++
-					return netfilter.Topology{}, errors.New("unexpected topology read")
+					return topology.Topology{}, errors.New("unexpected topology read")
 				}
 				err := run(d, canceled, cfg, true)
 				if !errors.Is(err, tc.want) || calls != 0 || d.live.Load() != cfg ||
@@ -81,9 +82,9 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 		topologyErr := errors.New("private topology detail")
 		var observed *model.Config
 		var candidateStrict bool
-		d.readTopology = func(candidate *model.Config) (netfilter.Topology, error) {
+		d.readTopology = func(candidate *model.Config) (topology.Topology, error) {
 			observed, candidateStrict = candidate, candidate.LAN.StrictIngress
-			return netfilter.Topology{}, topologyErr
+			return topology.Topology{}, topologyErr
 		}
 		err := run(d, actor, cfg, true)
 		if !errors.Is(err, topologyErr) || !errors.Is(err, errProtectionPreflight) ||
@@ -102,8 +103,8 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 			LAN:      model.LAN{ConfirmedLANs: map[string]string{"fixture-lan": "stale"}},
 			Firewall: model.Firewall{Backend: model.FirewallBackendNFTables},
 		}
-		d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-			return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{"fixture-lan"}},
+		d.readTopology = func(*model.Config) (topology.Topology, error) {
+			return topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{"fixture-lan"}},
 				LANConfirmationCandidates: map[string]string{"fixture-lan": "current"}}, nil
 		}
 		const reason = `lan.confirmed_lans: confirmation for "fixture-lan" is no longer current; reload interfaces and confirm again`
@@ -122,12 +123,12 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 		healthState := map[string]*health{"old": {known: true, ok: true}}
 		d.active, d.health = active, healthState
 		reads := 0
-		d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+		d.readTopology = func(*model.Config) (topology.Topology, error) {
 			reads++
 			if reads != 1 {
-				return netfilter.Topology{}, errors.New("unexpected rollback")
+				return topology.Topology{}, errors.New("unexpected rollback")
 			}
-			return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{"fixture-lan"}}}, nil
+			return topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{"fixture-lan"}}}, nil
 		}
 		candidate := *previous
 		candidate.Subscriptions = []model.Subscription{{ID: "fixture-feed", Selected: "new", ManualBackups: []string{"reserve"}}}
@@ -178,9 +179,9 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 				prev := &model.Config{}
 				d := newApplyFailureFixture(prev)
 				calls := 0
-				d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+				d.readTopology = func(*model.Config) (topology.Topology, error) {
 					calls++
-					return netfilter.Topology{}, errors.New("unexpected rollback")
+					return topology.Topology{}, errors.New("unexpected rollback")
 				}
 				failure := errors.Join(engine.ErrRestartDeferred, tc.failure, errors.New("private detail"))
 				err, entry := run(d, failure, applyRollbackCheckpoint{previous: prev})
@@ -196,9 +197,9 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 		prev := &model.Config{}
 		d := newApplyFailureFixture(prev)
 		calls := 0
-		d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+		d.readTopology = func(*model.Config) (topology.Topology, error) {
 			calls++
-			return netfilter.Topology{}, errors.New("unexpected rollback")
+			return topology.Topology{}, errors.New("unexpected rollback")
 		}
 		failure := fmt.Errorf("restart: %w", engine.ErrRestartDeferred)
 		err, entry := run(d, failure, applyRollbackCheckpoint{previous: prev})
@@ -224,12 +225,12 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 			d.planOn, d.planPending = livePlan, true
 			d.dnsPolicy, d.dnsBoundIfIndex = draft, 7 // policy only: no DNS socket was started
 			topologyReads, commands := 0, 0
-			d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+			d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
 				topologyReads++
 				if cfg != previous || commands != 0 {
 					t.Errorf("rollback read did not use the prior configuration before detaching")
 				}
-				return netfilter.Topology{}, errors.New("private rollback detail")
+				return topology.Topology{}, errors.New("private rollback detail")
 			}
 			d.opt.Firewall = &netfilter.Firewall{IPTables: "fixture-firewall", Run: applyFailureFixtureRunner(func(_ context.Context, input, name string, args ...string) error {
 				commands++

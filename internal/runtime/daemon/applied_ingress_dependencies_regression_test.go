@@ -6,6 +6,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestAppliedIngressWithPendingDependencies(t *testing.T) {
@@ -14,7 +15,7 @@ func TestAppliedIngressWithPendingDependencies(t *testing.T) {
 		cfg: &model.Config{LAN: model.LAN{Interface: lanName}},
 		interceptionRuntime: interceptionRuntime{
 			plan:                netfilter.Plan{Interfaces: []string{lanName}},
-			topology:            netfilter.Topology{Ingress: netfilter.IngressSelection{LegacyInterface: lanName}},
+			topology:            topology.Topology{Ingress: topology.IngressSelection{LegacyInterface: lanName}},
 			ingressInstalled:    true,
 			planOn:              true,
 			dependenciesPending: true,
@@ -22,7 +23,7 @@ func TestAppliedIngressWithPendingDependencies(t *testing.T) {
 	}
 
 	lan, ingress, known, _ := d.AppliedIngress()
-	if lan.Interface != lanName || known || !reflect.DeepEqual(ingress, netfilter.IngressSelection{}) {
+	if lan.Interface != lanName || known || !reflect.DeepEqual(ingress, topology.IngressSelection{}) {
 		t.Errorf("pending dependencies: LAN = %q, ingress = %+v, known = %t; want configured LAN and unknown ingress",
 			lan.Interface, ingress, known)
 	}
@@ -31,7 +32,7 @@ func TestAppliedIngressWithPendingDependencies(t *testing.T) {
 	d.dependenciesPending = false
 	d.mu.Unlock()
 	lan, ingress, known, _ = d.AppliedIngress()
-	want := netfilter.IngressSelection{Interfaces: []string{lanName}, LegacyInterface: lanName}
+	want := topology.IngressSelection{Interfaces: []string{lanName}, LegacyInterface: lanName}
 	if lan.Interface != lanName || !known || !reflect.DeepEqual(ingress, want) {
 		t.Errorf("ready dependencies: LAN = %q, ingress = %+v, known = %t; want configured LAN and %+v",
 			lan.Interface, ingress, known, want)

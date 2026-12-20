@@ -13,11 +13,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/ndms"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 // routerInterface identifies a kernel device. Label is optional display metadata;
@@ -60,19 +60,19 @@ func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "router interfaces unavailable")
 		return
 	}
-	topology := readInterfaceTopology()
+	ifaceTopo := readInterfaceTopology()
 	ndm, roles := readNDMInterfaces(r.Context(), links)
 	lan, applied, known, scopedIngress := s.interfaceIngressSnapshot()
-	rows := interfaceInventory(links, topology, ndm, lan, (*net.Interface).Addrs)
+	rows := interfaceInventory(links, ifaceTopo, ndm, lan, (*net.Interface).Addrs)
 	verifyDNSVPN := func(device string) bool { return daemon.VerifiedDNSRouterVPN(device, lan) }
-	rows = describeInterfaces(rows, links, topology, lan, roles, applied, known, verifyDNSVPN)
-	addLANConfirmationCandidates(rows, lan, scopedIngress, netfilter.ReadTopology)
+	rows = describeInterfaces(rows, links, ifaceTopo, lan, roles, applied, known, verifyDNSVPN)
+	addLANConfirmationCandidates(rows, lan, scopedIngress, topology.ReadTopology)
 	writeJSON(w, http.StatusOK, rows)
 }
 
-// Offer only a fresh netfilter candidate for an exact, present Linux ingress.
+// Offer only a fresh topology candidate for an exact, present Linux ingress.
 // The installed status and discovery warnings remain independent of this hint.
-func addLANConfirmationCandidates(rows []routerInterface, lan model.LAN, scopedIngress string, readTopology func(model.LAN) (netfilter.Topology, error)) {
+func addLANConfirmationCandidates(rows []routerInterface, lan model.LAN, scopedIngress string, readTopology func(model.LAN) (topology.Topology, error)) {
 	configured := lan.IngressInterfaces()
 	presentIngress := func(row routerInterface) bool {
 		return !row.Missing && row.Name != scopedIngress && slices.Contains(configured, row.Name)
@@ -80,7 +80,7 @@ func addLANConfirmationCandidates(rows []routerInterface, lan model.LAN, scopedI
 	if !slices.ContainsFunc(rows, presentIngress) {
 		return
 	}
-	topology, err := readTopology(lan)
+	topo, err := readTopology(lan)
 	for i := range rows {
 		row := &rows[i]
 		if !presentIngress(*row) {
@@ -90,7 +90,7 @@ func addLANConfirmationCandidates(rows []routerInterface, lan model.LAN, scopedI
 			row.LANConfirmationUnavailable = true
 			continue
 		}
-		candidate := topology.LANConfirmationCandidates[row.Name]
+		candidate := topo.LANConfirmationCandidates[row.Name]
 		if len(candidate) == 2*sha256.Size && strings.Trim(candidate, "0123456789abcdef") == "" {
 			row.LANConfirmationCandidate = candidate
 		}
@@ -98,7 +98,7 @@ func addLANConfirmationCandidates(rows []routerInterface, lan model.LAN, scopedI
 }
 
 // Keep the saved membership and installed snapshot in the same generation.
-func (s *Server) interfaceIngressSnapshot() (model.LAN, netfilter.IngressSelection, bool, string) {
+func (s *Server) interfaceIngressSnapshot() (model.LAN, topology.IngressSelection, bool, string) {
 	if source, ok := s.appliedIngressPort(); ok {
 		return source.AppliedIngress()
 	}
@@ -107,15 +107,15 @@ func (s *Server) interfaceIngressSnapshot() (model.LAN, netfilter.IngressSelecti
 		if cfg.OpenWrtScope != nil {
 			scopedIngress = cfg.OpenWrtScope.Ingress
 		}
-		return cfg.LAN, netfilter.IngressSelection{}, false, scopedIngress
+		return cfg.LAN, topology.IngressSelection{}, false, scopedIngress
 	}
-	return model.LAN{}, netfilter.IngressSelection{}, false, ""
+	return model.LAN{}, topology.IngressSelection{}, false, ""
 }
 
 // describeInterfaces keeps discovery hints separate from the daemon's installed state.
-func describeInterfaces(rows []routerInterface, links []net.Interface, topology interfaceTopology, lan model.LAN, roles wanroles.View, applied netfilter.IngressSelection, known bool, dnsVPN func(string) bool) []routerInterface {
+func describeInterfaces(rows []routerInterface, links []net.Interface, ifaceTopo interfaceTopology, lan model.LAN, roles wanroles.View, applied topology.IngressSelection, known bool, dnsVPN func(string) bool) []routerInterface {
 	ingress := lan.IngressInterfaces()
-	warnings, manualWAN, aliases := interfaceUplinkWarnings(links, topology, lan, roles.Protected)
+	warnings, manualWAN, aliases := interfaceUplinkWarnings(links, ifaceTopo, lan, roles.Protected)
 	wans := slices.DeleteFunc(lan.WANInterfaces(), func(name string) bool { return aliases[name] })
 	rows = appendMissingInterfaceRows(rows, links, slices.Concat(ingress, wans))
 	for i := range rows {
@@ -180,7 +180,7 @@ func interfaceDiscoveryWarning(row *routerInterface, configuredWAN bool, warning
 	return warning
 }
 
-func interfaceIngress(row routerInterface, selected bool, applied netfilter.IngressSelection, known bool) (string, string) {
+func interfaceIngress(row routerInterface, selected bool, applied topology.IngressSelection, known bool) (string, string) {
 	if !selected {
 		if row.Missing {
 			return "unselected", "Interface is missing and is not configured for interception."

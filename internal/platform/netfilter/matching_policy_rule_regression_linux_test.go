@@ -10,6 +10,8 @@ import (
 
 	"github.com/vishvananda/netlink/nl"
 	"golang.org/x/sys/unix"
+
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestMatchingPolicyRuleRegressionClassification(t *testing.T) {
@@ -69,8 +71,8 @@ func TestMatchingPolicyRuleRegressionClassification(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// These cases require no route lookup; no route operations are supplied.
-			view := routeInspection{}
-			matched, err := view.matchingPolicyRule(tc.data, want)
+			view := (&routeInspection{}).view()
+			matched, err := view.MatchingPolicyRule(tc.data, want)
 			checkPolicyRuleRegressionOutcome(t, matched, err, tc.matches, tc.err)
 		})
 	}
@@ -86,11 +88,11 @@ func TestMatchingPolicyRuleRegressionLegacyEncoding(t *testing.T) {
 	data = append(data, nl.NewRtAttr(unix.FRA_FWMARK, nl.Uint32Attr(mark)).Serialize()...)
 
 	allBits := ^uint32(0)
-	view := routeInspection{}
-	matched, err := view.matchingPolicyRule(data, want)
+	view := (&routeInspection{}).view()
+	matched, err := view.MatchingPolicyRule(data, want)
 	checkPolicyRuleRegressionOutcome(t, matched, err, false, "conflicting policy rule")
 	want.Mask = &allBits
-	matched, err = view.matchingPolicyRule(data, want)
+	matched, err = view.MatchingPolicyRule(data, want)
 	checkPolicyRuleRegressionOutcome(t, matched, err, true, "")
 }
 
@@ -149,8 +151,8 @@ func TestMatchingPolicyRuleRegressionIncompleteDump(t *testing.T) {
 			// A compatible entry must not hide a decoding error later in the dump.
 			view := routeInspection{ops: &routingFixture{rules: [][]byte{exact, tc.data}}}
 			matched, err := view.existingPolicyRule(want)
-			if matched || !errors.Is(err, errInvalidPolicyRule) {
-				t.Fatalf("existingPolicyRule = (%t, %v), want (false, %v)", matched, err, errInvalidPolicyRule)
+			if matched || !errors.Is(err, topology.ErrInvalidPolicyRule) {
+				t.Fatalf("existingPolicyRule = (%t, %v), want (false, %v)", matched, err, topology.ErrInvalidPolicyRule)
 			}
 		})
 	}

@@ -10,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/testutil"
 )
 
@@ -70,11 +72,11 @@ func TestScopeColdStartupListenerConflicts(t *testing.T) {
 			d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 			t.Cleanup(d.shutdown)
 			d.opt.NativeOpenWrt = true
-			d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-				return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+			d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+				return kmods.TProxyReadiness{State: kmods.TProxyReady}
 			}
-			d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
-				topology := netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()}}
+			d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
+				topology := topology.Topology{Ingress: topology.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()}}
 				if cfg.OpenWrtScope != nil {
 					topology.ScopeIfIndex = iface.Index
 				}

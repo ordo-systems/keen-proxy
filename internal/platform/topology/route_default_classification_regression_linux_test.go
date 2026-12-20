@@ -1,6 +1,6 @@
 //go:build linux
 
-package netfilter
+package topology
 
 import (
 	"net"
@@ -24,10 +24,10 @@ func TestRouteDefaultClassification(t *testing.T) {
 		{"specific_ipv4_destination", netlink.Route{Dst: v4Specific}, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := isDefaultRoute(tt.route); got != tt.isDefault {
+			if got := IsDefaultRoute(tt.route); got != tt.isDefault {
 				t.Errorf("default route = %t, want %t", got, tt.isDefault)
 			}
-			if got := isIPv4Default(tt.route); got != tt.ipv4Only {
+			if got := IsIPv4Default(tt.route); got != tt.ipv4Only {
 				t.Errorf("IPv4 default route = %t, want %t", got, tt.ipv4Only)
 			}
 		})

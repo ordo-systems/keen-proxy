@@ -8,6 +8,8 @@ import (
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestLocalDefaultMatchFieldEquality(t *testing.T) {
@@ -42,7 +44,7 @@ func TestLocalDefaultMatchFieldEquality(t *testing.T) {
 			if tt.edit != nil {
 				tt.edit(&route)
 			}
-			if got, _ := findLocalDefault([]netlink.Route{route}, &want); got != tt.wantIndex {
+			if got, _ := topology.FindLocalDefault([]netlink.Route{route}, &want); got != tt.wantIndex {
 				t.Errorf("local default index = %d, want %d", got, tt.wantIndex)
 			}
 		})

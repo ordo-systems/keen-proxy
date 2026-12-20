@@ -19,10 +19,11 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/testutil"
 )
 
@@ -106,8 +107,8 @@ func newMemoryDaemon(t *testing.T, path string, run netfilter.Runner) *Daemon {
 	})
 	// Unit fixtures use synthetic interface names; keep them eligible unless a
 	// test installs its own topology snapshot.
-	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()}}, nil
+	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()}}, nil
 	}
 	return d
 }
@@ -321,8 +322,8 @@ func TestProtectedApplyRestoresStagedMemoryLimitOnGuardFailure(t *testing.T) {
 	d := newMemoryDaemon(t, "", runner)
 	t.Cleanup(d.shutdown)
 	d.cfg = scopeRecoveryConfig(t, 10594)
-	topology := netfilter.Topology{
-		Ingress: netfilter.IngressSelection{Interfaces: d.cfg.LAN.IngressInterfaces()}, ScopeIfIndex: 2,
+	topology := topology.Topology{
+		Ingress: topology.IngressSelection{Interfaces: d.cfg.LAN.IngressInterfaces()}, ScopeIfIndex: 2,
 	}
 
 	d.mu.Lock()

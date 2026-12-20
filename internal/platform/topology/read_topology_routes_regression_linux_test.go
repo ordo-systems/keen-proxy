@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"errors"
@@ -55,7 +55,7 @@ func TestReadTopologyRoutesCollectsOrderedSnapshot(t *testing.T) {
 				}
 				return nil
 			}
-			got, err := readTopologyRoutes(list, tt.singleIngress)
+			got, err := ReadTopologyRoutes(list, tt.singleIngress)
 			if err != nil || !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("route snapshot = %v (%v), want %v", got, err, tt.want)
 			}
@@ -73,7 +73,7 @@ func TestReadTopologyRoutesCollectsOrderedSnapshot(t *testing.T) {
 			emit(local)
 			return wantErr
 		}
-		got, err := readTopologyRoutes(list, false)
+		got, err := ReadTopologyRoutes(list, false)
 		if got != nil || err != wantErr || !slices.Equal(families, []int{netlink.FAMILY_V4}) {
 			t.Fatalf("want original IPv4 error and no partial snapshot or IPv6 query, got %v (%v), families %v", got, err, families)
 		}
@@ -90,7 +90,7 @@ func TestReadTopologyRoutesCollectsOrderedSnapshot(t *testing.T) {
 			emit(ipv6Default)
 			return unix.EIO
 		}
-		got, err := readTopologyRoutes(list, false)
+		got, err := ReadTopologyRoutes(list, false)
 		if got != nil || !errors.Is(err, unix.EIO) || !strings.Contains(err.Error(), "read IPv6 default routes") ||
 			!slices.Equal(families, []int{netlink.FAMILY_V4, netlink.FAMILY_V6}) {
 			t.Fatalf("want no partial snapshot and a wrapped IPv6 error, got %v (%v), families %v", got, err, families)

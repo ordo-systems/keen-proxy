@@ -9,19 +9,19 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 )
 
 func TestModuleAutoloadEntrySettings(t *testing.T) {
 	for _, tc := range []struct {
 		feature, sibling string
-		status           netfilter.KernelModules
+		status           kmods.KernelModules
 	}{
-		{"guard", "tproxy", netfilter.KernelModules{
-			Guard: netfilter.GuardModuleStatus{KernelModuleStatus: netfilter.KernelModuleStatus{CanAutoload: true}},
+		{"guard", "tproxy", kmods.KernelModules{
+			Guard: kmods.GuardModuleStatus{KernelModuleStatus: kmods.KernelModuleStatus{CanAutoload: true}},
 		}},
-		{"tproxy", "guard", netfilter.KernelModules{
-			TProxy: netfilter.KernelModuleStatus{CanAutoload: true},
+		{"tproxy", "guard", kmods.KernelModules{
+			TProxy: kmods.KernelModuleStatus{CanAutoload: true},
 		}},
 	} {
 		t.Run(tc.feature, func(t *testing.T) {
@@ -36,7 +36,7 @@ func TestModuleAutoloadEntrySettings(t *testing.T) {
 			}
 			d := newModuleAutoloadEntryDaemon(t, path)
 			probes := 0
-			d.moduleDiagnostics = func(context.Context) netfilter.KernelModules {
+			d.moduleDiagnostics = func(context.Context) kmods.KernelModules {
 				probes++
 				return tc.status
 			}
@@ -87,11 +87,11 @@ func TestModuleAutoloadEntryErrorOrder(t *testing.T) {
 		want        error
 		detail      string
 	}{
-		{"firmware before directory", true, true, "missing", netfilter.ErrModuleNotLoadable, "feature must be registered"},
+		{"firmware before directory", true, true, "missing", kmods.ErrModuleNotLoadable, "feature must be registered"},
 		{"enable missing directory", true, false, "missing", os.ErrNotExist, "open autoload marker directory"},
 		{"disable missing directory", false, false, "missing", nil, ""},
 		{"disable blocked directory", false, false, "file", nil, "open autoload marker directory"},
-		{"disable unset path", false, false, "unset", netfilter.ErrModuleNotLoadable, ""},
+		{"disable unset path", false, false, "unset", kmods.ErrModuleNotLoadable, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := filepath.Join(savedConfigDir(t), "parent", "config.yaml")
@@ -102,15 +102,15 @@ func TestModuleAutoloadEntryErrorOrder(t *testing.T) {
 				path = ""
 			}
 			d := newModuleAutoloadEntryDaemon(t, path)
-			d.moduleDiagnostics = func(context.Context) netfilter.KernelModules {
+			d.moduleDiagnostics = func(context.Context) kmods.KernelModules {
 				if !tc.enabled {
 					t.Error("disable queried firmware")
 				}
-				return netfilter.KernelModules{
-					Guard: netfilter.GuardModuleStatus{KernelModuleStatus: netfilter.KernelModuleStatus{
+				return kmods.KernelModules{
+					Guard: kmods.GuardModuleStatus{KernelModuleStatus: kmods.KernelModuleStatus{
 						State: "registered", CanLoad: true, CanAutoload: !tc.unsupported,
 					}},
-					TProxy: netfilter.KernelModuleStatus{CanAutoload: true},
+					TProxy: kmods.KernelModuleStatus{CanAutoload: true},
 				}
 			}
 			ctx := WithActor(t.Context(), Actor{Who: "operator", From: "settings"})
@@ -156,13 +156,13 @@ func TestModuleAutoloadEntryCancellation(t *testing.T) {
 			defer stop()
 			d.runCtx = runCtx
 			probes := 0
-			d.moduleDiagnostics = func(context.Context) netfilter.KernelModules {
+			d.moduleDiagnostics = func(context.Context) kmods.KernelModules {
 				probes++
 				if tc.stop {
 					stop()
 				}
 				cancel()
-				return netfilter.KernelModules{}
+				return kmods.KernelModules{}
 			}
 			if !tc.during {
 				cancel()
@@ -222,9 +222,9 @@ func TestModuleAutoloadEntryFailedMarkerChange(t *testing.T) {
 				t.Fatal(err)
 			}
 			d := newModuleAutoloadEntryDaemon(t, path)
-			d.moduleDiagnostics = func(context.Context) netfilter.KernelModules {
-				return netfilter.KernelModules{Guard: netfilter.GuardModuleStatus{
-					KernelModuleStatus: netfilter.KernelModuleStatus{CanAutoload: true},
+			d.moduleDiagnostics = func(context.Context) kmods.KernelModules {
+				return kmods.KernelModules{Guard: kmods.GuardModuleStatus{
+					KernelModuleStatus: kmods.KernelModuleStatus{CanAutoload: true},
 				}}
 			}
 			ctx := WithActor(t.Context(), Actor{Who: "operator", From: "settings"})

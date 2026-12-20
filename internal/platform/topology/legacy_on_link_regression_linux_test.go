@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"net"
@@ -39,7 +39,7 @@ func TestTopologyLegacyCountsUnrelatedMultipathByTableAndFamily(t *testing.T) {
 				Family: tt.family, Table: tt.table, Type: unix.RTN_UNICAST,
 				MultiPath: []*netlink.NexthopInfo{{LinkIndex: 3}, {LinkIndex: 4}},
 			}
-			got, err := topologyFromSnapshot(links, []netlink.Route{direct, other}, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
+			got, err := FromSnapshot(links, []netlink.Route{direct, other}, addrs, nil, wanroles.View{}, lan, nil, true, true, "")
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -11,10 +11,12 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
+	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
 type scopeRecoveryRunner struct {
@@ -72,14 +74,14 @@ func scopeRecoveryConfig(t *testing.T, tcpPort uint16) *model.Config {
 	return cfg
 }
 
-func scopeRecoveryDaemon(t *testing.T, tcpPort uint16, guarded bool) (*Daemon, *scopeRecoveryRunner, netfilter.Topology) {
+func scopeRecoveryDaemon(t *testing.T, tcpPort uint16, guarded bool) (*Daemon, *scopeRecoveryRunner, topology.Topology) {
 	t.Helper()
 	runner := &scopeRecoveryRunner{}
 	d := newMemoryDaemon(t, "", runner)
 	t.Cleanup(d.shutdown)
 	d.cfg = scopeRecoveryConfig(t, tcpPort)
-	topology := netfilter.Topology{
-		Ingress: netfilter.IngressSelection{Interfaces: d.cfg.LAN.IngressInterfaces()}, ScopeIfIndex: 2,
+	topology := topology.Topology{
+		Ingress: topology.IngressSelection{Interfaces: d.cfg.LAN.IngressInterfaces()}, ScopeIfIndex: 2,
 	}
 	active, err := d.compileConfigLocked(d.cfg, topology, ndmsRouting{})
 	if err != nil {
@@ -123,7 +125,7 @@ func startScopeRecoveryDNS(t *testing.T, d *Daemon) *dnsfront.Server {
 	return server
 }
 
-func assertGuardedScopeWithOrdinaryCore(t *testing.T, d *Daemon, runner *scopeRecoveryRunner, topology netfilter.Topology) {
+func assertGuardedScopeWithOrdinaryCore(t *testing.T, d *Daemon, runner *scopeRecoveryRunner, topology topology.Topology) {
 	t.Helper()
 	if !d.planOn || d.planPending || d.dependenciesPending || !d.plan.ScopeGuardOnly ||
 		d.dnsScoped != nil || d.scopeBoundIfIndex != 0 || runner.detaches != 0 ||
@@ -210,14 +212,14 @@ func TestScopeTopologyCarrierConflictDropsScopedTCPAndRetriesOnReturn(t *testing
 }
 
 func TestScopeTopologyProviderIngressDropsScopedTCPAndRetriesOnReturn(t *testing.T) {
-	d, runner, topology := scopeRecoveryDaemon(t, freeTCPPort(t), false)
-	ifIndex := topology.ScopeIfIndex
-	topology.ScopeIfIndex = 0
-	topology.Ingress = netfilter.IngressSelection{
+	d, runner, topo := scopeRecoveryDaemon(t, freeTCPPort(t), false)
+	ifIndex := topo.ScopeIfIndex
+	topo.ScopeIfIndex = 0
+	topo.Ingress = topology.IngressSelection{
 		Interfaces: []string{"br-home"},
-		Skipped:    []netfilter.IngressSkip{{Interface: "br-work", Reason: "provider default route"}},
+		Skipped:    []topology.IngressSkip{{Interface: "br-work", Reason: "provider default route"}},
 	}
-	topology.ProtectedInterfaces = map[string]string{"br-work": "provider default route"}
+	topo.ProtectedInterfaces = map[string]string{"br-work": "provider default route"}
 	noProbe := func(context.Context, *netfilter.OpenWrtScopePlan, int) error {
 		t.Fatal("attempted to rebind scoped TCP on protected ingress")
 		return nil
@@ -226,21 +228,21 @@ func TestScopeTopologyProviderIngressDropsScopedTCPAndRetriesOnReturn(t *testing
 		t.Fatal("attempted to bind scoped DNS before the scope was usable")
 		return nil
 	}
-	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, noProbe, noDNS); !ok {
+	if _, ok := d.reconcileTopologyLocked(t.Context(), topo, noProbe, noDNS); !ok {
 		t.Fatal("protected ingress interrupted ordinary reconciliation")
 	}
-	assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
+	assertGuardedScopeWithOrdinaryCore(t, d, runner, topo)
 	_, applied, ok, scopeIngress := d.AppliedIngress()
 	if !ok || !slices.Equal(applied.Interfaces, []string{"br-home"}) || applied.Reason("br-work") == "" ||
 		scopeIngress != "br-work" {
 		t.Fatalf("unexpected applied ingress for protected scope: %+v (known=%t, scope=%q)", applied, ok, scopeIngress)
 	}
 
-	topology.ScopeIfIndex = ifIndex
-	topology.ProtectedInterfaces = nil
-	topology.Ingress = netfilter.IngressSelection{Interfaces: []string{"br-home", "br-work"}}
+	topo.ScopeIfIndex = ifIndex
+	topo.ProtectedInterfaces = nil
+	topo.Ingress = topology.IngressSelection{Interfaces: []string{"br-home", "br-work"}}
 	probes := 0
-	if _, ok := d.reconcileTopologyLocked(t.Context(), topology, func(_ context.Context, _ *netfilter.OpenWrtScopePlan, index int) error {
+	if _, ok := d.reconcileTopologyLocked(t.Context(), topo, func(_ context.Context, _ *netfilter.OpenWrtScopePlan, index int) error {
 		probes++
 		if index != ifIndex {
 			t.Errorf("scoped TCP retried on index %d, want %d", index, ifIndex)
@@ -249,7 +251,7 @@ func TestScopeTopologyProviderIngressDropsScopedTCPAndRetriesOnReturn(t *testing
 	}, noDNS); !ok || probes != 1 {
 		t.Fatalf("eligible scope did not retry TCP binding: ok=%t probes=%d", ok, probes)
 	}
-	assertGuardedScopeWithOrdinaryCore(t, d, runner, topology)
+	assertGuardedScopeWithOrdinaryCore(t, d, runner, topo)
 	if !strings.Contains(runner.restoreInput, "-A KEENPROXY_TCP -i br-work -s 192.168.7.0/24 -p tcp -j REDIRECT") {
 		t.Fatal("ordinary interception did not return on the now-eligible scope ingress")
 	}
@@ -299,12 +301,12 @@ func checkScopeActivationRejectsUnavailable(t *testing.T, reason string, carrier
 	runner := &scopeRecoveryRunner{}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), runner)
 	t.Cleanup(d.shutdown)
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyReady}
 	}
-	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{
-			Ingress:              netfilter.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()},
+	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
+		return topology.Topology{
+			Ingress:              topology.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()},
 			ScopeUnavailable:     reason,
 			ScopeCarrierConflict: carrierConflict,
 		}, nil
@@ -338,8 +340,8 @@ func TestScopeStartupRetriesOrphanCleanupBeforeManagementReadiness(t *testing.T)
 	t.Cleanup(d.shutdown)
 	d.opt.NativeOpenWrt = true
 	d.readNDMS = nil
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyUnavailable}
 	}
 	signals := 0
 	d.opt.OnStartupBlocked = func() {

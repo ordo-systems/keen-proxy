@@ -46,8 +46,8 @@ func TestDefaultShadowsTProxyRegression(t *testing.T) {
 			f := &routingFixture{routes: tc.routes, links: map[int]netlink.Link{
 				2: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Index: 2, Group: 3}},
 			}}
-			view := routeInspection{ops: f}
-			shadows, err := view.defaultShadowsTProxy(table, tc.suppressDefault, tc.suppressGroup)
+			view := (&routeInspection{ops: f}).view()
+			shadows, err := view.DefaultShadowsTProxy(table, tc.suppressDefault, tc.suppressGroup)
 			if shadows != tc.shadows || err != nil {
 				t.Fatalf("defaultShadowsTProxy = (%t, %v), want (%t, nil)", shadows, err, tc.shadows)
 			}
@@ -56,11 +56,11 @@ func TestDefaultShadowsTProxyRegression(t *testing.T) {
 
 	t.Run("missing selected link keeps its rule and table context", func(t *testing.T) {
 		want := (TProxyRoute{Mark: 0x400, Table: 101}).rule()
-		view := routeInspection{ops: &routingFixture{routes: []netlink.Route{unicast}}}
+		view := (&routeInspection{ops: &routingFixture{routes: []netlink.Route{unicast}}}).view()
 		data := policyRuleMessage(unix.FR_ACT_TO_TBL, table, 0x400, 0x400, 10099,
 			nl.NewRtAttr(unix.FRA_SUPPRESS_IFGROUP, nl.Uint32Attr(3)))
 
-		matched, err := view.matchingPolicyRule(data, want)
+		matched, err := view.MatchingPolicyRule(data, want)
 		wantDiagnostic := "inspect table 254 for policy rule at priority 10099: " + unix.ENODEV.Error()
 		if matched || !errors.Is(err, unix.ENODEV) || err.Error() != wantDiagnostic {
 			t.Fatalf("matchingPolicyRule = (%t, %v), want (false, %q) wrapping ENODEV", matched, err, wantDiagnostic)

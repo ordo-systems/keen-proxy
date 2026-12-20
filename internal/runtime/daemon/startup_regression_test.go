@@ -7,9 +7,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func TestStartupPreservesFirstBlockerWhileReportingMissingAssets(t *testing.T) {
@@ -19,11 +21,11 @@ func TestStartupPreservesFirstBlockerWhileReportingMissingAssets(t *testing.T) {
 	cfg.Groups = []model.Group{{Name: "Test group", Target: model.TargetDirect, NativeRuleSets: []string{"test-set"}}}
 	d := newMemoryDaemon(t, writeSavedConfig(t, cfg), &recoveryFirewall{})
 	t.Cleanup(d.shutdown)
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable, Reason: "target_not_registered"}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyUnavailable, Reason: "target_not_registered"}
 	}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{}, errors.New("topology unavailable")
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{}, errors.New("topology unavailable")
 	}
 
 	d.mu.Lock()
@@ -53,8 +55,8 @@ func TestStartupEnrollmentDoesNotMaskUnrelatedActivationFailure(t *testing.T) {
 	d := newMemoryDaemon(t, path, &recoveryFirewall{})
 	t.Cleanup(d.shutdown)
 	d.moduleAutoload = func(context.Context, string) (bool, error) { return true, nil }
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyReady}
 	}
 	d.opt.OnStartupBlocked = func() { t.Error("reported readiness for an unrelated activation failure") }
 	failure := errors.New("DNS listener unavailable")

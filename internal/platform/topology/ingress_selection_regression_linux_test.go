@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"errors"
@@ -32,7 +32,7 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 		}
 		addrErr := map[int]error{3: addrUnavailable, 4: addrUnavailable}
 		protected := map[string]string{"provider": "configured WAN interface"}
-		got := ingressSelection(links, addrs, addrErr, lan, protected, false)
+		got := SelectIngress(links, addrs, addrErr, lan, protected, false)
 		check(t, got, []string{"br-home", "br-work"}, []IngressSkip{
 			{Interface: "provider", Reason: "configured WAN interface"},
 			{Interface: "br-read", Reason: "IPv4 address unavailable: synthetic address read failure"},
@@ -51,7 +51,7 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 		lan := model.LAN{Interface: "missing-protected", AdditionalInterfaces: []string{"read-failed", "loop-other"}}
 		addrs := map[int][]netlink.Addr{7: {testIPv4("127.0.0.1/8")}}
 		protected := map[string]string{"missing-protected": "provider veto"}
-		check(t, ingressSelection(links, addrs, map[int]error{8: addrUnavailable}, lan, protected, true), nil, []IngressSkip{
+		check(t, SelectIngress(links, addrs, map[int]error{8: addrUnavailable}, lan, protected, true), nil, []IngressSkip{
 			{Interface: "missing-protected", Reason: "provider veto"},
 			{Interface: "read-failed", Reason: "IPv4 address unavailable: synthetic address read failure"},
 			{Interface: "loop-other", Reason: "loopback interface"},
@@ -65,11 +65,11 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 		lan := model.LAN{Interface: "lo"}
 		addrs := map[int][]netlink.Addr{1: {testIPv4("127.0.0.1/8")}}
 		addrErr := map[int]error{1: addrUnavailable}
-		check(t, ingressSelection(links, addrs, addrErr, lan, nil, false), nil,
+		check(t, SelectIngress(links, addrs, addrErr, lan, nil, false), nil,
 			[]IngressSkip{{Interface: "lo", Reason: "loopback interface"}})
-		check(t, ingressSelection(links, addrs, addrErr, lan, nil, true), nil,
+		check(t, SelectIngress(links, addrs, addrErr, lan, nil, true), nil,
 			[]IngressSkip{{Interface: "lo", Reason: "IPv4 address unavailable: synthetic address read failure"}})
-		check(t, ingressSelection(links, addrs, nil, lan, nil, true), []string{"lo"}, nil)
+		check(t, SelectIngress(links, addrs, nil, lan, nil, true), []string{"lo"}, nil)
 	})
 
 	t.Run("unusable addresses do not hide usable IPv4", func(t *testing.T) {
@@ -83,7 +83,7 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 			2: unusable,
 			3: append(slices.Clone(unusable), testIPv4("198.51.100.1/24")),
 		}
-		check(t, ingressSelection(links, addrs, nil, lan, nil, false), []string{"br-work"},
+		check(t, SelectIngress(links, addrs, nil, lan, nil, false), []string{"br-work"},
 			[]IngressSkip{{Interface: "br-home", Reason: "no IPv4 address"}})
 	})
 
@@ -93,8 +93,8 @@ func TestIngressSelectionRetainsOrderedDecisions(t *testing.T) {
 		numbered := testLink("bridge", 8, "br-home", 0)
 		addrs := map[int][]netlink.Addr{8: {testIPv4("192.0.2.1/24")}}
 		lan := model.LAN{Interface: "br-home"}
-		check(t, ingressSelection([]netlink.Link{loop, numbered}, addrs, nil, lan, nil, false), []string{"br-home"}, nil)
-		check(t, ingressSelection([]netlink.Link{numbered, loop}, addrs, nil, lan, nil, false), nil,
+		check(t, SelectIngress([]netlink.Link{loop, numbered}, addrs, nil, lan, nil, false), []string{"br-home"}, nil)
+		check(t, SelectIngress([]netlink.Link{numbered, loop}, addrs, nil, lan, nil, false), nil,
 			[]IngressSkip{{Interface: "br-home", Reason: "loopback interface"}})
 	})
 }

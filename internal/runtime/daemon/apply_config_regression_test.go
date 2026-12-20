@@ -9,7 +9,8 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestApplyStopsBeforeTopologyWhenDaemonStopsDuringPreflight(t *testing.T) {
@@ -26,13 +27,13 @@ func TestApplyStopsBeforeTopologyWhenDaemonStopsDuringPreflight(t *testing.T) {
 	runCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	d.runCtx = runCtx
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
 		stop()
-		return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+		return kmods.TProxyReadiness{State: kmods.TProxyReady}
 	}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
 		t.Error("Apply read topology after the daemon stopped")
-		return netfilter.Topology{}, errors.New("synthetic topology failure")
+		return topology.Topology{}, errors.New("synthetic topology failure")
 	}
 
 	next := d.Config()

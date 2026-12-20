@@ -7,7 +7,7 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
 )
 
@@ -43,7 +43,7 @@ func TestDescribeInterfacesRegression(t *testing.T) {
 			{Index: 4, Name: "wg-manual"},
 			{Index: 5, Name: "kernel-only"},
 		}
-		topology := interfaceTopology{
+		ifaceTopo := interfaceTopology{
 			links: map[int]kernelInterface{
 				2: {name: "wan0"},
 				3: {name: "alias-device", aliases: []string{"alias-only"}},
@@ -60,13 +60,13 @@ func TestDescribeInterfacesRegression(t *testing.T) {
 				"ghost-lan": "unseen firmware",
 			},
 		}
-		applied := netfilter.IngressSelection{
+		applied := topology.IngressSelection{
 			Interfaces:      []string{"lan-active", "lan-ordinary", "lan-skipped", "ghost-lan", "plain"},
-			Skipped:         []netfilter.IngressSkip{{Interface: "lan-skipped", Reason: "snapshot skip"}},
+			Skipped:         []topology.IngressSkip{{Interface: "lan-skipped", Reason: "snapshot skip"}},
 			LegacyInterface: "lan-active",
 		}
 		var verified []string
-		got := describeInterfaces(rows, links, topology, lan, roles, applied, true, func(name string) bool {
+		got := describeInterfaces(rows, links, ifaceTopo, lan, roles, applied, true, func(name string) bool {
 			verified = append(verified, name)
 			return name == "wg-policy"
 		})
@@ -124,7 +124,7 @@ func TestDescribeInterfacesRegression(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				rows := make([]routerInterface, 1, tc.capacity)
 				rows[0] = original
-				got := describeInterfaces(rows, nil, interfaceTopology{}, lan, wanroles.View{}, netfilter.IngressSelection{}, false, func(name string) bool {
+				got := describeInterfaces(rows, nil, interfaceTopology{}, lan, wanroles.View{}, topology.IngressSelection{}, false, func(name string) bool {
 					t.Errorf("unexpected DNS VPN verification of %q", name)
 					return false
 				})

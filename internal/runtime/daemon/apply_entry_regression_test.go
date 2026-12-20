@@ -13,10 +13,11 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/catalog"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 var errApplyEntryTopology = errors.New("fixture topology unavailable")
@@ -43,11 +44,11 @@ func applyEntryFixture(t *testing.T) (*Daemon, *model.Config) {
 		t.Error("unexpected inventory read")
 		return nil, nil
 	}
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{}, errApplyEntryTopology
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{}, errApplyEntryTopology
 	}
-	d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
-		return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+	d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
+		return kmods.TProxyReadiness{State: kmods.TProxyReady}
 	}
 	d.saveConfig = func(string, *model.Config) error {
 		t.Error("pre-listener failure attempted to save a draft")
@@ -97,9 +98,9 @@ func TestApplyEntryErrorPriority(t *testing.T) {
 			var detail, reason string
 			wantRevision := "fixture:1"
 			inventoryReads, topologyReads := 0, 0
-			d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+			d.readTopology = func(*model.Config) (topology.Topology, error) {
 				topologyReads++
-				return netfilter.Topology{}, errApplyEntryTopology
+				return topology.Topology{}, errApplyEntryTopology
 			}
 			d.readDirectSources = func() ([]DirectSourceAddress, error) {
 				inventoryReads++
@@ -306,13 +307,13 @@ func TestApplyEntryCandidateOwnershipOnFailedTopology(t *testing.T) {
 		ID: "carrier", Type: model.ConnSingBox, Outbound: map[string]any{"type": "direct", "bind_interface": "work-tunnel"},
 	}}
 	var staged *model.Config
-	d.readTopology = func(candidate *model.Config) (netfilter.Topology, error) {
+	d.readTopology = func(candidate *model.Config) (topology.Topology, error) {
 		staged = candidate
 		if d.mu.TryLock() {
 			d.mu.Unlock()
 			t.Error("topology validation escaped the configuration transaction")
 		}
-		return netfilter.Topology{}, errApplyEntryTopology
+		return topology.Topology{}, errApplyEntryTopology
 	}
 	if err := d.Apply(t.Context(), draft); !errors.Is(err, errApplyEntryTopology) {
 		t.Fatalf("Apply returned %v, want topology failure", err)
@@ -343,12 +344,12 @@ func TestApplyEntryFailedPublicationKeepsPriorDiskAndSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 	var visited []string
-	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
 		visited = append(visited, cfg.LAN.Interface)
 		if cfg.LAN.Interface == priorLAN {
-			return netfilter.Topology{}, errApplyEntryTopology
+			return topology.Topology{}, errApplyEntryTopology
 		}
-		return netfilter.Topology{}, nil
+		return topology.Topology{}, nil
 	}
 	var rollback *ApplyRollbackError
 	var publish *os.PathError

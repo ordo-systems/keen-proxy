@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/sagernet/sing-box/common/srs"
 	"github.com/sagernet/sing-box/option"
 )
@@ -118,8 +118,8 @@ func TestNativeSRSRestartRecoveryWithUnavailableTopology(t *testing.T) {
 	d := newDaemon()
 	t.Cleanup(d.shutdown)
 	probe := d.readTopology
-	d.readTopology = func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{}, errors.New("topology unavailable")
+	d.readTopology = func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{}, errors.New("topology unavailable")
 	}
 	if blocked, err := start(d); err != nil || blocked == nil {
 		t.Fatalf("cold start with two failures: blocked=%v err=%v", blocked != nil, err)

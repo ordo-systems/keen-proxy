@@ -11,6 +11,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 const firewallVerifyRetryDelay = 250 * time.Millisecond
@@ -28,7 +29,7 @@ const firewallRemoveTimeout = 10 * time.Second
 
 // AppliedIngress snapshots the configured LAN, installed interception, and
 // configured scope ingress together. A known plan can have no eligible interfaces.
-func (d *Daemon) AppliedIngress() (model.LAN, netfilter.IngressSelection, bool, string) {
+func (d *Daemon) AppliedIngress() (model.LAN, topology.IngressSelection, bool, string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	var lan model.LAN
@@ -41,9 +42,9 @@ func (d *Daemon) AppliedIngress() (model.LAN, netfilter.IngressSelection, bool, 
 	}
 	if !d.ingressInstalled || !d.planOn || d.planPending || d.planDetachPending ||
 		d.dependenciesPending || d.rollbackPending != nil || d.startupBlocked != nil {
-		return lan, netfilter.IngressSelection{}, false, scopeIngress
+		return lan, topology.IngressSelection{}, false, scopeIngress
 	}
-	return lan, netfilter.IngressSelection{
+	return lan, topology.IngressSelection{
 		Interfaces:      slices.Clone(d.plan.Interfaces),
 		Skipped:         slices.Clone(d.topology.Ingress.Skipped),
 		LegacyInterface: d.topology.Ingress.LegacyInterface,

@@ -12,8 +12,10 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 	"github.com/ordo-systems/keen-proxy/internal/platform/routertime"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
@@ -23,11 +25,11 @@ import (
 // Lock ownership: initialized once in New (or by tests before concurrent access)
 // and read-only during daemon operation; no lock is required to read these hooks.
 type daemonHooks struct {
-	tproxyProbe       func(context.Context) netfilter.TProxyReadiness
-	moduleDiagnostics func(context.Context) netfilter.KernelModules
+	tproxyProbe       func(context.Context) kmods.TProxyReadiness
+	moduleDiagnostics func(context.Context) kmods.KernelModules
 	moduleAutoload    func(context.Context, string) (bool, error)
 
-	readTopology      func(*model.Config) (netfilter.Topology, error)
+	readTopology      func(*model.Config) (topology.Topology, error)
 	readNDMS          func(context.Context) (ndmsSnapshot, string)
 	readDirectSources func() ([]DirectSourceAddress, error)
 	// routerTime resolves the configured router timezone for status without
@@ -96,7 +98,7 @@ type featureRuntime struct {
 // Daemon.mu, read lock-free).
 type applyRuntime struct {
 	// startupTopology is the single snapshot consumed by the first activation.
-	startupTopology *netfilter.Topology
+	startupTopology *topology.Topology
 	// Set only around startup activation while mu is held, even if Apply ran first.
 	startingInterception bool
 	// startupBlocked is protected by mu and closed on first successful activation.
@@ -171,7 +173,7 @@ type interceptionRuntime struct {
 	// partially updated. Jumps stay detached until a full republish succeeds.
 	dependenciesPending bool
 	// topology is the accepted runtime snapshot used by later recompiles.
-	topology          netfilter.Topology
+	topology          topology.Topology
 	scopeBoundIfIndex int // device bound by the scoped TCP inlet, including when guarded
 	// ingressNotice deduplicates operator logs about skipped ingress.
 	ingressNotice     string

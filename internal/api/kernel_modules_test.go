@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 )
 
 type moduleDiagnosticStub struct {
@@ -20,16 +20,16 @@ type moduleDiagnosticStub struct {
 	autoloadCalls int
 }
 
-func (s *moduleDiagnosticStub) KernelModuleDiagnostics(context.Context) netfilter.KernelModules {
-	guard := netfilter.KernelModuleStatus{State: "unloaded", CanLoad: true}
-	families := netfilter.GuardFamilies{IPv4: "unregistered", IPv6: "not_required"}
+func (s *moduleDiagnosticStub) KernelModuleDiagnostics(context.Context) kmods.KernelModules {
+	guard := kmods.KernelModuleStatus{State: "unloaded", CanLoad: true}
+	families := kmods.GuardFamilies{IPv4: "unregistered", IPv6: "not_required"}
 	if s.loaded == "guard" {
-		guard = netfilter.KernelModuleStatus{State: "registered", Autoload: s.autoload, CanAutoload: !s.autoload}
+		guard = kmods.KernelModuleStatus{State: "registered", Autoload: s.autoload, CanAutoload: !s.autoload}
 		families.IPv4 = "registered"
 	}
-	return netfilter.KernelModules{
-		Guard:  netfilter.GuardModuleStatus{KernelModuleStatus: guard, GuardFamilies: families},
-		TProxy: netfilter.KernelModuleStatus{State: "unknown"},
+	return kmods.KernelModules{
+		Guard:  kmods.GuardModuleStatus{KernelModuleStatus: guard, GuardFamilies: families},
+		TProxy: kmods.KernelModuleStatus{State: "unknown"},
 	}
 }
 
@@ -41,7 +41,7 @@ func (s *moduleDiagnosticStub) LoadKernelModule(_ context.Context, feature strin
 func (s *moduleDiagnosticStub) SetKernelModuleAutoload(_ context.Context, feature string, enabled bool) error {
 	s.autoloadCalls++
 	if enabled && s.loaded != feature {
-		return netfilter.ErrModuleNotLoadable
+		return kmods.ErrModuleNotLoadable
 	}
 	s.autoload = enabled
 	return nil

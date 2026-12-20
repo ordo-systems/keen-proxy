@@ -5,15 +5,16 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 // inspectNFT is used by service tooling before stopping the previous instance
 // and after starting the candidate; neither mode installs any state.
-func inspectNFT(ctx context.Context, configPath, arpPath, ruleSetDir string, verify bool, readTopology func(*model.Config) (netfilter.Topology, error)) error {
+func inspectNFT(ctx context.Context, configPath, arpPath, ruleSetDir string, verify bool, readTopology func(*model.Config) (topology.Topology, error)) error {
 	cfg, err := configstore.Load(configPath)
 	if err != nil {
 		return errors.New("load configuration: " + configstore.DiagnosticReason(err))

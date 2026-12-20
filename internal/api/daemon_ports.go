@@ -10,7 +10,8 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/domain/stats"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/daemon"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/update"
@@ -106,7 +107,7 @@ func (s *Server) diagnosticPort(w http.ResponseWriter) (diagnosticDaemon, bool) 
 
 // kernelModuleDaemon inspects and controls optional router firmware kernel modules.
 type kernelModuleDaemon interface {
-	KernelModuleDiagnostics(context.Context) netfilter.KernelModules
+	KernelModuleDiagnostics(context.Context) kmods.KernelModules
 	LoadKernelModule(context.Context, string) error
 	SetKernelModuleAutoload(context.Context, string, bool) error
 }
@@ -207,7 +208,7 @@ func (s *Server) demoUpdaterPort() (demoUpdater, bool) {
 // appliedIngressDaemon reports the saved LAN membership and installed ingress snapshot
 // from the same daemon generation.
 type appliedIngressDaemon interface {
-	AppliedIngress() (model.LAN, netfilter.IngressSelection, bool, string)
+	AppliedIngress() (model.LAN, topology.IngressSelection, bool, string)
 }
 
 // previousConfigDaemon exposes the optional stored prior configuration for draft recovery.

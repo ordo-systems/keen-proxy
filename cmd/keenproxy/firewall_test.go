@@ -10,6 +10,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestNFTVerifyWithChangingNeighbors(t *testing.T) {
@@ -50,8 +51,8 @@ esac
 	t.Setenv("PATH", dir)
 	t.Setenv("NFT_TEST_INVENTORY", inventoryPath)
 	t.Setenv("NFT_TEST_LIVE", livePath)
-	readTopology := func(*model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: []string{"br-lan"}}}, nil
+	readTopology := func(*model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: []string{"br-lan"}}}, nil
 	}
 
 	const managed = `{"table":{"family":"ip","name":"keenproxy","handle":42,"comment":"keenproxy-managed-v1"}}`

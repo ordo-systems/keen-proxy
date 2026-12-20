@@ -8,7 +8,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestStartupActivationOutcomesRegression(t *testing.T) {
@@ -39,7 +39,7 @@ func TestStartupActivationOutcomesRegression(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &model.Config{}
-			topology := &netfilter.Topology{}
+			topology := &topology.Topology{}
 			d := &Daemon{applyRuntime: applyRuntime{startupTopology: topology}, interceptionRuntime: interceptionRuntime{planPending: tt.pending}}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()

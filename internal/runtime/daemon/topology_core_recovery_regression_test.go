@@ -13,6 +13,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
@@ -106,7 +107,7 @@ func TestTopologyCoreRecoveryRegression(t *testing.T) {
 				candidate.Plan.OpenWrtScope = &netfilter.OpenWrtScopePlan{Ingress: "fixture-new"}
 			}
 			d.mu.Lock()
-			got, err := d.applyTopologyCoreLocked(ctx, netfilter.Topology{}, ndmsRouting{}, scopeRefresh{
+			got, err := d.applyTopologyCoreLocked(ctx, topology.Topology{}, ndmsRouting{}, scopeRefresh{
 				guard: tt.guard, dnsReopened: tt.reopened, tcpRebind: tt.rebind,
 			}, candidate)
 			d.mu.Unlock()

@@ -13,6 +13,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func eventDaemon(t *testing.T, interval time.Duration) (*Daemon, *watchdogRunner) {
@@ -23,8 +24,8 @@ func eventDaemon(t *testing.T, interval time.Duration) (*Daemon, *watchdogRunner
 	}
 	runner := &watchdogRunner{missing: true, applyDelay: 5 * time.Millisecond}
 	d := New(Options{ARPPath: arp, RuleSetDir: t.TempDir(), WatchInterval: interval, Firewall: &netfilter.Firewall{Run: runner, IPTables: "iptables", Restore: "iptables-restore"}})
-	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
-		return netfilter.Topology{Ingress: netfilter.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()}}, nil
+	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
+		return topology.Topology{Ingress: topology.IngressSelection{Interfaces: cfg.LAN.IngressInterfaces()}}, nil
 	}
 	d.cfg = &model.Config{}
 	d.cfg.Defaults()

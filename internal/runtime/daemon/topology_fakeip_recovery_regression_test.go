@@ -12,6 +12,7 @@ import (
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
@@ -141,7 +142,7 @@ func TestTopologyFakeIPRecoveryRegression(t *testing.T) {
 				return errors.New("unexpected fixture command")
 			})}
 
-			topology := netfilter.Topology{PrimaryIfIndex: tc.index}
+			topology := topology.Topology{PrimaryIfIndex: tc.index}
 			if !tc.inactive {
 				topology.Ingress.Interfaces = []string{"fixture-lan"}
 			}

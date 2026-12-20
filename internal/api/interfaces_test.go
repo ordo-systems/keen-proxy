@@ -14,7 +14,7 @@ import (
 	"github.com/ordo-systems/keen-proxy/internal/demo"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/ndms"
-	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/platform/wanroles"
 )
 
@@ -162,7 +162,7 @@ Interface, name = Bridge12
 
 func TestRouterInterfaceStaleTopologyAndWANBridge(t *testing.T) {
 	links := []net.Interface{{Name: "br-wan", Index: 1}, {Name: "wan", Index: 2}, {Name: "nwg0", Index: 3}}
-	topology := interfaceTopology{
+	ifaceTopo := interfaceTopology{
 		links: map[int]kernelInterface{
 			1: {name: "br-wan", kind: "bridge"},
 			2: {name: "wan", kind: "ether", master: 1},
@@ -171,8 +171,8 @@ func TestRouterInterfaceStaleTopologyAndWANBridge(t *testing.T) {
 		routesKnown: true,
 	}
 	config := model.LAN{WAN: "wan"}
-	raw := interfaceInventory(links, topology, nil, config, nil)
-	got := describeInterfaces(raw, links, topology, config, wanroles.View{}, netfilter.IngressSelection{}, false, func(string) bool { return false })
+	raw := interfaceInventory(links, ifaceTopo, nil, config, nil)
+	got := describeInterfaces(raw, links, ifaceTopo, config, wanroles.View{}, topology.IngressSelection{}, false, func(string) bool { return false })
 	if len(got) != 3 || got[0].Name != "br-wan" || got[0].Role != "wan" ||
 		got[1].Name != "nwg0" || got[1].Kind != "" || got[1].Role != "" ||
 		got[2].Name != "wan" || got[2].Role != "wan" {
@@ -185,7 +185,7 @@ func TestRouterInterfaceDefaultRouteMember(t *testing.T) {
 		{Name: "br-isp", Index: 1}, {Name: "eth-isp", Index: 2},
 		{Name: "br-home", Index: 3}, {Name: "eth-home", Index: 4},
 	}
-	topology := interfaceTopology{
+	ifaceTopo := interfaceTopology{
 		links: map[int]kernelInterface{
 			1: {name: "br-isp", kind: "bridge"},
 			2: {name: "eth-isp", kind: "ether", master: 1},
@@ -195,8 +195,8 @@ func TestRouterInterfaceDefaultRouteMember(t *testing.T) {
 		defaults:    map[int]bool{2: true},
 		routesKnown: true,
 	}
-	raw := interfaceInventory(links, topology, nil, model.LAN{}, nil)
-	got := describeInterfaces(raw, links, topology, model.LAN{}, wanroles.View{}, netfilter.IngressSelection{}, false, func(string) bool { return false })
+	raw := interfaceInventory(links, ifaceTopo, nil, model.LAN{}, nil)
+	got := describeInterfaces(raw, links, ifaceTopo, model.LAN{}, wanroles.View{}, topology.IngressSelection{}, false, func(string) bool { return false })
 	// protectedLinks treats a bridge with a default-route member as an uplink,
 	// so the inventory must not offer it as a discovered LAN.
 	if len(got) != 4 || got[0].Name != "br-home" || got[0].Role != "lan" ||
@@ -214,7 +214,7 @@ func TestRouterInterfaceWANFamilyWarnings(t *testing.T) {
 		{Name: "fw-port", Index: 4}, {Name: "fw-bridge", Index: 5}, {Name: "fw-sibling", Index: 6},
 		{Name: "wg-stale", Index: 7}, {Name: "wg-independent", Index: 8}, {Name: "manual-carrier", Index: 9},
 	}
-	topology := interfaceTopology{
+	ifaceTopo := interfaceTopology{
 		links: map[int]kernelInterface{
 			1: {name: "manual-port", kind: "ether", master: 2, aliases: []string{"manual-alt"}},
 			2: {name: "manual-bridge", kind: "bridge"},
@@ -234,9 +234,9 @@ func TestRouterInterfaceWANFamilyWarnings(t *testing.T) {
 		"manual-sibling": "Keenetic policy egress",
 		"wg-independent": "Keenetic policy egress",
 	}}
-	raw := interfaceInventory(links, topology, nil, config, nil)
+	raw := interfaceInventory(links, ifaceTopo, nil, config, nil)
 	verify := func(name string) bool { return name != "fw-sibling" } // The daemon does not verify enslaved WireGuard.
-	got := describeInterfaces(raw, links, topology, config, roles, netfilter.IngressSelection{}, false, verify)
+	got := describeInterfaces(raw, links, ifaceTopo, config, roles, topology.IngressSelection{}, false, verify)
 	if len(got) != len(links) {
 		t.Fatalf("a present alternative WAN name must not create a missing row: %+v", got)
 	}
@@ -353,9 +353,9 @@ func TestRouterInterfaceIngressUsesInstalledSnapshot(t *testing.T) {
 		Protected: map[string]string{"firmware-wan": "firmware identifies a provider uplink"},
 		Labels:    map[string]string{"firmware-wan": "Provider connection"},
 	}
-	selection := netfilter.IngressSelection{
+	selection := topology.IngressSelection{
 		Interfaces: []string{"br0", "wg0"},
-		Skipped:    []netfilter.IngressSkip{{Interface: "firmware-wan", Reason: "carries the default route"}},
+		Skipped:    []topology.IngressSkip{{Interface: "firmware-wan", Reason: "carries the default route"}},
 	}
 	for _, known := range []bool{false, true} {
 		rows := describeInterfaces(append([]routerInterface(nil), fixtures...), nil, interfaceTopology{}, config, roles, selection, known, func(string) bool { return true })
@@ -413,9 +413,9 @@ func TestRouterInterfaceLegacyIngressException(t *testing.T) {
 		{name: "unselected", legacy: "br-unselected", known: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			selection := netfilter.IngressSelection{
+			selection := topology.IngressSelection{
 				Interfaces:      []string{"br0", "br1", "br-missing", "br-unselected"},
-				Skipped:         []netfilter.IngressSkip{{Interface: "br-skipped", Reason: "ineligible"}},
+				Skipped:         []topology.IngressSkip{{Interface: "br-skipped", Reason: "ineligible"}},
 				LegacyInterface: tc.legacy,
 			}
 			got := describeInterfaces(append([]routerInterface(nil), rows...), nil, interfaceTopology{}, config, roles, selection, tc.known, nil)
@@ -499,11 +499,11 @@ func TestRouterInterfacesProduction(t *testing.T) {
 type installedIngressDaemon struct {
 	*fakeDaemon
 	snapshotLAN model.LAN
-	snapshot    netfilter.IngressSelection
+	snapshot    topology.IngressSelection
 	known       bool
 }
 
-func (d installedIngressDaemon) AppliedIngress() (model.LAN, netfilter.IngressSelection, bool, string) {
+func (d installedIngressDaemon) AppliedIngress() (model.LAN, topology.IngressSelection, bool, string) {
 	return d.snapshotLAN, d.snapshot, d.known, ""
 }
 
@@ -519,7 +519,7 @@ func TestRouterInterfacesAppliedSnapshot(t *testing.T) {
 		s.D = installedIngressDaemon{
 			fakeDaemon:  d,
 			snapshotLAN: model.LAN{Interface: missingName},
-			snapshot:    netfilter.IngressSelection{Skipped: []netfilter.IngressSkip{{Interface: missingName, Reason: "interface is missing"}}},
+			snapshot:    topology.IngressSelection{Skipped: []topology.IngressSkip{{Interface: missingName, Reason: "interface is missing"}}},
 			known:       tc.known,
 		}
 		w := do(t, s.Handler(), "GET", "/api/interfaces", "", "secret", lan)
@@ -569,11 +569,11 @@ func TestRouterInterfaceLANConfirmationCandidates(t *testing.T) {
 	}
 	for _, readErr := range []error{nil, errors.New(lowLevelError)} {
 		got := append([]routerInterface(nil), rows...)
-		addLANConfirmationCandidates(got, configured, "br-scope", func(lan model.LAN) (netfilter.Topology, error) {
+		addLANConfirmationCandidates(got, configured, "br-scope", func(lan model.LAN) (topology.Topology, error) {
 			if lan.Interface != "br0" || !reflect.DeepEqual(lan.AdditionalInterfaces, configured.AdditionalInterfaces) {
 				t.Fatalf("unexpected topology request: %+v", lan)
 			}
-			return netfilter.Topology{LANConfirmationCandidates: candidates}, readErr
+			return topology.Topology{LANConfirmationCandidates: candidates}, readErr
 		})
 		raw, err := json.Marshal(got)
 		if err != nil {

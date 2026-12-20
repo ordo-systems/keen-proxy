@@ -9,7 +9,9 @@ import (
 	"testing"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/kmods"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 )
 
 func TestApplyTopologyEntryConfirmation(t *testing.T) {
@@ -35,11 +37,11 @@ func TestApplyTopologyEntryConfirmation(t *testing.T) {
 			cfg.LAN.ConfirmedLANs = map[string]string{"br-work": consent}
 			d.scopeMayExist = tt.reject
 			d.startupBlocked = make(chan struct{})
-			startup := netfilter.Topology{PrimaryIfIndex: 12, Ingress: netfilter.IngressSelection{Interfaces: []string{"br-saved"}}}
+			startup := topology.Topology{PrimaryIfIndex: 12, Ingress: topology.IngressSelection{Interfaces: []string{"br-saved"}}}
 			d.startupTopology = &startup
-			confirmed := netfilter.Topology{
+			confirmed := topology.Topology{
 				PrimaryIfIndex: 17,
-				Ingress:        netfilter.IngressSelection{Interfaces: []string{"br-fixture", "br-work"}},
+				Ingress:        topology.IngressSelection{Interfaces: []string{"br-fixture", "br-work"}},
 				LANConfirmationCandidates: map[string]string{
 					"br-work": consent,
 				},
@@ -48,7 +50,7 @@ func TestApplyTopologyEntryConfirmation(t *testing.T) {
 				confirmed.LANConfirmationCandidates["br-work"] = strings.Repeat("b", 64)
 			}
 			var steps, rejected []string
-			d.readTopology = func(*model.Config) (netfilter.Topology, error) {
+			d.readTopology = func(*model.Config) (topology.Topology, error) {
 				steps = append(steps, "read")
 				return confirmed, nil
 			}
@@ -59,7 +61,7 @@ func TestApplyTopologyEntryConfirmation(t *testing.T) {
 			got, err := prepareApplyTopologyEntry(t.Context(), d, cfg, tt.save, &rejected)
 			want, pending := confirmed, &startup
 			if tt.reason != "" {
-				want = netfilter.Topology{}
+				want = topology.Topology{}
 				if err == nil || err.Error() != tt.reason || !slices.Equal(rejected, []string{tt.reason}) {
 					t.Errorf("error/rejection = %v / %q, want %q", err, rejected, tt.reason)
 				}
@@ -161,7 +163,7 @@ func TestApplyTopologyEntryPreflight(t *testing.T) {
 				}
 				return step("scope")
 			})
-			d.tproxyProbe = func(context.Context) netfilter.TProxyReadiness {
+			d.tproxyProbe = func(context.Context) kmods.TProxyReadiness {
 				err := step("readiness")
 				switch tt.stop {
 				case "cancel":
@@ -170,15 +172,15 @@ func TestApplyTopologyEntryPreflight(t *testing.T) {
 					stop()
 				}
 				if err != nil {
-					return netfilter.TProxyReadiness{State: netfilter.TProxyUnavailable, Reason: "fixture unavailable"}
+					return kmods.TProxyReadiness{State: kmods.TProxyUnavailable, Reason: "fixture unavailable"}
 				}
-				return netfilter.TProxyReadiness{State: netfilter.TProxyReady}
+				return kmods.TProxyReadiness{State: kmods.TProxyReady}
 			}
-			snapshot := netfilter.Topology{PrimaryIfIndex: 19, Ingress: netfilter.IngressSelection{Interfaces: []string{"br-fixture"}}}
+			snapshot := topology.Topology{PrimaryIfIndex: 19, Ingress: topology.IngressSelection{Interfaces: []string{"br-fixture"}}}
 			if tt.stop == "primary" {
 				snapshot.PrimaryIfIndex = 0
 			}
-			d.readTopology = func(*model.Config) (netfilter.Topology, error) { return snapshot, step("topology") }
+			d.readTopology = func(*model.Config) (topology.Topology, error) { return snapshot, step("topology") }
 
 			got, err := prepareApplyTopologyEntry(ctx, d, cfg, true, &rejected)
 			want := snapshot
@@ -187,7 +189,7 @@ func TestApplyTopologyEntryPreflight(t *testing.T) {
 				reasons = []string{tt.rejection}
 			}
 			if tt.wantErr != nil || tt.rejection != "" {
-				want = netfilter.Topology{}
+				want = topology.Topology{}
 				if err == nil || tt.wantErr != nil && !errors.Is(err, tt.wantErr) ||
 					tt.otherCause != nil && !errors.Is(err, tt.otherCause) ||
 					tt.stage != "" && configFailureReason(err) != tt.stage ||
@@ -208,7 +210,7 @@ func TestApplyTopologyEntryPreflight(t *testing.T) {
 	}
 }
 
-func prepareApplyTopologyEntry(ctx context.Context, d *Daemon, cfg *model.Config, save bool, rejected *[]string) (netfilter.Topology, error) {
+func prepareApplyTopologyEntry(ctx context.Context, d *Daemon, cfg *model.Config, save bool, rejected *[]string) (topology.Topology, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.prepareApplyTopologyLocked(ctx, cfg, save, func(reason string) { *rejected = append(*rejected, reason) })

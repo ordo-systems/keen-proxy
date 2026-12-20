@@ -13,11 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func TestWatchdogDropsDiscoveryCanceledBeforeReconciliation(t *testing.T) {
@@ -101,9 +102,9 @@ func TestWatchdogRetriesPendingRollbackBeforeActiveTopology(t *testing.T) {
 	previous.LAN.Interface = "previous-lan"
 	d.rollbackPending = &previous
 	var interfaces []string
-	d.readTopology = func(cfg *model.Config) (netfilter.Topology, error) {
+	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
 		interfaces = append(interfaces, cfg.LAN.Interface)
-		return netfilter.Topology{}, errors.New("synthetic previous LAN unavailable")
+		return topology.Topology{}, errors.New("synthetic previous LAN unavailable")
 	}
 	var logs bytes.Buffer
 	d.log = slog.New(slog.NewTextHandler(&logs, nil))

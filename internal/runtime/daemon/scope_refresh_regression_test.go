@@ -14,6 +14,7 @@ import (
 	"github.com/miekg/dns"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/platform/topology"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
@@ -127,7 +128,7 @@ func TestScopeRefreshTransitions(t *testing.T) {
 				interceptionRuntime: interceptionRuntime{
 					installedScope:    netfilter.Plan{OpenWrtScope: scope, FWMark: 1},
 					plan:              netfilter.Plan{ScopeGuardOnly: tt.guarded},
-					topology:          netfilter.Topology{ScopeIfIndex: tt.previous},
+					topology:          topology.Topology{ScopeIfIndex: tt.previous},
 					scopeBoundIfIndex: tt.bound,
 				},
 				log: slog.New(slog.NewTextHandler(&logs, nil)),
@@ -150,7 +151,7 @@ func TestScopeRefreshTransitions(t *testing.T) {
 			wantScope := *scope
 			wantScope.Destinations = slices.Clone(scope.Destinations)
 			wantScope.ExcludedSources = slices.Clone(scope.ExcludedSources)
-			topology := netfilter.Topology{
+			topology := topology.Topology{
 				ScopeIfIndex: tt.next, ScopeCarrierConflict: tt.carrier,
 			}
 			if tt.wan {

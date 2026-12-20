@@ -1,4 +1,4 @@
-package netfilter
+package topology
 
 import (
 	"net/netip"
@@ -19,7 +19,7 @@ func TestLocalHostPrefixesKeepsOnlyLocalIPv4Hosts(t *testing.T) {
 	broadcast.Type = unix.RTN_BROADCAST
 	ipv6 := local("2001:db8::1/128")
 	ipv6.Family = netlink.FAMILY_V6
-	got, err := localHostPrefixes([]netlink.Route{
+	got, err := LocalHostPrefixes([]netlink.Route{
 		local("192.0.2.9/32"), main, local("192.0.2.0/24"), broadcast, ipv6,
 		local("192.0.2.8/32"), local("192.0.2.9/32"),
 	})

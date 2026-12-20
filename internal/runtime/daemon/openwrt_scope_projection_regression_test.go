@@ -16,7 +16,7 @@ import (
 func TestOpenWrtScopeProjectionPrecedence(t *testing.T) {
 	d, _ := scopeProjectionFixtures()
 	d.plan.ScopeGuardOnly = true
-	d.rollbackPending = &model.Config{}
+	d.apply.rollbackPending = &model.Config{}
 	for _, cfg := range []*model.Config{nil, {}} {
 		if got := projectScopeUnderLock(d, cfg, false); got != "" {
 			t.Errorf("no scope in the supplied snapshot: state = %q, want empty", got)
@@ -31,7 +31,7 @@ func TestOpenWrtScopeProjectionPrecedence(t *testing.T) {
 	}{
 		{"rollback outranks guard", false, func(d *Daemon, _ *model.Config) {
 			d.plan.ScopeGuardOnly = true
-			d.rollbackPending = &model.Config{}
+			d.apply.rollbackPending = &model.Config{}
 		}, "unavailable"},
 		{"unhealthy firewall outranks guard", true, func(d *Daemon, _ *model.Config) {
 			d.plan.ScopeGuardOnly = true
@@ -112,7 +112,7 @@ func TestOpenWrtScopeProjectionOwnership(t *testing.T) {
 func TestStatusOpenWrtScopeProjectionConcurrent(t *testing.T) {
 	withoutScope := &model.Config{Revision: "ordinary"}
 	withScope := &model.Config{Revision: "scoped", OpenWrtScope: &model.OpenWrtScope{Ingress: "demo0"}}
-	d := &Daemon{cfg: withScope, applyRuntime: applyRuntime{rollbackPending: withoutScope}}
+	d := &Daemon{cfg: withScope, apply: applyRuntime{rollbackPending: withoutScope}}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	start := make(chan struct{})
@@ -123,9 +123,9 @@ func TestStatusOpenWrtScopeProjectionConcurrent(t *testing.T) {
 		for i := 0; i < 256 && ctx.Err() == nil; i++ {
 			d.mu.Lock()
 			if i%2 == 0 {
-				d.cfg, d.rollbackPending = withoutScope, withScope
+				d.cfg, d.apply.rollbackPending = withoutScope, withScope
 			} else {
-				d.cfg, d.rollbackPending = withScope, withoutScope
+				d.cfg, d.apply.rollbackPending = withScope, withoutScope
 			}
 			d.mu.Unlock()
 		}

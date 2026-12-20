@@ -35,7 +35,7 @@ func TestPendingSubscriptionConfirmation(t *testing.T) {
 		cfg.Revision = configToken
 		return &Daemon{
 			cfg: cfg,
-			subscriptionRuntime: subscriptionRuntime{
+			subscriptions: subscriptionRuntime{
 				subChains: []compile.SubscriptionChain{{ID: "feed", Members: []string{"feed-m-one"}}},
 				subs: map[string]*subState{"feed": {pending: &pendingSubscriptionUpdate{
 					revision: pendingToken,
@@ -59,9 +59,9 @@ func TestPendingSubscriptionConfirmation(t *testing.T) {
 		{"stale config precedes feed lookup", "missing", "config-old", "list-old", true, configMessage, nil},
 		{"empty config cannot confirm", "feed", "", pendingToken, true, configMessage, func(d *Daemon) { d.cfg.Revision = "" }},
 		{"unknown feed precedes list lookup", "missing", configToken, "list-old", false, `unknown subscription "missing"`, nil},
-		{"no feed state", "feed", configToken, pendingToken, true, listMessage, func(d *Daemon) { delete(d.subs, "feed") }},
-		{"nothing staged", "feed", configToken, pendingToken, true, listMessage, func(d *Daemon) { d.subs["feed"].pending = nil }},
-		{"empty list token cannot confirm", "feed", configToken, "", true, listMessage, func(d *Daemon) { d.subs["feed"].pending.revision = "" }},
+		{"no feed state", "feed", configToken, pendingToken, true, listMessage, func(d *Daemon) { delete(d.subscriptions.subs, "feed") }},
+		{"nothing staged", "feed", configToken, pendingToken, true, listMessage, func(d *Daemon) { d.subscriptions.subs["feed"].pending = nil }},
+		{"empty list token cannot confirm", "feed", configToken, "", true, listMessage, func(d *Daemon) { d.subscriptions.subs["feed"].pending.revision = "" }},
 		{"stale list token", "feed", configToken, "list-old", true, listMessage, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

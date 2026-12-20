@@ -26,8 +26,8 @@ func (d *Daemon) captureApplyRollbackLocked(prev *model.Config) applyRollbackChe
 		checkpoint.nativeIngress = d.plan.Interfaces
 	}
 	checkpoint.ingress = d.topology.Ingress.Interfaces
-	if d.rollbackPending != nil {
-		checkpoint.ingress = d.rollbackIngress
+	if prevPending, ingress := d.apply.rollbackLocked(); prevPending != nil {
+		checkpoint.ingress = ingress
 	}
 	return checkpoint
 }
@@ -104,7 +104,6 @@ func (d *Daemon) deferApplyRollbackLocked(rollback applyRollbackCheckpoint) (aud
 	d.planPending = false
 	d.cfg = rollback.previous
 	d.live.Store(rollback.previous)
-	d.rollbackPending = rollback.previous
-	d.rollbackIngress = rollback.ingress
+	d.apply.setRollbackLocked(rollback.previous, rollback.ingress)
 	return auditSuffix
 }

@@ -396,7 +396,7 @@ func applySubscriptionOutbounds(t *testing.T, d *Daemon) bool {
 	if err != nil {
 		t.Fatal(err)
 	}
-	d.subChains = out.Subscriptions
+	d.subscriptions.subChains = out.Subscriptions
 	d.reselectLocked()
 	return restarted
 }
@@ -864,7 +864,7 @@ func TestOversizedRefreshKeepsWorkingConfigAndRetries(t *testing.T) {
 		t.Fatal("oversized refresh exposed feed details")
 	}
 	st := d.Status(t.Context()).Subscriptions["feed"]
-	if st.Pending || st.Error != err.Error() || !time.Now().Before(d.subs["feed"].nextRetry) {
+	if st.Pending || st.Error != err.Error() || !time.Now().Before(d.subscriptions.subs["feed"].nextRetry) {
 		t.Fatalf("oversized revision was not discarded with a visible error and backoff: %+v", st)
 	}
 	after, err := configstore.Load(path)
@@ -877,8 +877,8 @@ func TestOversizedRefreshKeepsWorkingConfigAndRetries(t *testing.T) {
 
 	recovered := linkA
 	body.Store(&recovered)
-	d.subs["feed"].nextRetry = time.Now().Add(-time.Second)
-	d.subs["feed"].lastCheck = time.Now().Add(-time.Hour)
+	d.subscriptions.subs["feed"].nextRetry = time.Now().Add(-time.Second)
+	d.subscriptions.subs["feed"].lastCheck = time.Now().Add(-time.Hour)
 	d.subscriptionTick(t.Context())
 	if st = d.Status(t.Context()).Subscriptions["feed"]; st.Error != "" || st.Pending ||
 		len(d.cfg.Connections) != 1 || d.cfg.Connections[0].Link != linkA {
@@ -888,9 +888,9 @@ func TestOversizedRefreshKeepsWorkingConfigAndRetries(t *testing.T) {
 
 func TestRefreshedConfigSizeIncludesCommittedRevisionAndNewline(t *testing.T) {
 	d := New(Options{})
-	d.revisionSeq = 35 // The commit advances to "10" in base 36.
+	d.apply.revisionSeq = 35 // The commit advances to "10" in base 36.
 	cfg := stageConfig()
-	cfg.Revision = d.revisionEpoch + ":10"
+	cfg.Revision = d.apply.revisionEpoch + ":10"
 	cfg.Groups = []model.Group{{Name: "<", Target: model.TargetDirect}}
 	raw, err := json.Marshal(cfg)
 	if err != nil {

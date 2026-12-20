@@ -44,7 +44,7 @@ func (d *Daemon) checkFirewallEvent(ctx context.Context, trigger string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	defer func() { d.publishClientsLocked(time.Now()) }()
-	if d.startupBlocked != nil {
+	if d.apply.isStartupBlockedLocked() {
 		_ = d.retryInactiveFirewallCleanupLocked(ctx)
 		return
 	}

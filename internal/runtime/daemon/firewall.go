@@ -41,7 +41,7 @@ func (d *Daemon) AppliedIngress() (model.LAN, topology.IngressSelection, bool, s
 		}
 	}
 	if !d.ingressInstalled || !d.planOn || d.planPending || d.planDetachPending ||
-		d.dependenciesPending || d.rollbackPending != nil || d.startupBlocked != nil {
+		d.dependenciesPending || d.apply.rollbackPendingLocked() != nil || d.apply.isStartupBlockedLocked() {
 		return lan, topology.IngressSelection{}, false, scopeIngress
 	}
 	return lan, topology.IngressSelection{
@@ -80,7 +80,7 @@ func (d *Daemon) installFirewall(ctx context.Context) error {
 			}
 			return fmt.Errorf("%s: %s %s → %s (%s)", stage, failed.Table, failed.Chain, failed.Target, failed.Reason)
 		}
-		if d.plan.FakeIP && d.startupBlocked == nil {
+		if d.plan.FakeIP && !d.apply.isStartupBlockedLocked() {
 			if err := d.activateFakeIP(); err != nil {
 				d.planPending = true
 				d.firewallRun.failed("apply_failed")
@@ -226,7 +226,7 @@ func (d *Daemon) checkFirewall(ctx context.Context, trigger string) {
 // checkAcceptedFirewall also repairs the unchanged plan during a quarantined
 // client replacement, when no candidate may be promoted.
 func (d *Daemon) checkAcceptedFirewall(ctx context.Context, trigger string) {
-	if ctx.Err() != nil || d.planDetachPending || d.rollbackPending != nil || (!d.planOn && !d.planPending) {
+	if ctx.Err() != nil || d.planDetachPending || d.apply.rollbackPendingLocked() != nil || (!d.planOn && !d.planPending) {
 		return
 	}
 	native := isNativeNFT(d.plan)
@@ -451,7 +451,7 @@ func (d *Daemon) recordFirewallRecovery(event *journal.FirewallEvent) {
 func (d *Daemon) removeFirewall() error {
 	d.invalidateFakeIP()
 	var planErr error
-	if d.planOn || d.planPending || d.planDetachPending || d.rollbackPending != nil {
+	if d.planOn || d.planPending || d.planDetachPending || d.apply.rollbackPendingLocked() != nil {
 		planErr = d.removePlanFirewall()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), firewallRemoveTimeout)
@@ -494,8 +494,7 @@ func (d *Daemon) retryInactiveFirewallCleanupLocked(ctx context.Context) error {
 		d.log.Warn("retry residual OpenWrt scope firewall cleanup", "err", err)
 		return err
 	}
-	if d.startupFirewallCleanupPending {
-		d.startupFirewallCleanupPending = false
+	if d.apply.consumeStartupFirewallCleanupPendingLocked() {
 		d.log.Warn("keenProxy started without interception after residual firewall cleanup")
 		d.reportManagementOnlyLocked("residual firewall state removed")
 	}

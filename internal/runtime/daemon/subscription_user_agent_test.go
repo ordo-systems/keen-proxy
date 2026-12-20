@@ -118,7 +118,7 @@ func TestSubscriptionUserAgentLifecycle(t *testing.T) {
 
 	// A periodic update also uses the configured header.
 	d.mu.Lock()
-	st := d.subs["feed-a"]
+	st := d.subscriptions.subs["feed-a"]
 	if st != nil {
 		st.lastCheck = time.Now().Add(-time.Hour)
 	}
@@ -147,7 +147,7 @@ func TestSubscriptionUserAgentLifecycle(t *testing.T) {
 		t.Fatalf("User-Agent-only Apply changed selection or members: %+v, members=%v", got, applied.SubscriptionMembers("feed-a"))
 	}
 	d.mu.Lock()
-	_, retained := d.subs["feed-a"]
+	_, retained := d.subscriptions.subs["feed-a"]
 	d.mu.Unlock()
 	if retained {
 		t.Fatal("User-Agent-only Apply retained old subscription generation state")

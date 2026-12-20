@@ -69,10 +69,7 @@ const subscriptionTickInterval = 15 * time.Second
 const healthFetchCooldown = time.Minute
 
 func (d *Daemon) wakeSubs() {
-	select {
-	case d.subWake <- struct{}{}:
-	default:
-	}
+	d.subscriptions.wake()
 }
 
 // runSubscriptions refreshes feeds and applies staged updates until ctx ends.
@@ -85,7 +82,7 @@ func (d *Daemon) runSubscriptions(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tick.C:
-		case <-d.subWake:
+		case <-d.subscriptions.wakeCh():
 		}
 		d.subscriptionTick(ctx)
 	}
@@ -109,7 +106,7 @@ func (d *Daemon) subscriptionTick(ctx context.Context) {
 func (d *Daemon) prepareSubscriptionTick(ctx context.Context) []string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.cfg == nil || d.startupBlocked != nil || d.closed {
+	if d.cfg == nil || d.apply.isStartupBlockedLocked() || d.closed {
 		return nil
 	}
 	d.retryPersistLocked()
@@ -157,12 +154,7 @@ func (d *Daemon) reserveSubscriptionHealthRefreshLocked(id string, st *subState,
 }
 
 func (d *Daemon) subStateLocked(id string) *subState {
-	st := d.subs[id]
-	if st == nil {
-		st = &subState{}
-		d.subs[id] = st
-	}
-	return st
+	return d.subscriptions.ensureStateLocked(id)
 }
 
 // subscriptionInUseLocked reports whether routing currently targets the
@@ -234,7 +226,7 @@ func (d *Daemon) refreshSubscription(ctx context.Context, id, reason string) err
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.closed || d.subs[id] != st {
+	if d.closed || d.subscriptions.stateLocked(id) != st {
 		return fmt.Errorf("%w: subscription source changed while downloading", ErrStaleRevision)
 	}
 	st.cancelFetch = nil
@@ -314,7 +306,7 @@ func applyBackoff(failures int) time.Duration {
 // confirmation. Metadata-only updates compile to identical engine input and
 // apply immediately. Failed health probes never exempt established flows.
 func (d *Daemon) applyPendingLocked(ctx context.Context, id string, force bool) error {
-	st := d.subs[id]
+	st := d.subscriptions.stateLocked(id)
 	if st == nil || st.pending == nil || (!force && time.Now().Before(st.nextApplyRetry)) {
 		return nil
 	}
@@ -381,7 +373,7 @@ func (d *Daemon) ApplyPendingSubscription(ctx context.Context, id, configRevisio
 	if d.cfg.SubscriptionByID(id) == nil {
 		return fmt.Errorf("unknown subscription %q", id)
 	}
-	st := d.subs[id]
+	st := d.subscriptions.stateLocked(id)
 	if st == nil || st.pending == nil || pendingRevision == "" || st.pending.revision != pendingRevision {
 		return fmt.Errorf("%w: refresh the panel and review the current pending list", ErrStaleRevision)
 	}
@@ -458,7 +450,7 @@ func (b *configJSONBudget) Write(p []byte) (int, error) {
 
 func (d *Daemon) checkRefreshedConfigSizeLocked(cfg *model.Config) error {
 	snapshot := *cfg
-	snapshot.Revision = d.revisionToken(d.revisionSeq + 1)
+	snapshot.Revision = d.apply.peekNextRevisionLocked()
 	// Match GET /api/config's v1 encoding, including the committed revision
 	// and trailing newline. Stream into a bounded counter, not a second copy.
 	budget := configJSONBudget(MaxConfigJSONBytes - 1)
@@ -491,16 +483,17 @@ type SubscriptionInfo struct {
 
 // subscriptionInfoLocked snapshots feed state while d.mu is held.
 func (d *Daemon) subscriptionInfoLocked() map[string]SubscriptionInfo {
-	if len(d.subChains) == 0 {
+	chains := d.subscriptions.chainsLocked()
+	if len(chains) == 0 {
 		return nil
 	}
 	out := map[string]SubscriptionInfo{}
-	for _, sc := range d.subChains {
+	for _, sc := range chains {
 		info := SubscriptionInfo{Active: d.failover.activeLocked(sc.ID), Members: sc.Members}
 		if info.Active == "" {
 			info.Active = sc.DefaultMember()
 		}
-		if st := d.subs[sc.ID]; st != nil {
+		if st := d.subscriptions.stateLocked(sc.ID); st != nil {
 			info.LastCheck, info.LastUpdated, info.Error, info.Userinfo = st.lastCheck, st.lastUpdated, st.err, st.userinfo
 			if st.pending != nil {
 				info.Pending, info.PendingSince, info.PendingReason = true, st.pending.since, st.pending.reason
@@ -522,37 +515,27 @@ func (d *Daemon) subscriptionInfoLocked() map[string]SubscriptionInfo {
 // syncSubscriptionSourcesLocked invalidates state only on commit, after the
 // new configuration is known to be live (even if its save is still pending).
 func (d *Daemon) syncSubscriptionSourcesLocked(prev, next *model.Config) {
-	if prev == nil {
-		return
-	}
-	for id, st := range d.subs {
-		old, s := prev.SubscriptionByID(id), next.SubscriptionByID(id)
-		if old == nil || s == nil || old.URL != s.URL || old.Disabled != s.Disabled || old.SendHWID != s.SendHWID || old.UserAgent != s.UserAgent {
-			if st.cancelFetch != nil {
-				st.cancelFetch()
-			}
-			delete(d.subs, id)
-		}
-	}
+	d.subscriptions.syncSourcesLocked(prev, next)
 }
 
 // retryPersistLocked retries an applied-but-unsaved configuration without
 // another engine restart, so a transient YAML write failure cannot leave the
 // router running credentials a reload would lose.
 func (d *Daemon) retryPersistLocked() {
-	if d.unsaved == nil {
+	unsaved := d.apply.unsavedLocked()
+	if unsaved == nil {
 		return
 	}
-	if d.unsaved != d.cfg {
+	if unsaved != d.cfg {
 		// A rollback or a newer apply superseded the unsaved draft.
-		d.unsaved = nil
+		d.apply.setUnsavedLocked(nil)
 		return
 	}
-	if err := d.persistConfig(d.unsaved, false); err != nil {
+	if err := d.persistConfig(unsaved, false); err != nil {
 		d.log.Debug("configuration still not saved", "reason", configstore.DiagnosticReason(err))
 		return
 	}
-	d.unsaved = nil
+	d.apply.setUnsavedLocked(nil)
 	d.audit("system", "Configuration saved", "config", "ok", "deferred persistence succeeded")
 }
 
@@ -560,11 +543,7 @@ func (d *Daemon) retryPersistLocked() {
 // IDs removed from the config once their last flow closes, so repeated
 // credential rotations do not grow router memory and disk without bound.
 func (d *Daemon) retireRemovedLocked() {
-	for tag := range d.retiredTags {
-		if !d.stats.Retire(tag) {
-			continue
-		}
-		delete(d.retiredTags, tag)
+	for _, tag := range d.apply.retireTagsLocked(d.stats.Retire) {
 		if d.cfg.SubscriptionByID(tag) != nil {
 			continue // a subscription may reuse this connection's class name
 		}
@@ -578,22 +557,7 @@ func (d *Daemon) retireRemovedLocked() {
 // trackRemovedConnectionsLocked records IDs dropped by a successful apply for
 // later retirement.
 func (d *Daemon) trackRemovedConnectionsLocked(prev, next *model.Config) {
-	if prev == nil {
-		return
-	}
-	kept := make(map[string]bool, len(next.Connections))
-	for _, cn := range next.Connections {
-		kept[cn.ID] = true
-		delete(d.retiredTags, cn.ID)
-	}
-	for _, cn := range prev.Connections {
-		if !kept[cn.ID] {
-			if d.retiredTags == nil {
-				d.retiredTags = map[string]bool{}
-			}
-			d.retiredTags[cn.ID] = true
-		}
-	}
+	d.apply.trackRemovedConnectionsLocked(prev, next)
 }
 
 func (d *Daemon) fetchSubscriptionWithLAN(ctx context.Context, url string, sendHWID bool, userAgent string, policy subscription.DestinationPolicy, lan []string) ([]byte, *subscription.Userinfo, error) {

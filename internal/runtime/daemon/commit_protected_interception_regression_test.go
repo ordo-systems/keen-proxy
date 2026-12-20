@@ -151,14 +151,14 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 					ingressInstalled:  tt.oldMode != "",
 					scopeMayExist:     tt.ownedScope,
 				},
-				applyRuntime: applyRuntime{
+				apply: applyRuntime{
 					rollbackPending:      rollback,
 					rollbackIngress:      rollbackIngress,
 					startingInterception: tt.starting,
 				},
 			}
 			if tt.blocked {
-				d.startupBlocked = make(chan struct{})
+				d.apply.startupBlocked = make(chan struct{})
 			}
 			if tt.fakeIP && !tt.noIngress {
 				// Neither placeholder has bound sockets or an active core.
@@ -212,7 +212,7 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 			absentJump := &exec.ExitError{Stderr: []byte("Bad rule (does a matching rule exist in that chain?)")}
 			published := func() bool { return d.plan.DNSPort == 1053 }
 			write := func(callCtx context.Context) error {
-				if !published() || d.scopeBoundIfIndex != 30 || d.rollbackPending != nil || d.rollbackIngress != nil {
+				if !published() || d.scopeBoundIfIndex != 30 || d.apply.rollbackPending != nil || d.apply.rollbackIngress != nil {
 					t.Error("firewall write reached the runner before candidate state took ownership")
 				}
 				if callCtx.Value(protectedInterceptionCallerKey{}) != true {
@@ -371,7 +371,7 @@ func TestCommitProtectedInterceptionRegression(t *testing.T) {
 					held, d.route, d.routeRelease != nil, d.routeReleasePending, tt.wantLease, tt.leasePending)
 			}
 			if !reflect.DeepEqual(d.plan, wantPlan) || !reflect.DeepEqual(d.topology, wantTopology) ||
-				d.scopeBoundIfIndex != wantTopology.ScopeIfIndex || d.rollbackPending != wantRollback || !reflect.DeepEqual(d.rollbackIngress, wantIngress) {
+				d.scopeBoundIfIndex != wantTopology.ScopeIfIndex || d.apply.rollbackPending != wantRollback || !reflect.DeepEqual(d.apply.rollbackIngress, wantIngress) {
 				t.Errorf("plan/topology/rollback ownership did not match publication=%t", tt.published)
 			}
 			var state []string

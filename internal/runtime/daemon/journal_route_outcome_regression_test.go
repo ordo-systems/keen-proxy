@@ -86,7 +86,7 @@ func TestJournalRouteOutcomeRegression(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := &Daemon{journals: journal.Set{journal.Routes: journal.New(journal.Options{})}}
 			d.live.Store(live)
-			d.activeRouteMetadata.Store(tt.meta)
+			d.apply.activeRouteMetadata.Store(tt.meta)
 			d.journalClients.Store(&clientSnapshot{
 				observedUntil: time.Now().Add(time.Hour),
 				owners:        map[netip.Addr]clientIdentity{client: {manual: "Synthetic client"}},
@@ -135,7 +135,7 @@ func TestJournalRouteOutcomeRegression(t *testing.T) {
 			d.onRoute(adapter.InboundContext{Domain: "flow.example"}, routeRuleText{text: "rule_set=group-0"},
 				stats.RouteSelection{Routed: bound, Member: bound, Leaf: bound})
 		}
-		d.activeRouteMetadata.Store(previous)
+		d.apply.activeRouteMetadata.Store(previous)
 		record()
 		const count = 32
 		start, done := make(chan struct{}), make(chan struct{})
@@ -149,8 +149,8 @@ func TestJournalRouteOutcomeRegression(t *testing.T) {
 		}()
 		close(start)
 		for range count {
-			d.activeRouteMetadata.Store(candidate)
-			d.activeRouteMetadata.Store(previous)
+			d.apply.activeRouteMetadata.Store(candidate)
+			d.apply.activeRouteMetadata.Store(previous)
 		}
 		timer := time.NewTimer(5 * time.Second)
 		defer timer.Stop()
@@ -166,7 +166,7 @@ func TestJournalRouteOutcomeRegression(t *testing.T) {
 				t.Fatal("routing callback did not finish even after releasing the daemon lock")
 			}
 		}
-		d.activeRouteMetadata.Store(candidate)
+		d.apply.activeRouteMetadata.Store(candidate)
 		record()
 		entries := d.Journal(journal.Routes).Find(journal.Query{}, nil).Entries
 		if len(entries) != count+2 {

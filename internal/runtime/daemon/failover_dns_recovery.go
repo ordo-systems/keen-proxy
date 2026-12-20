@@ -42,7 +42,7 @@ func (r *dnsRecovery) ready(now time.Time, downAfter time.Duration) bool {
 // dnsRecoveryChainLocked puts the active DNS exit first, followed by eligible
 // recovery targets. Never expand a manual order to the whole provider feed.
 func (d *Daemon) dnsRecoveryChainLocked() (compile.FailoverChain, []string) {
-	if d.cfg == nil || d.cfg.DNS.Route != "connection" || d.rollbackPending != nil || d.dependenciesPending {
+	if d.cfg == nil || d.cfg.DNS.Route != "connection" || d.apply.rollbackPendingLocked() != nil || d.dependenciesPending {
 		return compile.FailoverChain{}, nil
 	}
 	return d.dnsRecoveryForConnectionLocked(d.cfg.DNS.Connection)
@@ -67,7 +67,7 @@ func (d *Daemon) dnsRecoveryForConnectionLocked(target string) (compile.Failover
 // priority member without changing the configured manual order.
 func (d *Daemon) manualDNSRecoveryChainLocked(target string) (compile.FailoverChain, []string) {
 	eligible := func(id string) bool { return failover.DNSRecoveryVPN(d.cfg, id) }
-	for _, sc := range d.subChains {
+	for _, sc := range d.subscriptions.chainsLocked() {
 		if sc.ID != target || len(sc.ManualOrder) < 2 {
 			continue
 		}

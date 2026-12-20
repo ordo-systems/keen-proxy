@@ -40,25 +40,21 @@ func (d *Daemon) persistConfig(cfg *model.Config, recovery bool) error {
 		// The visible root may now be cfg while a blocked startup restores its
 		// previous retained configuration. Saved retry must not activate that
 		// stale snapshot; an explicit Apply re-establishes the saved root.
-		d.recoveryConfigStale = true
+		d.apply.markRecoveryConfigStaleLocked()
 	}
 	return err
 }
 
 // Keep uncertainty until a save or confirmation establishes a durable root.
 func (d *Daemon) recordConfigDurability(err error) {
-	if err == nil || errors.Is(err, configstore.ErrDurabilityUncertain) {
-		d.migrationPending = false // A managed root is now visible.
-		d.saveDurabilityUncertain = err != nil
-	}
+	d.apply.recordDurabilityLocked(err)
 }
 
 // Seeing a managed root on restart does not prove its rename reached disk.
 // Check it before publishing the startup configuration or its status.
 func (d *Daemon) confirmConfigStorageLocked() error {
 	managed, err := d.confirmManagedConfig(d.opt.ConfigPath)
-	d.migrationPending = err == nil && !managed
-	d.saveDurabilityUncertain = err != nil
+	d.apply.setStorageConfirmationLocked(managed, err)
 	return err
 }
 
@@ -117,7 +113,7 @@ func (d *Daemon) runConfigMigration(ctx context.Context, activated <-chan struct
 			d.mu.Unlock()
 			return
 		}
-		if !d.saveDurabilityUncertain && activated != nil {
+		if !d.apply.saveDurabilityUncertainLocked() && activated != nil {
 			d.mu.Unlock()
 			select {
 			case <-activated:
@@ -143,7 +139,7 @@ func (d *Daemon) runConfigMigration(ctx context.Context, activated <-chan struct
 
 // Check for shutdown and outstanding storage work while holding d.mu.
 func (d *Daemon) configMigrationRunnableLocked(ctx context.Context) bool {
-	return !d.closed && ctx.Err() == nil && (d.migrationPending || d.saveDurabilityUncertain)
+	return !d.closed && ctx.Err() == nil && (d.apply.migrationPendingLocked() || d.apply.saveDurabilityUncertainLocked())
 }
 
 // Return safe text for the journal and a nonzero delay only when retrying.
@@ -152,7 +148,7 @@ func (d *Daemon) configMigrationRunnableLocked(ctx context.Context) bool {
 func (d *Daemon) tryConfigMigrationLocked() (message string, retryAfter time.Duration) {
 	const retry = 30 * time.Second
 	const unconfirmed = "could not confirm the configuration write on disk"
-	if d.saveDurabilityUncertain {
+	if d.apply.saveDurabilityUncertainLocked() {
 		if err := d.confirmConfigStorageLocked(); err != nil {
 			return unconfirmed, retry
 		}
@@ -172,7 +168,7 @@ func (d *Daemon) tryConfigMigrationLocked() (message string, retryAfter time.Dur
 	case err == nil:
 		d.retryPersistLocked()
 		return "configuration storage migration complete", 0
-	case d.saveDurabilityUncertain:
+	case d.apply.saveDurabilityUncertainLocked():
 		return unconfirmed, retry
 	default:
 		return "could not validate or write the saved configuration", retry

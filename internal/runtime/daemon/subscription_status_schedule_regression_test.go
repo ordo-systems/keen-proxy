@@ -31,11 +31,11 @@ func TestSubscriptionStatusNextCheck(t *testing.T) {
 				cfg: &model.Config{Subscriptions: []model.Subscription{
 					{ID: id, AutoUpdate: true, RefreshInterval: 900},
 				}},
-				started:             started,
-				subscriptionRuntime: subscriptionRuntime{subChains: []compile.SubscriptionChain{{ID: id, Members: []string{"synthetic-member"}}}},
+				started:       started,
+				subscriptions: subscriptionRuntime{subChains: []compile.SubscriptionChain{{ID: id, Members: []string{"synthetic-member"}}}},
 			}
 			if tt.state != nil {
-				d.subs = map[string]*subState{id: tt.state}
+				d.subscriptions.subs = map[string]*subState{id: tt.state}
 			}
 			d.mu.Lock()
 			got, ok := d.subscriptionInfoLocked()[id]

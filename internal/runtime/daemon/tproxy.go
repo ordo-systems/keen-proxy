@@ -33,7 +33,7 @@ func (d *Daemon) TProxyReadiness(ctx context.Context) TProxyDiagnostic {
 	readiness := d.tproxyProbe(ctx)
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return TProxyDiagnostic{TProxyReadiness: readiness, StartupBlocked: d.startupBlocked != nil}
+	return TProxyDiagnostic{TProxyReadiness: readiness, StartupBlocked: d.apply.isStartupBlockedLocked()}
 }
 
 // FirmwareModuleLoadAction identifies module load attempts in local and exported audits.
@@ -68,13 +68,13 @@ func (d *Daemon) RetrySavedTProxy(ctx context.Context) error {
 	if err := d.applyAdmissionLocked(ctx); err != nil {
 		return err
 	}
-	if d.startupBlocked == nil {
+	if !d.apply.isStartupBlockedLocked() {
 		return ErrStartupNotBlocked
 	}
-	if d.saveDurabilityUncertain {
+	if d.apply.saveDurabilityUncertainLocked() {
 		return errors.New("saved configuration is not confirmed; apply the draft again or restart to load the saved configuration")
 	}
-	if d.recoveryConfigStale {
+	if d.apply.recoveryConfigStaleLocked() {
 		return errRecoveryConfigStale
 	}
 	return d.applyConfigLocked(ctx, d.cfg, false)

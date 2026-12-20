@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
-	"runtime/debug"
 	"slices"
 	"time"
 
@@ -21,7 +20,7 @@ import (
 func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, topo topology.Topology, routing ndmsRouting, preflight bool) error {
 	prev := d.cfg
 	var timing startupTiming
-	if d.startingInterception {
+	if d.apply.startingInterceptionLocked() {
 		timing.log = d.log
 	}
 	phase := timing.begin("compile configuration")
@@ -38,7 +37,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	var restoreMemory bool
 	defer func() {
 		if restoreMemory {
-			debug.SetMemoryLimit(d.memoryActive)
+			d.apply.restoreActiveMemoryLimitLocked()
 		}
 	}()
 	restarted, err := d.applyProtectedCoreLocked(ctx, prev, cfg, out, rebindScope, timing, &restoreMemory)
@@ -51,7 +50,7 @@ func (d *Daemon) applyProtectedLocked(ctx context.Context, cfg *model.Config, to
 	if err := d.commitProtectedInterceptionLocked(ctx, cfg, topo, out.Plan, timing); err != nil {
 		return err
 	}
-	if d.startupBlocked == nil {
+	if !d.apply.isStartupBlockedLocked() {
 		d.commitMemoryLimit(cfg)
 	}
 	d.ndms.accepted = routing
@@ -65,7 +64,7 @@ func (d *Daemon) prepareProtectedFirewallLocked(ctx context.Context, cfg *model.
 		if err := d.preflightNFTLocked(ctx, plan); err != nil {
 			return err
 		}
-		if d.startingInterception {
+		if d.apply.startingInterceptionLocked() {
 			if err := d.detachResidualLegacyLocked(ctx); err != nil {
 				return fmt.Errorf("%w: %w", errInstallInterception, err)
 			}
@@ -85,7 +84,7 @@ func (d *Daemon) prepareProtectedIPTablesMigrationLocked(ctx context.Context, pl
 			return err
 		}
 	}
-	if d.startupBlocked != nil {
+	if d.apply.isStartupBlockedLocked() {
 		return d.retryInactiveFirewallCleanupLocked(ctx)
 	}
 	if d.planDetachPending {
@@ -134,8 +133,8 @@ func (d *Daemon) applyProtectedCoreLocked(ctx context.Context, prev, cfg *model.
 // publishProtectedCorePolicyLocked accepts prepared policy only after the
 // engine call has released its lock and any unchanged-core reselection succeeds.
 func (d *Daemon) publishProtectedCorePolicyLocked(prev, cfg *model.Config, restarted bool) (bool, error) {
-	if restarted && prev != nil && d.startupBlocked == nil {
-		d.coreRestarted = true
+	if restarted && prev != nil && !d.apply.isStartupBlockedLocked() {
+		d.apply.setCoreRestartedLocked(true)
 		d.log.Info("sing-box core restarted with new configuration")
 	} else if !restarted {
 		// A manual pick may change even when the compiled bytes do not.
@@ -169,11 +168,11 @@ func (d *Daemon) publishProtectedDependenciesLocked(ctx context.Context, prev, c
 	// Publishing can change the old plan's dependencies before iptables.
 	d.planPending = false
 	d.resetDomainGeneration()
-	if prev != nil && (d.startupBlocked != nil || d.rollbackPending != nil || d.geo.countryErr != nil || d.geo.categoryErr != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
+	if prev != nil && (d.apply.isStartupBlockedLocked() || d.apply.rollbackPendingLocked() != nil || d.geo.countryErr != nil || d.geo.categoryErr != nil || !slices.Equal(prev.GeoIP.Databases, cfg.GeoIP.Databases)) {
 		d.reloadGeoLocked(cfg)
 	}
 	d.cfg = cfg
-	d.coreRestarted = false
+	d.apply.setCoreRestartedLocked(false)
 	phase := timing.begin("publish rule sets")
 	err := d.publishCompiledLocked(out)
 	timing.end("publish rule sets", phase, err == nil)
@@ -202,7 +201,7 @@ func (d *Daemon) reconcileProtectedDNSLocked(cfg *model.Config, primaryIfIndex i
 // protectedDNSNeedsRestartLocked checks runtime readiness before reading the
 // retained listener policy, which is absent when there is no listener.
 func (d *Daemon) protectedDNSNeedsRestartLocked(cfg *model.Config, primaryIfIndex int, fakeIP, rebindScope, restarted bool) bool {
-	if d.dns == nil || d.rollbackPending != nil || rebindScope ||
+	if d.dns == nil || d.apply.rollbackPendingLocked() != nil || rebindScope ||
 		(restarted && cfg.DNS.Route == "connection") ||
 		(cfg.OpenWrtScope != nil && d.dnsScoped == nil) {
 		return true

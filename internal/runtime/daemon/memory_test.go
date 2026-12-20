@@ -242,7 +242,7 @@ func TestMemoryLimitStartupApplyAndClear(t *testing.T) {
 		t.Fatalf("apply 250: %v", err)
 	}
 	requireLimit(t, 250*memoryMiB)
-	if d.coreRestarted {
+	if d.apply.coreRestarted {
 		t.Fatal("memory-only apply restarted the core")
 	}
 	if details := lastAudit(t, d, "Apply configuration"); !strings.Contains(details, "400 → 250") || !strings.Contains(details, "core not restarted") {
@@ -291,7 +291,7 @@ func TestMemoryLimitStartupApplyAndClear(t *testing.T) {
 	if pending || !installed {
 		t.Fatal("successful apply did not commit the pending firewall plan")
 	}
-	if d.coreRestarted {
+	if d.apply.coreRestarted {
 		t.Fatal("clearing the memory limit restarted the core")
 	}
 	if details := lastAudit(t, d, "memory limit cleared"); !strings.Contains(details, "core not restarted") {
@@ -346,8 +346,8 @@ func TestProtectedApplyRestoresStagedMemoryLimitOnGuardFailure(t *testing.T) {
 		t.Errorf("memory limit at scope guard = %d bytes, want %d", observed, want)
 	}
 	requireLimit(t, prior)
-	if d.memoryActive != prior {
-		t.Errorf("accepted memory limit = %d bytes, want %d", d.memoryActive, prior)
+	if d.apply.memoryActive != prior {
+		t.Errorf("accepted memory limit = %d bytes, want %d", d.apply.memoryActive, prior)
 	}
 }
 
@@ -455,7 +455,7 @@ func TestMemoryLimitDefaultAndExplicitOff(t *testing.T) {
 				t.Fatal(err)
 			}
 			requireLimit(t, tc.want)
-			if d.coreRestarted {
+			if d.apply.coreRestarted {
 				t.Fatal("clearing the override restarted the core")
 			}
 			stop()

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"fmt"
-	"strconv"
 	"time"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -56,7 +55,7 @@ func (d *Daemon) FirewallStatus(ctx context.Context) FirewallStatus {
 		Backend: model.FirewallBackendIPTables, State: "unknown", Hooks: map[string]bool{},
 		ProcessRunning: d.runCtx != nil && d.runCtx.Err() == nil && !d.closed,
 	}
-	cfg := cmp.Or(d.rollbackPending, d.cfg, d.opt.InitialConfig)
+	cfg := cmp.Or(d.apply.rollbackPendingLocked(), d.cfg, d.opt.InitialConfig)
 	if cfg == nil {
 		return st
 	}
@@ -83,7 +82,7 @@ func (d *Daemon) FirewallStatus(ctx context.Context) FirewallStatus {
 func (d *Daemon) snapshotFirewallStatusLocked(cfg *model.Config, st *FirewallStatus) {
 	st.Backend = cfg.Firewall.EffectiveBackend()
 	if d.firewallRun.generation != 0 {
-		generation := d.revisionEpoch + ":fw:" + strconv.FormatUint(d.firewallRun.generation, 36)
+		generation := d.apply.firewallGenerationToken(d.firewallRun.generation)
 		st.Generation = &generation
 	}
 	if !d.firewallRun.at.IsZero() {
@@ -160,7 +159,7 @@ func (d *Daemon) firewallLifecycleStateLocked(active bool, tablePresent *bool) s
 		return "active"
 	case d.planOn || d.planPending || d.planDetachPending || (tablePresent != nil && *tablePresent):
 		return "incomplete"
-	case d.startupBlocked != nil || d.closed:
+	case d.apply.isStartupBlockedLocked() || d.closed:
 		return "inactive"
 	default:
 		return "unknown"
@@ -169,7 +168,7 @@ func (d *Daemon) firewallLifecycleStateLocked(active bool, tablePresent *bool) s
 
 func (d *Daemon) firewallPlanReadyLocked() bool {
 	return d.planOn && !d.planPending && !d.planDetachPending && !d.dependenciesPending &&
-		d.rollbackPending == nil && d.startupBlocked == nil &&
+		d.apply.rollbackPendingLocked() == nil && !d.apply.isStartupBlockedLocked() &&
 		(!isNativeNFT(d.plan) || len(d.plan.Interfaces) != 0)
 }
 

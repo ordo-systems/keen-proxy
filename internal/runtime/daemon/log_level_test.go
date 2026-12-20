@@ -165,7 +165,7 @@ func TestJournalLevelStartupAndApply(t *testing.T) {
 	if err := d.Apply(t.Context(), next); err != nil {
 		t.Fatal(err)
 	}
-	if d.coreRestarted {
+	if d.apply.coreRestarted {
 		t.Fatal("log level change restarted the core")
 	}
 	d.log.Error("resumed")

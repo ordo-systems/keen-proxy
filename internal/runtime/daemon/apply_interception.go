@@ -28,8 +28,7 @@ func (d *Daemon) commitProtectedInterceptionLocked(ctx context.Context, cfg *mod
 	d.plan = plan
 	d.topology = topo
 	d.scopeBoundIfIndex = topo.ScopeIfIndex
-	d.rollbackPending = nil // The plan and dependencies are ready; firewall-only retries are safe.
-	d.rollbackIngress = nil
+	d.apply.clearRollbackLocked() // The plan and dependencies are ready; firewall-only retries are safe.
 	phase := timing.begin("firewall")
 	err := d.installFirewall(ctx)
 	timing.end("firewall", phase, err == nil)
@@ -71,7 +70,7 @@ func (d *Daemon) detachPreviousProtectedFirewallLocked(ctx context.Context, plan
 			return atConfigStage(fmt.Errorf("remove previous interception: %w", err), "remove previous interception")
 		}
 	}
-	if newNFT && !oldNFT && !d.startingInterception {
+	if newNFT && !oldNFT && !d.apply.startingInterceptionLocked() {
 		// Check compatibility jumps only once the old backend's active hooks
 		// have been detached; before then they are expected to be present.
 		return atConfigStage(d.detachResidualLegacyLocked(ctx), "detach residual legacy interception rules")
@@ -117,7 +116,7 @@ func (d *Daemon) failedProtectedFirewallInstallLocked(err error, newNFT bool) er
 		if cleanupErr := d.detachFirewallLocked(context.Background(), firewallDetachTimeout); cleanupErr != nil {
 			err = errors.Join(err, fmt.Errorf("detach failed interception: %w", cleanupErr))
 		}
-	} else if !newNFT && d.startupBlocked == nil && d.plan.OpenWrtScope == nil && !d.scopeMayExist {
+	} else if !newNFT && !d.apply.isStartupBlockedLocked() && d.plan.OpenWrtScope == nil && !d.scopeMayExist {
 		if cleanupErr := d.removeFirewall(); cleanupErr != nil {
 			err = errors.Join(err, fmt.Errorf("remove failed interception: %w", cleanupErr))
 		}

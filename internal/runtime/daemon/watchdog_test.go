@@ -647,7 +647,7 @@ func TestApplyRefreshesNeighborsOnIngressChange(t *testing.T) {
 	if err := d.Apply(ctx, next); !errors.Is(err, runner.applyErr) {
 		t.Fatalf("apply with incomplete rollback returned %v", err)
 	}
-	if d.planOn || d.planPending || d.rollbackPending == nil || d.Status(ctx).DNS != "" ||
+	if d.planOn || d.planPending || d.apply.rollbackPending == nil || d.Status(ctx).DNS != "" ||
 		d.Config().DNS.FirefoxCanary != cfg.DNS.FirefoxCanary ||
 		d.neighbors.Unique[mac].IP.String() != oldIP {
 		t.Fatal("incomplete rollback did not retain the previous config and snapshot with interception disabled")
@@ -661,7 +661,7 @@ func TestApplyRefreshesNeighborsOnIngressChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	d.watch(ctx)
-	if runner.applyCalls != 5 || !d.planOn || d.rollbackPending != nil || d.Status(ctx).DNS == "" {
+	if runner.applyCalls != 5 || !d.planOn || d.apply.rollbackPending != nil || d.Status(ctx).DNS == "" {
 		t.Fatalf("watchdog did not restore the previous plan and DNS: restores=%d", runner.applyCalls)
 	}
 	check("watchdog rollback", oldIP)
@@ -946,14 +946,14 @@ func TestApplyAndWatchdogPreserveAmbiguousOff(t *testing.T) {
 	if err := d.Apply(ctx, next); !errors.Is(err, runner.applyErr) {
 		t.Fatalf("failed apply returned %v", err)
 	}
-	if d.rollbackPending == nil || d.planOn {
+	if d.apply.rollbackPending == nil || d.planOn {
 		t.Fatal("failed rollback did not leave interception disabled pending repair")
 	}
 	if err := os.Remove(blockedWrite); err != nil {
 		t.Fatal(err)
 	}
 	d.watch(ctx)
-	if d.rollbackPending != nil || !d.planOn {
+	if d.apply.rollbackPending != nil || !d.planOn {
 		t.Fatal("watchdog did not complete rollback")
 	}
 	check("watchdog rollback", "", source(homeIP, "lan0"), source(movedIP, "lan1"))
@@ -1186,7 +1186,7 @@ func TestWatchdogDirectSourceConflictConverges(t *testing.T) {
 	}
 	revision := d.Config().Revision
 	bound := route(learned)
-	if !d.activeRouteMetadata.Load().directLeaves[bound] || route(pin) != "direct" {
+	if !d.apply.activeRouteMetadata.Load().directLeaves[bound] || route(pin) != "direct" {
 		t.Fatalf("precondition: learned client must use bound Direct and pinned client must use system, learned route: %q", bound)
 	}
 	refresh := func(ip string) {
@@ -1384,7 +1384,7 @@ func testWatchdogQuarantinesRetiredNDMSBinding(t *testing.T, pending bool) {
 	}
 	old := d.eng.Generation()
 	applies := runner.applyCalls
-	if !d.activeRouteMetadata.Load().directLeaves[watchdogTCPRoute(t, d, ownerIP)] {
+	if !d.apply.activeRouteMetadata.Load().directLeaves[watchdogTCPRoute(t, d, ownerIP)] {
 		t.Fatal("precondition: accepted NDMS policy must bind the owner")
 	}
 	if pending {
@@ -1496,7 +1496,7 @@ func testWatchdogQuarantinesBudgetRejection(t *testing.T, systemOverride bool) {
 		t.Fatal(err)
 	}
 	if systemOverride && (watchdogTCPRoute(t, d, oldIP) != "direct" ||
-		!d.activeRouteMetadata.Load().directLeaves[watchdogTCPRoute(t, d, newIP)]) {
+		!d.apply.activeRouteMetadata.Load().directLeaves[watchdogTCPRoute(t, d, newIP)]) {
 		t.Fatal("precondition: source override must suppress the bound subnet at the old address only")
 	}
 	original, applies := d.eng.Generation(), runner.applyCalls
@@ -1521,7 +1521,7 @@ func testWatchdogQuarantinesBudgetRejection(t *testing.T, systemOverride bool) {
 	route := watchdogTCPRoute(t, d, oldIP)
 	correctRoute := route == "direct"
 	if systemOverride {
-		correctRoute = d.activeRouteMetadata.Load().directLeaves[route]
+		correctRoute = d.apply.activeRouteMetadata.Load().directLeaves[route]
 	}
 	if d.eng.Generation() == original || d.eng.SourceQuarantined(netip.MustParseAddr(oldIP)) ||
 		!correctRoute || d.dependenciesPending || runner.missing || runner.applyCalls != applies+1 {
@@ -1594,7 +1594,7 @@ func TestWatchdogFailsClosedOnStaleBoundMembershipBeforeCoreSwap(t *testing.T) {
 					t.Fatal("precondition: explicit system override must suppress the subnet binding")
 				}
 			}
-			if !d.activeRouteMetadata.Load().directLeaves[bound] || watchdogTCPRoute(t, d, otherIP) != "direct" {
+			if !d.apply.activeRouteMetadata.Load().directLeaves[bound] || watchdogTCPRoute(t, d, otherIP) != "direct" {
 				t.Fatalf("precondition: bound and ordinary clients did not have distinct routes, bound=%q", bound)
 			}
 			old := d.eng.Generation()

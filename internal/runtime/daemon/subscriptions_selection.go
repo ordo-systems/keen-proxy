@@ -60,7 +60,7 @@ func shouldSwitchSubscription(current *health, bestLatency time.Duration, now ti
 func (d *Daemon) switchSubscriptionsLocked(now time.Time) {
 	downAfter := time.Duration(d.cfg.Failover.DownAfter) * time.Second
 	upAfter := time.Duration(d.cfg.Failover.UpAfter) * time.Second
-	for _, sc := range d.subChains {
+	for _, sc := range d.subscriptions.chainsLocked() {
 		cur := d.failover.activeLocked(sc.ID)
 		next := d.failover.pickSubscriptionLocked(sc, cur, now, downAfter, upAfter)
 		if next == "" || next == cur {

@@ -65,7 +65,7 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			memberHealth := &health{known: true, since: now}
 			d := &Daemon{
 				cfg: next,
-				applyRuntime: applyRuntime{
+				apply: applyRuntime{
 					revisionEpoch:       "fixture",
 					revisionSeq:         1,
 					unsaved:             &model.Config{},
@@ -83,8 +83,8 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 					nativeSRSState: map[string]NativeSRSStatus{"old": {ID: "old"}},
 					geo:            geoState{conns: map[string]string{"obsolete": "ZZ"}},
 				},
-				subscriptionRuntime: subscriptionRuntime{subWake: make(chan struct{}, 1)},
-				journals:            journal.NewSet(""),
+				subscriptions: subscriptionRuntime{subWake: make(chan struct{}, 1)},
+				journals:      journal.NewSet(""),
 				deviceRuntime: deviceRuntime{
 					neighbors:      devices.Neighbors{Unique: map[string]devices.ARPBinding{mac: {IP: ip, Interface: "fixture-lan"}}},
 					observedOwners: map[netip.Addr]string{ip: mac},
@@ -96,8 +96,8 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			var activation chan struct{}
 			if tc.blocked {
 				activation = make(chan struct{})
-				d.startupBlocked = activation
-				d.startupNativeSRSRecovery, d.startupGeoRecovery = true, true
+				d.apply.startupBlocked = activation
+				d.apply.startupNativeSRSRecovery, d.apply.startupGeoRecovery = true, true
 				d.geo.activationFailures, d.geo.activationNext = 3, now.Add(time.Hour)
 				d.plan = netfilter.Plan{FakeIP: true} // No listener or address book is opened.
 			}
@@ -113,8 +113,8 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			t.Cleanup(func() { cancel(context.Canceled) })
 			attempt := &geoUpdate{ctx: ctx, cancel: func(err error) {
 				if got := d.live.Load(); got != next || got.Revision != "fixture:2" ||
-					d.clientName(ip) != "new client" || d.recoveryConfigStale || d.startupBlocked != nil ||
-					!debugLog.Enabled(t.Context(), slog.LevelDebug) || len(d.geoWake)+len(d.subWake) != 0 {
+					d.clientName(ip) != "new client" || d.apply.recoveryConfigStale || d.apply.startupBlocked != nil ||
+					!debugLog.Enabled(t.Context(), slog.LevelDebug) || len(d.geoWake)+len(d.subscriptions.subWake) != 0 {
 					t.Error("download cancellation ran outside the committed snapshot or after worker notification")
 				}
 				if activation != nil {
@@ -132,10 +132,10 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			d.publishAppliedConfigLocked(prev, next, activation, saveErr)
 			d.mu.Unlock()
 			if got := d.live.Load(); got != next || got.Revision != "fixture:2" ||
-				d.Config().Revision != "fixture:2" || d.clientName(ip) != "new client" || d.recoveryConfigStale {
+				d.Config().Revision != "fixture:2" || d.clientName(ip) != "new client" || d.apply.recoveryConfigStale {
 				t.Error("committed config, revision, or client identity was not published")
 			}
-			if tc.first == d.retiredTags["retired"] || d.retiredTags["kept"] ||
+			if tc.first == d.apply.retiredTags["retired"] || d.apply.retiredTags["kept"] ||
 				d.nativeSRSState["new"].ID != "new" || d.nativeSRSState["old"].ID != "" {
 				t.Error("rule-set source or removed connection ownership disagrees with the committed config")
 			}
@@ -143,7 +143,7 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			if tc.saveFailed {
 				wantUnsaved = next
 			}
-			if d.unsaved != wantUnsaved || !debugLog.Enabled(t.Context(), slog.LevelDebug) {
+			if d.apply.unsaved != wantUnsaved || !debugLog.Enabled(t.Context(), slog.LevelDebug) {
 				t.Error("deferred persistence or journal level did not follow the committed config")
 			}
 			if tc.discardProbe {
@@ -160,7 +160,7 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			} else if d.failover.healthLocked("kept") != memberHealth || !d.failover.allDown["kept"] {
 				t.Error("unchanged probe target lost its health")
 			}
-			if d.startupBlocked != nil || d.startupNativeSRSRecovery || d.startupGeoRecovery ||
+			if d.apply.startupBlocked != nil || d.apply.startupNativeSRSRecovery || d.apply.startupGeoRecovery ||
 				d.geo.activationFailures != 0 || !d.geo.activationNext.IsZero() {
 				t.Error("startup recovery ownership survived publication")
 			}
@@ -171,8 +171,8 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			} else if context.Cause(ctx) != nil || d.geoUpdate != attempt {
 				t.Error("an unchanged download source lost its in-flight reservation")
 			}
-			if (len(d.geoWake) == 1) != tc.wakeGeo || len(d.subWake) != 1 {
-				t.Errorf("worker signals = geo:%d subscriptions:%d, want geo wake=%t and one subscription wake", len(d.geoWake), len(d.subWake), tc.wakeGeo)
+			if (len(d.geoWake) == 1) != tc.wakeGeo || len(d.subscriptions.subWake) != 1 {
+				t.Errorf("worker signals = geo:%d subscriptions:%d, want geo wake=%t and one subscription wake", len(d.geoWake), len(d.subscriptions.subWake), tc.wakeGeo)
 			}
 
 			// With no configured server hosts there is no resolver call.

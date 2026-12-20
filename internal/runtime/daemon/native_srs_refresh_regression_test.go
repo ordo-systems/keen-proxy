@@ -18,7 +18,7 @@ func TestNativeSRSRefreshAdmissionOrder(t *testing.T) {
 			{ID: "upload"},
 			{ID: "feed", URL: "https://127.0.0.1/feed.srs"},
 		}},
-		applyRuntime: applyRuntime{startupBlocked: make(chan struct{})},
+		apply: applyRuntime{startupBlocked: make(chan struct{})},
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -289,13 +289,13 @@ func TestNativeSRSRefreshCatalogOutcomeOrder(t *testing.T) {
 					cancel()
 				}
 				d.mu.Lock()
-				d.rollbackPending = d.cfg
+				d.apply.rollbackPending = d.cfg
 				d.mu.Unlock()
 			}
 			err = d.refreshNativeSRS(ctx, "feed", false)
 			d.mu.Lock()
-			recoveryStarted := d.rollbackPending != nil
-			d.rollbackPending = nil
+			recoveryStarted := d.apply.rollbackPending != nil
+			d.apply.rollbackPending = nil
 			d.mu.Unlock()
 			if !recoveryStarted || !errors.Is(err, tc.wantErr) {
 				t.Fatalf("refresh with interleaved recovery returned %v, want %v (catalog was read: %v)", err, tc.wantErr, recoveryStarted)

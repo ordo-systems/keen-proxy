@@ -300,7 +300,7 @@ func TestGeoDownloadExactAppliedOutbound(t *testing.T) {
 	if err := d.Apply(ctx, next); err != nil {
 		t.Fatal(err)
 	}
-	if d.coreRestarted {
+	if d.apply.coreRestarted {
 		t.Fatal("resolver policy restarted the engine")
 	}
 	select {
@@ -359,14 +359,14 @@ func checkGeoDownloadReadiness(t *testing.T, ctx context.Context, d *Daemon) {
 		block func(*Daemon)
 	}{
 		{name: "ready"},
-		{name: "startup blocked", block: func(d *Daemon) { d.startupBlocked = make(chan struct{}) }},
-		{name: "rollback pending", block: func(d *Daemon) { d.rollbackPending = d.cfg }},
+		{name: "startup blocked", block: func(d *Daemon) { d.apply.startupBlocked = make(chan struct{}) }},
+		{name: "rollback pending", block: func(d *Daemon) { d.apply.rollbackPending = d.cfg }},
 		{name: "dependencies pending", block: func(d *Daemon) { d.dependenciesPending = true }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			d.mu.Lock()
 			defer d.mu.Unlock()
-			if d.startupBlocked != nil || d.rollbackPending != nil || d.dependenciesPending || d.geoUpdate != nil {
+			if d.apply.startupBlocked != nil || d.apply.rollbackPending != nil || d.dependenciesPending || d.geoUpdate != nil {
 				t.Fatal("fixture is not ready and idle")
 			}
 			attemptCtx, cancel := context.WithCancelCause(ctx)
@@ -378,7 +378,7 @@ func checkGeoDownloadReadiness(t *testing.T, ctx context.Context, d *Daemon) {
 					a.close()
 				}
 				d.geoUpdate = nil
-				d.startupBlocked, d.rollbackPending, d.dependenciesPending = nil, nil, false
+				d.apply.startupBlocked, d.apply.rollbackPending, d.dependenciesPending = nil, nil, false
 			}()
 			if tt.block != nil {
 				tt.block(d)
@@ -501,7 +501,7 @@ func TestGeoDownloadApplyCancelsStaleFiles(t *testing.T) {
 			if err := d.Apply(ctx, next); err != nil {
 				t.Fatal(err)
 			}
-			if d.coreRestarted {
+			if d.apply.coreRestarted {
 				t.Fatal("GeoIP policy edit restarted the engine")
 			}
 			select {
@@ -602,7 +602,7 @@ func TestGeoDownloadApplyIgnoresConnectionRename(t *testing.T) {
 	if err := d.Apply(ctx, next); err != nil {
 		t.Fatal(err)
 	}
-	if d.coreRestarted {
+	if d.apply.coreRestarted {
 		t.Fatal("connection rename restarted the engine")
 	}
 	select {

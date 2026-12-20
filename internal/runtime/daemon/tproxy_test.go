@@ -107,7 +107,7 @@ func TestUnavailableSavedTProxyKeepsConfigAndCanRecover(t *testing.T) {
 	d.opt.OnStartupBlocked = func() {
 		blocked <- !runner.jumps[staleDNS] && !runner.jumps[staleTCP] && !runner.jumps[staleUDP] &&
 			runner.jumps[otherJump] && runner.chains[staleChain] && runner.chains[otherChain] &&
-			d.startupBlocked != nil && d.live.Load() != nil && d.dns == nil
+			d.apply.startupBlocked != nil && d.live.Load() != nil && d.dns == nil
 	}
 	d.opt.OnStartupActive = func() { t.Error("active startup callback fired during blocked startup or later apply") }
 	readiness := kmods.TProxyReadiness{State: kmods.TProxyUnavailable, Reason: "target_not_registered"}
@@ -398,9 +398,9 @@ func TestSuccessfulSavedRetryPreservesConfigurationFiles(t *testing.T) {
 	d.cfg = cfg
 	d.live.Store(cfg)
 	activated := make(chan struct{})
-	d.startupBlocked = activated
+	d.apply.startupBlocked = activated
 	// A reload can activate the live snapshot only while its storage commit is known.
-	d.saveDurabilityUncertain = true
+	d.apply.saveDurabilityUncertain = true
 	if err := d.RetrySavedTProxy(t.Context()); err == nil {
 		t.Fatal("saved retry activated interception against an unconfirmed root")
 	}
@@ -409,7 +409,7 @@ func TestSuccessfulSavedRetryPreservesConfigurationFiles(t *testing.T) {
 		t.Fatal("saved retry released startup before persistence was confirmed")
 	default:
 	}
-	d.saveDurabilityUncertain = false
+	d.apply.saveDurabilityUncertain = false
 	if err := d.RetrySavedTProxy(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -446,7 +446,7 @@ func TestAmbiguousRecoveryActivationBlocksSavedRetry(t *testing.T) {
 	d.cfg = cfg
 	d.live.Store(cfg)
 	activated := make(chan struct{})
-	d.startupBlocked = activated
+	d.apply.startupBlocked = activated
 
 	// The recovery Apply publishes B by rename and then reports an unconfirmed
 	// directory sync, so memory is rolled back to A while disk holds B.

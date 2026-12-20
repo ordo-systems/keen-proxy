@@ -80,7 +80,7 @@ func TestTopologyCoreRecoveryRegression(t *testing.T) {
 			}
 			generation := d.eng.Generation()
 			metadata := &routeMetadata{cfg: d.cfg}
-			d.activeRouteMetadata.Store(metadata)
+			d.apply.activeRouteMetadata.Store(metadata)
 			d.dnsAdmission.Resume()
 			guardCalls := 0
 			d.opt.Firewall = &netfilter.Firewall{Run: topologyCoreFirewallFunc(func(gotCtx context.Context, input, name string, args ...string) error {
@@ -132,7 +132,7 @@ func TestTopologyCoreRecoveryRegression(t *testing.T) {
 				t.Error("early failure retired the previously owned scoped DNS")
 			}
 			if d.dns != ordinary || d.scopeBoundIfIndex != tt.boundIndex || d.dnsResumeAfterFirewall != tt.rebind ||
-				d.eng.Generation() != generation || d.activeRouteMetadata.Load() != metadata ||
+				d.eng.Generation() != generation || d.apply.activeRouteMetadata.Load() != metadata ||
 				d.plan.ScopeGuardOnly != tt.alreadyGuarded || d.installedScope.OpenWrtScope != accepted.OpenWrtScope {
 				t.Error("failed attempt changed accepted core generation, ordinary DNS, binding, or scope ownership")
 			}

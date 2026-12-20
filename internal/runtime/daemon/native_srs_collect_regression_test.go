@@ -31,7 +31,7 @@ func TestNativeSRSCollectRetention(t *testing.T) {
 	mustNativeSRSCollectFixture(t, configstore.Save(path, cfg("b")))
 	d := &Daemon{
 		cfg: cfg("c"),
-		applyRuntime: applyRuntime{
+		apply: applyRuntime{
 			unsaved:         cfg("d"),
 			rollbackPending: cfg("e"),
 		},

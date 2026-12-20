@@ -129,8 +129,8 @@ func (d *Daemon) nativeSRSCollectionPolicyLocked() (map[string]bool, bool) {
 		}
 	}
 	retain(d.cfg)
-	retain(d.unsaved)
-	retain(d.rollbackPending)
+	retain(d.apply.unsavedLocked())
+	retain(d.apply.rollbackPendingLocked())
 	for _, state := range d.nativeSRSState {
 		keep[state.PendingDigest] = true
 	}

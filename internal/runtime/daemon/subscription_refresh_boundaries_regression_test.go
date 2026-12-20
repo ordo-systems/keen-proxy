@@ -41,13 +41,13 @@ func TestSubscriptionRefreshAdmission(t *testing.T) {
 				t.Fatalf("refresh error = %v, want %q", err, tt.want)
 			}
 			if !tt.wantFailure {
-				if len(d.subs) != 0 || len(d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries) != 0 {
+				if len(d.subscriptions.subs) != 0 || len(d.Journal(journal.Audit).Find(journal.Query{}, nil).Entries) != 0 {
 					t.Fatal("admission rejection published feed state or a refresh failure")
 				}
 				return
 			}
 			info := d.Status(t.Context()).Subscriptions["feed"]
-			st := d.subs["feed"]
+			st := d.subscriptions.subs["feed"]
 			if info.Error != tt.want || info.LastCheck.Before(start) || !info.LastUpdated.IsZero() || info.Pending {
 				t.Fatalf("bad URL did not publish only the safe failure: %+v", info)
 			}
@@ -275,7 +275,7 @@ func refreshBoundaryDaemon(url string) *Daemon {
 	)
 	return &Daemon{
 		cfg: cfg,
-		subscriptionRuntime: subscriptionRuntime{
+		subscriptions: subscriptionRuntime{
 			subs:      make(map[string]*subState),
 			subChains: []compile.SubscriptionChain{{ID: "feed", Members: []string{"feed-m-a", "feed-m-b"}}},
 		},

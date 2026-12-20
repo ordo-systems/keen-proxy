@@ -67,7 +67,7 @@ func TestNDMSPolicyCachedStatus(t *testing.T) {
 				},
 			}
 			if tt.blocked {
-				d.startupBlocked = make(chan struct{})
+				d.apply.startupBlocked = make(chan struct{})
 			}
 
 			got := d.NDMSPolicy()

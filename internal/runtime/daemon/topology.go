@@ -37,9 +37,8 @@ func (d *Daemon) prepareTopologyLocked(ctx context.Context, cfg *model.Config, c
 	if confirmed != nil {
 		topo = *confirmed
 		d.logIngress(topo.Ingress)
-	} else if d.startupTopology != nil {
-		topo = *d.startupTopology
-		d.startupTopology = nil
+	} else if startupTopo, ok := d.apply.takeStartupTopologyLocked(); ok {
+		topo = startupTopo
 	} else {
 		var err error
 		topo, err = d.readApplyTopology(ctx, cfg)
@@ -123,7 +122,7 @@ func (d *Daemon) refreshTopologyLocked(ctx context.Context) (topology.Topology, 
 	if ctx.Err() != nil || !d.prepareTopologyRefreshLocked(ctx) {
 		return topology.Topology{}, false
 	}
-	if d.rollbackPending != nil || d.cfg == nil || (!d.planOn && !d.planPending && !d.dependenciesPending) {
+	if d.apply.rollbackPendingLocked() != nil || d.cfg == nil || (!d.planOn && !d.planPending && !d.dependenciesPending) {
 		return topology.Topology{}, false
 	}
 	topo, err := d.readTopologySnapshot(ctx, d.cfg)
@@ -294,7 +293,7 @@ func (d *Daemon) rebuildTopologyPlanLocked(ctx context.Context, topo topology.To
 // topologyRoutingLocked uses the latest NDMS projection if a dependency retry
 // could reopen a stale binding before watch reaches its regular NDMS update.
 func (d *Daemon) topologyRoutingLocked() (routing ndmsRouting, useCandidate, changed bool) {
-	active := d.activeRouteMetadata.Load()
+	active := d.apply.loadActiveRouteMetadata()
 	if d.boundClientFencePending || (d.dependenciesPending && active != nil && len(active.boundClientMembers) != 0) {
 		routing, changed = d.runtimeNDMSCandidateLocked(d.cfg)
 		return routing, true, changed

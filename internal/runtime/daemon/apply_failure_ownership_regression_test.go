@@ -89,7 +89,7 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 		err := run(d, actor, cfg, true)
 		if !errors.Is(err, topologyErr) || !errors.Is(err, errProtectionPreflight) ||
 			observed == nil || observed == cfg || !candidateStrict || cfg.LAN.StrictIngress ||
-			cfg.Revision != "retained" || d.cfg != cfg || d.live.Load() != cfg || !d.planPending || d.rollbackPending != nil {
+			cfg.Revision != "retained" || d.cfg != cfg || d.live.Load() != cfg || !d.planPending || d.apply.rollbackPending != nil {
 			t.Fatalf("topology rejection = %v, candidate = %p (strict=%t), retained = %p (strict=%t), planPending=%t",
 				err, observed, candidateStrict, cfg, cfg.LAN.StrictIngress, d.planPending)
 		}
@@ -110,7 +110,7 @@ func TestApplyConfigFailureOwnershipRegression(t *testing.T) {
 		const reason = `lan.confirmed_lans: confirmation for "fixture-lan" is no longer current; reload interfaces and confirm again`
 		err := run(d, actor, candidate, true)
 		if err == nil || err.Error() != reason || d.cfg != previous || d.live.Load() != previous ||
-			!d.scopeMayExist || d.rollbackPending != nil {
+			!d.scopeMayExist || d.apply.rollbackPending != nil {
 			t.Fatalf("LAN authority preflight = %v, want %q without scope changes", err, reason)
 		}
 		applyFailureFixtureAudit(t, d, "Configuration rejected", reason+" (from 192.0.2.21)")
@@ -187,7 +187,7 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 				err, entry := run(d, failure, applyRollbackCheckpoint{previous: prev})
 				if err != failure || entry == nil || entry.Action != "Configuration rejected" ||
 					entry.Details != tc.reason || entry.Target != "config" || entry.Result != "error" ||
-					calls != 0 || d.rollbackPending != nil || d.live.Load() != prev || entry.FirewallApply != nil {
+					calls != 0 || d.apply.rollbackPending != nil || d.live.Load() != prev || entry.FirewallApply != nil {
 					t.Fatalf("rejected failure = %v, entry = %+v, topology calls = %d", err, entry, calls)
 				}
 			})
@@ -203,7 +203,7 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 		}
 		failure := fmt.Errorf("restart: %w", engine.ErrRestartDeferred)
 		err, entry := run(d, failure, applyRollbackCheckpoint{previous: prev})
-		if err != failure || entry != nil || calls != 0 || d.rollbackPending != nil {
+		if err != failure || entry != nil || calls != 0 || d.apply.rollbackPending != nil {
 			t.Fatalf("deferred failure = %v, entry = %+v, topology calls = %d", err, entry, calls)
 		}
 	})
@@ -212,7 +212,7 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 		failure := atConfigStage(errors.New("private listener detail"), "prepare listener")
 		err, entry := run(d, failure, applyRollbackCheckpoint{})
 		if err != failure || entry == nil || entry.Action != "Configuration apply failed" ||
-			entry.Details != "prepare listener" || entry.FirewallApply != nil || d.rollbackPending != nil {
+			entry.Details != "prepare listener" || entry.FirewallApply != nil || d.apply.rollbackPending != nil {
 			t.Fatalf("plain failure = %v, entry = %+v; want a failed Apply with no firewall metadata", err, entry)
 		}
 	})
@@ -257,10 +257,10 @@ func TestRecoverProtectedApplyFailureOwnershipRegression(t *testing.T) {
 			wantPlan := netfilter.Plan{Mode: model.InterceptRedirect, Backend: model.FirewallBackendIPTables}
 			if topologyReads != 1 || (commands > 0) != livePlan || d.planDetachPending != livePlan ||
 				d.planOn != livePlan || d.planPending || d.dnsPolicy != nil || d.dnsBoundIfIndex != 0 ||
-				d.cfg != previous || d.live.Load() != previous || d.rollbackPending != previous ||
-				!reflect.DeepEqual(d.rollbackIngress, []string{"old-lan"}) || !reflect.DeepEqual(d.plan, wantPlan) {
+				d.cfg != previous || d.live.Load() != previous || d.apply.rollbackPending != previous ||
+				!reflect.DeepEqual(d.apply.rollbackIngress, []string{"old-lan"}) || !reflect.DeepEqual(d.plan, wantPlan) {
 				t.Fatalf("unsafe rollback state: reads=%d detachCalls=%d plan=%+v pending=%t detachPending=%t rollbackIngress=%v dns=%v",
-					topologyReads, commands, d.plan, d.planPending, d.planDetachPending, d.rollbackIngress, d.dnsPolicy != nil)
+					topologyReads, commands, d.plan, d.planPending, d.planDetachPending, d.apply.rollbackIngress, d.dnsPolicy != nil)
 			}
 		})
 	}

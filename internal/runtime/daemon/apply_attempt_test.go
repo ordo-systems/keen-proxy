@@ -73,7 +73,7 @@ func TestApplyLateRecoveryFailureRestoresNeighborsAndInactiveState(t *testing.T)
 	d.cfg = cfg
 	d.live.Store(cfg)
 	activated := make(chan struct{})
-	d.startupBlocked = activated
+	d.apply.startupBlocked = activated
 	if err := os.WriteFile(d.opt.ARPPath,
 		[]byte("IP address HW type Flags HW address Mask Device\n198.51.100.20 0x1 0x2 "+mac+" * lan-after\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -110,10 +110,10 @@ func TestApplyLateRecoveryFailureRestoresNeighborsAndInactiveState(t *testing.T)
 	if !slices.Equal(topologyReads, []string{"lan-after"}) {
 		t.Errorf("topology reads = %v, want only the draft snapshot", topologyReads)
 	}
-	if d.planOn || d.rollbackPending != nil || d.cfg != cfg || d.live.Load() != cfg ||
+	if d.planOn || d.apply.rollbackPending != nil || d.cfg != cfg || d.live.Load() != cfg ||
 		d.Config().LAN.Interface != "lan-before" {
 		t.Errorf("late failure did not restore the inactive previous state: config=%q planOn=%t rollbackPending=%v",
-			d.Config().LAN.Interface, d.planOn, d.rollbackPending)
+			d.Config().LAN.Interface, d.planOn, d.apply.rollbackPending)
 	}
 	status := d.Status(t.Context())
 	if status.Firewall || status.DNS != "" || !d.TProxyReadiness(t.Context()).StartupBlocked {

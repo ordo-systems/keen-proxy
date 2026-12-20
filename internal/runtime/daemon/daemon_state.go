@@ -91,11 +91,12 @@ type featureRuntime struct {
 
 // applyRuntime holds startup activation gates, configuration revision and
 // persistence transaction state, rollback retention, route metadata publication,
-// and process memory limits.
+// and process memory limits (see apply_state.go).
 //
-// Lock ownership: all fields are protected by Daemon.mu, except memoryBaseline
-// and memoryDefault (immutable after New) and activeRouteMetadata (written under
-// Daemon.mu, read lock-free).
+// Lock ownership: all fields are protected by Daemon.mu, except memoryBaseline,
+// memoryDefault, and revisionEpoch (immutable after New) and
+// activeRouteMetadata (written under Daemon.mu, read lock-free). Callers
+// outside apply_state.go access this state through its methods.
 type applyRuntime struct {
 	// startupTopology is the single snapshot consumed by the first activation.
 	startupTopology *topology.Topology
@@ -247,12 +248,14 @@ type failoverRuntime struct {
 }
 
 // subscriptionRuntime holds subscription selector chains, feed refresh state
-// (see subscriptions.go), and the lazy-loaded installation HWID secret.
+// (see subscriptions.go and subscription_state.go), and the lazy-loaded
+// installation HWID secret.
 //
 // Lock ownership:
 //   - subChains and subs are protected by Daemon.mu; subWake is immutable after New.
 //   - installationSecretMu protects installationSecret. It is an independent leaf
 //     lock and is never nested with Daemon.mu or any other daemon lock.
+//   - Callers outside subscription_state.go access this state through its methods.
 type subscriptionRuntime struct {
 	subChains []compile.SubscriptionChain
 	subs      map[string]*subState

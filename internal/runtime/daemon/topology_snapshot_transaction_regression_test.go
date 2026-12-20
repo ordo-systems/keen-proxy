@@ -123,7 +123,7 @@ func TestTopologyRefreshSnapshotAdmission(t *testing.T) {
 			d.planOn, d.planDetachPending = !tt.inactive, tt.detach
 			d.ingressInstalled = d.planOn
 			if tt.rollback {
-				d.rollbackPending = &model.Config{}
+				d.apply.rollbackPending = &model.Config{}
 			}
 			if tt.noConfig {
 				d.cfg = nil
@@ -255,7 +255,7 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 			wantLive := snapshot("live", 29)
 			var supplied *topology.Topology
 			if tt.source != "" {
-				d.startupTopology = &startup
+				d.apply.startupTopology = &startup
 			}
 			if tt.source == "confirmed" {
 				supplied = &confirmed
@@ -307,10 +307,10 @@ func TestTopologyPreparationSnapshotOrder(t *testing.T) {
 			if tt.wantStartup {
 				pending = &startup
 			}
-			if !reflect.DeepEqual(got, want) || d.startupTopology != pending ||
+			if !reflect.DeepEqual(got, want) || d.apply.startupTopology != pending ||
 				!slices.Equal(trace, strings.Fields(tt.trace)) || d.planDetachPending != tt.wantDetach {
 				t.Errorf("prepared %+v, steps=%v, startup=%p, detach=%t; want %+v, %q, %p, %t",
-					got, trace, d.startupTopology, d.planDetachPending, want, tt.trace, pending, tt.wantDetach)
+					got, trace, d.apply.startupTopology, d.planDetachPending, want, tt.trace, pending, tt.wantDetach)
 			}
 			if tt.notice == "" && logs.Len() != 0 || tt.notice != "" && !strings.Contains(logs.String(), tt.notice) {
 				t.Errorf("preparation diagnostic = %q, want %q", logs, tt.notice)

@@ -51,7 +51,7 @@ func TestFirewallStatusConfigPriority(t *testing.T) {
 	d := &Daemon{
 		opt:                 Options{Firewall: &netfilter.Firewall{Run: probe}},
 		runCtx:              t.Context(),
-		applyRuntime:        applyRuntime{revisionEpoch: "synthetic"},
+		apply:               applyRuntime{revisionEpoch: "synthetic"},
 		interceptionRuntime: interceptionRuntime{firewallRun: firewallReconciliation{generation: 35, at: at, lastError: "timeout"}},
 	}
 	d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
@@ -83,7 +83,7 @@ func TestFirewallStatusConfigPriority(t *testing.T) {
 	want.Backend, want.TablePresent = "iptables", nil
 	check()
 
-	d.rollbackPending = rollback
+	d.apply.rollbackPending = rollback
 	want.Backend, want.TablePresent = "nftables", new(false)
 	want.TProxyMark, want.TProxyRoute = new("0x4000"), new(true)
 	got := check("route", list)
@@ -153,7 +153,7 @@ func TestFirewallStatusRouteAndStatePrecedence(t *testing.T) {
 				},
 			}
 			if tt.blocked {
-				d.startupBlocked = make(chan struct{})
+				d.apply.startupBlocked = make(chan struct{})
 			}
 			d.checkTProxyRoute = func(route netfilter.TProxyRoute) (bool, error) {
 				probe.calls = append(probe.calls, "route")

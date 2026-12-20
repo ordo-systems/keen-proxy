@@ -56,7 +56,7 @@ func TestProtectedCorePreparationFailuresRegression(t *testing.T) {
 				opt:           Options{RuleSetDir: dir},
 				log:           slog.New(slog.NewTextHandler(&logs, nil)),
 				domainRuntime: domainRuntime{domains: domaincache.New(time.Now)},
-				applyRuntime: applyRuntime{
+				apply: applyRuntime{
 					memoryDefault: limit,
 					memoryActive:  limit,
 					coreRestarted: true,
@@ -72,7 +72,7 @@ func TestProtectedCorePreparationFailuresRegression(t *testing.T) {
 			oldFake := &fakeIPState{}
 			d.fakeIP.Store(oldFake)
 			oldMetadata := &routeMetadata{cfg: previous}
-			d.activeRouteMetadata.Store(oldMetadata)
+			d.apply.activeRouteMetadata.Store(oldMetadata)
 			d.resetDomainGeneration()
 			oldGeneration := d.domainGeneration.Load()
 			t.Cleanup(func() { d.domainGeneration.Load().cancel() })
@@ -102,16 +102,16 @@ func TestProtectedCorePreparationFailuresRegression(t *testing.T) {
 				t.Errorf("core did not reach config decoding: %v", err)
 			}
 			if d.live.Load() != previous || d.domainFallback.Load() != oldMatcher ||
-				d.activeRouteMetadata.Load() != oldMetadata || d.memoryActive != limit || debug.SetMemoryLimit(-1) != limit {
+				d.apply.activeRouteMetadata.Load() != oldMetadata || d.apply.memoryActive != limit || debug.SetMemoryLimit(-1) != limit {
 				t.Error("failed core Apply changed the accepted configuration, DNS matcher, route metadata, or memory budget")
 			}
 			if tt.badMemory {
 				if memoryStaged || d.dependenciesPending || d.cfg != previous || d.fakeIP.Load() != oldFake ||
-					!d.dnsResumeAfterFirewall || !d.planPending || !d.coreRestarted || oldGeneration.ctx.Err() != nil {
+					!d.dnsResumeAfterFirewall || !d.planPending || !d.apply.coreRestarted || oldGeneration.ctx.Err() != nil {
 					t.Fatal("memory rejection disturbed the active core or its dependencies")
 				}
 			} else if !memoryStaged || !d.dependenciesPending || d.cfg != draft || d.fakeIP.Load() != nil ||
-				d.dnsResumeAfterFirewall || d.planPending || d.coreRestarted || oldGeneration.ctx.Err() == nil {
+				d.dnsResumeAfterFirewall || d.planPending || d.apply.coreRestarted || oldGeneration.ctx.Err() == nil {
 				t.Fatal("late failure did not leave the staged dependencies fenced for recovery")
 			}
 

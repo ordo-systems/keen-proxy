@@ -219,18 +219,18 @@ func TestGeoDownloadEntryOpenGuards(t *testing.T) {
 			a.engineCtx = stopped
 		}, errGeoEngineClosed, ""},
 		{"unknown profile precedes startup gate", "missing", func(d *Daemon, _ *geoUpdate, _ *model.Config) {
-			d.startupBlocked = make(chan struct{})
+			d.apply.startupBlocked = make(chan struct{})
 		}, nil, `unknown connection "missing"`},
 		{"block is not a download route", "block", nil, nil, `"block" is not a download route`},
 		{"disabled precedes readiness", selected, func(d *Daemon, _ *geoUpdate, cfg *model.Config) {
-			d.startupBlocked = make(chan struct{})
+			d.apply.startupBlocked = make(chan struct{})
 			cfg.Connections[0].Disabled = true
 		}, nil, `"fixture-exit" is disabled`},
 		{"startup blocked", selected, func(d *Daemon, _ *geoUpdate, _ *model.Config) {
-			d.startupBlocked = make(chan struct{})
+			d.apply.startupBlocked = make(chan struct{})
 		}, nil, `"fixture-exit" is not running`},
 		{"rollback pending", selected, func(d *Daemon, _ *geoUpdate, cfg *model.Config) {
-			d.rollbackPending = cfg
+			d.apply.rollbackPending = cfg
 		}, nil, `"fixture-exit" is not running`},
 		{"dependencies pending", selected, func(d *Daemon, _ *geoUpdate, _ *model.Config) {
 			d.dependenciesPending = true
@@ -263,7 +263,7 @@ func TestGeoDownloadEntryOpenDirect(t *testing.T) {
 	for _, cfg := range []*model.Config{nil, {}, {GeoIP: model.GeoIP{DownloadVia: "direct"}}} {
 		base := &http.Client{Transport: geoEntryRoundTripper{}}
 		d, a := geoEntryAttempt(t, base)
-		d.startupBlocked = make(chan struct{})
+		d.apply.startupBlocked = make(chan struct{})
 		client, err := d.geoUpdateOptions(a, cfg).OpenClient()
 		if err != nil || client != base || a.close != nil || a.engineCtx != nil {
 			t.Errorf("direct fallback did not borrow the injected client (config present=%t): err=%v", cfg != nil, err)

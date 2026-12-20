@@ -26,7 +26,7 @@ func subscriptionTickFixture(t *testing.T, ids ...string) *Daemon {
 		d.cfg.Subscriptions = append(d.cfg.Subscriptions, model.Subscription{
 			ID: id, URL: "offline://fixture", Mode: model.SubscriptionAuto, RefreshInterval: 3600,
 		})
-		d.subs[id] = &subState{}
+		d.subscriptions.subs[id] = &subState{}
 	}
 	return d
 }
@@ -90,7 +90,7 @@ func TestSubscriptionTickEligibility(t *testing.T) {
 					d.cfg.Connections = []model.Connection{{ID: "member", Subscription: "feed"}}
 				}
 				if tt.edit != nil {
-					tt.edit(d, &d.cfg.Subscriptions[0], d.subs["feed"], time.Now())
+					tt.edit(d, &d.cfg.Subscriptions[0], d.subscriptions.subs["feed"], time.Now())
 				}
 				d.subscriptionTick(t.Context())
 				if tt.wantAttempt {
@@ -132,7 +132,7 @@ func TestSubscriptionTickStoredTargetCooldown(t *testing.T) {
 					d.cfg.Networks = []model.Network{{Mode: model.ModeSplit, Target: "feed"}}
 				}
 				now := time.Now()
-				d.subs["feed"].lastCheck = now
+				d.subscriptions.subs["feed"].lastCheck = now
 				d.failover.health["first"] = &health{known: true, since: now.Add(-30 * time.Second)}
 				d.failover.health["second"] = &health{known: true, since: now.Add(-30*time.Second + time.Nanosecond), ok: tt.oneUp}
 				d.subscriptionTick(t.Context()) // Just short of sustained failure.
@@ -163,7 +163,7 @@ func TestSubscriptionTickStoredTargetCooldown(t *testing.T) {
 			d.cfg.Clients = []model.Client{{Mode: model.ModeOff, Target: "feed"}}
 			d.cfg.Connections = []model.Connection{{ID: "member", Subscription: "feed"}}
 			now := time.Now()
-			d.subs["feed"].lastCheck = now.Add(-time.Hour)
+			d.subscriptions.subs["feed"].lastCheck = now.Add(-time.Hour)
 			d.failover.health["member"] = &health{known: true, since: now.Add(-time.Minute)}
 			d.subscriptionTick(t.Context())
 			const failed = "subscription/feed/error"
@@ -183,8 +183,8 @@ func TestSubscriptionTickOrder(t *testing.T) {
 	if err := os.WriteFile(retired, []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	d.retiredTags = map[string]bool{"removed": true}
-	d.unsaved = d.cfg
+	d.apply.retiredTags = map[string]bool{"removed": true}
+	d.apply.unsaved = d.cfg
 	d.saveConfig = func(path string, cfg *model.Config) error {
 		if d.mu.TryLock() {
 			d.mu.Unlock()
@@ -199,7 +199,7 @@ func TestSubscriptionTickOrder(t *testing.T) {
 	// This deliberately invalid configuration guarantees rejection of the
 	// changed staged list before activation can touch any runtime resources.
 	d.cfg.Subscriptions[1].AutoUpdate = true
-	d.subs["staged"].pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), reason: "periodic"}
+	d.subscriptions.subs["staged"].pending = &pendingSubscriptionUpdate{servers: parseServers(t, linkA), reason: "periodic"}
 	d.subscriptionTick(t.Context())
 	if _, err := os.Stat(retired); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("retired rule file was not removed: %v", err)
@@ -216,7 +216,7 @@ func TestSubscriptionTickInactive(t *testing.T) {
 	for _, state := range []string{"canceled", "unconfigured", "startup blocked", "closed"} {
 		t.Run(state, func(t *testing.T) {
 			d := subscriptionTickFixture(t, "feed")
-			d.unsaved = d.cfg
+			d.apply.unsaved = d.cfg
 			d.saveConfig = func(string, *model.Config) error {
 				t.Error("inactive tick retried persistence")
 				return errors.New("unexpected save")
@@ -229,7 +229,7 @@ func TestSubscriptionTickInactive(t *testing.T) {
 			case "unconfigured":
 				d.cfg = nil
 			case "startup blocked":
-				d.startupBlocked = make(chan struct{})
+				d.apply.startupBlocked = make(chan struct{})
 			case "closed":
 				d.closed = true
 			}
@@ -266,8 +266,8 @@ func TestSubscriptionTickCancellation(t *testing.T) {
 	}
 	parent, cancel := context.WithCancel(t.Context())
 	ctx := &refreshEnteredContext{Context: parent, entered: make(chan struct{})}
-	d.installationSecretMu.Lock()
-	release := sync.OnceFunc(d.installationSecretMu.Unlock)
+	d.subscriptions.installationSecretMu.Lock()
+	release := sync.OnceFunc(d.subscriptions.installationSecretMu.Unlock)
 	done := make(chan struct{})
 	var lockAvailable chan struct{}
 	// Unblock and join both workers before TempDir cleanup, even when an

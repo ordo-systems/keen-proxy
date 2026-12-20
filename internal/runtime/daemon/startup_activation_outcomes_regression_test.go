@@ -40,7 +40,7 @@ func TestStartupActivationOutcomesRegression(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &model.Config{}
 			topology := &topology.Topology{}
-			d := &Daemon{applyRuntime: applyRuntime{startupTopology: topology}, interceptionRuntime: interceptionRuntime{planPending: tt.pending}}
+			d := &Daemon{apply: applyRuntime{startupTopology: topology}, interceptionRuntime: interceptionRuntime{planPending: tt.pending}}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			calls := 0
@@ -52,7 +52,7 @@ func TestStartupActivationOutcomesRegression(t *testing.T) {
 					if gotCtx != ctx || gotCfg != cfg {
 						t.Error("activation did not receive the original context and configuration")
 					}
-					if !d.startingInterception || d.startupTopology != topology {
+					if !d.apply.startingInterception || d.apply.startupTopology != topology {
 						t.Error("activation did not own the pending startup topology during the callback")
 					}
 					if tt.cancel {
@@ -68,12 +68,12 @@ func TestStartupActivationOutcomesRegression(t *testing.T) {
 			if calls != tt.wantCalls {
 				t.Errorf("activation callback count = %d, want %d", calls, tt.wantCalls)
 			}
-			if d.startingInterception || d.startupTopology != nil {
+			if d.apply.startingInterception || d.apply.startupTopology != nil {
 				t.Error("activation left startup topology or interception ownership behind")
 			}
-			if d.startupGeoRecovery != tt.wantGeo || d.planPending != tt.pending {
+			if d.apply.startupGeoRecovery != tt.wantGeo || d.planPending != tt.pending {
 				t.Errorf("recovery state = (geo %t, pending %t), want (geo %t, pending %t)",
-					d.startupGeoRecovery, d.planPending, tt.wantGeo, tt.pending)
+					d.apply.startupGeoRecovery, d.planPending, tt.wantGeo, tt.pending)
 			}
 		})
 	}

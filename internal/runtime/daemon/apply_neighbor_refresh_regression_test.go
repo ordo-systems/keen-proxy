@@ -109,7 +109,7 @@ func TestApplyNeighborRefreshRegression(t *testing.T) {
 				d.plan.Interfaces = []string{"fixture-previous"}
 			}
 			if tc.blocked {
-				d.startupBlocked = make(chan struct{})
+				d.apply.startupBlocked = make(chan struct{})
 			}
 
 			d.mu.Lock()

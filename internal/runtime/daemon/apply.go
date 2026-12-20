@@ -7,9 +7,7 @@ import (
 	"io/fs"
 	"net"
 	"reflect"
-	"runtime/debug"
 	"slices"
-	"strconv"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/catalog"
 	"github.com/ordo-systems/keen-proxy/internal/domain/configstore"
@@ -51,12 +49,7 @@ func (e *ApplyRollbackError) Error() string {
 func (e *ApplyRollbackError) Unwrap() error { return e.cause }
 
 func (d *Daemon) nextRevisionLocked() string {
-	d.revisionSeq++
-	return d.revisionToken(d.revisionSeq)
-}
-
-func (d *Daemon) revisionToken(seq uint64) string {
-	return d.revisionEpoch + ":" + strconv.FormatUint(seq, 36)
+	return d.apply.nextRevisionLocked()
 }
 
 // Apply validates, applies, and persists configuration. A live commit returns
@@ -201,7 +194,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 
 	prev := d.cfg
 	changes := configChanges(prev, cfg)
-	activation := d.startupBlocked
+	activation := d.apply.startupBlockedLocked()
 	attempt := applyAttemptState{
 		neighbors: d.neighbors,
 		rollback:  d.captureApplyRollbackLocked(prev),
@@ -259,7 +252,7 @@ func (d *Daemon) applyConfigLocked(ctx context.Context, cfg *model.Config, save 
 		d.log.Info("saved configuration activated")
 	}
 	core := "core not restarted"
-	if d.coreRestarted {
+	if d.apply.coreRestartedLocked() {
 		core = "core restarted"
 	}
 	d.audit(by, action, "config", "ok", changes+"; "+core+from)
@@ -335,7 +328,7 @@ func (d *Daemon) prepareApplyFirewallLocked(ctx context.Context, cfg *model.Conf
 			return atConfigStage(fmt.Errorf("%s: %w", stage, err), stage)
 		}
 	}
-	if d.startupBlocked == nil {
+	if !d.apply.isStartupBlockedLocked() {
 		return nil
 	}
 	if err := validateSavedDNSRouterVPN(cfg); err != nil {
@@ -374,7 +367,7 @@ func (d *Daemon) refreshApplyNeighborsLocked(cfg *model.Config, ingress []string
 
 func (d *Daemon) needsApplyNeighborRefreshLocked(prev, cfg *model.Config, ingress []string) bool {
 	// Reobserve when the accepted bindings may no longer cover the candidate.
-	return d.startupBlocked != nil || prev == nil || lanIngressChanged(prev.LAN, cfg.LAN) ||
+	return d.apply.isStartupBlockedLocked() || prev == nil || lanIngressChanged(prev.LAN, cfg.LAN) ||
 		!slices.Equal(ingress, d.plan.Interfaces) || d.neighborUpdatePending || d.boundClientFencePending
 }
 
@@ -409,7 +402,7 @@ func (d *Daemon) finishRecoveryApplyLocked(ctx context.Context, cfg *model.Confi
 	err := d.activateFakeIP()
 	if err != nil && save {
 		// Disk now holds cfg; saved retry must not use the retained snapshot.
-		d.recoveryConfigStale = true
+		d.apply.markRecoveryConfigStaleLocked()
 		return &savedRecoveryActivationError{cause: err}
 	}
 	return err
@@ -497,10 +490,11 @@ func (d *Daemon) applyLocked(ctx context.Context, cfg *model.Config) error {
 		return err
 	}
 	routing := d.ndms.acceptedFor(cfg)
-	if d.startingInterception {
+	starting := d.apply.startingInterceptionLocked()
+	if starting {
 		routing, _ = d.ndms.candidate(cfg)
 	}
-	return d.applyProtectedLocked(ctx, cfg, topology, routing, d.startingInterception)
+	return d.applyProtectedLocked(ctx, cfg, topology, routing, starting)
 }
 
 // Every core start, including recovery and watchdog updates, must seed runtime
@@ -537,17 +531,10 @@ func dnsGroupsChanged(prev, next []model.Group) bool {
 // stageMemoryLimit applies cfg's recommendation, or the selected startup/default budget when unset.
 // A rejected value is not forwarded to the runtime. Success is recorded only by commitMemoryLimit.
 func (d *Daemon) stageMemoryLimit(cfg *model.Config) error {
-	limit, ok := model.MemoryLimitBytes(cfg, d.memoryDefault)
-	if !ok {
-		return errMemoryLimit
-	}
-	debug.SetMemoryLimit(limit)
-	return nil
+	return d.apply.stageMemoryLimit(cfg)
 }
 
 // commitMemoryLimit records the recommendation after activation succeeds.
 func (d *Daemon) commitMemoryLimit(cfg *model.Config) {
-	if limit, ok := model.MemoryLimitBytes(cfg, d.memoryDefault); ok {
-		d.memoryActive = limit
-	}
+	d.apply.commitMemoryLimitLocked(cfg)
 }

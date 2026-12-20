@@ -68,8 +68,8 @@ func TestWatchdogDropsDiscoveryCanceledBeforeReconciliation(t *testing.T) {
 
 func TestWatchdogKeepsDiscoveryDuringManagementOnlyCleanup(t *testing.T) {
 	d, runner := eventDaemon(t, time.Hour)
-	d.startupBlocked = make(chan struct{})
-	d.startupFirewallCleanupPending = true
+	d.apply.startupBlocked = make(chan struct{})
+	d.apply.startupFirewallCleanupPending = true
 	d.planDetachPending = true
 	runner.missing = false
 	policies := []NDMSPolicy{{ID: "management", Name: "Management"}}
@@ -100,7 +100,7 @@ func TestWatchdogRetriesPendingRollbackBeforeActiveTopology(t *testing.T) {
 	d.readNDMS = nil
 	previous := *d.cfg
 	previous.LAN.Interface = "previous-lan"
-	d.rollbackPending = &previous
+	d.apply.rollbackPending = &previous
 	var interfaces []string
 	d.readTopology = func(cfg *model.Config) (topology.Topology, error) {
 		interfaces = append(interfaces, cfg.LAN.Interface)

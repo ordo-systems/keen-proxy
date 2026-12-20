@@ -5,7 +5,6 @@ package daemon
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -101,12 +100,12 @@ type Daemon struct {
 	daemonHooks
 	domainRuntime
 	featureRuntime
-	applyRuntime
+	apply applyRuntime
 	interceptionRuntime
 	deviceRuntime
 	geoRuntime
-	failover failoverRuntime
-	subscriptionRuntime
+	failover      failoverRuntime
+	subscriptions subscriptionRuntime
 }
 
 // New creates a daemon with default paths and in-memory journals when omitted.
@@ -134,12 +133,7 @@ func New(opt Options) *Daemon {
 			domainWake:   make(chan struct{}, 1),
 			domainUrgent: make(chan struct{}, 1),
 		},
-		applyRuntime: applyRuntime{
-			revisionEpoch:  rand.Text(),
-			memoryBaseline: baseline,
-			memoryDefault:  memoryDefault,
-			memoryActive:   baseline,
-		},
+		apply: newApplyRuntime(baseline, memoryDefault),
 		interceptionRuntime: interceptionRuntime{
 			firewallWake: make(chan string, 1),
 		},
@@ -148,11 +142,8 @@ func New(opt Options) *Daemon {
 			geoStore:     geoip.NewStore(filepath.Join(filepath.Dir(opt.RuleSetDir), "geoip")),
 			geoWake:      make(chan struct{}, 1),
 		},
-		failover: newFailoverRuntime(),
-		subscriptionRuntime: subscriptionRuntime{
-			subs:    map[string]*subState{},
-			subWake: make(chan struct{}, 1),
-		},
+		failover:      newFailoverRuntime(),
+		subscriptions: newSubscriptionRuntime(),
 	}
 	d.confirmManagedConfig = configstore.ConfirmManaged
 	d.saveConfig = configstore.Save
@@ -260,7 +251,7 @@ func (d *Daemon) Run(ctx context.Context) (runErr error) {
 	runGeoDuringBlocked := false
 	if activated != nil {
 		d.mu.Lock()
-		runGeoDuringBlocked = d.startupGeoRecovery || len(d.geo.invalid) > 0
+		runGeoDuringBlocked = d.apply.startupGeoRecoveryLocked() || len(d.geo.invalid) > 0
 		d.mu.Unlock()
 		if runGeoDuringBlocked {
 			go d.runGeoUpdates(ctx)
@@ -422,13 +413,13 @@ func (d *Daemon) prepareStartupAssetsLocked(cfg *model.Config, timing startupTim
 		if blocked == nil {
 			// Activation consumes this exact snapshot instead of reading a
 			// second topology that could disagree with the ARP set.
-			d.startupTopology = &topology
+			d.apply.setStartupTopologyLocked(&topology)
 		}
 	}
 	timing.end("LAN topology and neighbors", phase, topologyErr == nil)
 	if err := d.checkNativeSRS(cfg); err != nil {
 		// Expose missing assets even when an earlier check already blocked activation.
-		d.startupNativeSRSRecovery = true
+		d.apply.markStartupNativeSRSRecoveryLocked()
 		if blocked == nil {
 			blocked = atConfigStage(err, "native SRS recovery")
 		}
@@ -450,22 +441,22 @@ func (d *Daemon) tryStartupActivationLocked(ctx context.Context, cfg *model.Conf
 		}
 	}
 	if blocked != nil {
-		d.startupTopology = nil
+		d.apply.setStartupTopologyLocked(nil)
 		return blocked, nil
 	}
-	d.startingInterception = true
+	d.apply.setStartingInterceptionLocked(true)
 	err := activate(ctx, cfg)
-	d.startingInterception = false
+	d.apply.setStartingInterceptionLocked(false)
 	if err != nil {
 		if !d.startupActivationCanRecover(cfg, nativeNFT, tproxyEnrolled, err) {
-			d.startupTopology = nil
+			d.apply.setStartupTopologyLocked(nil)
 			return nil, err
 		}
 		if errors.Is(err, geoip.ErrInvalidTree) {
-			d.startupGeoRecovery = true
+			d.apply.markStartupGeoRecoveryLocked()
 		}
 	}
-	d.startupTopology = nil
+	d.apply.setStartupTopologyLocked(nil)
 	return err, nil
 }
 
@@ -521,12 +512,12 @@ func (d *Daemon) startManagementOnlyLocked(ctx context.Context, cfg *model.Confi
 	if ctx.Err() != nil {
 		return nil, nil
 	}
-	d.startupBlocked = make(chan struct{})
+	activated := d.apply.markStartupBlockedLocked()
 	d.cfg = cfg
 	d.live.Store(cfg)
 	reason := configFailureReason(blocked)
 	if d.scopeMayExist || d.routeReleasePending {
-		d.startupFirewallCleanupPending = true
+		d.apply.markStartupFirewallCleanupPendingLocked()
 		d.log.Warn("management-only startup waiting for residual firewall cleanup", "reason", reason)
 		d.audit("system", "Start keenProxy with pending firewall cleanup", "core", "warn", reason)
 		// Retry promptly, then let periodic checks continue if nft is still unavailable.
@@ -535,7 +526,7 @@ func (d *Daemon) startManagementOnlyLocked(ctx context.Context, cfg *model.Confi
 		d.log.Warn("keenProxy started without interception", "startup_elapsed_ms", time.Since(started).Milliseconds(), "reason", reason)
 		d.reportManagementOnlyLocked(reason)
 	}
-	return d.startupBlocked, nil
+	return activated, nil
 }
 
 // publishActiveStartupLocked signals readiness only after runtime state and

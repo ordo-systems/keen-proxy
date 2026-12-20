@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime/debug"
 	"slices"
 
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
@@ -25,8 +24,7 @@ func (d *Daemon) shutdownRuntime() error {
 	d.geo.set.Close()
 	d.geo.cats.Close()
 	d.geo.set, d.geo.cats = nil, nil
-	debug.SetMemoryLimit(d.memoryBaseline)
-	d.memoryActive = d.memoryBaseline
+	d.apply.restoreBaselineMemoryLimitLocked()
 	return err
 }
 
@@ -35,7 +33,7 @@ func (d *Daemon) stopInterceptionLocked() error {
 	d.dnsAdmission.Suspend()
 	d.dnsResumeAfterFirewall = false
 	var firewallErr, routeErr error
-	if d.planOn || d.planPending || d.planDetachPending || d.rollbackPending != nil || d.scopeMayExist {
+	if d.planOn || d.planPending || d.planDetachPending || d.apply.rollbackPendingLocked() != nil || d.scopeMayExist {
 		if err := d.removeFirewall(); err != nil {
 			d.log.Warn("remove rules", "reason", configFailureReason(atConfigStage(err, "firewall cleanup")))
 			firewallErr = fmt.Errorf("remove rules: %w", err)
@@ -69,7 +67,7 @@ func (d *Daemon) removeRouteLocked() error {
 // the saved configuration that was intentionally skipped at startup.
 func (d *Daemon) restoreInactiveLocked(cfg *model.Config) {
 	d.stopInterceptionLocked()
-	debug.SetMemoryLimit(d.memoryActive)
+	d.apply.restoreActiveMemoryLimitLocked()
 	if !d.planDetachPending {
 		d.plan = netfilter.Plan{}
 	}
@@ -79,7 +77,8 @@ func (d *Daemon) restoreInactiveLocked(cfg *model.Config) {
 	}
 	d.cfg = cfg
 	d.failover.setChainsLocked(nil)
-	d.subChains, d.serverHosts = nil, nil
+	d.subscriptions.setChainsLocked(nil)
+	d.apply.setServerHostsLocked(nil)
 	d.reselectLocked()
 	d.filters.Configure(cfg.Filters)
 	d.resetDomainGeneration()

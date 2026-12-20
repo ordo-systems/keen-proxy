@@ -8,7 +8,7 @@ import {
   missingEntwarePackages,
   nextConfirmedApplicable,
   shouldShowEntwarePackagesPanel,
-} from '../src/entwarePackages.ts'
+} from '../src/domain/entwarePackages.ts'
 import type { EntwarePackageDiagnostics } from '../src/types'
 
 test('fetches Entware package prerequisites with same-origin credentials', async (t) => {

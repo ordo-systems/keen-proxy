@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 type blockingHealthRunner struct {
@@ -158,8 +158,10 @@ func TestStatusDoesNotHoldLockDuringFirewallHealthy(t *testing.T) {
 			Revision:  "rev-1",
 			Intercept: model.Intercept{Mode: model.InterceptRedirect},
 		},
-		planOn: true,
-		plan:   netfilter.Plan{Mode: model.InterceptRedirect},
+		interceptionRuntime: interceptionRuntime{
+			planOn: true,
+			plan:   netfilter.Plan{Mode: model.InterceptRedirect},
+		},
 	}
 
 	statusCh := make(chan Status, 1)
@@ -334,9 +336,9 @@ func TestStatusFirewallEdgeCases(t *testing.T) {
 	t.Run("inactive plan skips Healthy probe", func(t *testing.T) {
 		runner := &blockingHealthRunner{}
 		d := &Daemon{
-			opt:    Options{Firewall: &netfilter.Firewall{Run: runner, IPTables: "iptables"}},
-			cfg:    &model.Config{Revision: "idle"},
-			planOn: false,
+			opt:                 Options{Firewall: &netfilter.Firewall{Run: runner, IPTables: "iptables"}},
+			cfg:                 &model.Config{Revision: "idle"},
+			interceptionRuntime: interceptionRuntime{planOn: false},
 		}
 
 		st := d.Status(t.Context())
@@ -414,14 +416,18 @@ func TestStatusFirewallEdgeCases(t *testing.T) {
 							RouteTable: 100,
 						},
 					},
-					planOn: true,
-					plan:   plan,
-					checkTProxyRoute: func(route netfilter.TProxyRoute) (bool, error) {
-						routeChecks++
-						if route != (netfilter.TProxyRoute{Mark: 0x100, Table: 100}) {
-							t.Errorf("route = %+v, want {Mark:0x100 Table:100}", route)
-						}
-						return tc.routeReady, tc.routeErr
+					interceptionRuntime: interceptionRuntime{
+						planOn: true,
+						plan:   plan,
+					},
+					daemonHooks: daemonHooks{
+						checkTProxyRoute: func(route netfilter.TProxyRoute) (bool, error) {
+							routeChecks++
+							if route != (netfilter.TProxyRoute{Mark: 0x100, Table: 100}) {
+								t.Errorf("route = %+v, want {Mark:0x100 Table:100}", route)
+							}
+							return tc.routeReady, tc.routeErr
+						},
 					},
 				}
 

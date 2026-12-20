@@ -101,8 +101,8 @@ func TestOpenGeoSiteEvictsBeforeStorageFailure(t *testing.T) {
 func openGeoSiteFixture(t *testing.T) (*Daemon, *os.File) {
 	t.Helper()
 	d := &Daemon{
-		cfg:          &model.Config{GeoSiteURL: openGeoSiteFixtureURL},
-		nativeSRSDir: filepath.Join(t.TempDir(), "downloads", "srs"),
+		cfg:        &model.Config{GeoSiteURL: openGeoSiteFixtureURL},
+		geoRuntime: geoRuntime{nativeSRSDir: filepath.Join(t.TempDir(), "downloads", "srs")},
 	}
 	installTestGeoSite(t, d, openGeoSiteFixtureURL, map[string]string{"fixture": "cached.example"})
 	t.Cleanup(d.closeGeoSite)

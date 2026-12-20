@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription"
 	"github.com/ordo-systems/keen-proxy/internal/protocols/subscription/members"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func TestSubscriptionRefreshAdmission(t *testing.T) {
@@ -274,10 +274,12 @@ func refreshBoundaryDaemon(url string) *Daemon {
 		model.Connection{ID: "feed-m-b", Name: "B", Type: model.ConnLink, Link: linkB, Subscription: "feed"},
 	)
 	return &Daemon{
-		cfg:       cfg,
-		subs:      make(map[string]*subState),
-		journals:  journal.Set{journal.Audit: journal.New(journal.Options{})},
-		subChains: []compile.SubscriptionChain{{ID: "feed", Members: []string{"feed-m-a", "feed-m-b"}}},
+		cfg: cfg,
+		subscriptionRuntime: subscriptionRuntime{
+			subs:      make(map[string]*subState),
+			subChains: []compile.SubscriptionChain{{ID: "feed", Members: []string{"feed-m-a", "feed-m-b"}}},
+		},
+		journals: journal.Set{journal.Audit: journal.New(journal.Options{})},
 	}
 }
 

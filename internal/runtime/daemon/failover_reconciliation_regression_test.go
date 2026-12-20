@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func TestFailoverReconciliationWithoutLiveCore(t *testing.T) {
@@ -13,12 +13,14 @@ func TestFailoverReconciliationWithoutLiveCore(t *testing.T) {
 	// accept a repair. An unsuccessful retry must retain the fault and choice.
 	d := Daemon{
 		cfg: &model.Config{},
-		chains: []compile.FailoverChain{{
-			ID: "primary", Tag: "shared", Chain: []string{"primary", "direct"},
-			BoundDirect: []compile.BoundDirectSelector{{Tag: "bound", Direct: "bound-direct"}},
-		}},
-		active:         map[string]string{"primary": "direct"},
-		failoverErrors: map[string]error{"primary": errors.New("pending selector repair")},
+		failoverRuntime: failoverRuntime{
+			chains: []compile.FailoverChain{{
+				ID: "primary", Tag: "shared", Chain: []string{"primary", "direct"},
+				BoundDirect: []compile.BoundDirectSelector{{Tag: "bound", Direct: "bound-direct"}},
+			}},
+			active:         map[string]string{"primary": "direct"},
+			failoverErrors: map[string]error{"primary": errors.New("pending selector repair")},
+		},
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()

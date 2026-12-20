@@ -225,9 +225,9 @@ func TestGeoRuleSetPublication(t *testing.T) {
 func geoPublicationSnapshotDaemon(t *testing.T, databases ...model.GeoIPDatabase) *Daemon {
 	t.Helper()
 	d := &Daemon{
-		log:      slog.New(slog.DiscardHandler),
-		geoStore: &geoip.Store{Dir: t.TempDir()},
-		cfg:      &model.Config{GeoIP: model.GeoIP{Databases: databases}},
+		log:        slog.New(slog.DiscardHandler),
+		geoRuntime: geoRuntime{geoStore: &geoip.Store{Dir: t.TempDir()}},
+		cfg:        &model.Config{GeoIP: model.GeoIP{Databases: databases}},
 	}
 	t.Cleanup(func() {
 		d.geo.set.Close()

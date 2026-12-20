@@ -3,7 +3,7 @@ import { test } from 'node:test'
 import presets from '../../internal/domain/catalog/presets.json' with { type: 'json' }
 import en from '../src/locales/en.ts'
 import ru from '../src/locales/ru.ts'
-import { catalogCounts, filterCatalog } from '../src/presetCatalog.ts'
+import { catalogCounts, filterCatalog } from '../src/domain/presetCatalog.ts'
 import type { Preset } from '../src/types.ts'
 
 const claude: Preset = { id: 'claude', name: 'Claude', category: 'AI', description: 'Anthropic assistant', domains: ['claude.ai'], prefixes: [] }

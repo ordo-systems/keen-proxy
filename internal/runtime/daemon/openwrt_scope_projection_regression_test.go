@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 func TestOpenWrtScopeProjectionPrecedence(t *testing.T) {
@@ -112,7 +112,7 @@ func TestOpenWrtScopeProjectionOwnership(t *testing.T) {
 func TestStatusOpenWrtScopeProjectionConcurrent(t *testing.T) {
 	withoutScope := &model.Config{Revision: "ordinary"}
 	withScope := &model.Config{Revision: "scoped", OpenWrtScope: &model.OpenWrtScope{Ingress: "demo0"}}
-	d := &Daemon{cfg: withScope, rollbackPending: withoutScope}
+	d := &Daemon{cfg: withScope, applyRuntime: applyRuntime{rollbackPending: withoutScope}}
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	start := make(chan struct{})
@@ -166,14 +166,18 @@ func scopeProjectionFixtures() (*Daemon, *model.Config) {
 		}
 	}
 	d := &Daemon{
-		cfg:       &model.Config{Revision: "draft", OpenWrtScope: &model.OpenWrtScope{Ingress: "draft0"}},
-		dnsPolicy: &model.Config{Revision: "bound", OpenWrtScope: makeScope()},
-		plan: netfilter.Plan{OpenWrtScope: &netfilter.OpenWrtScopePlan{
-			Ingress: "demo0", DNSListen: netip.MustParseAddrPort("192.0.2.53:15354"), TCPPort: 18082, ReplyMark: 12,
-			Destinations:    []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")},
-			ExcludedSources: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/32")},
-		}},
-		dns: new(dnsfront.Server), dnsScoped: new(dnsfront.Server), dnsScopeResolver: new(dnsfront.Server),
+		cfg: &model.Config{Revision: "draft", OpenWrtScope: &model.OpenWrtScope{Ingress: "draft0"}},
+		interceptionRuntime: interceptionRuntime{
+			dnsPolicy: &model.Config{Revision: "bound", OpenWrtScope: makeScope()},
+			plan: netfilter.Plan{OpenWrtScope: &netfilter.OpenWrtScopePlan{
+				Ingress: "demo0", DNSListen: netip.MustParseAddrPort("192.0.2.53:15354"), TCPPort: 18082, ReplyMark: 12,
+				Destinations:    []netip.Prefix{netip.MustParsePrefix("203.0.113.0/24")},
+				ExcludedSources: []netip.Prefix{netip.MustParsePrefix("192.0.2.10/32")},
+			}},
+			dns:              new(dnsfront.Server),
+			dnsScoped:        new(dnsfront.Server),
+			dnsScopeResolver: new(dnsfront.Server),
+		},
 	}
 	return d, &model.Config{Revision: "applied", OpenWrtScope: makeScope()}
 }

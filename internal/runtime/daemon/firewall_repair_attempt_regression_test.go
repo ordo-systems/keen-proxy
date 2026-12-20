@@ -94,10 +94,13 @@ func TestFirewallRepairAttemptRegression(t *testing.T) {
 			d := &Daemon{
 				cfg: &model.Config{},
 				log: slog.New(slog.NewTextHandler(io.Discard, nil)),
-				plan: netfilter.Plan{Mode: model.InterceptRedirect, FakeIP: tt.fakeIP,
-					DNSPort: 1053, TCPPort: 15080},
-				planOn: tt.publishedBeforeInstall, ingressInstalled: tt.publishedBeforeInstall || !tt.native,
-				dnsResumeAfterFirewall: tt.recovering,
+				interceptionRuntime: interceptionRuntime{
+					plan: netfilter.Plan{Mode: model.InterceptRedirect, FakeIP: tt.fakeIP,
+						DNSPort: 1053, TCPPort: 15080},
+					planOn:                 tt.publishedBeforeInstall,
+					ingressInstalled:       tt.publishedBeforeInstall || !tt.native,
+					dnsResumeAfterFirewall: tt.recovering,
+				},
 			}
 			if !tt.noIngress {
 				d.plan.Interfaces = []string{"lan0"}

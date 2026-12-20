@@ -43,7 +43,7 @@ func demoDNSVPN(device string) bool { return device == "wg0" }
 
 func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if isDemo(s.D) {
+	if s.isDemo() {
 		rows := []routerInterface{
 			{Name: "br0", Label: "LAN", Up: true, Kind: "bridge", Role: "lan", IPv4Subnets: []string{"192.168.7.0/24"}},
 			{Name: "br-guest", Label: "Guest", Up: true, Kind: "bridge", Role: "lan", IPv4Subnets: []string{"192.168.50.0/24"}},
@@ -51,7 +51,7 @@ func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 			{Name: "nwg0", Label: "Home WireGuard", Up: true, Kind: "wireguard", Role: "vpn-server", IPv4Subnets: []string{"10.20.0.0/24"}},
 			{Name: "wg0", Kind: "wireguard", Role: "vpn-candidate"},
 		}
-		lan, applied, known, _ := interfaceIngressSnapshot(s.D)
+		lan, applied, known, _ := s.interfaceIngressSnapshot()
 		writeJSON(w, http.StatusOK, describeInterfaces(rows, nil, interfaceTopology{}, lan, wanroles.View{}, applied, known, demoDNSVPN))
 		return
 	}
@@ -62,7 +62,7 @@ func (s *Server) interfaces(w http.ResponseWriter, r *http.Request) {
 	}
 	topology := readInterfaceTopology()
 	ndm, roles := readNDMInterfaces(r.Context(), links)
-	lan, applied, known, scopedIngress := interfaceIngressSnapshot(s.D)
+	lan, applied, known, scopedIngress := s.interfaceIngressSnapshot()
 	rows := interfaceInventory(links, topology, ndm, lan, (*net.Interface).Addrs)
 	verifyDNSVPN := func(device string) bool { return daemon.VerifiedDNSRouterVPN(device, lan) }
 	rows = describeInterfaces(rows, links, topology, lan, roles, applied, known, verifyDNSVPN)
@@ -98,13 +98,11 @@ func addLANConfirmationCandidates(rows []routerInterface, lan model.LAN, scopedI
 }
 
 // Keep the saved membership and installed snapshot in the same generation.
-func interfaceIngressSnapshot(d Daemon) (model.LAN, netfilter.IngressSelection, bool, string) {
-	if source, ok := d.(interface {
-		AppliedIngress() (model.LAN, netfilter.IngressSelection, bool, string)
-	}); ok {
+func (s *Server) interfaceIngressSnapshot() (model.LAN, netfilter.IngressSelection, bool, string) {
+	if source, ok := s.appliedIngressPort(); ok {
 		return source.AppliedIngress()
 	}
-	if cfg := d.Config(); cfg != nil {
+	if cfg := s.D.Config(); cfg != nil {
 		var scopedIngress string
 		if cfg.OpenWrtScope != nil {
 			scopedIngress = cfg.OpenWrtScope.Ingress
@@ -205,7 +203,7 @@ func interfaceIngress(row routerInterface, selected bool, applied netfilter.Ingr
 
 // validateDNSRouterVPN substitutes topology only for the offline demo.
 func (s *Server) validateDNSRouterVPN(cfg *model.Config) error {
-	if isDemo(s.D) {
+	if s.isDemo() {
 		return daemon.ValidateDNSRouterVPN(cfg, demoDNSVPN)
 	}
 	return daemon.ValidateDNSRouterVPN(cfg, nil)

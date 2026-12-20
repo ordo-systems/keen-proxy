@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestReselectWithRegression(t *testing.T) {
@@ -33,32 +33,36 @@ func TestReselectWithRegression(t *testing.T) {
 					},
 					Subscriptions: []model.Subscription{{ID: "feed"}, {ID: "manual"}, {ID: "feed-off", Disabled: true}},
 				},
-				chains: []compile.FailoverChain{
-					{ID: "a1", Tag: "one", Chain: []string{"a1", "a2"}},
-					{ID: "b1", Tag: "bound", Chain: []string{"b1", model.TargetDirect},
-						BoundDirect: []compile.BoundDirectSelector{{Tag: "bound-source", Direct: "direct-source"}}},
-					{ID: "c1", Tag: "three", Chain: []string{"c1", "c2"}},
-					{ID: "d1", Tag: "default", Chain: []string{"d1", "d2"}},
-					{ID: "e1", Tag: "unbound-rejected", Chain: []string{"e1", "e2"}},
+				failoverRuntime: failoverRuntime{
+					chains: []compile.FailoverChain{
+						{ID: "a1", Tag: "one", Chain: []string{"a1", "a2"}},
+						{ID: "b1", Tag: "bound", Chain: []string{"b1", model.TargetDirect},
+							BoundDirect: []compile.BoundDirectSelector{{Tag: "bound-source", Direct: "direct-source"}}},
+						{ID: "c1", Tag: "three", Chain: []string{"c1", "c2"}},
+						{ID: "d1", Tag: "default", Chain: []string{"d1", "d2"}},
+						{ID: "e1", Tag: "unbound-rejected", Chain: []string{"e1", "e2"}},
+					},
+					active: map[string]string{
+						"a1": "a2", "b1": model.TargetDirect, "c1": "withdrawn", "d1": "d1", "e1": "e2",
+						"manual": "m2", "feed": "f-disabled-for-failover", "auto": "withdrawn", "keep-auto": "v2", "gone": "old-exit",
+					},
+					allDown: map[string]bool{"a1": true, "b1": true, "c1": true, "d1": true, "e1": true, "gone": true},
+					health: map[string]*health{
+						"a1": firstProbe, "f-default": firstProbe, "disabled": {}, "feed-off-member": {}, "withdrawn": {},
+						"m1": firstProbe, "m2": failedProbe,
+					},
+					failoverErrors: map[string]error{"b1": rollbackFault},
 				},
-				subChains: []compile.SubscriptionChain{
-					{ID: "manual", Tag: "manual-keep", Mode: model.SubscriptionManual, Selected: "m1",
-						Members: []string{"m0", "m1", "m2"}, ManualOrder: []string{"m1", "m2"}},
-					{ID: "feed", Tag: "manual-default", Mode: model.SubscriptionManual, Selected: "f-default",
-						Members: []string{"f-disabled-for-failover", "f-default"}, ManualOrder: []string{"f-default"}},
-					{ID: "auto", Tag: "auto-reset", Mode: model.SubscriptionAuto, Members: []string{"u1", "u2"}},
-					{ID: "keep-auto", Tag: "auto-keep", Mode: model.SubscriptionAuto, Members: []string{"v1", "v2"}},
+				subscriptionRuntime: subscriptionRuntime{
+					subChains: []compile.SubscriptionChain{
+						{ID: "manual", Tag: "manual-keep", Mode: model.SubscriptionManual, Selected: "m1",
+							Members: []string{"m0", "m1", "m2"}, ManualOrder: []string{"m1", "m2"}},
+						{ID: "feed", Tag: "manual-default", Mode: model.SubscriptionManual, Selected: "f-default",
+							Members: []string{"f-disabled-for-failover", "f-default"}, ManualOrder: []string{"f-default"}},
+						{ID: "auto", Tag: "auto-reset", Mode: model.SubscriptionAuto, Members: []string{"u1", "u2"}},
+						{ID: "keep-auto", Tag: "auto-keep", Mode: model.SubscriptionAuto, Members: []string{"v1", "v2"}},
+					},
 				},
-				active: map[string]string{
-					"a1": "a2", "b1": model.TargetDirect, "c1": "withdrawn", "d1": "d1", "e1": "e2",
-					"manual": "m2", "feed": "f-disabled-for-failover", "auto": "withdrawn", "keep-auto": "v2", "gone": "old-exit",
-				},
-				allDown: map[string]bool{"a1": true, "b1": true, "c1": true, "d1": true, "e1": true, "gone": true},
-				health: map[string]*health{
-					"a1": firstProbe, "f-default": firstProbe, "disabled": {}, "feed-off-member": {}, "withdrawn": {},
-					"m1": firstProbe, "m2": failedProbe,
-				},
-				failoverErrors: map[string]error{"b1": rollbackFault},
 			}
 			originalHealth := maps.Clone(d.health)
 			var calls [][2]string
@@ -157,22 +161,26 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 					{ID: "m3", Subscription: "feed"}, {ID: "outside", Subscription: "feed"},
 					{ID: "p1", Subscription: "other-feed"}, {ID: "p2", Subscription: "other-feed"},
 				}},
-				chains: []compile.FailoverChain{
-					{ID: "other", Tag: "other-chain", Chain: []string{"b", "c"}},
-					{ID: "a", Tag: "fallback-a", Chain: []string{"a", "b", "c", model.TargetDirect},
-						BoundDirect: []compile.BoundDirectSelector{{Tag: "src-a", Direct: "src-direct"}}},
-					{ID: "solo", Tag: "no-backup", Chain: []string{"solo"}},
-					{ID: "blocked", Tag: "fallback-blocked", Chain: []string{model.TargetBlock, model.TargetDirect}},
+				failoverRuntime: failoverRuntime{
+					chains: []compile.FailoverChain{
+						{ID: "other", Tag: "other-chain", Chain: []string{"b", "c"}},
+						{ID: "a", Tag: "fallback-a", Chain: []string{"a", "b", "c", model.TargetDirect},
+							BoundDirect: []compile.BoundDirectSelector{{Tag: "src-a", Direct: "src-direct"}}},
+						{ID: "solo", Tag: "no-backup", Chain: []string{"solo"}},
+						{ID: "blocked", Tag: "fallback-blocked", Chain: []string{model.TargetBlock, model.TargetDirect}},
+					},
+					active: map[string]string{"other": "b", "other-feed": "p1"},
 				},
-				subChains: []compile.SubscriptionChain{
-					{ID: "other-feed", Tag: "other-feed", Mode: model.SubscriptionManual,
-						Members: []string{"p1", "p2"}, ManualOrder: []string{"p1", "p2"}},
-					{ID: "feed", Tag: "manual-feed", Mode: model.SubscriptionManual,
-						Members: []string{"outside", "m1", "m2", "m3"}, ManualOrder: []string{"m1", "m2", "m3"}},
-					{ID: "auto", Tag: "auto-feed", Mode: model.SubscriptionAuto, Members: []string{"outside", "m1"}},
+				subscriptionRuntime: subscriptionRuntime{
+					subChains: []compile.SubscriptionChain{
+						{ID: "other-feed", Tag: "other-feed", Mode: model.SubscriptionManual,
+							Members: []string{"p1", "p2"}, ManualOrder: []string{"p1", "p2"}},
+						{ID: "feed", Tag: "manual-feed", Mode: model.SubscriptionManual,
+							Members: []string{"outside", "m1", "m2", "m3"}, ManualOrder: []string{"m1", "m2", "m3"}},
+						{ID: "auto", Tag: "auto-feed", Mode: model.SubscriptionAuto, Members: []string{"outside", "m1"}},
+					},
 				},
-				active:              map[string]string{"other": "b", "other-feed": "p1"},
-				dependenciesPending: tc.pending,
+				interceptionRuntime: interceptionRuntime{dependenciesPending: tc.pending},
 			}
 			d.active[tc.target] = tc.active
 			if tc.rollback {
@@ -211,12 +219,14 @@ func TestDNSRecoveryChainRegression(t *testing.T) {
 		d := &Daemon{
 			cfg: &model.Config{DNS: model.DNS{Route: "connection", Connection: "a"},
 				Connections: []model.Connection{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d", Disabled: true}}},
-			dns:                   resolver,
-			probeTargetGeneration: 1,
-			probeAddr:             probeAddress{name: "probe.example.", ip: ip, resolver: resolver},
-			chains: []compile.FailoverChain{{
-				ID: "a", Tag: "fallback-a", Chain: []string{"a", "b", "d", "c", model.TargetDirect},
-			}},
+			interceptionRuntime: interceptionRuntime{dns: resolver},
+			failoverRuntime: failoverRuntime{
+				probeTargetGeneration: 1,
+				probeAddr:             probeAddress{name: "probe.example.", ip: ip, resolver: resolver},
+				chains: []compile.FailoverChain{{
+					ID: "a", Tag: "fallback-a", Chain: []string{"a", "b", "d", "c", model.TargetDirect},
+				}},
+			},
 		}
 		old := probeTarget{host: "probe.example", addr: probeAddress{resolver: resolver}, generation: 1}
 		probed := []string{"c", "a", model.TargetDirect, "outside", "b", "d"}

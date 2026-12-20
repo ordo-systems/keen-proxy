@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { appendJournalPage, clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText } from '../src/journal.ts'
+import { appendJournalPage, clientIP, groupRoutes, journalKindFromQuery, lowerJournalText, matchesJournalText } from '../src/domain/journal.ts'
 import type { JournalEntry } from '../src/types.ts'
 const entry = (
   id: number,

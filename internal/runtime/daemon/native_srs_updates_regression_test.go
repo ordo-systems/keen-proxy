@@ -320,11 +320,13 @@ func nativeSRSUpdatesFixture(t *testing.T, ids ...string) (*Daemon, *nativeSRSUp
 	t.Helper()
 	warnings := new(nativeSRSUpdatesWarnings)
 	d := &Daemon{
-		cfg:            &model.Config{GeoSiteURL: nativeSRSUpdatesCatalog},
-		planOn:         true,
-		nativeSRSDir:   t.TempDir(),
-		log:            slog.New(slog.NewTextHandler(warnings, nil)),
-		nativeSRSState: make(map[string]NativeSRSStatus),
+		cfg:                 &model.Config{GeoSiteURL: nativeSRSUpdatesCatalog},
+		interceptionRuntime: interceptionRuntime{planOn: true},
+		geoRuntime: geoRuntime{
+			nativeSRSDir:   t.TempDir(),
+			nativeSRSState: make(map[string]NativeSRSStatus),
+		},
+		log: slog.New(slog.NewTextHandler(warnings, nil)),
 	}
 	for i, id := range ids {
 		d.cfg.NativeRuleSets = append(d.cfg.NativeRuleSets, model.NativeRuleSet{

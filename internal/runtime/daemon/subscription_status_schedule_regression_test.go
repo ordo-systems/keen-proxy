@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func TestSubscriptionStatusNextCheck(t *testing.T) {
@@ -31,8 +31,8 @@ func TestSubscriptionStatusNextCheck(t *testing.T) {
 				cfg: &model.Config{Subscriptions: []model.Subscription{
 					{ID: id, AutoUpdate: true, RefreshInterval: 900},
 				}},
-				started:   started,
-				subChains: []compile.SubscriptionChain{{ID: id, Members: []string{"synthetic-member"}}},
+				started:             started,
+				subscriptionRuntime: subscriptionRuntime{subChains: []compile.SubscriptionChain{{ID: id, Members: []string{"synthetic-member"}}}},
 			}
 			if tt.state != nil {
 				d.subs = map[string]*subState{id: tt.state}

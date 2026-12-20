@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
 )
 
@@ -64,16 +64,32 @@ func TestAppliedConfigPublicationRegression(t *testing.T) {
 			recovery := dnsRecovery{active: "kept", since: now}
 			memberHealth := &health{known: true, since: now}
 			d := &Daemon{
-				cfg: next, revisionEpoch: "fixture", revisionSeq: 1,
-				unsaved: &model.Config{}, recoveryConfigStale: true,
-				probeTargetGeneration: 7, probeAddr: probe, dnsRecovery: recovery,
-				health: map[string]*health{"kept": memberHealth}, allDown: map[string]bool{"kept": true},
-				geoWake: make(chan struct{}, 1), subWake: make(chan struct{}, 1),
-				journals:       journal.NewSet(""),
-				nativeSRSState: map[string]NativeSRSStatus{"old": {ID: "old"}},
-				neighbors:      devices.Neighbors{Unique: map[string]devices.ARPBinding{mac: {IP: ip, Interface: "fixture-lan"}}},
-				observedOwners: map[netip.Addr]string{ip: mac}, observedUntil: now.Add(time.Hour),
-				geo: geoState{conns: map[string]string{"obsolete": "ZZ"}},
+				cfg: next,
+				applyRuntime: applyRuntime{
+					revisionEpoch:       "fixture",
+					revisionSeq:         1,
+					unsaved:             &model.Config{},
+					recoveryConfigStale: true,
+				},
+				failoverRuntime: failoverRuntime{
+					probeTargetGeneration: 7,
+					probeAddr:             probe,
+					dnsRecovery:           recovery,
+					health:                map[string]*health{"kept": memberHealth},
+					allDown:               map[string]bool{"kept": true},
+				},
+				geoRuntime: geoRuntime{
+					geoWake:        make(chan struct{}, 1),
+					nativeSRSState: map[string]NativeSRSStatus{"old": {ID: "old"}},
+					geo:            geoState{conns: map[string]string{"obsolete": "ZZ"}},
+				},
+				subscriptionRuntime: subscriptionRuntime{subWake: make(chan struct{}, 1)},
+				journals:            journal.NewSet(""),
+				deviceRuntime: deviceRuntime{
+					neighbors:      devices.Neighbors{Unique: map[string]devices.ARPBinding{mac: {IP: ip, Interface: "fixture-lan"}}},
+					observedOwners: map[netip.Addr]string{ip: mac},
+					observedUntil:  now.Add(time.Hour),
+				},
 			}
 			d.live.Store(prev)
 			d.publishClientsLocked(now)

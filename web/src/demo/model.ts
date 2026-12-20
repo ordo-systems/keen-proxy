@@ -1,17 +1,17 @@
 import dnsProfiles from '../../../internal/domain/catalog/dns.json' with { type: 'json' }
 import initial from './config.json' with { type: 'json' }
 import { createTelemetry } from './telemetry.ts'
-import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit, simulatedSubscription } from '../activation.ts'
-import { connectionChain, connectionDetourError } from '../connectionDraft.ts'
-import { dnsTunnelError, dnsUDPListenerConflict, dnsUDPOptInAvailable, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL, validDNSUDPEndpoint } from '../dnsSettings.ts'
-import { inspectFakeIPGroup } from '../fakeIP.ts'
-import { isGeoDownloadConnection } from '../geoip.ts'
-import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../groups.ts'
-import { inNet, isLANClientIP, isLANNetworkCIDR } from '../lanDiscovery.ts'
-import { validInterfaceName, validWANName } from '../interfaceRoles.ts'
-import { directSourceIP, directSourceKeys } from '../directSources.ts'
-import { validGeoSiteCatalogURL } from '../nativeRuleSets.ts'
-import { normalizeSubscriptionUserAgent, parseSubscriptionUserAgent, subscriptionUserAgentMaxBytes } from '../subscriptionUserAgent.ts'
+import { canonicalEntry, connectionAvailable, entryIdentity, entryMatches, groupDisabledEntryKeys, isGeo, retainPresetActivation, simulatedExit, simulatedSubscription } from '../domain/activation.ts'
+import { connectionChain, connectionDetourError } from '../domain/connectionDraft.ts'
+import { dnsTunnelError, dnsUDPListenerConflict, dnsUDPOptInAvailable, dnsVPNInterfaces, eligibleDoHResolver, parseResolverURL, validDNSUDPEndpoint } from '../domain/dnsSettings.ts'
+import { inspectFakeIPGroup } from '../domain/fakeIP.ts'
+import { isGeoDownloadConnection } from '../domain/geoip.ts'
+import { groupAllowsTarget, isUdpPortGroup, validUdpPort } from '../domain/groups.ts'
+import { inNet, isLANClientIP, isLANNetworkCIDR } from '../domain/lanDiscovery.ts'
+import { validInterfaceName, validWANName } from '../domain/interfaceRoles.ts'
+import { directSourceIP, directSourceKeys } from '../domain/directSources.ts'
+import { validGeoSiteCatalogURL } from '../domain/nativeRuleSets.ts'
+import { normalizeSubscriptionUserAgent, parseSubscriptionUserAgent, subscriptionUserAgentMaxBytes } from '../domain/subscriptionUserAgent.ts'
 import { logLevels, maxMemoryLimitMiB, type Catalog, type Config, type Connection, type DiagnosticReport, type DirectSourceAddress, type DirectSourceSettings, type DomainStatus, type GeoIPDatabase, type GeoLookup, type GeoStatus, type JournalKind, type Status } from '../types.ts'
 
 export const demoDirectSources: readonly DirectSourceAddress[] = [

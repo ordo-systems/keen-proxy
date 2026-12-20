@@ -11,12 +11,14 @@ import (
 func TestAppliedIngressWithPendingDependencies(t *testing.T) {
 	const lanName = "br-lan"
 	d := &Daemon{
-		cfg:                 &model.Config{LAN: model.LAN{Interface: lanName}},
-		plan:                netfilter.Plan{Interfaces: []string{lanName}},
-		topology:            netfilter.Topology{Ingress: netfilter.IngressSelection{LegacyInterface: lanName}},
-		ingressInstalled:    true,
-		planOn:              true,
-		dependenciesPending: true,
+		cfg: &model.Config{LAN: model.LAN{Interface: lanName}},
+		interceptionRuntime: interceptionRuntime{
+			plan:                netfilter.Plan{Interfaces: []string{lanName}},
+			topology:            netfilter.Topology{Ingress: netfilter.IngressSelection{LegacyInterface: lanName}},
+			ingressInstalled:    true,
+			planOn:              true,
+			dependenciesPending: true,
+		},
 	}
 
 	lan, ingress, known, _ := d.AppliedIngress()

@@ -40,7 +40,7 @@ func TestStartupActivationOutcomesRegression(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := &model.Config{}
 			topology := &netfilter.Topology{}
-			d := &Daemon{startupTopology: topology, planPending: tt.pending}
+			d := &Daemon{applyRuntime: applyRuntime{startupTopology: topology}, interceptionRuntime: interceptionRuntime{planPending: tt.pending}}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			calls := 0

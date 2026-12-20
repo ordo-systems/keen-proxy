@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { store } from '../store'
-import { routerTimestamp } from '../routerTimestamp'
-import { hasProbeTime, useHealthState } from '../health'
+import { store } from '../composables/store'
+import { routerTimestamp } from '../utils/routerTimestamp'
+import { hasProbeTime, useHealthState } from '../composables/health'
 const props = defineProps<{ id: string; compact?: boolean }>()
 const { t, locale } = useI18n()
 // Display HTTP probe freshness; a running process alone does not imply connectivity.

@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NButton, NCard, NCheckbox, NDynamicInput, NFormItem, NInput, NSelect } from 'naive-ui'
-import { primaryIngress } from '../openwrtScope'
+import { primaryIngress } from '../domain/openwrtScope'
 import type { Config } from '../types'
 
 const props = defineProps<{ config: Config }>()

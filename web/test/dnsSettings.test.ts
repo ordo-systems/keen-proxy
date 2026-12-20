@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { dnsTunnelChoices, dnsTunnelError, dnsUDPProfileEndpoint, dnsVPNInterfaces, dnsUpstreamsIncomplete, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../src/dnsSettings.ts'
+import { dnsTunnelChoices, dnsTunnelError, dnsUDPProfileEndpoint, dnsVPNInterfaces, dnsUpstreamsIncomplete, editDNSResolver, eligibleDoHResolver, selectDNSResolver } from '../src/domain/dnsSettings.ts'
 import type { Connection, DNSConfig, RouterInterface } from '../src/types'
 
 const primary = 'https://one.example/dns-query'

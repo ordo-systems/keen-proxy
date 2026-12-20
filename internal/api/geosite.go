@@ -7,14 +7,9 @@ import (
 	"time"
 )
 
-type geoSiteDaemon interface {
-	PreviewGeoSite(context.Context, string) ([]string, error)
-	StageGeoSite(context.Context, string, []string) (string, error)
-}
-
 // geoSite previews an external database or stages selected tags for the draft.
 func (s *Server) geoSite(d nativeSRSDaemon, w http.ResponseWriter, r *http.Request) {
-	source, ok := d.(geoSiteDaemon)
+	source, ok := geoSitePort(d)
 	if !ok {
 		rejectResourceRequest(w, r, http.StatusNotImplemented, "GeoSite is unavailable")
 		return

@@ -2,7 +2,7 @@ import type { Connection, DiagnosticReport, Catalog, FeatureStatus, DNSCheck, Co
 import type { TProxyReadiness, UpdatePreferences, UpdateSelection, UpdateStatus } from './types'
 import type { DirectSourceAddress, EntwarePackageDiagnostics, KernelFeature, KernelModuleDiagnostics, RouterInterface } from './types'
 import type { NativeRuleSetStatus } from './types'
-import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from './resourceExchange'
+import type { ResourceExport, ResourceFormat, ResourceList, ResourcePreview } from './domain/resourceExchange'
 import { ApiError } from './apiError.ts'
 
 export { ApiError } from './apiError.ts'

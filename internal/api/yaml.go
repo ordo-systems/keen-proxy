@@ -166,7 +166,7 @@ func redactYAMLTopology(cp *model.Config) {
 // It never restores or applies the returned configuration.
 func (s *Server) previousConfig(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	d, ok := s.D.(interface{ PreviousConfig() (*model.Config, error) })
+	d, ok := s.previousConfigPort()
 	if !ok {
 		writeError(w, http.StatusNotFound, "Previous file is unavailable in demo")
 		return

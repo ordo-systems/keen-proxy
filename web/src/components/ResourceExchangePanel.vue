@@ -2,16 +2,16 @@
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { NAlert, NButton, NModal, NRadio, NRadioGroup, useMessage } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
-import { isGeo } from '../activation'
+import { isGeo } from '../domain/activation'
 import { api } from '../api'
-import { saveDownload } from '../download'
-import { groupKey, isUdpPortGroup } from '../groups'
+import { saveDownload } from '../utils/download'
+import { groupKey, isUdpPortGroup } from '../domain/groups'
 import {
   localPresetFits, localPresetID, maxLocalPresets, planResourceImport, resourceDraftMatches,
   resourceList, snapshotResourceDraft, stageResourceImport, validLocalPresetName,
-} from '../resourceExchange'
-import type { ResourceExport, ResourceFormat, ResourceImportPlan, ResourceMode, ResourceSnapshot } from '../resourceExchange'
-import { selectableTargets, store, targetLabel } from '../store'
+} from '../domain/resourceExchange'
+import type { ResourceExport, ResourceFormat, ResourceImportPlan, ResourceMode, ResourceSnapshot } from '../domain/resourceExchange'
+import { selectableTargets, store, targetLabel } from '../composables/store'
 import type { Group, LocalPreset, Preset } from '../types'
 
 const props = defineProps<{ kind: 'groups' | 'presets'; bundled?: Preset[]; nativeImportAvailable?: boolean }>()

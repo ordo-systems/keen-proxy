@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { discoveredLANs } from '../src/lanDiscovery.ts'
-import { routerVPNOptions } from '../src/routerInterface.ts'
+import { discoveredLANs } from '../src/domain/lanDiscovery.ts'
+import { routerVPNOptions } from '../src/domain/routerInterface.ts'
 import type { Config, RouterInterface } from '../src/types.ts'
-import { stageVPNNetwork, vpnHintInterfaces, vpnHintPrefixes, vpnHintProblem } from '../src/vpnNetworkHints.ts'
+import { stageVPNNetwork, vpnHintInterfaces, vpnHintPrefixes, vpnHintProblem } from '../src/domain/vpnNetworkHints.ts'
 
 const server: RouterInterface = { name: 'srv', label: 'Home VPN', role: 'vpn-server', kind: 'wireguard', up: true, ipv4_subnets: ['10.20.4.0/27'] }
 const client: RouterInterface = { name: 'wg0', role: 'vpn-candidate', kind: 'wireguard', up: true, ipv4_subnets: ['10.21.0.0/24'] }

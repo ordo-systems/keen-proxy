@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { directSourceField, directSourceKeys, type DirectSourceKey } from '../directSources'
+import { directSourceField, directSourceKeys, type DirectSourceKey } from '../domain/directSources'
 import type { DirectSourceAddress, DirectSourceSettings } from '../types'
 
 const props = defineProps<{

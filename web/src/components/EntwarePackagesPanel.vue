@@ -10,7 +10,7 @@ import {
   missingEntwarePackages,
   nextConfirmedApplicable,
   shouldShowEntwarePackagesPanel,
-} from '../entwarePackages'
+} from '../domain/entwarePackages'
 import type { EntwarePackageDiagnostics } from '../types'
 
 const { t, te } = useI18n()

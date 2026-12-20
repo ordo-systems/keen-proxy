@@ -48,18 +48,22 @@ func TestNDMSPolicyCachedStatus(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			d := &Daemon{
 				cfg: tt.cfg,
-				ndms: ndmsState{
-					latest: ndmsSnapshot{policies: slices.Clone(tt.policies), hosts: map[string]string{mac: "selected"}},
-					reason: tt.reason,
-					accepted: ndmsRouting{
-						profiles: maps.Clone(tt.accepted.profiles),
-						hosts:    maps.Clone(tt.accepted.hosts),
-						members:  maps.Clone(tt.accepted.members),
+				deviceRuntime: deviceRuntime{
+					ndms: ndmsState{
+						latest: ndmsSnapshot{policies: slices.Clone(tt.policies), hosts: map[string]string{mac: "selected"}},
+						reason: tt.reason,
+						accepted: ndmsRouting{
+							profiles: maps.Clone(tt.accepted.profiles),
+							hosts:    maps.Clone(tt.accepted.hosts),
+							members:  maps.Clone(tt.accepted.members),
+						},
 					},
 				},
-				readNDMS: func(context.Context) (ndmsSnapshot, string) {
-					t.Fatal("reading cached status must not poll")
-					return ndmsSnapshot{}, ""
+				daemonHooks: daemonHooks{
+					readNDMS: func(context.Context) (ndmsSnapshot, string) {
+						t.Fatal("reading cached status must not poll")
+						return ndmsSnapshot{}, ""
+					},
 				},
 			}
 			if tt.blocked {
@@ -87,7 +91,7 @@ func TestNDMSPolicyCachedStatus(t *testing.T) {
 	t.Run("concurrent_cache_publication", func(t *testing.T) {
 		ready := ndmsState{latest: ndmsSnapshot{policies: slices.Clone(catalog)}}
 		stale := ndmsState{accepted: selected, reason: "access"}
-		d := &Daemon{ndms: ready}
+		d := &Daemon{deviceRuntime: deviceRuntime{ndms: ready}}
 		start, done := make(chan struct{}), make(chan struct{})
 		go func() {
 			defer close(done)

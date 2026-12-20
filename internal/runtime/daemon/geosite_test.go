@@ -24,7 +24,7 @@ func TestGeoSitePreviewReportsUnavailableStorage(t *testing.T) {
 	if err := os.WriteFile(blocked, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	d := &Daemon{cfg: quietConfig(t), nativeSRSDir: filepath.Join(blocked, "native")}
+	d := &Daemon{cfg: quietConfig(t), geoRuntime: geoRuntime{nativeSRSDir: filepath.Join(blocked, "native")}}
 	_, err := d.PreviewGeoSite(t.Context(), "https://127.0.0.1/geosite.dat")
 	if err == nil || !strings.Contains(err.Error(), "GeoSite download storage") {
 		t.Fatalf("preview should report unavailable storage: %v", err)
@@ -239,7 +239,7 @@ func TestGeoSitePendingRefreshAgeAndEvictedEvidence(t *testing.T) {
 	const catalog = "https://lists.example/geosite.dat"
 	checked := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
 	state := NativeSRSStatus{CheckedAt: checked.Unix(), pendingGeoSiteVersion: 1, source: model.NativeRuleSet{URL: catalog}}
-	d := &Daemon{geoSiteLastApplied: geoSiteSnapshot{url: catalog, generation: 1}}
+	d := &Daemon{geoRuntime: geoRuntime{geoSiteLastApplied: geoSiteSnapshot{url: catalog, generation: 1}}}
 	if d.geoSitePendingNeedsCheck(checked.Add(24*time.Hour-time.Second), state) ||
 		!d.geoSitePendingNeedsCheck(checked.Add(24*time.Hour), state) {
 		t.Fatal("only the daily age limit should invalidate a pending candidate from the last known snapshot")

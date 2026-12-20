@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { effectScope, nextTick, ref } from 'vue'
 import type { HostStat } from '../src/types.ts'
-import { HOST_PREVIEW, useHostTraffic } from '../src/useHostTraffic.ts'
+import { HOST_PREVIEW, useHostTraffic } from '../src/composables/useHostTraffic.ts'
 
 const ranking = (prefix: string, n: number): HostStat[] =>
   Array.from({ length: n }, (_, i) => ({ host: `${prefix}${i}.example`, down: n - i, up: 0, requests: 1, last_seen: 0 }))

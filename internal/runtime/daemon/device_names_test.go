@@ -6,20 +6,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 )
 
 func TestDiscoveredNameDoesNotOverwriteClientOrBlockAPI(t *testing.T) {
 	const mac = "aa:bb:cc:dd:ee:01"
 	ip := netip.MustParseAddr("192.0.2.10")
 	d := &Daemon{
-		neighbors: devices.Neighbors{
-			Unique: map[string]devices.ARPBinding{mac: {IP: ip}},
-			Multiple: map[string][]devices.ARPBinding{
-				"aa:bb:cc:dd:ee:02": {
-					{IP: netip.MustParseAddr("192.0.2.11"), Interface: "br0"},
-					{IP: netip.MustParseAddr("198.51.100.11"), Interface: "br1"},
+		deviceRuntime: deviceRuntime{
+			neighbors: devices.Neighbors{
+				Unique: map[string]devices.ARPBinding{mac: {IP: ip}},
+				Multiple: map[string][]devices.ARPBinding{
+					"aa:bb:cc:dd:ee:02": {
+						{IP: netip.MustParseAddr("192.0.2.11"), Interface: "br0"},
+						{IP: netip.MustParseAddr("198.51.100.11"), Interface: "br1"},
+					},
 				},
 			},
 		},
@@ -74,7 +76,7 @@ func TestDiscoveredNameDoesNotOverwriteClientOrBlockAPI(t *testing.T) {
 
 func TestDiscoveryDiscardsResultsAfterNeighborChanges(t *testing.T) {
 	const mac = "aa:bb:cc:dd:ee:01"
-	d := &Daemon{neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{mac: {IP: netip.MustParseAddr("192.0.2.10")}}}}
+	d := &Daemon{deviceRuntime: deviceRuntime{neighbors: devices.Neighbors{Unique: map[string]devices.ARPBinding{mac: {IP: netip.MustParseAddr("192.0.2.10")}}}}}
 	d.opt.DeviceNames = func(context.Context, map[string]netip.Addr) map[string]devices.Name {
 		d.mu.Lock()
 		d.neighbors.Unique = map[string]devices.ARPBinding{mac: {IP: netip.MustParseAddr("192.0.2.20")}}

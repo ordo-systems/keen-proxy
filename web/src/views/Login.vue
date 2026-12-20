@@ -5,7 +5,7 @@ import { useI18n } from 'vue-i18n'
 import { NButton, NCard, NInput, NAlert } from 'naive-ui'
 import { KeyRound } from '@lucide/vue'
 import { api } from '../api'
-import { store } from '../store'
+import { store } from '../composables/store'
 
 const { t } = useI18n()
 

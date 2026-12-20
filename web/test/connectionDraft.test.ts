@@ -18,11 +18,11 @@ import {
   parseEditedRawProfile,
   removeConnection,
   stageConnectionEdit,
-} from '../src/connectionDraft.ts'
+} from '../src/domain/connectionDraft.ts'
 import { ApiError } from '../src/apiError.ts'
-import { boundRouterInterface, editRouterInterface, routerInterfaceID, routerInterfaceName } from '../src/routerInterface.ts'
+import { boundRouterInterface, editRouterInterface, routerInterfaceID, routerInterfaceName } from '../src/domain/routerInterface.ts'
 import type { Config, Connection } from '../src/types.ts'
-import { wireGuardToConf } from '../src/wgconf.ts'
+import { wireGuardToConf } from '../src/utils/wgconf.ts'
 const base = {
   protocol: 'vless',
   name: 'Example',
@@ -388,7 +388,7 @@ test('import preserves source tag as display name but removes reserved tag from 
 })
 test('imported reactive profiles can be copied for validation and saving', async () => {
   const { reactive } = await import('vue')
-  const { copyConnection } = await import('../src/connectionDraft.ts')
+  const { copyConnection } = await import('../src/domain/connectionDraft.ts')
   const profile = reactive(
     importConnections(
       '{"type":"trojan","server":"vpn.example.test","server_port":443,"password":"example"}',

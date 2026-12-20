@@ -3,8 +3,8 @@ import { test } from 'node:test'
 import {
   discoveredLANs, discoveredLANState as readState,
   setDiscoveredLANMode as updateMode,
-} from '../src/lanDiscovery.ts'
-import { canUseRouterVPN, routerVPNOptions } from '../src/routerInterface.ts'
+} from '../src/domain/lanDiscovery.ts'
+import { canUseRouterVPN, routerVPNOptions } from '../src/domain/routerInterface.ts'
 import type { Client, Config, Network, RouterInterface } from '../src/types.ts'
 
 const inventory: RouterInterface[] = [

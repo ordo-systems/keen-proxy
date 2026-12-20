@@ -14,10 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func TestConfigurationRestoreFailurePreservesAcceptedState(t *testing.T) {
@@ -134,17 +134,24 @@ func configurationRestoreFixture(t *testing.T) (*Daemon, *model.Config) {
 	oldIP := netip.MustParseAddr("192.0.2.11")
 	const oldMAC = "02:00:00:00:00:11"
 	d := &Daemon{
-		cfg: &model.Config{Revision: "draft"}, rollbackPending: cfg,
+		cfg:          &model.Config{Revision: "draft"},
+		applyRuntime: applyRuntime{rollbackPending: cfg},
 		opt: Options{ARPPath: path, RuleSetDir: filepath.Join(dir, "rules"), WatchInterval: time.Hour,
 			Firewall: &netfilter.Firewall{Run: firewallPlanRunner{}}},
-		log:  slog.New(slog.DiscardHandler),
-		plan: netfilter.Plan{Mode: model.InterceptRedirect, Interfaces: []string{"br-draft"}},
-		topology: netfilter.Topology{PrimaryIfIndex: 42, Ingress: netfilter.IngressSelection{
-			Interfaces: []string{"br-draft"},
-		}},
-		planOn: true, planPending: true, ingressInstalled: true,
-		neighbors:      configurationRestoreAcceptedNeighbors(),
-		observedOwners: map[netip.Addr]string{oldIP: oldMAC},
+		log: slog.New(slog.DiscardHandler),
+		interceptionRuntime: interceptionRuntime{
+			plan: netfilter.Plan{Mode: model.InterceptRedirect, Interfaces: []string{"br-draft"}},
+			topology: netfilter.Topology{PrimaryIfIndex: 42, Ingress: netfilter.IngressSelection{
+				Interfaces: []string{"br-draft"},
+			}},
+			planOn:           true,
+			planPending:      true,
+			ingressInstalled: true,
+		},
+		deviceRuntime: deviceRuntime{
+			neighbors:      configurationRestoreAcceptedNeighbors(),
+			observedOwners: map[netip.Addr]string{oldIP: oldMAC},
+		},
 	}
 	d.live.Store(cfg)
 	return d, cfg

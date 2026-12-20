@@ -18,7 +18,7 @@ func TestNativeSRSRefreshAdmissionOrder(t *testing.T) {
 			{ID: "upload"},
 			{ID: "feed", URL: "https://127.0.0.1/feed.srs"},
 		}},
-		startupBlocked: make(chan struct{}),
+		applyRuntime: applyRuntime{startupBlocked: make(chan struct{})},
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

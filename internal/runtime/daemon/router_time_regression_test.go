@@ -44,9 +44,11 @@ func TestStatusReportsRouterTimezoneAndRefreshes(t *testing.T) {
 	d := &Daemon{
 		cfg:     &model.Config{},
 		started: started,
-		routerTime: func(now time.Time) routertime.Settings {
-			seenNow = now
-			return routertime.Resolve(src, fixedNow)
+		daemonHooks: daemonHooks{
+			routerTime: func(now time.Time) routertime.Settings {
+				seenNow = now
+				return routertime.Resolve(src, fixedNow)
+			},
 		},
 	}
 
@@ -173,17 +175,27 @@ func TestStatusBerlinDecemberMatchesSharedTimezoneFixture(t *testing.T) {
 	// /etc/timezone metadata naming the zone.
 	writeRouterTimeFixture(t, src.Localtime, string(berlin))
 	december := time.Date(2026, time.December, 18, 12, 0, 0, 0, time.UTC)
-	d := &Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
-		return routertime.Resolve(src, december)
-	}}
+	d := &Daemon{
+		cfg: &model.Config{},
+		daemonHooks: daemonHooks{
+			routerTime: func(time.Time) routertime.Settings {
+				return routertime.Resolve(src, december)
+			},
+		},
+	}
 	assertStatusTimezoneFixture(t, d, filepath.Join("..", "..", "..", "test", "timezone", "berlin-december-status.json"))
 
 	// Reverse direction: a July 2026 snapshot is +120 and contains a
 	// 60-minute winter interval covering December 18, 2026 12:00Z.
 	summer := time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)
-	summerStatus := (&Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
-		return routertime.Resolve(src, summer)
-	}}).Status(t.Context())
+	summerStatus := (&Daemon{
+		cfg: &model.Config{},
+		daemonHooks: daemonHooks{
+			routerTime: func(time.Time) routertime.Settings {
+				return routertime.Resolve(src, summer)
+			},
+		},
+	}).Status(t.Context())
 	if summerStatus.RouterUTCOffsetMinutes == nil || *summerStatus.RouterUTCOffsetMinutes != 120 {
 		t.Fatalf("July 2026 offset = %v, want 120", summerStatus.RouterUTCOffsetMinutes)
 	}
@@ -221,9 +233,14 @@ func assertBrokenFooterOmitted(t *testing.T, data []byte, instant time.Time) {
 	root := t.TempDir()
 	src := routerTimeSourcesForTest(root)
 	writeRouterTimeFixture(t, src.Localtime, string(data))
-	d := &Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
-		return routertime.Resolve(src, instant)
-	}}
+	d := &Daemon{
+		cfg: &model.Config{},
+		daemonHooks: daemonHooks{
+			routerTime: func(time.Time) routertime.Settings {
+				return routertime.Resolve(src, instant)
+			},
+		},
+	}
 	st := d.Status(t.Context())
 	if st.RouterUTCOffsetMinutes != nil || st.RouterDST != nil || len(st.RouterOffsetIntervals) != 0 {
 		t.Fatalf("broken footer status = %+v, want untrustworthy tail setting omitted", st)
@@ -288,9 +305,14 @@ func TestStatusBerlinDecember2027IncludesLeapYearJulyOffsets(t *testing.T) {
 	src := routerTimeSourcesForTest(root)
 	writeRouterTimeFixture(t, src.Localtime, string(berlin))
 	december := time.Date(2027, time.December, 18, 12, 0, 0, 0, time.UTC)
-	d := &Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
-		return routertime.Resolve(src, december)
-	}}
+	d := &Daemon{
+		cfg: &model.Config{},
+		daemonHooks: daemonHooks{
+			routerTime: func(time.Time) routertime.Settings {
+				return routertime.Resolve(src, december)
+			},
+		},
+	}
 	st := d.Status(t.Context())
 	if st.RouterUTCOffsetMinutes == nil || *st.RouterUTCOffsetMinutes != 60 {
 		t.Fatalf("December 2027 offset = %v, want 60", st.RouterUTCOffsetMinutes)
@@ -311,9 +333,14 @@ func TestStatusCETSummerMatchesSharedTimezoneFixture(t *testing.T) {
 	src := routerTimeSourcesForTest(root)
 	writeRouterTimeFixture(t, src.OpenWRTConfig, "package system\nconfig system\n\toption timezone 'CET-1CEST,M3.5.0,M10.5.0/3'\n")
 	summer := time.Date(2026, time.July, 18, 12, 0, 0, 0, time.UTC)
-	d := &Daemon{cfg: &model.Config{}, routerTime: func(time.Time) routertime.Settings {
-		return routertime.Resolve(src, summer)
-	}}
+	d := &Daemon{
+		cfg: &model.Config{},
+		daemonHooks: daemonHooks{
+			routerTime: func(time.Time) routertime.Settings {
+				return routertime.Resolve(src, summer)
+			},
+		},
+	}
 	assertStatusTimezoneFixture(t, d, filepath.Join("..", "..", "..", "test", "timezone", "cet-status.json"))
 }
 

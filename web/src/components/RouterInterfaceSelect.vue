@@ -3,8 +3,8 @@ import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { NAlert, NButton, NSelect } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { api } from '../api'
-import { canUseRouterVPN, routerVPNOptions } from '../routerInterface'
-import { store } from '../store'
+import { canUseRouterVPN, routerVPNOptions } from '../domain/routerInterface'
+import { store } from '../composables/store'
 import type { RouterInterface } from '../types'
 
 const props = defineProps<{ value: string | null; retained?: string; disabled?: boolean; showAll?: boolean }>()

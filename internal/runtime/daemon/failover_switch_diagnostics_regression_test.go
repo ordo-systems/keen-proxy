@@ -9,9 +9,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/journal"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func TestFailoverSwitchReportsAllDownOnce(t *testing.T) {
@@ -29,16 +29,18 @@ func exerciseFailoverAllDownNotice(t *testing.T, install func(*Daemon) func()) {
 		},
 		log:      slog.New(slog.NewTextHandler(io.Discard, nil)),
 		journals: journal.Set{journal.Audit: audit},
-		chains: []compile.FailoverChain{
-			{ID: "primary", Tag: "shared", Chain: []string{"primary", "backup"}},
-			{ID: "local", Tag: "local", Chain: []string{"direct"}},
-		},
-		active:  map[string]string{"local": "direct"},
-		allDown: map[string]bool{},
-		health: map[string]*health{
-			"primary": {known: true, since: now},
-			"backup":  {known: true, since: now},
-			"direct":  {known: true, since: now},
+		failoverRuntime: failoverRuntime{
+			chains: []compile.FailoverChain{
+				{ID: "primary", Tag: "shared", Chain: []string{"primary", "backup"}},
+				{ID: "local", Tag: "local", Chain: []string{"direct"}},
+			},
+			active:  map[string]string{"local": "direct"},
+			allDown: map[string]bool{},
+			health: map[string]*health{
+				"primary": {known: true, since: now},
+				"backup":  {known: true, since: now},
+				"direct":  {known: true, since: now},
+			},
 		},
 	}
 	if install != nil {
@@ -79,11 +81,13 @@ func TestSubscriptionSelectionFailureKeepsActiveAndAudit(t *testing.T) {
 		cfg:      &model.Config{},
 		log:      slog.New(slog.NewJSONHandler(&logs, nil)),
 		journals: journal.Set{journal.Audit: audit},
-		subChains: []compile.SubscriptionChain{{
-			ID: "feed", Tag: compile.SubscriptionTagPrefix + "feed",
-			Mode: model.SubscriptionManual, Selected: "b", Members: []string{"a", "b"},
-		}},
-		active: map[string]string{"feed": "a"},
+		subscriptionRuntime: subscriptionRuntime{
+			subChains: []compile.SubscriptionChain{{
+				ID: "feed", Tag: compile.SubscriptionTagPrefix + "feed",
+				Mode: model.SubscriptionManual, Selected: "b", Members: []string{"a", "b"},
+			}},
+		},
+		failoverRuntime: failoverRuntime{active: map[string]string{"feed": "a"}},
 	}
 
 	d.mu.Lock()

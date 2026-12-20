@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/platform/netfilter"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 func TestScopedDNSDomainSelection(t *testing.T) {
@@ -119,7 +119,7 @@ func scopeStateFixtures() (*model.Config, *netfilter.OpenWrtScopePlan) {
 }
 
 func scopeStateDaemon(cfg *model.Config, plan *netfilter.OpenWrtScopePlan) *Daemon {
-	d := &Daemon{cfg: cfg, plan: netfilter.Plan{OpenWrtScope: plan}}
+	d := &Daemon{cfg: cfg, interceptionRuntime: interceptionRuntime{plan: netfilter.Plan{OpenWrtScope: plan}}}
 	d.dns, d.dnsScoped, d.dnsScopeResolver = new(dnsfront.Server), new(dnsfront.Server), new(dnsfront.Server)
 	d.dnsPolicy = cfg
 	return d

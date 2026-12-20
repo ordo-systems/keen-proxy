@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/platform/devices"
 )
 
 func TestDevicesInventoryMergesEvidence(t *testing.T) {
@@ -57,41 +57,43 @@ func TestDevicesInventoryMergesEvidence(t *testing.T) {
 				{MAC: "invalid", Name: "Rejected identity"},
 			},
 		},
-		neighbors: devices.Neighbors{
-			Unique: map[string]devices.ARPBinding{
-				conflict: {IP: ip10}, pinned: {IP: ip10}, multiSameIP: {IP: ip20}, manual: {IP: ip2},
-				manualMode: {IP: netip.MustParseAddr("192.0.2.15")},
-			},
-			Multiple: map[string][]devices.ARPBinding{
-				multiSameIP:   {{IP: ip20, Interface: "lan"}, {IP: ip20, Interface: "guest"}},
-				unresolvedOff: {{IP: netip.MustParseAddr("192.0.2.30")}, {IP: netip.MustParseAddr("198.51.100.30")}},
-				unresolved:    {{IP: netip.MustParseAddr("192.0.2.40")}, {IP: netip.MustParseAddr("198.51.100.40")}},
-				unpinnedMulti: {{IP: netip.MustParseAddr("192.0.2.50")}, {IP: netip.MustParseAddr("198.51.100.50")}},
-			},
-		},
-		ndms: ndmsState{
-			latest: ndmsSnapshot{hosts: map[string]string{manual: "different", hiddenUnmapped: "selected"}},
-			accepted: ndmsRouting{
-				profiles: map[string]bool{"selected": true},
-				members: map[string]string{
-					conflict: "selected", pinned: "selected", unresolvedOff: "", unresolved: "selected",
-					multiSameIP: "selected", offlineOff: "", offlineSplit: "selected", labelManual: "selected",
-					labelUnpinned: "selected", manual: "", hiddenManual: "selected", hiddenTarget: "selected",
-					manualMode: "", unpinnedMulti: "selected",
+		deviceRuntime: deviceRuntime{
+			neighbors: devices.Neighbors{
+				Unique: map[string]devices.ARPBinding{
+					conflict: {IP: ip10}, pinned: {IP: ip10}, multiSameIP: {IP: ip20}, manual: {IP: ip2},
+					manualMode: {IP: netip.MustParseAddr("192.0.2.15")},
+				},
+				Multiple: map[string][]devices.ARPBinding{
+					multiSameIP:   {{IP: ip20, Interface: "lan"}, {IP: ip20, Interface: "guest"}},
+					unresolvedOff: {{IP: netip.MustParseAddr("192.0.2.30")}, {IP: netip.MustParseAddr("198.51.100.30")}},
+					unresolved:    {{IP: netip.MustParseAddr("192.0.2.40")}, {IP: netip.MustParseAddr("198.51.100.40")}},
+					unpinnedMulti: {{IP: netip.MustParseAddr("192.0.2.50")}, {IP: netip.MustParseAddr("198.51.100.50")}},
 				},
 			},
-		},
-		deviceNames: map[string]cachedDeviceName{
-			manual:       {ip: ip2, expires: fresh, name: devices.Name{Hostname: "fresh.lan", Source: "dhcp"}},
-			conflict:     {ip: ip20, expires: fresh, name: devices.Name{Hostname: "wrong-address", Source: "ptr"}},
-			multiSameIP:  {ip: ip20, expires: stale, name: devices.Name{Hostname: "expired", Source: "ptr"}},
-			offlineSplit: {ip: netip.MustParseAddr("192.0.2.12"), expires: fresh, name: devices.Name{Hostname: "cached-only", Source: "dhcp"}},
-		},
-		labelsUntil: fresh,
-		routerLabels: map[string]string{
-			manual: "Desk", offlineSplit: "Saved label", labelManual: "Offline label",
-			labelUnpinned: "Only a label", unresolvedOff: "Roaming", unknownLabel: "Unknown", "invalid": "Rejected",
-			"": "Missing MAC",
+			ndms: ndmsState{
+				latest: ndmsSnapshot{hosts: map[string]string{manual: "different", hiddenUnmapped: "selected"}},
+				accepted: ndmsRouting{
+					profiles: map[string]bool{"selected": true},
+					members: map[string]string{
+						conflict: "selected", pinned: "selected", unresolvedOff: "", unresolved: "selected",
+						multiSameIP: "selected", offlineOff: "", offlineSplit: "selected", labelManual: "selected",
+						labelUnpinned: "selected", manual: "", hiddenManual: "selected", hiddenTarget: "selected",
+						manualMode: "", unpinnedMulti: "selected",
+					},
+				},
+			},
+			deviceNames: map[string]cachedDeviceName{
+				manual:       {ip: ip2, expires: fresh, name: devices.Name{Hostname: "fresh.lan", Source: "dhcp"}},
+				conflict:     {ip: ip20, expires: fresh, name: devices.Name{Hostname: "wrong-address", Source: "ptr"}},
+				multiSameIP:  {ip: ip20, expires: stale, name: devices.Name{Hostname: "expired", Source: "ptr"}},
+				offlineSplit: {ip: netip.MustParseAddr("192.0.2.12"), expires: fresh, name: devices.Name{Hostname: "cached-only", Source: "dhcp"}},
+			},
+			labelsUntil: fresh,
+			routerLabels: map[string]string{
+				manual: "Desk", offlineSplit: "Saved label", labelManual: "Offline label",
+				labelUnpinned: "Only a label", unresolvedOff: "Roaming", unknownLabel: "Unknown", "invalid": "Rejected",
+				"": "Missing MAC",
+			},
 		},
 	}
 	d.live.Store(&model.Config{Clients: []model.Client{{MAC: manual, Name: "Not the applied view used here"}}})
@@ -134,16 +136,18 @@ func TestDevicesInventorySingleLANAndStaleOverlay(t *testing.T) {
 				{MAC: pending, IP: "198.51.100.4"},
 			},
 		},
-		neighbors: devices.Neighbors{
-			Unique:   map[string]devices.ARPBinding{first: {IP: ip}, second: {IP: ip}},
-			Multiple: map[string][]devices.ARPBinding{multi: {{IP: ip}, {IP: netip.MustParseAddr("198.51.100.3")}}},
+		deviceRuntime: deviceRuntime{
+			neighbors: devices.Neighbors{
+				Unique:   map[string]devices.ARPBinding{first: {IP: ip}, second: {IP: ip}},
+				Multiple: map[string][]devices.ARPBinding{multi: {{IP: ip}, {IP: netip.MustParseAddr("198.51.100.3")}}},
+			},
+			ndms: ndmsState{accepted: ndmsRouting{
+				profiles: map[string]bool{"old-policy": true},
+				members:  map[string]string{first: "", pending: "old-policy"},
+			}},
+			routerLabels: map[string]string{first: "Old label", multi: "Saved label", pending: "Expired offline label"},
+			labelsUntil:  time.Now().Add(-time.Hour),
 		},
-		ndms: ndmsState{accepted: ndmsRouting{
-			profiles: map[string]bool{"old-policy": true},
-			members:  map[string]string{first: "", pending: "old-policy"},
-		}},
-		routerLabels: map[string]string{first: "Old label", multi: "Saved label", pending: "Expired offline label"},
-		labelsUntil:  time.Now().Add(-time.Hour),
 	}
 	assertDeviceInventory(t, d.Devices(), []Device{
 		{MAC: first, IP: "198.51.100.2", Client: "Local identity", RoutingSource: "network"},
@@ -175,12 +179,14 @@ func TestDevicesInventorySnapshotOwnership(t *testing.T) {
 			{MAC: pinned, Name: "Pinned", IP: "192.0.2.2"},
 			{MAC: label, Name: "Label", IP: "192.0.2.3"},
 		}},
-		ndms: ndmsState{accepted: ndmsRouting{
-			profiles: map[string]bool{"selected": true},
-			members:  map[string]string{pinned: "selected"},
-		}},
-		routerLabels: map[string]string{label: "Before"},
-		labelsUntil:  time.Now().Add(time.Hour),
+		deviceRuntime: deviceRuntime{
+			ndms: ndmsState{accepted: ndmsRouting{
+				profiles: map[string]bool{"selected": true},
+				members:  map[string]string{pinned: "selected"},
+			}},
+			routerLabels: map[string]string{label: "Before"},
+			labelsUntil:  time.Now().Add(time.Hour),
+		},
 	}
 	offline := false
 	want := []Device{

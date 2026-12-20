@@ -5,7 +5,7 @@ import { createDemo } from '../src/demo/model.ts'
 import {
   acceptsNativeRuleSets, geoSiteCatalogInUse, GeoSiteRequestStale, geoSiteSelectionForGroup, pruneUnusedGeoSite, removeNativeRuleSet, setGeoSiteCatalogURL,
   setGeoSiteSelection, setNativeRuleSetGroups, withCurrentGeoSiteRequest,
-} from '../src/nativeRuleSets.ts'
+} from '../src/domain/nativeRuleSets.ts'
 import type { Config, Group } from '../src/types.ts'
 
 const url = 'https://example.test/geosite.dat'

@@ -20,7 +20,7 @@ func TestNativeSRSStageStorage(t *testing.T) {
 
 	t.Run("publish_and_retain", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "staged")
-		d := &Daemon{nativeSRSDir: root}
+		d := &Daemon{geoRuntime: geoRuntime{nativeSRSDir: root}}
 		path := filepath.Join(root, digest+".srs")
 		stage := func() os.FileInfo {
 			t.Helper()
@@ -66,7 +66,7 @@ func TestNativeSRSStageStorage(t *testing.T) {
 
 	t.Run("validation_and_admission", func(t *testing.T) {
 		root := filepath.Join(t.TempDir(), "unused")
-		d := &Daemon{nativeSRSDir: root, closed: true}
+		d := &Daemon{geoRuntime: geoRuntime{nativeSRSDir: root}, closed: true}
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 		var validation NativeSRSDiagnostic
@@ -90,7 +90,7 @@ func TestNativeSRSStageStorage(t *testing.T) {
 		if err := os.WriteFile(barrier, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		d := &Daemon{nativeSRSDir: filepath.Join(barrier, "srs")}
+		d := &Daemon{geoRuntime: geoRuntime{nativeSRSDir: filepath.Join(barrier, "srs")}}
 		expectError := func(want string) {
 			t.Helper()
 			got, err := d.StageNativeSRS(t.Context(), data)

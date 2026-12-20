@@ -1,8 +1,8 @@
 import { firewallAudit } from './firewall.ts'
-import { normalizeMAC } from '../mac.ts'
+import { normalizeMAC } from '../utils/mac.ts'
 import type { Config, GeoLookup, JournalEntry, JournalKind, JournalPage, StatPoint, StatsSnapshot } from '../types'
-import { connectionAvailable, simulatedExit, simulatedRoute } from '../activation.ts'
-import { isRemoteQUICCancel, lowerJournalText, matchesJournalText } from '../journal.ts'
+import { connectionAvailable, simulatedExit, simulatedRoute } from '../domain/activation.ts'
+import { isRemoteQUICCancel, lowerJournalText, matchesJournalText } from '../domain/journal.ts'
 
 export const DEMO_TICK_MS = 3000
 export const DEMO_JOURNAL_LIMIT = 120

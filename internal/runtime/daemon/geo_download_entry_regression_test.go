@@ -15,9 +15,9 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 	"github.com/ordo-systems/keen-proxy/internal/domain/geoip"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
 )
 
 func TestGeoDownloadEntryDialHost(t *testing.T) {
@@ -332,7 +332,12 @@ func geoEntryAttempt(t *testing.T, client *http.Client) (*Daemon, *geoUpdate) {
 	ctx, cancel := context.WithCancelCause(t.Context())
 	t.Cleanup(func() { cancel(nil) })
 	a := &geoUpdate{ctx: ctx, cancel: cancel}
-	return &Daemon{geoUpdate: a, geoStore: &geoip.Store{Client: client}}, a
+	return &Daemon{
+		geoRuntime: geoRuntime{
+			geoUpdate: a,
+			geoStore:  &geoip.Store{Client: client},
+		},
+	}, a
 }
 
 type geoEntryRoundTripper struct{}

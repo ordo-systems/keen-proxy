@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { normalizeSubscriptionUserAgent, subscriptionUserAgentPasteText } from '../src/subscriptionUserAgent.ts'
+import { normalizeSubscriptionUserAgent, subscriptionUserAgentPasteText } from '../src/domain/subscriptionUserAgent.ts'
 
 test('subscription User-Agent keeps internal and non-ASCII spaces, trimming only outer ASCII spaces', () => {
   assert.equal(normalizeSubscriptionUserAgent('  Provider/1.2  (router)  '), 'Provider/1.2  (router)')

@@ -47,8 +47,10 @@ func TestTProxyRouteLeaseRegression(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			d := Daemon{
-				plan:                netfilter.Plan{Backend: model.FirewallBackendNFTables, Mode: model.InterceptTProxy, FWMark: 0x2000},
-				routeReleasePending: tt.pending,
+				interceptionRuntime: interceptionRuntime{
+					plan:                netfilter.Plan{Backend: model.FirewallBackendNFTables, Mode: model.InterceptTProxy, FWMark: 0x2000},
+					routeReleasePending: tt.pending,
+				},
 			}
 			if !tt.missingConfig {
 				d.cfg = &model.Config{Intercept: model.Intercept{FWMark: 0x8000, RouteTable: 172}}

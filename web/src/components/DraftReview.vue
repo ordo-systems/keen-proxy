@@ -2,7 +2,7 @@
 import { ref } from 'vue'
 import { NAlert, NButton, NModal } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
-import { store } from '../store'
+import { store } from '../composables/store'
 
 const { t } = useI18n()
 const open = ref(false)

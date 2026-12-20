@@ -56,12 +56,14 @@ func migrationTestDaemon(t *testing.T) (*Daemon, string, *migrationTestLog) {
 	writeMigrationTestFile(t, path+".previous", migrationPrevious)
 	log := new(migrationTestLog)
 	d := &Daemon{
-		opt:                  Options{ConfigPath: path},
-		log:                  slog.New(slog.NewTextHandler(log, nil)),
-		journals:             journal.NewSet(""),
-		migrationPending:     true,
-		confirmManagedConfig: configstore.ConfirmManaged,
-		saveConfig:           configstore.Save,
+		opt:          Options{ConfigPath: path},
+		log:          slog.New(slog.NewTextHandler(log, nil)),
+		journals:     journal.NewSet(""),
+		applyRuntime: applyRuntime{migrationPending: true},
+		daemonHooks: daemonHooks{
+			confirmManagedConfig: configstore.ConfirmManaged,
+			saveConfig:           configstore.Save,
+		},
 	}
 	return d, lock, log
 }

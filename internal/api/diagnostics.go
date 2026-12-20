@@ -10,11 +10,6 @@ import (
 	"time"
 )
 
-// diagnosticDaemon adds optional connectivity probes without changing failover health.
-type diagnosticDaemon interface {
-	DiagnosticChecks(context.Context, string) (daemon.DiagnosticReport, error)
-}
-
 // diagnosticCheck accepts one bounded request for an applied connection and hides raw errors.
 func (s *Server) diagnosticCheck(w http.ResponseWriter, r *http.Request) {
 	if !requireBrowserJSON(w, r) {
@@ -45,9 +40,8 @@ func (s *Server) diagnosticCheck(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "connection is not applied")
 		return
 	}
-	d, ok := s.D.(diagnosticDaemon)
+	d, ok := s.diagnosticPort(w)
 	if !ok {
-		writeError(w, http.StatusNotImplemented, "diagnostic checks unavailable")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)

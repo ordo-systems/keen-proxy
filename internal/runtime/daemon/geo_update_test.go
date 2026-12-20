@@ -289,7 +289,11 @@ func TestGeoUpdatePublishGuard(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(t.Context())
 			defer cancel(nil)
 			attempt := &geoUpdate{ctx: ctx, cancel: cancel, engineCtx: t.Context()}
-			d := &Daemon{closed: tt.closed, runCtx: t.Context(), geoUpdate: attempt}
+			d := &Daemon{
+				closed:     tt.closed,
+				runCtx:     t.Context(),
+				geoRuntime: geoRuntime{geoUpdate: attempt},
+			}
 			if tt.attemptCause != nil {
 				cancel(tt.attemptCause)
 			}

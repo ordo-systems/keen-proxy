@@ -262,9 +262,11 @@ func newModuleAutoloadEntryDaemon(t *testing.T, path string) *Daemon {
 	return &Daemon{
 		opt:      Options{ConfigPath: path},
 		journals: journal.Set{journal.Audit: journal.New(journal.Options{})},
-		moduleAutoload: func(context.Context, string) (bool, error) {
-			t.Fatal("the setting attempted to load a module")
-			return false, nil
+		daemonHooks: daemonHooks{
+			moduleAutoload: func(context.Context, string) (bool, error) {
+				t.Fatal("the setting attempted to load a module")
+				return false, nil
+			},
 		},
 	}
 }

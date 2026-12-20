@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { localPresetFits, mergeResourceEntries, planResourceImport, resourceList, snapshotResourceDraft, stageResourceImport } from '../src/resourceExchange.ts'
-import { entryOff, ruleActive } from '../src/activation.ts'
-import type { ResourcePreview } from '../src/resourceExchange.ts'
+import { localPresetFits, mergeResourceEntries, planResourceImport, resourceList, snapshotResourceDraft, stageResourceImport } from '../src/domain/resourceExchange.ts'
+import { entryOff, ruleActive } from '../src/domain/activation.ts'
+import type { ResourcePreview } from '../src/domain/resourceExchange.ts'
 
 const domain = (value: string, disabled = false) => ({ type: 'domain_suffix' as const, value, disabled })
 const ip = (value: string, disabled = false) => ({ type: 'ip_cidr' as const, value, disabled })

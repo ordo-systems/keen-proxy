@@ -13,15 +13,6 @@ import (
 
 var browserOrigin = http.NewCrossOriginProtection()
 
-// demoUpdater provides synthetic update state and build identity for offline demo daemons.
-type demoUpdater interface {
-	DemoBuildIdentity(releaseVersion string) (version, variant, arch, revision string, dirty bool)
-	DemoUpdateStatus(releaseVersion string) update.Status
-	DemoUpdateCheck(releaseVersion string) update.Status
-	DemoUpdateSave(releaseVersion string, prefs update.Preferences) error
-	DemoUpdateInstall(releaseVersion, target string, rollback bool, migrate *bool) error
-}
-
 type demoUpdateResponse struct {
 	update.Status
 	Demo bool `json:"demo,omitempty"`
@@ -51,21 +42,17 @@ func (s *Server) updateAuthorization(h http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) updateStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	if s.Updates == nil {
-		if u, ok := s.D.(demoUpdater); ok {
-			writeJSON(w, http.StatusOK, demoUpdateResponse{Status: u.DemoUpdateStatus(releaseVersion), Demo: true})
-			return
-		}
+	if u, ok := s.demoUpdaterPort(); ok {
+		writeJSON(w, http.StatusOK, demoUpdateResponse{Status: u.DemoUpdateStatus(releaseVersion), Demo: true})
+		return
 	}
 	writeJSON(w, http.StatusOK, s.Updates.Status())
 }
 
 func (s *Server) checkUpdates(w http.ResponseWriter, r *http.Request) {
-	if s.Updates == nil {
-		if u, ok := s.D.(demoUpdater); ok {
-			writeJSON(w, http.StatusOK, demoUpdateResponse{Status: u.DemoUpdateCheck(releaseVersion), Demo: true})
-			return
-		}
+	if u, ok := s.demoUpdaterPort(); ok {
+		writeJSON(w, http.StatusOK, demoUpdateResponse{Status: u.DemoUpdateCheck(releaseVersion), Demo: true})
+		return
 	}
 	s.Updates.Check(r.Context(), true)
 	s.updateStatus(w, r)
@@ -101,15 +88,13 @@ func (s *Server) updatePreferences(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p := update.Preferences{Enabled: req.Enabled, Time: req.Time, MigrateToPackage: migrate}
-	if s.Updates == nil {
-		if u, ok := s.D.(demoUpdater); ok {
-			if err := u.DemoUpdateSave(releaseVersion, p); err != nil {
-				s.updateError(w, err)
-				return
-			}
-			s.updateStatus(w, r)
+	if u, ok := s.demoUpdaterPort(); ok {
+		if err := u.DemoUpdateSave(releaseVersion, p); err != nil {
+			s.updateError(w, err)
 			return
 		}
+		s.updateStatus(w, r)
+		return
 	}
 	if err := s.Updates.SetPreferences(p); err != nil {
 		s.updateError(w, err)
@@ -136,16 +121,14 @@ func (s *Server) installUpdate(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "package migration cannot be combined with rollback")
 		return
 	}
-	if s.Updates == nil {
-		if u, ok := s.D.(demoUpdater); ok {
-			if err := u.DemoUpdateInstall(releaseVersion, req.Target, req.Rollback, migrate); err != nil {
-				s.updateError(w, err)
-				return
-			}
-			w.Header().Set("Cache-Control", "no-store")
-			writeJSON(w, http.StatusAccepted, demoUpdateResponse{Status: u.DemoUpdateStatus(releaseVersion), Demo: true})
+	if u, ok := s.demoUpdaterPort(); ok {
+		if err := u.DemoUpdateInstall(releaseVersion, req.Target, req.Rollback, migrate); err != nil {
+			s.updateError(w, err)
 			return
 		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusAccepted, demoUpdateResponse{Status: u.DemoUpdateStatus(releaseVersion), Demo: true})
+		return
 	}
 	var err error
 	if migrate == nil {

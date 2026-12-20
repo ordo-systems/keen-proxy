@@ -2,12 +2,12 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NButton, NCheckbox, NSelect } from 'naive-ui'
-import { groupKey } from '../groups'
-import { store, targetLabel } from '../store'
+import { groupKey } from '../domain/groups'
+import { store, targetLabel } from '../composables/store'
 import {
   ndmsGroupSelectable, ndmsNotices, ndmsPanelVisible, ndmsPolicyMissing, ndmsProfileParticipates,
   ndmsRoutingProfiles, ndmsSelectable, removeNdmsProfile, setNdmsProfileGroups, setNdmsProfileScope,
-} from '../ndmsPolicy'
+} from '../domain/ndmsPolicy'
 import type { NdmsPolicyStatus } from '../types'
 
 // NDMS synchronization is opt-in and read-only. The panel edits the shared

@@ -4,13 +4,13 @@ import { test } from 'node:test'
 import { api, setUnauthorizedHandler } from '../src/demo/api.ts'
 import release from '../src/demo/release.json' with { type: 'json' }
 import { createDemoUpdates, demoRevision, demoVersion } from '../src/demo/updates.ts'
-import { manualConnection } from '../src/connectionDraft.ts'
-import { dnsUDPProfileEndpoint, setDNSUDPOptIn } from '../src/dnsSettings.ts'
-import { ndmsSelectable } from '../src/ndmsPolicy.ts'
-import { routerInterfaceName } from '../src/routerInterface.ts'
-import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts'
+import { manualConnection } from '../src/domain/connectionDraft.ts'
+import { dnsUDPProfileEndpoint, setDNSUDPOptIn } from '../src/domain/dnsSettings.ts'
+import { ndmsSelectable } from '../src/domain/ndmsPolicy.ts'
+import { routerInterfaceName } from '../src/domain/routerInterface.ts'
+import { snapshotBundledPreset, stageBundledPreset } from '../src/domain/presetDraft.ts'
 import type { Config, Connection } from '../src/types.ts'
-import { isRemoteQUICCancel } from '../src/journal.ts'
+import { isRemoteQUICCancel } from '../src/domain/journal.ts'
 
 test('demo status exposes its synthetic router timezone', async () => {
   const status = await api.status()

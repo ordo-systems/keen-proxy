@@ -4,7 +4,7 @@ import {
   sameAppliedConnection,
   safeDiagnosticsReport,
   diagnosticErrorKey,
-} from '../src/diagnostics.ts'
+} from '../src/domain/diagnostics.ts'
 import type { Connection, Status, DiagnosticReport } from '../src/types.ts'
 test('edited profile cannot borrow results from old applied definition', () => {
   const c: Connection = {

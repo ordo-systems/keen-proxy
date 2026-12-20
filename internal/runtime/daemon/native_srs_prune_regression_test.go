@@ -18,8 +18,10 @@ func TestNativeSRSRuleCountPruningAtLimit(t *testing.T) {
 		cfg: &model.Config{NativeRuleSets: []model.NativeRuleSet{
 			{ID: "active", Name: "Active", Digest: active},
 		}},
-		nativeSRSDir:        t.TempDir(),
-		nativeSRSRuleCounts: nativeSRSPruneCache(2*model.MaxNativeRuleSets - 2),
+		geoRuntime: geoRuntime{
+			nativeSRSDir:        t.TempDir(),
+			nativeSRSRuleCounts: nativeSRSPruneCache(2*model.MaxNativeRuleSets - 2),
+		},
 	}
 	d.nativeSRSRuleCounts[active] = 2
 	wantAtLimit := maps.Clone(d.nativeSRSRuleCounts)
@@ -59,9 +61,11 @@ func TestNativeSRSRuleCountPruningAfterRejectedCandidate(t *testing.T) {
 		cfg: &model.Config{NativeRuleSets: []model.NativeRuleSet{
 			{ID: "active", Name: "Active", Digest: active},
 		}},
-		planOn:              true,
-		nativeSRSDir:        t.TempDir(),
-		nativeSRSRuleCounts: nativeSRSPruneCache(2 * model.MaxNativeRuleSets),
+		interceptionRuntime: interceptionRuntime{planOn: true},
+		geoRuntime: geoRuntime{
+			nativeSRSDir:        t.TempDir(),
+			nativeSRSRuleCounts: nativeSRSPruneCache(2 * model.MaxNativeRuleSets),
+		},
 	}
 	d.nativeSRSRuleCounts[active] = 1
 	d.nativeSRSRuleCounts[missing] = 0

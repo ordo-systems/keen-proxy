@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/runtime/dnsfront"
-	"github.com/ordo-systems/keen-proxy/internal/domain/model"
 )
 
 func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
@@ -20,7 +20,7 @@ func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
 
 	t.Run("no_members_skip_target_resolution", func(t *testing.T) {
 		retained := probeAddress{name: "probe.invalid.", ip: netip.MustParseAddr("192.0.2.41")}
-		d := &Daemon{probeAddr: retained}
+		d := &Daemon{failoverRuntime: failoverRuntime{probeAddr: retained}}
 		got := d.probeAllWithTimeouts(t.Context(), nil, literalURL, 0, timeout, timeout)
 		if got == nil || len(got) != 0 || d.probeAddr != retained {
 			t.Fatalf("empty cycle: results=%v, retained=%+v; want a nonnil empty map and untouched address", got, d.probeAddr)
@@ -67,8 +67,13 @@ func TestProbeAllWithTimeoutsOfflineRegression(t *testing.T) {
 			retained := probeAddress{
 				name: "probe.invalid.", ip: netip.MustParseAddr("192.0.2.41"), resolver: dns, expires: time.Unix(1, 0),
 			}
-			d := &Daemon{cfg: cfg, dns: dns, probeAddr: retained,
-				chains: []compile.FailoverChain{{ID: "primary", Chain: []string{"primary", "backup"}}},
+			d := &Daemon{
+				cfg:                 cfg,
+				interceptionRuntime: interceptionRuntime{dns: dns},
+				failoverRuntime: failoverRuntime{
+					probeAddr: retained,
+					chains:    []compile.FailoverChain{{ID: "primary", Chain: []string{"primary", "backup"}}},
+				},
 			}
 			d.live.Store(cfg) // Configured members, but the engine is not running.
 			ctx, cancel := context.WithCancelCause(t.Context())

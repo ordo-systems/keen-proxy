@@ -6,22 +6,22 @@ import { computed, effectScope } from 'vue'
 import berlinStatus from '../../test/timezone/berlin-december-status.json' with { type: 'json' }
 import cetStatus from '../../test/timezone/cet-status.json' with { type: 'json' }
 import { ApiError, api, setUnauthorizedHandler } from '../src/api.ts'
-import { resetClientOverride } from '../src/clientRouting.ts'
-import { importConnections, suggestedConnectionName } from '../src/connectionDraft.ts'
+import { resetClientOverride } from '../src/domain/clientRouting.ts'
+import { importConnections, suggestedConnectionName } from '../src/domain/connectionDraft.ts'
 import { createDemo } from '../src/demo/model.ts'
-import { snapshotBundledPreset, stageBundledPreset } from '../src/presetDraft.ts'
-import { moveGroup, udpPortsFromText } from '../src/groups.ts'
-import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/nativeRuleSets.ts'
-import { addBackup, moveBackup, selectMember, setMode } from '../src/subscriptionOrder.ts'
-import { interfaceRoleRequest, revokeLANConfirmation, setInterfaceRole, stageLANConfirmation } from '../src/interfaceRoles.ts'
-import { discoveredLANs, setDiscoveredLANMode } from '../src/lanDiscovery.ts'
-import { useOpenWrtScopeDiscovery } from '../src/useOpenWrtScopeDiscovery.ts'
+import { snapshotBundledPreset, stageBundledPreset } from '../src/domain/presetDraft.ts'
+import { moveGroup, udpPortsFromText } from '../src/domain/groups.ts'
+import { addNativeRuleSet, removeNativeRuleSet, replaceNativeRuleSet, setNativeRuleSetGroups } from '../src/domain/nativeRuleSets.ts'
+import { addBackup, moveBackup, selectMember, setMode } from '../src/domain/subscriptionOrder.ts'
+import { interfaceRoleRequest, revokeLANConfirmation, setInterfaceRole, stageLANConfirmation } from '../src/domain/interfaceRoles.ts'
+import { discoveredLANs, setDiscoveredLANMode } from '../src/domain/lanDiscovery.ts'
+import { useOpenWrtScopeDiscovery } from '../src/composables/useOpenWrtScopeDiscovery.ts'
 import type { Client, Config, Device, RouterDST, RouterInterface, Session, Status } from '../src/types.ts'
 
 register('./local-ts-resolver.mjs', import.meta.url)
 // The store's startup imports need both the resolver and the document in place.
 Object.defineProperty(globalThis, 'document', { configurable: true, value: { documentElement: {} } })
-const { authed, store, isEditorOnlyClient, markEditorOnlyClient } = await import('../src/store.ts').finally(() => {
+const { authed, store, isEditorOnlyClient, markEditorOnlyClient } = await import('../src/composables/store.ts').finally(() => {
   Reflect.deleteProperty(globalThis, 'document')
 })
 
@@ -38,7 +38,7 @@ function config(): Config {
 }
 
 test('restoring the saved preset server clears the dirty draft', async () => {
-  const { setPresetServer } = await import('../src/groups.ts')
+  const { setPresetServer } = await import('../src/domain/groups.ts')
   store.state.config!.groups = [{ name: 'Video', target: 'feed', subscription_member: 'a', entries: ['example.test'],
     preset: { id: 'video', version: 'v1', base: [], auto_update: false } }]
   store.state.saved = JSON.stringify(store.state.config)
@@ -87,7 +87,7 @@ test('router timezone refresh updates existing chart clock labels without changi
     else process.env.TZ = originalTZ
   })
   process.env.TZ = 'America/Los_Angeles'
-  const { hhmm } = await import('../src/format.ts')
+  const { hhmm } = await import('../src/utils/format.ts')
   const instant = Date.parse('2026-12-18T19:00:00+11:00')
   const label = computed(() => hhmm(instant))
   const response = status('2026-12-18T08:00:00Z')
@@ -116,8 +116,8 @@ test('router timezone refresh updates existing chart clock labels without changi
 })
 
 test('router timezone uses historical daylight saving and preserves localized event formats', async (t) => {
-  const { journalTime, routerTimestamp } = await import('../src/routerTimestamp.ts')
-  const { hhmm } = await import('../src/format.ts')
+  const { journalTime, routerTimestamp } = await import('../src/utils/routerTimestamp.ts')
+  const { hhmm } = await import('../src/utils/format.ts')
   const winter = '2026-01-18T08:13:52Z'
   const summer = '2026-07-18T08:13:52Z'
   let routerZone: Pick<Status, 'router_timezone' | 'router_utc_offset_minutes'> = { router_timezone: 'Australia/Sydney', router_utc_offset_minutes: 600 }
@@ -142,7 +142,7 @@ test('router timezone uses historical daylight saving and preserves localized ev
 })
 
 test('router timezone uses bounded TZif offsets for Journal events and reacts to status refresh', async (t) => {
-  const { journalTime } = await import('../src/routerTimestamp.ts')
+  const { journalTime } = await import('../src/utils/routerTimestamp.ts')
   const december = '2026-12-18T12:00:00Z'
   const july = '2026-07-18T12:00:00Z'
   const event = Object.freeze({ time: '2026-07-18T07:00:00-05:00' })
@@ -189,7 +189,7 @@ test('router timezone uses bounded TZif offsets for Journal events and reacts to
 })
 
 test('router timezone ignores malformed TZif offset intervals', async (t) => {
-  const { journalTime } = await import('../src/routerTimestamp.ts')
+  const { journalTime } = await import('../src/utils/routerTimestamp.ts')
   const july = '2026-07-18T12:00:00Z'
   const julySeconds = Date.parse(july) / 1000
   const covered = berlinStatus.router_offset_intervals[1]
@@ -209,7 +209,7 @@ test('router timezone ignores malformed TZif offset intervals', async (t) => {
 })
 
 test('router timezone uses POSIX rules for events on both sides of the same DST transition', async (t) => {
-  const { routerTimestamp } = await import('../src/routerTimestamp.ts')
+  const { routerTimestamp } = await import('../src/utils/routerTimestamp.ts')
   const response = { ...status('2026-03-29T01:00:00Z'), ...cetStatus }
   let routerTimezone = 'Invalid/Zone'
   t.mock.method(api, 'status', async () => ({ ...response, router_timezone: routerTimezone }))
@@ -227,7 +227,7 @@ test('router timezone uses POSIX rules for events on both sides of the same DST 
 })
 
 test('router timezone handles southern POSIX seasons, leap days, and year-crossing rules', async (t) => {
-  const { routerTimestamp } = await import('../src/routerTimestamp.ts')
+  const { routerTimestamp } = await import('../src/utils/routerTimestamp.ts')
   let routerDST: RouterDST = {
     standard_minutes: 600, daylight_minutes: 660,
     start: { kind: 'J', day: 274, month: 0, week: 0, weekday: 0, seconds: 7200 },
@@ -253,7 +253,7 @@ test('router timezone handles southern POSIX seasons, leap days, and year-crossi
 })
 
 test('router timezone rejects malformed POSIX rules and keeps the configured fallback', async (t) => {
-  const { routerTimestamp } = await import('../src/routerTimestamp.ts')
+  const { routerTimestamp } = await import('../src/utils/routerTimestamp.ts')
   const iso = '2026-03-29T00:59:59Z'
   const response = {
     ...status(iso),
@@ -274,7 +274,7 @@ test('router timezone rejects malformed POSIX rules and keeps the configured fal
 })
 
 test('router timezone prefers standard time at simultaneous POSIX transitions', async (t) => {
-  const { routerTimestamp } = await import('../src/routerTimestamp.ts')
+  const { routerTimestamp } = await import('../src/utils/routerTimestamp.ts')
   let routerDST: RouterDST = {
     standard_minutes: 0, daylight_minutes: 60,
     start: { kind: 'N', day: 0, month: 0, week: 0, weekday: 0, seconds: 7200 },
@@ -333,7 +333,7 @@ test('review reports per-feed User-Agent override and reset without exposing val
 })
 
 test('UDP DNS opt-in blocks blank Apply and never restores the old address on policy changes', async (t) => {
-  const { changeDNSFailure, editDNSResolver, setDNSUDPOptIn } = await import('../src/dnsSettings.ts')
+  const { changeDNSFailure, editDNSResolver, setDNSUDPOptIn } = await import('../src/domain/dnsSettings.ts')
   const draft = config()
   Object.assign(draft.dns, { route: 'connection', connection: 'work', failure: 'direct', udp_fallback: '' })
   store.setDraft(draft)

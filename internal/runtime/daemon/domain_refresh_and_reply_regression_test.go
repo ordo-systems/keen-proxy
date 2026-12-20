@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
-	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 	"github.com/ordo-systems/keen-proxy/internal/domain/domaincache"
 	"github.com/ordo-systems/keen-proxy/internal/domain/model"
+	"github.com/ordo-systems/keen-proxy/internal/runtime/compile"
 )
 
 func domainRefreshReplyFixture(t *testing.T) (*Daemon, *model.Config) {
@@ -25,9 +25,14 @@ func domainRefreshReplyFixture(t *testing.T) (*Daemon, *model.Config) {
 	}}
 	// No configured upstreams, fallback, listeners, daemon startup or engine.
 	d := &Daemon{
-		cfg: cfg, opt: Options{RuleSetDir: t.TempDir()},
-		domains: domaincache.New(time.Now), domainSlots: make(chan struct{}, 1),
-		domainWake: make(chan struct{}, 1), domainUrgent: make(chan struct{}, 1),
+		cfg: cfg,
+		opt: Options{RuleSetDir: t.TempDir()},
+		domainRuntime: domainRuntime{
+			domains:      domaincache.New(time.Now),
+			domainSlots:  make(chan struct{}, 1),
+			domainWake:   make(chan struct{}, 1),
+			domainUrgent: make(chan struct{}, 1),
+		},
 	}
 	d.live.Store(cfg)
 	return d, cfg
